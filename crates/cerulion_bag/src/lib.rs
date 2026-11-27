@@ -25,6 +25,7 @@
 //! |---|---|
 //! | [`record`] | MCAP framing primitives (opcodes, magic, record encoders) |
 //! | [`schema`] | The `cerulion` schema descriptor encoding |
+//! | [`hash_remap`] | Rewriting the schema hash of a recording made with the earlier hash recipe |
 //! | [`catalog`] | The bag's schema-provenance attachment (custom-type text, hash-to-name map) |
 //! | [`producers`] | The record-time producer label carried on the `__cerulion/frame_producers` channel |
 //! | [`writer`] | [`BagWriter`], the chunk-buffering writer, and the [`writer::WritevSink`] seam |
@@ -48,6 +49,7 @@
 
 pub mod catalog;
 pub mod error;
+pub mod hash_remap;
 pub mod producers;
 pub mod provisioning;
 pub mod reader;
@@ -64,6 +66,7 @@ pub use catalog::{
     BagSchemaCatalog, SCHEMA_CATALOG_VERSION, SCHEMA_DOCS_ATTACHMENT, SCHEMA_DOCS_MEDIA_TYPE,
 };
 pub use error::{BagError, BagResult};
+pub use hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 pub use producers::{
     ProducerAttribution, ProducerRecord, ProducerRecordKind, PRODUCER_RECORD_SIZE,
     PRODUCER_RECORD_VERSION,

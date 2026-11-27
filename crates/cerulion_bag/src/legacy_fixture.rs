@@ -11,6 +11,10 @@
 //! 8; the body is copied), and copies reserved channels, channel metadata and
 //! attachments unchanged. The container is rewritten by the upstream `mcap`
 //! crate's writer.
+//!
+//! [`restamp_bag_with_earlier_hash`] does the same for the schema hash: it
+//! rewrites a current bag as a release before hash recipe 4 would have
+//! written it, from hash values the test supplies by hand.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -58,9 +62,46 @@ pub fn downgrade_bag_to_v1(bytes: &[u8]) -> Vec<u8> {
 
 /// [`downgrade_bag_to_v1`], handing each downgraded user frame to `edit`
 /// (with its topic) before it is written, so a test can damage one.
-pub fn downgrade_bag_to_v1_editing(
+pub fn downgrade_bag_to_v1_editing(bytes: &[u8], edit: impl FnMut(&str, &mut Vec<u8>)) -> Vec<u8> {
+    rewrite_user_channels(bytes, true, |_, _| {}, edit)
+}
+
+/// Rewrite a finalized bag as a release before hash recipe 4 wrote it: each
+/// topic in `hashes` is stamped with the hash recipe before this one, its
+/// descriptor carries the given hash, and every frame of the topic carries it
+/// in bytes 0 to 8. A topic not in `hashes` is copied as it is.
+///
+/// The hashes are values the caller states (a wire capture or a hand-built
+/// stream), never computed here: the fixture must not share a function with
+/// the code that reads it. The frames' other bytes are not touched, so the
+/// rest of each frame is what the source bag held. Compose with
+/// [`downgrade_bag_to_v1`] for a recording with the 32-byte header as well.
+pub fn restamp_bag_with_earlier_hash(bytes: &[u8], hashes: &BTreeMap<String, u64>) -> Vec<u8> {
+    rewrite_user_channels(
+        bytes,
+        false,
+        |topic, d| {
+            if let Some(&hash) = hashes.get(topic) {
+                d.hash_recipe = cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE;
+                d.schema_hash = hash;
+            }
+        },
+        |topic, frame| {
+            if let Some(&hash) = hashes.get(topic) {
+                frame[..8].copy_from_slice(&hash.to_le_bytes());
+            }
+        },
+    )
+}
+
+/// The one rewrite behind the public ones: copy the bag channel by channel,
+/// letting `edit_descriptor` change each user channel's descriptor and
+/// `edit_frame` each user frame, and, with `v1`, writing the 32-byte layout.
+fn rewrite_user_channels(
     bytes: &[u8],
-    mut edit: impl FnMut(&str, &mut Vec<u8>),
+    v1: bool,
+    mut edit_descriptor: impl FnMut(&str, &mut SchemaDescriptor),
+    mut edit_frame: impl FnMut(&str, &mut Vec<u8>),
 ) -> Vec<u8> {
     let summary = mcap::Summary::read(bytes)
         .expect("a readable summary")
@@ -81,9 +122,17 @@ pub fn downgrade_bag_to_v1_editing(
             let mut user = false;
             let schema_id = match &ch.schema {
                 Some(s) if s.encoding == SCHEMA_ENCODING => {
-                    let d = SchemaDescriptor::decode(&s.data).expect("a cerulion descriptor");
+                    let mut d = SchemaDescriptor::decode(&s.data).expect("a cerulion descriptor");
                     user = !ch.topic.starts_with(RESERVED_PREFIX);
-                    w.add_schema(&s.name, &s.encoding, &v1_descriptor_bytes(&d))
+                    if user {
+                        edit_descriptor(&ch.topic, &mut d);
+                    }
+                    let encoded = if v1 && user {
+                        v1_descriptor_bytes(&d)
+                    } else {
+                        d.encode().to_vec()
+                    };
+                    w.add_schema(&s.name, &s.encoding, &encoded)
                         .expect("schema")
                 }
                 Some(s) => w.add_schema(&s.name, &s.encoding, &s.data).expect("schema"),
@@ -98,8 +147,12 @@ pub fn downgrade_bag_to_v1_editing(
             let m = m.expect("a whole message");
             let (cid, user) = new_id[&m.channel.id];
             let data: Cow<'_, [u8]> = if user {
-                let mut f = downgrade_frame(&m.data);
-                edit(&m.channel.topic, &mut f);
+                let mut f = if v1 {
+                    downgrade_frame(&m.data)
+                } else {
+                    m.data.to_vec()
+                };
+                edit_frame(&m.channel.topic, &mut f);
                 Cow::Owned(f)
             } else {
                 m.data
