@@ -635,10 +635,14 @@ impl ToolHost {
         out
     }
 
+    /// `tools/call` from MCP. An arm command or a driver e-stop runs on its own
+    /// task, so `client_cancelled` and a dropped request cancel only what has
+    /// not been dispatched yet.
     pub(crate) async fn call_mcp(
         self: &Arc<Self>,
         name: String,
         args: Option<JsonObject>,
+        client_cancelled: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> CallToolResult {
         let urgent_stop = name == ESTOP_TOOL && self.rcp.is_v2() && self.journal.has_driver();
         let arm_motion =
@@ -650,7 +654,7 @@ impl ToolHost {
             self.begin_estop();
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = arm::CancelOnDrop(cancelled.clone());
+        let _cancel_on_drop = arm::CancelOnDrop::watch(cancelled.clone(), client_cancelled);
         let host = self.clone();
         let caller = crate::caller::remote();
         let worker = async move {

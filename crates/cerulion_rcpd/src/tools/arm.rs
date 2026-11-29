@@ -9,6 +9,8 @@ use cerulion_rcp::{
 use serde::Deserialize;
 
 mod stop;
+#[cfg(test)]
+mod tests;
 
 pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
@@ -56,6 +58,32 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     })
 }
 
+/// Seconds added to the slowest joint's travel time before a silent move is unknown.
+const MOVE_SLACK_SECS: f64 = 3.0;
+
+/// The outcome deadline of a move from `observation`: the greatest absolute
+/// target distance divided by its requested speed, plus [`MOVE_SLACK_SECS`].
+fn move_deadline(
+    targets: &IndexMap<String, JointTarget>,
+    observation: &Observation,
+) -> Result<Duration, (&'static str, &'static str)> {
+    let mut travel = 0.0_f64;
+    for (name, target) in targets {
+        let measured = observation.joints.get(name).ok_or((
+            "source_stale",
+            "the driver has not observed a targeted joint",
+        ))?;
+        travel = travel.max((target.position - measured.position).abs() / target.speed);
+    }
+    Duration::try_from_secs_f64(travel + MOVE_SLACK_SECS)
+        .ok()
+        .filter(|d| Instant::now().checked_add(*d).is_some())
+        .ok_or((
+            "out_of_limits",
+            "the requested travel time cannot be represented",
+        ))
+}
+
 pub(super) fn command_frame(call_id: u64, command: Command) -> Result<String, String> {
     let mut frame = CommandFrame { call_id, command }
         .to_json()
@@ -95,6 +123,11 @@ impl Call<'_> {
             .map_err(|error| self.deny("local_only", &error.to_string()))
     }
 
+    /// Deny a command the journal answered without publishing it.
+    fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
+        self.deny(journal_class(&error), &error.to_string())
+    }
+
     fn intent(&self) -> Result<Receipt, CallToolResult> {
         self.host
             .record(self.name, &self.digest, ReceiptOutcome::Intent)
@@ -111,15 +144,10 @@ impl Call<'_> {
     fn terminal(&self, id: u64, outcome: Result<Outcome, String>) -> (CallToolResult, bool) {
         let stage = match &outcome {
             Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
-            Ok(frame) => ReceiptOutcome::Error(
-                match frame.outcome {
-                    OutcomeKind::Completed => unreachable!(),
-                    OutcomeKind::Preempted => "preempted",
-                    OutcomeKind::Rejected => "rejected",
-                    OutcomeKind::Unknown => "unknown",
-                }
-                .into(),
-            ),
+            // The receipt stage is the outcome's wire name.
+            Ok(frame) => {
+                ReceiptOutcome::Error(json!(frame.outcome).as_str().unwrap_or("unknown").into())
+            }
             Err(_) => ReceiptOutcome::Error("unknown".into()),
         };
         let receipt = self.host.record(self.name, &self.digest, stage);
@@ -248,25 +276,8 @@ impl ToolHost {
                 "the driver stop is engaged or its generation changed",
             ));
         }
-        let mut duration = 0.0_f64;
-        for (name, target) in &targets.targets {
-            let measured = observation.joints.get(name).ok_or_else(|| {
-                call.deny(
-                    "source_stale",
-                    "the driver has not observed a targeted joint",
-                )
-            })?;
-            duration = duration.max((target.position - measured.position).abs() / target.speed);
-        }
-        let timeout = Duration::try_from_secs_f64(duration + 3.0)
-            .ok()
-            .filter(|d| Instant::now().checked_add(*d).is_some())
-            .ok_or_else(|| {
-                call.deny(
-                    "out_of_limits",
-                    "the requested travel time cannot be represented",
-                )
-            })?;
+        let timeout = move_deadline(&targets.targets, &observation)
+            .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;
         let id = self.next_call_id();
         let frame = command_frame(
@@ -299,7 +310,7 @@ impl ToolHost {
                 Err("the driver did not answer before the move deadline".into())
             }
             Err(error) if published => Err(error.to_string()),
-            Err(error) => return Err(self.arm_dispatch_failure(call, error)),
+            Err(error) => return Err(call.dispatch_failure(error)),
         };
         let certain = answer
             .as_ref()
@@ -345,22 +356,38 @@ impl ToolHost {
         let answer = match dispatch.answer().await {
             Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
             Err(error) if published => Err(error.to_string()),
-            Err(error) => return Err(self.arm_dispatch_failure(call, error)),
+            Err(error) => return Err(call.dispatch_failure(error)),
         };
         Ok(call.terminal(id, answer).0)
     }
+}
 
-    fn arm_dispatch_failure(&self, call: &Call<'_>, error: JournalError) -> CallToolResult {
-        call.deny(journal_class(&error), &error.to_string())
+/// A cancelled or dropped MCP request cancels admission, but leaves a
+/// dispatched command with its outcome waiter and fail-closed deadline.
+pub(super) struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl CancelOnDrop {
+    /// rmcp keeps a handler running after `notifications/cancelled`, so the
+    /// client's cancellation is watched as well as the request's drop.
+    pub(super) fn watch(
+        cancelled: Arc<AtomicBool>,
+        client_cancelled: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        let flag = cancelled.clone();
+        let watch = tokio::spawn(async move {
+            client_cancelled.await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        Self { cancelled, watch }
     }
 }
 
-/// Dropping the MCP request cancels admission, but leaves a dispatched command
-/// with its outcome waiter and fail-closed deadline.
-pub(super) struct CancelOnDrop(pub Arc<AtomicBool>);
-
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.watch.abort();
     }
 }

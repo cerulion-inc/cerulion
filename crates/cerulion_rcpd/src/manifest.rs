@@ -407,6 +407,10 @@ impl RcpManifest {
         manifest.check_surface().map_err(invalid)?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
         let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
+        // Fail closed: without an arm Body no limit check applies to a driver command.
+        if driver.is_some() && !body.as_ref().is_some_and(BodyView::is_arm) {
+            return Err(body_error(path, "`driver` requires an arm Body"));
+        }
         if body.is_some()
             && manifest
                 .tools

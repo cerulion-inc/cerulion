@@ -706,7 +706,11 @@ files or directories within the workspace; symbolic links are ineligible.
 Under RCP 2, `driver` replaces `journal`; the manifest cannot set both.
 `command_topic`, `outcome_topic` and `observation_topic` are distinct,
 absolute `std_msgs/String` topics. The experimental `cameras` map reserves
-absolute image topics by name. RCP 1 rejects `driver`.
+absolute image topics by name. Camera names use the characters of tool
+names. No driver or camera topic may repeat another one, a `state` topic or
+an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
+(a card with `embodiment: arm`): without one the daemon refuses to start,
+because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
 An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
 reads the newest driver observation as JSON, even while stopped, or returns
@@ -725,14 +729,17 @@ A move writes an intent receipt before publishing. Its deadline is the
 greatest absolute target distance divided by its requested speed, plus three
 seconds. If the driver does not answer, the result is `unknown` with
 `may_have_executed: true`, and the daemon engages the e-stop. After dispatch,
-the deadline and receipt still apply if the MCP client cancels its request.
+the deadline and receipt still apply if the MCP client cancels its request;
+a move cancelled before dispatch is not published.
 An answered command returns `operation_id`, `outcome`, optional `reason`,
 `observation_seq`, optional `joints`, `stop` and a terminal `receipt`.
 
 `hold` and `estop` can reach the driver while a move waits for an outcome.
-`hold` is refused while latched. Both urgent commands write their intent
-receipt after dispatch. An acknowledged stop's `motion` can be `stopping`;
-read `state` to see how the joints settle.
+`hold` is refused while latched. Because both only reduce motion, they
+publish first and write their intent receipt right after. A receipt that
+cannot be written is logged as an error, and the published command stands.
+An acknowledged stop's `motion` can be `stopping`; read `state` to see how
+the joints settle.
 
 Under RCP 2 all four commands carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
