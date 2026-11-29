@@ -21,7 +21,6 @@ use cerulion_rcpd::server::RcpServer;
 use cerulion_rcpd::tools::{ensure_latch_file, ReceiptLock, ToolHost};
 use cerulion_rcpd::{Rcp, RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
 use clap::Parser;
-use rmcp::ServiceExt;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -459,16 +458,8 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
 
 async fn serve_stdio(server: RcpServer) -> Result<(), RcpdError> {
     tracing::info!("serving MCP on stdio");
-    let session = server
-        .serve(rmcp::transport::stdio())
-        .await
-        .map_err(|e| RcpdError::Session {
-            reason: e.to_string(),
-        })?;
-    session.waiting().await.map_err(|e| RcpdError::Session {
-        reason: e.to_string(),
-    })?;
-    Ok(())
+    // The daemon exits when this session ends, so it fails closed first.
+    server.serve_session(rmcp::transport::stdio()).await
 }
 
 async fn serve_http(
