@@ -118,6 +118,7 @@ impl Drop for EnvGuard {
 /// `{topic}/event`). Holding the node/services/ports alive keeps the
 /// topic discoverable by `topic list` for the whole test.
 struct RawTopicWriter {
+    topic: String,
     // Order-independent liveness holders; the publisher is the port we send on.
     _node: iceoryx2::node::Node<RawService>,
     _data_service:
@@ -177,6 +178,7 @@ impl RawTopicWriter {
         };
 
         Self {
+            topic: topic.to_string(),
             _node: node,
             _data_service: data_service,
             publisher,
@@ -185,10 +187,11 @@ impl RawTopicWriter {
         }
     }
 
-    /// Publish one wire frame into `{topic}/data`. Rings the `SentSample`
-    /// event ONLY if this writer was built notifying — the adversarial
-    /// fixture never notifies, forcing the observer's timeout-drain path.
-    fn publish(&self, frame: &[u8]) {
+    /// Publish one wire frame into `{topic}/data` and return how many
+    /// subscribers the send reached. Rings the `SentSample` event ONLY if this
+    /// writer was built notifying; the adversarial fixture never notifies,
+    /// forcing the observer's timeout-drain path.
+    fn publish(&self, frame: &[u8]) -> usize {
         let mut sample = self
             .publisher
             .loan_slice_uninit(frame.len())
@@ -199,13 +202,58 @@ impl RawTopicWriter {
         }
         // SAFETY: bytes [0, frame.len()) were all initialized above.
         let sample = unsafe { sample.assume_init() };
-        sample.send().expect("raw publisher send");
+        let reached = sample.send().expect("raw publisher send");
 
         if let Some(notifier) = &self.notifier {
             notifier
                 .notify_with_custom_event_id(PubSubEvent::SentSample.into())
                 .expect("raw notify SentSample");
         }
+        reached
+    }
+
+    /// [`Self::publish`] for a frame the observer under test must take: a send
+    /// that reaches nobody fails the test at the send, naming the topic,
+    /// instead of leaving the test to wait out its deadline. Call it only after
+    /// [`Self::await_connected`] returned `true`; the count of recipients proves
+    /// delivery to that observer while it is the only subscriber on the topic.
+    fn publish_to_reader(&self, frame: &[u8]) {
+        let reached = self.publish(frame);
+        assert!(
+            reached >= 1,
+            "a send reached no subscriber on {} although one was connected",
+            self.topic
+        );
+    }
+
+    /// Wait until this writer's publisher is connected to at least `n`
+    /// subscribers, then return `true`: the count a send goes by, which a send
+    /// from this publisher reaches. iceoryx2's topic-wide count is not that
+    /// count. A subscriber claims its slot in the service first and the
+    /// publisher can send to it a moment later, so a frame sent right after the
+    /// topic-wide count turns nonzero can reach nobody, and nothing sends it
+    /// again. Reading the publisher's own count runs the connection update a
+    /// send runs, so the next send reaches the subscriber counted. Returns
+    /// `false`, without sleeping or retrying a send, when `abort()` turns true
+    /// or `deadline` passes first.
+    fn await_connected(
+        &self,
+        n: usize,
+        deadline: std::time::Instant,
+        abort: impl Fn() -> bool,
+    ) -> bool {
+        while self
+            .publisher
+            .number_of_connected_subscribers()
+            .expect("raw publisher connection update")
+            < n
+        {
+            if abort() || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
     }
 }
 
@@ -1087,7 +1135,6 @@ fn echo_under_a_progress_free_event_flood_shows_no_phantom_frames_but_still_show
 #[serial]
 fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
-    use iceoryx2::service::port_factory::PortFactory as _;
     struct StopOnFrame {
         output: Vec<u8>,
         running: Arc<AtomicBool>,
@@ -1139,24 +1186,19 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
             (result, String::from_utf8(output.output).unwrap())
         })
     };
-    // Synchronize against the real SHM port count rather than a timer guess.
+    // Synchronize against the count a send goes by, not a timer guess and not
+    // the topic-wide count, which turns nonzero before the writer can send to
+    // the observer. An observer that ends first returns its own result below.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while writer
-        ._data_service
-        .dynamic_config()
-        .number_of_subscribers()
-        == 0
-        && !handle.is_finished()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::yield_now();
-    }
+    let connected = writer.await_connected(1, deadline, || handle.is_finished());
     let mut frame = vec![0u8; WireHeader::SIZE + 4];
     let mut header = WireHeader::new(0x0123_4567_89AB_CDEF, 7, 2_000);
     header.total_size = frame.len() as u32;
     header.write_to_buf(&mut frame[..WireHeader::SIZE]);
     frame[WireHeader::SIZE..].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    writer.publish(&frame);
+    if connected {
+        writer.publish_to_reader(&frame);
+    }
     // Stop synchronously at the output boundary after a frame arrives. A bounded
     // watchdog makes a missed frame fail without leaving an observer thread alive.
     while !handle.is_finished() && std::time::Instant::now() < deadline {
@@ -1165,6 +1207,7 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     running.store(false, Ordering::Relaxed);
     let (result, output) = handle.join().unwrap();
     result.unwrap();
+    assert!(connected, "no subscriber connected to {topic}: {output}");
     assert!(output.contains("0x0123456789abcdef"), "{output}");
     assert!(output.contains("seq=7"), "{output}");
     assert!(output.contains("payload: 11 22 33 44"), "{output}");
@@ -1330,7 +1373,6 @@ fn observe_source_replacement(
 ) {
     use cerulion_cli_engine::topic_cmd::topic_echo_with_scope;
     use cerulion_core::wire::MaxSliceLen;
-    use iceoryx2::service::port_factory::PortFactory as _;
     struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
     impl std::io::Write for Frames {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1357,17 +1399,9 @@ fn observe_source_replacement(
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while writer
-        ._data_service
-        .dynamic_config()
-        .number_of_subscribers()
-        == 0
-        && !handle.is_finished()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::yield_now();
+    if writer.await_connected(1, deadline, || handle.is_finished()) {
+        writer.publish_to_reader(&build_string_frame(0, 1_000, "local-before"));
     }
-    writer.publish(&build_string_frame(0, 1_000, "local-before"));
     let mut output = String::new();
     while !output.contains("local-before") && std::time::Instant::now() < deadline {
         if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
