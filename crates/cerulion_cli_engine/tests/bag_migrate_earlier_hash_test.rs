@@ -559,6 +559,106 @@ fn a_frame_that_does_not_carry_the_recorded_hash_refuses_the_migration() {
     );
 }
 
+/// The same refusal on a channel whose hash did NOT change (`Pose` is the same
+/// hash under both recipes): its frames are checked too, so a stray frame is
+/// never copied into the migrated bag.
+#[test]
+fn a_stray_frame_on_a_channel_that_kept_its_hash_refuses_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let stray: u64 = 0xfeed_face_cafe_beef;
+    let input = earlier_bag_editing(
+        dir.path(),
+        &[&KEPT, &POSE_STAMPED],
+        None,
+        &[],
+        false,
+        |topic, f| {
+            if topic == KEPT.topic && WireHeader::read_from_buf(f).map(|h| h.sequence) == Some(8) {
+                f[..8].copy_from_slice(&stray.to_le_bytes());
+            }
+        },
+    );
+    let err = refusal(&input, dir.path());
+    assert!(
+        err.contains("1 frame(s) on a channel recorded with hash recipe 3")
+            && err.contains("do not carry the hash their channel recorded"),
+        "{err}"
+    );
+}
+
+/// `acme/Goal { geometry_msgs/PoseStamped target }` as the workspace defines
+/// it, hashed from literals: the earlier recipe names the nested type only, the
+/// current one folds its hash (a wire capture). Every nested type is a built-in,
+/// so the mapping is exact without any text in the recording.
+fn goal_hash(nested: Option<u64>) -> u64 {
+    let mut b = Vec::new();
+    prefixed(&mut b, "acme/Goal");
+    b.extend_from_slice(&0u64.to_le_bytes());
+    prefixed(&mut b, "target");
+    prefixed(&mut b, "geometry_msgs/PoseStamped");
+    if let Some(h) = nested {
+        b.extend_from_slice(&h.to_le_bytes());
+    }
+    fnv1a_hash(&b)
+}
+
+/// A custom type that only the workspace `schemas/` folder defines is migrated
+/// when the options carry that folder, and refused as unmatched when they do
+/// not: the lookup is what finds its current hash.
+#[test]
+fn a_custom_type_only_the_workspace_defines_needs_the_schemas_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("goal.yaml"),
+        "schemas:\n  acme/Goal:\n    fields:\n      geometry_msgs/PoseStamped target:\n",
+    )
+    .unwrap();
+    assert_ne!(goal_hash(None), goal_hash(Some(POSE_STAMPED_CURRENT)));
+    let goal = Chan {
+        topic: "/goal",
+        name: "acme/Goal",
+        current: goal_hash(Some(POSE_STAMPED_CURRENT)),
+        recorded: goal_hash(None),
+    };
+    let input = earlier_bag(dir.path(), &[&goal], None, &[], false);
+    let migrate_in = |schemas_dir: Option<PathBuf>, out: &Path| {
+        let mut confirm = |_: &str| -> CliResult<bool> { unreachable!("--yes") };
+        bag_migrate(
+            &input,
+            &MigrateOptions {
+                out: Some(out.to_path_buf()),
+                assume_yes: true,
+                schemas_dir,
+                ..Default::default()
+            },
+            MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
+            false,
+            &mut confirm,
+        )
+        .map(|r| r.outcome)
+    };
+
+    let refused = dir.path().join("refused.mcap");
+    let err = migrate_in(None, &refused).unwrap_err().to_string();
+    assert!(err.contains("'/goal'"), "{err}");
+    assert!(!refused.exists(), "a refused migration writes no output");
+
+    let out = dir.path().join("migrated.mcap");
+    assert_eq!(
+        migrate_in(Some(ws.path().to_path_buf()), &out).unwrap(),
+        MigrateOutcome::Written
+    );
+    assert_eq!(
+        descriptors(&out),
+        BTreeMap::from([(
+            "/goal".to_string(),
+            (4, goal_hash(Some(POSE_STAMPED_CURRENT)))
+        )])
+    );
+    assert_eq!(frames_of(&out), oracle(&[&goal]));
+}
+
 const MIGRATION_RECORD_STUB: &[u8] = br#"{"version":1,"tool":"cerulion bag migrate","migrated_at_ns":1700000000000000000,"source_bag_file_name":"original.mcap","source_bag_size_bytes":4096,"source_bag_sha256":"aa","stripped":[]}"#;
 
 fn clean_graph_yaml() -> &'static [u8] {

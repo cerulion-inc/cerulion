@@ -294,6 +294,40 @@ fn a_frame_that_does_not_carry_the_recorded_hash_passes_through_and_is_counted()
     assert_eq!(r.hash_remap_miss_count(), 4);
 }
 
+/// A channel whose hash the table keeps is served as recorded, and a frame on
+/// it that carries another hash is counted like any other miss.
+#[test]
+fn a_stray_frame_on_a_kept_hash_channel_is_counted_and_the_others_are_served_as_recorded() {
+    let stray = frame(0x0BAD_0BAD_0BAD_0BAD, 2);
+    let spec = || Spec {
+        topic: "/pose_fixed",
+        schema: "geometry_msgs/Pose",
+        recipe: 3,
+        hash: POSE,
+        frames: vec![frame(POSE, 1), stray.clone(), frame(POSE, 3)],
+    };
+    let want: Vec<(String, Vec<u8>)> = [frame(POSE, 1), stray.clone(), frame(POSE, 3)]
+        .into_iter()
+        .map(|f| ("/pose_fixed".to_string(), f))
+        .collect();
+
+    let r = BagReader::from_bytes(bag(&[spec()]));
+    r.install_hash_remap(table()).unwrap();
+    assert_eq!(walked(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 1, "the arena counts it once");
+    assert_eq!(streamed(&r), want);
+    assert_eq!(
+        r.hash_remap_miss_count(),
+        2,
+        "and each stream counts it again"
+    );
+
+    // Without the table nothing is checked.
+    let plain = BagReader::from_bytes(bag(&[spec()]));
+    assert_eq!(walked(&plain), want);
+    assert_eq!(plain.hash_remap_miss_count(), 0);
+}
+
 #[test]
 fn a_run_of_misses_closes_when_a_frame_is_rewritten_and_every_miss_is_counted() {
     let bad = |seq| frame(0x0BAD_0BAD_0BAD_0BAD, seq);

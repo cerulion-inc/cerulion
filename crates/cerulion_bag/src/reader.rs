@@ -536,9 +536,11 @@ fn unsupported(topic: &str, version: u16) -> BagError {
     }
 }
 
-/// The `(recorded, current)` hash a channel's frames are rewritten between, if
-/// `remap` holds a different current hash for a user channel recorded with the
-/// earlier schema hash recipe.
+/// The `(recorded, current)` hash a channel's frames are checked and rewritten
+/// between, if `remap` holds a current hash for a user channel recorded with
+/// the earlier schema hash recipe. A type that kept its hash has
+/// `recorded == current`: its frames are still checked, so a frame carrying
+/// another hash is counted rather than served as if it were the channel's.
 fn remap_of(
     remap: Option<&HashRemap>,
     topic: &str,
@@ -548,9 +550,7 @@ fn remap_of(
     if topic.starts_with(RESERVED_PREFIX) || d.hash_recipe != PREVIOUS_HASH_RECIPE {
         return None;
     }
-    remap?
-        .changed(d.schema_hash)
-        .map(|cur| (d.schema_hash, cur))
+    remap?.get(d.schema_hash).map(|cur| (d.schema_hash, cur))
 }
 
 /// The source of [`BagReader::reader_id`]: a plain counter, so two live readers
@@ -1119,8 +1119,9 @@ impl BagReader {
     /// the first 8 bytes of each frame are rewritten, on both the frame walks
     /// ([`user_frames`](Self::user_frames), [`frame`](Self::frame)) and the
     /// message streams ([`messages`](Self::messages)). A channel the table
-    /// holds no different hash for, a channel recorded with the current
-    /// recipe and every reserved channel are served as recorded. A frame that
+    /// holds no hash for, a channel recorded with the current recipe and every
+    /// reserved channel are served as recorded. A channel whose hash the table
+    /// keeps is served as recorded too, but each of its frames is checked. A frame that
     /// does not carry its channel's recorded hash is served as recorded and
     /// counted ([`hash_remap_miss_count`](Self::hash_remap_miss_count)).
     ///
