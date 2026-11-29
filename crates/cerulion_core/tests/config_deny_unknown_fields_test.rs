@@ -746,6 +746,12 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         "the mapping half of the same partial view — extra keys are ignored by design, while a mapping missing `cerulion_topic`/`ros_type` still fails the parse",
     ),
     (
+        "cerulion_cli_engine/src/rcp_sim_cmd.rs",
+        "ManifestGraph",
+        Classification::ExemptWithReason,
+        "a deliberately PARTIAL view of `rcp.yaml`: the workspace launcher reads only `graph:` and leaves every other key to `cerulion-rcpd`'s strict `RcpManifest` (`deny_unknown_fields`). Denying here would refuse every real `rcp.yaml` carrying `robot`, `body`, `driver`, `journal`, `limits`, `state`, `tools` or `eyes`",
+    ),
+    (
         "cerulion_cli_engine/src/ros2_migrate.rs",
         "CompileCommandEntry",
         Classification::ExemptWithReason,

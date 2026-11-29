@@ -40,7 +40,7 @@ Parsing, dispatch and exit codes only. Read `crates/cerulion_cli_engine/AGENTS.m
     `mp_auto_partition`: those two + `..._trigger_block_cdylib`
   - `replay_cli_test`: `period`, `data_trigger`, `period_{perturbed,panic}`, `test_node_nondeterministic_cdylib`.
     `graph_start_order_e2e`: `test_node_start_order_{prod,cons}_cdylib`.
-  - `signal_matrix`: `period` only. `rcp_sim_workspace_e2e_test`: `period` only. `credit_death`: + `..._trigger_block_cdylib`.
+  - `signal_matrix`: `period` only. `rcp_sim_workspace_e2e_test`: `period` + `cerulion_rcpd`. `credit_death`: + `..._trigger_block_cdylib`.
     `mp_split_pair`: `period` + `period_input`. `mp_consumer_first_spawn`: those two + `data_trigger`.
     `graph_params_e2e`: `period` + `param`. `graph_launch_args*`: `param` + `data_trigger`.
 

@@ -8,16 +8,43 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::connect_cmd::{
     exit_code_of, forward_shutdown_to_child, resolve_sibling_bin_for_exe, ChildName, SiblingBin,
 };
 use crate::error::{CliError, CliResult};
 use crate::rcp_cmd::{Rcp, RCP_ENV};
+#[cfg(unix)]
+use crate::run_dir::{
+    run_dir_root, run_manifest_state_ring_consumer, StateRingConsumerReport, RUN_MANIFEST_FILE,
+};
 
 const WORKSPACE_REQUIRES_RCP_V2: &str = "`cerulion rcp --sim --workspace` requires CERULION_RCP=2";
 const RCP_V2_REQUIRES_WORKSPACE: &str = "`cerulion rcp --sim` under CERULION_RCP=2 requires --workspace <dir> (or set CERULION_RCP=1 for the RCP 1 harness)";
+const GRAPH_READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Headroom above `graph run`'s inner teardown budgets so the outer launcher
+/// does not kill a graph finishing at the edge of its own deadlines.
+const GRAPH_SHUTDOWN_HEADROOM: Duration = Duration::from_secs(5);
+/// Graceful shutdown budget for the workspace graph child, derived from
+/// `graph_cmd::DRAIN_DEADLINE`, `graph_cmd::RECORDING_FINALIZE_DEADLINE`,
+/// `ipc_cleanup::EXIT_HYGIENE_BUDGET`, and [`GRAPH_SHUTDOWN_HEADROOM`].
+#[cfg(unix)]
+const GRAPH_SHUTDOWN_GRACE: Duration = crate::graph_cmd::DRAIN_DEADLINE
+    .saturating_add(crate::graph_cmd::RECORDING_FINALIZE_DEADLINE)
+    .saturating_add(crate::ipc_cleanup::EXIT_HYGIENE_BUDGET)
+    .saturating_add(GRAPH_SHUTDOWN_HEADROOM);
+#[cfg(not(unix))]
+const GRAPH_SHUTDOWN_GRACE: Duration = crate::graph_cmd::DRAIN_DEADLINE
+    .saturating_add(crate::ipc_cleanup::EXIT_HYGIENE_BUDGET)
+    .saturating_add(GRAPH_SHUTDOWN_HEADROOM);
+#[cfg(unix)]
+const _: () = assert!(
+    GRAPH_SHUTDOWN_GRACE.as_secs()
+        > crate::graph_cmd::DRAIN_DEADLINE.as_secs()
+            + crate::graph_cmd::RECORDING_FINALIZE_DEADLINE.as_secs()
+            + crate::ipc_cleanup::EXIT_HYGIENE_BUDGET.as_secs()
+);
 
 /// Sibling-binary descriptor for `cerulion-rcpd`.
 pub(crate) const RCPD_BIN: SiblingBin = SiblingBin {
@@ -60,6 +87,7 @@ struct ChildSpec {
 /// Two-child launch plan for `cerulion rcp --sim --workspace`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SimWorkspacePlan {
+    graph_name: String,
     graph: ChildSpec,
     rcpd: ChildSpec,
 }
@@ -88,7 +116,7 @@ fn build_sim_workspace_plan(
         ))
     })?;
     let raw = doc.graph.strip_prefix("./").unwrap_or(&doc.graph);
-    let graph = Path::new(raw)
+    let graph_name = Path::new(raw)
         .strip_prefix("graphs")
         .ok()
         .filter(|p| p.components().count() == 1 && p.extension() == Some(OsStr::new("yaml")))
@@ -100,7 +128,13 @@ fn build_sim_workspace_plan(
                 "`graph:` '{g}' in '{m}' must name graphs/<name>.yaml"
             ))
         })?;
-    let mut rcpd_argv = vec![OsString::from("--manifest"), mf.into_os_string()];
+    // Both children run with `cwd = ws`; keep `--manifest` resolvable from `ws` even for relative inputs.
+    let manifest_arg = if ws.is_absolute() {
+        mf
+    } else {
+        PathBuf::from("rcp.yaml")
+    };
+    let mut rcpd_argv = vec![OsString::from("--manifest"), manifest_arg.into_os_string()];
     if let Some(addr) = http {
         // `--http=ADDR` binds ADDR so rcpd validates it and never parses '-' as another flag.
         rcpd_argv.push(format!("--http={addr}").into());
@@ -108,7 +142,7 @@ fn build_sim_workspace_plan(
     let env = [(RCP_ENV, "2")];
     let graph = ChildSpec {
         program: cerulion_bin.into(),
-        argv: ["graph", "run", graph, "--record"]
+        argv: ["graph", "run", graph_name, "--local", "--record"]
             .map(OsString::from)
             .into(),
         cwd: Some(ws.into()),
@@ -118,11 +152,30 @@ fn build_sim_workspace_plan(
     let rcpd = ChildSpec {
         program: rcpd_bin.into(),
         argv: rcpd_argv,
-        cwd: None,
+        cwd: Some(ws.into()),
         env,
         graph_stdio: false,
     };
-    Ok(SimWorkspacePlan { graph, rcpd })
+    Ok(SimWorkspacePlan {
+        graph_name: graph_name.to_string(),
+        graph,
+        rcpd,
+    })
+}
+
+/// Anchor a relative path (including a bare filename) against `base` without
+/// resolving symlinks or searching `PATH`. PURE.
+fn anchor_to_dir(path: &Path, base: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let mut out = base.to_path_buf();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp);
+        }
+    }
+    out
 }
 
 /// Read `<workspace>/rcp.yaml`, resolve `cerulion-rcpd`, and build the plan.
@@ -137,9 +190,11 @@ pub fn prepare_sim_workspace(workspace: &Path, http: Option<&str>) -> CliResult<
         };
         CliError::Validation(msg)
     })?;
-    let bin = std::env::current_exe()?;
-    let rcpd = resolve_sibling_bin_for_exe(&RCPD_BIN, &bin)?;
-    build_sim_workspace_plan(workspace, &yaml, http, &bin, &rcpd)
+    let caller_cwd = std::env::current_dir()?;
+    let abs_ws = anchor_to_dir(workspace, &caller_cwd);
+    let bin = anchor_to_dir(&std::env::current_exe()?, &caller_cwd);
+    let rcpd = anchor_to_dir(&resolve_sibling_bin_for_exe(&RCPD_BIN, &bin)?, &caller_cwd);
+    build_sim_workspace_plan(&abs_ws, &yaml, http, &bin, &rcpd)
 }
 
 struct OwnedChild {
@@ -251,13 +306,148 @@ fn format_exit_status(status: ExitStatus) -> String {
     String::from("unknown status")
 }
 
-/// Spawn the graph child (in its own process group), then `cerulion-rcpd`, and supervise both.
+fn graph_exited_before_rcpd(status: ExitStatus) -> CliError {
+    let st = format_exit_status(status);
+    CliError::Validation(format!(
+        "workspace graph exited before cerulion-rcpd ({st}); stopped cerulion-rcpd"
+    ))
+}
+
+fn check_graph_shutdown(status: Option<ExitStatus>) -> CliResult<()> {
+    match status {
+        Some(s) if s.success() => Ok(()),
+        Some(s) => {
+            let st = format_exit_status(s);
+            Err(CliError::Validation(format!(
+                "workspace graph did not shut down cleanly after cerulion-rcpd exited ({st})"
+            )))
+        }
+        None => Err(CliError::Validation(
+            "workspace graph did not report an exit status during shutdown".into(),
+        )),
+    }
+}
+
+fn format_wait_duration(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+/// Whether `run_json` belongs to `graph_name` running as `expected_pid` and carries
+/// the post-bring-up `state_ring_consumer` rewrite written once topics, workers, and
+/// recording are up. PURE.
+#[cfg(unix)]
+fn is_run_manifest_ready(run_json: &[u8], expected_pid: u32, expected_graph: &str) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(run_json) else {
+        return false;
+    };
+    doc.get("supervisor_pid")
+        .and_then(serde_json::Value::as_u64)
+        == Some(u64::from(expected_pid))
+        && doc.get("graph_name").and_then(serde_json::Value::as_str) == Some(expected_graph)
+        && run_manifest_state_ring_consumer(run_json) != StateRingConsumerReport::Absent
+}
+
+/// Scan direct child run directories under `runs_root` for a ready `run.json` matching
+/// `expected_pid` and `expected_graph`. Missing directories or transient read errors
+/// return `false` so polling keeps waiting until the graph finishes bring-up.
+#[cfg(unix)]
+fn has_ready_run_manifest(runs_root: &Path, expected_pid: u32, expected_graph: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(runs_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path().join(RUN_MANIFEST_FILE);
+        if let Ok(bytes) = std::fs::read(&path) {
+            if is_run_manifest_ready(&bytes, expected_pid, expected_graph) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+enum GraphReadyWait {
+    Ready,
+    Interrupted,
+}
+
+#[cfg(unix)]
+fn wait_for_graph_ready(
+    graph: &mut OwnedChild,
+    graph_name: &str,
+    runs_root: &Path,
+    running: &AtomicBool,
+    timeout: Duration,
+) -> CliResult<GraphReadyWait> {
+    let gpid = graph.child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !running.load(Ordering::SeqCst) {
+            return Ok(GraphReadyWait::Interrupted);
+        }
+        if has_ready_run_manifest(runs_root, gpid, graph_name) {
+            return Ok(GraphReadyWait::Ready);
+        }
+        if let Some(gs) = graph.try_wait(running)? {
+            if !running.load(Ordering::SeqCst) {
+                return Ok(GraphReadyWait::Interrupted);
+            }
+            return Err(graph_exited_before_rcpd(gs));
+        }
+        if Instant::now() >= deadline {
+            let waited = format_wait_duration(timeout);
+            return Err(CliError::Validation(format!(
+                "workspace graph did not become ready within {waited}; stopped workspace graph"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_graph_ready(
+    graph: &mut OwnedChild,
+    _graph_name: &str,
+    _runs_root: &Path,
+    running: &AtomicBool,
+    _timeout: Duration,
+) -> CliResult<GraphReadyWait> {
+    if !running.load(Ordering::SeqCst) {
+        return Ok(GraphReadyWait::Interrupted);
+    }
+    if let Some(gs) = graph.try_wait(running)? {
+        if !running.load(Ordering::SeqCst) {
+            return Ok(GraphReadyWait::Interrupted);
+        }
+        return Err(graph_exited_before_rcpd(gs));
+    }
+    Ok(GraphReadyWait::Ready)
+}
+
+/// Spawn the graph child (in its own process group), wait until it is ready, then
+/// spawn `cerulion-rcpd` and supervise both.
 pub fn supervise_sim_workspace(
     plan: &SimWorkspacePlan,
     running: Arc<AtomicBool>,
 ) -> CliResult<i32> {
-    let (g, r) = (Duration::from_secs(10), Duration::from_secs(5));
-    supervise(plan, running, g, r, |_| {})
+    #[cfg(unix)]
+    let runs_root = run_dir_root()?;
+    #[cfg(not(unix))]
+    let runs_root = PathBuf::new();
+    let r_grace = Duration::from_secs(5);
+    supervise(
+        plan,
+        running,
+        &runs_root,
+        GRAPH_READY_TIMEOUT,
+        GRAPH_SHUTDOWN_GRACE,
+        r_grace,
+        |_| {},
+    )
 }
 
 fn child_lbl(name: &'static str, hint: &'static str, shutdown_grace: Duration) -> ChildName {
@@ -271,6 +461,8 @@ fn child_lbl(name: &'static str, hint: &'static str, shutdown_grace: Duration) -
 fn supervise(
     plan: &SimWorkspacePlan,
     running: Arc<AtomicBool>,
+    runs_root: &Path,
+    ready_timeout: Duration,
     g_grace: Duration,
     r_grace: Duration,
     after_graph_spawn: impl FnOnce(u32),
@@ -289,9 +481,22 @@ fn supervise(
         "started simulated workspace graph"
     );
     after_graph_spawn(gpid);
-    if !running.load(Ordering::SeqCst) {
-        graph.stop_gracefully();
-        return Ok(130);
+    match wait_for_graph_ready(
+        &mut graph,
+        &plan.graph_name,
+        runs_root,
+        &running,
+        ready_timeout,
+    ) {
+        Ok(GraphReadyWait::Ready) => {}
+        Ok(GraphReadyWait::Interrupted) => {
+            graph.stop_gracefully();
+            return Ok(130);
+        }
+        Err(e) => {
+            graph.stop_gracefully();
+            return Err(e);
+        }
     }
     let mut rcpd = match OwnedChild::spawn(&plan.rcpd, r_lbl, false) {
         Ok(c) => c,
@@ -309,25 +514,38 @@ fn supervise(
     );
     let res = (|| loop {
         if let Some(s) = rcpd.try_wait(&running)? {
-            graph.stop_gracefully();
-            return Ok(exit_code_of(s));
+            let rcode = exit_code_of(s);
+            let gs = graph.stop_gracefully();
+            if rcode == 0 {
+                check_graph_shutdown(gs)?;
+            }
+            return Ok(rcode);
         }
         if !running.load(Ordering::SeqCst) {
             let rs = rcpd.stop_gracefully();
-            graph.stop_gracefully();
-            return Ok(rs.map(exit_code_of).unwrap_or(1));
+            let gs = graph.stop_gracefully();
+            let rcode = rs.map(exit_code_of).unwrap_or(1);
+            if rcode == 0 {
+                check_graph_shutdown(gs)?;
+            }
+            return Ok(rcode);
         }
         if let Some(gs) = graph.try_wait(&running)? {
             if let Ok(Some(rs)) = rcpd.try_wait(&running) {
-                return Ok(exit_code_of(rs));
+                let rcode = exit_code_of(rs);
+                if rcode == 0 {
+                    check_graph_shutdown(Some(gs))?;
+                }
+                return Ok(rcode);
             }
             if !running.load(Ordering::SeqCst) {
-                return Ok(rcpd.stop_gracefully().map(exit_code_of).unwrap_or(1));
+                let rcode = rcpd.stop_gracefully().map(exit_code_of).unwrap_or(1);
+                if rcode == 0 {
+                    check_graph_shutdown(Some(gs))?;
+                }
+                return Ok(rcode);
             }
-            let st = format_exit_status(gs);
-            return Err(CliError::Validation(format!(
-                "workspace graph exited before cerulion-rcpd ({st}); stopped cerulion-rcpd"
-            )));
+            return Err(graph_exited_before_rcpd(gs));
         }
         std::thread::sleep(Duration::from_millis(25));
     })();
@@ -349,33 +567,41 @@ mod tests {
 
     #[test]
     fn dispatch_plan_and_prepare_oracles() {
-        let ws = Path::new("ws");
+        let rel_ws = Path::new("ws");
+        let abs_ws = Path::new("/w/ws");
         let (bin, rcpd) = (Path::new("/b/cerulion"), Path::new("/b/rcpd"));
         let ok_d = |r, w| decide_sim_dispatch(r, w).unwrap();
         let err_d = |r, w| decide_sim_dispatch(r, w).unwrap_err().to_string();
         assert_eq!(ok_d(Rcp::V1, None), SimDispatch::HarnessV1);
-        assert_eq!(ok_d(Rcp::V2, Some(ws)), SimDispatch::WorkspaceV2(ws.into()));
-        assert_eq!(err_d(Rcp::V1, Some(ws)), WORKSPACE_REQUIRES_RCP_V2);
+        assert_eq!(
+            ok_d(Rcp::V2, Some(rel_ws)),
+            SimDispatch::WorkspaceV2(rel_ws.into())
+        );
+        assert_eq!(err_d(Rcp::V1, Some(rel_ws)), WORKSPACE_REQUIRES_RCP_V2);
         assert_eq!(err_d(Rcp::V2, None), RCP_V2_REQUIRES_WORKSPACE);
 
         let y = "robot: sim\ngraph: ./graphs/sim.yaml\nunknown_future: 1\n";
-        let plan = |yaml, http| build_sim_workspace_plan(ws, yaml, http, bin, rcpd);
-        for (http, extra) in [
-            (None, None),
-            (Some("127.0.0.1:8765"), Some("--http=127.0.0.1:8765")),
-        ] {
-            let p = plan(y, http).unwrap();
-            let mut argv = os(&["--manifest", "ws/rcp.yaml"]);
-            if let Some(f) = extra {
-                argv.push(f.into());
+        for (ws, want_mf) in [(rel_ws, "rcp.yaml"), (abs_ws, "/w/ws/rcp.yaml")] {
+            let plan = |yaml, http| build_sim_workspace_plan(ws, yaml, http, bin, rcpd);
+            for (http, extra) in [
+                (None, None),
+                (Some("127.0.0.1:8765"), Some("--http=127.0.0.1:8765")),
+            ] {
+                let p = plan(y, http).unwrap();
+                let mut argv = os(&["--manifest", want_mf]);
+                if let Some(f) = extra {
+                    argv.push(f.into());
+                }
+                let (g, r) = (&p.graph, &p.rcpd);
+                assert_eq!(p.graph_name, "sim");
+                assert_eq!(g.argv, os(&["graph", "run", "sim", "--local", "--record"]));
+                assert!(g.program == bin && g.cwd.as_deref() == Some(ws));
+                assert!(g.env == [(RCP_ENV, "2")] && g.graph_stdio && !r.graph_stdio);
+                assert!(r.program == rcpd && r.argv == argv && r.cwd.as_deref() == Some(ws));
+                assert!(r.env == [(RCP_ENV, "2")] && plan(y, http).unwrap() == p);
             }
-            let (g, r) = (&p.graph, &p.rcpd);
-            assert_eq!(g.argv, os(&["graph", "run", "sim", "--record"]));
-            assert!(g.program == bin && g.cwd.as_deref() == Some(ws));
-            assert!(g.env == [(RCP_ENV, "2")] && g.graph_stdio && !r.graph_stdio);
-            assert!(r.program == rcpd && r.argv == argv && r.cwd.is_none());
-            assert!(r.env == [(RCP_ENV, "2")] && plan(y, http).unwrap() == p);
         }
+        let plan = |yaml, http| build_sim_workspace_plan(rel_ws, yaml, http, bin, rcpd);
         let bads = [
             "",
             "robot: s\n",
@@ -397,6 +623,51 @@ mod tests {
             d.join("rcp.yaml").display()
         );
         assert_eq!(e, want);
+
+        assert_eq!(format_wait_duration(Duration::from_secs(60)), "60s");
+        assert_eq!(format_wait_duration(Duration::from_millis(250)), "250ms");
+
+        let base = Path::new("/caller/dir");
+        assert_eq!(
+            anchor_to_dir(Path::new("/abs/rcpd"), base),
+            PathBuf::from("/abs/rcpd")
+        );
+        assert_eq!(
+            anchor_to_dir(Path::new("cerulion-rcpd"), base),
+            PathBuf::from("/caller/dir/cerulion-rcpd")
+        );
+        assert_eq!(
+            anchor_to_dir(Path::new("./sub/cerulion-rcpd"), base),
+            PathBuf::from("/caller/dir/sub/cerulion-rcpd")
+        );
+        assert_eq!(
+            anchor_to_dir(Path::new("../ws"), base),
+            PathBuf::from("/caller/dir/../ws")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_manifest_readiness_oracle() {
+        let ready = br#"{"supervisor_pid":42,"graph_name":"sim","state_ring_consumer":"standing"}"#;
+        let ready_none =
+            br#"{"supervisor_pid":42,"graph_name":"sim","state_ring_consumer":"none: off"}"#;
+        let ready_future =
+            br#"{"supervisor_pid":42,"graph_name":"sim","state_ring_consumer":{"v":2}}"#;
+        assert!(is_run_manifest_ready(ready, 42, "sim"));
+        assert!(is_run_manifest_ready(ready, 42, "sim"));
+        assert!(is_run_manifest_ready(ready_none, 42, "sim"));
+        assert!(is_run_manifest_ready(ready_future, 42, "sim"));
+        for bad in [
+            &br#"{"supervisor_pid":42,"graph_name":"sim"}"#[..],
+            &br#"{"supervisor_pid":42,"graph_name":"sim","trace_rings":"declared"}"#[..],
+            &br#"{"supervisor_pid":99,"graph_name":"sim","state_ring_consumer":"standing"}"#[..],
+            &br#"{"supervisor_pid":42,"graph_name":"other","state_ring_consumer":"standing"}"#[..],
+            &br#"not json"#[..],
+            &br#"[]"#[..],
+        ] {
+            assert!(!is_run_manifest_ready(bad, 42, "sim"));
+        }
     }
 
     #[cfg(unix)]
@@ -404,7 +675,6 @@ mod tests {
     fn supervision_table_and_error_arms() {
         use crate::fresh_executable::install_script;
         use std::os::unix::process::ExitStatusExt;
-        use std::time::Instant;
 
         let raw = ExitStatus::from_raw;
         assert_eq!(format_exit_status(raw(0)), "exit status 0");
@@ -444,38 +714,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (sh, ws) = (dir.path().join("s.sh"), dir.path().join("ws"));
         fs::create_dir_all(&ws).unwrap();
+        // Stand-in child: when role=graph, publishes a ready run.json under `$4/sim-$$/` unless mode is `unready` or `die`.
         install_script(
             &sh,
-            "#!/bin/sh\nr=\"$1\"; m=\"${2%%:*}\"; a=\"${2#*:}\"; [ \"$a\" = \"$m\" ] && a=\"\"; d=\"$3\"\ncase \"$m\" in\n\
-             trap) trap \"printf '%s\\n' '$r' >> '$d/stop'; exit 0\" INT; printf '%s:%s:%s\\n' \"$r\" \"$CERULION_RCP\" \"$(pwd -P)\" >> \"$d/start\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; while true; do sleep 0.05; done ;;\n\
-             stub) trap '' INT; [ \"$a\" = gc ] && { sleep 10 & printf '%s\\n' \"$!\" > \"$d/gc.t\" && mv \"$d/gc.t\" \"$d/gc.pid\"; }; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; while true; do sleep 0.05; done ;;\n\
-             wait) w=\"$d/graph.pid\"; [ \"$r\" = graph ] && w=\"$d/rcpd.pid\"; i=0; while [ ! -s \"$w\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done; printf '%s:%s\\n' \"$r\" \"$CERULION_RCP\" >> \"$d/start\"; eval \"$a\" ;;\n\
+            "#!/bin/sh\nr=\"$1\"; m=\"${2%%:*}\"; a=\"${2#*:}\"; [ \"$a\" = \"$m\" ] && a=\"\"; d=\"$3\"; rr=\"$4\"\n\
+             pub_ready() { [ \"$r\" = graph ] && { mkdir -p \"$rr/sim-$$\"; printf '{\"supervisor_pid\":%s,\"graph_name\":\"sim\",\"state_ring_consumer\":\"standing\"}\\n' \"$$\" > \"$rr/sim-$$/run.json.tmp\" && mv \"$rr/sim-$$/run.json.tmp\" \"$rr/sim-$$/run.json\"; }; }\n\
+             case \"$m\" in\n\
+             trap) trap \"printf '%s\\n' '$r' >> '$d/stop'; exit 0\" INT; printf '%s:%s:%s\\n' \"$r\" \"$CERULION_RCP\" \"$(pwd -P)\" >> \"$d/start\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             trap_exit) trap \"exit $a\" INT; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             slow_stop) trap \"sleep 0.15; exit 0\" INT; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             stub) trap '' INT; [ \"$a\" = gc ] && { sleep 10 & printf '%s\\n' \"$!\" > \"$d/gc.t\" && mv \"$d/gc.t\" \"$d/gc.pid\"; }; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             wait) pub_ready; w=\"$d/graph.pid\"; [ \"$r\" = graph ] && w=\"$d/rcpd.pid\"; i=0; while [ ! -s \"$w\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done; printf '%s:%s:%s\\n' \"$r\" \"$CERULION_RCP\" \"$(pwd -P)\" >> \"$d/start\"; eval \"$a\" ;;\n\
+             delayed) trap 'exit 0' INT; mkdir -p \"$rr/sim-$$\"; printf '{\"supervisor_pid\":%s,\"graph_name\":\"sim\"}\\n' \"$$\" > \"$rr/sim-$$/run.json\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; sleep 0.15; printf 'graph_ready\\n' >> \"$d/order\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             unready) mkdir -p \"$rr/sim-$$\"; printf '{\"supervisor_pid\":%s,\"graph_name\":\"sim\"}\\n' \"$$\" > \"$rr/sim-$$/run.json\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; while true; do sleep 0.05; done ;;\n\
+             die) eval \"$a\" ;;\n\
              esac\n",
         );
-        let mk = |r: &str, mode: &str, d: &Path| ChildSpec {
+        let mk = |r: &str, mode: &str, d: &Path, rr: &Path| ChildSpec {
             program: sh.clone(),
-            argv: os(&[r, mode, &d.display().to_string()]),
-            cwd: (r == "graph").then(|| ws.clone()),
+            argv: os(&[r, mode, &d.display().to_string(), &rr.display().to_string()]),
+            cwd: Some(ws.clone()),
             env: [(RCP_ENV, "2")],
             graph_stdio: r == "graph",
         };
-        let g = Duration::from_millis(150);
+        let (g, ready_t) = (Duration::from_millis(150), Duration::from_secs(5));
         let cases = [
             ("rcpd_0", "trap", "wait:exit 0", false, Ok(0)),
             ("rcpd_42", "trap", "wait:exit 42", false, Ok(42)),
             ("rcpd_sig", "trap", "wait:kill -INT $$", false, Ok(130)),
-            ("stub_gc", "stub:gc", "wait:exit 0", false, Ok(0)),
+            ("stub_gc", "stub:gc", "wait:exit 0", false, Err("workspace graph did not shut down cleanly after cerulion-rcpd exited (signal 9)")),
+            ("stub_rcpd_42", "stub", "wait:exit 42", false, Ok(42)),
+            ("graph_stop_7", "trap_exit:7", "wait:exit 0", false, Err("workspace graph did not shut down cleanly after cerulion-rcpd exited (exit status 7)")),
             ("graph_0", "wait:exit 0", "trap", false, Err("workspace graph exited before cerulion-rcpd (exit status 0); stopped cerulion-rcpd")),
             ("graph_sig", "wait:kill -TERM $$", "trap", false, Err("workspace graph exited before cerulion-rcpd (signal 15); stopped cerulion-rcpd")),
             ("stub_rcpd", "wait:exit 1", "stub", false, Err("workspace graph exited before cerulion-rcpd (exit status 1); stopped cerulion-rcpd")),
             ("parent_sig", "trap", "trap", true, Ok(0)),
+            ("parent_sig_stub_graph", "stub", "trap", true, Err("workspace graph did not shut down cleanly after cerulion-rcpd exited (signal 9)")),
         ];
         for (name, gm, rm, psig, want) in cases {
-            let d = dir.path().join(name);
+            let (d, rr) = (
+                dir.path().join(name),
+                dir.path().join(format!("{name}_runs")),
+            );
             fs::create_dir_all(&d).unwrap();
             let p = SimWorkspacePlan {
-                graph: mk("graph", gm, &d),
-                rcpd: mk("rcpd", rm, &d),
+                graph_name: "sim".into(),
+                graph: mk("graph", gm, &d, &rr),
+                rcpd: mk("rcpd", rm, &d, &rr),
             };
             let r = Arc::new(AtomicBool::new(true));
             let trig = psig.then(|| {
@@ -486,7 +771,7 @@ mod tests {
                     r2.store(false, Ordering::SeqCst);
                 })
             });
-            let res = supervise(&p, r, g, g, |_| {});
+            let res = supervise(&p, r, &rr, ready_t, g, g, |_| {});
             if let Some(h) = trig {
                 h.join().unwrap();
             }
@@ -506,37 +791,177 @@ mod tests {
             if name == "rcpd_0" {
                 let c = fs::canonicalize(&ws).unwrap();
                 let got = fs::read_to_string(d.join("start")).unwrap();
-                assert_eq!(got, format!("graph:2:{}\nrcpd:2\n", c.display()));
+                assert_eq!(
+                    got,
+                    format!("graph:2:{}\nrcpd:2:{}\n", c.display(), c.display())
+                );
             }
-            if psig {
+            if name == "parent_sig" {
                 assert_eq!(fs::read_to_string(d.join("stop")).unwrap(), "rcpd\ngraph\n");
             }
         }
 
-        // Spawn failures, early shutdown before rcpd starts, and Drop process-group kill.
+        // Injected teardown deadline: slow graph finishes cleanly within budget, killed when over.
+        for (tag, grace, want_ok) in [
+            ("slow_stop_ok", Duration::from_millis(1500), true),
+            ("slow_stop_killed", Duration::from_millis(40), false),
+        ] {
+            let (d, rr) = (dir.path().join(tag), dir.path().join(format!("{tag}_runs")));
+            fs::create_dir_all(&d).unwrap();
+            let p = SimWorkspacePlan {
+                graph_name: "sim".into(),
+                graph: mk("graph", "slow_stop", &d, &rr),
+                rcpd: mk("rcpd", "wait:exit 0", &d, &rr),
+            };
+            let res = supervise(
+                &p,
+                Arc::new(AtomicBool::new(true)),
+                &rr,
+                ready_t,
+                grace,
+                g,
+                |_| {},
+            );
+            gone(wait_pid(d.join("graph.pid")));
+            if want_ok {
+                assert_eq!(res.expect(tag), 0, "{tag}");
+            } else {
+                assert_eq!(
+                    res.expect_err(tag).to_string(),
+                    "workspace graph did not shut down cleanly after cerulion-rcpd exited (signal 9)",
+                    "{tag}"
+                );
+            }
+        }
+
+        // Readiness gate with stand-in graph: delayed ready, never ready (timeout), exits early.
         let (mark, msh) = (dir.path().join("ran"), dir.path().join("m.sh"));
         install_script(&msh, &format!("#!/bin/sh\necho x > '{}'\n", mark.display()));
+        let order_rcpd = dir.path().join("order_rcpd.sh");
+        install_script(
+            &order_rcpd,
+            "#!/bin/sh\nprintf 'rcpd_started\\n' >> \"$1/order\"\nexit 0\n",
+        );
+        {
+            let (d, rr) = (dir.path().join("ready_gate"), dir.path().join("ready_runs"));
+            fs::create_dir_all(&d).unwrap();
+            let p = SimWorkspacePlan {
+                graph_name: "sim".into(),
+                graph: mk("graph", "delayed", &d, &rr),
+                rcpd: ChildSpec {
+                    program: order_rcpd,
+                    argv: os(&[&d.display().to_string()]),
+                    cwd: Some(ws.clone()),
+                    env: [(RCP_ENV, "2")],
+                    graph_stdio: false,
+                },
+            };
+            let res = supervise(
+                &p,
+                Arc::new(AtomicBool::new(true)),
+                &rr,
+                ready_t,
+                g,
+                g,
+                |_| {},
+            );
+            assert_eq!(res.unwrap(), 0);
+            gone(wait_pid(d.join("graph.pid")));
+            assert_eq!(
+                fs::read_to_string(d.join("order")).unwrap(),
+                "graph_ready\nrcpd_started\n"
+            );
+        }
+        {
+            let (d, rr) = (
+                dir.path().join("never_ready"),
+                dir.path().join("never_runs"),
+            );
+            fs::create_dir_all(&d).unwrap();
+            let p = SimWorkspacePlan {
+                graph_name: "sim".into(),
+                graph: mk("graph", "unready", &d, &rr),
+                rcpd: ChildSpec {
+                    program: msh.clone(),
+                    argv: vec![],
+                    cwd: Some(ws.clone()),
+                    env: [(RCP_ENV, "2")],
+                    graph_stdio: false,
+                },
+            };
+            let err = supervise(
+                &p,
+                Arc::new(AtomicBool::new(true)),
+                &rr,
+                Duration::from_millis(200),
+                g,
+                g,
+                |_| {},
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                err,
+                "workspace graph did not become ready within 200ms; stopped workspace graph"
+            );
+            assert!(!mark.exists());
+            gone(wait_pid(d.join("graph.pid")));
+        }
+        for (tag, die_cmd, want) in [
+            (
+                "early_exit_code",
+                "die:exit 1",
+                "workspace graph exited before cerulion-rcpd (exit status 1); stopped cerulion-rcpd",
+            ),
+            (
+                "early_exit_sig",
+                "die:kill -TERM $$",
+                "workspace graph exited before cerulion-rcpd (signal 15); stopped cerulion-rcpd",
+            ),
+        ] {
+            let (d, rr) = (dir.path().join(tag), dir.path().join(format!("{tag}_runs")));
+            fs::create_dir_all(&d).unwrap();
+            let p = SimWorkspacePlan {
+                graph_name: "sim".into(),
+                graph: mk("graph", die_cmd, &d, &rr),
+                rcpd: ChildSpec {
+                    program: msh.clone(),
+                    argv: vec![],
+                    cwd: Some(ws.clone()),
+                    env: [(RCP_ENV, "2")],
+                    graph_stdio: false,
+                },
+            };
+            let err = supervise(&p, Arc::new(AtomicBool::new(true)), &rr, ready_t, g, g, |_| {})
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, want, "{tag}");
+            assert!(!mark.exists(), "{tag}");
+        }
+
+        // Spawn failures, early shutdown before rcpd starts, and Drop process-group kill.
         let (no_g, no_r) = (dir.path().join("no-g"), dir.path().join("no-r"));
         let plan_of = |gb, rb| {
             build_sim_workspace_plan(&ws, "graph: graphs/sim.yaml\n", None, gb, rb).unwrap()
         };
         let r0 = Arc::new(AtomicBool::new(true));
-        let e = supervise(&plan_of(&no_g, &msh), r0, g, g, |_| {})
+        let e = supervise(&plan_of(&no_g, &msh), r0, dir.path(), ready_t, g, g, |_| {})
             .unwrap_err()
             .to_string();
         assert!(e.contains("no-g") && !e.contains('\n') && !mark.exists());
 
         for (tag, bad_r) in [("leak", true), ("early", false)] {
-            let d = dir.path().join(tag);
+            let (d, rr) = (dir.path().join(tag), dir.path().join(format!("{tag}_runs")));
             fs::create_dir_all(&d).unwrap();
             let rcpd = plan_of(&sh, if bad_r { &no_r } else { &msh }).rcpd;
             let p = SimWorkspacePlan {
-                graph: mk("graph", "trap", &d),
+                graph_name: "sim".into(),
+                graph: mk("graph", if bad_r { "trap" } else { "unready" }, &d, &rr),
                 rcpd,
             };
             let r = Arc::new(AtomicBool::new(true));
             let flip = Arc::clone(&r);
-            let res = supervise(&p, r, Duration::from_secs(2), g, |pid| {
+            let res = supervise(&p, r, &rr, ready_t, Duration::from_secs(2), g, |pid| {
                 assert_eq!(wait_pid(d.join("graph.pid")) as u32, pid);
                 assert!(alive(pid as i32));
                 if !bad_r {
@@ -552,10 +977,14 @@ mod tests {
             gone(wait_pid(d.join("graph.pid")));
         }
 
-        let d = dir.path().join("drop");
+        let (d, rr) = (dir.path().join("drop"), dir.path().join("drop_runs"));
         fs::create_dir_all(&d).unwrap();
-        let owned =
-            OwnedChild::spawn(&mk("graph", "stub:gc", &d), child_lbl("g", "", g), true).unwrap();
+        let owned = OwnedChild::spawn(
+            &mk("graph", "stub:gc", &d, &rr),
+            child_lbl("g", "", g),
+            true,
+        )
+        .unwrap();
         let (gp, gcp) = (wait_pid(d.join("graph.pid")), wait_pid(d.join("gc.pid")));
         assert!(alive(gp) && alive(gcp));
         drop(owned);

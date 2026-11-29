@@ -39,12 +39,10 @@ pub fn parse_rcp_env(value: Option<&OsStr>) -> CliResult<Rcp> {
     match v.to_str() {
         Some("1") => Ok(Rcp::V1),
         Some("2") => Ok(Rcp::V2),
-        Some(s) => Err(CliError::Validation(format!(
-            "invalid {RCP_ENV}='{}'; allowed values are 1 or 2 (or unset for 1)",
-            s.escape_debug()
-        ))),
-        None => Err(CliError::Validation(format!(
-            "invalid {RCP_ENV}={v:?}; allowed values are 1 or 2 (or unset for 1)"
+        // The same refusal text as `cerulion-rcpd`, so one variable reads one way.
+        _ => Err(CliError::Validation(format!(
+            "invalid {RCP_ENV} value {:?}: allowed values are 1, 2 (or unset for 1)",
+            v.to_string_lossy()
         ))),
     }
 }
@@ -258,7 +256,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 e,
-                format!("invalid CERULION_RCP='{esc}'; allowed values are 1 or 2 (or unset for 1)")
+                format!("invalid CERULION_RCP value \"{esc}\": allowed values are 1, 2 (or unset for 1)")
             );
             assert!(!e.contains('\n'));
         }
@@ -270,7 +268,7 @@ mod tests {
                 .to_string();
             assert_eq!(
                 e,
-                "invalid CERULION_RCP=\"\\xFF\"; allowed values are 1 or 2 (or unset for 1)"
+                "invalid CERULION_RCP value \"\u{fffd}\": allowed values are 1, 2 (or unset for 1)"
             );
         }
     }

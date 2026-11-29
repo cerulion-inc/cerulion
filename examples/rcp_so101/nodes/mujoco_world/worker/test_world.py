@@ -1,5 +1,6 @@
-"""Tests for world.py. The URDF joint list needs no MuJoCo; the headless run
-needs `mujoco` and the fetched assets, and is skipped without them.
+"""Tests for world.py. The URDF joint list, the OpenGL backend choice and the
+frame reader need no MuJoCo; the headless run needs `mujoco` and the fetched
+assets, and is skipped without them.
 
 Run from the workspace root:
     sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
@@ -47,11 +48,62 @@ class UrdfJoints(unittest.TestCase):
             self.assertEqual(world.urdf_moving_joints(path), ["pan", "spin", "slide"])
 
 
+class GlBackend(unittest.TestCase):
+    def test_only_a_headless_linux_run_without_a_display_or_a_choice_gets_egl(self):
+        # (headless, system, environment, MUJOCO_GL to set)
+        cases = [
+            (True, "Linux", {}, "egl"),
+            (True, "Linux", {"MUJOCO_GL": " ", "DISPLAY": ""}, "egl"),
+            (True, "Linux", {"MUJOCO_GL": "osmesa"}, None),
+            (True, "Linux", {"MUJOCO_GL": "glfw"}, None),
+            (True, "Linux", {"DISPLAY": ":0"}, None),
+            (True, "Linux", {"WAYLAND_DISPLAY": "wayland-0"}, None),
+            (False, "Linux", {}, None),
+            (True, "Darwin", {}, None),
+            (True, "Windows", {}, None),
+        ]
+        for headless, system, environ, want in cases:
+            self.assertEqual(world.gl_backend(headless, system, environ), want, (headless, system, environ))
+
+
+def read_exactly(sock, n):
+    """`n` bytes from `sock`, however the stream splits them."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise AssertionError(f"the worker closed the socket after {len(buf)} of {n} bytes")
+        buf += chunk
+    return bytes(buf)
+
+
 def read_frame(sock):
     """One worker frame as (kind, body)."""
-    head = sock.recv(5, socket.MSG_WAITALL)
-    length, kind = struct.unpack("<IB", head)
-    return chr(kind), sock.recv(length - 1, socket.MSG_WAITALL) if length > 1 else b""
+    length, kind = struct.unpack("<IB", read_exactly(sock, 5))
+    return chr(kind), read_exactly(sock, length - 1)
+
+
+class Trickle:
+    """A socket that returns its bytes one at a time, then end of input."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def recv(self, n):
+        chunk, self._data = self._data[:1], self._data[1:]
+        return chunk
+
+
+class ReadFrame(unittest.TestCase):
+    def test_a_frame_split_into_single_bytes_reads_whole(self):
+        sock = Trickle(b"\x03\x00\x00\x00Tab" + b"\x01\x00\x00\x00B")
+        self.assertEqual(read_frame(sock), ("T", b"ab"))
+        self.assertEqual(read_frame(sock), ("B", b""))
+
+    def test_an_early_close_fails_with_the_byte_count(self):
+        for data, message in [(b"\x03\x00", "after 2 of 5 bytes"), (b"\x03\x00\x00\x00Ta", "after 1 of 2 bytes")]:
+            with self.assertRaisesRegex(AssertionError, message):
+                read_frame(Trickle(data))
 
 
 @unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")

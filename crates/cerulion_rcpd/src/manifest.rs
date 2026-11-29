@@ -267,6 +267,16 @@ impl LoadedManifest {
     }
 }
 
+/// The manifest as the one-shot commands (`jev`, `--verify-bag`) load it:
+/// [`RcpManifest::load_settings`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestSettings {
+    /// What the graph document serves.
+    pub identity: RobotIdentity,
+    /// The `eyes` section.
+    pub eyes: EyesConfig,
+}
+
 /// A node the manifest's graph declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredNode {
@@ -313,11 +323,15 @@ fn resolve_body(
         return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
     }
 
+    // A link counts as present even when its target is gone, so a broken
+    // link fails the load instead of starting without a Body.
     let exists = |name| {
         let source = base.join(name);
-        source
-            .try_exists()
-            .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
+        match std::fs::symlink_metadata(&source) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(body_error(&source, format!("cannot check file: {e}"))),
+        }
     };
     match (exists(DEFAULT_CARD)?, exists(DEFAULT_URDF)?) {
         (true, true) => BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF).map(Some),
@@ -392,14 +406,7 @@ impl RcpManifest {
         rcp: Rcp,
         list: &str,
     ) -> Result<LoadedManifest, RcpdError> {
-        let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let mut manifest = Self::parse_yaml(&text).map_err(|reason| RcpdError::ManifestParse {
-            path: path.to_path_buf(),
-            reason,
-        })?;
+        let (text, mut manifest) = Self::read(path)?;
         let invalid = |reason: String| RcpdError::ManifestParse {
             path: path.into(),
             reason,
@@ -508,6 +515,44 @@ impl RcpManifest {
             results_topic: driver.outcome_topic.clone(),
         };
         Ok(Some(driver))
+    }
+
+    /// Load the manifest for a one-shot command (`jev`, `--verify-bag`).
+    ///
+    /// These commands never act on the Body and do not read `CERULION_RCP`,
+    /// so an RCP 2-only section is accepted without reading or checking its
+    /// sources. Every other section is checked as [`Self::load`] checks it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn load_settings(path: &Path) -> Result<ManifestSettings, RcpdError> {
+        let (_, manifest) = Self::read(path)?;
+        manifest
+            .check_surface()
+            .map_err(|reason| RcpdError::ManifestParse {
+                path: path.into(),
+                reason,
+            })?;
+        let (identity, _) = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
+        Ok(ManifestSettings {
+            identity,
+            eyes: manifest.eyes,
+        })
+    }
+
+    /// Read the manifest at `path`: its text and the parsed manifest, before
+    /// the driver section is resolved and the surface is checked.
+    fn read(path: &Path) -> Result<(String, Self), RcpdError> {
+        let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let manifest = Self::parse_yaml(&text).map_err(|reason| RcpdError::ManifestParse {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        Ok((text, manifest))
     }
 
     /// Refuse a tool or state section the daemon could not serve as written.

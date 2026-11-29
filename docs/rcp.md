@@ -60,12 +60,12 @@ CERULION_RCP=2 CERULION_RCP_TOKEN=... cerulion rcp --sim --workspace examples/rc
 
 The launcher requires `<dir>/rcp.yaml`, reads only its `graph:` key (`graphs/<name>.yaml`, leaving all other manifest checks to `cerulion-rcpd`), and supervises two child processes by PID:
 
-1. `cerulion graph run <name> --record` with working directory `<dir>`, `CERULION_RCP=2`, stdin connected to null, and both stdout and stderr routed to stderr so stdout carries only MCP messages.
-2. `cerulion-rcpd --manifest <dir>/rcp.yaml` (plus `--http ADDR` when given, keeping `cerulion-rcpd`'s `CERULION_RCP_TOKEN` requirement), with inherited stdio and `CERULION_RCP=2`.
+1. `cerulion graph run <name> --local --record` with working directory `<dir>`, `CERULION_RCP=2`, stdin connected to null, and both stdout and stderr routed to stderr so stdout carries only MCP messages. `--local` keeps the simulated graph on this machine (no network gateway or `cerulion-netd`); local MCP reads over stdio and loopback `--http` stay available.
+2. Once the graph's run manifest (`run.json`) reports bring-up complete (bounded 60 s wait; on timeout the launcher stops the graph and exits 1 naming the wait), `cerulion-rcpd --manifest <dir>/rcp.yaml` (plus `--http ADDR` when given, keeping `cerulion-rcpd`'s `CERULION_RCP_TOKEN` requirement), with working directory `<dir>`, inherited stdio and `CERULION_RCP=2`.
 
-`cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set, otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
+`cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set (a relative override is anchored to the caller's working directory before spawning), otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
 
-When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, bounded wait, then `SIGKILL` to its process group) so its recording finalizes cleanly and no child process is left behind, and exits with `cerulion-rcpd`'s exit code. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
+When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, waiting for worker drain and recording finalization before `SIGKILL` to its process group), and exits with `cerulion-rcpd`'s exit code unless `cerulion-rcpd` exited 0 and the graph stopped non-zero or was killed, in which case it prints one line and exits 1. The recorder and the worker processes of the graph run in process groups of their own, so if the graph has to be killed they can keep running; stop them by their process ids. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
 
 ## Run it
 
@@ -647,9 +647,9 @@ status 1.
 
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
-Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. If exactly one exists, startup refuses and names the
-missing file. RCP 1 rejects the key and ignores the default files.
+Both paths are relative to the manifest. Omit `body` to use those paths if both exist (a symbolic link counts as present even when its target is missing).
+If exactly one exists, startup refuses and names the missing file. Under RCP 1 the daemon rejects the key and ignores the default files.
+The `jev` and `--verify-bag` commands do not read `CERULION_RCP`: they accept the key and never read the Body.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
@@ -714,12 +714,31 @@ the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
 `assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
-`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
-named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
-the remaining relative file paths and exact bytes in sorted path order.
-Changing any of those files, adding an unlisted node type, or changing the
-fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
-files or directories within the workspace; symbolic links are ineligible.
+`sim/pyproject.toml` and `sim/uv.lock`. It skips each node crate's own
+`target` build directory (directly under `nodes/<type>/`) and regular files
+named `.DS_Store`. It hashes the remaining relative file paths and exact
+bytes in sorted path order. Changing any of those files, adding an unlisted
+node type, or changing the fetched URDF keeps the Body unconfirmed. Fixture
+entries must be regular files or directories within the workspace; symbolic
+links are ineligible.
+
+A `__pycache__` directory anywhere in the hashed directories keeps the Body
+unconfirmed (`reason` `python_bytecode`), because Python can load its cached
+bytecode in place of the hashed source. The example runs Python with `-B`, so
+it writes none. To clear a run that left some, delete the `__pycache__`
+directories, for example with
+`find nodes scene -name __pycache__ -type d -prune -exec rm -r {} +` in the
+workspace.
+
+The digest covers `assets.lock` but not the files it pins, which the simulation
+loads from `assets/`. So a listed fixture is confirmed only when every file
+that `assets.lock` pins is a regular file at `assets/<dest>/<path>`, with no
+symbolic link on the way, whose SHA-256 matches its pin. A missing pinned file
+keeps the Body unconfirmed with `reason` `asset_unavailable`, and an edited one
+with `asset_changed`. A lock that pins more than 4096 files, or more than
+256 MiB in total, is refused the same way (`asset_entry_limit`,
+`asset_size_limit`). Files under `assets/` that the lock does not pin are not
+checked.
 
 ### Arm driver tools
 
