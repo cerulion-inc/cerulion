@@ -350,6 +350,164 @@ fn nothing_is_published_or_sent_before_the_hello() {
     );
 }
 
+// Simulation times past one second, so a stamp splits into `sec` and `nanosec`.
+const T_1_2S: [u8; 8] = [0x00, 0x8c, 0x86, 0x47, 0, 0, 0, 0];
+const T_1_4S: [u8; 8] = [0x00, 0x4e, 0x72, 0x53, 0, 0, 0, 0];
+const T_1_49S: [u8; 8] = [0x80, 0x98, 0xcf, 0x58, 0, 0, 0, 0];
+const T_1_5S: [u8; 8] = [0x00, 0x2f, 0x68, 0x59, 0, 0, 0, 0];
+
+/// A delivered `std_msgs/Header` (nested, variable): `i32 sec`, `u32 nanosec`,
+/// one offset-table row for `frame_id` (`u32` offset from the entry's start,
+/// `u32` length), then the `frame_id` bytes.
+fn header(sec: i32, nanosec: u32, frame_id: &str) -> Vec<u8> {
+    let row = [16u32.to_le_bytes(), (frame_id.len() as u32).to_le_bytes()].concat();
+    [
+        &sec.to_le_bytes()[..],
+        &nanosec.to_le_bytes(),
+        &row,
+        frame_id.as_bytes(),
+    ]
+    .concat()
+}
+
+const OUTPUTS: [&str; 4] = ["joint_state", "front", "wrist", "truth"];
+
+/// A node entry whose worker is the test thread: the link `external_source()`
+/// would make, on one end of a socket pair. One subscriber per output, in
+/// `OUTPUTS` order, and the run's shutdown signal.
+struct Rig {
+    entry: MujocoWorldEntry,
+    worker: UnixStream,
+    outputs: [CerulionSubscriber; 4],
+    shutdown: ShutdownSignal,
+    _transport: TestTransport,
+}
+
+fn rig() -> Rig {
+    let transport = TestTransport::with_buffer_size(4);
+    let publisher =
+        |o: &str| AnyPublisher::Ipc(transport.publisher(o, MaxSliceLen::const_new(4096), 0));
+    let publishers = OUTPUTS
+        .iter()
+        .map(|o| (o.to_string(), publisher(o)))
+        .collect();
+    let outputs = OUTPUTS.map(|o| transport.subscriber(o));
+    let input = AnySubscriber::Ipc(transport.subscriber("joint_target"));
+    let shutdown = ShutdownSignal::new();
+    let ctx = NodeContext::with_runtime_env(
+        publishers,
+        [("joint_target".to_owned(), input)].into_iter().collect(),
+        Arc::new(cerulion_core::RealClock),
+        shutdown.clone(),
+        Arc::default(),
+    );
+    let mut entry = MujocoWorldEntry::new();
+    entry.init(ctx).unwrap();
+    let (ours, worker) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    entry.inner.link = Some(Link::new(ours));
+    Rig {
+        entry,
+        worker,
+        outputs,
+        shutdown,
+        _transport: transport,
+    }
+}
+
+impl Rig {
+    /// Whether any output holds a message nobody read.
+    fn any_delivered(&mut self) -> bool {
+        (self.outputs.iter_mut()).any(|o| o.try_view_raw(|b| b.len()).unwrap().is_some())
+    }
+}
+
+#[test]
+fn each_output_delivers_the_newest_worker_frame_of_its_kind() {
+    let mut rig = rig();
+    let truth = br#"{"sim_time_ns":1500000000,"objects":{"mug":{"pos":[0.1,0.2,0.3],"quat":[1.0,0.0,0.0,0.0]}}}"#;
+    let frames = [
+        hello(),
+        joints(T_1_49S), // superseded by the newer joint state below
+        image(T_1_2S, 1, 7),
+        image(T_1_4S, 0, 9),
+        framed(b'T', truth),
+        joints(T_1_5S),
+    ];
+    rig.worker.write_all(&frames.concat()).unwrap();
+    rig.entry.tick().unwrap();
+
+    let [joint_state, front, wrist, truth_out] = &mut rig.outputs;
+    let got = joint_state
+        .try_view::<JointState, _>(|v| {
+            let values = (v.position(), v.velocity(), v.effort());
+            let values = [values.0, values.1, values.2].map(<[f64]>::to_vec);
+            (v.header_bytes().to_vec(), v.name_bytes().to_vec(), values)
+        })
+        .unwrap();
+    let expected_values = [vec![0.5, 2.0], vec![-1.0, 0.5], vec![2.0, -1.0]];
+    assert_eq!(
+        got,
+        Some((
+            header(1, 500_000_000, ""),
+            names(&["a", "bc"]),
+            expected_values
+        ))
+    );
+    let camera = |sub: &mut CerulionSubscriber| {
+        sub.try_view::<CompressedImage, _>(|v| {
+            let format = v.format().unwrap().to_owned();
+            (v.header_bytes().to_vec(), format, v.data().to_vec())
+        })
+        .unwrap()
+    };
+    let png = |tail: u8| [&PNG_SIG[..], &[tail]].concat();
+    assert_eq!(
+        camera(front),
+        Some((header(1, 400_000_000, "front"), "png".to_owned(), png(9)))
+    );
+    assert_eq!(
+        camera(wrist),
+        Some((header(1, 200_000_000, "wrist"), "png".to_owned(), png(7)))
+    );
+    let got = truth_out
+        .try_view::<RosString, _>(|v| v.data().unwrap().as_bytes().to_vec())
+        .unwrap();
+    assert_eq!(got.as_deref(), Some(&truth[..]));
+    // One message per output for the tick; the superseded frame is not one.
+    assert!(!rig.any_delivered());
+    assert!(!rig.shutdown.is_requested());
+}
+
+#[test]
+fn a_worker_that_ends_stops_the_run_and_only_a_bye_is_not_an_error() {
+    // (the worker's last bytes, the tick fails fatally)
+    let cases = [
+        (framed(b'B', &[]), false),
+        (vec![], true),           // end of input without a bye
+        (vec![0, 0, 0, 0], true), // a frame that breaks the protocol
+    ];
+    for (last, fatal) in cases {
+        let mut rig = rig();
+        rig.worker
+            .write_all(&[hello(), last.clone()].concat())
+            .unwrap();
+        if last.is_empty() {
+            rig.worker.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let result = rig.entry.tick();
+        let failed_fatally = matches!(
+            &result,
+            Err(TransportError::NodeFailed { kind, .. }) if kind.is_fatal()
+        );
+        assert_eq!(result.is_ok(), !fatal, "{last:?}: {result:?}");
+        assert_eq!(failed_fatally, fatal, "{last:?}: {result:?}");
+        assert!(rig.shutdown.is_requested(), "{last:?}");
+        assert!(!rig.any_delivered(), "{last:?}");
+        rig.entry.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn a_node_without_a_worker_publishes_nothing_and_starts_nothing() {
     let dir = std::env::temp_dir().join(format!("mujoco_world_resim_{}", std::process::id()));

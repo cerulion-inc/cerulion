@@ -32,6 +32,12 @@ MuJoCo worker (Python, its own process): physics, viewer, cameras
   (the physics never waits for a render), and applies each setpoint to that
   joint's position actuator. `nodes/mujoco_world/worker/wire.py` holds the
   byte protocol.
+- **Headless** (`--headless`), the worker still renders both cameras
+  offscreen, through the OpenGL backend MuJoCo reads from `MUJOCO_GL`. A
+  `MUJOCO_GL` you set is kept. Otherwise macOS uses MuJoCo's default (CGL),
+  Linux with a display uses MuJoCo's default (GLFW), and Linux with no display
+  (`DISPLAY` and `WAYLAND_DISPLAY` unset) uses `egl`, which needs an EGL driver
+  for your GPU. A headless run on Linux is not tested.
 - **`mujoco_world`** (`nodes/mujoco_world/`) is an `external` node. Its
   `external_source()` starts the worker as a child process and hands the
   runtime its end of their socket, so each worker frame wakes the node.
@@ -54,12 +60,14 @@ directory:
 
 ```bash
 uv sync --project sim                 # Python 3.12 environment with mujoco 4.0.1, in sim/.venv
-python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/robot.urdf
+python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/
 ```
 
 `tools/fetch_assets.py` downloads each file that `assets.lock` names from its
 upstream repository at the pinned commit and keeps it only when its sha256
-matches. On a mismatch it deletes the file at that path and exits 1.
+matches. On a mismatch it deletes the file at that path and exits 1. It then
+copies the URDF to `body/robot.urdf` and each mesh the URDF names to
+`body/assets/`, so a URDF loader opens `body/robot.urdf` as it is.
 
 The node starts the worker with `sim/.venv/bin/mjpython` on macOS (the viewer
 needs it) and `sim/.venv/bin/python` elsewhere. To use another interpreter
@@ -99,7 +107,10 @@ The arm turns in the viewer and the outcome for call 1 reports `completed`.
 The driver is the only writer on `/so101/world/joint_target`.
 Use `cerulion topic hz --local /so101/cameras/front` to see the front camera
 rate and `cerulion topic echo --local /world/truth` to follow object poses.
-Closing the viewer window stops the run.
+Closing the viewer window stops the run. When the worker exits without that (for example the assets are
+not fetched, so it cannot load the scene; its error is in the log), the run
+stops by itself and `cerulion graph run` exits with status 3, naming the
+`mujoco_world` error.
 
 ## Record and replay
 
@@ -140,7 +151,7 @@ Each source's license is one of the files `tools/fetch_assets.py` fetches.
 | What | Source | License |
 |---|---|---|
 | SO-101 MJCF model and meshes (`assets/mujoco_menagerie/robotstudio_so101/`) | [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie), `robotstudio_so101`, commit `3abca2e302625cec9429c49806121ea2855cef81` | Apache-2.0 |
-| SO-101 URDF (`body/robot.urdf`, a copy of the file in `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
+| SO-101 URDF and its meshes (`body/robot.urdf` and `body/assets/`, copies of the files in `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf` and `Simulation/SO101/assets/`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
 | MuJoCo 4.0.1 (`mujoco`, `mujoco-core`, `mujoco-studio`, `mujoco-studio-wasm`) | PyPI, pinned in `sim/uv.lock` | Apache-2.0 |
 | `glfw` | PyPI, pinned in `sim/uv.lock` | MIT |
 | `numpy` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause, with bundled parts under 0BSD, MIT, Zlib and CC0-1.0 |
@@ -158,13 +169,15 @@ cargo test -p mujoco_world --lib
 ```
 
 With `python3` instead of the environment's interpreter, the tests that need
-MuJoCo or the fetched assets are skipped: the scene load and a two-second
-headless run of the worker, which checks the joint, truth and camera cadence
-in simulation time and that a setpoint moves its joint. The others check the
-asset fetcher, the scene against `assets.lock`, the worker's frames, the
-node's protocol decoder and setpoint rule against hand-written bytes, the
-node's socket handling against a scripted worker, and that the graph, the
-scene and the node name the same topics and cameras.
+MuJoCo or the fetched assets are skipped: the scene load, the load of
+`body/robot.urdf` with all its meshes, and a two-second headless run of the
+worker, which checks the joint, truth and camera cadence in simulation time
+and that a setpoint moves its joint. The others check the asset fetcher, the
+scene against `assets.lock`, the worker's frames and its headless OpenGL
+backend choice, the node's protocol decoder and setpoint rule against
+hand-written bytes, the node's socket handling and what each of its four
+outputs delivers against a scripted worker, and that the graph, the scene and
+the node name the same topics and cameras.
 
 ## SO-101 driver
 

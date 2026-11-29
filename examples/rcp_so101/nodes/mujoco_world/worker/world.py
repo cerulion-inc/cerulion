@@ -19,6 +19,7 @@ The protocol is in wire.py.
 
 import argparse
 import os
+import platform
 import queue
 import socket
 import sys
@@ -57,6 +58,20 @@ def parse_args(argv):
     ap.add_argument("--wrist-camera", required=True, help="MJCF camera behind the wrist output")
     ap.add_argument("--headless", action="store_true", help="no viewer window")
     return ap.parse_args(argv)
+
+
+def gl_backend(headless, system, environ):
+    """The MUJOCO_GL value to set before MuJoCo is imported, or None to keep it.
+
+    MuJoCo picks its OpenGL backend from MUJOCO_GL when it is imported. On Linux
+    its default, GLFW, needs a display even to render offscreen, so a headless
+    run there with no display and MUJOCO_GL unset or empty uses EGL. A set
+    MUJOCO_GL is kept; macOS renders offscreen without a display by default."""
+    if not headless or system != "Linux" or environ.get("MUJOCO_GL", "").strip():
+        return None
+    if environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"):
+        return None
+    return "egl"
 
 
 def urdf_moving_joints(path):
@@ -319,6 +334,10 @@ def take_protocol_fd():
 def main(argv):
     proto_fd = take_protocol_fd()
     args = parse_args(argv)
+    backend = gl_backend(args.headless, platform.system(), os.environ)
+    if backend is not None:
+        os.environ["MUJOCO_GL"] = backend
+        log(f"headless with no display: MUJOCO_GL={backend}")
     sock = socket.socket(fileno=proto_fd)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
     try:
