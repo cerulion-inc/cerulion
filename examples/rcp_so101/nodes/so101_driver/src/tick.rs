@@ -23,12 +23,20 @@ impl Tick {
         mut frames: Vec<(u64, Input)>,
         dropped: bool,
     ) -> Result<(), FrameError> {
-        let mut fenced = dropped;
-        if dropped {
-            self.apply(Input::FrameDropped, fenced)?;
-        }
         // Stable within each port; a tied measurement informs the command.
         frames.sort_by_key(|(stamp, input)| (*stamp, !matches!(input, Input::JointState(_))));
+        let mut fenced = dropped;
+        if dropped {
+            // Retained feedback locates the stop pose without advancing the interrupted move.
+            for (_, input) in
+                frames.extract_if(.., |(_, input)| matches!(input, Input::JointState(_)))
+            {
+                if let Input::JointState(sample) = input {
+                    self.driver.retain_measurement(sample);
+                }
+            }
+            self.apply(Input::FrameDropped, fenced)?;
+        }
         for (_, input) in frames {
             fenced |= matches!(input, Input::CommandUnreadable(_));
             self.apply(input, fenced)?;
@@ -174,6 +182,43 @@ mod tests {
             .collect();
         assert_eq!(seqs, [1, 2]);
         assert_eq!(replies, [(3, Rejected, 1), (4, Rejected, 2)]);
+    }
+
+    #[test]
+    fn dropped_batch_preempts_and_freezes_at_newest_retained_measurement() {
+        let mut tick = Tick::default();
+        let movement = r#"{"call_id":1,"tool":"move_joints","args":{"targets":{"a":{"position":0.35,"speed":1.0}},"stop_generation":0}}"#;
+        tick.ingest(vec![sample(1, 0, 0.0)], false).unwrap();
+        tick.published();
+        tick.ingest(
+            vec![(2, Input::Command(CommandFrame::parse(movement).unwrap()))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs(&tick).motion, MotionState::Moving);
+        tick.published();
+        tick.ingest(vec![sample(3, 250, 0.125)], false).unwrap();
+        assert_eq!(target(&tick), Some((250_000_000, 0.25)));
+        tick.published();
+
+        // Without the drop, the final sample would complete the move.
+        tick.ingest(vec![sample(5, 500, 0.35), sample(4, 350, 0.25)], true)
+            .unwrap();
+        assert_eq!(target(&tick), Some((500_000_000, 0.35)));
+        let o = obs(&tick);
+        assert_eq!((o.seq, o.observed_at_ns), (3, 500_000_000));
+        assert_eq!((o.motion, o.operation), (MotionState::Stopped, None));
+        assert_eq!((o.stop.latched, o.stop.generation), (true, 1));
+        tick.published();
+        let o = out(&tick);
+        assert_eq!((o.call_id, o.outcome, o.observation_seq), (1, Preempted, 3));
+        assert_eq!(o.reason.as_deref(), Some("input_dropped"));
+        tick.published();
+        assert!(tick.outcome().is_none());
+
+        tick.ingest(vec![sample(6, 510, 0.375)], false).unwrap();
+        assert_eq!(target(&tick), None);
+        assert_eq!(tick.driver.setpoints()["a"], 0.35);
     }
 
     #[test]

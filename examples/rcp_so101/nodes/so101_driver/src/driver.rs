@@ -149,11 +149,27 @@ impl Driver {
         })
     }
 
+    pub(crate) fn retain_measurement(&mut self, sample: JointSample) {
+        if self.is_new_measurement(&sample) {
+            self.record_measurement(sample);
+        }
+    }
+
+    fn is_new_measurement(&self, sample: &JointSample) -> bool {
+        self.stamp().is_none_or(|last| sample.stamp_ns > last)
+    }
+
+    fn record_measurement(&mut self, sample: JointSample) {
+        self.latest = Some(sample);
+        self.unobserved_feedback = true;
+        self.sample_phase = (self.sample_phase + 1) % 5;
+    }
+
     fn on_measurement(&mut self, sample: JointSample) -> Outputs {
-        let stamp = sample.stamp_ns;
-        if self.stamp().is_some_and(|last| stamp <= last) {
+        if !self.is_new_measurement(&sample) {
             return Outputs::default();
         }
+        let stamp = sample.stamp_ns;
         let first = self.latest.is_none();
         let moving = self.operation().is_some();
         let terminal = if let State::Moving(id, trajectory) = &mut self.state {
@@ -192,9 +208,7 @@ impl Driver {
             }
             None
         };
-        self.latest = Some(sample);
-        self.unobserved_feedback = true;
-        self.sample_phase = (self.sample_phase + 1) % 5;
+        self.record_measurement(sample);
         let observe = first || terminal.is_some() || self.sample_phase == 0;
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
