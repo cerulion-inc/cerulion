@@ -22,6 +22,12 @@ environment and the MuJoCo worker that runs it.
   rendered on its own thread so the physics never waits for a render. It
   applies each setpoint it reads to that joint's position actuator.
   `nodes/mujoco_world/worker/wire.py` holds the byte protocol.
+- **Headless** (`--headless`), the worker still renders both cameras
+  offscreen, through the OpenGL backend MuJoCo reads from `MUJOCO_GL`. A
+  `MUJOCO_GL` you set is kept. Otherwise macOS uses MuJoCo's default (CGL),
+  Linux with a display uses MuJoCo's default (GLFW), and Linux with no display
+  (`DISPLAY` and `WAYLAND_DISPLAY` unset) uses `egl`, which needs an EGL driver
+  for your GPU. A headless run on Linux is not tested.
 
 ## Set it up
 
@@ -63,10 +69,11 @@ sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 ```
 
 They check the asset fetcher against a local folder, that the scene includes
-only files `assets.lock` pins, and the worker's frames and PNG encoder against
-hand-written bytes. With the environment's interpreter and the fetched assets
-they also load the scene and check its joints, both cameras and the three
-objects, load `body/robot.urdf` with all its meshes, and run the worker
-headless for two seconds of simulation time: the joint, truth and camera
-frames keep their cadence from time 0 and a setpoint moves its joint. With
-`python3` those three tests are skipped.
+only files `assets.lock` pins, the worker's frames and PNG encoder against
+hand-written bytes, and its headless OpenGL backend choice. With the
+environment's interpreter and the fetched assets they also load the scene and
+check its joints, both cameras and the three objects, load `body/robot.urdf`
+with all its meshes, and run the worker headless for two seconds of
+simulation time: the joint, truth and camera frames keep their cadence from
+time 0 and a setpoint moves its joint. With `python3` those three tests are
+skipped.
