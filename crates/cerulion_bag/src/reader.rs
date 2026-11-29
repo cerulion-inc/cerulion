@@ -26,7 +26,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE;
 use cerulion_core::trace_ring::{TraceRingRecord, TRACE_RECORD_SIZE};
+use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use cerulion_core::wire::{
     upgrade_v1_frame, upgrade_v1_frame_into, FrameUpgradeError, WireHeader, V1_HEADER_SIZE,
     WIRE_HEADER_VERSION,
@@ -34,6 +36,7 @@ use cerulion_core::wire::{
 use indexmap::IndexMap;
 
 use crate::error::{BagError, BagResult};
+use crate::hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 use crate::schema::{SchemaDescriptor, RESERVED_PREFIX, SCHEDULER_TRACE_TOPIC, SCHEMA_ENCODING};
 
 /// The byte range of one recorded frame WITHIN a bag's mapped bytes (an offset +
@@ -421,6 +424,16 @@ pub struct BagReader {
     /// The upgraded-copy limit, [`LEGACY_UPGRADE_CAP_BYTES`] unless a test
     /// lowered it.
     legacy_cap: AtomicUsize,
+    /// The recorded-to-current schema hash table of
+    /// [`BagReader::install_hash_remap`], set at most once.
+    hash_remap: OnceLock<HashRemap>,
+    /// Frames of a remapped channel served unchanged because they did not
+    /// carry the channel's recorded hash (see
+    /// [`BagReader::hash_remap_miss_count`]).
+    hash_remap_misses: AtomicU64,
+    /// One flood latch per topic that had a frame the remap could not
+    /// rewrite: a loud first miss, counted repeats, one recovery line.
+    hash_remap_latches: Mutex<BTreeMap<String, FailureRegimeLatch>>,
 }
 
 /// The most user-frame bytes [`BagReader`] will hold upgraded in memory for a
@@ -447,10 +460,21 @@ pub const LEGACY_UPGRADE_CAP_BYTES: usize = 2 << 30;
 /// (`map_len + position`), which is how [`BagReader::frame`] tells the two
 /// apart. A frame that cannot be upgraded is in the index as
 /// [`LegacySlot::Unchanged`]: the walk serves it from the map as recorded.
+///
+/// The same copy serves a channel recorded with the earlier schema hash once a
+/// [`HashRemap`] is installed ([`BagReader::install_hash_remap`]): its frames
+/// are copied into the arena with the hash rewritten, a version 1 channel's
+/// in the same step as the header upgrade.
 #[derive(Default)]
 struct LegacyFrames {
-    /// The user channels whose frames carry the version 1 header.
+    /// The user channels served from the arena: the version 1 channels and
+    /// the channels of `remaps`.
     channels: std::collections::BTreeSet<u16>,
+    /// The channels among `channels` whose frames carry the 32-byte header.
+    v1: std::collections::BTreeSet<u16>,
+    /// Per remapped channel, the `(recorded, current)` hash its frames are
+    /// rewritten between.
+    remaps: BTreeMap<u16, (u64, u64)>,
     /// `(mapped offset, slot)` for every user frame of those channels, in
     /// mapped-offset order (the walk's file order).
     index: Vec<(usize, LegacySlot)>,
@@ -512,6 +536,23 @@ fn unsupported(topic: &str, version: u16) -> BagError {
     }
 }
 
+/// The `(recorded, current)` hash a channel's frames are rewritten between, if
+/// `remap` holds a different current hash for a user channel recorded with the
+/// earlier schema hash recipe.
+fn remap_of(
+    remap: Option<&HashRemap>,
+    topic: &str,
+    descriptor: Option<&SchemaDescriptor>,
+) -> Option<(u64, u64)> {
+    let d = descriptor?;
+    if topic.starts_with(RESERVED_PREFIX) || d.hash_recipe != PREVIOUS_HASH_RECIPE {
+        return None;
+    }
+    remap?
+        .changed(d.schema_hash)
+        .map(|cur| (d.schema_hash, cur))
+}
+
 /// The source of [`BagReader::reader_id`]: a plain counter, so two live readers
 /// never share an id. Policy-only (an equality check), never a replayed value.
 static READER_IDS: AtomicU64 = AtomicU64::new(1);
@@ -547,6 +588,9 @@ impl BagReader {
                 legacy_passthrough: AtomicU64::new(0),
                 legacy_passthrough_warned: Mutex::new(Default::default()),
                 legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+                hash_remap: OnceLock::new(),
+                hash_remap_misses: AtomicU64::new(0),
+                hash_remap_latches: Mutex::new(Default::default()),
             });
         }
         // SAFETY: the only sound-usage requirement `memmap2` places on a
@@ -564,6 +608,9 @@ impl BagReader {
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+            hash_remap: OnceLock::new(),
+            hash_remap_misses: AtomicU64::new(0),
+            hash_remap_latches: Mutex::new(Default::default()),
         })
     }
 
@@ -587,6 +634,9 @@ impl BagReader {
             legacy_passthrough: AtomicU64::new(0),
             legacy_passthrough_warned: Mutex::new(Default::default()),
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
+            hash_remap: OnceLock::new(),
+            hash_remap_misses: AtomicU64::new(0),
+            hash_remap_latches: Mutex::new(Default::default()),
         }
     }
 
@@ -911,6 +961,15 @@ impl BagReader {
                 }
             },
         };
+        let mut data = data;
+        if let Some((recorded, current)) =
+            remap_of(self.hash_remap.get(), &m.channel.topic, descriptor.as_ref())
+        {
+            match remap_frame_schema_hash(&mut data, recorded, current) {
+                Ok(()) => self.note_hash_remap_hit(&m.channel.topic),
+                Err(miss) => self.note_hash_remap_miss(&m.channel.topic, &miss),
+            }
+        }
         Ok(BagMessage {
             channel_id: m.channel.id,
             topic: m.channel.topic.clone(),
@@ -928,51 +987,76 @@ impl BagReader {
         self.finalized_data_end().is_ok()
     }
 
-    /// The upgraded copies of a version 1 bag's user frames, built on first
-    /// use and held for the reader's lifetime: one raw walk sizes the copy
-    /// exactly (refused above [`LEGACY_UPGRADE_CAP_BYTES`]), a second fills it. A bag with no such
-    /// channel (or whose channel table cannot be read; the walk that needs the
-    /// copy fails on its own then) gets an empty table and pays nothing more.
-    // hot-path-alloc-ok-fn: once per reader, a version 1 recording only.
+    /// The copies of the user frames the walks serve from memory instead of
+    /// the map, built on first use and held for the reader's lifetime: the
+    /// upgraded frames of a version 1 bag, and the frames of a channel the
+    /// installed [`HashRemap`] rewrites. One raw walk sizes the copy exactly
+    /// (refused above [`LEGACY_UPGRADE_CAP_BYTES`]), a second fills it. A bag
+    /// with no such channel (or whose channel table cannot be read; the walk
+    /// that needs the copy fails on its own then) gets an empty table and pays
+    /// nothing more.
+    // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
     fn legacy_frames(&self) -> BagResult<&LegacyFrames> {
         if let Some(built) = self.legacy.get() {
             return Ok(built);
         }
-        let mut channels = std::collections::BTreeSet::new();
+        let mut built = LegacyFrames::default();
+        // Whether `cerulion bag migrate` takes every version 1 channel.
+        let mut migrate_takes_all = true;
         if let Ok(chans) = self.channels() {
             for c in &chans {
                 match channel_header(&c.topic, c.descriptor.as_ref()) {
                     ChannelHeader::Current => {}
                     ChannelHeader::V1 => {
-                        channels.insert(c.id);
+                        built.v1.insert(c.id);
+                        built.channels.insert(c.id);
+                        migrate_takes_all &= c.descriptor.is_none_or(|d| {
+                            d.hash_recipe == cerulion_core::trace::bag::HASH_RECIPE
+                        });
                     }
                     ChannelHeader::Unsupported(v) => return Err(unsupported(&c.topic, v)),
                 }
+                if let Some(r) = remap_of(self.hash_remap.get(), &c.topic, c.descriptor.as_ref()) {
+                    built.remaps.insert(c.id, r);
+                    built.channels.insert(c.id);
+                }
             }
         }
-        let mut built = LegacyFrames {
-            channels,
-            ..Default::default()
-        };
         if !built.channels.is_empty() {
             let grow = WireHeader::SIZE - V1_HEADER_SIZE;
             let mut total = 0usize;
             let mut walk = self.raw_user_frames()?;
             while let Some((channel_id, span)) = walk.next_user_frame()? {
-                if built.channels.contains(&channel_id) {
+                if built.v1.contains(&channel_id) {
                     total = total.saturating_add(span.len + grow);
+                } else if built.channels.contains(&channel_id) {
+                    total = total.saturating_add(span.len);
                 }
             }
             let cap = self.legacy_cap.load(Ordering::Relaxed);
             if total > cap {
-                return Err(BagError::LegacyUpgrade {
-                    reason: format!(
+                let reason = if built.v1.is_empty() {
+                    format!(
+                        "this bag was recorded with the earlier schema hash and its frames \
+                         would take {total} bytes in memory with the current hash, past the \
+                         {cap}-byte limit; `cerulion bag play <BAG>` without `--resim` holds \
+                         none of them"
+                    )
+                } else if migrate_takes_all {
+                    format!(
                         "this bag was recorded with the 32-byte wire header and its frames \
                          would take {total} bytes upgraded in memory, past the {cap}-byte \
                          limit; write a current copy with `cerulion bag migrate <BAG>` and use \
                          that"
-                    ),
-                });
+                    )
+                } else {
+                    format!(
+                        "this bag was recorded with the 32-byte wire header and its frames \
+                         would take {total} bytes upgraded in memory, past the {cap}-byte \
+                         limit; play it with the release that recorded it"
+                    )
+                };
+                return Err(BagError::LegacyUpgrade { reason });
             }
             built.arena.reserve_exact(total);
             let mut walk = self.raw_user_frames()?;
@@ -982,29 +1066,141 @@ impl BagReader {
                 }
                 let src = &self.bytes()[span.offset..span.offset + span.len];
                 let at = built.arena.len();
-                built.arena.resize(at + span.len + grow, 0);
-                match upgrade_v1_frame_into(src, &mut built.arena[at..]) {
-                    Ok(n) => {
-                        built.arena.truncate(at + n);
-                        built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
+                let served = if built.v1.contains(&channel_id) {
+                    built.arena.resize(at + span.len + grow, 0);
+                    match upgrade_v1_frame_into(src, &mut built.arena[at..]) {
+                        Ok(n) => {
+                            built.arena.truncate(at + n);
+                            Some(n)
+                        }
+                        Err(
+                            e @ (FrameUpgradeError::TooShort { .. }
+                            | FrameUpgradeError::SizeMismatch { .. }),
+                        ) => {
+                            built.arena.truncate(at);
+                            self.note_legacy_passthrough(walk.topic(channel_id), &e);
+                            None
+                        }
+                        Err(e) => {
+                            return Err(BagError::LegacyUpgrade {
+                                reason: format!("a frame on '{}': {e}", walk.topic(channel_id)),
+                            })
+                        }
                     }
-                    Err(
-                        e @ (FrameUpgradeError::TooShort { .. }
-                        | FrameUpgradeError::SizeMismatch { .. }),
-                    ) => {
-                        built.arena.truncate(at);
-                        built.index.push((span.offset, LegacySlot::Unchanged));
-                        self.note_legacy_passthrough(walk.topic(channel_id), &e);
-                    }
-                    Err(e) => {
-                        return Err(BagError::LegacyUpgrade {
-                            reason: format!("a frame on '{}': {e}", walk.topic(channel_id)),
-                        })
+                } else {
+                    built.arena.extend_from_slice(src);
+                    Some(span.len)
+                };
+                let Some(n) = served else {
+                    built.index.push((span.offset, LegacySlot::Unchanged));
+                    continue;
+                };
+                if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
+                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
+                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                     }
                 }
+                built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
         }
         Ok(self.legacy.get_or_init(|| built))
+    }
+
+    /// Serve the frames of every channel recorded with the earlier schema hash
+    /// ([`PREVIOUS_HASH_RECIPE`]) with the current hash `remap` holds for it:
+    /// the first 8 bytes of each frame are rewritten, on both the frame walks
+    /// ([`user_frames`](Self::user_frames), [`frame`](Self::frame)) and the
+    /// message streams ([`messages`](Self::messages)). A channel the table
+    /// holds no different hash for, a channel recorded with the current
+    /// recipe and every reserved channel are served as recorded. A frame that
+    /// does not carry its channel's recorded hash is served as recorded and
+    /// counted ([`hash_remap_miss_count`](Self::hash_remap_miss_count)).
+    ///
+    /// The frame walks serve a rewritten channel from the in-memory copy a
+    /// version 1 bag already uses: its frames take memory for the reader's
+    /// lifetime and are refused above [`LEGACY_UPGRADE_CAP_BYTES`]. A caller
+    /// that holds one frame at a time should rewrite it with
+    /// [`remap_frame_schema_hash`] on its own copy instead and install
+    /// nothing.
+    ///
+    /// Call it once, before the first frame walk: the copy is built on that
+    /// walk and cannot change afterwards, so a later call is refused, as is a
+    /// second one.
+    pub fn install_hash_remap(&self, remap: HashRemap) -> BagResult<()> {
+        if self.legacy.get().is_some() {
+            return Err(BagError::HashRemap {
+                reason: "the reader has already built its frame copy without the remap".to_string(),
+            });
+        }
+        self.hash_remap.set(remap).map_err(|_| BagError::HashRemap {
+            reason: "a remap is already installed".to_string(),
+        })
+    }
+
+    /// How many frames of a remapped channel were served UNCHANGED because
+    /// they did not carry the hash their channel recorded (or were shorter
+    /// than the hash). Counted once per accessor that serves one: each message
+    /// stream, and the reader's one copy. The first of a run of them on a topic
+    /// logs a warning, and the run's end is reported once.
+    pub fn hash_remap_miss_count(&self) -> u64 {
+        self.hash_remap_misses.load(Ordering::Relaxed)
+    }
+
+    // hot-path-alloc-ok-fn: recording read path, cold, once per unmatched frame.
+    fn note_hash_remap_miss(&self, topic: &str, miss: &HashRemapMiss) {
+        self.hash_remap_misses.fetch_add(1, Ordering::Relaxed);
+        let decision = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(topic.to_string())
+            .or_default()
+            .on_failure();
+        match decision {
+            RegimeDecision::Loud => tracing::warn!(
+                topic = %topic,
+                error = %miss,
+                "a frame does not carry the schema hash its channel recorded, so it is served \
+                 as recorded; later ones on this topic are counted only"
+            ),
+            RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                topic = %topic,
+                error = %miss,
+                total_failures = total,
+                suppressed,
+                "frames on this topic still do not carry the schema hash their channel \
+                 recorded, so they are served as recorded"
+            ),
+            RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                topic = %topic,
+                error = %miss,
+                suppressed,
+                "a frame does not carry the schema hash its channel recorded"
+            ),
+        }
+    }
+
+    /// A frame of a remapped channel was rewritten: close the topic's regime,
+    /// and say so once when it had hidden repeats. Costs one atomic load until
+    /// a miss has happened.
+    fn note_hash_remap_hit(&self, topic: &str) {
+        if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let recovered = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(topic)
+            .and_then(FailureRegimeLatch::on_success);
+        if let Some(suppressed) = recovered {
+            tracing::info!(
+                topic = %topic,
+                suppressed,
+                "frames on this topic carry the schema hash their channel recorded again"
+            );
+        }
     }
 
     /// A user-frame walk over the MAPPED bytes only, never translated: the
