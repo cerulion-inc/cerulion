@@ -29,6 +29,8 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod audit;
+#[cfg(test)]
+mod body;
 pub mod caller;
 pub mod error;
 pub mod eye;

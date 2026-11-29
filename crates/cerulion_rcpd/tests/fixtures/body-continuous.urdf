@@ -1,0 +1,10 @@
+<robot name="spindle">
+  <link name="base"/>
+  <link name="plate"/>
+  <joint type="continuous" name="spin">
+    <parent link="base"/>
+    <child link="plate"/>
+    <axis xyz="0 0 1"/>
+    <limit velocity="6" effort="2"/>
+  </joint>
+</robot>
