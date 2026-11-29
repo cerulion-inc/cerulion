@@ -874,12 +874,12 @@ hand may turn to reach the position. An explicit approach must match within
 5 degrees. An `unreachable` refusal sends no motion and reports the closest
 pose found; try a nearer point or relax an explicit approach. A plan uses
 the same checks and joint targets as `move_joints`, ramping joints together
-within joint and tip speed limits. Choose clear waypoints: the hand follows
-a joint-space path and the solver does not check collisions.
+within joint and tip speed limits. The hand follows a joint-space path that
+can curve. Choose clear waypoints; the solver does not check collisions.
 
 The motion result adds `tip`: `group`, requested `target`, `planned` pose,
 `position_error_m`, `approach_error_deg` (null when omitted) and
-`approach_change_deg` from the observed direction to the planned one. Read
+`approach_change_deg` (degrees from observed to planned direction). Read
 `state` after the move to see where the hand actually arrived.
 
 ### Gripper actions

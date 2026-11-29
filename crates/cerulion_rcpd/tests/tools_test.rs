@@ -589,13 +589,15 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, false, false).await;
     let mut args = json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.1});
     let tools = rig.client.list_all_tools().await.unwrap();
-    let schema = tools
-        .iter()
-        .find(|t| t.name == "move_tip")
-        .unwrap()
-        .input_schema
-        .as_ref();
-    assert_eq!(schema["required"], json!(["position", "speed", "tip"]));
+    let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
+    let description = tool.description.as_deref().unwrap();
+    assert!(description.contains("Omit approach to keep the hand pointing"));
+    assert!(description.contains("To change direction, give a unit approach"));
+    assert!(description.contains("approach_change_deg"));
+    assert_eq!(
+        tool.input_schema["required"],
+        json!(["position", "speed", "tip"])
+    );
     for (tip, code) in [(None, "invalid_args"), (Some("arm"), "body_unconfirmed")] {
         if let Some(tip) = tip {
             args["tip"] = tip.into();
