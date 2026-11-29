@@ -160,7 +160,16 @@ async fn look_refuses_bad_arguments_and_unknown_or_silent_cameras() {
             "{args}"
         );
     }
-    assert_eq!(rig.stages("look"), vec!["denied"; rows.len()]);
+    let bare = rig.host.call("look", None).await;
+    let bare: Value = serde_json::from_str(&bare.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        bare["error"],
+        json!({"code":"invalid_args","message":shape})
+    );
+    for (camera, code) in [("front", "source_stale"), ("wrist", "invalid_args")] {
+        assert_eq!(rig.remote("look", json!({"camera":camera})).await, code);
+    }
+    assert_eq!(rig.stages("look"), vec!["denied"; rows.len() + 3]);
     assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
 }
 
