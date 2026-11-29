@@ -36,7 +36,7 @@ User reference: docs/rcp.md.
 
 ## Testing
 
-- `cargo test -p cerulion_rcpd`: parallel-safe. In-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn the binary on the default root with unique per-test/per-process topics.
+- `cargo test -p cerulion_rcpd`: in-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn the binary on the default root with unique per-test/per-process topics, and `rcp_switch_test.rs` is `#[serial]` (its stand-in graph uses the process-global manager).
 - `eye_*_test.rs` run against a local stand-in route (no key, no network);
   `eye_graph_test.rs` installs the log subscriber, so one test per binary.
 - `tools_test.rs` plays `tests/oracle/` over MCP; `binary_smoke_test.rs` checks manifest switches; `rcp_switch_test.rs` checks `CERULION_RCP` and RCP 2 latch.
