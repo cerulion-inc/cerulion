@@ -31,4 +31,4 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - In-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs`/`rcp_switch_test.rs` spawn the binary on the default root; `rcp_switch_test.rs` is `#[serial]` (stand-in graph on the global manager).
 - `eye_*_test.rs` use a local stand-in route (no key, no network); `eye_graph_test.rs` installs the log subscriber, so one test per binary.
 - `tools_test.rs` plays `tests/oracle/` over MCP; `rcp_switch_test.rs`: `CERULION_RCP`, RCP 2 latch, Body.
-- With the pinned SO-101 assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`. The lift and sideways vectors check a 0.1 degree bound for those waypoints.
+- With the pinned SO-101 assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`. The lift and sideways vectors bound direction changes to 0.1 degree. The small moves bound wrist travel to 0.15 rad per waypoint (0.25 rad near the wrist flex limit) and tip roll to 0.5 degree.

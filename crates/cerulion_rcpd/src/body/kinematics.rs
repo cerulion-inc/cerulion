@@ -277,6 +277,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roll_is_defined_when_the_approach_reverses() {
+        // docs/rcp.md:881-883. Use x as the half-turn axis, then twist
+        // 45 degrees about -z. Reversing z itself contributes no roll.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let planned = Orientation {
+            approach: [0., 0., -1.],
+            across: [c, -c, 0.],
+        };
+        assert!((observed.roll_change_deg(planned) - 45.).abs() < 1e-12);
+    }
+
+    #[test]
     fn tip_pose_applies_joint_and_fixed_origins_in_the_root_frame() {
         // docs/rcp.md:772-775. With the pan at 90 degrees, the tip point
         // goes through [0, 0.2, -0.8], [-0.2, 0, -0.8], [-0.8, -0.2, 0].
