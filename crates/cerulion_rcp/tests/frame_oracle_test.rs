@@ -481,3 +481,33 @@ fn a_joint_named_twice_is_refused_in_every_joint_map() {
         format!(r#"{{"call_id":1,"outcome":"completed","observation_seq":3,"stop":{stop}}}"#);
     assert_eq!(Outcome::parse(&no_joints).map(|o| o.joints), Ok(None));
 }
+
+#[test]
+fn a_struct_written_as_an_array_is_refused() {
+    let stop = r#"{"latched":false,"generation":0,"motion":"stopped"}"#;
+    let target = r#"{"position":0.1,"speed":0.5}"#;
+    for json in [
+        r#"{"call_id":1,"tool":"hold","args":[0]}"#.to_string(),
+        r#"{"call_id":1,"tool":"move_joints","args":{"targets":{"j1":[0.1,0.5]},"stop_generation":0}}"#.to_string(),
+        r#"[1,"hold",{"stop_generation":0}]"#.to_string(),
+        format!(r#"{{"call_id":1,"tool":"move_joints","args":{{"targets":{{"j1":{target}}},"stop_generation":0}}}}"#)
+            .replace(r#""stop_generation":0}}"#, r#""stop_generation":[0]}}"#),
+    ] {
+        assert!(matches!(CommandFrame::parse(&json), Err(FrameError::Json(_))), "{json}");
+    }
+    let outcome =
+        r#"{"call_id":1,"outcome":"completed","observation_seq":3,"stop":[false,0,"stopped"]}"#;
+    assert!(matches!(Outcome::parse(outcome), Err(FrameError::Json(_))));
+    let observation = r#"{"seq":3,"observed_at_ns":10,"joints":{"j1":[0.1,0.0,0.0]},"stop":{"latched":false,"generation":0},"motion":"idle","operation":null}"#;
+    assert!(matches!(
+        Observation::parse(observation),
+        Err(FrameError::Json(_))
+    ));
+    let fine = format!(
+        r#"{{"call_id":1,"outcome":"completed","reason":"held [x]","observation_seq":3,"stop":{stop}}}"#
+    );
+    assert!(
+        Outcome::parse(&fine).is_ok(),
+        "a bracket inside a string is not an array"
+    );
+}
