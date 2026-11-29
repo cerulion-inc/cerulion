@@ -36,3 +36,4 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - `eye_*_test.rs` use a local stand-in route (no key, no network); `eye_graph_test.rs` installs the log subscriber, so one test per binary.
 - `tools_test.rs` plays `tests/oracle/` over MCP; `rcp_switch_test.rs`: `CERULION_RCP`, RCP 2 latch, Body.
 - With the pinned SO-101 assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`. The lift and sideways vectors bound direction changes to 0.1 degree. The small moves bound wrist travel to 0.15 rad per waypoint (0.25 rad near the wrist flex limit) and tip roll to 0.5 degree.
+- The straight-down plate test bounds the suggested offset against a known gripper site 4 cm inward and 2 cm lower. The retry must also meet the ordinary position and approach tolerances.

@@ -723,6 +723,53 @@ fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
 
 #[test]
 #[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_suggests_a_reachable_plate_position_without_tilting_the_hand() {
+    // docs/rcp.md:888-906. In the MuJoCo model the gripperframe
+    // at [1.05985, 0.67066, -0.71995, 1.62009, 1.5844] is straight down at
+    // [0.175012, -0.218765, 0.04]: a grid point 4 cm inward and 2 cm lower.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let names = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow_flex",
+        "wrist_flex",
+        "wrist_roll",
+    ];
+    let carry = obs(&names, &[1.0602, 0.4615, -0.679, 1.65806, 1.5844]);
+    let at = |[x, y, z]: [f64; 3]| {
+        serde_json::from_value(json!({
+            "position":{"x":x,"y":y,"z":z},"approach":{"x":0,"y":0,"z":-3},"speed":0.065
+        }))
+        .unwrap()
+    };
+    let centre = [0.20, -0.25, 0.06];
+    assert!(matches!(
+        body.solve_tip("arm", &at(centre), &carry),
+        Err(kinematics::inverse::PlanError::Unreachable(_))
+    ));
+    let suggestion = body
+        .nearest_reachable_position("arm", at(centre), &carry)
+        .unwrap();
+    let [x, y, z] = ["x", "y", "z"].map(|k| suggestion[k].as_f64().unwrap());
+    assert!((x * centre[1] - y * centre[0]).abs() < 1e-12);
+    assert!((0.0..=centre[0]).contains(&x));
+    let offset = (x - centre[0]).hypot(y - centre[1]).hypot(z - centre[2]);
+    assert!(
+        offset > 0. && offset <= 0.04_f64.hypot(0.02) + 1e-12,
+        "{suggestion}"
+    );
+    let (targets, plan) = body.solve_tip("arm", &at([x, y, z]), &carry).ok().unwrap();
+    body.judge(&targets).unwrap();
+    assert!(plan["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(plan["approach_error_deg"].as_f64().unwrap() <= 5.);
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
 fn registered_camera_points_match_mujoco_cap_rays() {
     // docs/rcp.md, Locating a point. MuJoCo 4.0.1 mj_ray against kitchen.xml:
     // both pixel-centre rays hit jar_cap at world z=0.082. The PNG rounds
