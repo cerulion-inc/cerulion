@@ -329,6 +329,39 @@ fn a_frame_that_does_not_carry_the_recorded_hash_is_rejected_not_rewritten() {
     assert_eq!(summary.topics[0].rejected, 1, "the stray frame is rejected");
 }
 
+/// A stray frame on a channel whose hash did not change is not published
+/// either: every frame of an earlier-recipe channel must carry its recorded hash.
+#[test]
+fn a_stray_frame_on_a_channel_that_kept_its_hash_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = format!("/earlier/kept_stray/{}", unique());
+    let current = current_bag(dir.path(), &topic, "geometry_msgs/Pose", POSE_BOTH);
+    let stray: u64 = 0xfeed_face_cafe_beef;
+    let hashes = BTreeMap::from([(topic.clone(), POSE_BOTH)]);
+    let edited = restamp_bag_with_earlier_hash_editing(
+        &std::fs::read(&current).unwrap(),
+        &hashes,
+        |_, f| {
+            if WireHeader::read_from_buf(f).map(|h| h.sequence) == Some(8) {
+                f[..8].copy_from_slice(&stray.to_le_bytes());
+            }
+        },
+    );
+    let bag2 = dir.path().join("kept_stray.mcap");
+    std::fs::write(&bag2, edited).unwrap();
+
+    let mgr = manager("kept_stray");
+    let sub = mgr.create_subscriber(&topic).expect("subscriber");
+    let (summary, _banner) = play_once(&mgr, &bag2);
+    assert_eq!(summary.topics[0].injected, 2, "the two good frames play");
+    assert_eq!(summary.topics[0].rejected, 1, "the stray frame is rejected");
+    let seqs: Vec<u32> = drain(&sub)
+        .iter()
+        .map(|f| WireHeader::read_from_buf(f).unwrap().sequence)
+        .collect();
+    assert!(!seqs.contains(&8), "the stray frame reached the subscriber");
+}
+
 /// A frame in an earlier-recipe channel that already carries the CURRENT hash
 /// would pass the subscriber's check if it were published as it is, so the
 /// player refuses it and counts it as rejected.
@@ -386,5 +419,62 @@ fn two_plays_of_an_earlier_recipe_recording_are_identical() {
     assert_eq!(
         banner_a.replace(&bag.display().to_string(), ""),
         banner_b.replace(&bag.display().to_string(), "")
+    );
+}
+
+/// `bag migrate` of an earlier-recipe recording writes a bag that plays with the
+/// current hash and needs no remap: no banner line about the earlier hash, no
+/// rejected frame, and the subscriber receives the oracle frames. The input has
+/// 32-byte headers as well, so one pass upgrades both.
+#[test]
+fn a_migrated_earlier_recipe_recording_plays_with_the_current_hash() {
+    use cerulion_cli_engine::bag_migrate::{
+        bag_migrate, MigrateOptions, MigrateOutcome, MigrationStamp,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let topic = format!("/earlier/migrated/{}", unique());
+    let earlier = earlier_bag(
+        dir.path(),
+        &topic,
+        "sensor_msgs/Imu",
+        IMU_CURRENT,
+        IMU_EARLIER,
+    );
+    let v1 = dir.path().join("v1.mcap");
+    std::fs::write(&v1, downgrade_bag_to_v1(&std::fs::read(&earlier).unwrap())).unwrap();
+    let migrated = dir.path().join("migrated.mcap");
+    let mut confirm = |_: &str| -> cerulion_cli_engine::error::CliResult<bool> {
+        unreachable!("--yes was passed")
+    };
+    let report = bag_migrate(
+        &v1,
+        &MigrateOptions {
+            out: Some(migrated.clone()),
+            assume_yes: true,
+            ..Default::default()
+        },
+        MigrationStamp::at_epoch_ns(1_753_000_000_000_000_000),
+        false,
+        &mut confirm,
+    )
+    .expect("migrate");
+    assert_eq!(report.outcome, MigrateOutcome::Written);
+
+    let r = cerulion_bag::BagReader::open(&migrated).unwrap();
+    let d = r.channels().unwrap()[0].descriptor.unwrap();
+    assert_eq!(
+        (d.hash_recipe, d.schema_hash),
+        (4, IMU_CURRENT),
+        "PRECONDITION: the output states the current recipe and hash"
+    );
+    drop(r);
+
+    let (got, banner, summary) = play_and_collect(&manager("migrated"), &migrated, &topic, 6);
+    assert_delivers(&got, &oracle(IMU_CURRENT));
+    assert_eq!(summary.topics[0].rejected, 0);
+    assert!(
+        !banner.contains("before hash recipe 4"),
+        "a migrated bag needs no rewrite on play, got: {banner}"
     );
 }

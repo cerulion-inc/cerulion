@@ -2111,9 +2111,10 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
 ///   unresolvable schemas are skipped.
 /// * Skips topics whose bag channel was NOT recorded under the current hash
 ///   recipe, unless the earlier recipe's hash maps to a current one (the
-///   reader then serves the frames with it); (a legacy bag would carry a recipe-1 frame hash that is
-///   not comparable to the current registry hash: those surface as an
-///   unexplained byte mismatch, out of this preflight's scope).
+///   reader then serves the frames with it). A legacy bag would carry a
+///   recipe-1 frame hash that is not comparable to the current registry hash:
+///   those surface as an unexplained byte mismatch, out of this preflight's
+///   scope.
 /// * A `channels()` read failure conservatively DISABLES the preflight (the
 ///   replay proceeds) rather than misclassifying a bag read error as schema drift.
 ///

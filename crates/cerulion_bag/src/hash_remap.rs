@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 /// `schema_hash` is the key, so a channel recorded with the current recipe is
 /// never rewritten, whatever the table holds. An entry that maps a hash to
 /// itself is allowed and changes nothing: a type with no variable nested
-/// field and no nested array has the same hash under both recipes.
+/// field and no nested array has the same hash under both recipes; a reader
+/// still checks the frames of such a channel, but rewrites no byte of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HashRemap {
     to_current: BTreeMap<u64, u64>,
@@ -45,12 +46,6 @@ impl HashRemap {
     /// The current hash for a recorded one, if the table holds it.
     pub fn get(&self, recorded: u64) -> Option<u64> {
         self.to_current.get(&recorded).copied()
-    }
-
-    /// The current hash for `recorded`, only when it differs from it: the
-    /// channels a reader must rewrite.
-    pub(crate) fn changed(&self, recorded: u64) -> Option<u64> {
-        self.get(recorded).filter(|&current| current != recorded)
     }
 
     /// True when the table holds no entry.
@@ -153,16 +148,14 @@ mod tests {
     }
 
     #[test]
-    fn the_table_reports_only_a_hash_that_changes() {
+    fn the_table_holds_each_hash_it_was_given() {
         let mut t = HashRemap::new();
         assert!(t.is_empty());
         t.insert(1, 2);
         t.insert(3, 3);
         assert_eq!(t.get(1), Some(2));
-        assert_eq!(t.changed(1), Some(2));
         assert_eq!(t.get(3), Some(3));
-        assert_eq!(t.changed(3), None);
-        assert_eq!(t.changed(9), None);
+        assert_eq!(t.get(9), None);
         t.insert(1, 7);
         assert_eq!(t.get(1), Some(7));
     }
