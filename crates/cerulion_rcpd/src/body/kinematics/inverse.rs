@@ -36,6 +36,7 @@ const SEARCH_EPSILON: f64 = 0.00002;
 const JOINT_STEP_EPSILON: f64 = 1e-9;
 const ANGLE_SCORE_SCALE: f64 = POSITION_TOLERANCE / ANGLE_TOLERANCE;
 const HOLD_RESOLUTION_DEG: f64 = SEARCH_EPSILON / ANGLE_SCORE_SCALE;
+const RAMP_TRAVEL_RESERVE_S: f64 = 0.001;
 const TASK_ROWS: usize = 9;
 type Task = [f64; TASK_ROWS];
 
@@ -310,29 +311,43 @@ fn synchronized(
     best: &[f64],
     speed: f64,
 ) -> Targets {
-    // Bound speed along the joint path: a rotating joint sweeps at most
-    // its angle times the total downstream lever length. Translations add directly.
+    let delta = |a: &Axis<'_>| (best[a.index] - start[a.index]).abs();
+    let moving = axes.iter().any(|a| delta(a) != 0.);
+    // The driver can start from a newer sample. Give moving plans a small
+    // travel allowance on each axis so tiny corrections do not creep.
+    let budget = |a: &Axis<'_>| {
+        if moving {
+            delta(a).max(a.max_speed * RAMP_TRAVEL_RESERVE_S)
+        } else {
+            0.
+        }
+    };
+    // Include the allowance in the tip speed bound. A rotating joint sweeps
+    // its angle times the downstream lever length; translations add directly.
+    let mut targets = axes.iter().peekable();
     let mut reach = norm(tip.point);
     let mut travel = 0.;
     for (i, s) in chain.iter().enumerate() {
-        let delta = (best[i] - start[i]).abs();
-        travel += if s.slide { delta } else { reach * delta };
+        if let Some(axis) = targets.next_if(|a| a.index == i) {
+            let span = budget(axis);
+            travel += if s.slide { span } else { reach * span };
+        }
         if s.slide {
             reach += best[i].abs().max(start[i].abs());
         }
         reach += norm(s.origin);
     }
-    let duration = axes.iter().fold(travel / speed, |t, a| {
-        t.max((best[a.index] - start[a.index]).abs() / a.max_speed)
-    });
+    let duration = axes
+        .iter()
+        .fold(travel / speed, |t, a| t.max(budget(a) / a.max_speed));
     axes.into_iter()
         .map(|a| {
             let position = best[a.index];
-            let delta = (position - start[a.index]).abs();
-            let speed = if delta == 0. {
+            let span = budget(&a);
+            let speed = if span == 0. {
                 a.max_speed
             } else {
-                (delta / duration).min(a.max_speed)
+                (span / duration).min(a.max_speed)
             };
             (a.name.to_owned(), JointTarget { position, speed })
         })
@@ -414,5 +429,60 @@ impl BodyView {
         }
         let targets = synchronized(tip, chain, axes, &start, &best.joints, goal.speed);
         Ok((targets, report))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_newer_driver_sample_does_not_stall_a_small_tip_correction() {
+        // docs/rcp.md:807-812, 877-878. Two unit levers give the shoulder twice
+        // the tip speed contribution of the wrist. The driver sees 3 milliradians
+        // more shoulder travel than the planner saw.
+        let segment = |name: &str, origin| Segment {
+            joint: Some(name.into()),
+            slide: false,
+            axis: Z,
+            origin,
+            rotation: [X, Y, Z],
+        };
+        let chain = [segment("wrist", X), segment("shoulder", [0.; 3])];
+        let tip = Tip {
+            link: "tip".into(),
+            point: X,
+            approach: Z,
+        };
+        let axes = || {
+            ["wrist", "shoulder"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| Axis {
+                    index,
+                    name,
+                    lo: -1.,
+                    hi: 1.,
+                    max_speed: 10.,
+                })
+                .collect()
+        };
+        let start = [0., 0.];
+        let target = [0.16, 0.0003];
+        let targets = synchronized(&tip, &chain, axes(), &start, &target, 0.05);
+        let wrist = targets["wrist"];
+        let shoulder = targets["shoulder"];
+        assert_eq!([wrist.position, shoulder.position], target);
+        assert!(wrist.speed > 0. && wrist.speed <= 10.);
+        assert!(shoulder.speed > 0. && shoulder.speed <= 10.);
+        assert!(wrist.speed + 2. * shoulder.speed <= 0.05 + 1e-12);
+        let deadline = (0.16 / wrist.speed).max(0.0003 / shoulder.speed) + 3.;
+        let actual_shoulder_travel = 0.0033 / shoulder.speed;
+        assert!(actual_shoulder_travel < deadline);
+
+        let stationary = synchronized(&tip, &chain, axes(), &start, &start, 0.05);
+        assert!(stationary
+            .values()
+            .all(|q| q.position == 0. && q.speed == 10.));
     }
 }

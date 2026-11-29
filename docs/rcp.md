@@ -874,8 +874,8 @@ It prefers to retain orientation (roll for an explicit approach), then move
 the joints as little as possible. The hand can turn to reach the position or
 stay put if already within tolerance. An `unreachable` refusal sends no motion
 and reports the closest pose found; try a nearer point or relax the approach.
-The plan uses the same checks and targets as `move_joints` and ramps the
-joints together within joint and tip speed limits. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.
+The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
+Small corrections leave room for newer joint readings. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.
 
 The result adds `tip`: `group`, `target`, `planned`, `position_error_m`,
 `approach_error_deg` (null when omitted), `approach_change_deg` (turn) and
