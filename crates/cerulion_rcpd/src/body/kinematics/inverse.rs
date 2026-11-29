@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Bounded damped least squares for a point and an optional direction.
+//! Bounded damped least squares for a point and a required or preferred direction.
 
 use super::*;
 use cerulion_rcp::{IndexMap, JointTarget};
@@ -31,6 +31,9 @@ pub(crate) const MAX_TIP_SPEED: f64 = 0.25;
 const POSITION_TOLERANCE: f64 = 0.005;
 const ANGLE_TOLERANCE: f64 = 5.;
 const ANGLE_WEIGHT: f64 = 0.1;
+const SEARCH_EPSILON: f64 = 0.00002;
+const ANGLE_SCORE_SCALE: f64 = POSITION_TOLERANCE / ANGLE_TOLERANCE;
+const HOLD_RESOLUTION_DEG: f64 = SEARCH_EPSILON / ANGLE_SCORE_SCALE;
 type Task = [f64; 6];
 
 impl TipGoal {
@@ -132,26 +135,50 @@ fn angle_deg(from: V, to: V) -> f64 {
     norm(cross(from, to)).atan2(dot(from, to)).to_degrees()
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Required(V),
+    Hold(V),
+}
+
+#[derive(PartialEq, PartialOrd)]
+struct Rank {
+    missed: bool,
+    error: f64,
+    position_tie_break: f64,
+}
+
+struct Solution {
+    joints: Vec<f64>,
+    rank: Rank,
+}
+
 fn search(
     tip: &Tip,
     chain: &[Segment],
     axes: &[Axis<'_>],
     start: &[f64],
     pos: V,
-    approach: Option<V>,
-) -> (Vec<f64>, bool) {
+    direction: Direction,
+    weight: f64,
+) -> Solution {
+    let (approach, required) = match direction {
+        Direction::Required(v) => (v, true),
+        Direction::Hold(v) => (v, false),
+    };
     let task = |(p, d): (V, V)| -> Task {
-        let d = if approach.is_some() {
-            scale(d, ANGLE_WEIGHT)
-        } else {
-            [0.; 3]
-        };
+        let d = scale(d, weight);
         [p[0], p[1], p[2], d[0], d[1], d[2]]
     };
-    let wanted = task((pos, approach.unwrap_or([0.; 3])));
-    let mut best = start.to_vec();
-    let mut best_score = f64::INFINITY;
-    let mut accepted = false;
+    let wanted = task((pos, approach));
+    let mut best = Solution {
+        joints: start.to_vec(),
+        rank: Rank {
+            missed: true,
+            error: f64::INFINITY,
+            position_tie_break: 0.,
+        },
+    };
     for seed in 0..7 {
         let mut q = start.to_vec();
         for (j, axis) in axes.iter().enumerate() {
@@ -161,15 +188,32 @@ fn search(
         for _ in 0..96 {
             let pose = forward(tip, chain, &q);
             let distance = position_error(pos, pose.0);
-            let degrees = approach.map_or(0., |v| angle_deg(pose.1, v));
-            let fits = distance <= POSITION_TOLERANCE && degrees <= ANGLE_TOLERANCE;
-            let cost = distance.hypot(degrees * (POSITION_TOLERANCE / ANGLE_TOLERANCE));
-            if (fits && !accepted) || (fits == accepted && cost < best_score) {
-                accepted = fits;
-                best_score = cost;
-                best.clone_from(&q);
+            let degrees = angle_deg(pose.1, approach);
+            let pose_cost = distance.hypot(degrees * ANGLE_SCORE_SCALE);
+            let fits = distance <= POSITION_TOLERANCE && (!required || degrees <= ANGLE_TOLERANCE);
+            let (error, position_tie_break) = if required {
+                (pose_cost, 0.)
+            } else if fits {
+                // Treat turns within numerical resolution alike so a closer point wins.
+                let turn = if degrees <= HOLD_RESOLUTION_DEG {
+                    0.
+                } else {
+                    degrees
+                };
+                (turn, distance)
+            } else {
+                (distance, 0.)
+            };
+            let rank = Rank {
+                missed: !fits,
+                error,
+                position_tie_break,
+            };
+            if rank < best.rank {
+                best.rank = rank;
+                best.joints.clone_from(&q);
             }
-            if cost < 0.00002 {
+            if (if weight == 0. { distance } else { pose_cost }) < SEARCH_EPSILON {
                 break;
             }
             let value = task(pose);
@@ -195,11 +239,11 @@ fn search(
                 q[axis.index] = (q[axis.index] + d * step).clamp(axis.lo, axis.hi);
             }
         }
-        if accepted {
+        if !best.rank.missed && (required || best.rank.error == 0.) {
             break;
         }
     }
-    (best, accepted)
+    best
 }
 
 fn synchronized(
@@ -280,8 +324,17 @@ impl BodyView {
         }
         let pos = goal.position.vector();
         let approach = goal.approach.and_then(|a| unit(a.vector()));
-        let (best, accepted) = search(tip, chain, &axes, &start, pos, approach);
-        let (p, d) = forward(tip, chain, &best);
+        let observed = forward(tip, chain, &start).1;
+        let direction = approach.map_or(Direction::Hold(observed), Direction::Required);
+        let mut best = search(tip, chain, &axes, &start, pos, direction, ANGLE_WEIGHT);
+        if approach.is_none() && (best.rank.missed || best.rank.error != 0.) {
+            // A direction preference must not rule out a reachable position.
+            let fallback = search(tip, chain, &axes, &start, pos, direction, 0.);
+            if fallback.rank < best.rank {
+                best = fallback;
+            }
+        }
+        let (p, d) = forward(tip, chain, &best.joints);
         let distance = position_error(pos, p);
         let angle = approach.map(|v| angle_deg(d, v));
         if !distance.is_finite() {
@@ -291,11 +344,12 @@ impl BodyView {
             ));
         }
         let report = json!({"group":group,"target":{"position":xyz(pos),"approach":approach.map(xyz)},
-            "planned":{"position":xyz(p),"approach":xyz(d)},"position_error_m":distance,"approach_error_deg":angle});
-        if !accepted {
+            "planned":{"position":xyz(p),"approach":xyz(d)},"position_error_m":distance,"approach_error_deg":angle,
+            "approach_change_deg":angle_deg(observed,d)});
+        if best.rank.missed {
             return Err(PlanError::Unreachable(report));
         }
-        let targets = synchronized(tip, chain, axes, &start, &best, goal.speed);
+        let targets = synchronized(tip, chain, axes, &start, &best.joints, goal.speed);
         Ok((targets, report))
     }
 }

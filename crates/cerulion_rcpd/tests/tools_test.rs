@@ -507,7 +507,7 @@ async fn tip_and_gripper_calls_explain_which_stop_needs_attention() {
 
 #[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
-    // docs/rcp.md:864-883. Rotating a 0.1 m lever by one radian.
+    // docs/rcp.md:864-883. A 0.1 m lever must rotate from 0.25 to about 1 radian.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},"speed":0.05});
@@ -518,7 +518,8 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
     assert_eq!(command["args"]["stop_generation"], 0);
     assert_eq!(command["args"]["targets"].as_object().unwrap().len(), 1);
     let joint = &command["args"]["targets"]["shoulder"];
-    assert!((joint["position"].as_f64().unwrap() - 1.).abs() < 0.001);
+    let radians = joint["position"].as_f64().unwrap();
+    assert!((radians - 1.).abs() < 0.051);
     assert!((joint["speed"].as_f64().unwrap() - 0.5).abs() < 1e-9);
     assert_eq!(rig.stages("move_tip"), ["intent"]);
     rig.driver.outcome(&command, "completed", None, false, 0);
@@ -526,8 +527,14 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
     assert!(!error);
     assert_eq!(result["operation_id"], command["call_id"]);
     assert_eq!(result["outcome"], "completed");
-    assert_eq!(result["tip"]["group"], "arm");
-    assert!(result["tip"]["position_error_m"].as_f64().unwrap() <= 0.005);
+    let tip = &result["tip"];
+    assert_eq!(tip["group"], "arm");
+    assert!(tip["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(tip["target"]["approach"].is_null());
+    assert!(tip["approach_error_deg"].is_null());
+    let turn = tip["approach_change_deg"].as_f64().unwrap();
+    assert!(turn > 40.);
+    assert!((turn - (radians - 0.25).to_degrees()).abs() < 1e-9);
     assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
 }
 
@@ -559,6 +566,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert!((best["position_error_m"].as_f64().unwrap() - 1.).abs() < 0.0001);
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
+    assert!((best["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
     let sideways =
         json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
     let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
@@ -566,6 +574,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert_eq!(result["error"]["code"], "unreachable");
     assert!(result["tip"]["position_error_m"].as_f64().unwrap() < 0.0001);
     assert_eq!(result["tip"]["approach_error_deg"], 90.);
+    assert!((result["tip"]["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
     assert!(rig.stages("move_tip").iter().all(|s| s == "denied"));
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
