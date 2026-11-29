@@ -44,6 +44,30 @@ impl From<serde_json::Error> for FrameError {
     }
 }
 
+// Every frame holds only objects, strings, numbers, booleans and null, but
+// serde's derived readers also take a struct from an array of its fields.
+// A remote call's `caller` is dropped unread, so its shape is not checked.
+fn refuse_arrays(json: &str) -> Result<(), FrameError> {
+    fn holds_array(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(_) => true,
+            serde_json::Value::Object(map) => map.values().any(holds_array),
+            _ => false,
+        }
+    }
+    let frame: serde_json::Value = serde_json::from_str(json)?;
+    let holds = match &frame {
+        serde_json::Value::Object(map) => {
+            (map.iter()).any(|(key, value)| key != "caller" && holds_array(value))
+        }
+        other => holds_array(other),
+    };
+    if holds {
+        return Err(FrameError::Json("a frame holds no JSON arrays".into()));
+    }
+    Ok(())
+}
+
 fn check_finite(value: f64, field: impl FnOnce() -> String) -> Result<(), FrameError> {
     if !value.is_finite() {
         return Err(FrameError::NonFinite { field: field() });
@@ -141,6 +165,7 @@ struct ReasonArgs<G> {
 impl CommandFrame {
     /// Parse and validate a JSON command frame from `driver.command_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let raw: RawCommandFrame<'_> = serde_json::from_str(json)?;
         let args = raw.args.get();
         let command = match raw.tool.as_str() {
@@ -281,6 +306,7 @@ pub struct Outcome {
 impl Outcome {
     /// Parse and validate a JSON outcome frame from `driver.outcome_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let frame: Self = serde_json::from_str(json)?;
         frame.validate().map(|()| frame)
     }
@@ -409,6 +435,7 @@ pub struct Observation {
 impl Observation {
     /// Parse and validate a JSON observation frame from `driver.observation_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let frame: Self = serde_json::from_str(json)?;
         frame.validate().map(|()| frame)
     }

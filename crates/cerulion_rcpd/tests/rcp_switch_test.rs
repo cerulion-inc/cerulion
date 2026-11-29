@@ -18,6 +18,7 @@ use cerulion_rcpd::tools::{latch_path, ReceiptLock, ESTOP_CLEAR_TOOL, ESTOP_TOOL
 use cerulion_rcpd::{RCP_CAPABILITY_KEY, RCP_ENV, SERVER_NAME};
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::{json, Value};
+use serial_test::serial;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const INIT_PARAMS: &str =
@@ -206,6 +207,7 @@ impl Drop for Daemon {
 
 /// docs/rcp.md, RCP version switch: unset/1/2 start, log `rcp`, report capability; RCP 1 unlatched.
 #[test]
+#[serial]
 fn unset_one_and_two_start_and_report_rcp() {
     let cases = [
         (None, 1, false),
@@ -239,6 +241,7 @@ fn unset_one_and_two_start_and_report_rcp() {
 
 /// docs/rcp.md, RCP version switch: bad values refuse in 1 line (exit 2) before lock/transport.
 #[test]
+#[serial]
 fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
     let dir = tempfile::tempdir().unwrap();
     let m = dir.path().join("rcp.yaml");
@@ -275,6 +278,7 @@ fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
 /// docs/rcp.md, RCP version switch: RCP 2 starts latched, refuses until clear, keeps `.estop`,
 /// matches the hand-written oracle, and repeats identically across two runs.
 #[test]
+#[serial]
 fn rcp2_starts_latched_refuses_until_clear_keeps_file_and_is_deterministic() {
     let run_rcp2 = |tag: &str| {
         let (_d, prefix, m, r, estop) = env(tag, "");
@@ -314,6 +318,7 @@ fn rcp2_starts_latched_refuses_until_clear_keeps_file_and_is_deterministic() {
 
 /// docs/rcp.md, RCP version switch: RCP 2 re-engage (`clear`, `estop`, denied, `clear`, file kept).
 #[test]
+#[serial]
 fn rcp2_reengage_estop_denies_mutation_until_second_clear_and_keeps_file() {
     let (_d, prefix, m, r, estop) = env("rcp2_reengage", "");
     let graph = Graph::spawn(&prefix);
@@ -334,6 +339,7 @@ fn rcp2_reengage_estop_denies_mutation_until_second_clear_and_keeps_file() {
 
 /// docs/rcp.md, RCP version switch: RCP 1 after RCP 2 starts latched and clears by deleting `.estop`.
 #[test]
+#[serial]
 fn rcp1_after_rcp2_starts_latched_and_clears_by_deleting_file() {
     let (_d, prefix, m, r, estop) = env("cross", "");
     let graph = Graph::spawn(&prefix);
@@ -352,6 +358,7 @@ fn rcp1_after_rcp2_starts_latched_and_clears_by_deleting_file() {
 
 /// docs/rcp.md, RCP version switch: deleting `.estop` never releases RCP 2; existing file kept.
 #[test]
+#[serial]
 fn deleting_estop_file_never_releases_rcp2_and_existing_file_is_preserved() {
     let (_d, _, m, r, estop) = env("rcp2_restart", "");
     let _ = Daemon::spawn(&m, &r, Some("2")).stop();
@@ -368,6 +375,7 @@ fn deleting_estop_file_never_releases_rcp2_and_existing_file_is_preserved() {
 
 /// docs/rcp.md, RCP version switch: held lock refuses before creating `.estop`.
 #[test]
+#[serial]
 fn rcp2_held_lock_refuses_before_creating_estop_file() {
     let (_d, _, m, r, estop) = env("rcp2_lock", "");
     let _lock = ReceiptLock::acquire(&r).unwrap();
@@ -379,6 +387,7 @@ fn rcp2_held_lock_refuses_before_creating_estop_file() {
 
 /// docs/rcp.md, RCP version switch: RCP 2 refuses `limits.estop_clear: operator`; RCP 1 unchanged.
 #[test]
+#[serial]
 fn rcp2_operator_clear_refuses_to_start() {
     let (dir, _, m, r, estop) = env("rcp2_op", "limits:\n  estop_clear: operator\n");
     let out = run_bin(&m, &r, "2");
