@@ -88,10 +88,10 @@ fn unique() -> u64 {
     (std::process::id() as u64) << 20 | N.fetch_add(1, Ordering::Relaxed)
 }
 
-fn frame(seq: u32, payload: &[u8]) -> Vec<u8> {
+fn frame(hash: u64, seq: u32, payload: &[u8]) -> Vec<u8> {
     let total = WireHeader::SIZE + payload.len();
     let header = WireHeader {
-        schema_hash: HASH,
+        schema_hash: hash,
         total_size: total as u32,
         offset_table_offset: 0,
         offset_table_count: 0,
@@ -118,15 +118,19 @@ fn frame(seq: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 fn write_bag(dir: &Path, name: &str, topic: &str, frames: usize) -> PathBuf {
+    write_bag_with_hash(dir, name, topic, frames, HASH)
+}
+
+fn write_bag_with_hash(dir: &Path, name: &str, topic: &str, frames: usize, hash: u64) -> PathBuf {
     let path = dir.join(name);
     let schemas = vec![TopicSchema {
         topic: topic.to_string(),
         schema_name: "geometry_msgs/Vector3".to_string(),
-        schema_hash: HASH,
+        schema_hash: hash,
         wire_fixed_size: 24,
     }];
     let bodies: Vec<Vec<u8>> = (0..frames)
-        .map(|i| frame(i as u32, &[i as u8; 32]))
+        .map(|i| frame(hash, i as u32, &[i as u8; 32]))
         .collect();
     let mut w = BagWriter::create(&path, BagWriterConfig::default(), &schemas).expect("create");
     w.write_chunk(|scope| {
@@ -331,9 +335,7 @@ fn the_play_loop_allocates_nothing_per_frame() {
     // says WHICH one regressed instead of only that something did.
     let s_small = min_over_reps(|| measured_scan_once(&small));
     let s_large = min_over_reps(|| measured_scan_once(&large));
-    let a_small = min_over_reps(|| measured_play_once(&small));
-    let a_large = min_over_reps(|| measured_play_once(&large));
-    eprintln!("alloc probe: scan {s_small} -> {s_large}; play {a_small} -> {a_large} (N = {N})");
+    eprintln!("alloc probe: scan {s_small} -> {s_large} (N = {N})");
     assert!(s_large >= s_small, "scan measurement inverted");
     assert_eq!(
         s_large - s_small,
@@ -342,6 +344,15 @@ fn the_play_loop_allocates_nothing_per_frame() {
         s_large - s_small
     );
 
+    assert_play_loop_is_flat(&small, &large, N);
+}
+
+/// The play loop of `small` and `large` (the same bag at N and 2N frames)
+/// allocates nothing per frame: the count does not scale with the frame count.
+fn assert_play_loop_is_flat(small: &Path, large: &Path, n: usize) {
+    let a_small = min_over_reps(|| measured_play_once(small));
+    let a_large = min_over_reps(|| measured_play_once(large));
+    eprintln!("alloc probe: play {a_small} -> {a_large} (N = {n})");
     // The contract is "the allocation count does not SCALE with frame count", so
     // the test is on the delta's MAGNITUDE, signed.
     //
@@ -362,18 +373,54 @@ fn the_play_loop_allocates_nothing_per_frame() {
     // so the waived amount scales with the frame count exactly as a per frame
     // regression would. Subtract the known loans for the EXTRA frames and keep
     // the original band on the remainder, which leaves the discriminator at
-    // full strength: a genuine per frame allocation still costs another N and
+    // full strength: a genuine per frame allocation still costs another n and
     // still fails by 25x. `cerulion_core/tests/upstream_waivers_test` fails
     // closed when the iceoryx2 pin moves off the version this waiver names.
-    let waived = cerulion_core::testing::upstream_2035_publish_allocs(N as u64) as i64;
+    let waived = cerulion_core::testing::upstream_2035_publish_allocs(n as u64) as i64;
     let delta = (a_large as i64 - a_small as i64) - waived;
-    let scaled_bound = (N / 25) as i64;
+    let scaled_bound = (n / 25) as i64;
     assert!(
         delta.abs() <= scaled_bound,
         "the play loop must allocate NOTHING PER FRAME beyond the {waived} that upstream 2035 \
-         costs: {N} extra frames moved the count by {delta} allocation(s) after subtracting \
-         those ({a_small} for {N} frames, {a_large} for {}), which exceeds the \
-         +/-{scaled_bound} noise band. A per-frame allocation of ours would cost about {N}.",
-        N * 2
+         costs: {n} extra frames moved the count by {delta} allocation(s) after subtracting \
+         those ({a_small} for {n} frames, {a_large} for {}), which exceeds the \
+         +/-{scaled_bound} noise band. A per-frame allocation of ours would cost about {n}.",
+        n * 2
     );
+}
+
+/// A recording made with the earlier schema hash is played with the hash
+/// rewritten in a copy reserved before the loop: that adds no per-frame
+/// allocation. `geometry_msgs/PoseStamped` is a type whose hash moved; both
+/// hashes are wire captures, not computed here.
+#[test]
+fn the_play_loop_allocates_nothing_per_frame_for_an_earlier_recipe_bag() {
+    const CURRENT: u64 = 0x3fc2_d60f_d831_0b34;
+    const EARLIER: u64 = 0x7bae_8da2_598b_0993;
+    const N: usize = 5_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let topic = format!("/play/alloc/earlier/{}", unique());
+    let hashes = std::collections::BTreeMap::from([(topic.clone(), EARLIER)]);
+    let earlier = |name: &str, frames: usize| {
+        let current =
+            write_bag_with_hash(dir.path(), &format!("cur_{name}"), &topic, frames, CURRENT);
+        let bytes = cerulion_bag::legacy_fixture::restamp_bag_with_earlier_hash(
+            &std::fs::read(&current).unwrap(),
+            &hashes,
+        );
+        let out = dir.path().join(name);
+        std::fs::write(&out, bytes).unwrap();
+        out
+    };
+    let small = earlier("small.mcap", N);
+    let large = earlier("large.mcap", N * 2);
+    let r = cerulion_bag::BagReader::open(&small).unwrap();
+    let d = r.channels().unwrap()[0].descriptor.unwrap();
+    assert_eq!(
+        (d.hash_recipe, d.schema_hash),
+        (3, EARLIER),
+        "PRECONDITION: the bag is an earlier-recipe recording"
+    );
+    drop(r);
+    assert_play_loop_is_flat(&small, &large, N);
 }

@@ -77,6 +77,16 @@ pub fn downgrade_bag_to_v1_editing(bytes: &[u8], edit: impl FnMut(&str, &mut Vec
 /// rest of each frame is what the source bag held. Compose with
 /// [`downgrade_bag_to_v1`] for a recording with the 32-byte header as well.
 pub fn restamp_bag_with_earlier_hash(bytes: &[u8], hashes: &BTreeMap<String, u64>) -> Vec<u8> {
+    restamp_bag_with_earlier_hash_editing(bytes, hashes, |_, _| {})
+}
+
+/// [`restamp_bag_with_earlier_hash`], handing each restamped user frame to
+/// `edit` (with its topic) before it is written, so a test can damage one.
+pub fn restamp_bag_with_earlier_hash_editing(
+    bytes: &[u8],
+    hashes: &BTreeMap<String, u64>,
+    mut edit: impl FnMut(&str, &mut Vec<u8>),
+) -> Vec<u8> {
     rewrite_user_channels(
         bytes,
         false,
@@ -90,6 +100,7 @@ pub fn restamp_bag_with_earlier_hash(bytes: &[u8], hashes: &BTreeMap<String, u64
             if let Some(&hash) = hashes.get(topic) {
                 frame[..8].copy_from_slice(&hash.to_le_bytes());
             }
+            edit(topic, frame);
         },
     )
 }
