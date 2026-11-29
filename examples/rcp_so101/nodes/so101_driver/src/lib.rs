@@ -37,6 +37,13 @@ pub struct So101Driver {
     joint_target: JointState,
 
     flow: Tick,
+    // Scratch is refilled before use; the flow holds the state needed for replay.
+    #[cerulion(reconstruct)]
+    frames: Vec<(u64, Input)>,
+    #[cerulion(reconstruct)]
+    target_names: Vec<u8>,
+    #[cerulion(reconstruct)]
+    target_positions: Vec<f64>,
     #[cerulion(reconstruct)]
     command_faults: FailureRegimeLatch,
     #[cerulion(reconstruct)]
@@ -69,22 +76,25 @@ impl So101Driver {
                 let (input, error) = wire::command(frame.data());
                 report_read(&mut self.command_faults, "command", error.as_deref());
                 (frame.wire_timestamp_ns(), input)
-            }))
-            .collect();
+            }));
+        self.frames.clear();
+        self.frames.extend(frames);
         self.flow
-            .ingest(frames, dropped)
+            .ingest(&mut self.frames, dropped)
             .map_err(|error| NodeError::Logic(error.to_string()))?;
         if let Some((stamp_ns, setpoints)) = self.flow.target() {
-            let names =
-                joint_names::encode(setpoints.keys().map(String::as_str)).ok_or_else(|| {
+            // Pack names and gather positions in wire order before filling the output loan.
+            joint_names::encode(setpoints.keys().map(String::as_str), &mut self.target_names)
+                .ok_or_else(|| {
                     NodeError::Logic("joint names exceed the JointState format".into())
                 })?;
-            let positions: Vec<f64> = setpoints.values().copied().collect();
+            self.target_positions.clear();
+            self.target_positions.extend(setpoints.values().copied());
             self.joint_target.header.stamp.sec = (stamp_ns / NS_PER_SECOND) as i32;
             self.joint_target.header.stamp.nanosec = (stamp_ns % NS_PER_SECOND) as u32;
             self.joint_target.header.frame_id = "";
-            self.joint_target.name = names.as_slice();
-            self.joint_target.position = positions.as_slice();
+            self.joint_target.name = self.target_names.as_slice();
+            self.joint_target.position = self.target_positions.as_slice();
             self.joint_target.velocity = &[];
             self.joint_target.effort = &[];
         }

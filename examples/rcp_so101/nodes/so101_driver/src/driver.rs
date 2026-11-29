@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The command and measurement state machine.
 
+// The prelude does not export the derive used to capture this driver state.
 use cerulion_core::state::CerulionState;
 use cerulion_rcp::{
     Command, CommandFrame, IndexMap, JointResult, JointTarget, MotionState, Observation,
@@ -24,6 +25,9 @@ pub(crate) struct Driver {
     setpoints: Setpoints,
     generation: u64,
     latest: Option<JointSample>,
+    // The last measured position of every joint seen, so a stop freezes a
+    // joint that the newest sample omits instead of leaving its old target.
+    measured: Setpoints,
     observation_seq: u64,
     unobserved_feedback: bool,
     sample_phase: u8,
@@ -103,8 +107,8 @@ impl Driver {
         } else {
             self.held_state()
         };
-        if let Some(sample) = &self.latest {
-            self.setpoints = sample.measured_positions().collect();
+        if !self.measured.is_empty() {
+            self.setpoints.clone_from(&self.measured);
         }
         let observation = self.observe();
         let preempted =
@@ -149,11 +153,28 @@ impl Driver {
         })
     }
 
+    pub(crate) fn retain_measurement(&mut self, sample: JointSample) {
+        if self.is_new_measurement(&sample) {
+            self.record_measurement(sample);
+        }
+    }
+
+    fn is_new_measurement(&self, sample: &JointSample) -> bool {
+        self.stamp().is_none_or(|last| sample.stamp_ns > last)
+    }
+
+    fn record_measurement(&mut self, sample: JointSample) {
+        self.measured.extend(sample.measured_positions());
+        self.latest = Some(sample);
+        self.unobserved_feedback = true;
+        self.sample_phase = (self.sample_phase + 1) % 5;
+    }
+
     fn on_measurement(&mut self, sample: JointSample) -> Outputs {
-        let stamp = sample.stamp_ns;
-        if self.stamp().is_some_and(|last| stamp <= last) {
+        if !self.is_new_measurement(&sample) {
             return Outputs::default();
         }
+        let stamp = sample.stamp_ns;
         let first = self.latest.is_none();
         let moving = self.operation().is_some();
         let terminal = if let State::Moving(id, trajectory) = &mut self.state {
@@ -192,9 +213,7 @@ impl Driver {
             }
             None
         };
-        self.latest = Some(sample);
-        self.unobserved_feedback = true;
-        self.sample_phase = (self.sample_phase + 1) % 5;
+        self.record_measurement(sample);
         let observe = first || terminal.is_some() || self.sample_phase == 0;
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
