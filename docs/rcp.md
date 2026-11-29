@@ -863,24 +863,24 @@ on disk.
 
 When the arm card declares a tip, `move_tip` moves that group's joints.
 Pass `position: {x, y, z}` in metres in the Body's root frame and `speed`
-in m/s, greater than zero and at most 0.25. Omit `approach` to keep the hand
-pointing as close as possible to its observed direction. To change direction,
-pass a unit `approach: {x, y, z}` in that frame, such as `{"x":0,"y":0,"z":-1}`
-for down. Specify `tip` by group name if more than one is declared.
+in m/s, greater than zero and at most 0.25. Omit `approach` to keep the
+observed direction and roll as closely as possible. Pass a unit `approach: {x, y, z}`
+in that frame, such as `{"x":0,"y":0,"z":-1}` for down, to turn while preferring
+the same roll. Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when more than one is declared.
 
-The solver tries the observed joints first, then fixed seeds within joint limits.
-It accepts at most 0.005 m of position error. When you omit `approach`, the
-hand may turn to reach the position. An explicit approach must match within
-5 degrees. An `unreachable` refusal sends no motion and reports the closest
-pose found; try a nearer point or relax an explicit approach. A plan uses
-the same checks and joint targets as `move_joints`, ramping joints together
-within joint and tip speed limits. The hand follows a joint-space path that
-can curve. Choose clear waypoints; the solver does not check collisions.
+The solver tries other starting poses only if the observed-start search fails.
+It allows 0.005 m of position error and 5 degrees for an explicit approach.
+It prefers to retain orientation (roll for an explicit approach), then move
+the joints as little as possible. The hand can turn to reach the position or
+stay put if already within tolerance. An `unreachable` refusal sends no motion
+and reports the closest pose found; try a nearer point or relax the approach.
+The plan uses the same checks and targets as `move_joints` and ramps the
+joints together within joint and tip speed limits. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.
 
-The motion result adds `tip`: `group`, requested `target`, `planned` pose,
-`position_error_m`, `approach_error_deg` (null when omitted) and
-`approach_change_deg` (degrees from observed to planned direction). Read
-`state` after the move to see where the hand actually arrived.
+The result adds `tip`: `group`, `target`, `planned`, `position_error_m`,
+`approach_error_deg` (null when omitted), `approach_change_deg` (turn) and
+`roll_change_deg` (twist after aligning directions by the shortest turn).
+Both changes are planned angles in degrees. Read `state` for the actual pose.
 
 ### Gripper actions
 

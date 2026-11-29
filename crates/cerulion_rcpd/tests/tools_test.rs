@@ -535,6 +535,7 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
     let turn = tip["approach_change_deg"].as_f64().unwrap();
     assert!(turn > 40.);
     assert!((turn - (radians - 0.25).to_degrees()).abs() < 1e-9);
+    assert!(tip["roll_change_deg"].as_f64().unwrap() < 1e-9);
     assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
 }
 
@@ -567,6 +568,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
     assert!((best["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
+    assert!(best["roll_change_deg"].as_f64().unwrap() < 1e-9);
     let sideways =
         json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
     let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
@@ -591,9 +593,11 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let tools = rig.client.list_all_tools().await.unwrap();
     let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
     let description = tool.description.as_deref().unwrap();
-    assert!(description.contains("Omit approach to keep the hand pointing"));
+    assert!(description.contains("observed direction and roll"));
     assert!(description.contains("To change direction, give a unit approach"));
+    assert!(description.contains("use move_joints on the arm's roll joint"));
     assert!(description.contains("approach_change_deg"));
+    assert!(description.contains("roll_change_deg"));
     assert_eq!(
         tool.input_schema["required"],
         json!(["position", "speed", "tip"])
