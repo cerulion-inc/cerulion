@@ -378,41 +378,196 @@ fn observed_at_ns(header_bytes: &[u8], wire_ns: u64) -> u64 {
 mod tests {
     use super::*;
 
+    const INVALID_IHDR: Result<(u32, u32), &str> = Err("invalid PNG IHDR");
+
+    /// A PNG signature and IHDR chunk (W3C PNG, 11.2.2 IHDR) with a zero
+    /// CRC, which the header check does not read.
+    fn ihdr(width: u32, height: u32, depth: u8, colour: u8, method: [u8; 3]) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(width.to_be_bytes());
+        png.extend(height.to_be_bytes());
+        png.extend([depth, colour]);
+        png.extend(method);
+        png.extend([0; 4]);
+        png
+    }
+
     #[test]
-    fn validator_and_stamp_match_vectors_and_reject_bad_inputs() {
-        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02\x08\0\0\0\0\xb8\x1f9\xc6";
-        let jpg0 = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0\xff\xd9";
-        let jpg2 = b"\xff\xd8\xff\xe0\0\x06JFIF\xff\xff\xc2\0\x0b\x0c\x01\xe0\x02\x80\x01\x01\x11\0\xff\xd9";
-        for (f, b, want) in [
-            ("png", &png[..], ("image/png", 3, 2)),
-            ("rgb8; PNG compressed", &png[..], ("image/png", 3, 2)),
-            ("jpeg", &jpg0[..], ("image/jpeg", 16, 9)),
-            (
-                "rgb8; jpg compressed bgr8",
-                &jpg2[..],
-                ("image/jpeg", 640, 480),
-            ),
+    fn a_png_header_follows_the_ihdr_rules() {
+        // W3C PNG 11.2.2: allowed bit depths per colour type, dimensions in
+        // 1..=2^31-1, compression and filter method 0, interlace 0 or 1.
+        let plain = [0, 0, 0];
+        for (depth, colour, ok) in [
+            (1, 0, true),
+            (8, 0, true),
+            (16, 0, true),
+            (3, 0, false),
+            (8, 1, false),
+            (8, 2, true),
+            (16, 2, true),
+            (4, 2, false),
+            (1, 3, true),
+            (8, 3, true),
+            (16, 3, false),
+            (8, 4, true),
+            (2, 4, false),
+            (8, 5, false),
+            (16, 6, true),
+            (1, 6, false),
+            (8, 7, false),
         ] {
-            assert_eq!(validate_frame(f, b), Ok(want), "{f}");
+            let expected = if ok { Ok((3, 2)) } else { INVALID_IHDR };
+            assert_eq!(
+                parse_png_ihdr(&ihdr(3, 2, depth, colour, plain)),
+                expected,
+                "{depth} {colour}"
+            );
         }
-        let mut cap = png.to_vec();
-        cap.resize(MAX_FRAME_BYTES, 0);
-        assert_eq!(validate_frame("image/png", &cap), Ok(("image/png", 3, 2)));
-        cap.push(0);
-        assert!(validate_frame("image/png", &cap).is_err());
-        let (mut zero_w, mut sof3) = (png.to_vec(), jpg0.to_vec());
-        (zero_w[19], sof3[3]) = (0, 0xC3);
-        for f in ["jpeg", "webp", ""] {
-            assert!(validate_frame(f, png).is_err());
+        for (width, height, method, expected) in [
+            (0x7FFF_FFFF, 1, plain, Ok((0x7FFF_FFFF, 1))),
+            (0x8000_0000, 1, plain, INVALID_IHDR),
+            (1, 0x8000_0000, plain, INVALID_IHDR),
+            (0, 2, plain, INVALID_IHDR),
+            (3, 0, plain, INVALID_IHDR),
+            (3, 2, [1, 0, 0], INVALID_IHDR),
+            (3, 2, [0, 1, 0], INVALID_IHDR),
+            (3, 2, [0, 0, 1], Ok((3, 2))),
+            (3, 2, [0, 0, 2], INVALID_IHDR),
+        ] {
+            assert_eq!(parse_png_ihdr(&ihdr(width, height, 8, 0, method)), expected);
         }
-        for b in [&png[..32], &zero_w, &jpg0[..], b"RIFF....WEBP"] {
-            assert!(validate_frame("png", b).is_err());
+        let valid = ihdr(3, 2, 8, 0, plain);
+        let mut short_length = valid.clone();
+        short_length[11] = 12;
+        let mut other_chunk = valid.clone();
+        other_chunk[15] = b'X';
+        for bytes in [&valid[..32], &short_length, &other_chunk] {
+            assert_eq!(parse_png_ihdr(bytes), INVALID_IHDR);
         }
-        for b in [&sof3[..], b"\xff\xd8", b"\xff\xd8\xff\xda\0\x02"] {
-            assert!(validate_frame("jpeg", b).is_err());
+    }
+
+    #[test]
+    fn a_jpeg_header_needs_a_baseline_or_progressive_frame() {
+        // ITU-T T.81 B.1.1 (markers, fill bytes, standalone markers) and B.2.2
+        // (frame header: Lf = 8 + 3 Nf; P = 8 for SOF0, 8 or 12 for SOF2).
+        let sof0 = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0\xff\xd9";
+        let sof2_12 = b"\xff\xd8\xff\xc2\0\x0b\x0c\0\x09\0\x10\x01\x01\x11\0";
+        let three = b"\xff\xd8\xff\xc0\0\x11\x08\0\x09\0\x10\x03\x01\x22\0\x02\x11\x01\x03\x11\x01";
+        let app0 = b"\xff\xd8\xff\xe0\0\x06JFIF\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0";
+        let fill = b"\xff\xd8\xff\xff\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0";
+        let standalone = b"\xff\xd8\xff\x01\xff\xd0\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0";
+        let tables = b"\xff\xd8\xff\xc4\0\x02\xff\xc8\0\x02\xff\xcc\0\x02\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0";
+        for bytes in [&sof0[..], sof2_12, three, app0, fill, standalone, tables] {
+            assert_eq!(parse_jpeg_sof(bytes), Ok((16, 9)), "{bytes:x?}");
         }
+        let invalid = Err("invalid JPEG SOF");
+        for (bytes, expected) in [
+            (
+                &b"\xff\xd8\xff\xc0\0\x0b\x0c\0\x09\0\x10\x01\x01\x11\0"[..],
+                invalid,
+            ),
+            (b"\xff\xd8\xff\xc0\0\x08\x08\0\x09\0\x10\x00", invalid),
+            (
+                b"\xff\xd8\xff\xc0\0\x0e\x08\0\x09\0\x10\x01\x01\x11\0\0\0\0",
+                invalid,
+            ),
+            (
+                b"\xff\xd8\xff\xc0\0\x0b\x08\0\0\0\x10\x01\x01\x11\0",
+                invalid,
+            ),
+            (
+                b"\xff\xd8\xff\xc0\0\x0b\x08\0\x09\0\0\x01\x01\x11\0",
+                invalid,
+            ),
+            (b"\xff\xd8\xff\xc0\0\x07\x08\0\x09\0\x10", invalid),
+            (b"\xff\xd8\xff\xda\0\x02", Err("no SOF0/SOF2")),
+            (b"\xff\xd8\xff\xd9", Err("no SOF0/SOF2")),
+            (b"\xff\xd8\xff\xd8", Err("no SOF0/SOF2")),
+            (b"\xff\xd8\xff\x00", Err("no SOF0/SOF2")),
+            (b"\xff\xd8\xff", Err("truncated JPEG")),
+            (b"\xff\xd8\xff\xc0", Err("truncated JPEG")),
+            (b"\xff\xd8\xff\xc0\0\x0b\x08\0", Err("truncated JPEG")),
+            (b"\xff\xd8\xff\xe0\0\x01", Err("bad JPEG")),
+            (b"\xff\xd8", Err("expected JPEG marker")),
+            (b"\xff\xd8\x00", Err("expected JPEG marker")),
+        ] {
+            assert_eq!(parse_jpeg_sof(bytes), expected, "{bytes:x?}");
+        }
+        for marker in [
+            0xC1, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+        ] {
+            let mut other = sof0.to_vec();
+            other[3] = marker;
+            assert_eq!(parse_jpeg_sof(&other), Err("unsupported SOF"), "{marker:x}");
+        }
+    }
+
+    #[test]
+    fn the_declared_format_names_png_or_jpeg() {
+        // sensor_msgs/CompressedImage: `format` is `jpeg`, `png`, or
+        // `<pixel format>; <codec> compressed [<pixel format>]`.
+        let (png, jpeg) = (Some("image/png"), Some("image/jpeg"));
+        for (format, expected) in [
+            ("png", png),
+            (" PNG ", png),
+            ("image/png", png),
+            ("jpeg", jpeg),
+            ("JPG", jpeg),
+            ("image/jpeg", jpeg),
+            ("rgb8; png compressed", png),
+            ("bgr8; jpeg compressed bgr8", jpeg),
+            ("rgb8; jpg compressed", jpeg),
+            ("rgb8; png", None),
+            ("rgb8; png raw", None),
+            ("; png compressed", None),
+            ("rgb8; png compressed; x", None),
+            ("rgb8; image/png compressed", None),
+            ("rgb8;", None),
+            ("webp", None),
+            ("", None),
+        ] {
+            assert_eq!(declared_mime(format), expected, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_must_match_its_declared_format_within_the_size_cap() {
+        // docs/rcp.md, Camera images: PNG or JPEG bytes as declared, up to
+        // MAX_FRAME_BYTES.
+        let png = ihdr(3, 2, 8, 0, [0, 0, 0]);
+        let jpeg = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x09\0\x10\x01\x01\x11\0\xff\xd9";
+        let mut capped = png.clone();
+        capped.resize(MAX_FRAME_BYTES, 0);
+        let mut over = capped.clone();
+        over.push(0);
+        for (format, bytes, expected) in [
+            ("png", &png[..], Ok(("image/png", 3, 2))),
+            (
+                "rgb8; jpeg compressed",
+                &jpeg[..],
+                Ok(("image/jpeg", 16, 9)),
+            ),
+            ("png", &capped, Ok(("image/png", 3, 2))),
+            ("png", &over, Err("frame exceeds MAX_FRAME_BYTES")),
+            ("jpeg", &png, Err("format mismatch")),
+            ("png", &jpeg[..], Err("format mismatch")),
+            ("webp", &png, Err("unsupported declared format")),
+            (
+                "png",
+                b"RIFF....WEBP",
+                Err("bytes are neither PNG nor JPEG"),
+            ),
+            ("png", &png[..20], Err("invalid PNG IHDR")),
+        ] {
+            assert_eq!(validate_frame(format, bytes), expected, "{format}");
+        }
+    }
+
+    #[test]
+    fn the_capture_time_is_the_header_stamp_or_the_wire_time() {
         let mk = |sec: i32, ns: u32| [sec.to_le_bytes(), ns.to_le_bytes()].concat();
         assert_eq!(observed_at_ns(&mk(12, 345), 99), 12_000_000_345);
+        assert_eq!(observed_at_ns(&mk(0, 1), 99), 1);
         for raw in [&[][..], &mk(0, 0), &mk(-1, 0), &mk(1, NS_PER_SEC as u32)] {
             assert_eq!(observed_at_ns(raw, 99), 99);
         }

@@ -23,7 +23,10 @@ const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 pub struct BodyView {
     card: RobotCard,
     joints: Vec<urdf::Joint>,
+    /// Card and URDF disagreements; any one blocks motion.
     differences: Vec<Value>,
+    /// `driver.cameras` names the card does not list; listed, never blocking.
+    unmapped_cameras: Vec<String>,
     plan: release::Plan,
     fingerprint: String,
     sources: [Source; 2],
@@ -105,6 +108,7 @@ impl BodyView {
             card,
             joints,
             differences,
+            unmapped_cameras: Vec::new(),
             plan: release::Plan::Real("graph_missing"),
             fingerprint: fingerprint(&records),
             sources: records.map(|(role, path, bytes)| Source {
@@ -143,8 +147,7 @@ impl BodyView {
             {
                 self.available_cameras.insert(name.clone());
             } else {
-                self.differences
-                    .push(json!({"kind":"camera_not_in_card", "camera":name}));
+                self.unmapped_cameras.push(name.clone());
             }
         }
     }
@@ -164,7 +167,7 @@ impl BodyView {
             })
             .collect::<Result<Vec<_>, _>>()?;
         if !self.differences.is_empty() {
-            return Err(("body_mismatch", "the Body sources disagree"));
+            return Err(("body_mismatch", "the Robot card and URDF disagree"));
         }
         if !self.is_release_simulation() {
             return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
@@ -248,7 +251,9 @@ impl BodyView {
             "limits": { "complete": missing.is_empty(), "missing": missing },
             "sensors": sensors,
             "sources": self.sources,
-            "differences": self.differences,
+            "differences": self.differences.iter().cloned().chain(self.unmapped_cameras.iter()
+                .map(|camera| json!({"kind":"camera_not_in_card","camera":camera})))
+                .collect::<Vec<_>>(),
             "unavailable": self.card.identity.unavailable().collect::<Vec<_>>(),
         })
     }
