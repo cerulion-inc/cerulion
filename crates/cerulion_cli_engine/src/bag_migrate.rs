@@ -2245,7 +2245,7 @@ fn write_bag_contents(
     // A 32-byte-header frame the stream cannot upgrade comes out unchanged
     // and is counted; the copy refuses it (below) rather than carry it.
     let passthrough_before = reader.legacy_passthrough_count();
-    let unmatched_before = reader.hash_remap_miss_count();
+    let misses_before = reader.hash_remap_miss_count();
     let messages = reader.messages().map_err(|e| {
         CliError::Validation(format!(
             "bag migrate: cannot walk the frames of '{}': {e}",
@@ -2281,10 +2281,10 @@ fn write_bag_contents(
         )));
     }
 
-    let unmatched = reader.hash_remap_miss_count() - unmatched_before;
-    if unmatched > 0 {
+    let misses = reader.hash_remap_miss_count() - misses_before;
+    if misses > 0 {
         return Err(CliError::Validation(format!(
-            "bag migrate: '{}' holds {unmatched} frame(s) on a channel recorded with hash recipe \
+            "bag migrate: '{}' holds {misses} frame(s) on a channel recorded with hash recipe \
              {PREVIOUS_HASH_RECIPE} that do not carry the hash their channel recorded. The copy \
              would carry them under a descriptor stating the current hash, so a reader would \
              take a frame for a type it is not. Nothing was written.",
