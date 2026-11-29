@@ -247,21 +247,61 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+fn resolve_body(
+    path: &Path,
+    base: &Path,
+    section: Option<serde_yaml::Value>,
+    rcp: Rcp,
+) -> Result<Option<BodyView>, RcpdError> {
+    if !rcp.is_v2() {
+        return if section.is_some() {
+            Err(body_error(path, BODY_REQUIRES_RCP2))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(section) = section {
+        let paths: BodyPaths = serde_yaml::from_value(section)
+            .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
+        if [&paths.card, &paths.urdf]
+            .iter()
+            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
+        {
+            return Err(body_error(
+                path,
+                "`body.card` and `body.urdf` must be relative file paths",
+            ));
+        }
+        return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
+    }
+
+    let exists = |name| {
+        let source = base.join(name);
+        source
+            .try_exists()
+            .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
+    };
+    match (exists(DEFAULT_CARD)?, exists(DEFAULT_URDF)?) {
+        (true, true) => BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF).map(Some),
+        (false, false) => Ok(None),
+        (card_exists, _) => {
+            let missing = if card_exists {
+                DEFAULT_URDF
+            } else {
+                DEFAULT_CARD
+            };
+            Err(body_error(&base.join(missing), "missing default Body file"))
+        }
+    }
+}
+
 impl RcpManifest {
-    /// Parse RCP 1 manifest text.
+    /// Parse manifest text without resolving version-specific sources.
     ///
     /// # Errors
     ///
     /// The parser's message when the text is not a valid manifest.
     pub fn parse(yaml: &str) -> Result<Self, String> {
-        let manifest = Self::parse_yaml(yaml)?;
-        if manifest.body.is_some() {
-            return Err(BODY_REQUIRES_RCP2.into());
-        }
-        Ok(manifest)
-    }
-
-    fn parse_yaml(yaml: &str) -> Result<Self, String> {
         let parsed: Option<Self> = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
         let manifest = parsed.unwrap_or_default();
         if manifest
@@ -305,43 +345,12 @@ impl RcpManifest {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut manifest = Self::parse_yaml(&text).map_err(|reason| RcpdError::ManifestParse {
+        let mut manifest = Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
             path: path.to_path_buf(),
             reason,
         })?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let mut body = if let Some(section) = manifest.body.take() {
-            if !rcp.is_v2() {
-                return Err(body_error(path, BODY_REQUIRES_RCP2));
-            }
-            let paths: BodyPaths = serde_yaml::from_value(section).map_err(|e| {
-                body_error(path, format!("`body` requires card and urdf paths: {e}"))
-            })?;
-            if [&paths.card, &paths.urdf]
-                .iter()
-                .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
-            {
-                return Err(body_error(
-                    path,
-                    "`body.card` and `body.urdf` must be relative file paths",
-                ));
-            }
-            Some(BodyView::load(base, &paths.card, &paths.urdf)?)
-        } else if rcp.is_v2() {
-            let exists = |name| {
-                let source = base.join(name);
-                source
-                    .try_exists()
-                    .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
-            };
-            if exists(DEFAULT_CARD)? && exists(DEFAULT_URDF)? {
-                Some(BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
         if body.is_some()
             && manifest
                 .tools

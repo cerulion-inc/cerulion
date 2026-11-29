@@ -5,7 +5,7 @@ This page covers what the example workspaces have in common.
 
 ## Which directories are Cargo workspaces
 
-These seven directories are Cerulion workspaces, each with its own
+These eight directories are Cerulion workspaces, each with its own
 `[workspace]` `Cargo.toml` and `Cargo.lock`:
 
 - `basic_timer`
@@ -13,6 +13,7 @@ These seven directories are Cerulion workspaces, each with its own
 - `go2`
 - `obstacle_avoidance`
 - `perception`
+- `rcp_so101`
 - `realsense`
 - `v4l2_camera`
 

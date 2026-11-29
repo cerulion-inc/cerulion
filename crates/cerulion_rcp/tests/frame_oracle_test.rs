@@ -446,3 +446,38 @@ fn every_frame_error_variant_formats_meaningful_message() {
         assert!(err.to_string().contains(token), "got: {err}");
     }
 }
+
+#[test]
+fn a_joint_named_twice_is_refused_in_every_joint_map() {
+    let refused = |err: Result<(), FrameError>| {
+        assert!(
+            matches!(&err, Err(FrameError::Json(m)) if m.contains("joint `j1` appears twice")),
+            "{err:?}"
+        );
+    };
+    let target = r#"{"position":0.1,"speed":0.5}"#;
+    refused(
+        CommandFrame::parse(&format!(
+            r#"{{"call_id":1,"tool":"move_joints","args":{{"targets":{{"j1":{target},"j1":{target}}},"stop_generation":0}}}}"#
+        ))
+        .map(drop),
+    );
+    let result = r#"{"target":0.1,"final":0.1}"#;
+    let stop = r#"{"latched":false,"generation":0,"motion":"stopped"}"#;
+    refused(
+        Outcome::parse(&format!(
+            r#"{{"call_id":1,"outcome":"completed","observation_seq":3,"joints":{{"j1":{result},"j1":{result}}},"stop":{stop}}}"#
+        ))
+        .map(drop),
+    );
+    let sample = r#"{"position":0.1,"velocity":0.0,"effort":0.0}"#;
+    refused(
+        Observation::parse(&format!(
+            r#"{{"seq":3,"observed_at_ns":10,"joints":{{"j1":{sample},"j1":{sample}}},"stop":{{"latched":false,"generation":0}},"motion":"idle","operation":null}}"#
+        ))
+        .map(drop),
+    );
+    let no_joints =
+        format!(r#"{{"call_id":1,"outcome":"completed","observation_seq":3,"stop":{stop}}}"#);
+    assert_eq!(Outcome::parse(&no_joints).map(|o| o.joints), Ok(None));
+}

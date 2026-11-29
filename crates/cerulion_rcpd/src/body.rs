@@ -214,10 +214,10 @@ pub(crate) fn body_error(path: &Path, reason: impl AsRef<str>) -> RcpdError {
 
 // Domain, big-endian u32 version and count, then role-sorted records of
 // role, declared path and bytes, each with its big-endian u64 byte length.
-fn fingerprint(records: &[(&str, &str, &[u8]); 2]) -> String {
+fn fingerprint(records: &[(&str, &str, &[u8])]) -> String {
     let mut preimage = b"cerulion.rcp.body\0".to_vec();
     preimage.extend(1u32.to_be_bytes());
-    preimage.extend(2u32.to_be_bytes());
+    preimage.extend((records.len() as u32).to_be_bytes());
     for (role, path, bytes) in records {
         for field in [role.as_bytes(), path.as_bytes(), *bytes] {
             preimage.extend((field.len() as u64).to_be_bytes());
