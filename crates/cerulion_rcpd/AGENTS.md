@@ -4,22 +4,22 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 `robot://graph`, `robot://state/{name}` and tools. User ref: docs/rcp.md.
 
 ## Invariants
-- Remote graph/state, journals and eyes respect producer scope; cached private state stays private. Journal admission survives cancellation; e-stop operations stay independent.
+- Remote graph/state, journals and eyes respect producer scope and lease; cached private state stays private. Journal admission survives cancellation; e-stop operations stay independent.
 - `CERULION_RCP` read once in `main` into `Rcp` (unset/`1`=`V1`, `2`=`V2`, else 1 stderr line, exit 2 before manifest/transport/lock). `ToolHost` owns it; `initialize` reports `capabilities.experimental["cerulion.rcp"]`.
 - Deny by default: callable tools are manifest `tools`, `estop`, and `estop_clear` (under `limits.estop_clear: agent`); other names receipt `denied`. Built-ins cannot be declared.
 - RCP 2 serves one parsed Body via `robot://body` and `describe_robot`; mutating manifest tools are denied before the journal.
-- RCP 2 confirms a sim Body only by the compiled fixture digest (`__pycache__` refuses), URDF pin and `assets.lock` pins, on parsed bytes. Bless: `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
-- Only daemon launch builds the Body; `jev`/`--verify-bag` use `RcpManifest::load_settings`. A dangling default Body link counts as present and refuses.
+- RCP 2 confirms a sim Body only by the compiled fixture digest (`__pycache__` refuses), URDF pin and `assets.lock` pins, on fetched bytes. Bless: `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
+- Only daemon launch builds the Body; `jev`/`--verify-bag` use `RcpManifest::load_settings` (Body unread, `driver` topics checked). A dangling default Body link counts as present and refuses.
 - Every looked-up call receipts in the `cerud` chain; `reversible`/`irreversible` write a synced `intent` before publishing and refuse while e-stopped.
-- Latch: `AtomicBool` shared with the journal (re-checked before a gated send); `<receipts>.estop` starts it latched. RCP 2 creates the file after `ReceiptLock::acquire` and never deletes it.
+- Latch: `AtomicBool` shared with journal (re-checked before a gated send); `<receipts>.estop` starts it latched. RCP 2 creates the file after `ReceiptLock::acquire` and never deletes it.
 - `estop` closes the latch before anything that can await, publishes on the urgent queue, never waits on `call_lock`.
-- `estop_clear` reads `engages`, takes `call_lock`; inside `latch_io` (std mutex, no await or log) refuses `estop_overtaken` if `engages` moved, else writes `intent`, deletes the file (RCP 1) and opens the latch, then journals a latch-gated frame so a racing `estop` stays last. `estop` re-closes, writes file + `intent`, queues urgent inside `latch_io`. An undeletable file keeps the latch closed (`clear_failed`); an unreadable one counts as present.
-- Journal `gate` reads the latch, then drops a latch-gated request whose caller went away; estop and read frames always publish.
+- `estop_clear` reads `engages`, takes `call_lock`; in `latch_io` (std mutex, no await/log) refuses `estop_overtaken` if `engages` moved, else writes `intent`, deletes the file (RCP 1) and opens the latch, then journals a latch-gated frame so a racing `estop` stays last. `estop` re-closes, writes file + `intent`, queues urgent inside `latch_io`. An undeletable file keeps the latch closed (`clear_failed`); an unreadable one counts as present.
+- Journal `gate` reads the latch, then drops a latch-gated request whose caller left; estop/read frames always publish.
 - `limits.estop_clear: operator` unlists/refuses `estop_clear` (`estop_clear_disabled`; default `agent`); RCP 2 refuses to start with it.
 - `limits.irreversible: refuse` fails the load; `allow` adds `destructiveHint`, a `(safety class: irreversible)` suffix and `safety_class` in results.
-- In stdio mode stdout carries only MCP; logs go to stderr.
-- RCP 2 arm tools: typed driver frames on the journal; moves hold `call_lock` (judged against the Body first), urgent `hold`/`estop` skip it; the journal re-checks latch and observation age at dispatch. rmcp runs a handler after `notifications/cancelled`, so `call_mcp` watches the request token (an undispatched move is dropped; a dispatched one's waiter outlives it so a timeout can engage the stop). A clear opens the latch only on a durable reply for its generation with no newer engage.
-- RCP 2 `look` reads one camera store, keeping bytes, metadata and the producer scope seen at capture; a camera the card does not name never blocks motion.
+- On stdio, stdout carries only MCP; logs go to stderr.
+- RCP 2 arm tools: typed driver frames (`driver` refuses `tools`); moves hold `call_lock` after the Body check; urgent `hold`/`estop` skip it; `estop` keeps `estopped`. At dispatch the journal re-checks latch, observation age, `Cancel` (not `estop`; rmcp runs cancelled handlers) and `Stops` (a clear's engages, a move's hold fence). A move's waiter outlives its request; `end_session` stops one unanswered at stdio end. Clears open on a durable ack.
+- RCP 2 `look` reads one camera store (bytes, metadata, capture scope). No camera blocks motion or start (a failed subscribe retries); a pass drains `DRAIN_BATCH` each.
 - Jev eye (`src/eye/`) runs on `rcp-eye` under `eyes.jev`; a failed spawn leaves the daemon serving. Replay asks drop first, then `EyeCore::intake`/`admit` before receipt/network; answers receipt `eye.jev` before publishing. The key goes only in `Authorization`.
 
 ## Testing

@@ -22,7 +22,14 @@ use std::time::{Duration, Instant};
 /// Maximum encoded image size accepted per camera frame, in bytes (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const OPEN_RETRY: Duration = Duration::from_millis(10);
-const NS_PER_SEC: u64 = 1_000_000_000;
+/// The longest camera topic the transport can name: its service names hold
+/// 255 characters, less the `/event` suffix.
+const MAX_TOPIC_BYTES: usize = 249;
+/// The most frames one camera's queue gives up per pass of the camera thread,
+/// so a camera that publishes faster than the thread reads cannot hold up
+/// the store, the other cameras or a stop.
+const DRAIN_BATCH: usize = 8;
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// Why [`CameraFeed::lookup`] returned no frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -60,7 +67,15 @@ pub fn frame_to_mcp_content(frame: &Frame) -> Vec<ContentBlock> {
     ]
 }
 
-type SharedStore = Arc<Mutex<BTreeMap<String, Option<(Frame, bool)>>>>;
+/// One camera's topic and its newest validated frame, with whether its
+/// producer admitted remote access when it was captured.
+#[derive(Debug, Default)]
+struct Slot {
+    topic: String,
+    newest: Option<(Frame, bool)>,
+}
+
+type SharedStore = Arc<Mutex<BTreeMap<String, Slot>>>;
 
 /// Cheap-to-clone read handle on the newest validated frame per camera.
 #[derive(Debug, Clone, Default)]
@@ -78,7 +93,13 @@ impl CameraFeed {
     ) -> Result<(Frame, bool), CameraLookupError> {
         let store = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = store.get(name).ok_or(CameraLookupError::UnknownCamera)?;
-        slot.clone().ok_or(CameraLookupError::NoFrameYet)
+        slot.newest.clone().ok_or(CameraLookupError::NoFrameYet)
+    }
+
+    /// The topic of camera `name`, if it is configured.
+    pub(crate) fn topic(&self, name: &str) -> Option<String> {
+        let store = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        store.get(name).map(|slot| slot.topic.clone())
     }
 }
 
@@ -101,39 +122,68 @@ impl Drop for CameraHost {
 
 impl CameraHost {
     /// Start the `rcp-camera` thread for `cameras` (name to absolute topic).
+    ///
+    /// Returns once every camera has had its first subscribe. Only an invalid
+    /// name or topic is an error. A camera is never load-bearing for start: a
+    /// topic that cannot be subscribed leaves that camera empty, is logged and
+    /// is retried, and a thread that cannot start leaves every camera empty.
+    ///
+    /// # Errors
+    ///
+    /// [`RcpdError::Session`] for an empty camera name, or a topic that is not
+    /// absolute or is longer than the transport can name.
     pub fn spawn(
         manager: Arc<TransportManager>,
         cameras: BTreeMap<String, String>,
     ) -> Result<Self, RcpdError> {
         for (n, t) in &cameras {
-            if n.is_empty() || !t.starts_with('/') {
+            if n.is_empty() || !t.starts_with('/') || t.len() > MAX_TOPIC_BYTES {
                 return Err(RcpdError::Session {
                     reason: "invalid camera or topic".into(),
                 });
             }
         }
         let store: SharedStore = Arc::new(Mutex::new(
-            cameras.keys().map(|n| (n.clone(), None)).collect(),
+            cameras
+                .iter()
+                .map(|(name, topic)| {
+                    let slot = Slot {
+                        topic: topic.clone(),
+                        newest: None,
+                    };
+                    (name.clone(), slot)
+                })
+                .collect(),
         ));
         let feed = CameraFeed(Arc::clone(&store));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = if cameras.is_empty() {
             None
         } else {
-            let (tx, rx) = mpsc::sync_channel(1);
             let t_stop = Arc::clone(&stop);
-            let t = std::thread::Builder::new()
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            match std::thread::Builder::new()
                 .name("rcp-camera".into())
-                .spawn(move || run_camera(manager, cameras, store, t_stop, tx))
-                .map_err(RcpdError::ObserverSpawn)?;
-            let init = rx.recv().unwrap_or(Err(RcpdError::Session {
-                reason: "camera thread exited before opening ports".into(),
-            }));
-            if let Err(e) = init {
-                let _ = t.join();
-                return Err(e);
+                .spawn(move || run_camera(manager, cameras, store, t_stop, ready_tx))
+            {
+                Ok(t) => {
+                    // A frame published once this returns is read.
+                    if ready_rx.recv().is_err() {
+                        tracing::error!(
+                            "the camera thread stopped before its first pass; every camera \
+                             stays empty"
+                        );
+                    }
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::error!(
+                        error = %e,
+                        "the camera thread did not start; every camera stays empty"
+                    );
+                    None
+                }
             }
-            Some(t)
         };
         Ok(Self { stop, thread, feed })
     }
@@ -176,19 +226,33 @@ fn log_failure(latch: &mut FailureRegimeLatch, camera: &str, topic: &str, error:
     }
 }
 
+/// Read at most `max` frames with `take_one`, which says whether it read
+/// one; stop early at an empty queue or an error, which is returned.
+fn drain_batch<E>(max: usize, mut take_one: impl FnMut() -> Result<bool, E>) -> Result<(), E> {
+    for _ in 0..max {
+        if !take_one()? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn run_camera(
     mgr: Arc<TransportManager>,
     cameras: BTreeMap<String, String>,
     store: SharedStore,
     stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<Result<(), RcpdError>>,
+    ready: mpsc::SyncSender<()>,
 ) {
     let mut ports = Vec::with_capacity(cameras.len());
     for (name, topic) in cameras {
-        let failures = FailureRegimeLatch::new();
-        let Ok(sub) = open_topic(&mgr, &topic).map_err(|e| _ = ready.send(Err(e))) else {
-            return;
-        };
+        let mut failures = FailureRegimeLatch::new();
+        // A camera that cannot subscribe now stays empty and is retried
+        // below; it never stops the daemon from serving.
+        let sub = open_topic(&mgr, &topic).unwrap_or_else(|e| {
+            log_failure(&mut failures, &name, &topic, &e.to_string());
+            None
+        });
         ports.push(Port {
             name,
             topic,
@@ -196,7 +260,7 @@ fn run_camera(
             failures,
         });
     }
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(());
     let mut retry_at = Instant::now() + OPEN_RETRY;
     while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -217,36 +281,45 @@ fn run_camera(
         }
         let mut busy = false;
         for p in &mut ports {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             let Some(sub) = p.sub.as_ref() else { continue };
             let (cam, topic, failures) = (p.name.as_str(), p.topic.as_str(), &mut p.failures);
             let mut newest = None;
-            if let Err(e) = sub.try_receive(|msg| {
-                busy = true;
-                match parse_message(cam, &msg) {
-                    Ok(frame) => {
-                        if let Some(suppressed) = failures.on_success() {
-                            tracing::info!(camera = cam, topic, suppressed, "camera recovered");
+            let read = drain_batch(DRAIN_BATCH, || {
+                sub.try_receive_one(|msg| {
+                    busy = true;
+                    match parse_message(cam, &msg) {
+                        Ok(frame) => {
+                            if let Some(suppressed) = failures.on_success() {
+                                tracing::info!(camera = cam, topic, suppressed, "camera recovered");
+                            }
+                            // Remember the producer's scope at capture; later teardown
+                            // cannot make an excluded image public.
+                            let scope = mgr.retain_local_topic_scope(topic, TeardownWait::Never);
+                            let visible =
+                                mgr.topic_publisher_nodes(topic).is_ok_and(|publishers| {
+                                    crate::journal::captured_state_visible(
+                                        matches!(&scope, Ok(None)),
+                                        msg.origin(),
+                                        &publishers,
+                                    )
+                                });
+                            newest = Some((frame, visible));
                         }
-                        // Remember the producer's scope at capture; later teardown
-                        // cannot make an excluded image public.
-                        let scope = mgr.retain_local_topic_scope(topic, TeardownWait::Never);
-                        let visible = mgr.topic_publisher_nodes(topic).is_ok_and(|publishers| {
-                            crate::journal::captured_state_visible(
-                                matches!(&scope, Ok(None)),
-                                msg.origin(),
-                                &publishers,
-                            )
-                        });
-                        newest = Some((frame, visible));
+                        Err(reason) => log_failure(failures, cam, topic, reason),
                     }
-                    Err(reason) => log_failure(failures, cam, topic, reason),
-                }
-            }) {
+                })
+            });
+            if let Err(e) = read {
                 log_failure(failures, cam, topic, &e.to_string());
             }
             if let Some(frame) = newest {
                 let mut g = store.lock().unwrap_or_else(PoisonError::into_inner);
-                g.insert(p.name.clone(), Some(frame));
+                if let Some(slot) = g.get_mut(&p.name) {
+                    slot.newest = Some(frame);
+                }
             }
         }
         if !busy {
@@ -367,8 +440,8 @@ fn observed_at_ns(header_bytes: &[u8], wire_ns: u64) -> u64 {
     }
     let s = Header::build_reader(header_bytes).stamp;
     match u64::try_from(s.sec) {
-        Ok(sec) if u64::from(s.nanosec) < NS_PER_SEC && (sec > 0 || s.nanosec > 0) => {
-            sec * NS_PER_SEC + u64::from(s.nanosec)
+        Ok(sec) if u64::from(s.nanosec) < NANOS_PER_SECOND && (sec > 0 || s.nanosec > 0) => {
+            sec * NANOS_PER_SECOND + u64::from(s.nanosec)
         }
         _ => wire_ns,
     }
@@ -379,6 +452,33 @@ mod tests {
     use super::*;
 
     const INVALID_IHDR: Result<(u32, u32), &str> = Err("invalid PNG IHDR");
+
+    #[test]
+    fn one_pass_reads_at_most_a_batch_from_a_camera() {
+        // docs/rcp.md, Camera images: "Each camera is read at most eight
+        // frames per pass".
+        for (queued, error_at, reads, result) in [
+            // A camera that never runs dry gives up one batch, no more.
+            (usize::MAX, None, DRAIN_BATCH, Ok(())),
+            (3, None, 4, Ok(())),
+            (0, None, 1, Ok(())),
+            (DRAIN_BATCH, None, DRAIN_BATCH, Ok(())),
+            (usize::MAX, Some(2), 3, Err("receive failed")),
+        ] {
+            for _ in 0..2 {
+                let mut calls = 0;
+                let read = drain_batch(DRAIN_BATCH, || {
+                    calls += 1;
+                    if error_at == Some(calls - 1) {
+                        return Err("receive failed");
+                    }
+                    Ok(calls <= queued)
+                });
+                assert_eq!((calls, read), (reads, result), "{queued} {error_at:?}");
+            }
+        }
+        assert_eq!(DRAIN_BATCH, 8);
+    }
 
     /// A PNG signature and IHDR chunk (W3C PNG, 11.2.2 IHDR) with a zero
     /// CRC, which the header check does not read.
@@ -568,7 +668,12 @@ mod tests {
         let mk = |sec: i32, ns: u32| [sec.to_le_bytes(), ns.to_le_bytes()].concat();
         assert_eq!(observed_at_ns(&mk(12, 345), 99), 12_000_000_345);
         assert_eq!(observed_at_ns(&mk(0, 1), 99), 1);
-        for raw in [&[][..], &mk(0, 0), &mk(-1, 0), &mk(1, NS_PER_SEC as u32)] {
+        for raw in [
+            &[][..],
+            &mk(0, 0),
+            &mk(-1, 0),
+            &mk(1, NANOS_PER_SECOND as u32),
+        ] {
             assert_eq!(observed_at_ns(raw, 99), 99);
         }
     }

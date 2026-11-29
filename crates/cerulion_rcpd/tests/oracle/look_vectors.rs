@@ -136,6 +136,8 @@ async fn look_refuses_bad_arguments_and_unknown_or_silent_cameras() {
         (json!({"camera":5}), "invalid_args", shape),
         (json!({"camera":null}), "invalid_args", shape),
         (json!({"camera":"front","extra":1}), "invalid_args", shape),
+        // An array is not a camera name.
+        (json!({"camera":["front"]}), "invalid_args", shape),
         (json!({"camera":""}), "invalid_args", "unknown camera"),
         (json!({"camera":"FRONT"}), "invalid_args", "unknown camera"),
         // In the card, but no driver topic serves it.
@@ -201,6 +203,8 @@ async fn look_returns_the_exact_frame_bytes_while_latched_without_a_command() {
 async fn a_remote_caller_sees_only_frames_captured_in_scope() {
     // docs/rcp.md, Camera images: a remote caller gets `local_only` for a
     // frame captured from an excluded producer; scope is fixed at capture.
+    // "A remote caller also needs the camera's topic to admit remote access
+    // now".
     let mut rig = Rig::start_with_cameras(CARD, URDF, false, false, true).await;
     let topic = rig.front.as_ref().unwrap().topic().to_owned();
     let private = rig.manager.exclude_remote_topic(&topic).unwrap();
@@ -224,7 +228,43 @@ async fn a_remote_caller_sees_only_frames_captured_in_scope() {
     let second = publish_png(rig.front.as_mut().unwrap());
     captured(&rig, second).await;
     assert_frame(&remote_look(&rig).await, second);
-    let _private_again = rig.manager.exclude_remote_topic(&topic).unwrap();
+    // Captured in scope, then the topic turns local only: refused until it
+    // admits remote access again.
+    let private_again = rig.manager.exclude_remote_topic(&topic).unwrap();
+    for _ in 0..2 {
+        let refused = remote_look(&rig).await;
+        assert_eq!(refused.is_error, Some(true));
+        let refusal: Value =
+            serde_json::from_str(&refused.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(refusal["error"]["code"], "local_only");
+    }
+    assert_frame(&look(&rig).await, second);
+    drop(private_again);
     assert_frame(&remote_look(&rig).await, second);
-    assert_eq!(rig.stages("look"), ["ok", "denied", "denied", "ok", "ok"]);
+    assert_eq!(
+        rig.stages("look"),
+        ["ok", "denied", "denied", "ok", "denied", "denied", "ok", "ok"]
+    );
+}
+
+#[tokio::test]
+async fn a_camera_topic_with_no_free_slot_never_stops_the_daemon() {
+    // docs/rcp.md, Camera images: "A camera never stops the daemon from
+    // starting"; the full camera "returns `source_stale`" while the daemon
+    // serves everything else.
+    let mut rig = Rig::start_with_full_spare(CARD, URDF).await;
+    let seq = publish_png(rig.front.as_mut().unwrap());
+    captured(&rig, seq).await;
+    assert_frame(&look(&rig).await, seq);
+    let (error, reply) = call(&rig.client, "look", json!({"camera":"spare"})).await;
+    assert!(error);
+    assert_eq!(reply["error"]["code"], "source_stale");
+    let (stopped, ()) = tokio::join!(call(&rig.client, "estop", json!({})), async {
+        let stop = rig.driver.next().await;
+        assert_eq!(stop["tool"], "estop");
+        rig.driver.outcome(&stop, "completed", None, true, 1);
+    });
+    assert_eq!(stopped.1["estopped"], true);
+    assert_eq!(stopped.1["outcome"], "completed");
+    assert!(rig.latch.load(Ordering::SeqCst));
 }
