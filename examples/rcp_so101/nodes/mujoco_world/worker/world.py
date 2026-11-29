@@ -6,8 +6,8 @@ of a socket pair as fd 0 and fd 1. It:
 - steps MuJoCo at the model timestep, paced to the wall clock;
 - sends the joint state at 100 Hz and every free object's pose at 10 Hz,
   stamped with simulation time (step count times timestep);
-- renders the front and wrist cameras at 5 Hz from simulation time 0 on its
-  own thread, from a copy of the state, so the physics never waits for a render;
+- renders colour and depth for the front and wrist cameras at 5 Hz from
+  simulation time 0, from a copy of the state on a separate thread;
 - applies each setpoint the node sends to that joint's position actuator;
 - shows the passive viewer unless `--headless`;
 - exits when the node closes the socket, and says goodbye when the viewer
@@ -96,6 +96,14 @@ def depth_png(depth_m, clear_depth_m):
     return wire.png_gray16(mm.astype(">u2").tobytes(), width, height, PNG_LEVEL)
 
 
+def render_depth(renderer):
+    renderer.enable_depth_rendering()
+    try:
+        return renderer.render()
+    finally:
+        renderer.disable_depth_rendering()
+
+
 class Sender(threading.Thread):
     """Writes queued frames to the socket in order; the only writer."""
 
@@ -166,6 +174,16 @@ class Cameras(threading.Thread):
             pass
         self.join(timeout)
 
+    def _clear_depths(self, renderer, data):
+        depths = []
+        for cam in self._camera_ids:
+            renderer.update_scene(data, camera=cam)
+            # Read the actual background value. Perspective depth inversion
+            # in MuJoCo can round it away from the model's far distance.
+            renderer.scene.ngeom = 0  # repopulated by the next update_scene()
+            depths.append(render_depth(renderer)[0, 0])
+        return depths
+
     def _render(self, renderer, data):
         mj = self._mj
         mj.mj_forward(self._m, data)
@@ -175,22 +193,38 @@ class Cameras(threading.Thread):
             renderer.scene.flags[mj.mjtRndFlag.mjRND_REFLECTION] = 0
             yield wire.png_rgb(renderer.render().tobytes(), CAMERA_WIDTH, CAMERA_HEIGHT, PNG_LEVEL)
 
+    def _render_depths(self, renderer, data, clear_depths):
+        mj = self._mj
+        for cam, clear_depth in zip(self._camera_ids, clear_depths, strict=True):
+            renderer.update_scene(data, camera=cam)
+            renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+            renderer.scene.flags[mj.mjtRndFlag.mjRND_REFLECTION] = 0
+            yield depth_png(render_depth(renderer), clear_depth)
+
+    def _render_pairs(self, rgb_renderer, depth_renderer, data, clear_depths):
+        # Keep the colour draws together before the depth pass. The renderers
+        # have separate contexts so depth mode never touches the colour buffer.
+        colours = list(self._render(rgb_renderer, data))
+        return zip(colours, self._render_depths(depth_renderer, data, clear_depths), strict=True)
+
     def run(self):
         mj = self._mj
         try:
             data = mj.MjData(self._m)
-            # The renderer and its GL context belong to this thread. Its first
-            # frame is slow, so it is rendered before the physics starts (the
-            # caller waits on `ready`) and the 5 Hz cadence holds from time 0.
-            renderer = mj.Renderer(self._m, CAMERA_HEIGHT, CAMERA_WIDTH)
-            list(self._render(renderer, data))
-            self.ready.set()
-            while (item := self._queue.get()) is not None:
-                sim_time_ns, state = item
-                mj.mj_setState(self._m, data, state, self._spec)
-                for slot, png in enumerate(self._render(renderer, data)):
-                    self._sender.put(wire.image(sim_time_ns, slot, png))
-            renderer.close()
+            # The renderers belong to this thread. Warm up both before the
+            # physics starts so the 5 Hz cadence holds from time 0.
+            with (mj.Renderer(self._m, CAMERA_HEIGHT, CAMERA_WIDTH) as rgb_renderer,
+                  mj.Renderer(self._m, CAMERA_HEIGHT, CAMERA_WIDTH) as depth_renderer):
+                list(self._render(rgb_renderer, data))
+                clear_depths = self._clear_depths(depth_renderer, data)
+                list(self._render_depths(depth_renderer, data, clear_depths))
+                self.ready.set()
+                while (item := self._queue.get()) is not None:
+                    sim_time_ns, state = item
+                    mj.mj_setState(self._m, data, state, self._spec)
+                    pairs = self._render_pairs(rgb_renderer, depth_renderer, data, clear_depths)
+                    for slot, (rgb, depth) in enumerate(pairs):
+                        self._sender.put(wire.image(sim_time_ns, slot, rgb, depth))
         except Exception as e:  # reported by the physics loop, which then exits
             self.error = e
             self.ready.set()

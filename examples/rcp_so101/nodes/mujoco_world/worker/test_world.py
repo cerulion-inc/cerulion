@@ -84,6 +84,12 @@ def read_frame(sock):
     return chr(kind), read_exactly(sock, length - 1)
 
 
+def camera_pair(body):
+    stamp, camera, rgb_len = struct.unpack_from("<QBI", body)
+    split = 13 + rgb_len
+    return stamp, camera, body[13:split], body[split:]
+
+
 class Trickle:
     """A socket that returns its bytes one at a time, then end of input."""
 
@@ -159,8 +165,12 @@ class HeadlessRun(unittest.TestCase):
                     self.assertEqual(sorted(truth["objects"]), ["mug", "plate", "spice_jar"])
                     truths.append(truth["sim_time_ns"])
                 elif kind == "I":
-                    self.assertEqual(body[9:17], b"\x89PNG\r\n\x1a\n")
-                    images[body[8]].append(struct.unpack_from("<Q", body)[0])
+                    stamp, slot, rgb, depth = camera_pair(body)
+                    # Signature and IHDR: 640 x 480, 8-bit RGB and 16-bit greyscale.
+                    header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x80\x00\x00\x01\xe0"
+                    self.assertEqual(rgb[:29], header + b"\x08\x02\x00\x00\x00")
+                    self.assertEqual(depth[:29], header + b"\x10\x00\x00\x00\x00")
+                    images[slot].append(stamp)
         finally:
             ours.close()
             proc.wait(10)

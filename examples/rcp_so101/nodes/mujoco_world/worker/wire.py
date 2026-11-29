@@ -6,7 +6,7 @@ Standard library only, so the tests run with any Python. The node side is
 Every frame, in both directions: `u32 len` (the bytes after the length field),
 `u8 kind`, then the body. Little-endian; floats are IEEE 754 f64.
 
-Worker to node: `H` hello, `J` joint state, `I` camera image, `T` object truth,
+Worker to node: `H` hello, `J` joint state, `I` camera pair, `T` object truth,
 `B` bye. Node to worker: `S` setpoints. The body of each is described at the
 function that builds or reads it.
 """
@@ -16,7 +16,7 @@ import math
 import struct
 import zlib
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_FRAME_LEN = 8 * 1024 * 1024
 MAX_JOINTS = 32
 
@@ -50,9 +50,11 @@ def joints(sim_time_ns, samples):
     return _frame("J", body + b"".join(struct.pack("<3d", *s) for s in samples))
 
 
-def image(sim_time_ns, camera, png):
-    """`u64 sim_time_ns`, `u8 camera` (0 the front output, 1 the wrist output), then the PNG file."""
-    return _frame("I", struct.pack("<QB", sim_time_ns, camera) + png)
+def image(sim_time_ns, camera, rgb, depth):
+    """`u64 sim_time_ns`, `u8 camera`, `u32 rgb_len`, then RGB and depth PNGs.
+
+    Camera 0 is front, 1 is wrist. The depth PNG fills the rest of the frame."""
+    return _frame("I", struct.pack("<QBI", sim_time_ns, camera, len(rgb)) + rgb + depth)
 
 
 def truth(sim_time_ns, poses):
