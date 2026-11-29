@@ -694,8 +694,9 @@ the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
 `assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
-`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
-named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
+`sim/pyproject.toml` and `sim/uv.lock`. It skips each node crate's own
+`target` build directory (directly under `nodes/<type>/`), directories named
+`__pycache__` at any depth and regular files named `.DS_Store`. It hashes
 the remaining relative file paths and exact bytes in sorted path order.
 Changing any of those files, adding an unlisted node type, or changing the
 fetched URDF keeps the Body unconfirmed. Fixture entries must be regular

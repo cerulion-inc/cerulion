@@ -193,6 +193,8 @@ fn collect(
     remaining: &mut usize,
     files: &mut BTreeSet<String>,
 ) -> Result<(), &'static str> {
+    // Cargo writes its build output only directly under a node crate.
+    let build_dir = root.starts_with("nodes/").then(|| format!("{root}/target"));
     let mut todo = vec![root];
     while let Some(path) = todo.pop() {
         *remaining = remaining.checked_sub(1).ok_or("fixture_entry_limit")?;
@@ -207,7 +209,9 @@ fn collect(
                     .into_string()
                     .map_err(|_| "fixture_entry_name")?;
                 let kind = item.file_type().map_err(|_| "fixture_entry_unavailable")?;
-                if (kind.is_dir() && matches!(name.as_str(), "target" | "__pycache__"))
+                let child = format!("{path}/{name}");
+                if (kind.is_dir()
+                    && (name == "__pycache__" || build_dir.as_deref() == Some(child.as_str())))
                     || (kind.is_file() && name == ".DS_Store")
                 {
                     continue;
@@ -215,7 +219,7 @@ fn collect(
                 if todo.len() == *remaining {
                     return Err("fixture_entry_limit");
                 }
-                todo.push(format!("{path}/{name}"));
+                todo.push(child);
             }
         } else {
             return Err("fixture_entry_type");
