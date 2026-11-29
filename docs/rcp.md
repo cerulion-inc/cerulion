@@ -628,7 +628,8 @@ status 1.
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
 Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. RCP 1 rejects the key and ignores the default files.
+both files exist. If exactly one exists, startup refuses and names the
+missing file. RCP 1 rejects the key and ignores the default files.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
@@ -666,8 +667,8 @@ attribute.
 
 Every group entry must name a non-fixed URDF joint, and every non-fixed
 URDF joint must occur exactly once in the groups. A name, count or
-membership difference blocks motion (`body_mismatch`). You can still read
-the Body and inspect each difference.
+membership difference prevents motion. You can still read the Body and
+inspect each difference.
 
 ### Body JSON
 
@@ -688,16 +689,17 @@ the Body and inspect each difference.
 
 Under RCP 2, the daemon logs `plan=simulation` only when the workspace
 matches a release-listed fixture and the loaded `body/robot.urdf` digest
-matches its copy entry in `assets.lock`. Otherwise it logs `plan=real` and
-the Body stays `unconfirmed`.
+matches the fetched URDF pin in `assets.lock`. Otherwise it logs `plan=real` and
+the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
-`assets.lock`, every file under the graph's `nodes/<type>/` directories
-(except `target/`), `scene/`, `sim/pyproject.toml` and `sim/uv.lock`. It hashes
-the relative paths and exact bytes in sorted path order. Changing any of
-those files, adding an unlisted node type, or changing the fetched URDF
-keeps the Body unconfirmed. Fixture entries must be regular files or
-directories within the workspace; symbolic links are ineligible.
+`assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
+`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
+named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
+the remaining relative file paths and exact bytes in sorted path order.
+Changing any of those files, adding an unlisted node type, or changing the
+fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
+files or directories within the workspace; symbolic links are ineligible.
 
 ### Arm driver tools
 
