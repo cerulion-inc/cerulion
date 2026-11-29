@@ -349,6 +349,8 @@ const HAND_SCANNED_DOC_PINS: &[(&str, &str, &[&str], &[&str])] = &[
     ),
     // The user-facing reference page.
     ("cerulion_hygiene", "user_api_doc_test", &["docs"], &[]),
+    // The daemon's release fixture test hashes the shipped example workspace.
+    ("cerulion_rcpd", "cerulion_rcpd", &["examples"], &[]),
     // The networking page's worked example of the netd banner.
     (
         "cerulion_netd",

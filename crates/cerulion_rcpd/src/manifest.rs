@@ -341,6 +341,14 @@ impl RcpManifest {
     ///
     /// As [`Self::load`], or a Body error if the section or a source is invalid.
     pub fn load_full_for(path: &Path, rcp: Rcp) -> Result<LoadedManifest, RcpdError> {
+        Self::load_with_release_list(path, rcp, release::RELEASE_FIXTURES)
+    }
+
+    pub(crate) fn load_with_release_list(
+        path: &Path,
+        rcp: Rcp,
+        list: &str,
+    ) -> Result<LoadedManifest, RcpdError> {
         let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
             path: path.to_path_buf(),
             source,
@@ -371,7 +379,7 @@ impl RcpManifest {
         if let (Some(body), Some(graph), Some(graph_text)) =
             (&mut body, &manifest.graph, graph_text)
         {
-            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes);
+            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes, list);
         }
         Ok(LoadedManifest {
             identity,

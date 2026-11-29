@@ -104,7 +104,7 @@ impl BodyView {
             card,
             joints,
             differences,
-            plan: release::Plan::Real,
+            plan: release::Plan::Real("graph_missing"),
             fingerprint: fingerprint(&records),
             sources: records.map(|(role, path, bytes)| Source {
                 role,
@@ -117,6 +117,14 @@ impl BodyView {
     /// Whether the Body and workspace match a release-listed simulation.
     pub fn is_release_simulation(&self) -> bool {
         self.plan == release::Plan::Simulation
+    }
+
+    /// Why the workspace was not recognized as a release-listed simulation.
+    pub fn simulation_refusal(&self) -> Option<&'static str> {
+        match self.plan {
+            release::Plan::Real(reason) => Some(reason),
+            release::Plan::Simulation => None,
+        }
     }
 
     /// The `rcp.body/1` document sent by both MCP reads.

@@ -689,13 +689,14 @@ inspect each difference.
 
 Under RCP 2, the daemon logs `plan=simulation` only when the workspace
 matches a release-listed fixture and the loaded `body/robot.urdf` digest
-matches its copy entry in `assets.lock`. Otherwise it logs `plan=real` and
-the Body stays `unconfirmed`.
+matches the fetched URDF pin in `assets.lock`. Otherwise it logs `plan=real` and
+the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
-`assets.lock`, every file under the graph's `nodes/<type>/` directories
-(except `target/`), `scene/`, `sim/pyproject.toml` and `sim/uv.lock`. It hashes
-the relative paths and exact bytes in sorted path order. Changing any of
-those files, adding an unlisted node type, or changing the fetched URDF
-keeps the Body unconfirmed. Fixture entries must be regular files or
-directories within the workspace; symbolic links are ineligible.
+`assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
+`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
+named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
+the remaining relative file paths and exact bytes in sorted path order.
+Changing any of those files, adding an unlisted node type, or changing the
+fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
+files or directories within the workspace; symbolic links are ineligible.

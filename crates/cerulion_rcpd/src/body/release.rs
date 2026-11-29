@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::BodyView;
 use crate::manifest::DeclaredNode;
 
-const RELEASE_FIXTURES: &str = include_str!("release_fixtures.txt");
+pub(crate) const RELEASE_FIXTURES: &str = include_str!("release_fixtures.txt");
 const MANIFEST: &str = "rcp.yaml";
 const CARD: &str = "body/robot-card.yaml";
 const URDF: &str = "body/robot.urdf";
@@ -22,14 +22,14 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Plan {
-    Real,
+    Real(&'static str),
     Simulation,
 }
 
 impl Plan {
     pub(super) fn confirmation(&self) -> &'static str {
         match self {
-            Self::Real => "unconfirmed",
+            Self::Real(_) => "unconfirmed",
             Self::Simulation => "confirmed_by_release",
         }
     }
@@ -42,26 +42,33 @@ pub(crate) fn confirm(
     graph: &Path,
     graph_text: &str,
     nodes: &[DeclaredNode],
+    list: &str,
 ) {
-    if manifest.file_name().and_then(|p| p.to_str()) != Some(MANIFEST)
-        || body.sources[0].path != CARD
-        || body.sources[1].path != URDF
-    {
-        return;
-    }
-    let Some((base, graph)) = manifest.parent().zip(graph.to_str()) else {
-        return;
-    };
-    if let Some(fixture) = fingerprint(base, graph, nodes) {
-        // Confirm the same content the daemon parsed, not a later replacement.
-        if fixture.manifest == sha256_hex(manifest_text.as_bytes())
-            && fixture.graph == sha256_hex(graph_text.as_bytes())
-            && fixture.card == body.sources[0].sha256
-            && safe_entry(base, URDF).is_some_and(|entry| entry.is_file())
-        {
-            body.plan = fixture.classify(RELEASE_FIXTURES, &body.sources[1].sha256);
+    body.plan = (|| {
+        if manifest.file_name().and_then(|p| p.to_str()) != Some(MANIFEST) {
+            return Err("manifest_name");
         }
-    }
+        if body.sources[0].path != CARD || body.sources[1].path != URDF {
+            return Err("body_source_paths");
+        }
+        let (base, graph) = manifest.parent().zip(graph.to_str()).ok_or("graph_path")?;
+        let fixture = fingerprint(base, graph, nodes)?;
+        // Confirm the same content the daemon parsed, not a later replacement.
+        if fixture.manifest != sha256_hex(manifest_text.as_bytes()) {
+            return Err("manifest_changed");
+        }
+        if fixture.graph != sha256_hex(graph_text.as_bytes()) {
+            return Err("graph_changed");
+        }
+        if fixture.card != body.sources[0].sha256 {
+            return Err("robot_card_changed");
+        }
+        if !safe_entry(base, URDF).is_some_and(|entry| entry.is_file()) {
+            return Err("urdf_unavailable");
+        }
+        Ok(fixture.classify(list, &body.sources[1].sha256))
+    })()
+    .unwrap_or_else(Plan::Real);
 }
 
 struct Fixture {
@@ -74,20 +81,20 @@ struct Fixture {
 
 impl Fixture {
     fn classify(&self, list: &str, urdf_digest: &str) -> Plan {
-        if self.urdf_pin == urdf_digest
-            && list.lines().any(|line| {
-                line.split_once(' ')
-                    .is_some_and(|(name, digest)| !name.is_empty() && digest == self.digest)
-            })
-        {
+        if self.urdf_pin != urdf_digest {
+            Plan::Real("urdf_pin_mismatch")
+        } else if list.lines().any(|line| {
+            line.split_once(' ')
+                .is_some_and(|(name, digest)| !name.is_empty() && digest == self.digest)
+        }) {
             Plan::Simulation
         } else {
-            Plan::Real
+            Plan::Real("fixture_not_listed")
         }
     }
 }
 
-fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Option<Fixture> {
+fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixture, &'static str> {
     let mut files = BTreeSet::from_iter(
         [
             MANIFEST,
@@ -101,36 +108,37 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Option<Fixtu
     );
     let types: BTreeSet<_> = nodes.iter().map(|node| node.node_type.as_str()).collect();
     if types.is_empty() || types.iter().any(|kind| !component(kind)) {
-        return None;
+        return Err("node_types");
     }
+    let mut remaining = MAX_ENTRIES - files.len();
     for kind in types {
         let root = format!("nodes/{kind}");
-        if !safe_entry(base, &format!("{root}/Cargo.toml"))?.is_file() {
-            return None;
+        if !safe_entry(base, &format!("{root}/Cargo.toml")).is_some_and(|entry| entry.is_file()) {
+            return Err("node_manifest_unavailable");
         }
-        collect(base, root, true, &mut files)?;
+        collect(base, root, &mut remaining, &mut files)?;
     }
-    collect(base, "scene".to_owned(), false, &mut files)?;
+    collect(base, "scene".to_owned(), &mut remaining, &mut files)?;
 
     // Domain, big-endian u32 version and file count, then pairs of path and
     // bytes, each prefixed with its big-endian u64 length.
     let mut record = b"cerulion.rcp.release-fixture\0".to_vec();
     record.extend(1u32.to_be_bytes());
-    record.extend(u32::try_from(files.len()).ok()?.to_be_bytes());
+    record.extend((files.len() as u32).to_be_bytes());
     let mut hashes = [None, None, None, None];
     for path in files {
-        if !safe_entry(base, &path)?.is_file() {
-            return None;
+        if !safe_entry(base, &path).is_some_and(|entry| entry.is_file()) {
+            return Err("fixture_entry_unavailable");
         }
-        let room = MAX_BYTES.checked_sub(record.len().checked_add(path.len() + 16)?)?;
+        let room = MAX_BYTES
+            .checked_sub(record.len() + path.len() + 16)
+            .ok_or("fixture_size_limit")?;
         let mut bytes = Vec::new();
         File::open(base.join(&path))
-            .ok()?
-            .take(room as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
+            .and_then(|file| file.take(room as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| "fixture_entry_unavailable")?;
         if bytes.len() > room {
-            return None;
+            return Err("fixture_size_limit");
         }
         for (i, source) in [MANIFEST, graph, CARD].into_iter().enumerate() {
             if path == source {
@@ -138,7 +146,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Option<Fixtu
             }
         }
         if path == ASSETS {
-            hashes[3] = pinned_urdf(&bytes);
+            hashes[3] = Some(pinned_urdf(&bytes).ok_or("assets_lock_urdf_pin")?);
         }
         for field in [path.as_bytes(), &bytes] {
             record.extend((field.len() as u64).to_be_bytes());
@@ -146,9 +154,9 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Option<Fixtu
         }
     }
     let [Some(manifest), Some(graph), Some(card), Some(urdf_pin)] = hashes else {
-        return None;
+        return Err("fixture_witness_missing");
     };
-    Some(Fixture {
+    Ok(Fixture {
         digest: sha256_hex(&record),
         manifest,
         graph,
@@ -182,75 +190,65 @@ fn safe_entry(base: &Path, path: &str) -> Option<fs::Metadata> {
 fn collect(
     base: &Path,
     root: String,
-    skip_target: bool,
+    remaining: &mut usize,
     files: &mut BTreeSet<String>,
-) -> Option<()> {
+) -> Result<(), &'static str> {
     let mut todo = vec![root];
-    let mut visited = 0;
     while let Some(path) = todo.pop() {
-        let entry = safe_entry(base, &path)?;
+        *remaining = remaining.checked_sub(1).ok_or("fixture_entry_limit")?;
+        let entry = safe_entry(base, &path).ok_or("fixture_entry_unavailable")?;
         if entry.is_file() {
             files.insert(path);
         } else if entry.is_dir() {
-            for item in fs::read_dir(base.join(&path)).ok()? {
-                let item = item.ok()?;
-                let name = item.file_name().into_string().ok()?;
-                if skip_target && name == "target" && item.file_type().ok()?.is_dir() {
+            for item in fs::read_dir(base.join(&path)).map_err(|_| "fixture_entry_unavailable")? {
+                let item = item.map_err(|_| "fixture_entry_unavailable")?;
+                let name = item
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "fixture_entry_name")?;
+                let kind = item.file_type().map_err(|_| "fixture_entry_unavailable")?;
+                if (kind.is_dir() && matches!(name.as_str(), "target" | "__pycache__"))
+                    || (kind.is_file() && name == ".DS_Store")
+                {
                     continue;
                 }
-                visited += 1;
-                if visited + files.len() > MAX_ENTRIES {
-                    return None;
+                if todo.len() == *remaining {
+                    return Err("fixture_entry_limit");
                 }
                 todo.push(format!("{path}/{name}"));
             }
         } else {
-            return None;
+            return Err("fixture_entry_type");
         }
     }
-    Some(())
+    Ok(())
 }
 
+// The fetcher copies this one pinned asset into body/robot.urdf.
 fn pinned_urdf(bytes: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Lock {
-        schema: u32,
-        copies: Vec<Copy>,
         sources: Vec<Source>,
-    }
-    #[derive(Deserialize)]
-    struct Copy {
-        from: String,
-        to: String,
     }
     #[derive(Deserialize)]
     struct Source {
         dest: String,
-        files: Vec<Pin>,
+        files: Files,
     }
     #[derive(Deserialize)]
-    struct Pin {
-        path: String,
-        sha256: String,
+    struct Files {
+        #[serde(rename = "Simulation/SO101/so101_new_calib.urdf")]
+        urdf: Option<String>,
     }
 
     let lock: Lock = serde_json::from_slice(bytes).ok()?;
-    if lock.schema != 1 {
-        return None;
-    }
-    let mut copies = lock.copies.iter().filter(|copy| copy.to == URDF);
-    let copy = copies.next()?;
-    if copies.next().is_some() {
-        return None;
-    }
-    let mut pins = lock.sources.into_iter().flat_map(|source| {
-        source.files.into_iter().filter_map(move |pin| {
-            (format!("{}/{}", source.dest, pin.path) == copy.from).then_some(pin.sha256)
-        })
-    });
-    let pin = pins.next()?;
-    (pins.next().is_none() && pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(pin)
+    let mut sources = lock
+        .sources
+        .into_iter()
+        .filter(|source| source.dest == "so_arm100");
+    let pin = sources.next()?.files.urdf?;
+    (sources.next().is_none() && pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| pin.to_ascii_lowercase())
 }
 
 #[cfg(test)]
