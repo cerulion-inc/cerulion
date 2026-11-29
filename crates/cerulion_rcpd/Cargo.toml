@@ -96,3 +96,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
 rmcp = { version = "3.9", default-features = false, features = ["client", "server"] }
 tempfile = "3"
+# `rcp_switch_test.rs` stands in for a graph on the process-global transport
+# manager, so its tests run one at a time.
+serial_test = "3"
