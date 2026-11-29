@@ -355,6 +355,11 @@ pub(crate) static CASES: &[Case] = &[
         "launches the local harness HTTP server (covered in login_gate_e2e_test)",
     ),
     local_no_gate(
+        &["rcp"],
+        &["rcp", "--sim", "--workspace", "ws"],
+        "launches a local simulated RCP workspace (covered in rcp_sim_workspace_e2e_test)",
+    ),
+    local_no_gate(
         &["rcp", "bench"],
         &["rcp", "bench", "--model", "m"],
         "launches the local harness benchmark (covered in login_gate_e2e_test)",
