@@ -1,19 +1,15 @@
 # cerulion_rcpd - agent notes
 
-The Robot Context Protocol daemon: an MCP server (stdio, bearer-token streamable
-HTTP) serving `robot://graph`, `robot://state/{name}` and the manifest's tools.
-User reference: docs/rcp.md.
+Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
+`robot://graph`, `robot://state/{name}` and manifest tools. User ref: docs/rcp.md.
 
 ## Invariants
 - Remote graph/state, journals and external eyes respect producer scope; cached private state stays private. Journal admission survives cancellation through the answer; emergency-stop operations remain independent.
 - `CERULION_RCP` read once in `main` into `Rcp` (unset/`1`=`V1`, `2`=`V2`, else 1 stderr line, exit 2 before manifest/transport/lock). `ToolHost` owns it (`RcpServer::with_tools` inherits); `initialize` reports `capabilities.experimental["cerulion.rcp"]`.
-- Deny by default: the callable tools are the manifest's `tools`, `estop`, and
-  `estop_clear` under `limits.estop_clear: agent`. Any other name is receipted
-  `denied` and never reaches the graph. Built-in names cannot be declared.
+- Deny by default: callable tools are manifest `tools`, `estop`, and `estop_clear` under `limits.estop_clear: agent`. Other names receipt `denied` and never reach the graph. Built-ins cannot be declared.
 - RCP 2 serves one parsed Body through `robot://body` and `describe_robot`; mutating manifest tools are denied before the journal.
-- Every call that passes lookup is receipted in the `cerud` hash chain; a
-  `reversible` or `irreversible` call writes its `intent` receipt (synced)
-  before it is published, and is refused while the e-stop latch is closed.
+- Only the daemon launch builds the Body (`load_full_for`); `jev`/`--verify-bag` use `RcpManifest::load_settings` (RCP 2-only keys accepted unread). Default Body files are present by `symlink_metadata`: a dangling link refuses.
+- Every call passing lookup receipts in the `cerud` hash chain; `reversible`/`irreversible` writes a synced `intent` before publishing and refuses while e-stopped.
 - Latch: `AtomicBool` shared with journal (re-checked before latch-gated send); file `<receipts>.estop` starts daemon latched. Under RCP 2, `ensure_latch_file` creates it after `ReceiptLock::acquire` and `estop_clear` never deletes it.
 - `estop` closes the latch before anything that can await and publishes on the
   journal's urgent queue; it never waits on `call_lock`.
@@ -27,13 +23,7 @@ User reference: docs/rcp.md.
   `(safety class: irreversible)` description suffix and `safety_class` in
   every call result. Receipt lines carry the tool name, not the class.
 - stdout carries only the MCP stream in stdio mode; logs go to stderr.
-- The Jev eye (`src/eye/`) runs on its own `rcp-eye` thread, only under
-  `eyes.jev`; a failed `EyeHost::spawn` leaves the daemon serving. Its receipts
-  share the receipt log's lock with the e-stop's intent receipt. An ask from a
-  replay node (`eye/source.rs`) is dropped first, then the ask bound
-  (`EyeCore::intake`) and `admit` run, all before any receipt or network call;
-  each answer is receipted `eye.jev` before it is published. `Look` has no
-  `Default` or `bool`; the key is sent only in the `Authorization` header.
+- Jev eye (`src/eye/`) runs on `rcp-eye` only under `eyes.jev`; failed `EyeHost::spawn` leaves daemon serving. Receipts share log lock with `estop`. Replay asks (`eye/source.rs`) drop first, then `EyeCore::intake` and `admit` before receipt/network; answers receipt `eye.jev` before publishing. `Look` has no `Default` or `bool`; key goes only in `Authorization`.
 
 ## Testing
 

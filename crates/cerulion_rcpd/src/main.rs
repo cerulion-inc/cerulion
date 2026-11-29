@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use cerulion_rcpd::eye::config::EyesConfig;
 use cerulion_rcpd::eye::host::{EyeHost, EyeSettings};
 use cerulion_rcpd::eye::verify::{verify_bag, EyeTopics};
 use cerulion_rcpd::eye::{switch, JEV_KEY_FILE_ENV};
@@ -191,11 +192,11 @@ fn state_dir(receipts: &std::path::Path) -> PathBuf {
 
 fn eye_settings(
     manifest: &std::path::Path,
-    loaded: &cerulion_rcpd::manifest::LoadedManifest,
+    eyes: &EyesConfig,
     receipts: &std::path::Path,
 ) -> Result<EyeSettings, RcpdError> {
     EyeSettings::resolve(
-        &loaded.eyes,
+        eyes,
         manifest
             .parent()
             .unwrap_or_else(|| std::path::Path::new("")),
@@ -218,7 +219,7 @@ fn verify_eye_bag(
     manifest: Option<&std::path::Path>,
     receipts: Option<&std::path::Path>,
 ) -> ExitCode {
-    let loaded = match manifest.map(RcpManifest::load_full).transpose() {
+    let loaded = match manifest.map(RcpManifest::load_settings).transpose() {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("verify-bag: {e}");
@@ -282,7 +283,7 @@ fn jev(
     manifest: &std::path::Path,
     receipts: Option<&std::path::Path>,
 ) -> ExitCode {
-    let loaded = match RcpManifest::load_full(manifest) {
+    let loaded = match RcpManifest::load_settings(manifest) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("{e}");
@@ -290,7 +291,7 @@ fn jev(
         }
     };
     let receipts = receipts_path(manifest, receipts);
-    let settings = match eye_settings(manifest, &loaded, &receipts) {
+    let settings = match eye_settings(manifest, &loaded.eyes, &receipts) {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("{e}");
@@ -377,7 +378,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
         return Err(RcpdError::Rcp2OperatorClear);
     }
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
-    let eye_settings = eye_settings(&manifest, &loaded, &receipts)?;
+    let eye_settings = eye_settings(&manifest, &loaded.eyes, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;
     // The receipt lock first: a second daemon on the same log stops here,
     // before it opens anything on the transport.
