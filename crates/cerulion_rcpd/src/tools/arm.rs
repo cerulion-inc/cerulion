@@ -162,7 +162,13 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
-        let guidance = (code == "estopped" && matches!(self.name, MOVE | HOLD) && self.host.journal.has_driver()).then(|| {
+        // Only the daemon latch is cleared by estop_clear; a driver stop that
+        // is out of step with an open latch gets no clear advice.
+        let guidance = (code == "estopped"
+            && matches!(self.name, MOVE | HOLD)
+            && self.host.journal.has_driver()
+            && self.host.estopped())
+        .then(|| {
             let clear = match self.host.estop_clear {
                 EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
                 EstopClear::Operator => "Only the operator can clear it on this robot.",

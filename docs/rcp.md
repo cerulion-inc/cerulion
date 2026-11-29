@@ -782,8 +782,8 @@ Each joint target is an object of exactly two finite numbers, `position` and
 are inclusive and speed must be positive and at most the URDF maximum.
 Each refusal is receipted `denied` and publishes no command. A move needs
 every targeted joint in an observation received less than one second ago.
-An `estopped` refusal of `move_joints` or `hold` explains that the daemon starts
-every session with the latch closed and says who can clear it. When the policy
+An `estopped` refusal of `move_joints` or `hold` while the daemon's latch is closed explains that the daemon starts
+every session with the latch closed and says who can clear it; a refusal for an out-of-step driver stop does not. When the policy
 is `agent`, the refusal and the `estop_clear` description tell the agent it can
 clear the stop when the workspace is safe. The description also explains the
 startup latch. An `operator` policy permits only the operator to clear the stop;
