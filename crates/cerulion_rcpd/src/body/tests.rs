@@ -397,6 +397,7 @@ fn so101_tip_matches_the_gripperframe_site() {
 #[test]
 fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     // docs/rcp.md:864-883. A unit lever yawed by 0.5 and pitched by 0.4 rad.
+    // A 5 mm position tolerance permits about 0.006 rad on either joint.
     use super::kinematics::inverse::TipGoal;
     let body = load(&format!("{CARD}{HAND}"), URDF.as_bytes()).unwrap();
     let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
@@ -405,16 +406,172 @@ fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     let goal: TipGoal = serde_json::from_value(target).unwrap();
     let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
     let (q, report) = solve();
-    assert!((q["shoulder"].position - 0.5).abs() < 0.001);
-    assert!((q["elbow"].position - 0.4).abs() < 0.001);
+    assert!((q["shoulder"].position - 0.5).abs() < 0.006, "{report}");
+    assert!((q["elbow"].position - 0.4).abs() < 0.006, "{report}");
     let t = q["shoulder"].position / q["shoulder"].speed;
     assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
     assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
     assert!(t >= 0.5 / 0.25);
-    assert!(report["position_error_m"].as_f64().unwrap() < 0.001);
-    assert!(report["approach_error_deg"].as_f64().unwrap() < 0.05);
-    assert!((report["approach_change_deg"].as_f64().unwrap() - 22.9183).abs() < 0.05);
+    assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(report["approach_error_deg"].as_f64().unwrap() < 0.35);
+    assert!((report["approach_change_deg"].as_f64().unwrap() - 22.9183).abs() < 0.35);
+    assert!((report["roll_change_deg"].as_f64().unwrap() - 28.6479).abs() < 0.35);
     assert_eq!((q, report), solve());
+}
+
+fn offset_roll_body(group: &str) -> BodyView {
+    let urdf = br#"<robot name="arm">
+        <link name="base"/><link name="rail"/><link name="swivel"/><link name="hand"/>
+        <joint name="slide" type="prismatic">
+            <parent link="base"/><child link="rail"/><axis xyz="1 0 0"/>
+            <limit lower="-0.2" upper="0.2" velocity="1" effort="1"/>
+        </joint>
+        <joint name="turn" type="revolute">
+            <parent link="rail"/><child link="swivel"/><axis xyz="0 0 1"/>
+            <limit lower="-3" upper="3" velocity="1" effort="1"/>
+        </joint>
+        <joint name="roll" type="revolute">
+            <parent link="swivel"/><child link="hand"/><axis xyz="1 0 0"/>
+            <limit lower="-8" upper="8" velocity="1" effort="1"/>
+        </joint>
+    </robot>"#;
+    let card = CARD.replace("arm: [elbow, shoulder]\n  gripper: [gripper]", group)
+        + "tips: {arm: {link: hand, point: [0.12, 0, 0.02], approach: [1, 0, 0]}}\n";
+    load(&card, urdf).unwrap()
+}
+
+#[test]
+fn translating_along_the_roll_axis_leaves_roll_unchanged() {
+    // docs/rcp.md:864-883. At 90 degrees roll the point is [0.14, -0.02, 0].
+    // Sliding 5 cm along x reaches the target without rotating the hand.
+    let body = offset_roll_body("arm: [slide, roll]\n  other: [turn]");
+    let roll = std::f64::consts::FRAC_PI_2;
+    let observation = obs(&["slide", "turn", "roll"], &[0.02, 0., roll]);
+    let goal = serde_json::from_value(json!({"position":{"x":0.19,"y":-0.02,"z":0},"speed":0.05}))
+        .unwrap();
+    let (targets, report) = body.solve_tip("arm", &goal, &observation).ok().unwrap();
+    assert!((targets["slide"].position - 0.07).abs() <= 0.005);
+    assert_eq!(targets["roll"].position, roll);
+    assert_eq!(report["roll_change_deg"].as_f64(), Some(0.));
+}
+
+#[test]
+fn explicit_approach_turns_the_hand_without_twisting_its_roll() {
+    // docs/rcp.md:864-883. Turning the rolled point [0.12, -0.02, 0] about
+    // z by 90 degrees and translating 5 cm gives [0.07, 0.12, 0].
+    let body = offset_roll_body("arm: [slide, turn, roll]");
+    let roll = std::f64::consts::FRAC_PI_2;
+    let observation = obs(&["slide", "turn", "roll"], &[0.02, 0., roll]);
+    let goal = serde_json::from_value(json!({
+        "position":{"x":0.07,"y":0.12,"z":0.},
+        "approach":{"x":0,"y":1,"z":0},
+        "speed":0.05,
+    }))
+    .unwrap();
+    let (targets, report) = body.solve_tip("arm", &goal, &observation).ok().unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(report["approach_error_deg"].as_f64().unwrap() <= 5.);
+    assert!((targets["roll"].position - roll).abs() < 0.005);
+    assert!(report["roll_change_deg"].as_f64().unwrap() < 0.25);
+}
+
+#[test]
+fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
+    // docs/rcp.md:871-876. For two unit links in the xy plane, [0, 0.8]
+    // and [0.8, -0.8] both reach [1 + cos(0.8), sin(0.8), 0].
+    // From [-0.1, 0.3] the far branch twists only 0.2 rad, versus about
+    // 0.6 rad on the observed branch. The far branch still must not win.
+    let urdf = URDF
+        .replace("0 1 0", "0 0 1")
+        .replace("lower=\"0\" upper=\"2.5\"", "lower=\"-2.5\" upper=\"2.5\"")
+        .replace(
+            "<child link=\"elbow_link\"/>",
+            "<child link=\"elbow_link\"/><origin xyz=\"1 0 0\"/>",
+        );
+    let card = format!("{CARD}{HAND}").replace("[0, 0, -2]", "[0, 0, 1]");
+    let body = load(&card, urdf.as_bytes()).unwrap();
+    let names = ["shoulder", "elbow"];
+    let observation = obs(&names, &[-0.1, 0.3]);
+    let [x, y, z] = [1.696706709347, 0.717356090900, 0.];
+    let alternative = body.observed_tips(&obs(&names, &[0.8, -0.8])).unwrap();
+    for (axis, want) in [("x", x), ("y", y), ("z", z)] {
+        assert!((alternative["arm"]["position"][axis].as_f64().unwrap() - want).abs() < 1e-10);
+    }
+    let goal =
+        serde_json::from_value(json!({"position":{"x":x,"y":y,"z":z},"speed":0.05})).unwrap();
+    let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
+    let (targets, report) = solve();
+    assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(targets["shoulder"].position.abs() < 0.015);
+    assert!((targets["elbow"].position - 0.8).abs() < 0.015);
+    assert!(report["roll_change_deg"].as_f64().unwrap() > 30.);
+    assert_eq!(
+        serde_json::to_vec(&(targets, report)).unwrap(),
+        serde_json::to_vec(&solve()).unwrap()
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_small_moves_keep_wrist_roll_close_to_the_observed_joint() {
+    // docs/rcp.md:864-883. Start at the downward MuJoCo gripperframe pose
+    // [0.219994898, 0.000003943, 0.03000021]. Allow 0.15 rad of joint travel
+    // per step to compensate for pan, and at most 0.5 degree of hand roll.
+    // The 40 mm move starts near the wrist flex limit with the tip tilted
+    // 23 degrees from down, and allows 0.25 rad of wrist travel.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let names = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow_flex",
+        "wrist_flex",
+        "wrist_roll",
+    ];
+    for (mut joints, waypoints, wrist_limit) in [
+        (
+            [0.0652, -0.0596, 0.4099, 1.2205, 1.5844],
+            &[
+                [0.220, 0.000, 0.050],
+                [0.225, -0.010, 0.050],
+                [0.220, -0.020, 0.040],
+                [0.208, -0.016, 0.045],
+                [0.207, -0.003, 0.052],
+                [0.220, 0.000, 0.048],
+            ][..],
+            0.15,
+        ),
+        (
+            [-0.0007644, -0.6581227, 0.1739071, 1.6576504, 0.0819423],
+            &[[0.212, 0.04, 0.148]][..],
+            0.25,
+        ),
+    ] {
+        for &[x, y, z] in waypoints {
+            let goal =
+                serde_json::from_value(json!({"position":{"x":x,"y":y,"z":z},"speed":0.065}))
+                    .unwrap();
+            let observation = obs(&names, &joints);
+            let (targets, report) = body.solve_tip("arm", &goal, &observation).ok().unwrap();
+            body.judge(&targets).unwrap();
+            assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
+            let next = names.map(|name| targets[name].position);
+            let delta = (next[4] - joints[4]).abs();
+            assert!(
+                delta < wrist_limit,
+                "wrist roll changed by {delta} rad at [{x}, {y}, {z}]"
+            );
+            assert!(
+                report["roll_change_deg"].as_f64().unwrap() < 0.5,
+                "{report}"
+            );
+            joints = next;
+        }
+    }
 }
 
 #[test]
@@ -438,10 +595,10 @@ fn so101_lift_and_sideways_move_keep_the_observed_downward_approach() {
         ],
         &[0.0652, -0.0596, 0.4099, 1.2205, 1.5844],
     );
-    for [x, y, z] in [
-        [0.219994898, 0.000003943, 0.08000021],  // Lift 50 mm.
-        [0.219994898, -0.049996057, 0.03000021], // Move 50 mm sideways.
-        [0.219994898, 0.000003943, 0.03200021],  // Lift inside the position tolerance.
+    for ([x, y, z], already_within_tolerance) in [
+        ([0.219994898, 0.000003943, 0.08000021], false), // Lift 50 mm.
+        ([0.219994898, -0.049996057, 0.03000021], false), // Move 50 mm sideways.
+        ([0.219994898, 0.000003943, 0.03200021], true),  // Already within 5 mm.
     ] {
         let goal = serde_json::from_value(json!({
             "position":{"x":x,"y":y,"z":z},"speed":0.065,
@@ -456,7 +613,12 @@ fn so101_lift_and_sideways_move_keep_the_observed_downward_approach() {
                 (report["planned"]["position"][axis].as_f64().unwrap() - want).powi(2)
             })
             .sum();
-        assert!(error_squared.sqrt() < 0.00025, "{report}");
+        assert!(error_squared.sqrt() <= 0.005, "{report}");
+        if already_within_tolerance {
+            for (name, target) in &targets {
+                assert_eq!(target.position, pick.joints[name].position);
+            }
+        }
         let approach = &report["planned"]["approach"];
         let [ax, ay, az] = ["x", "y", "z"].map(|axis| approach[axis].as_f64().unwrap());
         let from_down = ax.hypot(ay).atan2(-az).to_degrees();
