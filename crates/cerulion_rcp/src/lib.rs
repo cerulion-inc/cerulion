@@ -122,6 +122,7 @@ struct RawCommandFrame<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoveJointsArgs {
+    #[serde(deserialize_with = "unique_joints")]
     targets: IndexMap<String, JointTarget>,
     stop_generation: u64,
 }
@@ -267,7 +268,11 @@ pub struct Outcome {
     /// Sequence number of the driver [`Observation`] matching this state.
     pub observation_seq: u64,
     /// Optional per-joint target and final positions, preserving insertion order.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "unique_joints_opt"
+    )]
     pub joints: Option<IndexMap<String, JointResult>>,
     /// Emergency-stop status at the moment the outcome was produced.
     pub stop: StopStatus,
@@ -343,6 +348,44 @@ fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Er
     Option::deserialize(d)
 }
 
+// A joint named twice is ambiguous; serde's map default keeps the last entry silently.
+fn unique_joints<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+) -> Result<IndexMap<String, V>, D::Error> {
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
+        type Value = IndexMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of joint names")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = IndexMap::new();
+            while let Some((joint, value)) = map.next_entry::<String, V>()? {
+                if out.contains_key(&joint) {
+                    return Err(serde::de::Error::custom(format!(
+                        "joint `{joint}` appears twice"
+                    )));
+                }
+                out.insert(joint, value);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+fn unique_joints_opt<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<IndexMap<String, V>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(bound = "V: Deserialize<'de>")]
+    struct Wrap<V>(#[serde(deserialize_with = "unique_joints")] IndexMap<String, V>);
+    Ok(Option::<Wrap<V>>::deserialize(d)?.map(|w| w.0))
+}
+
 /// Periodic driver observation published on `driver.observation_topic`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +395,7 @@ pub struct Observation {
     /// Deterministic source timestamp in nanoseconds from the joint state stamp.
     pub observed_at_ns: u64,
     /// Measured samples keyed by URDF joint name, preserving insertion order.
+    #[serde(deserialize_with = "unique_joints")]
     pub joints: IndexMap<String, JointSample>,
     /// Emergency-stop latch status and generation.
     pub stop: ObservedStop,
