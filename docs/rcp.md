@@ -862,25 +862,25 @@ on disk.
 ### Cartesian tip motion
 
 When the arm card declares a tip, `move_tip` moves that group's joints.
-Pass `position: {x, y, z}` in metres in the Body's root frame, and `speed`
-in m/s, greater than zero and at most 0.25. Optional `approach: {x, y, z}`
-is the unit direction the tool should point in that frame; omit it to leave
-orientation free. Specify `tip` by group name if more than one is declared.
-For example, a downward approach is `{"x":0,"y":0,"z":-1}`.
+Pass `position: {x, y, z}` in metres in the Body's root frame and `speed`
+in m/s, greater than zero and at most 0.25. Omit `approach` to keep the hand
+pointing as close as possible to its observed direction. To change direction,
+pass a unit `approach: {x, y, z}` in that frame, such as `{"x":0,"y":0,"z":-1}`
+for down. Specify `tip` by group name if more than one is declared.
 
-The solver tries the observed joints first, then fixed seeds, within the
-joint limits. It accepts at most 0.005 m position error and 5 degrees
-approach error. An `unreachable` refusal sends no motion and reports the
-closest pose found; try a nearer point or relax the approach. A successful
-plan passes the same motion checks as `move_joints` and reaches the driver
-as joint targets. Joints ramp together, respecting their speed limits and
-the requested tip speed. The hand follows a joint-space path, not a straight
-line. Choose clear intermediate waypoints; the solver does not check collisions.
+The solver tries the observed joints first, then fixed seeds within joint limits.
+It accepts at most 0.005 m of position error. When you omit `approach`, the
+hand may turn to reach the position. An explicit approach must match within
+5 degrees. An `unreachable` refusal sends no motion and reports the closest
+pose found; try a nearer point or relax an explicit approach. A plan uses
+the same checks and joint targets as `move_joints`, ramping joints together
+within joint and tip speed limits. The hand follows a joint-space path that
+can curve. Choose clear waypoints; the solver does not check collisions.
 
-The motion result adds `tip`: its `group`, requested `target`, `planned`
-position and approach, `position_error_m` and `approach_error_deg` (null if
-orientation was free). These describe the plan. Read `state` after the
-move to see where the hand actually arrived.
+The motion result adds `tip`: `group`, requested `target`, `planned` pose,
+`position_error_m`, `approach_error_deg` (null when omitted) and
+`approach_change_deg` (degrees from observed to planned direction). Read
+`state` after the move to see where the hand actually arrived.
 
 ### Gripper actions
 

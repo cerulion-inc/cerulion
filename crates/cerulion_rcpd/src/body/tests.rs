@@ -402,23 +402,71 @@ fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
     let target = json!({"position":{"x":0.808307066774,"y":0.441580163137,"z":-0.389418342309},
         "approach":{"x":-0.341746746490,"y":-0.186697098504,"z":-0.921060994003},"speed":0.25});
-    for oriented in [true, false] {
-        let mut input = target.clone();
-        if !oriented {
-            input.as_object_mut().unwrap().remove("approach");
-        }
-        let goal: TipGoal = serde_json::from_value(input).unwrap();
-        let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
-        let (q, report) = solve();
-        assert!((q["shoulder"].position - 0.5).abs() < 0.001);
-        assert!((q["elbow"].position - 0.4).abs() < 0.001);
-        let t = q["shoulder"].position / q["shoulder"].speed;
-        assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
-        assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
-        assert!(t >= 0.5 / 0.25);
-        assert!(report["position_error_m"].as_f64().unwrap() < 0.001);
-        assert_eq!(report["approach_error_deg"].is_number(), oriented);
-        assert_eq!((q, report), solve());
+    let goal: TipGoal = serde_json::from_value(target).unwrap();
+    let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
+    let (q, report) = solve();
+    assert!((q["shoulder"].position - 0.5).abs() < 0.001);
+    assert!((q["elbow"].position - 0.4).abs() < 0.001);
+    let t = q["shoulder"].position / q["shoulder"].speed;
+    assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
+    assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
+    assert!(t >= 0.5 / 0.25);
+    assert!(report["position_error_m"].as_f64().unwrap() < 0.001);
+    assert!(report["approach_error_deg"].as_f64().unwrap() < 0.05);
+    assert!((report["approach_change_deg"].as_f64().unwrap() - 22.9183).abs() < 0.05);
+    assert_eq!((q, report), solve());
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_lift_and_sideways_move_keep_the_observed_downward_approach() {
+    // docs/rcp.md:864-883. The observed joints put the MuJoCo 4.0.1 gripperframe
+    // site at [0.219994898, 0.000003943, 0.03000021] facing down.
+    // For these three reachable waypoints, the direction should stay within 0.1 degree.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let pick = obs(
+        &[
+            "shoulder_pan",
+            "shoulder_lift",
+            "elbow_flex",
+            "wrist_flex",
+            "wrist_roll",
+        ],
+        &[0.0652, -0.0596, 0.4099, 1.2205, 1.5844],
+    );
+    for [x, y, z] in [
+        [0.219994898, 0.000003943, 0.08000021],  // Lift 50 mm.
+        [0.219994898, -0.049996057, 0.03000021], // Move 50 mm sideways.
+        [0.219994898, 0.000003943, 0.03200021],  // Lift inside the position tolerance.
+    ] {
+        let goal = serde_json::from_value(json!({
+            "position":{"x":x,"y":y,"z":z},"speed":0.065,
+        }))
+        .unwrap();
+        let solve = || body.solve_tip("arm", &goal, &pick).ok().unwrap();
+        let (targets, report) = solve();
+        body.judge(&targets).unwrap();
+        let error_squared: f64 = [("x", x), ("y", y), ("z", z)]
+            .into_iter()
+            .map(|(axis, want)| {
+                (report["planned"]["position"][axis].as_f64().unwrap() - want).powi(2)
+            })
+            .sum();
+        assert!(error_squared.sqrt() < 0.00025, "{report}");
+        let approach = &report["planned"]["approach"];
+        let [ax, ay, az] = ["x", "y", "z"].map(|axis| approach[axis].as_f64().unwrap());
+        let from_down = ax.hypot(ay).atan2(-az).to_degrees();
+        assert!(from_down < 0.1, "{report}");
+        let turn = report["approach_change_deg"].as_f64().unwrap();
+        assert!((turn - from_down).abs() < 0.001, "{report}");
+        assert_eq!(
+            serde_json::to_vec(&(targets, report)).unwrap(),
+            serde_json::to_vec(&solve()).unwrap()
+        );
     }
 }
 
