@@ -823,4 +823,17 @@ A `driver.cameras` entry that the Robot card does not name appears in the
 Body's `differences` as `camera_not_in_card`; it does not block motion. A
 frame keeps the producer scope seen when it was captured: a remote caller
 asking for a frame captured from an excluded or unavailable producer gets
-`local_only`, and the call is receipted `denied`.
+`local_only`, and the call is receipted `denied`. A remote caller also needs
+the camera's topic to admit remote access now: a frame captured in scope is
+refused `local_only` while its topic is excluded or claimed by a local-only
+producer.
+
+A camera never stops the daemon from starting. An invalid `driver.cameras`
+entry refuses (an empty name, or a topic that is not absolute or is longer
+than 249 bytes), but a topic that cannot be subscribed (for example because
+every subscriber slot is taken) leaves that camera empty (`look` returns
+`source_stale`), logs a warning naming it, and is retried while the daemon
+serves everything else. If the camera thread cannot start, every camera
+stays empty. Each camera is read at most eight frames per pass, so a camera
+that publishes faster than the daemon reads it holds up neither the other
+cameras nor a stop.

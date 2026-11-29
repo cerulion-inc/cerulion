@@ -223,6 +223,126 @@ fn transport_refuses_oversize_wrong_format_and_wrong_schema_without_losing_good_
 }
 
 #[test]
+fn a_camera_topic_the_transport_cannot_name_refuses_and_one_it_can_starts() {
+    // docs/rcp.md, Camera images: "An invalid `driver.cameras` entry refuses";
+    // the bound is the transport's own: 249 bytes subscribe, 250 cannot.
+    let mgr = isolated_manager("topic_len", None);
+    let longest = format!("/{}", "a".repeat(248));
+    let over = format!("/{}", "a".repeat(249));
+    assert!(mgr.create_subscriber(&longest).is_ok());
+    assert!(mgr.create_subscriber(&over).is_err());
+    let spawn = |topic: &str| {
+        CameraHost::spawn(
+            Arc::clone(&mgr),
+            BTreeMap::from([(String::from("front"), topic.to_owned())]),
+        )
+    };
+    assert!(spawn(&over).is_err());
+    let host = spawn(&longest).expect("the longest nameable topic starts");
+    assert_eq!(
+        host.feed().lookup("front"),
+        Err(CameraLookupError::NoFrameYet)
+    );
+}
+
+#[test]
+fn a_camera_topic_with_no_free_subscriber_slot_stays_empty_and_never_stops_start() {
+    // docs/rcp.md, Camera images: "A camera never stops the daemon from
+    // starting", and a topic that cannot be subscribed "leaves that camera
+    // empty (`look` returns `source_stale`), logs a warning naming it, and
+    // is retried while the daemon serves everything else."
+    let mgr = isolated_manager("full_topic", None);
+    let full = format!("/cam_full_{}/front", std::process::id());
+    let healthy = format!("/cam_full_{}/wrist", std::process::id());
+    let mut front = pub_on(&mgr, &full, 64 * 1024);
+    let held: Vec<_> = (0..1024)
+        .map_while(|_| mgr.create_subscriber(&full).ok())
+        .collect();
+    assert!(!held.is_empty());
+    assert!(mgr.create_subscriber(&full).is_err(), "every slot is taken");
+    let mut wrist = pub_on(&mgr, &healthy, 64 * 1024);
+    let host = CameraHost::spawn(
+        Arc::clone(&mgr),
+        BTreeMap::from([
+            (String::from("front"), full.clone()),
+            (String::from("wrist"), healthy.clone()),
+        ]),
+    )
+    .expect("a full camera topic does not stop start");
+    let feed = host.feed();
+    wait_until("wrist subscribe", || {
+        mgr.topic_subscriber_count(&healthy) >= 1
+    });
+    let seq = publish_image(&mut wrist, (3, 0), "png", PNG_3X2);
+    wait_seq(&feed, "wrist", seq);
+    assert_eq!(feed.lookup("front"), Err(CameraLookupError::NoFrameYet));
+    // Once a slot frees, the retry subscribes and the camera serves.
+    drop(held);
+    wait_until("front subscribe", || mgr.topic_subscriber_count(&full) >= 1);
+    let seq = publish_image(&mut front, (4, 0), "png", PNG_3X2);
+    wait_seq(&feed, "front", seq);
+    drop(host);
+}
+
+#[test]
+fn a_camera_publishing_faster_than_it_is_read_holds_up_neither_the_others_nor_a_drop() {
+    // docs/rcp.md, Camera images: "Each camera is read at most eight frames
+    // per pass, so a camera that publishes faster than the daemon reads it
+    // holds up neither the other cameras nor a stop."
+    let mgr = isolated_manager("busy_camera", None);
+    let busy = format!("/cam_busy_{}/front", std::process::id());
+    let quiet = format!("/cam_busy_{}/wrist", std::process::id());
+    let mut busy_pub = pub_on(&mgr, &busy, 64 * 1024);
+    let mut quiet_pub = pub_on(&mgr, &quiet, 64 * 1024);
+    let host = CameraHost::spawn(
+        Arc::clone(&mgr),
+        BTreeMap::from([
+            (String::from("front"), busy.clone()),
+            (String::from("wrist"), quiet.clone()),
+        ]),
+    )
+    .expect("spawn");
+    let feed = host.feed();
+    wait_until("subscribe", || {
+        mgr.topic_subscriber_count(&busy) >= 1 && mgr.topic_subscriber_count(&quiet) >= 1
+    });
+    // One core publishes the front camera without pause, for at most 10 s.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut n = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
+                publish_image(&mut busy_pub, (1, n % 1_000_000), "png", PNG_3X2);
+                n = n.wrapping_add(1);
+            }
+        })
+    };
+    /// Stops the flood however the test ends.
+    struct Halt(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Halt {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let halt = Halt(Arc::clone(&stop));
+    wait_until("the flood is read", || feed.lookup("front").is_ok());
+    let seq = publish_image(&mut quiet_pub, (2, 0), "jpeg", JPEG_16X9);
+    wait_seq(&feed, "wrist", seq);
+    // A drop during the flood returns promptly.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(host);
+        let _ = done_tx.send(());
+    });
+    let dropped = done_rx.recv_timeout(Duration::from_secs(5));
+    drop(halt);
+    flood.join().expect("flood thread");
+    assert!(dropped.is_ok(), "dropping the camera host hung");
+}
+
+#[test]
 fn transport_opens_late_topic_created_after_host_starts() {
     let mgr = isolated_manager("late_open", None);
     let topic = format!("/cam_late_{}/wrist", std::process::id());

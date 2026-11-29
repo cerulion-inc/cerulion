@@ -496,14 +496,17 @@ impl Journal {
     /// (its lease is held across the read).
     pub(crate) fn remote_sample(&self, name: &str) -> Result<Option<(String, Instant)>, String> {
         let _lease = match self.state_topics.get(name) {
-            Some(topic) => Some(
-                self.manager
-                    .acquire_remote_topic_lease(topic)
-                    .map_err(|error| error.to_string())?,
-            ),
+            Some(topic) => Some(self.remote_lease(topic)?),
             None => None,
         };
         self.state_sample(name, true)
+    }
+
+    /// Remote admission on `topic` now, held while a remote read of it runs.
+    pub(crate) fn remote_lease(&self, topic: &str) -> Result<RemoteTopicLease, String> {
+        self.manager
+            .acquire_remote_topic_lease(topic)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn state_sample(

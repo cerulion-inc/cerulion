@@ -136,6 +136,9 @@ pub(crate) struct Rig {
     /// The MCP session as `cerulion-rcpd` serves stdio; it ends when the
     /// client closes.
     pub(crate) session: tokio::task::JoinHandle<Result<(), cerulion_rcpd::RcpdError>>,
+    /// The `spare` camera's publisher and the subscribers that hold every
+    /// one of its slots, when the rig starts with that topic full.
+    _full_spare: Option<(CerulionPublisher, Vec<CerulionSubscriber>)>,
     _dir: tempfile::TempDir,
 }
 
@@ -152,6 +155,23 @@ impl Rig {
         confirmed: bool,
         latched: bool,
         with_cameras: bool,
+    ) -> Self {
+        Self::start_rig(card, urdf, confirmed, latched, with_cameras, false).await
+    }
+
+    /// [`Self::start_with_cameras`] with cameras, whose `spare` topic has no
+    /// free subscriber slot when the daemon starts.
+    pub(crate) async fn start_with_full_spare(card: &str, urdf: &str) -> Self {
+        Self::start_rig(card, urdf, false, false, true, true).await
+    }
+
+    async fn start_rig(
+        card: &str,
+        urdf: &str,
+        confirmed: bool,
+        latched: bool,
+        with_cameras: bool,
+        full_spare: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("body")).unwrap();
@@ -196,6 +216,18 @@ impl Rig {
             seq: 11,
         };
         let front = with_cameras.then(|| publisher(&format!("/{tag}/front")));
+        let full_spare = full_spare.then(|| {
+            let topic = format!("/{tag}/spare");
+            let spare = publisher(&topic);
+            let held: Vec<_> = (0..1024)
+                .map_while(|_| mgr.create_subscriber(&topic).ok())
+                .collect();
+            assert!(
+                mgr.create_subscriber(&topic).is_err(),
+                "every slot is taken"
+            );
+            (spare, held)
+        });
         let cameras =
             CameraHost::spawn(mgr.clone(), loaded.driver.as_ref().unwrap().cameras.clone())
                 .unwrap();
@@ -223,6 +255,7 @@ impl Rig {
             cameras,
             front,
             session,
+            _full_spare: full_spare,
             _dir: dir,
         }
     }
