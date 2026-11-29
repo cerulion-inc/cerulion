@@ -20,33 +20,32 @@ mujoco_world ──► /so101/world/joint_state  sensor_msgs/JointState, 100 Hz,
 MuJoCo worker (Python, its own process): physics, viewer, cameras
 ```
 
-- **`mujoco_world`** (`nodes/mujoco_world/`) is an `external` node. Its
-  `external_source()` starts the worker (`worker/world.py`) as a child process
-  and hands the runtime its end of their socket, so each worker frame wakes the
-  node. The worker steps the physics at the model timestep (5 ms), paced to the
-  wall clock, and renders the cameras on its own thread so the physics never
-  waits for a render. The byte protocol between them is in
-  `nodes/mujoco_world/src/proto.rs`.
-- **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
-  `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`. The worker checks at
-  start that the scene's actuated joints are exactly the URDF's moving joints.
-- **Setpoints.** Each `joint_target` frame sets the position actuator of every
-  joint it names (`name` and `position`, one position per name, in rad). A
-  joint keeps its newest setpoint until another frame names it; at start every
-  joint holds its start pose. A frame that names an unknown joint, names one
-  joint twice, has a position count other than its name count, or carries a
-  non-finite position is refused whole and logged. MuJoCo clamps a setpoint to
-  the joint's control range. The World does not limit speed: a far setpoint
-  moves the joint as fast as its actuator allows. The World reads up to 16
-  frames per tick; older ones are dropped, counted and logged, so a publisher
-  that names every joint in every frame loses nothing a later frame does not
-  restore.
-- **`/world/truth`** is MuJoCo's own pose of each free object:
-  `{"sim_time_ns": <ns>, "objects": {"<name>": {"pos": [x, y, z], "quat": [w, x, y, z]}}}`,
-  in m, world frame, objects sorted by name.
 - **The scene** (`scene/kitchen.xml`) includes the MuJoCo Menagerie SO-101
   model unchanged and adds a table, a spice jar, a mug, a plate and the fixed
   `front` camera. The `wrist` output is the model's `wrist_cam`.
+- **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
+  `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`.
+- **The worker** (`nodes/mujoco_world/worker/world.py`) steps the physics at
+  the model timestep (5 ms), paced to the wall clock. It checks at start that
+  the scene's actuated joints are exactly the URDF's moving joints, renders
+  both cameras every 200 ms of simulation time from time 0 on its own thread
+  (the physics never waits for a render), and applies each setpoint to that
+  joint's position actuator. `nodes/mujoco_world/worker/wire.py` holds the
+  byte protocol.
+- **`mujoco_world`** (`nodes/mujoco_world/`) is an `external` node. Its
+  `external_source()` starts the worker as a child process and hands the
+  runtime its end of their socket, so each worker frame wakes the node.
+- **Setpoints.** Each `joint_target` frame sets every joint it names (`name`
+  and `position`, one position per name, in rad); a joint keeps its newest
+  setpoint until another frame names it, and starts holding its start pose. A
+  frame that names an unknown joint, names one joint twice, has a position
+  count other than its name count, or carries a non-finite position is refused
+  whole and logged. MuJoCo clamps a setpoint to the joint's control range. The
+  World does not limit speed. It reads up to 16 frames per tick; older ones are
+  dropped, counted and logged.
+- **`/world/truth`** is MuJoCo's own pose of each free object:
+  `{"sim_time_ns": <ns>, "objects": {"<name>": {"pos": [x, y, z], "quat": [w, x, y, z]}}}`,
+  in m, world frame, objects sorted by name.
 
 ## Set it up
 
@@ -61,9 +60,8 @@ cerulion graph validate sim
 ```
 
 `tools/fetch_assets.py` downloads each file that `assets.lock` names from its
-upstream repository at the pinned commit, checks its sha256, and deletes it
-and stops if the digest differs. `python3 -I tools/fetch_assets.py --check`
-verifies the files on disk without downloading.
+upstream repository at the pinned commit and keeps it only when its sha256
+matches. On a mismatch it deletes the file at that path and exits 1.
 
 The node starts the worker with `sim/.venv/bin/mjpython` on macOS (the viewer
 needs it) and `sim/.venv/bin/python` elsewhere. To use another interpreter
@@ -80,7 +78,7 @@ cerulion graph run sim --release headless:=true    # no window
 In a second terminal:
 
 ```bash
-cerulion topic hz /so101/world/joint_state
+cerulion topic hz /so101/cameras/front
 cerulion topic echo /world/truth
 cerulion topic pub /so101/world/joint_target sensor_msgs/JointState \
   '{name: [shoulder_pan, gripper], position: [0.8, 0.2]}'
@@ -114,12 +112,12 @@ compares no topic (`0/0`) and says so in its `NOTE:` lines.
 
 ## Upstream files and licenses
 
-`tools/fetch_assets.py` writes each source's license beside its files.
+Each source's license is one of the files `tools/fetch_assets.py` fetches.
 
 | What | Source | License |
 |---|---|---|
 | SO-101 MJCF model and meshes (`assets/mujoco_menagerie/robotstudio_so101/`) | [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie), `robotstudio_so101`, commit `3abca2e302625cec9429c49806121ea2855cef81` | Apache-2.0 |
-| SO-101 URDF (`body/robot.urdf`, from `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
+| SO-101 URDF (`body/robot.urdf`, a copy of the file in `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
 | MuJoCo 4.0.1 (`mujoco`, `mujoco-core`, `mujoco-studio`, `mujoco-studio-wasm`) | PyPI, pinned in `sim/uv.lock` | Apache-2.0 |
 | `glfw` | PyPI, pinned in `sim/uv.lock` | MIT |
 | `numpy` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause, with bundled parts under 0BSD, MIT, Zlib and CC0-1.0 |
@@ -131,10 +129,16 @@ The scene file, the node and the worker are this repository's.
 ## Tests
 
 ```bash
+sim/.venv/bin/python -I -m unittest discover -s tools -v
+sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker -v
 cargo test -p mujoco_world --lib
-sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker
 ```
 
-The Rust tests check the node's protocol decoder, the setpoint rule and the
-truth JSON against hand-written bytes; the Python tests check the worker's
-frames and PNG encoder against the same bytes.
+With `python3` instead of the environment's interpreter, the tests that need
+MuJoCo or the fetched assets are skipped: the scene load and a two-second
+headless run of the worker, which checks the joint, truth and camera cadence
+in simulation time and that a setpoint moves its joint. The others check the
+asset fetcher, the scene against `assets.lock`, the worker's frames, the
+node's protocol decoder and setpoint rule against hand-written bytes, the
+node's socket handling against a scripted worker, and that the graph, the
+scene and the node name the same topics and cameras.

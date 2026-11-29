@@ -1365,10 +1365,10 @@ jobs:
                         -type f -name Cargo.toml -not -path '*/target/*' | sort)
           # A walk that matched nothing would be a silent green. The floor is
           # the exact number of roots in the tree (two under benches/latency,
-          # benches/wire-formats, eight examples, the fuzz crate, the Android
+          # benches/wire-formats, nine examples, the fuzz crate, the Android
           # sample's runtime crate), so losing any one of them trips it.
           # Raise it in the commit that adds a root.
-          if [ "$checked" -lt 13 ]; then
+          if [ "$checked" -lt 14 ]; then
             echo "::error::only ${checked} excluded workspace root(s) were fmt-checked: the walk is not reaching the trees"
             exit 1
           fi
@@ -2445,15 +2445,18 @@ jobs:
       - name: Obstacle avoidance source regressions
         run: cd examples/obstacle_avoidance && cargo test --timings -p laser_scanner -p safety_controller --lib -- --test-threads=1
 
+      - name: MuJoCo World node (examples/rcp_so101)
+        run: cd examples/rcp_so101 && cargo test --timings -p mujoco_world --lib
+
       - name: Simulated arm plant (examples/aspire_arm)
         run: cd examples/aspire_arm && cargo test --timings -p arm_sim --lib
 
-      # The worker's wire.py is standard library only, so its tests need no
-      # MuJoCo environment.
-      - name: MuJoCo World protocol (examples/rcp_so101)
+      # Standard library only: the tests that need MuJoCo or the fetched
+      # assets skip themselves.
+      - name: MuJoCo World Python tests (examples/rcp_so101)
         run: |
           cd examples/rcp_so101
-          cargo test --timings -p mujoco_world --lib
+          python3 -I -m unittest discover -s tools -v
           python3 -I -m unittest discover -s nodes/mujoco_world/worker -v
 
       - name: Collect the cargo timing reports

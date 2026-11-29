@@ -4,38 +4,29 @@
 
 //! `mujoco_world`: the SO-101 kitchen World, simulated by MuJoCo 4.0.1.
 //!
-//! An `external` (driver) node. `external_source()` starts the Python worker
+//! An `external` node. `external_source()` starts the Python worker
 //! (`worker/world.py`) as a child process and hands the runtime the node's end
-//! of their socket, so every worker frame wakes the node. The worker steps the
-//! physics at the model timestep, paced to the wall clock, shows the viewer
-//! window, and sends:
+//! of their socket, so every worker frame wakes the node. The node publishes
+//! the newest frame of each kind it read: the joint state (100 Hz, stamped
+//! with simulation time, URDF joint names) on `joint_state`, a PNG of each
+//! camera (5 Hz) on `front` and `wrist`, and every free object's pose as JSON
+//! (10 Hz) on `truth`.
 //!
-//! - the joint state at 100 Hz, published on `joint_state`
-//!   (`sensor_msgs/JointState`, stamped with simulation time, URDF joint names);
-//! - a PNG of each camera at 5 Hz, published on `front` and `wrist`
-//!   (`sensor_msgs/CompressedImage`, format `png`);
-//! - every free object's pose at 10 Hz, published on `truth`
-//!   (`std_msgs/String`, JSON, see [`truth`]).
-//!
-//! Each `joint_target` frame (`sensor_msgs/JointState`, `position` = setpoint
-//! per named joint) sets the position actuator of every joint it names; a
-//! joint keeps its newest setpoint until another frame names it. A frame that
-//! names an unknown joint, names one twice, or carries a non-finite position
-//! is refused whole (see [`targets`]).
+//! Each `joint_target` frame (`name` and `position`, one position per name)
+//! sets the position actuator of every joint it names; a joint keeps its
+//! newest setpoint until another frame names it. A frame that names an unknown
+//! joint, names one twice, or carries a non-finite position is refused whole.
 //!
 //! A resim never calls `external_source()`, so it starts no worker and this
 //! node publishes nothing: the recording supplies the World's frames.
 
 pub mod proto;
-pub mod session;
-pub mod targets;
-pub mod truth;
 mod worker;
 
 #[cfg(test)]
 mod tests;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Child;
@@ -49,78 +40,84 @@ use native_ros2_messages::builtin_interfaces::Time;
 use native_ros2_messages::sensor_msgs::{CompressedImage, JointState};
 use native_ros2_messages::std_msgs::String as RosString;
 
-use proto::{MAX_FRAME_LEN, MAX_NAMES, SETPOINT_FRAME_MAX};
-use session::{ImageMark, Scan, Session, CAMERA_OUTPUTS};
+use proto::{Scan, Stream, CAMERAS, MAX_FRAME_LEN, MAX_JOINTS, SETPOINT_FRAME_MAX};
 
-/// Room for two of the largest frames, so one tick can finish a frame that
-/// is still arriving while the next one starts.
+const NODE: &str = "mujoco_world";
+/// Two of the largest frames: a tick can finish one while the next starts.
 const RX_CAPACITY: usize = 2 * MAX_FRAME_LEN;
-
 /// How long `shutdown()` waits for the worker to exit before it kills it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
-const PNG_FORMAT: &str = "png";
+/// Count `n` failures on `latch`; the running total when one of them is loud
+/// (the first of a regime, then each decade of the total), else `None`.
+fn loud(latch: &mut FailureRegimeLatch, n: u64) -> Option<u64> {
+    let mut loud = false;
+    for _ in 0..n {
+        loud |= !matches!(latch.on_failure(), RegimeDecision::Suppressed { .. });
+    }
+    loud.then(|| latch.total_failures())
+}
 
-/// The node's outputs, in the order its per-output counters use.
-const OUTPUTS: [&str; 4] = ["joint_state", "front", "wrist", "truth"];
+/// Close a failure regime, with one `info!` when it suppressed repeats.
+macro_rules! recovered {
+    ($latch:expr, $message:literal) => {
+        if let Some(suppressed_count) = $latch.on_success() {
+            tracing::info!(node_id = NODE, suppressed_count, $message);
+        }
+    };
+}
 
-/// The live worker and everything the node keeps about its stream. Rebuilt,
-/// never restored: a resim has no worker.
+/// The node's end of the worker socket and what it keeps about the stream.
+/// Rebuilt, never restored: a resim has none.
 struct Link {
-    child: Child,
     sock: UnixStream,
     rx: Vec<u8>,
     filled: usize,
-    session: Session,
+    stream: Stream,
+    /// The hello's joints in the `string[]` layout of a JointState `name`.
+    name_bytes: Vec<u8>,
     eof: bool,
     /// The worker said goodbye; the run is stopping.
     closing: bool,
     /// Newest setpoint per joint (worker order) not yet sent.
-    pending: [Option<f64>; MAX_NAMES],
+    pending: [Option<f64>; MAX_JOINTS],
     out: [u8; SETPOINT_FRAME_MAX],
     out_len: usize,
     out_sent: usize,
-    published_joint_states: u64,
-    published_images: [u64; 2],
-    published_truths: u64,
-    applied_targets: u64,
+    /// Position, velocity and effort of the newest joint state.
+    joint_values: [[f64; MAX_JOINTS]; 3],
     superseded: FailureRegimeLatch,
-    refused_targets: FailureRegimeLatch,
-    dropped_targets: FailureRegimeLatch,
-    write_stalls: FailureRegimeLatch,
-    /// One per output, in [`OUTPUTS`] order.
-    unpublished: [FailureRegimeLatch; 4],
+    refused: FailureRegimeLatch,
+    dropped: FailureRegimeLatch,
+    stalled: FailureRegimeLatch,
 }
 
 impl Link {
-    fn new(child: Child, sock: UnixStream) -> Self {
+    fn new(sock: UnixStream) -> Self {
         Self {
-            child,
             sock,
             rx: vec![0u8; RX_CAPACITY],
             filled: 0,
-            session: Session::default(),
+            stream: Stream::default(),
+            name_bytes: Vec::new(),
             eof: false,
             closing: false,
-            pending: [None; MAX_NAMES],
+            pending: [None; MAX_JOINTS],
             out: [0u8; SETPOINT_FRAME_MAX],
             out_len: 0,
             out_sent: 0,
-            published_joint_states: 0,
-            published_images: [0; 2],
-            published_truths: 0,
-            applied_targets: 0,
+            joint_values: [[0.0; MAX_JOINTS]; 3],
             superseded: FailureRegimeLatch::new(),
-            refused_targets: FailureRegimeLatch::new(),
-            dropped_targets: FailureRegimeLatch::new(),
-            write_stalls: FailureRegimeLatch::new(),
-            unpublished: Default::default(),
+            refused: FailureRegimeLatch::new(),
+            dropped: FailureRegimeLatch::new(),
+            stalled: FailureRegimeLatch::new(),
         }
     }
 
-    /// Read the socket until it would block, end of file, or the buffer is
-    /// full. A full buffer leaves the fd readable, so the node fires again.
-    fn read_available(&mut self) -> Result<(), NodeError> {
+    /// Read the socket until it would block, end of file or a full buffer (a
+    /// full buffer leaves the fd readable, so the node fires again), then
+    /// scan the whole frames.
+    fn receive(&mut self) -> Result<Scan, NodeError> {
         while self.filled < self.rx.len() {
             match self.sock.read(&mut self.rx[self.filled..]) {
                 Ok(0) => {
@@ -133,61 +130,137 @@ impl Link {
                 Err(e) => return Err(NodeError::Io(e)),
             }
         }
-        Ok(())
+        let scan = self
+            .stream
+            .scan(&self.rx[..self.filled])
+            .map_err(|e| NodeError::Fatal(format!("MuJoCo worker protocol: {e:?}")))?;
+        if let (true, Some(joints)) = (scan.hello, self.stream.joints()) {
+            tracing::info!(node_id = NODE, joints = joints.len(), "MuJoCo World ready");
+            self.name_bytes = proto::encode_names(joints);
+        }
+        if let Some(total_failures) = loud(&mut self.superseded, scan.superseded) {
+            // A loss of samples for the run, so its regime never closes.
+            tracing::warn!(
+                node_id = NODE,
+                superseded = scan.superseded,
+                total_failures,
+                "the node fell behind its worker: when that happens only the newest frame of each kind is published"
+            );
+        }
+        Ok(scan)
     }
 
-    /// Drop the scanned frames from the front of the buffer.
-    fn compact(&mut self, consumed: usize) {
-        self.filled = drop_front(&mut self.rx, self.filled, consumed);
+    /// Count the `joint_target` frames that overflowed the input before
+    /// this tick.
+    fn note_dropped(&mut self, dropped: u64) {
+        if let Some(total_failures) = loud(&mut self.dropped, dropped) {
+            tracing::warn!(
+                node_id = NODE,
+                input = "joint_target",
+                dropped,
+                total_failures,
+                "joint_target frames were dropped before the World read them; the newer frames still apply"
+            );
+        } else if dropped == 0 {
+            recovered!(
+                self.dropped,
+                "joint_target frames arrive without drops again"
+            );
+        }
     }
 
-    /// Send the pending setpoints, finishing an earlier partial write first.
-    fn flush_setpoints(&mut self) -> Result<(), NodeError> {
+    /// Fold one `joint_target` frame (its `name` field and positions) into
+    /// the pending setpoints.
+    fn take_target(&mut self, names: &[u8], positions: &[f64]) {
+        let outcome = match self.stream.joints() {
+            Some(joints) => {
+                let pending = &mut self.pending[..joints.len()];
+                proto::apply_target(joints, names, positions, pending)
+            }
+            None => Err(proto::Refusal::NotReady),
+        };
+        match outcome {
+            Ok(()) => recovered!(self.refused, "joint_target frames are accepted again"),
+            Err(error) => {
+                if let Some(total_failures) = loud(&mut self.refused, 1) {
+                    tracing::warn!(
+                        node_id = NODE,
+                        input = "joint_target",
+                        %error,
+                        total_failures,
+                        "joint_target frame refused, no setpoint changed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Decode the newest joint state into `joint_values`; return its joint count.
+    fn decode_joints(&mut self, samples: std::ops::Range<usize>) -> usize {
+        let n = samples.len() / 24;
+        for i in 0..n {
+            let sample = proto::joint_sample(&self.rx[samples.clone()], i);
+            for (values, value) in self.joint_values.iter_mut().zip(sample) {
+                values[i] = value;
+            }
+        }
+        n
+    }
+
+    /// Drop the scanned frames, then stop on a bye (`Ok(true)`), fail on end
+    /// of file, or send the pending setpoints.
+    fn finish(&mut self, scan: &Scan) -> Result<bool, NodeError> {
+        self.rx.copy_within(scan.consumed..self.filled, 0);
+        self.filled -= scan.consumed;
+        if scan.bye {
+            self.closing = true;
+            return Ok(true);
+        }
+        if self.eof {
+            return Err(NodeError::Fatal(
+                "the MuJoCo worker closed its socket: it exited, and its own error is above in this log"
+                    .to_owned(),
+            ));
+        }
         if self.out_sent == self.out_len && self.pending.iter().any(Option::is_some) {
             self.out_len = proto::encode_setpoints(&self.pending, &mut self.out);
             self.out_sent = 0;
-            self.pending = [None; MAX_NAMES];
+            self.pending = [None; MAX_JOINTS];
         }
-        while self.out_sent < self.out_len {
-            match self.sock.write(&self.out[self.out_sent..self.out_len]) {
-                Ok(n) => self.out_sent += n,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    // The worker drains its socket every physics step, so a
-                    // full buffer means it is stalled. Keep the rest for the
-                    // next tick; newer setpoints wait in `pending`.
-                    let unsent = self.out_len - self.out_sent;
-                    let total = self.write_stalls.total_failures() + 1;
-                    match self.write_stalls.on_failure() {
-                        RegimeDecision::Loud | RegimeDecision::StillFailing { .. } => {
-                            tracing::warn!(
-                                node_id = "mujoco_world",
-                                size_bytes = unsent,
-                                total_failures = total,
-                                "the MuJoCo worker is not reading its socket: setpoints wait for the next tick"
-                            )
-                        }
-                        RegimeDecision::Suppressed { .. } => tracing::debug!(
-                            node_id = "mujoco_world",
-                            size_bytes = unsent,
-                            total_failures = total,
-                            "setpoint write would block again"
-                        ),
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(NodeError::Io(e)),
+        self.out_sent += write_some(&mut self.sock, &self.out[self.out_sent..self.out_len])
+            .map_err(NodeError::Io)?;
+        if self.out_sent < self.out_len {
+            // The worker drains its socket every physics step, so a full
+            // buffer means it is stalled. The rest goes out next tick; newer
+            // setpoints wait in `pending`.
+            if let Some(total_failures) = loud(&mut self.stalled, 1) {
+                tracing::warn!(
+                    node_id = NODE,
+                    size_bytes = self.out_len - self.out_sent,
+                    total_failures,
+                    "the MuJoCo worker is not reading its socket: setpoints wait for the next tick"
+                );
             }
+        } else {
+            recovered!(self.stalled, "the MuJoCo worker reads its socket again");
         }
-        if let Some(suppressed) = self.write_stalls.on_success() {
-            tracing::info!(
-                node_id = "mujoco_world",
-                suppressed_count = suppressed,
-                "the MuJoCo worker reads its socket again"
-            );
-        }
-        Ok(())
+        Ok(false)
     }
+}
+
+/// Write `buf` until it is all written or the writer would block; return the
+/// number of bytes written.
+fn write_some(w: &mut impl Write, buf: &[u8]) -> io::Result<usize> {
+    let mut sent = 0;
+    while sent < buf.len() {
+        match w.write(&buf[sent..]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(sent)
 }
 
 #[cerulion_node(external)]
@@ -234,9 +307,9 @@ pub struct MujocoWorld {
     python: String,
     /// The inherited fallback library path (macOS), extended for the worker.
     library_path: String,
-    /// The first worker-less tick was logged.
-    noted_no_worker: bool,
 
+    #[cerulion(reconstruct)]
+    child: Option<Child>,
     #[cerulion(reconstruct)]
     link: Option<Link>,
 }
@@ -252,30 +325,28 @@ impl MujocoWorld {
     }
 
     fn external_source(&mut self) -> ExternalSource {
-        let args = worker::WorkerArgs {
-            python: &self.python,
-            scene: &self.scene,
-            urdf: &self.urdf,
-            front_camera: &self.front_camera,
-            wrist_camera: &self.wrist_camera,
-            headless: self.headless,
-            library_path: &self.library_path,
-        };
-        match worker::spawn(&args) {
+        let args = [
+            ("--scene", self.scene.as_str()),
+            ("--urdf", &self.urdf),
+            ("--front-camera", &self.front_camera),
+            ("--wrist-camera", &self.wrist_camera),
+        ];
+        match worker::spawn(&self.python, &args, self.headless, &self.library_path) {
             Ok((child, sock)) => {
                 let fd = sock.as_raw_fd();
                 tracing::info!(
-                    node_id = "mujoco_world",
+                    node_id = NODE,
                     pid = child.id(),
                     headless = self.headless,
                     "MuJoCo worker started"
                 );
-                self.link = Some(Link::new(child, sock));
+                self.child = Some(child);
+                self.link = Some(Link::new(sock));
                 ExternalSource::Fd(fd)
             }
             Err(error) => {
                 tracing::error!(
-                    node_id = "mujoco_world",
+                    node_id = NODE,
                     %error,
                     python = %self.python,
                     "cannot start the MuJoCo worker. From the workspace root run \
@@ -289,14 +360,8 @@ impl MujocoWorld {
 
     fn tick(&mut self) -> Result<(), NodeError> {
         let dropped = self.joint_target.dropped();
+        // A resim has no link: the recording supplies the World's frames.
         let Some(mut link) = self.link.take() else {
-            if !self.noted_no_worker {
-                self.noted_no_worker = true;
-                tracing::info!(
-                    node_id = "mujoco_world",
-                    "no MuJoCo worker in this run (a resim): the recording supplies the World's frames"
-                );
-            }
             return Ok(());
         };
         let result = self.step(&mut link, dropped);
@@ -305,322 +370,73 @@ impl MujocoWorld {
     }
 
     fn shutdown(&mut self) -> Result<(), NodeError> {
-        let Some(link) = self.link.take() else {
-            return Ok(());
-        };
-        let pid = link.child.id();
-        tracing::info!(
-            node_id = "mujoco_world",
-            pid,
-            joint_states = link.published_joint_states,
-            front_images = link.published_images[0],
-            wrist_images = link.published_images[1],
-            truths = link.published_truths,
-            applied_targets = link.applied_targets,
-            refused_targets = link.refused_targets.total_failures(),
-            dropped_targets = link.dropped_targets.total_failures(),
-            superseded_frames = link.superseded.total_failures(),
-            unpublished_frames = link
-                .unpublished
-                .iter()
-                .map(FailureRegimeLatch::total_failures)
-                .sum::<u64>(),
-            "World stopping"
-        );
-        match worker::stop(link.child, link.sock, STOP_GRACE)? {
-            worker::StopOutcome::Exited(status) => {
-                tracing::info!(node_id = "mujoco_world", pid, %status, "MuJoCo worker exited")
-            }
-            worker::StopOutcome::Killed(status) => tracing::warn!(
-                node_id = "mujoco_world",
-                pid,
-                %status,
-                "MuJoCo worker did not exit after its socket closed and was killed"
-            ),
+        if let Some(link) = self.link.take() {
+            tracing::info!(
+                node_id = NODE,
+                refused_targets = link.refused.total_failures(),
+                dropped_targets = link.dropped.total_failures(),
+                superseded_frames = link.superseded.total_failures(),
+                "World stopping"
+            );
+        }
+        // The link's socket is closed above, so the worker reads end of file.
+        if let Some(child) = self.child.take() {
+            worker::stop(child, STOP_GRACE)?;
         }
         Ok(())
     }
 
-    /// One live tick: read the worker, publish its newest frames, forward the
-    /// new setpoints.
+    /// One live tick: read the worker, take the new setpoints, publish the
+    /// newest frames, send the setpoints.
     fn step(&mut self, link: &mut Link, dropped: u64) -> Result<(), NodeError> {
         if link.closing {
             return Ok(());
         }
-        link.read_available()?;
-        let scan = link
-            .session
-            .scan(&link.rx[..link.filled])
-            .map_err(|e| NodeError::Fatal(format!("MuJoCo worker protocol: {e}")))?;
-        if scan.hello {
-            if let Some(world) = link.session.world() {
-                tracing::info!(
-                    node_id = "mujoco_world",
-                    joints = world.hello.joints.len(),
-                    cameras = world.hello.cameras.len(),
-                    objects = world.hello.objects.len(),
-                    timestep_ns = world.hello.timestep_ns,
-                    "MuJoCo World ready"
-                );
-            }
+        let scan = link.receive()?;
+        link.note_dropped(dropped);
+        for frame in self.joint_target.iter() {
+            link.take_target(frame.name_bytes(), frame.position());
         }
-        self.note_superseded(link, &scan);
-        self.take_targets(link, dropped);
-        self.publish(link, &scan);
-        link.compact(scan.consumed);
-        if scan.bye {
+        // A frame above its output's max_slice_len fails its write; the tick
+        // still finishes, and the runtime logs and counts its error.
+        let published = self.publish(link, &scan);
+        if link.finish(&scan)? {
             tracing::info!(
-                node_id = "mujoco_world",
+                node_id = NODE,
                 "the viewer window was closed: stopping the run"
             );
-            link.closing = true;
             self.request_shutdown();
-            return Ok(());
         }
-        if link.eof {
-            return Err(NodeError::Fatal(
-                "the MuJoCo worker closed its socket: it exited, and its own error is above in this log"
-                    .to_owned(),
-            ));
-        }
-        link.flush_setpoints()
+        published
     }
 
-    /// Fold this tick's `joint_target` frames into the pending setpoints.
-    fn take_targets(&mut self, link: &mut Link, dropped: u64) {
-        if dropped > 0 {
-            let loud = record_failures(&mut link.dropped_targets, dropped);
-            let total = link.dropped_targets.total_failures();
-            if loud {
-                tracing::warn!(
-                    node_id = "mujoco_world",
-                    input = "joint_target",
-                    dropped,
-                    total_failures = total,
-                    "joint_target frames were dropped before the World read them; the newer frames still apply"
-                );
-            } else {
-                tracing::debug!(
-                    node_id = "mujoco_world",
-                    input = "joint_target",
-                    dropped,
-                    total_failures = total,
-                    "joint_target frames dropped again"
-                );
-            }
-        } else if let Some(suppressed) = link.dropped_targets.on_success() {
-            tracing::info!(
-                node_id = "mujoco_world",
-                input = "joint_target",
-                suppressed_count = suppressed,
-                "joint_target frames arrive without drops again"
-            );
+    fn publish(&mut self, link: &mut Link, scan: &Scan) -> Result<(), NodeError> {
+        if let Some((sim_time_ns, samples)) = scan.joints.clone() {
+            let n = link.decode_joints(samples);
+            self.joint_state.header.stamp = Time::from_ns(sim_time_ns);
+            self.joint_state.header.frame_id = "";
+            self.joint_state.name = &link.name_bytes;
+            self.joint_state.position = &link.joint_values[0][..n];
+            self.joint_state.velocity = &link.joint_values[1][..n];
+            self.joint_state.effort = &link.joint_values[2][..n];
         }
-        let Some(world) = link.session.world() else {
-            let frames = self.joint_target.len();
-            if frames > 0 {
-                tracing::warn!(
-                    node_id = "mujoco_world",
-                    frames,
-                    "joint_target frames arrived before the MuJoCo World was ready and were refused"
-                );
-            }
-            return;
-        };
-        for frame in self.joint_target.iter() {
-            let outcome = targets::apply_target(
-                &world.hello.joints,
-                frame.name_bytes(),
-                frame.position(),
-                &mut link.pending[..world.hello.joints.len()],
-            );
-            match outcome {
-                Ok(_) => {
-                    link.applied_targets += 1;
-                    if let Some(suppressed) = link.refused_targets.on_success() {
-                        tracing::info!(
-                            node_id = "mujoco_world",
-                            input = "joint_target",
-                            suppressed_count = suppressed,
-                            "joint_target frames are accepted again"
-                        );
-                    }
-                }
-                Err(refusal) => {
-                    let total = link.refused_targets.total_failures() + 1;
-                    match link.refused_targets.on_failure() {
-                        RegimeDecision::Loud | RegimeDecision::StillFailing { .. } => {
-                            tracing::warn!(
-                                node_id = "mujoco_world",
-                                input = "joint_target",
-                                error = %refusal,
-                                total_failures = total,
-                                "joint_target frame refused, no setpoint changed"
-                            )
-                        }
-                        RegimeDecision::Suppressed { .. } => tracing::debug!(
-                            node_id = "mujoco_world",
-                            input = "joint_target",
-                            error = %refusal,
-                            total_failures = total,
-                            "joint_target frame refused again"
-                        ),
-                    }
-                }
-            }
+        if let Some((sim_time_ns, png)) = scan.images[0].clone() {
+            self.front.header.stamp = Time::from_ns(sim_time_ns);
+            self.front.header.frame_id = CAMERAS[0];
+            self.front.format = "png";
+            self.front.data = &link.rx[png];
         }
-    }
-
-    /// Count frames a newer frame of the same kind replaced in one tick.
-    ///
-    /// The count is the run's loss of intermediate samples, so its regime never
-    /// closes: the first one warns, then each decade of the total (10, 100, ...).
-    fn note_superseded(&mut self, link: &mut Link, scan: &Scan) {
-        if scan.superseded == 0 {
-            return;
+        if let Some((sim_time_ns, png)) = scan.images[1].clone() {
+            self.wrist.header.stamp = Time::from_ns(sim_time_ns);
+            self.wrist.header.frame_id = CAMERAS[1];
+            self.wrist.format = "png";
+            self.wrist.data = &link.rx[png];
         }
-        let loud = record_failures(&mut link.superseded, scan.superseded);
-        let total = link.superseded.total_failures();
-        if loud {
-            tracing::warn!(
-                node_id = "mujoco_world",
-                superseded = scan.superseded,
-                total_failures = total,
-                "the node fell behind its worker: when that happens only the newest frame of each kind is published"
-            );
-        } else {
-            tracing::debug!(
-                node_id = "mujoco_world",
-                superseded = scan.superseded,
-                total_failures = total,
-                "worker frames superseded again"
-            );
+        if let Some(json) = scan.truth.clone() {
+            // The scan checked it is UTF-8.
+            self.truth.data =
+                std::str::from_utf8(&link.rx[json]).map_err(|e| NodeError::Fatal(e.to_string()))?;
         }
-    }
-
-    /// Publish the newest frame of each kind the scan found.
-    ///
-    /// Every port assignment is fallible (the macro adds the `?`): a PNG above
-    /// the output's `max_slice_len` fails its write. Such a frame is dropped,
-    /// counted and logged per output; the tick's other outputs still publish.
-    fn publish(&mut self, link: &mut Link, scan: &Scan) {
-        if scan.joints {
-            let written = self.write_joint_state(link.session.joints());
-            if note_written(&mut link.unpublished, 0, written) {
-                link.published_joint_states += 1;
-            }
-        }
-        if let Some(mark) = scan.images[0] {
-            let written = self.write_front(&link.rx, mark);
-            if note_written(&mut link.unpublished, 1, written) {
-                link.published_images[0] += 1;
-            }
-        }
-        if let Some(mark) = scan.images[1] {
-            let written = self.write_wrist(&link.rx, mark);
-            if note_written(&mut link.unpublished, 2, written) {
-                link.published_images[1] += 1;
-            }
-        }
-        if scan.truth {
-            let written = self.write_truth(link.session.truth_json());
-            if note_written(&mut link.unpublished, 3, written) {
-                link.published_truths += 1;
-            }
-        }
-    }
-
-    fn write_joint_state(&mut self, j: session::Joints<'_>) -> Result<(), NodeError> {
-        self.joint_state.header.stamp = Time::from_ns(j.sim_time_ns);
-        self.joint_state.header.frame_id = "";
-        self.joint_state.name = j.name_bytes;
-        self.joint_state.position = j.position;
-        self.joint_state.velocity = j.velocity;
-        self.joint_state.effort = j.effort;
         Ok(())
     }
-
-    fn write_front(&mut self, rx: &[u8], mark: ImageMark) -> Result<(), NodeError> {
-        self.front.header.stamp = Time::from_ns(mark.sim_time_ns);
-        self.front.header.frame_id = CAMERA_OUTPUTS[0];
-        self.front.format = PNG_FORMAT;
-        self.front.data = &rx[mark.start..mark.end];
-        Ok(())
-    }
-
-    fn write_wrist(&mut self, rx: &[u8], mark: ImageMark) -> Result<(), NodeError> {
-        self.wrist.header.stamp = Time::from_ns(mark.sim_time_ns);
-        self.wrist.header.frame_id = CAMERA_OUTPUTS[1];
-        self.wrist.format = PNG_FORMAT;
-        self.wrist.data = &rx[mark.start..mark.end];
-        Ok(())
-    }
-
-    fn write_truth(&mut self, json: &[u8]) -> Result<(), NodeError> {
-        let json = std::str::from_utf8(json)
-            .map_err(|e| NodeError::Logic(format!("truth JSON is not UTF-8: {e}")))?;
-        self.truth.data = json;
-        Ok(())
-    }
-}
-
-/// Count and log the outcome of writing one frame to output `OUTPUTS[i]`;
-/// true when it was written.
-fn note_written(
-    latches: &mut [FailureRegimeLatch; 4],
-    i: usize,
-    written: Result<(), NodeError>,
-) -> bool {
-    let output = OUTPUTS[i];
-    let latch = &mut latches[i];
-    let error = match written {
-        Ok(()) => {
-            if let Some(suppressed) = latch.on_success() {
-                tracing::info!(
-                    node_id = "mujoco_world",
-                    output,
-                    suppressed_count = suppressed,
-                    "the World writes this output again"
-                );
-            }
-            return true;
-        }
-        Err(error) => error,
-    };
-    let loud = record_failures(latch, 1);
-    let total = latch.total_failures();
-    if loud {
-        tracing::warn!(
-            node_id = "mujoco_world",
-            output,
-            %error,
-            total_failures = total,
-            "a World frame could not be written and was dropped"
-        );
-    } else {
-        tracing::debug!(
-            node_id = "mujoco_world",
-            output,
-            %error,
-            total_failures = total,
-            "a World frame was dropped again"
-        );
-    }
-    false
-}
-
-/// Move the bytes `consumed..filled` of `buf` to its front and return the new
-/// fill level.
-fn drop_front(buf: &mut [u8], filled: usize, consumed: usize) -> usize {
-    buf.copy_within(consumed..filled, 0);
-    filled - consumed
-}
-
-/// Record `count` failures on `latch`; true when any of them is a loud one.
-fn record_failures(latch: &mut FailureRegimeLatch, count: u64) -> bool {
-    let mut loud = false;
-    for _ in 0..count {
-        loud |= !matches!(latch.on_failure(), RegimeDecision::Suppressed { .. });
-    }
-    loud
 }
