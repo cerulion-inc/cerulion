@@ -54,6 +54,9 @@ pub mod remote_shell;
 // The `cerulion rcp` verb's PURE resolution: the same robot resolution as
 // `connect`, spawning `cerulion-connectd rcp` with inherited stdio.
 pub mod rcp_cmd;
+// `cerulion rcp --sim --workspace <dir>` under `CERULION_RCP=2`: find
+// `cerulion-rcpd`, plan the graph-run and rcpd children, and supervise both.
+pub mod rcp_sim_cmd;
 // `cerulion rcp --sim` and `cerulion rcp bench`: where the harness folder is
 // and the launcher command line both run. The launcher is spawned with
 // inherited stdio; nothing of the harness runs in this process.

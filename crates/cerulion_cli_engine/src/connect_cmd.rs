@@ -732,7 +732,7 @@ pub fn spawn_child_and_wait(
 /// because `pair_cmd::finalize_pairing` pins `robots.toml` ONLY on a genuine 0.
 /// (A child with its own graceful signal handler exits 0 on its own — that is a
 /// real code, not this path.)
-fn exit_code_of(status: ExitStatus) -> i32 {
+pub(crate) fn exit_code_of(status: ExitStatus) -> i32 {
     // `ExitStatus` is `Copy`, so the fallback closure re-uses it freely.
     status.code().unwrap_or_else(|| signal_exit_code(status))
 }
@@ -757,7 +757,10 @@ fn signal_exit_code(_status: ExitStatus) -> i32 {
 /// the child's [`ChildName::shutdown_grace`] window, then a SIGKILL backstop.
 /// Non-Unix: `kill` (there is no `libc::kill`).
 #[cfg(unix)]
-fn forward_shutdown_to_child(child: &mut Child, label: &ChildName) -> Option<ExitStatus> {
+pub(crate) fn forward_shutdown_to_child(
+    child: &mut Child,
+    label: &ChildName,
+) -> Option<ExitStatus> {
     let name = label.name;
     let pid = child.id();
     // SAFETY: FFI `kill` of OUR OWN un-reaped child pid with SIGINT. The child is
@@ -793,7 +796,10 @@ fn forward_shutdown_to_child(child: &mut Child, label: &ChildName) -> Option<Exi
 
 /// Non-Unix: no `libc::kill` — SIGKILL + reap is the only teardown.
 #[cfg(not(unix))]
-fn forward_shutdown_to_child(child: &mut Child, _label: &ChildName) -> Option<ExitStatus> {
+pub(crate) fn forward_shutdown_to_child(
+    child: &mut Child,
+    _label: &ChildName,
+) -> Option<ExitStatus> {
     let _ = child.kill();
     child.wait().ok()
 }
