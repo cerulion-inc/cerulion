@@ -4,7 +4,7 @@ The first test needs only the standard library. The second loads the scene
 with MuJoCo and is skipped without `mujoco` or the fetched assets.
 
 Run from the workspace root:
-    sim/.venv/bin/python -I -m unittest discover -s tools -v
+    sim/.venv/bin/python -B -I -m unittest discover -s tools -v
 """
 
 import json

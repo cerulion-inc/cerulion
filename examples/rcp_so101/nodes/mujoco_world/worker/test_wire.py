@@ -3,7 +3,7 @@ layouts in the module docs, the same vectors `src/tests.rs` checks on the node
 side.
 
 Run from the workspace root:
-    sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker -v
+    sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 """
 
 import os

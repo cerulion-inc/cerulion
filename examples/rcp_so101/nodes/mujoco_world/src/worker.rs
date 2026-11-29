@@ -52,19 +52,12 @@ fn mjpython_library_path(python: &Path, inherited: &str) -> Option<String> {
     lib.is_dir().then(|| format!("{}:{rest}", lib.display()))
 }
 
-/// Start the worker with `args` (flag, value pairs) and return it with the
-/// node's end of the socket.
-pub fn spawn(
-    python: &str,
-    args: &[(&str, &str)],
-    headless: bool,
-    library_path: &str,
-) -> io::Result<(Child, UnixStream)> {
-    let (ours, theirs) = UnixStream::pair()?;
-    ours.set_nonblocking(true)?;
-    let child_in: OwnedFd = theirs.try_clone()?.into();
+/// The worker's command line: `args` are flag, value pairs. `-B`: the worker
+/// writes no bytecode, so a run leaves the node's folder byte for byte as
+/// shipped. `-I`: no user site packages and no environment `PYTHON*` settings.
+pub fn command(python: &str, args: &[(&str, &str)], headless: bool, library_path: &str) -> Command {
     let mut cmd = Command::new(python);
-    cmd.arg("-I").arg(WORKER_SCRIPT);
+    cmd.args(["-B", "-I", WORKER_SCRIPT]);
     for (flag, value) in args {
         cmd.arg(flag).arg(value);
     }
@@ -79,8 +72,17 @@ pub fn spawn(
     // Its own process group: Ctrl+C on `cerulion graph run` stops the graph,
     // and the graph stops the worker by closing the socket. A worker that got
     // the signal too would die first and look like a crash.
-    cmd.process_group(0)
-        .stdin(Stdio::from(child_in))
+    cmd.process_group(0);
+    cmd
+}
+
+/// Start `cmd` with one end of a new socket pair as its stdin and stdout;
+/// return it with the node's end.
+pub fn spawn(mut cmd: Command) -> io::Result<(Child, UnixStream)> {
+    let (ours, theirs) = UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    let child_in: OwnedFd = theirs.try_clone()?.into();
+    cmd.stdin(Stdio::from(child_in))
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .stderr(Stdio::inherit());
     Ok((cmd.spawn()?, ours))

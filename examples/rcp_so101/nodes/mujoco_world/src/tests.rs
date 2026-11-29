@@ -393,6 +393,14 @@ fn a_node_without_a_worker_publishes_nothing_and_starts_nothing() {
 }
 
 #[test]
+fn the_worker_starts_isolated_and_writes_no_bytecode() {
+    let cmd = worker::command("py", &[("--scene", "s.xml")], true, "");
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+    let script = "nodes/mujoco_world/worker/world.py";
+    assert_eq!(args, ["-B", "-I", script, "--scene", "s.xml", "--headless"]);
+}
+
+#[test]
 fn the_graph_scene_and_lock_agree_with_the_node() {
     // The public surface has no graph reader; the runtime's parser reads it.
     let yaml = include_str!("../../../graphs/sim.yaml");

@@ -129,8 +129,8 @@ The scene file, the node and the worker are this repository's.
 ## Tests
 
 ```bash
-sim/.venv/bin/python -I -m unittest discover -s tools -v
-sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker -v
+sim/.venv/bin/python -B -I -m unittest discover -s tools -v
+sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 cargo test -p mujoco_world --lib
 ```
 

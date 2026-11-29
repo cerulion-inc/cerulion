@@ -331,7 +331,8 @@ impl MujocoWorld {
             ("--front-camera", &self.front_camera),
             ("--wrist-camera", &self.wrist_camera),
         ];
-        match worker::spawn(&self.python, &args, self.headless, &self.library_path) {
+        let cmd = worker::command(&self.python, &args, self.headless, &self.library_path);
+        match worker::spawn(cmd) {
             Ok((child, sock)) => {
                 let fd = sock.as_raw_fd();
                 tracing::info!(

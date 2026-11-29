@@ -2,7 +2,7 @@
 needs `mujoco` and the fetched assets, and is skipped without them.
 
 Run from the workspace root:
-    sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker -v
+    sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 """
 
 import json
@@ -61,7 +61,7 @@ class HeadlessRun(unittest.TestCase):
         ours, theirs = socket.socketpair()
         ours.settimeout(30)
         proc = subprocess.Popen(
-            [sys.executable, "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
+            [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
              "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
             stdin=theirs, stdout=theirs, cwd=WORKSPACE)
         theirs.close()
