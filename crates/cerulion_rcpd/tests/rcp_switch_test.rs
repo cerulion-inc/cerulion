@@ -868,3 +868,125 @@ fn rcp_switch_launch_and_refusal_are_deterministic() {
     assert_eq!(run_refusal("3"), run_refusal("3"));
     assert_eq!(run_refusal(""), run_refusal(""));
 }
+
+const BODY_CARD: &str = include_str!("fixtures/body-arm-card.yaml");
+const BODY_URDF: &str = include_str!("fixtures/body-arm.urdf");
+const BODY_STANZA: &str = "body: {card: body/robot-card.yaml, urdf: body/robot.urdf}";
+
+#[test]
+fn invalid_body_refuses_on_one_stderr_line_before_starting() {
+    // docs/rcp.md:620-624.
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("rcp.yaml");
+    let receipts = dir.path().join("state/receipts.jsonl");
+    std::fs::create_dir(dir.path().join("body")).unwrap();
+    std::fs::write(dir.path().join("body/robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(dir.path().join("body/robot.urdf"), "<model/>").unwrap();
+    #[rustfmt::skip]
+    let cases = [
+        ("1", BODY_STANZA, "rcp.yaml", "CERULION_RCP=2"),
+        ("1", "body: null", "rcp.yaml", "CERULION_RCP=2"),
+        ("2", "body: null", "rcp.yaml", "card"),
+        ("2", "body: {card: /outside, urdf: robot.urdf}", "rcp.yaml", "relative"),
+        ("2", "body: {card: missing.yaml, urdf: robot.urdf}", "missing.yaml", "cannot read"),
+        ("2", "body: {card: body, urdf: robot.urdf}", "body", "regular file"),
+        ("2", BODY_STANZA, "robot.urdf", "expected a robot root element"),
+        ("2", "robot: fallback", "robot.urdf", "expected a robot root element"),
+    ];
+    for (version, yaml, file, reason) in cases {
+        std::fs::write(&manifest, yaml).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"))
+            .arg("--manifest")
+            .arg(&manifest)
+            .arg("--receipts")
+            .arg(&receipts)
+            .env(RCP_ENV, version)
+            .env("RUST_LOG", "off")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty() && !receipts.parent().unwrap().exists());
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.contains(file) && stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[test]
+fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
+    // docs/rcp.md:620-631, 668-677.
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = unique_prefix("body");
+    let graph = StandInGraph::spawn(&prefix);
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    let urdf = body.join("robot.urdf");
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(&urdf, BODY_URDF).unwrap();
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+    let (uri, tool) = ("robot://body", "describe_robot");
+    let cases = [
+        ("2", BODY_STANZA, true),
+        ("2", "", true),
+        ("1", "", false),
+        ("2", "", false),
+    ];
+    for (i, (version, stanza, served)) in cases.into_iter().enumerate() {
+        if i == 3 {
+            std::fs::remove_file(&urdf).unwrap();
+        }
+        let manifest = write_manifest(dir.path(), &prefix, stanza);
+        let receipts = dir.path().join(format!("{i}.jsonl"));
+        let mut daemon = StdioDaemon::spawn(&manifest, &receipts, Some(version));
+        let resources = daemon.request("resources/list", json!({}));
+        let tools = daemon.request("tools/list", json!({}));
+        let resources = resources["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.iter().any(|r| r["uri"] == uri), served);
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        let descriptor = tools.iter().find(|t| t["name"] == tool);
+        assert_eq!(descriptor.is_some(), served);
+        let read = daemon.request("resources/read", json!({"uri":uri}));
+        if let Some(tool_spec) = descriptor {
+            let hints = &tool_spec["annotations"];
+            assert_eq!(hints["readOnlyHint"], true);
+            assert_eq!(hints["destructiveHint"], false);
+            let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+            assert_eq!(tool_spec["inputSchema"], schema);
+            let result = daemon.request("tools/call", json!({"name":tool,"arguments":{}}));
+            let resource = &read["result"]["contents"][0];
+            assert_eq!(resource["mimeType"], "application/json");
+            assert_eq!(
+                result.pointer("/result/content/0/text"),
+                Some(&resource["text"])
+            );
+            let document = resource["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(document).unwrap(), oracle);
+            assert_eq!(result.pointer("/result/_meta/receipt/seq"), Some(&json!(0)));
+            for (name, args, code) in [
+                (tool, json!({"extra":true}), "invalid_args"),
+                ("arm.step", json!({"q":0.0}), "limits_missing"),
+            ] {
+                let (error, response) = daemon.call_tool(name, args);
+                assert!(error);
+                assert_eq!(response["error"]["code"], code);
+            }
+            assert!(!daemon.call_tool("arm.peek", json!({})).0);
+            #[rustfmt::skip]
+            let entries = [(tool, "ok"), (tool, "error:invalid_args"), ("arm.step", "denied"), ("arm.peek", "ok")];
+            assert_eq!(
+                receipt_pairs(&receipts),
+                entries.map(|(v, o)| (v.into(), o.into()))
+            );
+        } else {
+            assert!(read["error"].is_object());
+            let (error, response) = daemon.call_tool(tool, json!({}));
+            assert!(error);
+            assert_eq!(response["error"]["code"], "not_in_manifest");
+        }
+        let _ = daemon.stop();
+    }
+    assert_eq!(graph.received_tools(), ["arm.peek", "arm.peek"]);
+    let _ = graph.stop();
+}
