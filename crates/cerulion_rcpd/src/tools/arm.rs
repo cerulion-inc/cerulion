@@ -3,21 +3,42 @@
 
 use super::*;
 use crate::journal::{ArmLane, DRIVER_FRESHNESS as FRESH, DRIVER_OBSERVATION};
-use cerulion_rcp::{Command, CommandFrame, Observation, Outcome, OutcomeKind};
+use cerulion_rcp::{
+    Command, CommandFrame, IndexMap, JointTarget, Observation, Outcome, OutcomeKind,
+};
+use serde::Deserialize;
 
 mod stop;
+#[cfg(test)]
+mod tests;
 
+pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
 pub(crate) const STATE: &str = "state";
 
-pub(super) fn catalog() -> impl Iterator<Item = Tool> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Targets {
+    targets: IndexMap<String, JointTarget>,
+}
+
+pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     let empty = json!({"type":"object","additionalProperties":false});
+    let targets = json!({"type":"object","additionalProperties":false,"required":["targets"],
+        "properties":{"targets":{"type":"object","minProperties":1,"additionalProperties":false,
+            "properties":body.target_schema()}}});
     [
         (
             STATE,
             "Read the newest driver observation.",
             empty.clone(),
             SafetyClass::Read,
+        ),
+        (
+            MOVE,
+            "Move one or more joints within their position and speed limits.",
+            targets,
+            SafetyClass::Reversible,
         ),
         (
             HOLD,
@@ -35,6 +56,32 @@ pub(super) fn catalog() -> impl Iterator<Item = Tool> {
         )
         .annotate(safety_annotations(class))
     })
+}
+
+/// Seconds added to the slowest joint's travel time before a silent move is unknown.
+const MOVE_SLACK_SECS: f64 = 3.0;
+
+/// The outcome deadline of a move from `observation`: the greatest absolute
+/// target distance divided by its requested speed, plus [`MOVE_SLACK_SECS`].
+fn move_deadline(
+    targets: &IndexMap<String, JointTarget>,
+    observation: &Observation,
+) -> Result<Duration, (&'static str, &'static str)> {
+    let mut travel = 0.0_f64;
+    for (name, target) in targets {
+        let measured = observation.joints.get(name).ok_or((
+            "source_stale",
+            "the driver has not observed a targeted joint",
+        ))?;
+        travel = travel.max((target.position - measured.position).abs() / target.speed);
+    }
+    Duration::try_from_secs_f64(travel + MOVE_SLACK_SECS)
+        .ok()
+        .filter(|d| Instant::now().checked_add(*d).is_some())
+        .ok_or((
+            "out_of_limits",
+            "the requested travel time cannot be represented",
+        ))
 }
 
 pub(super) fn command_frame(call_id: u64, command: Command) -> Result<String, String> {
@@ -153,6 +200,7 @@ impl ToolHost {
 
     pub(super) async fn arm_call(
         &self,
+        body: &BodyView,
         name: &str,
         args: JsonObject,
         cancelled: Option<Arc<AtomicBool>>,
@@ -176,11 +224,106 @@ impl ToolHost {
                     Ok(receipted_read(json!(observation), receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancelled).await,
+                MOVE => self.arm_move(body, &call, args, cancelled).await,
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
         .await;
         answer.unwrap_or_else(|error| error)
+    }
+
+    async fn arm_move(
+        &self,
+        body: &BodyView,
+        call: &Call<'_>,
+        args: JsonObject,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let targets: Targets = serde_json::from_value(Value::Object(args))
+            .ok()
+            .filter(|t: &Targets| {
+                !t.targets.is_empty()
+                    && t.targets
+                        .values()
+                        .all(|t| t.position.is_finite() && t.speed.is_finite())
+            })
+            .ok_or_else(|| {
+                call.deny(
+                    "invalid_args",
+                    "supply at least one joint target with a finite position and speed",
+                )
+            })?;
+        body.judge(&targets.targets)
+            .map_err(|(code, message)| call.deny(code, message))?;
+        let _serial = self.call_lock.lock().await;
+        if self.estopped() {
+            return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
+        }
+        let (observation, arrived) = self
+            .driver_observation(crate::caller::remote().is_some())
+            .map_err(|reason| call.deny("local_only", &reason))?
+            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+            .ok_or_else(|| {
+                call.deny(
+                    "source_stale",
+                    "no driver observation received in the last second",
+                )
+            })?;
+        let generation = self.stop_generation.load(Ordering::SeqCst);
+        if observation.stop.latched || observation.stop.generation != generation {
+            return Err(call.deny(
+                "estopped",
+                "the driver stop is engaged or its generation changed",
+            ));
+        }
+        let timeout = move_deadline(&targets.targets, &observation)
+            .map_err(|(code, message)| call.deny(code, message))?;
+        let scope = call.scope()?;
+        let id = self.next_call_id();
+        let frame = command_frame(
+            id,
+            Command::MoveJoints {
+                targets: targets.targets,
+                stop_generation: generation,
+            },
+        )
+        .map_err(|reason| call.deny("invalid_args", &reason))?;
+        if frame.len() > MAX_CALL_JSON_BYTES {
+            return Err(call.deny(
+                "invalid_args",
+                "the command frame exceeds the journal limit",
+            ));
+        }
+        let _intent = call.intent()?;
+        let mut dispatch = self.journal.submit_arm(
+            id,
+            frame,
+            timeout,
+            ArmLane::Move { arrived },
+            scope,
+            cancelled,
+        );
+        let published = dispatch.published().await;
+        let answer = match dispatch.answer().await {
+            Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
+            Err(JournalError::Timeout { .. }) => {
+                Err("the driver did not answer before the move deadline".into())
+            }
+            Err(error) if published => Err(error.to_string()),
+            Err(error) => return Err(call.dispatch_failure(error)),
+        };
+        let certain = answer
+            .as_ref()
+            .is_ok_and(|frame| frame.outcome != OutcomeKind::Unknown);
+        let stop = JsonObject::from_iter([("reason".into(), "move outcome unknown".into())]);
+        if !certain {
+            self.estop(&stop).await;
+        }
+        let (result, receipted) = call.terminal(id, answer);
+        if certain && !receipted {
+            self.estop(&stop).await;
+        }
+        Ok(result)
     }
 
     async fn arm_hold(

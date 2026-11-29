@@ -102,6 +102,7 @@ struct CallRequest {
 
 #[derive(Debug)]
 pub(crate) enum ArmLane {
+    Move { arrived: Instant },
     Hold,
     Stop,
     Clear { arrived: Instant },
@@ -322,7 +323,11 @@ impl Journal {
         remote_scope: Vec<RemoteTopicLease>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> ArmDispatch {
-        let queue = &self.urgent;
+        let queue = if matches!(lane, ArmLane::Move { .. }) {
+            &self.normal
+        } else {
+            &self.urgent
+        };
         let (reply, answer) = oneshot::channel();
         let (sent, published) = oneshot::channel();
         let bypass_latch = matches!(lane, ArmLane::Stop | ArmLane::Clear { .. });
@@ -464,13 +469,13 @@ enum ArmGate {
 }
 
 /// A stop always publishes. Any other arm command is dropped once its caller
-/// is gone, and a clear whose observation arrived [`DRIVER_FRESHNESS`] or
-/// longer before `now` is refused.
+/// is gone, and a move or clear whose observation arrived [`DRIVER_FRESHNESS`]
+/// or longer before `now` is refused.
 fn arm_gate(lane: &ArmLane, caller_gone: bool, now: Instant) -> ArmGate {
     match lane {
         ArmLane::Stop => ArmGate::Publish,
         _ if caller_gone => ArmGate::Drop,
-        ArmLane::Clear { arrived }
+        ArmLane::Move { arrived } | ArmLane::Clear { arrived }
             if now.saturating_duration_since(*arrived) >= DRIVER_FRESHNESS =>
         {
             ArmGate::Stale
@@ -776,7 +781,7 @@ mod tests {
 
     #[test]
     fn an_arm_command_is_dropped_without_its_caller_and_refused_on_an_aged_observation() {
-        // docs/rcp.md, Arm driver tools: a clear needs an observation received
+        // docs/rcp.md, Arm driver tools: a move needs an observation received
         // less than one second ago, and a refusal publishes no command.
         let now = Instant::now();
         let young = now - (DRIVER_FRESHNESS - Duration::from_millis(1));
@@ -786,10 +791,12 @@ mod tests {
             (ArmLane::Stop, false, ArmGate::Publish),
             (ArmLane::Hold, false, ArmGate::Publish),
             (ArmLane::Hold, true, ArmGate::Drop),
-            (ArmLane::Clear { arrived: now }, false, ArmGate::Publish),
+            (ArmLane::Move { arrived: now }, false, ArmGate::Publish),
+            (ArmLane::Move { arrived: young }, false, ArmGate::Publish),
+            (ArmLane::Move { arrived: aged }, false, ArmGate::Stale),
+            (ArmLane::Move { arrived: aged }, true, ArmGate::Drop),
             (ArmLane::Clear { arrived: young }, false, ArmGate::Publish),
             (ArmLane::Clear { arrived: aged }, false, ArmGate::Stale),
-            (ArmLane::Clear { arrived: aged }, true, ArmGate::Drop),
             (ArmLane::Clear { arrived: now }, true, ArmGate::Drop),
         ] {
             for _ in 0..2 {

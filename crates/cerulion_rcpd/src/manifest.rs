@@ -34,7 +34,7 @@ use serde::Deserialize;
 use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::journal::DRIVER_OBSERVATION;
-use crate::tools::arm::{HOLD, STATE};
+use crate::tools::arm::{HOLD, MOVE, STATE};
 use crate::{BodyView, Rcp, RcpdError};
 
 const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
@@ -426,7 +426,7 @@ impl RcpManifest {
             if let Some(tool) = manifest
                 .tools
                 .iter()
-                .find(|tool| matches!(tool.name.as_str(), STATE | HOLD))
+                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD))
             {
                 return Err(body_error(
                     path,
