@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, asyncio, base64, hashlib, json, math, os, re, shutil, signal, subprocess, sys, time
+import argparse, asyncio, base64, hashlib, json, math, os, re, shutil, signal, struct, subprocess, sys, time
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, Sequence
@@ -70,21 +70,15 @@ def parse_truth_payload(raw_json: str) -> dict[str, Any]:
 def parse_truth_echo_line(line: str) -> dict[str, Any] | None:
     """Parse one line from `cerulion topic echo /world/truth --local`."""
     s = _ANSI_RE.sub("", line).strip()
-    if not s or s.startswith("#") or s == "---" or not s.startswith("data:"):
+    if not s.startswith("data:"):
         return None
-    val = s[5:].strip()
-    if val.startswith('"'):
-        try:
-            decoded = json.loads(val)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"malformed quoted data: {exc}") from exc
-        if isinstance(decoded, str):
-            return parse_truth_payload(decoded)
-    elif val.startswith("'") and val.endswith("'") and len(val) >= 2:
-        return parse_truth_payload(val[1:-1].replace("''", "'"))
-    elif val.startswith("{"):
-        return parse_truth_payload(val)
-    raise ValueError(f"unrecognized data encoding: {val[:40]!r}")
+    try:
+        decoded = json.loads(s[5:].strip())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed data scalar: {exc}") from exc
+    if not isinstance(decoded, str):
+        raise ValueError(f"expected quoted JSON string, got {type(decoded).__name__}")
+    return parse_truth_payload(decoded)
 
 def quaternion_up_z(quat: Sequence[float]) -> tuple[float, float]:
     """Return (up_z, tilt_deg) from world-frame `[w, x, y, z]`: dot(R(q)*+Z, +Z)."""
@@ -97,30 +91,27 @@ def quaternion_up_z(quat: Sequence[float]) -> tuple[float, float]:
     up_z = max(-1.0, min(1.0, (w * w + z * z - x * x - y * y) / norm_sq))
     return up_z, math.degrees(math.acos(up_z))
 
-def check_jar_motion(
-    samples: Sequence[dict[str, Any]], jar_name: str = "spice_jar",
-    min_rise_m: float = MIN_JAR_RISE_M, min_xy_shift_m: float = MIN_JAR_XY_SHIFT_M, max_tilt_deg: float = MAX_JAR_TILT_DEG,
-) -> dict[str, Any]:
-    """Check jar lift (>3 cm), horizontal shift (>5 cm) and upright rest (<=15 deg)."""
+def check_jar_motion(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Check spice_jar lift (>3 cm), horizontal shift (>5 cm) and upright rest (<=15 deg)."""
     if not samples:
         raise ValueError("at least one truth sample is required")
     prev_ts, poses = -1, []
     for sample in samples:
         ts, objs = sample.get("sim_time_ns"), sample.get("objects")
-        if not _is_uint(ts) or ts < prev_ts or not isinstance(objs, dict) or jar_name not in objs:
-            raise ValueError(f"invalid or missing {jar_name!r} sample at {ts!r}")
+        if not _is_uint(ts) or ts < prev_ts or not isinstance(objs, dict) or "spice_jar" not in objs:
+            raise ValueError(f"invalid or missing 'spice_jar' sample at {ts!r}")
         prev_ts = ts
-        poses.append(objs[jar_name])
+        poses.append(objs["spice_jar"])
     s_pos, f_pos, f_quat = poses[0]["pos"], poses[-1]["pos"], poses[-1]["quat"]
     peak_z = max(p["pos"][2] for p in poses)
     rise_m, xy_m = peak_z - s_pos[2], math.hypot(f_pos[0] - s_pos[0], f_pos[1] - s_pos[1])
     up_z, tilt_deg = quaternion_up_z(f_quat)
-    failed = [n for n, ok in (("jar_rise", rise_m > min_rise_m), ("jar_xy_shift", xy_m > min_xy_shift_m), ("jar_upright", tilt_deg <= max_tilt_deg)) if not ok]
+    failed = [n for n, ok in (("jar_rise", rise_m > MIN_JAR_RISE_M), ("jar_xy_shift", xy_m > MIN_JAR_XY_SHIFT_M), ("jar_upright", tilt_deg <= MAX_JAR_TILT_DEG)) if not ok]
     return {
         "samples": len(samples), "jar_start_pos": [round(v, 6) for v in s_pos], "jar_peak_z_m": round(peak_z, 6),
         "jar_rise_m": round(rise_m, 6), "jar_final_pos": [round(v, 6) for v in f_pos], "jar_final_quat": [round(v, 6) for v in f_quat],
         "jar_xy_shift_m": round(xy_m, 6), "jar_up_z": round(up_z, 6), "jar_tilt_deg": round(tilt_deg, 3),
-        "jar_upright": tilt_deg <= max_tilt_deg, "passed": not failed, "failed": failed,
+        "jar_upright": tilt_deg <= MAX_JAR_TILT_DEG, "passed": not failed, "failed": failed,
     }
 
 def _parse_obs(obs: dict[str, Any]) -> tuple[int, int, bool, int, dict[str, tuple[float, float]]]:
@@ -142,7 +133,12 @@ def measure_estop_stop(
     """Compute sim-time stop duration and max post-estop joint drift."""
     if not (_is_uint(stop_obs_seq) and _is_uint(stop_generation) and _is_finite(speed_threshold_rad_s) and speed_threshold_rad_s > 0 and _is_finite(max_stop_ms) and max_stop_ms > 0):
         raise ValueError("invalid stop measurement parameters")
-    by_seq = {p[0]: p for p in (_parse_obs(o) for o in observations)}
+    by_seq: dict[int, tuple[int, int, bool, int, dict[str, tuple[float, float]]]] = {}
+    for o in observations:
+        p = _parse_obs(o)
+        if p[0] in by_seq and by_seq[p[0]] != p:
+            raise ValueError(f"conflicting duplicate observation for seq {p[0]}")
+        by_seq[p[0]] = p
     ordered = [by_seq[s] for s in sorted(by_seq)]
     latched = [o for o in ordered if o[0] >= stop_obs_seq and o[2] and o[3] >= stop_generation]
     if not latched:
@@ -156,13 +152,13 @@ def measure_estop_stop(
             raise ValueError(f"missing observation at or before stop seq {stop_obs_seq}")
         # Conservative upper bound if the exact stop frame was overwritten between polls.
         t0_ns, ref = pre[-1][1], latched[0][4]
-    settled, settled_spd, window = None, None, []
+    settled, settled_spd, window = None, 0.0, []
     for item in latched:
         window.append(item)
         if (spd := max(abs(vel) for _, vel in item[4].values())) < speed_threshold_rad_s:
             settled, settled_spd = item, spd
             break
-    if settled is None or settled_spd is None or settled[1] < t0_ns:
+    if settled is None or settled[1] < t0_ns:
         raise ValueError("arm did not settle cleanly with non-regressing timestamps")
     max_drift = 0.0
     for _, _, _, _, joints in window:
@@ -193,8 +189,10 @@ def verify_body_document(body: dict[str, Any]) -> dict[str, tuple[float, float, 
         spd_obj = j.get("speed") if isinstance(j, dict) else None
         lo, hi = (pos.get("lower"), pos.get("upper")) if isinstance(pos, dict) else (None, None)
         spd = spd_obj.get("max") if isinstance(spd_obj, dict) else None
-        if not (isinstance(j, dict) and isinstance(j.get("name"), str) and _is_finite(lo) and _is_finite(hi) and _is_finite(spd)):
+        if not (isinstance(j, dict) and isinstance(j.get("name"), str) and _is_finite(lo) and _is_finite(hi) and _is_finite(spd) and lo < hi and spd > 0):
             raise ValueError(f"joint missing or non-finite limits: {j!r}")
+        if j["name"] in limits:
+            raise ValueError(f"duplicate joint {j['name']!r}")
         limits[j["name"]] = (float(lo), float(hi), float(spd))
     if set(limits) != set(JOINTS):
         raise ValueError(f"Body joints {sorted(limits)} do not match {sorted(JOINTS)}")
@@ -219,6 +217,8 @@ def verify_look_response(result: dict[str, Any], expected_camera: str = "front")
         raise ValueError(f"unexpected look metadata: {meta!r}")
     if not png.startswith(PNG_SIGNATURE) or hashlib.sha256(png).hexdigest() != meta["sha256"]:
         raise ValueError("look PNG bytes failed signature or sha256 check")
+    if len(png) < 24 or png[8:16] != b"\x00\x00\x00\x0dIHDR" or struct.unpack(">II", png[16:24]) != (meta["width"], meta["height"]):
+        raise ValueError("look PNG IHDR dimensions do not match metadata")
     return meta, png
 
 def extract_bag_path(stderr_lines: Sequence[str], workspace: Path) -> Path:
@@ -283,6 +283,40 @@ async def _cancel(tasks: Sequence[asyncio.Task[Any] | None]) -> None:
             with suppress(asyncio.CancelledError, Exception):
                 await task
 
+def _redact_result(res: Any) -> Any:
+    if not (isinstance(res, dict) and isinstance(res.get("content"), list)):
+        return res
+    blocks = [{**b, "data": f"<image/png {len(b.get('data', ''))} b64 chars>"} if isinstance(b, dict) and b.get("type") == "image" else b for b in res["content"]]
+    return {**res, "content": blocks}
+
+def check_rcp_number(init: dict[str, Any]) -> int:
+    """Validate that MCP `initialize` advertises RCP 2."""
+    rcp_num = (((init.get("capabilities") or {}).get("experimental") or {}).get("cerulion.rcp") or {}).get("number")
+    _ensure(rcp_num == 2 and not isinstance(rcp_num, bool), f"expected cerulion.rcp number 2, got {rcp_num!r}")
+    return rcp_num
+
+def assemble_summary(fields: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Compute failed_checks, passed flag, and process exit code from run fields."""
+    pick, stop = fields["pick_and_place"], fields["estop"]
+    failed = list(pick["failed"]) + list(stop["failed"])
+    for flag, ok in (
+        ("estop_preempted", stop.get("move_outcome") == "preempted"),
+        ("launcher_exit_code", fields.get("launcher_exit_code") == 0),
+        ("verify_receipts", (fields.get("receipts") or {}).get("exit_code") == 0),
+        ("resim_verify", (fields.get("resim") or {}).get("exit_code") == 0),
+    ):
+        if not ok:
+            failed.append(flag)
+    return (0 if not failed else 1), {**fields, "passed": not failed, "failed_checks": failed}
+
+def fail_summary(summary: dict[str, Any], check: str, exc: Exception, stderr_lines: Sequence[str]) -> tuple[int, dict[str, Any]]:
+    """Attach an aborting check error and optional stderr tail to a partial summary."""
+    failed = list(summary.get("failed_checks", []))
+    if check not in failed:
+        failed.append(check)
+    err_tail = next((l for l in reversed(stderr_lines) if "Error:" in l), "")
+    return 1, {**summary, "passed": False, "failed_checks": failed, "error": f"{check}: {exc}" + (f" ({err_tail})" if err_tail else "")}
+
 class McpClient:
     """Stdio JSON-RPC 2.0 client supporting concurrent overlapping MCP calls."""
     def __init__(self, proc: asyncio.subprocess.Process, transcript: Any) -> None:
@@ -323,9 +357,7 @@ class McpClient:
             self.log("rpc_error", request_id=rid, error=frame["error"])
             raise RuntimeError(f"MCP error on {method}: {frame['error']}")
         res = frame["result"]
-        logged = ({**res, "content": [{**b, "data": f"<image/png {len(b.get('data', ''))} b64 chars>"} if isinstance(b, dict) and b.get("type") == "image" else b for b in res["content"]]}
-                  if isinstance(res, dict) and isinstance(res.get("content"), list) else res)
-        self.log("response", request_id=rid, result=logged)
+        self.log("response", request_id=rid, result=_redact_result(res))
         return res
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -442,9 +474,7 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
             check = "initialize"
             init = await mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rcp-so101-e2e", "version": "1"}}, timeout=max(60.0, args.startup_timeout))
-            rcp_num = (((init.get("capabilities") or {}).get("experimental") or {}).get("cerulion.rcp") or {}).get("number")
-            summary["rcp_number"] = rcp_num
-            _ensure(rcp_num == 2 and not isinstance(rcp_num, bool), f"expected cerulion.rcp number 2, got {rcp_num!r}")
+            rcp_num = summary["rcp_number"] = check_rcp_number(init)
             await mcp.request("notifications/initialized", {}, notify=True)
 
             check = "body"
@@ -536,27 +566,18 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             receipts_path = resolve_receipts_path(workspace, stderr_lines)
             vcode, vtext = await _run_check([str(rcpd), "--verify-receipts", str(receipts_path)], out_dir / "verify-receipts.log")
             summary["receipts"] = {"path": str(receipts_path), "exit_code": vcode, "output": vtext}
-            if vcode != 0:
-                summary["failed_checks"].append("verify_receipts")
 
             check = "resim_verify"
             bag_path = extract_bag_path(stderr_lines, workspace)
             _ensure(bag_path.is_file(), f"recorded bag file does not exist: {bag_path}")
             rcode, rtext = await _run_check([str(cli), "bag", "play", str(bag_path), "--resim", "all", "--verify"], out_dir / "resim.log", cwd=workspace, env=env)
             summary["resim"] = {"bag": str(bag_path), "exit_code": rcode, "last_line": rtext.splitlines()[-1] if rtext else ""}
-            if rcode != 0:
-                summary["failed_checks"].append("resim_verify")
 
-            summary["passed"] = not summary["failed_checks"]
-            return (0 if summary["passed"] else 1), summary
+            return assemble_summary(summary)
         except Exception as exc:
-            if check not in summary["failed_checks"]:
-                summary["failed_checks"].append(check)
             if stderr_task is not None and not stderr_task.done():
                 await asyncio.sleep(0.05)
-            err_tail = next((l for l in reversed(stderr_lines) if "Error:" in l), "")
-            summary["error"], summary["passed"] = f"{check}: {exc}" + (f" ({err_tail})" if err_tail else ""), False
-            return 1, summary
+            return fail_summary(summary, check, exc, stderr_lines)
         finally:
             await _cancel(pending)
             if echo_proc is not None:
