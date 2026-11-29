@@ -176,11 +176,13 @@ fn rcp_v2_live_workspace_supervision_and_finalized_recording() {
     );
     assert!(err.contains("rcpd-err") && err.contains("started simulated workspace graph"));
     assert!(err.to_ascii_lowercase().contains("recording"));
-    let abs_ws = std::path::absolute(&ws).unwrap();
+    // The launcher anchors `--workspace` to its own working directory, which
+    // the OS reports with symbolic links resolved (macOS `/var` is a link to
+    // `/private/var`), so both lines carry the canonical workspace.
     let canon_ws = fs::canonicalize(&ws).unwrap();
     let want_log = format!(
         "args=--manifest {}\ncwd={}\nrcp=2\ntok=tok\n",
-        abs_ws.join("rcp.yaml").display(),
+        canon_ws.join("rcp.yaml").display(),
         canon_ws.display()
     );
     assert_eq!(fs::read_to_string(&log).unwrap(), want_log);
