@@ -409,6 +409,7 @@ const BODY_URDF: &str = include_str!("fixtures/body-arm.urdf");
 const BODY_STANZA: &str = "body: {card: body/robot-card.yaml, urdf: body/robot.urdf}";
 
 #[test]
+#[serial]
 fn invalid_body_refuses_on_one_stderr_line_before_starting() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     let dir = tempfile::tempdir().unwrap();
@@ -467,6 +468,7 @@ fn assert_body_startup_refusal(
 }
 
 #[test]
+#[serial]
 fn either_missing_default_body_file_refuses_before_creating_receipts() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     for (present, bytes, missing) in [
@@ -489,6 +491,7 @@ fn either_missing_default_body_file_refuses_before_creating_receipts() {
 
 #[cfg(unix)]
 #[test]
+#[serial]
 fn a_default_body_file_that_cannot_be_checked_refuses_startup() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     let (dir, _, manifest, receipts, _) = env("unreadable_body", "");
@@ -505,6 +508,7 @@ fn a_default_body_file_that_cannot_be_checked_refuses_startup() {
 }
 
 #[test]
+#[serial]
 fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
     // docs/rcp.md:628-639, 676-685.
     let (dir, prefix, manifest, _, _) = env("body", "");
@@ -582,6 +586,7 @@ fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
 }
 
 #[test]
+#[serial]
 fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom_motion() {
     // docs/rcp.md: The Body (RCP 2, experimental) and URDF and limits.
     let (dir, prefix, manifest, receipts, _) = env("unsafe_body", "");
