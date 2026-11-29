@@ -559,8 +559,8 @@ The recording is not changed.
   frames, which is the check working.
 - **What is rewritten.** The first 8 bytes of each frame, the hash, on a copy
   reserved before the first frame. A type that kept its hash plays as it is.
-  A frame that does not carry its channel's recorded hash is published
-  unchanged and counted as rejected in the summary.
+  A frame that does not carry its channel's recorded hash is not published
+  and is counted as rejected in the summary.
 - **What is refused.** A recorded hash that no definition reproduces, or that
   two definitions of one set reproduce with different current hashes, is not
   guessed. The banner names its topics, and `bag play` publishes their frames

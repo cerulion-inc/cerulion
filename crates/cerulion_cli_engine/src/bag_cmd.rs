@@ -4113,6 +4113,13 @@ struct PlayRoute {
     /// The copy of a frame the hash is rewritten in, reserved before the
     /// first frame at the channel's largest. Empty without `rewrite`.
     scratch: Vec<u8>,
+    /// Frames of a rewritten channel that did not carry the recorded hash.
+    /// They are refused here and never published, so a stray frame that
+    /// already carries the current hash cannot pass for a rewritten one.
+    unrewritten: u64,
+    /// Flood suppression for those frames: a loud first, counted repeats and
+    /// one recovery line.
+    unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
 }
 
 /// Play `path` onto local iceoryx2 SHM, wall-paced.
@@ -4598,8 +4605,9 @@ pub fn bag_play_with_manager(
             match route.rewrite {
                 // A channel recorded with the earlier hash recipe: the hash
                 // is rewritten in a copy that was reserved before the loop.
-                // A frame that does not carry the recorded hash goes on as it
-                // is, so the injector counts it as a schema mismatch.
+                // A frame that does not carry the recorded hash is refused and
+                // counted as rejected: published as it is, a frame that
+                // already carries the current hash would pass.
                 Some((recorded, current)) => {
                     route.scratch.clear();
                     route.scratch.extend_from_slice(frame);
@@ -4609,10 +4617,43 @@ pub fn bag_play_with_manager(
                         current,
                     ) {
                         Ok(()) => {
+                            if let Some(refused) = route.unrewritten_latch.on_success() {
+                                tracing::info!(
+                                    topic = %route.topic,
+                                    suppressed = refused,
+                                    "frames on this topic carry the recorded schema hash again"
+                                );
+                            }
                             let _ = route.injector.reinject_raw(&route.scratch);
                         }
-                        Err(_) => {
-                            let _ = route.injector.reinject_raw(frame);
+                        Err(miss) => {
+                            route.unrewritten += 1;
+                            use cerulion_core::transport::failure_regime_latch::RegimeDecision;
+                            match route.unrewritten_latch.on_failure() {
+                                RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    suppressed,
+                                    "a frame does not carry its channel's recorded schema hash"
+                                ),
+                                RegimeDecision::Loud => tracing::warn!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    "a frame does not carry its channel's recorded schema hash, \
+                                     so it is not published; later ones on this topic are \
+                                     counted only"
+                                ),
+                                RegimeDecision::StillFailing { total, suppressed } => {
+                                    tracing::warn!(
+                                        topic = %route.topic,
+                                        error = %miss,
+                                        total_failures = total,
+                                        suppressed,
+                                        "frames on this topic still do not carry their \
+                                         channel's recorded schema hash and are not published"
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -4634,7 +4675,7 @@ pub fn bag_play_with_manager(
             TopicPlayback {
                 topic: r.topic.clone(),
                 injected: s.frames,
-                rejected: s.schema_mismatch_drops + s.decode_errors,
+                rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
             }
         })
@@ -4969,6 +5010,8 @@ fn open_route(
                 injector,
                 rewrite,
                 scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
+                unrewritten: 0,
+                unrewritten_latch: Default::default(),
             })
         })
         .map_err(|e| e.to_string())

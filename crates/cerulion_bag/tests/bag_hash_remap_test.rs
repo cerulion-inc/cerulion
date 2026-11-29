@@ -295,6 +295,29 @@ fn a_frame_that_does_not_carry_the_recorded_hash_passes_through_and_is_counted()
 }
 
 #[test]
+fn a_run_of_misses_closes_when_a_frame_is_rewritten_and_every_miss_is_counted() {
+    let bad = |seq| frame(0x0BAD_0BAD_0BAD_0BAD, seq);
+    let frames = vec![
+        frame(POSE_STAMPED_R3, 1),
+        bad(2),
+        bad(3),
+        frame(POSE_STAMPED_R3, 4),
+        bad(5),
+    ];
+    let r = BagReader::from_bytes(bag(&[pose_stamped_spec(3, POSE_STAMPED_R3, frames)]));
+    r.install_hash_remap(table()).unwrap();
+    let want = vec![
+        ("/pose".to_string(), remapped(POSE_STAMPED_R4, 1)),
+        ("/pose".to_string(), bad(2)),
+        ("/pose".to_string(), bad(3)),
+        ("/pose".to_string(), remapped(POSE_STAMPED_R4, 4)),
+        ("/pose".to_string(), bad(5)),
+    ];
+    assert_eq!(walked(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 3);
+}
+
+#[test]
 fn a_32_byte_header_recording_with_the_earlier_hash_is_upgraded_and_remapped_in_one_copy() {
     let r = BagReader::from_bytes(downgrade_bag_to_v1(&restamp_bag_with_earlier_hash(
         &current_bag_of_pose_frames(),

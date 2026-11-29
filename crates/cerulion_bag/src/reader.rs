@@ -28,6 +28,7 @@ use std::sync::{Mutex, OnceLock};
 
 use cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE;
 use cerulion_core::trace_ring::{TraceRingRecord, TRACE_RECORD_SIZE};
+use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use cerulion_core::wire::{
     upgrade_v1_frame, upgrade_v1_frame_into, FrameUpgradeError, WireHeader, V1_HEADER_SIZE,
     WIRE_HEADER_VERSION,
@@ -430,8 +431,9 @@ pub struct BagReader {
     /// carry the channel's recorded hash (see
     /// [`BagReader::hash_remap_miss_count`]).
     hash_remap_misses: AtomicU64,
-    /// The topics already warned about a frame the remap could not rewrite.
-    hash_remap_warned: Mutex<std::collections::BTreeSet<String>>,
+    /// One flood latch per topic that had a frame the remap could not
+    /// rewrite: a loud first miss, counted repeats, one recovery line.
+    hash_remap_latches: Mutex<BTreeMap<String, FailureRegimeLatch>>,
 }
 
 /// The most user-frame bytes [`BagReader`] will hold upgraded in memory for a
@@ -588,7 +590,7 @@ impl BagReader {
                 legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
                 hash_remap: OnceLock::new(),
                 hash_remap_misses: AtomicU64::new(0),
-                hash_remap_warned: Mutex::new(Default::default()),
+                hash_remap_latches: Mutex::new(Default::default()),
             });
         }
         // SAFETY: the only sound-usage requirement `memmap2` places on a
@@ -608,7 +610,7 @@ impl BagReader {
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
-            hash_remap_warned: Mutex::new(Default::default()),
+            hash_remap_latches: Mutex::new(Default::default()),
         })
     }
 
@@ -634,7 +636,7 @@ impl BagReader {
             legacy_cap: AtomicUsize::new(LEGACY_UPGRADE_CAP_BYTES),
             hash_remap: OnceLock::new(),
             hash_remap_misses: AtomicU64::new(0),
-            hash_remap_warned: Mutex::new(Default::default()),
+            hash_remap_latches: Mutex::new(Default::default()),
         }
     }
 
@@ -963,8 +965,9 @@ impl BagReader {
         if let Some((recorded, current)) =
             remap_of(self.hash_remap.get(), &m.channel.topic, descriptor.as_ref())
         {
-            if let Err(miss) = remap_frame_schema_hash(&mut data, recorded, current) {
-                self.note_hash_remap_miss(&m.channel.topic, &miss);
+            match remap_frame_schema_hash(&mut data, recorded, current) {
+                Ok(()) => self.note_hash_remap_hit(&m.channel.topic),
+                Err(miss) => self.note_hash_remap_miss(&m.channel.topic, &miss),
             }
         }
         Ok(BagMessage {
@@ -1093,10 +1096,9 @@ impl BagReader {
                     continue;
                 };
                 if let Some(&(recorded, current)) = built.remaps.get(&channel_id) {
-                    if let Err(miss) =
-                        remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current)
-                    {
-                        self.note_hash_remap_miss(walk.topic(channel_id), &miss);
+                    match remap_frame_schema_hash(&mut built.arena[at..at + n], recorded, current) {
+                        Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                        Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
                     }
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
@@ -1139,8 +1141,8 @@ impl BagReader {
     /// How many frames of a remapped channel were served UNCHANGED because
     /// they did not carry the hash their channel recorded (or were shorter
     /// than the hash). Counted once per accessor that serves one: each message
-    /// stream, and the reader's one copy. The first on each topic logs a
-    /// warning.
+    /// stream, and the reader's one copy. The first of a run of them on a topic
+    /// logs a warning, and the run's end is reported once.
     pub fn hash_remap_miss_count(&self) -> u64 {
         self.hash_remap_misses.load(Ordering::Relaxed)
     }
@@ -1148,17 +1150,55 @@ impl BagReader {
     // hot-path-alloc-ok-fn: recording read path, cold, once per unmatched frame.
     fn note_hash_remap_miss(&self, topic: &str, miss: &HashRemapMiss) {
         self.hash_remap_misses.fetch_add(1, Ordering::Relaxed);
-        let first = self
-            .hash_remap_warned
+        let decision = self
+            .hash_remap_latches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(topic.to_string());
-        if first {
-            tracing::warn!(
+            .entry(topic.to_string())
+            .or_default()
+            .on_failure();
+        match decision {
+            RegimeDecision::Loud => tracing::warn!(
                 topic = %topic,
                 error = %miss,
                 "a frame does not carry the schema hash its channel recorded, so it is served \
                  as recorded; later ones on this topic are counted only"
+            ),
+            RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                topic = %topic,
+                error = %miss,
+                total_failures = total,
+                suppressed,
+                "frames on this topic still do not carry the schema hash their channel \
+                 recorded, so they are served as recorded"
+            ),
+            RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                topic = %topic,
+                error = %miss,
+                suppressed,
+                "a frame does not carry the schema hash its channel recorded"
+            ),
+        }
+    }
+
+    /// A frame of a remapped channel was rewritten: close the topic's regime,
+    /// and say so once when it had hidden repeats. Costs one atomic load until
+    /// a miss has happened.
+    fn note_hash_remap_hit(&self, topic: &str) {
+        if self.hash_remap_misses.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let recovered = self
+            .hash_remap_latches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(topic)
+            .and_then(FailureRegimeLatch::on_success);
+        if let Some(suppressed) = recovered {
+            tracing::info!(
+                topic = %topic,
+                suppressed,
+                "frames on this topic carry the schema hash their channel recorded again"
             );
         }
     }

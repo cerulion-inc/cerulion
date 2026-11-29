@@ -329,6 +329,44 @@ fn a_frame_that_does_not_carry_the_recorded_hash_is_rejected_not_rewritten() {
     assert_eq!(summary.topics[0].rejected, 1, "the stray frame is rejected");
 }
 
+/// A frame in an earlier-recipe channel that already carries the CURRENT hash
+/// would pass the subscriber's check if it were published as it is, so the
+/// player refuses it and counts it as rejected.
+#[test]
+fn a_frame_that_already_carries_the_current_hash_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = format!("/earlier/stray_current/{}", unique());
+    let current = current_bag(
+        dir.path(),
+        &topic,
+        "geometry_msgs/PoseStamped",
+        POSE_STAMPED_CURRENT,
+    );
+    let hashes = BTreeMap::from([(topic.clone(), POSE_STAMPED_EARLIER)]);
+    let edited = restamp_bag_with_earlier_hash_editing(
+        &std::fs::read(&current).unwrap(),
+        &hashes,
+        |_, f| {
+            if WireHeader::read_from_buf(f).map(|h| h.sequence) == Some(8) {
+                f[..8].copy_from_slice(&POSE_STAMPED_CURRENT.to_le_bytes());
+            }
+        },
+    );
+    let bag2 = dir.path().join("stray_current.mcap");
+    std::fs::write(&bag2, edited).unwrap();
+
+    let mgr = manager("stray_current");
+    let sub = mgr.create_subscriber(&topic).expect("subscriber");
+    let (summary, _banner) = play_once(&mgr, &bag2);
+    assert_eq!(summary.topics[0].injected, 2, "the two good frames play");
+    assert_eq!(summary.topics[0].rejected, 1, "the stray frame is rejected");
+    let seqs: Vec<u32> = drain(&sub)
+        .iter()
+        .map(|f| WireHeader::read_from_buf(f).unwrap().sequence)
+        .collect();
+    assert!(!seqs.contains(&8), "the stray frame reached the subscriber");
+}
+
 /// Two plays of one earlier-recipe recording publish byte-identical frames.
 #[test]
 fn two_plays_of_an_earlier_recipe_recording_are_identical() {
