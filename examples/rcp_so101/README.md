@@ -226,10 +226,12 @@ passes:
   spice-jar sequence at 0.5 rad/s, and reads `/world/truth` via
   `cerulion topic echo /world/truth --local` to check that the jar rose more
   than 3 cm, moved more than 5 cm horizontally, and rests upright (local +Z
-  within 15 deg of world +Z).
+  within 15 deg of world +Z) at tabletop height and still over fresh
+  post-retreat frames.
 - **Mid-motion e-stop:** sends `estop` during a move, requires `preempted`, and
   checks via `state` that every joint slows below 0.01 rad/s within 500 ms of
   simulation time, reporting stop duration and largest drift.
 - **Receipts and replay:** closes cleanly, verifies the receipt chain with
   `cerulion-rcpd --verify-receipts`, and replays the recording with
-  `cerulion bag play <bag> --resim all --verify`.
+  `cerulion bag play <bag> --resim all --verify --report`, confirming that all
+  three driver output topics were compared and matched byte for byte.

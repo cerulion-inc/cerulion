@@ -4,7 +4,8 @@ Run from the workspace root:
     python3 -B -I -m unittest discover -s tools -v
 """
 
-import asyncio, base64, hashlib, io, json, math, os, struct, sys, unittest
+import asyncio, base64, hashlib, io, json, math, os, struct, sys, tempfile, unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -107,24 +108,50 @@ class QuaternionAndJarTests(unittest.TestCase):
             with self.subTest(quat=bad), self.assertRaisesRegex(ValueError, pat):
                 pp.quaternion_up_z(bad)
 
-    def test_jar_motion_happy_boundary_tipped_and_error_arms(self):
+    def test_jar_motion_happy_placement_stillness_and_error_arms(self):
         h = math.sqrt(0.5)
-        ok = pp.check_jar_motion([_truth(0, (0.22, -0.002, 0.0)), _truth(100, (0.22, -0.002, 0.065)), _truth(200, (0.28, 0.078, 0.0), (h, 0, 0, h))])
+        yaw90 = (h, 0.0, 0.0, h)
+        rot5 = (math.cos(math.radians(2.5)), 0.0, 0.0, math.sin(math.radians(2.5)))
+        motion = [_truth(0, (0.22, -0.002, 0.0)), _truth(100_000_000, (0.22, -0.002, 0.065))]
+        rest_ok = [
+            _truth(200_000_000, (0.28, 0.078, 0.0), yaw90),
+            _truth(300_000_000, (0.28, 0.078, 0.0005), yaw90),
+            _truth(400_000_000, (0.28, 0.078, 0.0), yaw90),
+        ]
+        ok = pp.check_jar_motion(motion, rest_ok)
         self.assertTrue(ok["passed"])
         self.assertAlmostEqual(ok["jar_rise_m"], 0.065, places=6)
         self.assertAlmostEqual(ok["jar_xy_shift_m"], 0.1, places=6)
         self.assertAlmostEqual(ok["jar_tilt_deg"], 0.0, places=6)
-        edge = pp.check_jar_motion([_truth(0, (0, 0, 0)), _truth(100, (0, 0, 0.03)), _truth(200, (0.03, 0.04, 0))])
-        self.assertEqual((edge["passed"], edge["failed"]), (False, ["jar_rise", "jar_xy_shift"]))
-        tipped = pp.check_jar_motion([_truth(0, (0, 0, 0)), _truth(100, (0, 0, 0.06)), _truth(200, (0.08, 0, 0), (h, h, 0, 0))])
-        self.assertEqual((tipped["passed"], tipped["failed"]), (False, ["jar_upright"]))
-        for name, bad, pat in (
-            ("empty", [], "at least one"),
-            ("missing_jar", [{"sim_time_ns": 0, "objects": {}}], "invalid or missing"),
-            ("regressing_ts", [_truth(200, (0, 0, 0)), _truth(100, (0, 0, 0))], "invalid or missing"),
+        self.assertEqual((ok["jar_rest_samples"], ok["jar_rest_span_ms"]), (3, 200.0))
+        self.assertLessEqual(ok["jar_table_z_err_m"], pp.MAX_TABLE_Z_ERROR_M)
+        self.assertLessEqual(ok["jar_rest_pos_drift_m"], pp.MAX_REST_POS_DRIFT_M)
+        self.assertLessEqual(ok["jar_rest_rot_drift_deg"], pp.MAX_REST_ROT_DRIFT_DEG)
+
+        for name, m_in, r_in, want_failed in (
+            ("rise_and_xy_boundary", [_truth(0, (0, 0, 0)), _truth(100_000_000, (0, 0, 0.03))],
+             [_truth(200_000_000, (0.03, 0.04, 0)), _truth(400_000_000, (0.03, 0.04, 0))], ["jar_rise", "jar_xy_shift"]),
+            ("tipped", [_truth(0, (0, 0, 0)), _truth(100_000_000, (0, 0, 0.06))],
+             [_truth(200_000_000, (0.08, 0, 0), (h, h, 0, 0)), _truth(400_000_000, (0.08, 0, 0), (h, h, 0, 0))], ["jar_upright"]),
+            ("missing_post_retreat", [*motion, _truth(200_000_000, (0.28, 0.078, 0.0))], [], ["jar_rest_window"]),
+            ("short_rest_window", motion, [_truth(200_000_000, (0.28, 0.078, 0.0)), _truth(300_000_000, (0.28, 0.078, 0.0))], ["jar_rest_window"]),
+            ("stale_rest_ts", motion, [_truth(100_000_000, (0.28, 0.078, 0.0)), _truth(350_000_000, (0.28, 0.078, 0.0))], ["jar_rest_window"]),
+            ("elevated_not_on_table", motion, [_truth(200_000_000, (0.28, 0.078, 0.06)), _truth(400_000_000, (0.28, 0.078, 0.06))], ["jar_on_table"]),
+            ("sliding_not_still", motion, [_truth(200_000_000, (0.28, 0.078, 0.0)), _truth(400_000_000, (0.29, 0.078, 0.0))], ["jar_still"]),
+            ("rotating_not_still", motion, [_truth(200_000_000, (0.28, 0.078, 0.0)), _truth(400_000_000, (0.28, 0.078, 0.0), rot5)], ["jar_still"]),
+        ):
+            with self.subTest(case=name):
+                res = pp.check_jar_motion(m_in, r_in)
+                self.assertEqual((res["passed"], res["failed"]), (False, want_failed))
+
+        for name, m_in, r_in, pat in (
+            ("empty", [], [], "at least one"),
+            ("missing_jar", [{"sim_time_ns": 0, "objects": {}}], [], "invalid or missing"),
+            ("regressing_ts", [_truth(200, (0, 0, 0)), _truth(100, (0, 0, 0))], [], "invalid or missing"),
+            ("regressing_post_retreat", motion, [_truth(50_000_000, (0.28, 0.078, 0.0))], "invalid or missing"),
         ):
             with self.subTest(case=name), self.assertRaisesRegex(ValueError, pat):
-                pp.check_jar_motion(bad)
+                pp.check_jar_motion(m_in, r_in)
 
 class EstopMeasurementTests(unittest.TestCase):
     def test_exact_stop_negative_drift_fallback_and_boundary(self):
@@ -272,13 +299,11 @@ class BodyAndLookValidationTests(unittest.TestCase):
                 pp.verify_look_response(bad, "front")
 
     def test_extract_bag_and_resolve_receipts_paths(self):
-        ws = Path("/ws/rcp_so101")
-        lines = ["INFO cerulion_rcpd: receipts=.cerulion/rcp/receipts.jsonl calls=/so101/rcp/command tools journaled",
-                 "recording written to recordings/old.mcap", "\x1b[32mrecording written to recordings/sim_20261129T000000Z.mcap\x1b[0m"]
+        ws = Path("/tmp/Robot Demo/rcp_so101")
+        lines = ["recording written to recordings/old.mcap", "\x1b[32mrecording written to recordings/sim_20261129T000000Z.mcap\x1b[0m"]
         self.assertEqual(pp.extract_bag_path(lines, ws), ws / "recordings/sim_20261129T000000Z.mcap")
         self.assertEqual(pp.extract_bag_path(["recording written to /abs/run.mcap"], ws), Path("/abs/run.mcap"))
-        self.assertEqual(pp.resolve_receipts_path(ws, lines), ws / ".cerulion/rcp/receipts.jsonl")
-        self.assertEqual(pp.resolve_receipts_path(ws, []), ws / ".cerulion/rcp/receipts.jsonl")
+        self.assertEqual(pp.resolve_receipts_path(ws), Path("/tmp/Robot Demo/rcp_so101/.cerulion/rcp/receipts.jsonl"))
         with self.assertRaisesRegex(ValueError, "recording written to"):
             pp.extract_bag_path(["no bag line"], ws)
 
@@ -350,19 +375,115 @@ class SummaryAssemblyTests(unittest.TestCase):
                 pp.check_rcp_number({"capabilities": {"experimental": {"cerulion.rcp": {"number": bad}}}})
         base = {"passed": False, "failed_checks": [], "rcp_number": 2, "pick_and_place": {"passed": True, "failed": []},
                 "estop": {"passed": True, "failed": [], "move_outcome": "preempted"},
-                "launcher_exit_code": 0, "receipts": {"exit_code": 0}, "resim": {"exit_code": 0}}
+                "launcher_exit_code": 0, "receipts": {"exit_code": 0}, "resim": {"exit_code": 0, "passed": True}}
         code, summary = pp.assemble_summary(base)
         self.assertEqual((code, summary["passed"], summary["failed_checks"]), (0, True, []))
         fc, fs = pp.assemble_summary({
             **base, "pick_and_place": {"passed": False, "failed": ["jar_rise"]},
             "estop": {"passed": False, "failed": ["estop_stop_time"], "move_outcome": "completed"},
-            "launcher_exit_code": 1, "receipts": {"exit_code": 2}, "resim": {"exit_code": 3},
+            "launcher_exit_code": 1, "receipts": {"exit_code": 2}, "resim": {"exit_code": 0, "passed": False},
         })
         self.assertEqual((fc, fs["passed"], fs["failed_checks"]), (1, False, ["jar_rise", "estop_stop_time", "estop_preempted", "launcher_exit_code", "verify_receipts", "resim_verify"]))
         ec, es = pp.fail_summary({"passed": False, "failed_checks": []}, "shutdown", RuntimeError("bad"), ["info ok", "Error: boom"])
         self.assertEqual((ec, es["passed"], es["failed_checks"], es["error"]), (1, False, ["shutdown"], "shutdown: bad (Error: boom)"))
         _, es2 = pp.fail_summary({"passed": False, "failed_checks": ["startup"]}, "startup", RuntimeError("x"), ["info only"])
         self.assertEqual((es2["failed_checks"], es2["error"]), (["startup"], "startup: x"))
+
+    def test_verify_resim_report_coverage_arms(self):
+        good = {
+            "passed": True, "node_failures": [], "ticks_replayed": 500, "topics_checked": 3, "topics_passed": 3,
+            "violations": [], "trace_divergence": None,
+            "driver_inputs": {"input_topics": ["/so101/world/joint_state"]},
+            "record_health": {"status": "present", "topics": {t: {"frames_recorded": 10} for t in pp.EXPECTED_RESIM_TOPICS}},
+        }
+        ok = pp.verify_resim_report(good)
+        self.assertEqual((ok["passed"], ok["failed"], ok["missing_topics"]), (True, [], []))
+        self.assertEqual(tuple(ok["verified_topics"]), pp.EXPECTED_RESIM_TOPICS)
+
+        zero = {**good, "topics_checked": 0, "topics_passed": 0, "record_health": {"status": "present", "topics": {}}}
+        z_res = pp.verify_resim_report(zero)
+        self.assertEqual((z_res["passed"], z_res["failed"]), (False, ["resim_topics_count", "resim_missing_topics"]))
+
+        miss_topics = {t: {"frames_recorded": 10} for t in pp.EXPECTED_RESIM_TOPICS[1:]}
+        for name, doc, want_failed, want_missing in (
+            ("missing_topic", {**good, "topics_checked": 2, "topics_passed": 2, "record_health": {"status": "present", "topics": miss_topics}},
+             ["resim_topics_count", "resim_missing_topics"], ["/so101/rcp/outcome"]),
+            ("zero_recorded_frames", {**good, "record_health": {"status": "present", "topics": {**good["record_health"]["topics"], "/so101/rcp/outcome": {"frames_recorded": 0}}}},
+             ["resim_missing_topics"], ["/so101/rcp/outcome"]),
+            ("excluded_as_driver_input", {**good, "driver_inputs": {"input_topics": ["/so101/rcp/outcome"]}},
+             ["resim_missing_topics"], ["/so101/rcp/outcome"]),
+            ("declined_comparison", {**good, "topics_passed": 2, "declined_frame_comparisons": [{"topic": "/so101/rcp/outcome"}]},
+             ["resim_passed", "resim_topics_count"], []),
+            ("zero_ticks", {**good, "ticks_replayed": 0}, ["resim_ticks"], []),
+        ):
+            with self.subTest(case=name):
+                res = pp.verify_resim_report(doc)
+                self.assertEqual((res["passed"], res["failed"], res["missing_topics"]), (False, want_failed, want_missing))
+        with self.assertRaisesRegex(ValueError, "malformed resim report"):
+            pp.verify_resim_report("bad")
+
+class BinaryResolutionAndStartupTests(unittest.TestCase):
+    def test_resolve_binaries_order_and_launcher_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for sub in ("cli_arg", "cli_env", "cli_path", "rcpd_arg", "rcpd_env", "rcpd_path", "solo_cli"):
+                (root / sub).mkdir()
+            def mk(rel):
+                p = root / rel
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+                return p
+            cli_a, sib_a = mk("cli_arg/cerulion"), mk("cli_arg/cerulion-rcpd")
+            cli_e, sib_e = mk("cli_env/cerulion"), mk("cli_env/cerulion-rcpd")
+            cli_p, cli_solo = mk("cli_path/cerulion"), mk("solo_cli/cerulion")
+            rcpd_a, rcpd_e, rcpd_p = mk("rcpd_arg/cerulion-rcpd"), mk("rcpd_env/cerulion-rcpd"), mk("rcpd_path/cerulion-rcpd")
+            which_both = lambda n: str({"cerulion": cli_p, "cerulion-rcpd": rcpd_p}.get(n) or "") or None
+
+            c, r, pass_env = pp.resolve_binaries(str(cli_a), str(rcpd_a), {"CERULION_BIN": str(cli_e), "CERULION_RCPD_BIN": str(rcpd_e)}, which_both)
+            self.assertEqual((c, r, pass_env), (cli_a, rcpd_a, True))
+            self.assertEqual(pp.build_launcher_env({}, r, pass_env), {"CERULION_RCP": "2", "CERULION_RCPD_BIN": str(rcpd_a)})
+
+            c, r, pass_env = pp.resolve_binaries(None, None, {"CERULION_BIN": str(cli_e), "CERULION_RCPD_BIN": str(rcpd_e)}, which_both)
+            self.assertEqual((c, r, pass_env), (cli_e, rcpd_e, False))
+
+            c, r, pass_env = pp.resolve_binaries(str(cli_a), None, {}, which_both)
+            self.assertEqual((c, r, pass_env), (cli_a, sib_a, False))
+            self.assertNotIn("CERULION_RCPD_BIN", pp.build_launcher_env({}, r, pass_env))
+
+            c, r, pass_env = pp.resolve_binaries(str(cli_solo), None, {}, which_both)
+            self.assertEqual((c, r, pass_env), (cli_solo, rcpd_p, True))
+            self.assertEqual(pp.build_launcher_env({}, r, pass_env)["CERULION_RCPD_BIN"], str(rcpd_p))
+            self.assertTrue(Path(pp.build_launcher_env({}, r, pass_env)["CERULION_RCPD_BIN"]).is_absolute())
+
+            with self.assertRaisesRegex(FileNotFoundError, "cerulion-rcpd"):
+                pp.resolve_binaries(str(cli_a), str(root / "missing-rcpd"), {}, which_both)
+            with self.assertRaisesRegex(FileNotFoundError, "cerulion-rcpd"):
+                pp.resolve_binaries(str(cli_solo), None, {}, lambda _: None)
+            with self.assertRaisesRegex(FileNotFoundError, "cerulion"):
+                pp.resolve_binaries(None, None, {}, lambda _: None)
+
+    def test_startup_failures_emit_json_summary_and_exit_1(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cli, rcpd = root / "cerulion", root / "cerulion-rcpd"
+            cli.write_text("#!/bin/sh\n", encoding="utf-8")
+            rcpd.write_text("#!/bin/sh\n", encoding="utf-8")
+            blocker = root / "not-a-dir"
+            blocker.write_text("file", encoding="utf-8")
+            for name, argv, err_pat in (
+                ("missing_cerulion", ["--cerulion", str(root / "missing-cli"), "--out-dir", str(root / "o1")], "cerulion"),
+                ("missing_rcpd", ["--cerulion", str(cli), "--rcpd", str(root / "missing-rcpd"), "--out-dir", str(root / "o2")], "cerulion-rcpd"),
+                ("unwritable_out_dir", ["--cerulion", str(cli), "--rcpd", str(rcpd), "--out-dir", str(blocker)], "startup:"),
+            ):
+                with self.subTest(case=name):
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        code = pp.main(argv)
+                    lines = out_buf.getvalue().splitlines()
+                    self.assertEqual((code, len(lines)), (1, 1))
+                    doc = json.loads(lines[0])
+                    self.assertEqual((doc["passed"], doc["failed_checks"]), (False, ["startup"]))
+                    self.assertRegex(doc["error"], err_pat)
+                    self.assertNotIn("Traceback", out_buf.getvalue() + err_buf.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

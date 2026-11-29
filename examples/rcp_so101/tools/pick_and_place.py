@@ -6,19 +6,21 @@ from __future__ import annotations
 import argparse, asyncio, base64, hashlib, json, math, os, re, shutil, signal, struct, subprocess, sys, time
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+EXPECTED_RESIM_TOPICS = ("/so101/rcp/outcome", "/so101/rcp/observation", "/so101/world/joint_target")
 # Both the URDF and MJCF cap wrist_flex at 1.65806 rad (95 deg to 5 decimals).
 WRIST_UPPER_RAD, PICK_SPEED_RAD_S = 1.65806, 0.5
 MIN_JAR_RISE_M, MIN_JAR_XY_SHIFT_M, MAX_JAR_TILT_DEG = 0.03, 0.05, 15.0
+MAX_TABLE_Z_ERROR_M, MAX_REST_POS_DRIFT_M, MAX_REST_ROT_DRIFT_DEG = 0.005, 0.002, 2.0
+POST_RETREAT_WINDOW_NS = 200_000_000
 STOP_SPEED_THRESHOLD_RAD_S, MAX_STOP_TIME_MS = 0.01, 500.0
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 HOME_POSE = (0.0, -0.6, 0.0, 1.6, 1.5844, 1.0)
 ESTOP_MOVE_POSE = (-0.6, -0.6, 0.0, 1.6, 1.5844, 1.0)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _BAG_LINE_RE = re.compile(r"^recording written to\s+(.+?)\s*$")
-_RECEIPTS_LOG_RE = re.compile(r"\breceipts=(\S+)")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def _is_finite(v: Any) -> bool:
@@ -91,27 +93,61 @@ def quaternion_up_z(quat: Sequence[float]) -> tuple[float, float]:
     up_z = max(-1.0, min(1.0, (w * w + z * z - x * x - y * y) / norm_sq))
     return up_z, math.degrees(math.acos(up_z))
 
-def check_jar_motion(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Check spice_jar lift (>3 cm), horizontal shift (>5 cm) and upright rest (<=15 deg)."""
+def quaternion_angle_deg(q1: Sequence[float], q2: Sequence[float]) -> float:
+    """Return shortest rotation angle in degrees between two `[w, x, y, z]` quaternions."""
+    for q in (q1, q2):
+        if len(q) != 4 or not all(_is_finite(v) for v in q):
+            raise ValueError(f"quaternion needs 4 finite numbers, got {q!r}")
+    a, b = [float(v) for v in q1], [float(v) for v in q2]
+    na, nb = math.sqrt(sum(v * v for v in a)), math.sqrt(sum(v * v for v in b))
+    if not (math.isfinite(na) and na > 0.0 and math.isfinite(nb) and nb > 0.0):
+        raise ValueError("quaternion norm must be positive")
+    dot = min(1.0, abs(sum(x * y for x, y in zip(a, b, strict=True)) / (na * nb)))
+    return math.degrees(2.0 * math.acos(dot))
+
+def check_jar_motion(samples: Sequence[dict[str, Any]], post_retreat: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Check spice_jar lift (>3 cm), shift (>5 cm), upright rest (<=15 deg), tabletop height and stillness."""
     if not samples:
         raise ValueError("at least one truth sample is required")
-    prev_ts, poses = -1, []
-    for sample in samples:
+    prev_ts, items = -1, []
+    for sample in (*samples, *post_retreat):
         ts, objs = sample.get("sim_time_ns"), sample.get("objects")
         if not _is_uint(ts) or ts < prev_ts or not isinstance(objs, dict) or "spice_jar" not in objs:
             raise ValueError(f"invalid or missing 'spice_jar' sample at {ts!r}")
         prev_ts = ts
-        poses.append(objs["spice_jar"])
-    s_pos, f_pos, f_quat = poses[0]["pos"], poses[-1]["pos"], poses[-1]["quat"]
-    peak_z = max(p["pos"][2] for p in poses)
+        items.append((ts, objs["spice_jar"]))
+    motion, rest = items[:len(samples)], items[len(samples):]
+    all_poses, rest_poses = [p for _, p in items], [p for _, p in rest]
+    s_pos, f_pos, f_quat = motion[0][1]["pos"], all_poses[-1]["pos"], all_poses[-1]["quat"]
+    peak_z = max(p["pos"][2] for p in all_poses)
     rise_m, xy_m = peak_z - s_pos[2], math.hypot(f_pos[0] - s_pos[0], f_pos[1] - s_pos[1])
     up_z, tilt_deg = quaternion_up_z(f_quat)
-    failed = [n for n, ok in (("jar_rise", rise_m > MIN_JAR_RISE_M), ("jar_xy_shift", xy_m > MIN_JAR_XY_SHIFT_M), ("jar_upright", tilt_deg <= MAX_JAR_TILT_DEG)) if not ok]
+    rest_span_ns = (rest[-1][0] - rest[0][0]) if len(rest) >= 2 else 0
+    rest_window_ok = len(rest) >= 2 and rest[0][0] > motion[-1][0] and rest_span_ns >= POST_RETREAT_WINDOW_NS
+    z_err_m = max(abs(p["pos"][2] - s_pos[2]) for p in rest_poses) if rest_poses else None
+    pos_drift_m = max(math.dist(p["pos"], rest_poses[0]["pos"]) for p in rest_poses[1:]) if len(rest_poses) >= 2 else None
+    rot_drift_deg = max(quaternion_angle_deg(p["quat"], rest_poses[0]["quat"]) for p in rest_poses[1:]) if len(rest_poses) >= 2 else None
+    checks = [
+        ("jar_rise", rise_m > MIN_JAR_RISE_M),
+        ("jar_xy_shift", xy_m > MIN_JAR_XY_SHIFT_M),
+        ("jar_upright", tilt_deg <= MAX_JAR_TILT_DEG),
+        ("jar_rest_window", rest_window_ok),
+    ]
+    if rest_poses:
+        checks.append(("jar_on_table", z_err_m is not None and z_err_m <= MAX_TABLE_Z_ERROR_M))
+    if rest_window_ok:
+        checks.append(("jar_still", pos_drift_m is not None and rot_drift_deg is not None and pos_drift_m <= MAX_REST_POS_DRIFT_M and rot_drift_deg <= MAX_REST_ROT_DRIFT_DEG))
+    failed = [n for n, ok in checks if not ok]
     return {
-        "samples": len(samples), "jar_start_pos": [round(v, 6) for v in s_pos], "jar_peak_z_m": round(peak_z, 6),
+        "samples": len(items), "jar_start_pos": [round(v, 6) for v in s_pos], "jar_peak_z_m": round(peak_z, 6),
         "jar_rise_m": round(rise_m, 6), "jar_final_pos": [round(v, 6) for v in f_pos], "jar_final_quat": [round(v, 6) for v in f_quat],
         "jar_xy_shift_m": round(xy_m, 6), "jar_up_z": round(up_z, 6), "jar_tilt_deg": round(tilt_deg, 3),
-        "jar_upright": tilt_deg <= MAX_JAR_TILT_DEG, "passed": not failed, "failed": failed,
+        "jar_upright": tilt_deg <= MAX_JAR_TILT_DEG, "jar_rest_samples": len(rest),
+        "jar_rest_span_ms": round(rest_span_ns / 1e6, 3),
+        "jar_table_z_err_m": None if z_err_m is None else round(z_err_m, 6),
+        "jar_rest_pos_drift_m": None if pos_drift_m is None else round(pos_drift_m, 6),
+        "jar_rest_rot_drift_deg": None if rot_drift_deg is None else round(rot_drift_deg, 3),
+        "passed": not failed, "failed": failed,
     }
 
 def _parse_obs(obs: dict[str, Any]) -> tuple[int, int, bool, int, dict[str, tuple[float, float]]]:
@@ -229,13 +265,8 @@ def extract_bag_path(stderr_lines: Sequence[str], workspace: Path) -> Path:
     p = Path(found[-1])
     return p if p.is_absolute() else (workspace / p)
 
-def resolve_receipts_path(workspace: Path, stderr_lines: Sequence[str] = ()) -> Path:
-    """Resolve the receipt log path from rcpd's startup log or the default path."""
-    for line in stderr_lines:
-        clean = _ANSI_RE.sub("", line)
-        if "tools journaled" in clean and (m := _RECEIPTS_LOG_RE.search(clean)):
-            p = Path(m.group(1).strip('"'))
-            return p if p.is_absolute() else (workspace / p)
+def resolve_receipts_path(workspace: Path) -> Path:
+    """Return the manifest-relative default receipt log path under `workspace`."""
     return workspace / ".cerulion/rcp/receipts.jsonl"
 
 def _ps_table() -> dict[int, tuple[int, str]]:
@@ -295,15 +326,45 @@ def check_rcp_number(init: dict[str, Any]) -> int:
     _ensure(rcp_num == 2 and not isinstance(rcp_num, bool), f"expected cerulion.rcp number 2, got {rcp_num!r}")
     return rcp_num
 
+def verify_resim_report(report: dict[str, Any], expected_topics: Sequence[str] = EXPECTED_RESIM_TOPICS) -> dict[str, Any]:
+    """Verify `--resim all --verify --report` JSON proved all expected driver outputs matched byte-for-byte."""
+    if not isinstance(report, dict):
+        raise ValueError("malformed resim report")
+    passed, ticks = report.get("passed"), report.get("ticks_replayed")
+    checked, topics_passed = report.get("topics_checked"), report.get("topics_passed")
+    violations, declined = report.get("violations"), report.get("declined_frame_comparisons", [])
+    driver_inputs = report.get("driver_inputs") if isinstance(report.get("driver_inputs"), dict) else {}
+    excluded = set(driver_inputs.get("input_topics", [])) | set(report.get("unmodelled_topics", []))
+    health = report.get("record_health") if isinstance(report.get("record_health"), dict) else {}
+    recorded = health.get("topics") if health.get("status") == "present" and isinstance(health.get("topics"), dict) else {}
+    compared = [
+        t for t in expected_topics
+        if t not in excluded and isinstance(recorded.get(t), dict) and _is_uint(recorded[t].get("frames_recorded")) and recorded[t]["frames_recorded"] > 0
+    ]
+    missing = [t for t in expected_topics if t not in compared]
+    failed = [
+        n for n, ok in (
+            ("resim_passed", passed is True and violations == [] and not declined and not report.get("node_failures") and report.get("trace_divergence") is None),
+            ("resim_ticks", _is_uint(ticks) and ticks > 0),
+            ("resim_topics_count", _is_uint(checked) and _is_uint(topics_passed) and checked >= len(expected_topics) and topics_passed == checked),
+            ("resim_missing_topics", not missing),
+        ) if not ok
+    ]
+    return {
+        "ticks_replayed": ticks, "topics_checked": checked, "topics_passed": topics_passed,
+        "verified_topics": compared, "missing_topics": missing, "passed": not failed, "failed": failed,
+    }
+
 def assemble_summary(fields: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Compute failed_checks, passed flag, and process exit code from run fields."""
     pick, stop = fields["pick_and_place"], fields["estop"]
+    resim = fields.get("resim") or {}
     failed = list(pick["failed"]) + list(stop["failed"])
     for flag, ok in (
         ("estop_preempted", stop.get("move_outcome") == "preempted"),
         ("launcher_exit_code", fields.get("launcher_exit_code") == 0),
         ("verify_receipts", (fields.get("receipts") or {}).get("exit_code") == 0),
-        ("resim_verify", (fields.get("resim") or {}).get("exit_code") == 0),
+        ("resim_verify", resim.get("exit_code") == 0 and resim.get("passed") is True),
     ):
         if not ok:
             failed.append(flag)
@@ -375,17 +436,34 @@ class McpClient:
             await asyncio.sleep(0.05)
         raise TimeoutError(f"{name} timed out after {timeout:.1f}s (last={last})")
 
-def _resolve_binaries(cerulion_arg: str | None, rcpd_arg: str | None) -> tuple[Path, Path]:
-    raw_cli = cerulion_arg or os.environ.get("CERULION_BIN") or shutil.which("cerulion")
+def resolve_binaries(
+    cerulion_arg: str | None, rcpd_arg: str | None,
+    environ: Mapping[str, str] | None = None, which: Any = shutil.which,
+) -> tuple[Path, Path, bool]:
+    """Resolve (cerulion, cerulion-rcpd, pass_rcpd_env) in CLI -> env -> sibling -> PATH order."""
+    env = os.environ if environ is None else environ
+    raw_cli = cerulion_arg or env.get("CERULION_BIN") or which("cerulion")
     if not raw_cli or not (cli := Path(raw_cli).resolve()).is_file():
         raise FileNotFoundError("`cerulion` not found; pass --cerulion or add it to PATH")
-    raw_rcpd = rcpd_arg or os.environ.get("CERULION_RCPD_BIN")
-    rcpd = Path(raw_rcpd).resolve() if raw_rcpd else (cli.parent / "cerulion-rcpd")
-    if not rcpd.is_file() and not raw_rcpd and (found := shutil.which("cerulion-rcpd")):
-        rcpd = Path(found).resolve()
+    raw_rcpd = rcpd_arg or env.get("CERULION_RCPD_BIN")
+    if raw_rcpd:
+        rcpd = Path(raw_rcpd).resolve()
+        pass_env = bool(rcpd_arg) or not Path(raw_rcpd).is_absolute()
+    else:
+        sibling = cli.parent / "cerulion-rcpd"
+        if sibling.is_file():
+            rcpd, pass_env = sibling, False
+        elif found := which("cerulion-rcpd"):
+            rcpd, pass_env = Path(found).resolve(), True
+        else:
+            rcpd, pass_env = sibling, False
     if not rcpd.is_file():
         raise FileNotFoundError(f"cerulion-rcpd binary not found: {rcpd}")
-    return cli, rcpd
+    return cli, rcpd, pass_env
+
+def build_launcher_env(base_env: Mapping[str, str], rcpd: Path, pass_rcpd_env: bool) -> dict[str, str]:
+    """Build the launcher env, passing an absolute CERULION_RCPD_BIN when rcpd is not a sibling."""
+    return {**base_env, "CERULION_RCP": "2", **({"CERULION_RCPD_BIN": str(rcpd)} if pass_rcpd_env else {})}
 
 async def _start_truth_echo(cli: Path, workspace: Path, env: dict[str, str], samples: list[dict[str, Any]], errors: list[str], err_log: Any, timeout: float):
     deadline = time.monotonic() + timeout
@@ -443,18 +521,19 @@ async def _poll_state(mcp: McpClient, obs: list[dict[str, Any]], stop_cond: Any,
     return False
 
 async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    workspace, cli, rcpd = args.workspace.resolve(), *_resolve_binaries(args.cerulion, args.rcpd)
-    out_dir = args.out_dir.resolve() if args.out_dir else (workspace / ".cerulion/rcp/e2e")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "CERULION_RCP": "2", **({"CERULION_RCPD_BIN": str(rcpd)} if args.rcpd else {})}
     summary: dict[str, Any] = {"passed": False, "failed_checks": []}
     stderr_lines, launcher_tracked, echo_tracked, pending, check = [], {}, {}, [], "startup"
     launcher = echo_proc = stderr_task = echo_pump = mcp = None
     with ExitStack() as stack:
-        transcript = stack.enter_context((out_dir / "transcript.jsonl").open("w", encoding="utf-8"))
-        stderr_log = stack.enter_context((out_dir / "launcher.stderr.log").open("w", encoding="utf-8"))
-        echo_err = stack.enter_context((out_dir / "truth-echo.stderr.log").open("wb"))
         try:
+            workspace = args.workspace.resolve()
+            cli, rcpd, pass_rcpd_env = resolve_binaries(args.cerulion, args.rcpd)
+            out_dir = args.out_dir.resolve() if args.out_dir else (workspace / ".cerulion/rcp/e2e")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            env = build_launcher_env(os.environ, rcpd, pass_rcpd_env)
+            transcript = stack.enter_context((out_dir / "transcript.jsonl").open("w", encoding="utf-8"))
+            stderr_log = stack.enter_context((out_dir / "launcher.stderr.log").open("w", encoding="utf-8"))
+            echo_err = stack.enter_context((out_dir / "truth-echo.stderr.log").open("wb"))
             launcher = await asyncio.create_subprocess_exec(
                 str(cli), "rcp", "--sim", "--workspace", str(args.workspace),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, limit=16 * 1024 * 1024,
@@ -516,11 +595,16 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             for label, targets in plan:
                 reply, res = await mcp.call_tool("move_joints", {"targets": targets}, timeout=30.0)
                 _ensure(not res.get("isError") and reply.get("outcome") == "completed", f"pick step {label!r} failed: {reply}")
-            need, until = len(truth_samples) + 3, time.monotonic() + 3.0
-            while len(truth_samples) < need and time.monotonic() < until:
+            retreat_idx, until = len(truth_samples), time.monotonic() + 5.0
+            while time.monotonic() < until:
+                fresh = truth_samples[retreat_idx:]
+                if len(fresh) >= 2 and (fresh[-1]["sim_time_ns"] - fresh[0]["sim_time_ns"]) >= POST_RETREAT_WINDOW_NS:
+                    break
+                if echo_proc.returncode is not None:
+                    break
                 await asyncio.sleep(0.05)
             _ensure(not truth_errors, f"malformed /world/truth lines: {truth_errors[:1]}")
-            pick_report = {**check_jar_motion(truth_samples[start_idx:]), "steps_completed": len(plan)}
+            pick_report = {**check_jar_motion(truth_samples[start_idx:retreat_idx], truth_samples[retreat_idx:]), "steps_completed": len(plan)}
             summary["pick_and_place"] = pick_report
             summary["failed_checks"].extend(pick_report["failed"])
 
@@ -563,15 +647,25 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             _ensure(rc == 0, f"launcher exited with status {rc}")
 
             check = "verify_receipts"
-            receipts_path = resolve_receipts_path(workspace, stderr_lines)
+            receipts_path = resolve_receipts_path(workspace)
             vcode, vtext = await _run_check([str(rcpd), "--verify-receipts", str(receipts_path)], out_dir / "verify-receipts.log")
             summary["receipts"] = {"path": str(receipts_path), "exit_code": vcode, "output": vtext}
 
             check = "resim_verify"
             bag_path = extract_bag_path(stderr_lines, workspace)
             _ensure(bag_path.is_file(), f"recorded bag file does not exist: {bag_path}")
-            rcode, rtext = await _run_check([str(cli), "bag", "play", str(bag_path), "--resim", "all", "--verify"], out_dir / "resim.log", cwd=workspace, env=env)
-            summary["resim"] = {"bag": str(bag_path), "exit_code": rcode, "last_line": rtext.splitlines()[-1] if rtext else ""}
+            resim_report_path = out_dir / "resim-report.json"
+            rcode, rtext = await _run_check(
+                [str(cli), "bag", "play", str(bag_path), "--resim", "all", "--verify", "--report", str(resim_report_path)],
+                out_dir / "resim.log", cwd=workspace, env=env,
+            )
+            resim_info: dict[str, Any] = {"bag": str(bag_path), "report": str(resim_report_path), "exit_code": rcode, "last_line": rtext.splitlines()[-1] if rtext else ""}
+            if rcode == 0:
+                _ensure(resim_report_path.is_file(), f"resim did not write report: {resim_report_path}")
+                resim_info.update(verify_resim_report(json.loads(resim_report_path.read_text(encoding="utf-8"))))
+            else:
+                resim_info["passed"] = False
+            summary["resim"] = resim_info
 
             return assemble_summary(summary)
         except Exception as exc:
