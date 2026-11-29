@@ -878,9 +878,11 @@ on disk.
 When the arm card declares a tip, `move_tip` moves that group's joints.
 Pass `position: {x, y, z}` in metres in the Body's root frame and `speed`
 in m/s, greater than zero and at most 0.25. Omit `approach` to keep the
-observed direction and roll as closely as possible. Pass a unit `approach: {x, y, z}`
-in that frame, such as `{"x":0,"y":0,"z":-1}` for down, to turn while preferring
-the same roll. Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when more than one is declared.
+observed direction and roll as closely as possible. To turn while preferring the
+same roll, pass any finite nonzero `approach: {x, y, z}` in that frame. For example,
+`{"x":0,"y":0,"z":-2}` points down. The result gives the unit direction in
+`tip.target.approach`. A zero or non-finite vector gives `invalid_args`.
+Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when more than one is declared.
 
 The solver tries other starting poses only if the observed-start search fails.
 It allows 0.005 m of position error and 5 degrees for an explicit approach.

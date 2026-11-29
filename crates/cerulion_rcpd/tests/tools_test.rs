@@ -544,13 +544,13 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
 #[tokio::test]
 async fn move_tip_reports_twist_when_the_motion_requires_roll() {
     // docs/rcp.md:871-883. A 0.1 m lever must rotate from 0.25 to near 1 radian
-    // about z to reach the target. Its declared approach is z throughout.
+    // about z to reach the target. A scaled input along z still means +z.
     let card = rotary_tip_card().replace("approach: [1, 0, 0]", "approach: [0, 0, 1]");
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({
         "position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
-        "approach":{"x":0,"y":0,"z":1},
+        "approach":{"x":0,"y":0,"z":4},
         "speed":0.05,
     });
     let peer = rig.client.peer().clone();
@@ -567,6 +567,7 @@ async fn move_tip_reports_twist_when_the_motion_requires_roll() {
     assert_eq!(result["outcome"], "completed");
     let tip = &result["tip"];
     assert!(tip["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert_eq!(tip["target"]["approach"], json!({"x":0.0,"y":0.0,"z":1.0}));
     assert_eq!(tip["approach_error_deg"].as_f64(), Some(0.));
     assert_eq!(tip["approach_change_deg"].as_f64(), Some(0.));
     let twist = tip["roll_change_deg"].as_f64().unwrap();
@@ -629,7 +630,8 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
     let description = tool.description.as_deref().unwrap();
     assert!(description.contains("observed direction and roll"));
-    assert!(description.contains("To change direction, give a unit approach"));
+    assert!(description.contains("finite nonzero approach"));
+    assert!(description.contains("tip.target.approach"));
     assert!(description.contains("use move_joints on the arm's roll joint"));
     assert!(description.contains("approach_change_deg"));
     assert!(description.contains("roll_change_deg"));

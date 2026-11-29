@@ -32,7 +32,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         tools.push((MOVE_TIP,concat!(
             "Move the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
             "Omit approach to keep the hand's observed direction and roll as closely as possible. ",
-            "To change direction, give a unit approach {x,y,z} in that frame; the planner still tries to keep the roll. ",
+            "To change direction, give any finite nonzero approach {x,y,z} in that frame. The planner normalizes it, reports it in tip.target.approach and tries to keep the roll. ",
             "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
             "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
             "The hand follows a joint-space path that can curve. Use clear waypoints above objects. ",
@@ -176,7 +176,7 @@ impl Request {
         }
         let t: TipGoal = object.and_then(|a| serde_json::from_value(a).ok())
             .filter(TipGoal::valid).ok_or_else(|| {
-                call.deny("invalid_args", "Supply a finite position {x,y,z} in metres, speed in (0, 0.25] m/s and optionally a unit approach {x,y,z}.")
+                call.deny("invalid_args", "Supply a finite position {x,y,z} in metres, speed in (0, 0.25] m/s and optionally a finite nonzero approach {x,y,z}.")
             })?;
         let group = select(body.tip_names(), t.tip.as_deref())
             .ok_or_else(|| call.deny("invalid_args", "Choose one tip group from describe_robot."))?

@@ -18,12 +18,26 @@ impl Point {
     }
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(try_from = "Point")]
+struct Approach(V);
+
+impl TryFrom<Point> for Approach {
+    type Error = &'static str;
+
+    fn try_from(point: Point) -> Result<Self, Self::Error> {
+        unit(point.vector())
+            .map(Self)
+            .ok_or("approach must be finite and nonzero")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TipGoal {
     pub(crate) tip: Option<String>,
     position: Point,
-    approach: Option<Point>,
+    approach: Option<Approach>,
     speed: f64,
 }
 
@@ -45,9 +59,6 @@ impl TipGoal {
         self.speed > 0.
             && self.speed <= MAX_TIP_SPEED
             && self.position.vector().iter().all(|x| x.is_finite())
-            && self
-                .approach
-                .is_none_or(|a| (norm(a.vector()) - 1.).abs() <= 1e-6)
     }
 }
 
@@ -394,7 +405,7 @@ impl BodyView {
             });
         }
         let pos = goal.position.vector();
-        let approach = goal.approach.and_then(|a| unit(a.vector()));
+        let approach = goal.approach.map(|a| a.0);
         let local_tip = Pose::at_tip(tip);
         let observed = forward(local_tip, chain, &start).orientation;
         let best = Search {
@@ -435,6 +446,26 @@ impl BodyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approach_normalization_preserves_direction_at_finite_extremes() {
+        // docs/rcp.md, Cartesian tip motion: any finite nonzero direction.
+        let direction = |[x, y, z]: V| Approach::try_from(Point { x, y, z }).ok().map(|a| a.0);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        for (v, want) in [
+            ([3., -4., 0.], [0.6, -0.8, 0.]),
+            ([f64::MAX, 0., -f64::MAX], [c, 0., -c]),
+            ([0., f64::from_bits(1), 0.], Y),
+        ] {
+            let got = direction(v).unwrap();
+            for (coordinate, expected) in got.into_iter().zip(want) {
+                assert!((coordinate - expected).abs() < 1e-15);
+            }
+        }
+        for v in [[0.; 3], [1., f64::NAN, 0.], [f64::NEG_INFINITY, 0., 1.]] {
+            assert!(direction(v).is_none());
+        }
+    }
 
     #[test]
     fn a_newer_driver_sample_does_not_stall_a_small_tip_correction() {
