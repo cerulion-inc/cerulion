@@ -675,7 +675,8 @@ re_grpc_server = { git = "https://github.com/cerulion-inc/re_grpc_server", rev =
 # memory `open_or_create` by its timeout (iceoryx2-cal, below). It also adds
 # Android support, a per-publisher history size and a publisher's count of
 # connected subscribers (all three below). The revision is pinned by its full
-# commit hash.
+# commit hash and held by the tag `cerulion-pin-20596fd8` in the fork, so it
+# does not depend on a branch.
 #
 # `bind` installed a process global umask of `!permission` for the duration of
 # the bind and restored it on scope exit. The umask is per PROCESS, so while one
