@@ -14,10 +14,12 @@ use std::time::Duration;
 
 use cerud::receipt::ReceiptOutcome;
 use cerulion_core::{message::ShmMessage, wire::MaxSliceLen, TransportManager};
+use cerulion_rcpd::manifest::RcpManifest;
 use cerulion_rcpd::tools::{latch_path, ReceiptLock, ESTOP_CLEAR_TOOL, ESTOP_TOOL};
-use cerulion_rcpd::{RCP_CAPABILITY_KEY, RCP_ENV, SERVER_NAME};
+use cerulion_rcpd::{Rcp, RCP_CAPABILITY_KEY, RCP_ENV, SERVER_NAME};
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::{json, Value};
+use serial_test::serial;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const INIT_PARAMS: &str =
@@ -206,6 +208,7 @@ impl Drop for Daemon {
 
 /// docs/rcp.md, RCP version switch: unset/1/2 start, log `rcp`, report capability; RCP 1 unlatched.
 #[test]
+#[serial]
 fn unset_one_and_two_start_and_report_rcp() {
     let cases = [
         (None, 1, false),
@@ -239,6 +242,7 @@ fn unset_one_and_two_start_and_report_rcp() {
 
 /// docs/rcp.md, RCP version switch: bad values refuse in 1 line (exit 2) before lock/transport.
 #[test]
+#[serial]
 fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
     let dir = tempfile::tempdir().unwrap();
     let m = dir.path().join("rcp.yaml");
@@ -275,6 +279,7 @@ fn bad_values_refuse_in_one_line_with_exit_2_before_lock_or_transport() {
 /// docs/rcp.md, RCP version switch: RCP 2 starts latched, refuses until clear, keeps `.estop`,
 /// matches the hand-written oracle, and repeats identically across two runs.
 #[test]
+#[serial]
 fn rcp2_starts_latched_refuses_until_clear_keeps_file_and_is_deterministic() {
     let run_rcp2 = |tag: &str| {
         let (_d, prefix, m, r, estop) = env(tag, "");
@@ -314,6 +319,7 @@ fn rcp2_starts_latched_refuses_until_clear_keeps_file_and_is_deterministic() {
 
 /// docs/rcp.md, RCP version switch: RCP 2 re-engage (`clear`, `estop`, denied, `clear`, file kept).
 #[test]
+#[serial]
 fn rcp2_reengage_estop_denies_mutation_until_second_clear_and_keeps_file() {
     let (_d, prefix, m, r, estop) = env("rcp2_reengage", "");
     let graph = Graph::spawn(&prefix);
@@ -334,6 +340,7 @@ fn rcp2_reengage_estop_denies_mutation_until_second_clear_and_keeps_file() {
 
 /// docs/rcp.md, RCP version switch: RCP 1 after RCP 2 starts latched and clears by deleting `.estop`.
 #[test]
+#[serial]
 fn rcp1_after_rcp2_starts_latched_and_clears_by_deleting_file() {
     let (_d, prefix, m, r, estop) = env("cross", "");
     let graph = Graph::spawn(&prefix);
@@ -352,6 +359,7 @@ fn rcp1_after_rcp2_starts_latched_and_clears_by_deleting_file() {
 
 /// docs/rcp.md, RCP version switch: deleting `.estop` never releases RCP 2; existing file kept.
 #[test]
+#[serial]
 fn deleting_estop_file_never_releases_rcp2_and_existing_file_is_preserved() {
     let (_d, _, m, r, estop) = env("rcp2_restart", "");
     let _ = Daemon::spawn(&m, &r, Some("2")).stop();
@@ -368,6 +376,7 @@ fn deleting_estop_file_never_releases_rcp2_and_existing_file_is_preserved() {
 
 /// docs/rcp.md, RCP version switch: held lock refuses before creating `.estop`.
 #[test]
+#[serial]
 fn rcp2_held_lock_refuses_before_creating_estop_file() {
     let (_d, _, m, r, estop) = env("rcp2_lock", "");
     let _lock = ReceiptLock::acquire(&r).unwrap();
@@ -379,6 +388,7 @@ fn rcp2_held_lock_refuses_before_creating_estop_file() {
 
 /// docs/rcp.md, RCP version switch: RCP 2 refuses `limits.estop_clear: operator`; RCP 1 unchanged.
 #[test]
+#[serial]
 fn rcp2_operator_clear_refuses_to_start() {
     let (dir, _, m, r, estop) = env("rcp2_op", "limits:\n  estop_clear: operator\n");
     let out = run_bin(&m, &r, "2");
@@ -400,6 +410,7 @@ const BODY_URDF: &str = include_str!("fixtures/body-arm.urdf");
 const BODY_STANZA: &str = "body: {card: body/robot-card.yaml, urdf: body/robot.urdf}";
 
 #[test]
+#[serial]
 fn invalid_body_refuses_on_one_stderr_line_before_starting() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     let dir = tempfile::tempdir().unwrap();
@@ -458,6 +469,7 @@ fn assert_body_startup_refusal(
 }
 
 #[test]
+#[serial]
 fn either_missing_default_body_file_refuses_before_creating_receipts() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     for (present, bytes, missing) in [
@@ -480,12 +492,12 @@ fn either_missing_default_body_file_refuses_before_creating_receipts() {
 
 #[cfg(unix)]
 #[test]
-fn a_default_body_file_that_cannot_be_checked_refuses_startup() {
+#[serial]
+fn a_default_body_path_that_cannot_be_checked_refuses_startup() {
     // docs/rcp.md: The Body (RCP 2, experimental).
     let (dir, _, manifest, receipts, _) = env("unreadable_body", "");
-    let body = dir.path().join("body");
-    std::fs::create_dir(&body).unwrap();
-    std::os::unix::fs::symlink("robot-card.yaml", body.join("robot-card.yaml")).unwrap();
+    // A file where the `body` directory belongs: neither default can be checked.
+    std::fs::write(dir.path().join("body"), "").unwrap();
     assert_body_startup_refusal(
         &manifest,
         &receipts,
@@ -495,7 +507,207 @@ fn a_default_body_file_that_cannot_be_checked_refuses_startup() {
     );
 }
 
+/// One default Body entry: absent, a regular file, or a symbolic link.
+#[cfg(unix)]
+enum Entry {
+    Absent,
+    File(&'static str),
+    Link(&'static str),
+}
+
+#[cfg(unix)]
+fn place(path: &Path, entry: &Entry) {
+    match entry {
+        Entry::Absent => {}
+        Entry::File(bytes) => std::fs::write(path, bytes).unwrap(),
+        Entry::Link(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+    }
+}
+
+#[cfg(unix)]
 #[test]
+#[serial]
+fn a_dangling_default_body_link_counts_as_present_and_refuses_startup() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    use Entry::{Absent, File, Link};
+    #[rustfmt::skip]
+    let cases = [
+        (Link("gone-card.yaml"), Link("gone.urdf"), "robot-card.yaml", "cannot read"),
+        (Link("robot-card.yaml"), File(BODY_URDF), "robot-card.yaml", "cannot read"),
+        (File(BODY_CARD), Link("gone.urdf"), "robot.urdf", "cannot read"),
+        (Link("gone-card.yaml"), Absent, "robot.urdf", "missing default Body file"),
+        (Absent, Link("gone.urdf"), "robot-card.yaml", "missing default Body file"),
+    ];
+    for (card, urdf, file, reason) in cases {
+        let (dir, _, manifest, receipts, _) = env("dangling_body", "");
+        let body = dir.path().join("body");
+        std::fs::create_dir(&body).unwrap();
+        place(&body.join("robot-card.yaml"), &card);
+        place(&body.join("robot.urdf"), &urdf);
+        assert_body_startup_refusal(&manifest, &receipts, "2", file, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn default_body_links_to_regular_files_build_the_body_oracle_twice() {
+    // docs/rcp.md: The Body (RCP 2, experimental) and Body JSON.
+    let (dir, _, manifest, _, _) = env("linked_body", "");
+    let release = dir.path().join("release");
+    let body = dir.path().join("body");
+    std::fs::create_dir(&release).unwrap();
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(release.join("card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(release.join("arm.urdf"), BODY_URDF).unwrap();
+    place(
+        &body.join("robot-card.yaml"),
+        &Entry::Link("../release/card.yaml"),
+    );
+    place(
+        &body.join("robot.urdf"),
+        &Entry::Link("../release/arm.urdf"),
+    );
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+    for _ in 0..2 {
+        let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+        assert_eq!(loaded.body.expect("a Body").body_json(), oracle);
+    }
+}
+
+const ONE_SHOT_EYES: &str = "eyes:
+  jev:
+    frame_topic: /rcpd_one_shot/wrist
+    ask_topic: /rcpd_one_shot/ask
+    answer_topic: /rcpd_one_shot/answer
+    question_sets:
+      - name: press
+        state: A wrist camera frame.
+        questions:
+          rim: { type: box, instructions: The rim in `frame`. }
+";
+
+fn one_shot(args: &[&OsStr], rcp_env: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"));
+    cmd.args(args)
+        .env_remove(cerulion_rcpd::eye::JEV_KEY_FILE_ENV)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null());
+    match rcp_env {
+        Some(v) => cmd.env(RCP_ENV, v),
+        None => cmd.env_remove(RCP_ENV),
+    };
+    cmd.output().unwrap()
+}
+
+#[test]
+#[serial]
+fn jev_and_verify_bag_accept_a_body_manifest_without_reading_the_body() {
+    // docs/rcp.md: The Body (RCP 2, experimental); `jev` and `--verify-bag`
+    // accept the key and never read the Body, whatever CERULION_RCP says.
+    let (dir, _, manifest, receipts, _) =
+        env("one_shot", &format!("{BODY_STANZA}\n{ONE_SHOT_EYES}"));
+    assert!(!dir.path().join("body").exists(), "no Body file to read");
+    let (m, r) = (manifest.as_os_str(), receipts.as_os_str());
+    let switch = receipts.parent().unwrap().join("jev.switch");
+    let bag = dir.path().join("empty.mcap");
+    cerulion_bag::BagWriter::create(&bag, cerulion_bag::BagWriterConfig::default(), &[])
+        .unwrap()
+        .finalize()
+        .unwrap();
+    let digest = cerud::receipt::args_digest(&json!({}));
+    std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
+    cerud::receipt::ReceiptLog::open(&receipts)
+        .unwrap()
+        .record_at("rcp", "arm.peek", &digest, ReceiptOutcome::Ok, 1)
+        .unwrap();
+    let joined = "eye answers joined: 0 of 0 answers have their receipt; 0 asks (0 without an \
+                  answer in the recording), 0 late receipts, 0 requests recomputed from the \
+                  recorded frame";
+    for rcp_env in [None, Some("2")] {
+        let jev = |action: &str| {
+            let out = one_shot(
+                &[
+                    OsStr::new("jev"),
+                    OsStr::new(action),
+                    "--manifest".as_ref(),
+                    m,
+                    "--receipts".as_ref(),
+                    r,
+                ],
+                rcp_env,
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{action} {rcp_env:?}: {stderr}");
+            assert!(stderr.is_empty(), "{action} {rcp_env:?}: {stderr}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let status = jev("status");
+        assert!(status.starts_with("jev: off\n"), "{status}");
+        assert!(
+            status.contains("\ncredential: credential_missing\n"),
+            "{status}"
+        );
+        assert!(jev("off").starts_with("Jev is off;"));
+        assert_eq!(std::fs::read_to_string(&switch).unwrap().trim(), "off");
+        assert!(jev("status").contains("\nswitch: off "));
+        assert!(jev("on").starts_with("Jev is on."));
+        assert_eq!(std::fs::read_to_string(&switch).unwrap().trim(), "on");
+        let out = one_shot(
+            &[
+                "--verify-bag".as_ref(),
+                bag.as_os_str(),
+                "--manifest".as_ref(),
+                m,
+                "--receipts".as_ref(),
+                r,
+            ],
+            rcp_env,
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(0), "{:?}", stderr_lines(&out));
+        assert_eq!(stderr_lines(&out), [joined]);
+    }
+    assert!(!dir.path().join("body").exists());
+
+    // The rest of the manifest is still checked.
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{text}bogus: 1\n")).unwrap();
+    for args in [
+        &[
+            OsStr::new("jev"),
+            "status".as_ref(),
+            "--manifest".as_ref(),
+            m,
+        ][..],
+        &[
+            "--verify-bag".as_ref(),
+            bag.as_os_str(),
+            "--manifest".as_ref(),
+            m,
+            "--receipts".as_ref(),
+            r,
+        ],
+    ] {
+        let out = one_shot(args, Some("2"));
+        assert_eq!(out.status.code(), Some(1));
+        let lines = stderr_lines(&out);
+        assert!(
+            lines.len() == 1 && lines[0].contains("unknown field `bogus`"),
+            "{lines:?}"
+        );
+    }
+
+    // The daemon launch still builds the Body, so the same manifest refuses.
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::remove_dir_all(receipts.parent().unwrap()).unwrap();
+    assert_body_startup_refusal(&manifest, &receipts, "1", "rcp.yaml", "CERULION_RCP=2");
+    assert_body_startup_refusal(&manifest, &receipts, "2", "robot-card.yaml", "cannot read");
+}
+
+#[test]
+#[serial]
 fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
     // docs/rcp.md:628-639, 676-685.
     let (dir, prefix, manifest, _, _) = env("body", "");
@@ -573,6 +785,7 @@ fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
 }
 
 #[test]
+#[serial]
 fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom_motion() {
     // docs/rcp.md: The Body (RCP 2, experimental) and URDF and limits.
     let (dir, prefix, manifest, receipts, _) = env("unsafe_body", "");

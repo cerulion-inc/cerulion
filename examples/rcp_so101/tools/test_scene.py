@@ -1,7 +1,8 @@
 """Checks that the committed scene, assets.lock and the fetched model agree.
 
-The first test needs only the standard library. The second loads the scene
-with MuJoCo and is skipped without `mujoco` or the fetched assets.
+The first test needs only the standard library. The others load the scene and
+the installed URDF with MuJoCo and are skipped without `mujoco` or the fetched
+assets.
 
 Run from the workspace root:
     sim/.venv/bin/python -B -I -m unittest discover -s tools -v
@@ -61,6 +62,13 @@ class SceneLoad(unittest.TestCase):
                                 if m.body_jntnum[b] and m.jnt_type[m.body_jntadr[b]] == free),
                          ["mug", "plate", "spice_jar"])
         self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "home"), 0)
+
+    def test_the_installed_urdf_loads_with_every_pinned_mesh_beside_it(self):
+        m = mujoco.MjModel.from_xml_path(str(WORKSPACE / "body/robot.urdf"))
+        self.assertEqual([m.joint(j).name for j in range(m.njnt)], JOINTS)
+        mesh_dir = PurePosixPath("assets/so_arm100/Simulation/SO101/assets")
+        self.assertEqual(sorted(m.mesh(i).name for i in range(m.nmesh)),
+                         sorted(p.stem for p in pinned_paths() if p.parent == mesh_dir))
 
 
 if __name__ == "__main__":
