@@ -58,6 +58,59 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     })
 }
 
+/// A move the daemon still answers for: queued, or dispatched and not yet
+/// answered.
+pub(super) struct InFlight {
+    caller: String,
+    digest: String,
+    stage: Stage,
+}
+
+/// Where a tracked move is. Until it is `Answered`, [`ToolHost::end_session`]
+/// may claim it; once `Answered`, its own task owns its stop and terminal
+/// receipt and removes the entry when they are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Queued,
+    Dispatched,
+    Answered,
+}
+
+/// Removes an answered move's entry once its task is done with it, on every
+/// exit.
+struct Answered<'a> {
+    host: &'a ToolHost,
+    id: u64,
+}
+
+impl Drop for Answered<'_> {
+    fn drop(&mut self) {
+        self.host.moves().remove(&self.id);
+    }
+}
+
+/// How long a session end waits for queued moves to be published or dropped.
+const SESSION_SETTLE: Duration = Duration::from_millis(100);
+
+/// How long a session end waits for an answered move's task to write its
+/// stop and terminal receipt: its e-stop's wait and a second more.
+const SESSION_FINISH: Duration = ESTOP_TIMEOUT.saturating_add(Duration::from_secs(1));
+
+/// How long a session end waits for the driver to acknowledge its e-stop.
+const SESSION_STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// The `reason` of the e-stop a session end engages.
+const SESSION_STOP_REASON: &str = "the MCP session ended during a move";
+
+/// Whether `value` holds a JSON array anywhere.
+fn holds_array(value: &Value) -> bool {
+    match value {
+        Value::Array(_) => true,
+        Value::Object(map) => map.values().any(holds_array),
+        _ => false,
+    }
+}
+
 /// Seconds added to the slowest joint's travel time before a silent move is unknown.
 const MOVE_SLACK_SECS: f64 = 3.0;
 
@@ -126,6 +179,23 @@ impl Call<'_> {
     /// Deny a command the journal answered without publishing it.
     fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
         self.deny(journal_class(&error), &error.to_string())
+    }
+
+    /// The terminal answer of a move a `hold` fenced before it was
+    /// published: `preempted` by `hold`, receipted `error:preempted`.
+    fn fenced(&self, id: u64) -> CallToolResult {
+        let receipt = self.host.record(
+            self.name,
+            &self.digest,
+            ReceiptOutcome::Error("preempted".into()),
+        );
+        let result = json!({
+            "operation_id": id,
+            "outcome": "preempted",
+            "reason": HOLD,
+            "receipt": receipt.map(|r| json!({"seq":r.seq,"hash":r.entry_hash})),
+        });
+        CallToolResult::success(vec![ContentBlock::text(result.to_string())])
     }
 
     /// Deny the command when its MCP request was cancelled before it was
@@ -266,8 +336,12 @@ impl ToolHost {
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
-        let targets: Targets = serde_json::from_value(Value::Object(args))
-            .ok()
+        // serde reads a struct from an array of its fields as well as from an
+        // object; every joint target must be an object.
+        let args = Value::Object(args);
+        let targets: Targets = Some(args)
+            .filter(|args| !holds_array(args))
+            .and_then(|args| serde_json::from_value(args).ok())
             .filter(|t: &Targets| {
                 !t.targets.is_empty()
                     && t.targets
@@ -283,6 +357,7 @@ impl ToolHost {
         body.judge(&targets.targets)
             .map_err(|(code, message)| call.deny(code, message))?;
         let _serial = self.call_lock.lock().await;
+        call.check_cancel(cancel.as_ref())?;
         if self.estopped() {
             return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
         }
@@ -322,15 +397,54 @@ impl ToolHost {
             ));
         }
         let _intent = call.intent()?;
-        let mut dispatch =
+        let mut dispatch = {
+            // A hold queues inside this lock too, so the fence read here
+            // orders this move before or after every hold.
+            let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+            let lane = ArmLane::Move {
+                arrived,
+                stops: self.stops.clone(),
+                fence: self.stops.hold_fence(),
+            };
+            self.moves().insert(
+                id,
+                InFlight {
+                    caller: crate::caller::current(),
+                    digest: call.digest.clone(),
+                    stage: Stage::Queued,
+                },
+            );
             self.journal
-                .submit_arm(id, frame, timeout, ArmLane::Move { arrived }, scope, cancel);
+                .submit_arm(id, frame, timeout, lane, scope, cancel)
+        };
         let published = dispatch.published().await;
-        let answer = match dispatch.answer().await {
+        if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
+            entry.stage = Stage::Dispatched;
+        }
+        let answer = dispatch.answer().await;
+        let tracked = self
+            .moves()
+            .get_mut(&id)
+            .map(|entry| entry.stage = Stage::Answered)
+            .is_some();
+        if !tracked {
+            // The session ended first: `end_session` engaged the e-stop and
+            // recorded this move `unknown`. No client reads this answer.
+            return Err(refusal(
+                "session_ended",
+                "the MCP session ended before the move was answered",
+                None,
+                Value::Null,
+            ));
+        }
+        let _answered = Answered { host: self, id };
+        let answer = match answer {
             Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
             Err(JournalError::Timeout { .. }) => {
                 Err("the driver did not answer before the move deadline".into())
             }
+            // Nothing was published, so nothing moved and no stop is owed.
+            Err(JournalError::Fenced) => return Ok(call.fenced(id)),
             Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(call.dispatch_failure(error)),
         };
@@ -346,6 +460,68 @@ impl ToolHost {
             self.estop(&stop).await;
         }
         Ok(result)
+    }
+
+    fn moves(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, InFlight>> {
+        self.moves.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail closed at the end of the session the daemon exits with. Queued
+    /// moves get [`SESSION_SETTLE`] to be published or dropped, and answered
+    /// ones [`SESSION_FINISH`] for their task to write its stop and receipt.
+    /// Then, when a move is still queued or dispatched and unanswered, or an
+    /// answered one's task is not done, engage the e-stop (waiting at most
+    /// [`SESSION_STOP_WAIT`] for the driver) and record each unanswered move
+    /// `error:unknown`. With no move in flight, return at once. A move the
+    /// driver answers as its session ends can still be stopped and recorded
+    /// `unknown`: that edge fails closed.
+    pub(crate) async fn end_session(&self) {
+        let start = Instant::now();
+        loop {
+            let (queued, answered) = self.moves().values().fold((false, false), |seen, m| {
+                (
+                    seen.0 || m.stage == Stage::Queued,
+                    seen.1 || m.stage == Stage::Answered,
+                )
+            });
+            let settled = !queued || start.elapsed() >= SESSION_SETTLE;
+            let finished = !answered || start.elapsed() >= SESSION_FINISH;
+            if settled && finished {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (claimed, unfinished) = {
+            let mut moves = self.moves();
+            let unanswered: Vec<u64> = moves
+                .iter()
+                .filter(|(_, m)| m.stage != Stage::Answered)
+                .map(|(id, _)| *id)
+                .collect();
+            let claimed: Vec<InFlight> = unanswered
+                .iter()
+                .filter_map(|id| moves.remove(id))
+                .collect();
+            (claimed, !moves.is_empty())
+        };
+        if claimed.is_empty() && !unfinished {
+            return;
+        }
+        tracing::error!(
+            moves = claimed.len(),
+            "the MCP session ended during a move; engaging the e-stop"
+        );
+        self.begin_estop();
+        self.driver_estop(SESSION_STOP_REASON.into(), SESSION_STOP_WAIT)
+            .await;
+        for move_call in claimed {
+            self.receipts.record(
+                &move_call.caller,
+                MOVE,
+                &move_call.digest,
+                ReceiptOutcome::Error("unknown".into()),
+            );
+        }
     }
 
     async fn arm_hold(
@@ -367,6 +543,7 @@ impl ToolHost {
             let stop_generation = self.stops.stop_generation.load(Ordering::SeqCst);
             let frame = command_frame(id, Command::Hold { stop_generation })
                 .expect("a hold generation can be serialized");
+            self.stops.queue_hold();
             Ok(self
                 .journal
                 .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Hold, scope, cancel))

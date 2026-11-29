@@ -12,6 +12,7 @@ use rmcp::service::PeerRequestOptions;
 use serde_json::{json, Value};
 
 use super::arm_vectors::{call, stages, without_receipt, Rig, CARD, URDF, WAIT};
+use super::receipt_pairs;
 
 fn target(joint: &str, position: f64, speed: f64) -> Value {
     json!({"targets":{(joint):{"position":position,"speed":speed}}})
@@ -31,7 +32,8 @@ async fn every_move_refusal_is_receipted_without_publication() {
     // docs/rcp.md, Arm driver tools: "The first failed check returns
     // `invalid_args`, `unknown_joint`, `body_mismatch`, `body_unconfirmed`,
     // `limits_missing`, `out_of_limits`, `estopped` or `source_stale`, in that
-    // order", each receipted `denied` with no command published.
+    // order", each receipted `denied` with no command published; "an array in
+    // any argument returns `invalid_args`".
     let mismatched = CARD.replace("elbow, shoulder", "shoulder");
     let incomplete = URDF.replace(" effort=\"3\"", "");
     let locked = Before::Nothing {
@@ -65,6 +67,16 @@ async fn every_move_refusal_is_receipted_without_publication() {
                 ),
                 (
                     json!({"targets":{"tip":{"position":"x","speed":1}}}),
+                    "invalid_args",
+                ),
+                // A joint target is an object, never an array of its fields.
+                (json!({"targets":{"shoulder":[0.5, 0.25]}}), "invalid_args"),
+                (
+                    json!({"targets":{"shoulder":{"position":[0.5],"speed":0.25}}}),
+                    "invalid_args",
+                ),
+                (
+                    json!({"targets":[{"shoulder":{"position":0.5,"speed":0.25}}]}),
                     "invalid_args",
                 ),
                 (target("tip", 0.0, 1.0), "unknown_joint"),
@@ -412,8 +424,9 @@ async fn a_move_cancelled_in_flight_still_records_its_outcome() {
 
 #[tokio::test]
 async fn a_move_cancelled_before_dispatch_is_never_published() {
-    // docs/rcp.md, Arm driver tools: a cancelled request that has not been
-    // dispatched publishes no command.
+    // docs/rcp.md, Arm driver tools: "A `move_joints`, `hold` or
+    // `estop_clear` whose MCP request is cancelled or dropped before it is
+    // published is never published and is receipted `denied`."
     let mut rig = Rig::start(CARD, URDF, true, false).await;
     rig.observe(0, false).await;
     let (first, ()) = tokio::join!(
@@ -435,12 +448,168 @@ async fn a_move_cancelled_before_dispatch_is_never_published() {
         }
     );
     assert_eq!(first.1["outcome"], "completed");
-    assert_eq!(
-        stages_reach(&rig, 4).await,
-        ["intent", "ok", "intent", "denied"]
-    );
+    // Cancelled while it waited for the call lock: no intent is written.
+    assert_eq!(stages_reach(&rig, 3).await, ["intent", "ok", "denied"]);
     assert!(rig.driver.quiet_for(Duration::from_millis(200)).await);
     assert!(!rig.latch.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_session_that_ends_during_a_move_engages_the_stop_and_records_it_unknown() {
+    // docs/rcp.md, Arm driver tools: "When the stdio MCP session ends while a
+    // move is queued or dispatched and unanswered, the daemon engages the
+    // e-stop before it exits: it publishes `estop`, waits at most one second
+    // for the driver to acknowledge it, then records the move
+    // `error:unknown`."
+    let mut rig = Rig::start(CARD, URDF, true, false).await;
+    rig.observe(0, false).await;
+    // 1 rad at 0.1 rad/s: its 13 s deadline outlives the session's end.
+    let request = cancellable(target("shoulder", 1.25, 0.1));
+    let pending = rig
+        .client
+        .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    assert_eq!(rig.driver.next().await["tool"], "move_joints");
+    let Rig {
+        client,
+        mut driver,
+        receipts,
+        latch,
+        session,
+        ..
+    } = rig;
+    // The client closes the session, as a stdio client closes stdin.
+    client.cancel().await.unwrap();
+    let stop = driver.next().await;
+    assert_eq!(
+        stop["args"],
+        json!({"reason":"the MCP session ended during a move","stop_generation":1})
+    );
+    driver.outcome(&stop, "completed", None, true, 1);
+    session.await.unwrap().unwrap();
+    drop(pending);
+    assert!(latch.load(Ordering::SeqCst));
+    let pairs = receipt_pairs(&receipts);
+    let tail: Vec<(&str, &str)> = pairs[pairs.len() - 3..]
+        .iter()
+        .map(|(verb, stage)| (verb.as_str(), stage.as_str()))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            ("estop", "intent"),
+            ("estop", "ok"),
+            ("move_joints", "error:unknown")
+        ]
+    );
+    assert_eq!(
+        stages(&receipts, "move_joints"),
+        ["intent", "error:unknown"]
+    );
+    assert!(driver.quiet_for(Duration::from_millis(200)).await);
+}
+
+#[tokio::test]
+async fn a_session_end_stop_waits_about_a_second_for_a_silent_driver() {
+    // docs/rcp.md, Arm driver tools: the daemon "publishes `estop`, waits at
+    // most one second for the driver to acknowledge it, then records the move
+    // `error:unknown`".
+    let mut rig = Rig::start(CARD, URDF, true, false).await;
+    rig.observe(0, false).await;
+    let request = cancellable(target("shoulder", 1.25, 0.1));
+    let pending = rig
+        .client
+        .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    assert_eq!(rig.driver.next().await["tool"], "move_joints");
+    let Rig {
+        client,
+        mut driver,
+        receipts,
+        session,
+        ..
+    } = rig;
+    client.cancel().await.unwrap();
+    assert_eq!(driver.next().await["tool"], "estop");
+    let stopped_at = std::time::Instant::now();
+    session.await.unwrap().unwrap();
+    // The stop's wait is one second, not the two an `estop` call waits;
+    // the bound is loose for a loaded machine.
+    let waited = stopped_at.elapsed();
+    assert!(
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(4),
+        "{waited:?}"
+    );
+    drop(pending);
+    assert_eq!(stages(&receipts, "estop"), ["intent", "error:unknown"]);
+    assert_eq!(
+        stages(&receipts, "move_joints"),
+        ["intent", "error:unknown"]
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_ends_with_no_move_unanswered_publishes_nothing() {
+    // docs/rcp.md, Arm driver tools: "A session that ends with no move in
+    // flight publishes nothing."
+    for answered_move in [false, true] {
+        let mut rig = Rig::start(CARD, URDF, true, false).await;
+        rig.observe(0, false).await;
+        if answered_move {
+            let (moved, ()) = tokio::join!(
+                call(&rig.client, "move_joints", target("shoulder", 1.0, 0.5)),
+                async {
+                    let command = rig.driver.next().await;
+                    rig.driver.outcome(&command, "completed", None, false, 0);
+                }
+            );
+            assert_eq!(moved.1["outcome"], "completed");
+        }
+        let Rig {
+            client,
+            mut driver,
+            receipts,
+            latch,
+            session,
+            ..
+        } = rig;
+        client.cancel().await.unwrap();
+        session.await.unwrap().unwrap();
+        assert!(driver.quiet_for(Duration::from_millis(200)).await);
+        assert!(!latch.load(Ordering::SeqCst));
+        assert!(stages(&receipts, "estop").is_empty());
+        let expected: &[&str] = if answered_move {
+            &["intent", "ok"]
+        } else {
+            &[]
+        };
+        assert_eq!(stages(&receipts, "move_joints"), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_move_queued_after_a_hold_reads_the_new_fence_and_is_published() {
+    // docs/rcp.md, Arm driver tools: "A move queued after the hold is
+    // published after it."
+    let mut rig = Rig::start(CARD, URDF, true, false).await;
+    rig.observe(0, false).await;
+    let (held, ()) = tokio::join!(call(&rig.client, "hold", json!({})), async {
+        let hold = rig.driver.next().await;
+        rig.driver.outcome(&hold, "completed", None, false, 0);
+    });
+    assert_eq!(held.1["outcome"], "completed");
+    let (moved, ()) = tokio::join!(
+        call(&rig.client, "move_joints", target("shoulder", 1.0, 0.5)),
+        async {
+            let command = rig.driver.next().await;
+            assert_eq!(command["tool"], "move_joints");
+            rig.driver.outcome(&command, "completed", None, false, 0);
+        }
+    );
+    assert_eq!(moved.1["outcome"], "completed");
+    assert_eq!(rig.stages("move_joints"), ["intent", "ok"]);
 }
 
 #[tokio::test]

@@ -97,6 +97,10 @@ pub enum JournalError {
     /// published.
     #[error("a newer stop is pending")]
     Overtaken,
+    /// A `hold` was queued after the move and before its dispatch; the move
+    /// was not published.
+    #[error("a hold queued after the move preempted it before it was published")]
+    Fenced,
     /// The journal thread is gone.
     #[error("the journal thread stopped")]
     Stopped,
@@ -116,8 +120,12 @@ struct CallRequest {
 
 #[derive(Debug)]
 pub(crate) enum ArmLane {
+    /// A move on an observation that `arrived`, queued when `stops.holds`
+    /// read `fence`.
     Move {
         arrived: Instant,
+        stops: Arc<Stops>,
+        fence: u64,
     },
     Hold,
     Stop,
@@ -131,10 +139,13 @@ pub(crate) enum ArmLane {
     },
 }
 
-/// The daemon's stop counters, shared with the journal so a queued clear is
-/// checked against them again when the journal takes it.
+/// The daemon's stop counters, shared with the journal so a queued clear or
+/// move is checked against them again when the journal takes it.
 #[derive(Debug, Default)]
 pub(crate) struct Stops {
+    /// How many `hold` frames have been queued; a move queued under an older
+    /// count is fenced.
+    holds: AtomicU64,
     /// How many times `estop` has been called.
     pub(crate) engages: AtomicU64,
     /// How many driver `estop` frames have been queued.
@@ -144,6 +155,22 @@ pub(crate) struct Stops {
 }
 
 impl Stops {
+    /// Count a `hold` about to be queued; every move queued before it holds
+    /// an older fence.
+    pub(crate) fn queue_hold(&self) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The fence a move queued now carries.
+    pub(crate) fn hold_fence(&self) -> u64 {
+        self.holds.load(Ordering::SeqCst)
+    }
+
+    /// Whether a `hold` was queued after a move that carries `fence`.
+    fn fenced(&self, fence: u64) -> bool {
+        self.hold_fence() != fence
+    }
+
     /// Whether a stop overtook a clear of `generation` requested when
     /// `engages` read `seen`: an `estop` called or queued since, or a newer
     /// generation sent.
@@ -553,14 +580,17 @@ enum ArmGate {
     Cancelled,
     /// Answer [`JournalError::Overtaken`]; nothing is published.
     Overtaken,
+    /// Answer [`JournalError::Fenced`]; nothing is published.
+    Fenced,
     /// Answer [`JournalError::SourceStale`]; nothing is published.
     Stale,
 }
 
 /// A stop always publishes. Any other arm command is refused once its caller
 /// is gone or its request is cancelled; a clear is refused when a newer stop
-/// overtook it; a move or clear is refused when its observation arrived
-/// [`DRIVER_FRESHNESS`] or longer before `now`.
+/// overtook it, a move when a `hold` was queued after it; a move or clear is
+/// refused when its observation arrived [`DRIVER_FRESHNESS`] or longer before
+/// `now`.
 fn arm_gate(lane: &ArmLane, caller_gone: bool, now: Instant) -> ArmGate {
     match lane {
         ArmLane::Stop => ArmGate::Publish,
@@ -571,7 +601,8 @@ fn arm_gate(lane: &ArmLane, caller_gone: bool, now: Instant) -> ArmGate {
             generation,
             ..
         } if stops.overtake(*seen, *generation) => ArmGate::Overtaken,
-        ArmLane::Move { arrived } | ArmLane::Clear { arrived, .. }
+        ArmLane::Move { stops, fence, .. } if stops.fenced(*fence) => ArmGate::Fenced,
+        ArmLane::Move { arrived, .. } | ArmLane::Clear { arrived, .. }
             if now.saturating_duration_since(*arrived) >= DRIVER_FRESHNESS =>
         {
             ArmGate::Stale
@@ -747,6 +778,7 @@ impl Ports {
                 ArmGate::Publish => None,
                 ArmGate::Cancelled => Some(JournalError::Cancelled),
                 ArmGate::Overtaken => Some(JournalError::Overtaken),
+                ArmGate::Fenced => Some(JournalError::Fenced),
                 ArmGate::Stale => Some(JournalError::SourceStale),
             };
             if let Some(error) = refused {
@@ -884,6 +916,15 @@ mod tests {
     };
     use crate::manifest::JournalConfig;
 
+    /// A move queued when `stops.holds` read `fence`.
+    fn movement(arrived: Instant, stops: &Arc<Stops>, fence: u64) -> ArmLane {
+        ArmLane::Move {
+            arrived,
+            stops: stops.clone(),
+            fence,
+        }
+    }
+
     /// A clear of generation 1 requested when no estop had been called.
     fn clear(arrived: Instant, stops: &Arc<Stops>) -> ArmLane {
         ArmLane::Clear {
@@ -908,10 +949,14 @@ mod tests {
             (ArmLane::Stop, false, ArmGate::Publish),
             (ArmLane::Hold, false, ArmGate::Publish),
             (ArmLane::Hold, true, ArmGate::Cancelled),
-            (ArmLane::Move { arrived: now }, false, ArmGate::Publish),
-            (ArmLane::Move { arrived: young }, false, ArmGate::Publish),
-            (ArmLane::Move { arrived: aged }, false, ArmGate::Stale),
-            (ArmLane::Move { arrived: aged }, true, ArmGate::Cancelled),
+            (movement(now, &stops, 0), false, ArmGate::Publish),
+            (movement(young, &stops, 0), false, ArmGate::Publish),
+            (movement(aged, &stops, 0), false, ArmGate::Stale),
+            (movement(aged, &stops, 0), true, ArmGate::Cancelled),
+            // A hold queued after the move, whatever the observation's age.
+            (movement(now, &stops, 1), false, ArmGate::Fenced),
+            (movement(aged, &stops, 1), false, ArmGate::Fenced),
+            (movement(now, &stops, 1), true, ArmGate::Cancelled),
             (clear(now, &stops), false, ArmGate::Publish),
             (clear(young, &stops), false, ArmGate::Publish),
             (clear(aged, &stops), false, ArmGate::Stale),
@@ -1028,6 +1073,45 @@ mod tests {
             Err(JournalError::Timeout { .. })
         ));
         assert_eq!(published(&calls, Duration::from_millis(50)), ["estop"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_queued_before_a_hold_is_never_published_after_it() {
+        // docs/rcp.md, Arm driver tools: "A `hold` fences every move queued
+        // before it". The hold rides the urgent queue and is published first;
+        // the older move is answered fenced and never reaches the driver.
+        let (journal, mgr, topic) = journal("fenced");
+        let calls = mgr.create_subscriber(&topic).expect("tap");
+        let stops = Arc::new(Stops::default());
+        let lane = movement(Instant::now(), &stops, 0);
+        // The hold is queued after the move read its fence.
+        stops.queue_hold();
+        let frame =
+            |id: u64, tool: &str| format!(r#"{{"call_id":{id},"tool":"{tool}","args":{{}}}}"#);
+        let timeout = Duration::from_millis(200);
+        let mut moved =
+            journal.submit_arm(1, frame(1, "move_joints"), timeout, lane, Vec::new(), None);
+        let mut held = journal.submit_arm(
+            2,
+            frame(2, "hold"),
+            timeout,
+            ArmLane::Hold,
+            Vec::new(),
+            None,
+        );
+        assert!(held.published().await);
+        assert!(!moved.published().await);
+        assert_eq!(moved.answer().await, Err(JournalError::Fenced));
+        assert_eq!(published(&calls, Duration::from_millis(50)), ["hold"]);
+        // A move queued after the hold reads the new fence and is published.
+        let lane = movement(Instant::now(), &stops, 1);
+        let mut later =
+            journal.submit_arm(3, frame(3, "move_joints"), timeout, lane, Vec::new(), None);
+        assert!(later.published().await);
+        assert_eq!(
+            published(&calls, Duration::from_millis(50)),
+            ["move_joints"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

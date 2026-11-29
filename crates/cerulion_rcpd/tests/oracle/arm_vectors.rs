@@ -129,6 +129,9 @@ pub(crate) struct Rig {
     pub(crate) sink: ReceiptSink,
     pub(crate) host: Arc<ToolHost>,
     pub(crate) manager: Arc<TransportManager>,
+    /// The MCP session as `cerulion-rcpd` serves stdio; it ends when the
+    /// client closes.
+    pub(crate) session: tokio::task::JoinHandle<Result<(), cerulion_rcpd::RcpdError>>,
     _dir: tempfile::TempDir,
 }
 
@@ -181,7 +184,7 @@ impl Rig {
         let feed = GraphSource::new(mgr.clone(), loaded.identity).feed();
         let server = RcpServer::with_tools(feed, host.clone(), loaded.state);
         let (client, peer) = tokio::io::duplex(65536);
-        tokio::spawn(async move { server.serve(peer).await.unwrap().waiting().await });
+        let session = tokio::spawn(server.serve_session(peer));
         let client = ().serve(client).await.unwrap();
         Self {
             client,
@@ -191,6 +194,7 @@ impl Rig {
             sink,
             host,
             manager: mgr,
+            session,
             _dir: dir,
         }
     }
@@ -1005,9 +1009,9 @@ async fn estop_clear_without_an_answer_stays_latched() {
 
 #[tokio::test]
 async fn a_clear_cancelled_while_it_waits_for_the_call_lock_is_never_published() {
-    // docs/rcp.md, Arm driver tools: "A `hold` or `estop_clear` whose MCP
-    // request is cancelled or dropped before it is published is never
-    // published and is receipted `denied`."
+    // docs/rcp.md, Arm driver tools: "A `move_joints`, `hold` or
+    // `estop_clear` whose MCP request is cancelled or dropped before it is
+    // published is never published and is receipted `denied`."
     let mut rig = latched_rig(1).await;
     let (first, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
         let frame = rig.driver.next().await;

@@ -355,6 +355,10 @@ pub struct ToolHost {
     /// The stop counters; a clear refuses when `engages` moved between the
     /// clear's request and the clear taking effect.
     stops: Arc<Stops>,
+    /// Each move queued and not yet answered, by `call_id`. Whoever removes
+    /// an entry writes its terminal receipt: the move's own task, or
+    /// [`ToolHost::end_session`].
+    moves: Mutex<std::collections::BTreeMap<u64, arm::InFlight>>,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -420,6 +424,7 @@ fn journal_class(error: &JournalError) -> &'static str {
         JournalError::SourceStale => "source_stale",
         JournalError::Cancelled => "cancelled",
         JournalError::Overtaken => "estop_overtaken",
+        JournalError::Fenced => "preempted",
         JournalError::Stopped => "journal_stopped",
     }
 }
@@ -518,6 +523,7 @@ impl ToolHost {
             body: None,
             latch_io: Mutex::new(()),
             stops: Arc::default(),
+            moves: Mutex::default(),
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
@@ -878,7 +884,7 @@ impl ToolHost {
     async fn estop_after_engage(&self, args: &JsonObject) -> CallToolResult {
         let reason = reason_arg(args);
         if self.rcp.is_v2() && self.journal.has_driver() {
-            return self.driver_estop(reason).await;
+            return self.driver_estop(reason, ESTOP_TIMEOUT).await;
         }
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
@@ -1244,8 +1250,8 @@ mod tests {
         handle
     }
 
-    /// An RCP 2 host over the arm Body fixture with a driver whose
-    /// observation stream is private to `tag`, its latch open, with its
+    /// An RCP 2 host over the arm Body fixture, confirmed for motion, with a
+    /// driver whose topics are private to `tag` and its latch open, with its
     /// transport and command topic.
     fn arm_host(tag: &str, dir: &Path) -> (Arc<ToolHost>, Arc<TransportManager>, String) {
         let tag = format!("rcpd_arm_unit_{tag}_{}", std::process::id());
@@ -1256,7 +1262,8 @@ mod tests {
         ] {
             std::fs::copy(fixtures.join(from), dir.join(to)).expect("fixture");
         }
-        let body = crate::BodyView::load(dir, "card.yaml", "arm.urdf").expect("arm Body");
+        let mut body = crate::BodyView::load(dir, "card.yaml", "arm.urdf").expect("arm Body");
+        body.confirm_for_test();
         let mgr = TransportManager::init_for_test(
             TransportConfig {
                 node_name: tag.clone(),
@@ -1285,6 +1292,111 @@ mod tests {
             .with_body(Some(Arc::new(body)));
         latch.store(false, Ordering::SeqCst);
         (Arc::new(host), mgr, commands)
+    }
+
+    /// Publish a driver observation of the shoulder at 0.25 on the arm host's
+    /// observation topic until the journal holds it.
+    async fn observe(host: &ToolHost, mgr: &TransportManager, commands: &str, latched: bool) {
+        let topic = commands.replace("/commands", "/observations");
+        let mut publisher = mgr
+            .create_publisher_simple(&topic, cerulion_core::wire::MaxSliceLen::const_new(4096))
+            .expect("observation publisher");
+        let observation = serde_json::json!({
+            "seq": 1, "observed_at_ns": 1, "motion": "idle", "operation": null,
+            "stop": {"latched": latched, "generation": 0},
+            "joints": {"shoulder": {"position": 0.25, "velocity": 0, "effort": 0}},
+        })
+        .to_string();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy.set_data(&observation).expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+    }
+
+    /// The `verb:outcome` of every receipt in `dir`'s log.
+    fn stages(dir: &Path) -> Vec<String> {
+        cerud::receipt::read_all(&dir.join("log.jsonl"))
+            .expect("receipts")
+            .iter()
+            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+            .collect()
+    }
+
+    /// The JSON of a tool result's first text block.
+    fn body_of(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+        serde_json::from_str(&result.content[0].as_text().expect("text").text).expect("JSON")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_a_hold_fenced_or_a_cancel_dropped_before_dispatch_is_never_published() {
+        // docs/rcp.md, Arm driver tools: "A `hold` fences every move queued
+        // before it: that move is not published and returns `preempted` with
+        // reason `hold`, receipted `error:preempted`", and a move whose MCP
+        // request is cancelled before it is published is never published.
+        // Each event lands as the journal takes the queued move.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("fenced_move", dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = tap(mgr.clone(), commands.clone(), stop.clone());
+        observe(&host, &mgr, &commands, false).await;
+        let args = || {
+            serde_json::json!({"targets":{"shoulder":{"position":1.0,"speed":0.5}}})
+                .as_object()
+                .cloned()
+        };
+        let journal_read = |on_journal: Arc<dyn Fn() + Send + Sync>| {
+            let reads = std::sync::atomic::AtomicU32::new(0);
+            move || {
+                let journal = reads.fetch_add(1, Ordering::SeqCst) >= 1;
+                if journal {
+                    on_journal();
+                }
+                false
+            }
+        };
+        let stops = host.stops.clone();
+        let hold_queued = journal_read(Arc::new(move || stops.queue_hold()));
+        let fenced = body_of(
+            &host
+                .call_mcp("move_joints".into(), args(), hold_queued)
+                .await,
+        );
+        assert_eq!(fenced["outcome"], "preempted");
+        assert_eq!(fenced["reason"], "hold");
+        assert!(fenced.get("may_have_executed").is_none());
+        let open_once = || {
+            let reads = std::sync::atomic::AtomicU32::new(0);
+            move || reads.fetch_add(1, Ordering::SeqCst) >= 1
+        };
+        let cancelled = body_of(
+            &host
+                .call_mcp("move_joints".into(), args(), open_once())
+                .await,
+        );
+        assert_eq!(cancelled["error"]["code"], "cancelled");
+        let early = body_of(&host.call_mcp("move_joints".into(), args(), || true).await);
+        assert_eq!(early["error"]["code"], "cancelled");
+        assert!(!host.estopped(), "nothing moved, so no stop is owed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.store(true, Ordering::Relaxed);
+        assert!(tap.join().expect("tap").is_empty(), "nothing was published");
+        assert_eq!(
+            stages(dir.path()),
+            [
+                "move_joints:Intent",
+                "move_joints:Error(\"preempted\")",
+                "move_joints:Intent",
+                "move_joints:Denied",
+                // Cancelled before the move was queued: no intent.
+                "move_joints:Denied",
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1352,26 +1464,7 @@ mod tests {
             serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
         assert_eq!(body["error"], cancelled);
         // A clear is queued only on a fresh, latched driver observation.
-        let observations = commands.replace("/commands", "/observations");
-        let mut publisher = mgr
-            .create_publisher_simple(
-                &observations,
-                cerulion_core::wire::MaxSliceLen::const_new(4096),
-            )
-            .expect("observation publisher");
-        let observation = r#"{"seq":1,"observed_at_ns":1,"motion":"stopped","operation":null,
-            "stop":{"latched":true,"generation":1},
-            "joints":{"shoulder":{"position":0.25,"velocity":0,"effort":0}}}"#;
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while !matches!(host.driver_observation(false), Ok(Some(_))) {
-                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
-                proxy.set_data(observation).expect("set");
-                drop(proxy);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the journal saw the observation");
+        observe(&host, &mgr, &commands, true).await;
         host.latch.store(true, Ordering::SeqCst);
         let clear = host
             .call_mcp(ESTOP_CLEAR_TOOL.into(), None, open_once())
@@ -1383,14 +1476,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         stop.store(true, Ordering::Relaxed);
         assert!(tap.join().expect("tap").is_empty(), "nothing was published");
-        let stages: Vec<String> = cerud::receipt::read_all(&dir.path().join("log.jsonl"))
-            .expect("receipts")
-            .iter()
-            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
-            .collect();
         // The clear wrote its intent before it was queued.
         assert_eq!(
-            stages,
+            stages(dir.path()),
             ["hold:Denied", "estop_clear:Intent", "estop_clear:Denied"]
         );
     }

@@ -3,7 +3,12 @@
 use super::*;
 
 impl ToolHost {
-    pub(in crate::tools) async fn driver_estop(&self, reason: String) -> CallToolResult {
+    /// A driver `estop` that waits up to `wait` for the driver's answer.
+    pub(in crate::tools) async fn driver_estop(
+        &self,
+        reason: String,
+        wait: Duration,
+    ) -> CallToolResult {
         let digest = args_digest(&json!({ "reason": reason }));
         let call = Call {
             host: self,
@@ -38,7 +43,7 @@ impl ToolHost {
             .expect("an e-stop reason and generation can be serialized");
             let dispatch =
                 self.journal
-                    .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Stop, Vec::new(), None);
+                    .submit_arm(id, frame, wait, ArmLane::Stop, Vec::new(), None);
             self.stops
                 .driver_stops_queued
                 .fetch_add(1, Ordering::SeqCst);

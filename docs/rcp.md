@@ -748,8 +748,9 @@ publishes nothing. `estop` never refuses its arguments: a `reason` that is
 not a string is sent as an empty one.
 
 `move_joints` takes a nonempty `targets` object keyed by actuated joint name.
-Each joint target takes exactly two finite numbers, `position` and `speed`
-in the Body's units. The first failed check returns `invalid_args`,
+Each joint target is an object of exactly two finite numbers, `position` and
+`speed` in the Body's units; an array in any argument returns
+`invalid_args`. The first failed check returns `invalid_args`,
 `unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
 `out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
 are inclusive and speed must be positive and at most the URDF maximum.
@@ -768,14 +769,25 @@ and a terminal `receipt`. `estop` also returns `estopped: true` (the
 daemon's latch is closed) and `graph_acknowledged` (whether the driver
 acknowledged a latched stop of its generation), which the ops plane reads.
 
+When the stdio MCP session ends while a move is queued or dispatched and
+unanswered, the daemon engages the e-stop before it exits: it publishes
+`estop`, waits at most one second for the driver to acknowledge it, then
+records the move `error:unknown`. It first gives a queued move up to 100 ms
+to be published or dropped, so that move can still reach the driver just
+before the stop. A session that ends with no move in flight publishes
+nothing.
+
 `hold` and `estop` can reach the driver while a move waits for an outcome.
-`hold` is refused while latched. Because both only reduce motion, they
+A `hold` fences every move queued before it: that move is not published and
+returns `preempted` with reason `hold`, receipted `error:preempted`. A move
+queued after the hold is published after it. `hold` is refused while
+latched. Because both only reduce motion, they
 publish first and write their intent receipt right after. A receipt that
 cannot be written is logged as an error, and the published command stands.
 An acknowledged stop's `motion` can be `stopping`; read `state` to see how
-the joints settle. A `hold` or `estop_clear` whose MCP request is cancelled
-or dropped before it is published is never published and is receipted
-`denied` (`cancelled`); `estop` always publishes. A command that was
+the joints settle. A `move_joints`, `hold` or `estop_clear` whose MCP
+request is cancelled or dropped before it is published is never published
+and is receipted `denied` (`cancelled`); `estop` always publishes. A command that was
 published keeps waiting for its outcome and writes its receipts, cancelled
 or not.
 

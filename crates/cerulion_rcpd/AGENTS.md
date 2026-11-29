@@ -17,8 +17,8 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - Journal `gate` reads the latch, then drops a latch-gated request whose caller left; estop/read frames always publish.
 - `limits.estop_clear: operator` unlists/refuses `estop_clear` (`estop_clear_disabled`; default `agent`); RCP 2 refuses to start with it.
 - `limits.irreversible: refuse` fails the load; `allow` adds `destructiveHint`, a `(safety class: irreversible)` suffix and `safety_class` in results.
-- In stdio mode stdout carries only MCP; logs go to stderr.
-- RCP 2 arm tools: typed driver frames (`driver` refuses `tools`); moves hold `call_lock` (judged against the Body first), urgent `hold`/`estop` skip it; `estop` keeps `estopped` (remoted). The journal re-checks latch, observation age, `Cancel` (not for `estop`; rmcp runs handlers after `notifications/cancelled`) and a clear's `Stops` snapshot at dispatch. A dispatched move's waiter outlives its request so a timeout can engage the stop; clears open on a durable ack only.
+- On stdio, stdout carries only MCP; logs go to stderr.
+- RCP 2 arm tools: typed driver frames (`driver` refuses `tools`); moves hold `call_lock` (Body judged first), urgent `hold`/`estop` skip it; `estop` keeps `estopped` (remoted). At dispatch the journal re-checks latch, observation age, `Cancel` (not `estop`; rmcp runs handlers after a cancel) and `Stops` (a clear's engages, a move's hold fence). A move's waiter outlives its request (a timeout stops); `end_session` stops an unanswered move at stdio end. Clears open on a durable ack only.
 - Jev eye (`src/eye/`) runs on `rcp-eye` only under `eyes.jev`; a failed `EyeHost::spawn` leaves the daemon serving. Receipts share the log lock with `estop`. Replay asks drop first, then `EyeCore::intake`/`admit` before receipt/network; answers receipt `eye.jev` before publishing. `Look` has no `Default`/`bool`; the key goes only in `Authorization`.
 
 ## Testing
