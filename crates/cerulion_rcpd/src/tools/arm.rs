@@ -192,7 +192,15 @@ impl Call<'_> {
             .map_err(|error| self.deny("local_only", &error.to_string()))
     }
 
-    /// Deny a command the journal answered without publishing it.
+    fn fresh_driver_observation(&self) -> Result<(Observation, Instant), CallToolResult> {
+        self.host
+            .driver_observation(crate::caller::remote().is_some())
+            .map_err(|reason| self.deny("local_only", &reason))?
+            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+            .ok_or_else(|| self.dispatch_failure(JournalError::SourceStale))
+    }
+
+    /// Deny an arm command with the same error used by the journal gate.
     fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
         self.deny(journal_class(&error), &error.to_string())
     }
@@ -242,14 +250,8 @@ impl Call<'_> {
         self.terminal_with(id, outcome, JsonObject::new())
     }
 
-    /// [`Self::terminal`] with `extra` fields added to the result.
-    fn terminal_with(
-        &self,
-        id: u64,
-        outcome: Result<Outcome, String>,
-        extra: JsonObject,
-    ) -> (CallToolResult, bool) {
-        let stage = match &outcome {
+    fn record_terminal(&self, outcome: &Result<Outcome, String>) -> Option<Receipt> {
+        let stage = match outcome {
             Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
             // The receipt stage is the outcome's wire name.
             Ok(frame) => {
@@ -257,7 +259,17 @@ impl Call<'_> {
             }
             Err(_) => ReceiptOutcome::Error("unknown".into()),
         };
-        let receipt = self.host.record(self.name, &self.digest, stage);
+        self.host.record(self.name, &self.digest, stage)
+    }
+
+    /// [`Self::terminal`] with `extra` fields added to the result.
+    fn terminal_with(
+        &self,
+        id: u64,
+        outcome: Result<Outcome, String>,
+        extra: JsonObject,
+    ) -> (CallToolResult, bool) {
+        let receipt = self.record_terminal(&outcome);
         let receipted = receipt.is_some();
         let outcome = if receipted {
             outcome
@@ -389,16 +401,7 @@ impl ToolHost {
             };
             return Err(call.deny("estopped", message));
         }
-        let (observation, arrived) = self
-            .driver_observation(crate::caller::remote().is_some())
-            .map_err(|reason| call.deny("local_only", &reason))?
-            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
-            .ok_or_else(|| {
-                call.deny(
-                    "source_stale",
-                    "no driver observation received in the last second",
-                )
-            })?;
+        let (observation, arrived) = call.fresh_driver_observation()?;
         let generation = self.stops.stop_generation.load(Ordering::SeqCst);
         if observation.stop.latched || observation.stop.generation != generation {
             return Err(call.deny(

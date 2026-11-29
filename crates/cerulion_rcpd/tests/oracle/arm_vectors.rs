@@ -556,7 +556,7 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             "look"
         ]
     );
-    // docs/rcp.md, Arm driver tools: `state` lists `estopped` and
+    // docs/rcp.md:767 and :787: `state` lists `estopped` and
     // `estop_clear` explains the startup latch and the agent policy.
     for (name, description) in [
         (
@@ -674,7 +674,7 @@ async fn state_serves_the_whole_newest_observation_even_while_latched() {
 
 #[tokio::test]
 async fn an_open_driver_stop_does_not_hide_the_daemon_latch_or_clear_policy() {
-    // docs/rcp.md, Arm driver tools: `state` reports both stops and the clear
+    // docs/rcp.md:765 and :785: `state` reports both stops and the clear
     // policy. A motion refusal explains the startup latch and who can clear.
     for (policy, guidance, can_clear) in [
         (
@@ -949,9 +949,9 @@ async fn estop_clear_keeps_the_latch_closed_when_its_terminal_receipt_fails() {
 }
 
 #[tokio::test]
-async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
-    // docs/rcp.md, Arm driver tools: call `estop` first if the driver's stop
-    // is open while the daemon's is closed; a newer stop wins.
+async fn estop_clear_requires_a_fresh_observation_even_when_both_stops_are_open() {
+    // docs/rcp.md:826: `estop_clear` needs a fresh observation
+    // before publishing anything; it does not publish when both stops are open.
     let stale = "no driver observation received in the last second";
     // Nothing observed yet.
     let mut rig = Rig::start(CARD, URDF, false, true).await;
@@ -962,30 +962,269 @@ async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
     );
     // An observation older than one second.
     rig.observe(1, true).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    rig.host.journal().age_driver_observation_for_test();
     let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
     assert_eq!(
         reply["error"],
         json!({"code":"source_stale","message":stale})
     );
-    // The driver's stop is open while the daemon's is closed.
-    rig.observe(1, false).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
-    assert_eq!(
-        reply["error"],
-        json!({"code":"estopped",
-            "message":"call estop to synchronize the driver's stop before clearing"})
-    );
     // Both open: nothing to clear and nothing published.
+    rig.observe(1, false).await;
     rig.latch.store(false, Ordering::SeqCst);
     let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
     assert!(!error);
     assert_eq!(reply, json!({"estopped":false,"was_estopped":false}));
-    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
-    assert_eq!(
-        rig.stages("estop_clear"),
-        ["denied", "denied", "denied", "ok"]
-    );
+    rig.driver.drain();
+    assert!(rig.driver.seen.is_empty());
+    assert_eq!(rig.stages("estop_clear"), ["denied", "denied", "ok"]);
+}
+
+#[tokio::test]
+async fn one_startup_clear_synchronizes_then_clears_the_acknowledged_generation() {
+    // docs/rcp.md:831: one clear publishes and receipts a stop
+    // if the driver's stop is open, then clears that generation.
+    for (open_generation, generation) in [(0, 1), (7, 8)] {
+        for _ in 0..2 {
+            let mut rig = Rig::start(CARD, URDF, false, true).await;
+            rig.observe(open_generation, false).await;
+            let (cleared, id) = tokio::join!(
+                call(&rig.client, "estop_clear", json!({"reason":"start"})),
+                async {
+                    let sync = rig.driver.next().await;
+                    assert_eq!(
+                        sync,
+                        json!({"call_id":sync["call_id"],"tool":"estop","args":{
+                            "reason":"synchronize the e-stop before clearing","stop_generation":generation
+                        }})
+                    );
+                    assert!(rig.latch.load(Ordering::SeqCst));
+                    rig.driver.drain();
+                    assert!(rig.driver.seen.is_empty());
+                    rig.driver
+                        .outcome(&sync, "completed", None, true, generation);
+                    // The acknowledgement can reach the daemon before the next observation.
+                    let clear = rig.driver.next().await;
+                    assert_eq!(
+                        clear,
+                        json!({"call_id":clear["call_id"],"tool":"estop_clear",
+                        "args":{"reason":"start","stop_generation":generation}})
+                    );
+                    assert!(rig.latch.load(Ordering::SeqCst));
+                    assert_eq!(stages(&rig.receipts, "estop"), ["intent", "ok"]);
+                    assert_eq!(stages(&rig.receipts, "estop_clear"), ["intent"]);
+                    rig.driver
+                        .outcome(&clear, "completed", None, false, generation);
+                    clear["call_id"].clone()
+                }
+            );
+            assert!(!cleared.0);
+            assert_eq!(cleared.1["receipt"], rig.newest_receipt());
+            assert_eq!(
+                without_receipt(cleared.1),
+                json!({"operation_id":id,"outcome":"completed","observation_seq":11,
+                    "stop":{"latched":false,"generation":generation,"motion":"stopped"}})
+            );
+            assert_eq!(rig.stages("estop_clear"), ["intent", "ok"]);
+            assert!(latch_path(&rig.receipts).exists());
+            let (_, state) = call(&rig.client, "state", json!({})).await;
+            assert_eq!(state["estopped"], false);
+            assert_eq!(state["estop_clear_policy"], "agent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unacknowledged_or_newer_driver_stop_never_leads_to_a_startup_clear() {
+    // docs/rcp.md:834 and :843: a missing or mismatched acknowledgement
+    // returns `estop_sync_failed`; a newer generation returns `estop_overtaken`.
+    for (response, code, reason, receipt) in [
+        (None, "estop_sync_failed", "no answer on", "error:unknown"),
+        (
+            Some(("completed", false, 1)),
+            "estop_sync_failed",
+            "did not acknowledge a latched stop",
+            "error:unknown",
+        ),
+        (
+            Some(("completed", true, 0)),
+            "estop_sync_failed",
+            "did not acknowledge a latched stop",
+            "error:unknown",
+        ),
+        (
+            Some(("rejected", true, 1)),
+            "estop_sync_failed",
+            "did not acknowledge a latched stop",
+            "error:unknown",
+        ),
+        (
+            Some(("completed", true, 2)),
+            "estop_overtaken",
+            "a newer stop is pending",
+            "ok",
+        ),
+    ] {
+        let mut rig = Rig::start(CARD, URDF, false, true).await;
+        rig.observe(0, false).await;
+        let ((error, reply), ()) =
+            tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+                let sync = rig.driver.next().await;
+                assert_eq!(sync["tool"], "estop");
+                if let Some((kind, latched, generation)) = response {
+                    rig.driver.outcome(&sync, kind, None, latched, generation);
+                }
+            });
+        assert!(error);
+        assert_eq!(reply["error"]["code"], code);
+        assert!(reply["error"]["message"].as_str().unwrap().contains(reason));
+        assert_eq!(rig.stages("estop"), ["intent", receipt]);
+        assert_eq!(rig.stages("estop_clear"), ["denied"]);
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+        assert!(rig.latch.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn a_newer_estop_while_startup_clear_waits_keeps_the_latch_closed() {
+    // docs/rcp.md:843: a newer stop during synchronization
+    // overtakes the clear even when the synchronization stop is acknowledged.
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    rig.observe(0, false).await;
+    let ((error, reply), ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+        let sync = rig.driver.next().await;
+        assert_eq!(sync["tool"], "estop");
+        assert_eq!(sync["args"]["stop_generation"], 1);
+        let (manual, ()) = tokio::join!(
+            call(&rig.client, "estop", json!({"reason":"stop now"})),
+            async {
+                let stop = rig.driver.next().await;
+                assert_eq!(stop["tool"], "estop");
+                assert_eq!(
+                    stop["args"],
+                    json!({"reason":"stop now","stop_generation":2})
+                );
+                rig.driver.outcome(&stop, "completed", None, true, 2);
+            }
+        );
+        assert_eq!(manual.1["graph_acknowledged"], true);
+        rig.driver.outcome(&sync, "completed", None, true, 1);
+    });
+    assert!(error);
+    assert_eq!(reply["error"]["code"], "estop_overtaken");
+    assert_eq!(rig.stages("estop"), ["intent", "intent", "ok", "ok"]);
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    rig.driver.drain();
+    assert!(rig.driver.seen.is_empty());
+    assert!(rig.latch.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn startup_clear_rechecks_the_observation_after_the_stop_acknowledgement() {
+    // docs/rcp.md:836 and :843: the clear still needs a fresh observation
+    // after synchronization and will not clear a newer driver generation.
+    for code in ["source_stale", "estop_overtaken"] {
+        let mut rig = Rig::start(CARD, URDF, false, true).await;
+        rig.observe(0, false).await;
+        let ((error, reply), ()) =
+            tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+                let sync = rig.driver.next().await;
+                assert_eq!(sync["tool"], "estop");
+                if code == "source_stale" {
+                    rig.host.journal().age_driver_observation_for_test();
+                } else {
+                    let seq = rig.driver.observe(2, true);
+                    tokio::time::timeout(WAIT, async {
+                        while call(&rig.client, "state", json!({})).await.1["seq"] != seq {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                rig.driver.outcome(&sync, "completed", None, true, 1);
+            });
+        assert!(error);
+        assert_eq!(reply["error"]["code"], code);
+        assert_eq!(rig.stages("estop"), ["intent", "ok"]);
+        assert_eq!(rig.stages("estop_clear"), ["denied"]);
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+        assert!(rig.latch.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_cannot_be_receipted_is_not_cleared_during_startup() {
+    // docs/rcp.md:835: the synchronization stop needs both
+    // receipts before a clear can be sent.
+    for fail_intent in [true, false] {
+        let mut rig = Rig::start(CARD, URDF, false, true).await;
+        rig.observe(0, false).await;
+        if fail_intent {
+            rig.sink.fail_next_sync_for_test();
+        }
+        let ((error, reply), ()) =
+            tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+                let sync = rig.driver.next().await;
+                if !fail_intent {
+                    tokio::time::timeout(WAIT, async {
+                        while stages(&rig.receipts, "estop") != ["intent"] {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    rig.sink.fail_next_sync_for_test();
+                }
+                rig.driver.outcome(&sync, "completed", None, true, 1);
+            });
+        assert!(error);
+        assert_eq!(
+            reply["error"],
+            json!({"code":"receipt_failed",
+            "message":"the e-stop stays engaged: the synchronization stop could not be receipted"})
+        );
+        assert_eq!(
+            rig.stages("estop"),
+            [if fail_intent { "ok" } else { "intent" }]
+        );
+        assert_eq!(rig.stages("estop_clear"), ["denied"]);
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+        assert!(rig.latch.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_startup_clear_finishes_only_its_dispatched_stop() {
+    // docs/rcp.md:837: cancellation leaves a published
+    // synchronization stop standing and prevents the clear.
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    rig.observe(0, false).await;
+    let request = CallToolRequest::new(CallToolRequestParams::new("estop_clear"));
+    let handle = rig
+        .client
+        .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    let sync = rig.driver.next().await;
+    assert_eq!(sync["tool"], "estop");
+    handle.cancel(None).await.unwrap();
+    call(&rig.client, "state", json!({})).await;
+    rig.driver.outcome(&sync, "completed", None, true, 1);
+    tokio::time::timeout(WAIT, async {
+        while rig.stages("estop_clear").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.stages("estop"), ["intent", "ok"]);
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    rig.driver.drain();
+    assert!(rig.driver.seen.is_empty());
+    assert!(rig.latch.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
