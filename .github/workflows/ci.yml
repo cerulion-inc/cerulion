@@ -2451,6 +2451,9 @@ jobs:
       - name: MuJoCo World protocol (examples/rcp_so101)
         run: cd examples/rcp_so101 && cargo test --timings -p mujoco_world --lib
 
+      - name: SO-101 driver state machine (examples/rcp_so101)
+        run: cd examples/rcp_so101 && cargo test --timings -p so101_driver --lib
+
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
