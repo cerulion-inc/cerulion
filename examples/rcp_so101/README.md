@@ -189,3 +189,35 @@ set its iceoryx2 `subscriber-max-borrowed-samples` to at least 3. Send the move
 after the first observation. Stop the graph and verify the printed bag path
 with `cerulion bag play <bag> --resim all --verify`. The comparison checks
 the driver's outcome, observation and joint target frames.
+
+## Check the slice end to end
+
+Experimental (`CERULION_RCP=2`): requires a source build of `cerulion`,
+`cerulion-rcpd` and `cerulion-bagd` on `PATH` (or `--cerulion` and `--rcpd`),
+the Python environment, fetched assets, and both `mujoco_world` and
+`so101_driver` built. From this directory:
+
+```bash
+python3 -I tools/pick_and_place.py
+```
+
+The script starts `cerulion rcp --sim --workspace` under `CERULION_RCP=2`,
+prints one JSON summary line on stdout, writes the image and logs under
+`.cerulion/rcp/e2e/` (`--out-dir` overrides), and exits 0 only when every check
+passes:
+
+- **Handshake and Body:** MCP `initialize` reports RCP 2; `robot://body` reports
+  `confirmed_by_release` with 6 joints and complete limits.
+- **Camera image:** `look` on `front` returns an `image/png` frame whose SHA-256
+  matches its metadata block and saves it.
+- **Pick-and-place:** clears the RCP 2 startup e-stop latch, runs the 9-step
+  spice-jar sequence at 0.5 rad/s, and reads `/world/truth` via
+  `cerulion topic echo /world/truth --local` to check that the jar rose more
+  than 3 cm, moved more than 5 cm horizontally, and rests upright (local +Z
+  within 15 deg of world +Z).
+- **Mid-motion e-stop:** sends `estop` during a move, requires `preempted`, and
+  checks via `state` that every joint slows below 0.01 rad/s within 500 ms of
+  simulation time, reporting stop duration and largest drift.
+- **Receipts and replay:** closes cleanly, verifies the receipt chain with
+  `cerulion-rcpd --verify-receipts`, and replays the recording with
+  `cerulion bag play <bag> --resim all --verify`.
