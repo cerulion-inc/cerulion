@@ -61,6 +61,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 const PNG_FORMAT: &str = "png";
 
+/// The node's outputs, in the order its per-output counters use.
+const OUTPUTS: [&str; 4] = ["joint_state", "front", "wrist", "truth"];
+
 /// The live worker and everything the node keeps about its stream. Rebuilt,
 /// never restored: a resim has no worker.
 struct Link {
@@ -85,7 +88,8 @@ struct Link {
     refused_targets: FailureRegimeLatch,
     dropped_targets: FailureRegimeLatch,
     write_stalls: FailureRegimeLatch,
-    unpublished: FailureRegimeLatch,
+    /// One per output, in [`OUTPUTS`] order.
+    unpublished: [FailureRegimeLatch; 4],
 }
 
 impl Link {
@@ -110,7 +114,7 @@ impl Link {
             refused_targets: FailureRegimeLatch::new(),
             dropped_targets: FailureRegimeLatch::new(),
             write_stalls: FailureRegimeLatch::new(),
-            unpublished: FailureRegimeLatch::new(),
+            unpublished: Default::default(),
         }
     }
 
@@ -316,7 +320,11 @@ impl MujocoWorld {
             refused_targets = link.refused_targets.total_failures(),
             dropped_targets = link.dropped_targets.total_failures(),
             superseded_frames = link.superseded.total_failures(),
-            unpublished_frames = link.unpublished.total_failures(),
+            unpublished_frames = link
+                .unpublished
+                .iter()
+                .map(FailureRegimeLatch::total_failures)
+                .sum::<u64>(),
             "World stopping"
         );
         match worker::stop(link.child, link.sock, STOP_GRACE)? {
@@ -492,42 +500,32 @@ impl MujocoWorld {
 
     /// Publish the newest frame of each kind the scan found.
     ///
-    /// A frame that cannot be written (for example a PNG above the output's
-    /// `max_slice_len`) is dropped, counted and logged; the other outputs of the
-    /// tick still publish.
+    /// Every port assignment is fallible (the macro adds the `?`): a PNG above
+    /// the output's `max_slice_len` fails its write. Such a frame is dropped,
+    /// counted and logged per output; the tick's other outputs still publish.
     fn publish(&mut self, link: &mut Link, scan: &Scan) {
-        let mut failed = 0u64;
         if scan.joints {
-            match self.write_joint_state(link.session.joints()) {
-                Ok(()) => link.published_joint_states += 1,
-                Err(e) => failed += note_unpublished(&mut link.unpublished, "joint_state", &e),
+            let written = self.write_joint_state(link.session.joints());
+            if note_written(&mut link.unpublished, 0, written) {
+                link.published_joint_states += 1;
             }
         }
         if let Some(mark) = scan.images[0] {
-            match self.write_front(&link.rx, mark) {
-                Ok(()) => link.published_images[0] += 1,
-                Err(e) => failed += note_unpublished(&mut link.unpublished, "front", &e),
+            let written = self.write_front(&link.rx, mark);
+            if note_written(&mut link.unpublished, 1, written) {
+                link.published_images[0] += 1;
             }
         }
         if let Some(mark) = scan.images[1] {
-            match self.write_wrist(&link.rx, mark) {
-                Ok(()) => link.published_images[1] += 1,
-                Err(e) => failed += note_unpublished(&mut link.unpublished, "wrist", &e),
+            let written = self.write_wrist(&link.rx, mark);
+            if note_written(&mut link.unpublished, 2, written) {
+                link.published_images[1] += 1;
             }
         }
         if scan.truth {
-            match self.write_truth(link.session.truth_json()) {
-                Ok(()) => link.published_truths += 1,
-                Err(e) => failed += note_unpublished(&mut link.unpublished, "truth", &e),
-            }
-        }
-        if failed == 0 {
-            if let Some(suppressed) = link.unpublished.on_success() {
-                tracing::info!(
-                    node_id = "mujoco_world",
-                    suppressed_count = suppressed,
-                    "the World publishes its frames again"
-                );
+            let written = self.write_truth(link.session.truth_json());
+            if note_written(&mut link.unpublished, 3, written) {
+                link.published_truths += 1;
             }
         }
     }
@@ -566,8 +564,29 @@ impl MujocoWorld {
     }
 }
 
-/// Log one output frame that could not be written; returns 1 to count it.
-fn note_unpublished(latch: &mut FailureRegimeLatch, output: &str, error: &NodeError) -> u64 {
+/// Count and log the outcome of writing one frame to output `OUTPUTS[i]`;
+/// true when it was written.
+fn note_written(
+    latches: &mut [FailureRegimeLatch; 4],
+    i: usize,
+    written: Result<(), NodeError>,
+) -> bool {
+    let output = OUTPUTS[i];
+    let latch = &mut latches[i];
+    let error = match written {
+        Ok(()) => {
+            if let Some(suppressed) = latch.on_success() {
+                tracing::info!(
+                    node_id = "mujoco_world",
+                    output,
+                    suppressed_count = suppressed,
+                    "the World writes this output again"
+                );
+            }
+            return true;
+        }
+        Err(error) => error,
+    };
     let loud = record_failures(latch, 1);
     let total = latch.total_failures();
     if loud {
@@ -587,7 +606,7 @@ fn note_unpublished(latch: &mut FailureRegimeLatch, output: &str, error: &NodeEr
             "a World frame was dropped again"
         );
     }
-    1
+    false
 }
 
 /// Move the bytes `consumed..filled` of `buf` to its front and return the new

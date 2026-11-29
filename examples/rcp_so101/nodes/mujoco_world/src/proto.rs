@@ -1,5 +1,5 @@
-//! The byte protocol between this node and its MuJoCo worker
-//! (`worker/world.py`, which carries a copy of these numbers).
+//! The byte protocol between this node and its MuJoCo worker. The worker's
+//! side is `worker/wire.py`, which carries a copy of these numbers.
 //!
 //! Every frame, in both directions, is `u32 len` (the number of bytes that
 //! follow the length field), then `u8 kind`, then the body. Numbers are
