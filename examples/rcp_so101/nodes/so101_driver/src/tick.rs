@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+// The prelude does not export the derive used to capture this tick state.
 use cerulion_core::state::CerulionState;
 use cerulion_rcp::FrameError;
 

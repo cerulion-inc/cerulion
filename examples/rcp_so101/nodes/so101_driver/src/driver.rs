@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The command and measurement state machine.
 
+// The prelude does not export the derive used to capture this driver state.
 use cerulion_core::state::CerulionState;
 use cerulion_rcp::{
     Command, CommandFrame, IndexMap, JointResult, JointTarget, MotionState, Observation,
