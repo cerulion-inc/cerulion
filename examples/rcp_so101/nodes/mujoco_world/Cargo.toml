@@ -13,4 +13,7 @@ default = ["cdylib"]
 [dependencies]
 cerulion_core = { workspace = true }
 native_ros2_messages = { workspace = true }
+
+[dev-dependencies]
+cerulion_core = { workspace = true, features = ["test-helpers"] }
 serde_json = "1"
