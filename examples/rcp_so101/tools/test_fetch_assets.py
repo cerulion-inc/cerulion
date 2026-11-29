@@ -3,7 +3,7 @@ repository (file:// URLs) and another for the workspace. The digests are the
 sha256 of the literal file bodies below.
 
 Run from the workspace root:
-    python3 -I -m unittest discover -s tools -v
+    python3 -B -I -m unittest discover -s tools -v
 """
 
 import json
