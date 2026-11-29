@@ -207,3 +207,52 @@ impl BodyView {
         Ok(tips.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tip_pose_applies_joint_and_fixed_origins_in_the_root_frame() {
+        // docs/rcp.md:772-775. With the pan at 90 degrees, the tip point
+        // goes through [0, 0.2, -0.8], [-0.2, 0, -0.8], [-0.8, -0.2, 0].
+        let xml = r#"<robot name="arm">
+            <link name="base"/><link name="pan_link"/><link name="tip_link"/>
+            <joint name="pan" type="revolute">
+                <parent link="base"/><child link="pan_link"/>
+                <origin xyz="1 2 3" rpy="1.5707963267948966 0 1.5707963267948966"/>
+                <axis xyz="0 0 1"/>
+                <limit lower="-2" upper="2" velocity="1" effort="1"/>
+            </joint>
+            <joint name="mount" type="fixed">
+                <parent link="pan_link"/><child link="tip_link"/>
+                <origin xyz="0 0.2 -0.3" rpy="0 1.5707963267948966 0"/>
+            </joint>
+        </robot>"#;
+        let mut card: RobotCard =
+            serde_yaml::from_str(include_str!("../../tests/fixtures/body-arm-card.yaml")).unwrap();
+        card.groups = BTreeMap::from([("arm".into(), vec!["pan".into()])]);
+        card.tips.insert(
+            "arm".into(),
+            Tip {
+                link: "tip_link".into(),
+                point: [0.5, 0., 0.],
+                approach: [0., 0., -1.],
+            },
+        );
+        let (_, _, geometry) =
+            super::super::urdf::parse(std::path::Path::new("arm.urdf"), xml.as_bytes(), &card)
+                .unwrap();
+        assert_eq!(geometry.frame.as_deref(), Some("base"));
+        let (position, approach) = forward(
+            &card.tips["arm"],
+            &geometry.chains["arm"],
+            &[0., std::f64::consts::FRAC_PI_2],
+        );
+        for (got, want) in [(position, [0.2, 1.8, 3.]), (approach, [0., 0., -1.])] {
+            for (got, want) in got.into_iter().zip(want) {
+                assert!((got - want).abs() < 1e-12);
+            }
+        }
+    }
+}
