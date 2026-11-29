@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "so101_driver"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+cdylib = []
+default = ["cdylib"]
+
+[dependencies]
+cerulion_core = { workspace = true }
+cerulion_rcp = { path = "../../../../crates/cerulion_rcp" }
+native_ros2_messages = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

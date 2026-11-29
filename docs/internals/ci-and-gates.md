@@ -715,7 +715,7 @@ package's own step in its test job is the one a merge waits for.
 
 `examples` opens with a lockfile WALK: `cargo metadata --locked` over every tracked
 `Cargo.lock` outside the root (the benches, the examples, the Python wheel, the Android sample
-runtime; floor 13), ahead of any build step that could rewrite one, so a dependency change under
+runtime; floor 14), ahead of any build step that could rewrite one, so a dependency change under
 `crates/` that is not carried into those lockfiles fails there. Refresh one with
 `cargo metadata --format-version 1 --manifest-path <dir>/Cargo.toml > /dev/null`. That is not a
 minimal edit: it adds every crate the manifests now require at its newest compatible version, and

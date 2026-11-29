@@ -13,7 +13,7 @@ use cerulion_rcpd::eye::verify::{verify_bag, EyeTopics};
 use cerulion_rcpd::eye::{switch, JEV_KEY_FILE_ENV};
 use cerulion_rcpd::http::{BearerToken, HttpServer};
 use cerulion_rcpd::journal::Journal;
-use cerulion_rcpd::manifest::RcpManifest;
+use cerulion_rcpd::manifest::{EstopClear, RcpManifest};
 use cerulion_rcpd::observer::GraphSource;
 use cerulion_rcpd::server::RcpServer;
 use cerulion_rcpd::tools::{ensure_latch_file, ReceiptLock, ToolHost};
@@ -104,14 +104,18 @@ async fn main() -> ExitCode {
     let rcp = match Rcp::from_env() {
         Ok(rcp) => rcp,
         Err(e) => {
-            refuse_launch(&e);
+            refuse_startup(&e);
             return ExitCode::from(2);
         }
     };
     match run(args, rcp).await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e @ RcpdError::Rcp2OperatorClear) => {
+            refuse_startup(&e);
+            ExitCode::from(2)
+        }
         Err(e @ RcpdError::Body { .. }) => {
-            refuse_launch(&e);
+            refuse_startup(&e);
             ExitCode::FAILURE
         }
         Err(e) => {
@@ -121,12 +125,12 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Print a version or Body refusal regardless of `RUST_LOG`.
+/// Print a startup refusal as one stderr line regardless of `RUST_LOG`.
 #[allow(
     clippy::print_stderr,
     reason = "startup refusal printed as one stderr line regardless of RUST_LOG"
 )]
-fn refuse_launch(error: &RcpdError) {
+fn refuse_startup(error: &RcpdError) {
     eprintln!("{error}");
 }
 
@@ -369,6 +373,9 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     };
     let manifest = args.manifest.unwrap_or_default();
     let loaded = RcpManifest::load_full_for(&manifest, rcp)?;
+    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
+        return Err(RcpdError::Rcp2OperatorClear);
+    }
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
     let eye_settings = eye_settings(&manifest, &loaded, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;
