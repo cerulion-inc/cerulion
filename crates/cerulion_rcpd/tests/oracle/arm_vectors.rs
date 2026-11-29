@@ -22,8 +22,8 @@ use cerulion_rcpd::{
 };
 use native_ros2_messages::std_msgs::String as RosString;
 use rmcp::{
-    model::CallToolRequestParams,
-    service::{Peer, RunningService},
+    model::{CallToolRequest, CallToolRequestParams},
+    service::{Peer, PeerRequestOptions, RunningService},
     RoleClient, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -855,4 +855,29 @@ async fn estop_clear_without_an_answer_stays_latched() {
         .starts_with("no answer on"));
     assert!(rig.latch.load(Ordering::SeqCst));
     assert_eq!(rig.stages("estop_clear"), ["intent", "error:unknown"]);
+}
+
+#[tokio::test]
+async fn a_hold_cancelled_after_dispatch_still_records_its_outcome() {
+    // docs/rcp.md, Arm driver tools: a published `hold` stands, and its
+    // receipts follow the driver's answer even when the client cancels.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    let request = CallToolRequest::new(CallToolRequestParams::new("hold"));
+    let handle = rig
+        .client
+        .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
+        .await
+        .unwrap();
+    let frame = rig.driver.next().await;
+    assert_eq!(frame["tool"], "hold");
+    handle.cancel(None).await.unwrap();
+    rig.driver.outcome(&frame, "completed", None, false, 0);
+    tokio::time::timeout(WAIT, async {
+        while rig.stages("hold") != ["intent", "ok"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
