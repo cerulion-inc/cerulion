@@ -385,7 +385,7 @@ pub struct SchemaDrift {
     pub topic: String,
     /// The `schema_hash` stamped in the recording's frames on `topic`.
     pub recorded_hash: u64,
-    /// The current workspace's recipe-3 `schema_hash` for `topic`'s producing
+    /// The current workspace's wire `schema_hash` for `topic`'s producing
     /// output — what the candidate would stamp today.
     pub current_hash: u64,
 }
@@ -694,7 +694,7 @@ pub enum ReplayError {
     /// One or more recorded graph-produced topics were recorded
     /// under a DIFFERENT schema layout than the current workspace produces — the
     /// recorded frame's `WireHeader.schema_hash` disagrees with the workspace's
-    /// current recipe-3 hash for that topic's producing output. Refused as a
+    /// current wire hash for that topic's producing output. Refused as a
     /// PRE-FLIGHT (exit 2, not replay-grade FOR THIS WORKSPACE) so the operator
     /// sees the actionable drift table up front, instead of an unexplained
     /// per-frame byte mismatch (exit 1) on every affected topic. Fires only for
@@ -1961,6 +1961,37 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //    (the streamed scheduler-trace channel the engine re-walks per pass —
     //    never a materialized `Vec<TraceRingRecord>`, the memory
     //    scaler).
+    //
+    //    A recording made with the earlier schema hash is served with the
+    //    hash a build computes today: the table is installed BEFORE the first
+    //    frame walk, so the engine compares re-executed frames with the
+    //    rewritten recorded ones.
+    let earlier = {
+        let channels = reader.channels().unwrap_or_default();
+        crate::bag_hash_remap::EarlierHashes::for_channels(
+            &channels,
+            reader.schema_catalog().as_ref(),
+            Some(&workspace_root.join("schemas")),
+        )
+    };
+    if !earlier.remap().is_empty() {
+        reader
+            .install_hash_remap(earlier.remap().clone())
+            .map_err(|source| ReplayError::BagOpen {
+                path: bag.to_path_buf(),
+                source,
+            })?;
+    }
+    for c in earlier.unmatched() {
+        tracing::warn!(
+            topic = %c.topic,
+            schema_hash = c.recorded_hash,
+            "replay: the topic was recorded with the schema hash of a release before hash \
+             recipe 4 and no definition in the recording or the workspace reproduces it, so \
+             its frames are replayed as recorded and a node built with this release will not \
+             match them"
+        );
+    }
     let reader = std::sync::Arc::new(reader);
     let recorded_messages =
         replay_engine::RecordedMessages::from_reader(reader.clone()).map_err(|source| {
@@ -1982,7 +2013,13 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //     preflight (exit 4) BY DESIGN: the user's own input is validated
     //     before the bag's replay-grade is judged, so a run with both
     //     problems reports the tolerance error first.
-    detect_schema_drift(&reader, &recorded_messages, &config, &workspace_root)?;
+    detect_schema_drift(
+        &reader,
+        &recorded_messages,
+        &config,
+        &workspace_root,
+        &earlier,
+    )?;
 
     // `--record-out`: the output copies each produced topic's channel from this
     // bag's table, so read it while the reader is still here.
@@ -1997,6 +2034,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
                 })?
                 .into_iter()
                 .filter(|c| !c.topic.starts_with(cerulion_bag::RESERVED_PREFIX))
+                .map(|c| earlier.as_served(c))
                 .collect();
             // The current workspace's schema per topic: the frames the output
             // holds are published by the current builds, so it labels them.
@@ -2015,7 +2053,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
             Ok(crate::resim_record_out::RecordOutPlan {
                 path,
                 channels,
-                catalog: reader.schema_catalog(),
+                catalog: earlier.catalog_as_served(reader.schema_catalog()),
                 current,
             })
         })
@@ -2060,7 +2098,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
 /// The schema-drift PRE-FLIGHT (exit 2). Compares each recorded
 /// graph-produced topic's recorded schema hash (the first recorded frame's
 /// `WireHeader.schema_hash`, already parsed by the `RecordedMessages` fold)
-/// against the CURRENT workspace's recipe-3 hash for that topic (resolved via
+/// against the CURRENT workspace's wire hash for that topic (resolved via
 /// [`crate::replay_field_registry::FieldRegistry`], the same machinery the
 /// tolerance gate uses). Any topic whose recorded and current hashes disagree is
 /// a [`SchemaDrift`]; a non-empty set is refused with
@@ -2072,9 +2110,11 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
 ///   external/consumed-only topics (whose schema is not in the graph YAML) and
 ///   unresolvable schemas are skipped.
 /// * Skips topics whose bag channel was NOT recorded under the current hash
-///   recipe (a legacy bag would carry a recipe-1 frame hash that is
-///   not comparable to the recipe-3 registry hash — those surface as an
-///   unexplained byte mismatch, out of this preflight's scope).
+///   recipe, unless the earlier recipe's hash maps to a current one (the
+///   reader then serves the frames with it). A legacy bag would carry a
+///   recipe-1 frame hash that is not comparable to the current registry hash:
+///   those surface as an unexplained byte mismatch, out of this preflight's
+///   scope.
 /// * A `channels()` read failure conservatively DISABLES the preflight (the
 ///   replay proceeds) rather than misclassifying a bag read error as schema drift.
 ///
@@ -2085,11 +2125,12 @@ fn detect_schema_drift(
     recorded: &replay_engine::RecordedMessages,
     config: &cerulion_core::graph::GraphConfig,
     workspace_root: &Path,
+    earlier: &crate::bag_hash_remap::EarlierHashes,
 ) -> Result<(), ReplayError> {
     use cerulion_core::trace::bag::HASH_RECIPE;
 
     // Current per-topic produced-schema hashes (workspace `schemas/*.yaml` +
-    // built-in ROS 2 registry), computed codegen-faithfully (recipe 3).
+    // built-in ROS 2 registry), computed codegen-faithfully (current recipe).
     let registry = crate::replay_field_registry::FieldRegistry::from_graph(config, workspace_root);
 
     // Recipe guard: map each recorded topic → whether its channel descriptor was
@@ -2100,6 +2141,9 @@ fn detect_schema_drift(
         Ok(chans) => chans
             .into_iter()
             .filter_map(|c| {
+                // A channel of the earlier recipe whose hash is mapped is
+                // served with the current hash, so it is compared as one.
+                let c = earlier.as_served(c);
                 c.descriptor
                     .map(|d| (c.topic, d.hash_recipe == HASH_RECIPE))
             })

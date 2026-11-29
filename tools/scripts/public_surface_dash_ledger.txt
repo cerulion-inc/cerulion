@@ -34,7 +34,7 @@
 27 crates/cerulion_bagd/src/flashback_plane.rs
 200 crates/cerulion_bagd/src/lib.rs
 3 crates/cerulion_bagd/src/producer_labeling.rs
-13 crates/cerulion_bagd/src/schema_resolve.rs
+12 crates/cerulion_bagd/src/schema_resolve.rs
 12 crates/cerulion_bagd/src/state_coverage.rs
 16 crates/cerulion_bagd/src/trace_drain.rs
 1 crates/cerulion_bagd/src/trace_window.rs
@@ -49,7 +49,7 @@
 12 crates/cerulion_cli_engine/src/account_cmd.rs
 7 crates/cerulion_cli_engine/src/auth.rs
 153 crates/cerulion_cli_engine/src/bag_cmd.rs
-22 crates/cerulion_cli_engine/src/bag_migrate.rs
+20 crates/cerulion_cli_engine/src/bag_migrate.rs
 7 crates/cerulion_cli_engine/src/connect_cmd.rs
 4 crates/cerulion_cli_engine/src/device_binding.rs
 6 crates/cerulion_cli_engine/src/discovery_ladder.rs

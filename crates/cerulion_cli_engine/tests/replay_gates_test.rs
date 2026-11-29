@@ -2775,7 +2775,7 @@ fn write_produced_topic_bag(
     w.finalize().unwrap();
 }
 
-/// The current workspace's recipe-3 schema hash for `topic`, resolved through
+/// The current workspace's wire schema hash for `topic`, resolved through
 /// the SAME field-registry machinery `run_replay`'s preflight uses. Built-in ROS
 /// 2 types (Image/Imu/Vector3) are never shadowed by a workspace schema, so this
 /// value is stable across the discovered workspace root run_replay picks.
@@ -2905,7 +2905,7 @@ fn matching_produced_topic_hash_is_no_drift_and_reaches_engine() {
 // `detect_schema_drift`'s recipe guard — `recipe_current.get(topic) != Some(true)`
 // — SKIPS any produced topic whose channel descriptor was NOT stamped with the
 // current `HASH_RECIPE`: a legacy (recipe-1) bag carries a frame hash that
-// is not comparable to the recipe-3 registry hash, so it proceeds to the engine
+// is not comparable to the current registry hash, so it proceeds to the engine
 // (an unexplained byte mismatch downstream) rather than a spurious schema-drift refusal.
 // The pin below covers that `continue`: it crafts a bag with a GENUINE
 // frame-hash drift but a LEGACY recipe descriptor and proves it is NOT refused
@@ -2967,7 +2967,7 @@ fn legacy_recipe_channel_skips_drift_preflight_and_reaches_engine() {
         &[(topic, "sensor_msgs/Image", 8, stale)],
     );
     // Downgrade the channel to a legacy recipe (1): the recorded frame hash
-    // is now recipe-incomparable to the recipe-3 registry, so the preflight must
+    // is now recipe-incomparable to the current registry, so the preflight must
     // SKIP it even though the frame hash genuinely drifted.
     let patched = downgrade_channel_recipe(&path, 8, 1);
     assert!(
@@ -2988,6 +2988,111 @@ fn legacy_recipe_channel_skips_drift_preflight_and_reaches_engine() {
         other => panic!("expected NodeLoad (reached the engine), got {other:?}"),
     }
     assert_eq!(err.exit_code(), 3);
+}
+
+// ── A recording made with the earlier schema hash ──────────────────
+//
+// A channel recorded with the schema hash before hash recipe 4 is served with
+// the current hash of its type, so the drift preflight compares it like any
+// other. The hashes are literals: the recorded ones are wire captures under
+// the earlier recipe, the current ones the values a stock ROS 2 publisher puts
+// on the wire now (`native_ros2_messages` pins both).
+
+const IMAGE_EARLIER_HASH: u64 = 0xbd08_dafc_eccf_a89e;
+const IMU_EARLIER_HASH: u64 = 0xa993_49e4_f040_ba93;
+const IMU_CURRENT_HASH: u64 = 0x9601_8018_53cd_9e4a;
+
+/// Stamp the produced topic's channel as the earlier release wrote it: hash
+/// recipe 3 and `hash` in the descriptor (the helper above leaves the
+/// descriptor hash 0). Same byte patch as [`downgrade_channel_recipe`].
+fn stamp_channel_earlier(path: &Path, wire_fixed_size: u32, hash: u64) -> usize {
+    let needle = SchemaDescriptor::new(0, wire_fixed_size).encode();
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut patched = 0usize;
+    let mut i = 0usize;
+    while i + DESCRIPTOR_LEN <= bytes.len() {
+        if bytes[i..i + DESCRIPTOR_LEN] == needle[..] {
+            bytes[i + 2..i + 6].copy_from_slice(&3u32.to_le_bytes());
+            bytes[i + 6..i + 14].copy_from_slice(&hash.to_le_bytes());
+            patched += 1;
+            i += DESCRIPTOR_LEN;
+        } else {
+            i += 1;
+        }
+    }
+    std::fs::write(path, &bytes).unwrap();
+    patched
+}
+
+/// The earlier recording of a type that the graph declares: served with the
+/// current hash, it matches, so the replay reaches the engine.
+#[test]
+fn an_earlier_recipe_channel_of_the_graphs_type_clears_the_drift_preflight() {
+    let (_dir, path) = tmp_bag("earlier_matching.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, IMAGE_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMAGE_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad (reached the engine), got {other:?}"),
+    }
+}
+
+/// The earlier recording of ANOTHER type than the graph declares is a real
+/// drift, and the refusal names the hash the frames are SERVED with: the
+/// current hash of the recorded type, not the one on disk.
+#[test]
+fn an_earlier_recipe_channel_of_another_type_is_drift_named_by_its_served_hash() {
+    let (_dir, path) = tmp_bag("earlier_other_type.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Imu", 8, IMU_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMU_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::SchemaDrift { drifts } => {
+            assert_eq!(drifts.len(), 1, "{drifts:?}");
+            assert_eq!(drifts[0].topic, topic);
+            assert_eq!(drifts[0].recorded_hash, IMU_CURRENT_HASH);
+            assert_eq!(drifts[0].current_hash, current_hash(&graph, topic));
+        }
+        other => panic!("expected SchemaDrift, got {other:?}"),
+    }
+}
+
+/// An earlier hash no definition reproduces is not guessed at: the preflight
+/// skips the topic as it skips any recipe it cannot compare, and the replay
+/// reaches the engine.
+#[test]
+fn an_earlier_recipe_hash_nothing_reproduces_is_not_compared() {
+    let (_dir, path) = tmp_bag("earlier_unmatched.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    let unknown = 0x0123_4567_89ab_cdef;
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, unknown)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, unknown) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad, got {other:?}"),
+    }
 }
 
 // ── Tolerance (exit 4) PREEMPTS schema drift (exit 2) ──────────────
