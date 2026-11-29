@@ -47,6 +47,26 @@ harness's measured code against the provenance ledger that ties it to the code t
 
 Experimental: in this release the harness's tools drive a simulated robot only.
 
+## Run a sim workspace (RCP 2, experimental)
+
+Under `CERULION_RCP=2`, `cerulion rcp --sim --workspace <dir>` starts a simulated robot workspace and serves MCP from `cerulion-rcpd` in one command:
+
+```bash
+CERULION_RCP=2 cerulion rcp --sim --workspace examples/rcp_so101
+CERULION_RCP=2 CERULION_RCP_TOKEN=... cerulion rcp --sim --workspace examples/rcp_so101 --http 127.0.0.1:8765
+```
+
+`CERULION_RCP` is read once at launch: unset or `1` selects RCP 1 (the default), `2` selects RCP 2, and any other value (empty included) refuses with one line naming the allowed values. Under RCP 1, `cerulion rcp --sim` keeps starting the harness and `--workspace` refuses with one line naming `CERULION_RCP=2`. Under RCP 2, `cerulion rcp --sim` without `--workspace` refuses instead of starting the RCP 1 harness.
+
+The launcher requires `<dir>/rcp.yaml`, reads only its `graph:` key (`graphs/<name>.yaml`, leaving all other manifest checks to `cerulion-rcpd`), and supervises two child processes by PID:
+
+1. `cerulion graph run <name> --record` with working directory `<dir>`, `CERULION_RCP=2`, stdin connected to null, and both stdout and stderr routed to stderr so stdout carries only MCP messages.
+2. `cerulion-rcpd --manifest <dir>/rcp.yaml` (plus `--http ADDR` when given, keeping `cerulion-rcpd`'s `CERULION_RCP_TOKEN` requirement), with inherited stdio and `CERULION_RCP=2`.
+
+`cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set, otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
+
+When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully by PID (`SIGINT`, bounded wait, then `SIGKILL`) so its recording finalizes cleanly, and exits with `cerulion-rcpd`'s exit code. If the graph child exits first, the CLI stops `cerulion-rcpd` by PID and exits non-zero with one line.
+
 ## Run it
 
 ```bash
