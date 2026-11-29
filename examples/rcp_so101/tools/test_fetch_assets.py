@@ -23,6 +23,14 @@ LICENSE_SHA = "c0c56958ef8be5c1979366896b7e0c7206949a5aa2b23f51429c7f56b10990d3"
 URDF = b"<robot/>\n"
 URDF_SHA = "707bb0a081fb932f22515727ba1bdd5f460d5b91a2085116f5588ea0f848c353"
 URDF_PATH = "Simulation/SO101/so101_new_calib.urdf"
+MESH_URDF = (b'<robot><link name="base"><visual><geometry><mesh filename="assets/base.stl"/></geometry></visual>'
+             b'<collision><geometry><mesh filename="assets/base.stl"/></geometry></collision></link></robot>\n')
+MESH_URDF_SHA = "d2ffd1adf1aeadf109505281208e9ac8b6e0b1a70c4a1eab0b6b580e8c131413"
+ESCAPE_URDF = b'<robot><link name="base"><visual><geometry><mesh filename="../../../escape.stl"/></geometry></visual></link></robot>\n'
+ESCAPE_URDF_SHA = "e901abe5526225130a2f62829a703e0dd214490d931015680a0045241d9b805f"
+MESH = b"solid base\n"
+MESH_SHA = "612cc6097919c3cc9a0662934254bd0db5ca7e9347b36a727edc225ef06e9d7f"
+MESH_PATH = "Simulation/SO101/assets/base.stl"
 
 
 class Fetch(unittest.TestCase):
@@ -57,6 +65,29 @@ class Fetch(unittest.TestCase):
         self.assertEqual(self.run_with({"LICENSE": URDF_SHA, URDF_PATH: URDF_SHA}), 1)
         self.assertFalse(stale.exists())
         self.assertFalse((self.root / "body/robot.urdf").exists())
+
+    def test_each_mesh_the_urdf_names_is_copied_beside_body_robot_urdf(self):
+        (self.upstream / URDF_PATH).write_bytes(MESH_URDF)
+        (self.upstream / MESH_PATH).parent.mkdir()
+        (self.upstream / MESH_PATH).write_bytes(MESH)
+        self.assertEqual(self.run_with({URDF_PATH: MESH_URDF_SHA, MESH_PATH: MESH_SHA}), 0)
+        self.assertEqual((self.root / "body/robot.urdf").read_bytes(), MESH_URDF)
+        self.assertEqual((self.root / "body/assets/base.stl").read_bytes(), MESH)
+        self.assertEqual(sorted(p.name for p in (self.root / "body").rglob("*")), ["assets", "base.stl", "robot.urdf"])
+
+    def test_a_mesh_the_lock_does_not_pin_is_refused_and_nothing_is_copied(self):
+        (self.upstream / URDF_PATH).write_bytes(MESH_URDF)
+        # An unverified file where the mesh would be fetched is never copied.
+        stray = self.root / "assets/so_arm100" / MESH_PATH
+        stray.parent.mkdir(parents=True)
+        stray.write_bytes(MESH)
+        self.assertEqual(self.run_with({URDF_PATH: MESH_URDF_SHA}), 1)
+        self.assertFalse((self.root / "body").exists())
+
+    def test_a_mesh_path_leaving_the_urdf_folder_is_refused(self):
+        (self.upstream / URDF_PATH).write_bytes(ESCAPE_URDF)
+        self.assertEqual(self.run_with({URDF_PATH: ESCAPE_URDF_SHA}), 1)
+        self.assertFalse((self.root / "body").exists())
 
     def test_a_path_escaping_assets_is_refused(self):
         for dest, path in [("..", "LICENSE"), ("so_arm100", "../../LICENSE"), ("/tmp", "LICENSE")]:
