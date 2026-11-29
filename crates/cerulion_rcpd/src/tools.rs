@@ -26,12 +26,14 @@
 //! The latch is persisted as a file beside the receipt log
 //! (`<receipts>.estop`). A daemon that starts and finds the file starts with
 //! the latch closed (so does a file whose presence cannot be read). Under
-//! `limits.estop_clear: agent` (the default) `estop_clear` writes an `intent`
-//! receipt, deletes the file, opens the latch and journals its own
-//! latch-gated frame; deleting the file and restarting the daemon also clears
-//! it. Under `operator` `estop_clear` is not listed, a call to it is receipted
-//! as `denied`, and deleting the file and restarting the daemon is the only
-//! way to clear it.
+//! [`Rcp::V1`] with `limits.estop_clear: agent` (the default) `estop_clear`
+//! writes an `intent` receipt, deletes the file, opens the latch and journals
+//! its own latch-gated frame; deleting the file and restarting the daemon also
+//! clears it. Under [`Rcp::V1`] `operator`, `estop_clear` is not listed, a
+//! call to it is receipted as `denied`, and deleting the file and restarting
+//! the daemon is the only way to clear it. Under [`Rcp::V2`],
+//! [`ensure_latch_file`] creates the file at start and `estop_clear` opens
+//! only the in-memory latch without deleting the file.
 //!
 //! `estop` closes the latch first, then takes `latch_io`, closes it again,
 //! writes the file and its `intent` receipt, and queues its frame.
@@ -100,25 +102,19 @@ pub fn latch_path(receipts: &Path) -> PathBuf {
 /// absent. An existing file is left untouched.
 ///
 /// Called under [`Rcp::V2`] after [`ReceiptLock::acquire`] and before
-/// [`ToolHost::open`] so RCP 2 starts latched on every start and a later
-/// RCP 1 launch on the same workspace also starts latched.
+/// [`ToolHost::open`] so every RCP 2 start (and any later RCP 1 start on the
+/// same workspace) starts latched.
 ///
 /// # Errors
 ///
-/// [`RcpdError::Receipts`] when the file's presence cannot be checked or the
-/// file cannot be created and synced.
+/// [`RcpdError::Receipts`] when the file cannot be checked, created or synced.
 pub fn ensure_latch_file(receipts: &Path) -> Result<(), RcpdError> {
     let latch_file = latch_path(receipts);
-    let fail = |reason: String| RcpdError::Receipts {
+    let fail = |op: &str, e: std::io::Error| RcpdError::Receipts {
         path: receipts.to_path_buf(),
-        reason,
+        reason: format!("cannot {op} latch file {}: {e}", latch_file.display()),
     };
-    if latch_file.try_exists().map_err(|e| {
-        fail(format!(
-            "cannot check latch file {}: {e}",
-            latch_file.display()
-        ))
-    })? {
+    if latch_file.try_exists().map_err(|e| fail("check", e))? {
         return Ok(());
     }
     use std::io::Write;
@@ -126,21 +122,10 @@ pub fn ensure_latch_file(receipts: &Path) -> Result<(), RcpdError> {
         .create_new(true)
         .write(true)
         .open(&latch_file)
-        .map_err(|e| {
-            fail(format!(
-                "cannot create latch file {}: {e}",
-                latch_file.display()
-            ))
-        })?;
+        .map_err(|e| fail("create", e))?;
     file.write_all(b"rcp 2 start\n")
         .and_then(|()| file.sync_all())
-        .map_err(|e| {
-            fail(format!(
-                "cannot sync latch file {}: {e}",
-                latch_file.display()
-            ))
-        })?;
-    Ok(())
+        .map_err(|e| fail("sync", e))
 }
 
 fn lock_path(receipts: &Path) -> PathBuf {
@@ -999,26 +984,28 @@ impl ToolHost {
             }
         };
         // Under RCP 2, `<receipts>.estop` stays on disk so every restart and
-        // any later RCP 1 launch on the same workspace starts latched;
-        // `estop_clear` opens only the in-memory latch.
-        if !self.rcp.is_v2() {
-            match std::fs::remove_file(&self.latch_file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    let failed = record(ReceiptOutcome::Error(String::from("clear_failed")));
-                    return Opened::refused(failed, |_| {
-                        refusal(
-                            "clear_failed",
-                            &format!(
-                                "the e-stop stays engaged: the latch file {} could not be deleted: {e}",
-                                self.latch_file.display()
-                            ),
-                            Some(&intent),
-                            json!({ "estopped": self.estopped() }),
-                        )
-                    });
-                }
+        // any later RCP 1 launch starts latched; `estop_clear` opens only memory.
+        let remove = if self.rcp.is_v2() {
+            Ok(())
+        } else {
+            std::fs::remove_file(&self.latch_file)
+        };
+        match remove {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let failed = record(ReceiptOutcome::Error(String::from("clear_failed")));
+                return Opened::refused(failed, |_| {
+                    refusal(
+                        "clear_failed",
+                        &format!(
+                            "the e-stop stays engaged: the latch file {} could not be deleted: {e}",
+                            self.latch_file.display()
+                        ),
+                        Some(&intent),
+                        json!({ "estopped": self.estopped() }),
+                    )
+                });
             }
         }
         Opened::cleared(intent, self.latch.swap(false, Ordering::SeqCst))
@@ -1359,62 +1346,43 @@ mod tests {
     }
 
     #[test]
-    fn ensure_latch_file_creates_when_absent_and_preserves_existing_file() {
+    fn ensure_latch_file_creates_preserves_and_refuses_bad_paths() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let receipts = dir.path().join("log.jsonl");
-        let latch_file = latch_path(&receipts);
-        assert!(!latch_file.exists());
-        super::ensure_latch_file(&receipts).expect("create absent latch file");
-        assert!(latch_file.exists());
-        assert_eq!(
-            std::fs::read_to_string(&latch_file).expect("read latch"),
-            "rcp 2 start\n"
-        );
-        std::fs::write(&latch_file, "operator stop\n").expect("write custom reason");
-        super::ensure_latch_file(&receipts).expect("preserve existing latch file");
-        assert_eq!(
-            std::fs::read_to_string(&latch_file).expect("read preserved latch"),
-            "operator stop\n"
-        );
-    }
+        let r = dir.path().join("log.jsonl");
+        let latch = latch_path(&r);
+        super::ensure_latch_file(&r).expect("create absent");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "rcp 2 start\n");
+        std::fs::write(&latch, "operator stop\n").unwrap();
+        super::ensure_latch_file(&r).expect("preserve existing");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "operator stop\n");
 
-    #[test]
-    fn ensure_latch_file_refuses_missing_parent_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let receipts = dir.path().join("missing/log.jsonl");
-        let err = super::ensure_latch_file(&receipts).expect_err("missing dir must fail");
-        assert!(matches!(err, crate::RcpdError::Receipts { .. }), "{err:?}");
-        assert!(!latch_path(&receipts).exists());
-    }
+        let missing = dir.path().join("missing/log.jsonl");
+        assert!(matches!(
+            super::ensure_latch_file(&missing),
+            Err(crate::RcpdError::Receipts { .. })
+        ));
+        assert!(!latch_path(&missing).exists());
 
-    #[cfg(unix)]
-    #[test]
-    fn ensure_latch_file_refuses_dangling_symlink() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let receipts = dir.path().join("log.jsonl");
-        let latch_file = latch_path(&receipts);
-        std::os::unix::fs::symlink(dir.path().join("missing/target"), &latch_file)
-            .expect("dangling symlink");
-        let err = super::ensure_latch_file(&receipts).expect_err("dangling symlink must fail");
-        assert!(matches!(err, crate::RcpdError::Receipts { .. }), "{err:?}");
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.jsonl");
+            std::os::unix::fs::symlink(dir.path().join("missing/t"), latch_path(&sym)).unwrap();
+            assert!(matches!(
+                super::ensure_latch_file(&sym),
+                Err(crate::RcpdError::Receipts { .. })
+            ));
+        }
     }
 
     #[test]
     fn rcp2_open_latch_opens_memory_without_deleting_the_latch_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let receipts = dir.path().join("log.jsonl");
-        super::ensure_latch_file(&receipts).expect("create latch file");
-        let (host, _) = host("rcp2_keep", &receipts);
-        let host = host.with_rcp(crate::Rcp::V2);
-        assert_eq!(host.rcp(), crate::Rcp::V2);
-        assert!(host.estopped(), "rcp 2 starts latched");
-        let seen = host.engages.load(Ordering::SeqCst);
-        let (_, was_estopped) = host.open_latch("d", seen).result.expect("clear");
-        assert!(was_estopped);
-        assert!(!host.estopped(), "in-memory latch opens");
-        assert!(
-            latch_path(&receipts).exists(),
-            "rcp 2 never deletes the latch file"
-        );
+        let r = dir.path().join("log.jsonl");
+        super::ensure_latch_file(&r).unwrap();
+        let h = host("rcp2_keep", &r).0.with_rcp(crate::Rcp::V2);
+        assert!(h.rcp() == crate::Rcp::V2 && h.estopped());
+        let seen = h.engages.load(Ordering::SeqCst);
+        let (_, was) = h.open_latch("d", seen).result.expect("clear");
+        assert!(was && !h.estopped() && latch_path(&r).exists());
     }
 }
