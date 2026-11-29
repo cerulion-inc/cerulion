@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One immutable Body built from the Robot card and URDF.
 
+pub(crate) mod kinematics;
 pub(crate) mod release;
 mod urdf;
 
@@ -22,6 +23,7 @@ const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, PartialEq)]
 pub struct BodyView {
     card: RobotCard,
+    geometry: kinematics::Geometry,
     joints: Vec<urdf::Joint>,
     /// Card and URDF disagreements; any one blocks motion.
     differences: Vec<Value>,
@@ -41,6 +43,26 @@ struct RobotCard {
     embodiment: String,
     groups: BTreeMap<String, Vec<String>>,
     sensors: Vec<Sensor>,
+    #[serde(default)]
+    tips: BTreeMap<String, Tip>,
+    #[serde(default)]
+    grippers: BTreeMap<String, Gripper>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tip {
+    link: String,
+    point: [f64; 3],
+    approach: [f64; 3],
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gripper {
+    joint: String,
+    open: f64,
+    closed: f64,
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -87,18 +109,63 @@ impl BodyView {
         let card_bytes = read_source(&card_file)?;
         // Deserialize mappings before the typed card so repeated group keys fail
         // instead of overwriting a group's membership.
-        let card: RobotCard = serde_yaml::from_slice(&card_bytes)
-            .and_then(serde_yaml::from_value)
-            .map_err(|err| body_error(&card_file, err.to_string()))?;
+        let yaml_error = |err: serde_yaml::Error| body_error(&card_file, err.to_string());
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&card_bytes).map_err(yaml_error)?;
+        for key in ["tips", "grippers"] {
+            if let Some(groups) = yaml[key].as_mapping() {
+                for (group, entry) in groups {
+                    if !entry.is_mapping() {
+                        return Err(body_error(
+                            &card_file,
+                            format!("{key}.{} must be a map", group.as_str().unwrap_or("?")),
+                        ));
+                    }
+                }
+            }
+        }
+        let card: RobotCard = serde_yaml::from_slice(&card_bytes).map_err(yaml_error)?;
         if card.schema != "rcp.card/1" {
             return Err(body_error(
                 &card_file,
                 format!("expected rcp.card/1, got {:?}", card.schema),
             ));
         }
+        for (name, populated) in [
+            ("tips", !card.tips.is_empty()),
+            ("grippers", !card.grippers.is_empty()),
+        ] {
+            if populated && card.embodiment != "arm" {
+                return Err(body_error(
+                    &card_file,
+                    format!("{name} requires an arm Body"),
+                ));
+            }
+        }
         let urdf_file = base.join(urdf_path);
         let urdf_bytes = read_source(&urdf_file)?;
-        let (mut joints, fixed) = urdf::parse(&urdf_file, &urdf_bytes)?;
+        let (mut joints, fixed, geometry) = urdf::parse(&urdf_file, &urdf_bytes, &card)?;
+        for (group, g) in &card.grippers {
+            let fail = |field| body_error(&card_file, format!("grippers.{group}.{field}"));
+            if !card
+                .groups
+                .get(group)
+                .is_some_and(|names| names.as_slice() == [g.joint.as_str()])
+            {
+                return Err(fail("joint must be the only joint in its group"));
+            }
+            let joint = joints
+                .iter()
+                .find(|j| j.name == g.joint)
+                .ok_or_else(|| fail("joint must be actuated"))?;
+            for (field, value) in [("open", g.open), ("closed", g.closed)] {
+                if !joint.contains_position(value) {
+                    return Err(body_error(
+                        &card_file,
+                        format!("grippers.{group}.{field} must be inside the joint limits"),
+                    ));
+                }
+            }
+        }
         let differences = reconcile(&card.groups, &mut joints, &fixed);
         let records = [
             ("robot_card", card_path, card_bytes.as_slice()),
@@ -106,6 +173,7 @@ impl BodyView {
         ];
         Ok(Self {
             card,
+            geometry,
             joints,
             differences,
             unmapped_cameras: Vec::new(),
@@ -131,6 +199,10 @@ impl BodyView {
             release::Plan::Real(reason) => Some(reason),
             release::Plan::Simulation => None,
         }
+    }
+
+    pub(crate) fn tip_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.card.tips.keys().map(String::as_str)
     }
 
     pub(crate) fn is_arm(&self) -> bool {
@@ -241,7 +313,7 @@ impl BodyView {
             .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind,
                 "available": sensor.kind == "camera" && self.available_cameras.contains(&sensor.name) }))
             .collect();
-        json!({
+        let mut doc = json!({
             "schema": "rcp.body/1",
             "identity": self.card.identity,
             "embodiment": self.card.embodiment,
@@ -255,7 +327,13 @@ impl BodyView {
                 .map(|camera| json!({"kind":"camera_not_in_card","camera":camera})))
                 .collect::<Vec<_>>(),
             "unavailable": self.card.identity.unavailable().collect::<Vec<_>>(),
-        })
+        });
+        if self.is_arm() {
+            doc["frame"] = json!(self.geometry.frame);
+            doc["tips"] = self.card.tips.iter().map(|(group,t)| json!({"group":group,"link":t.link,"point":t.point,"approach":t.approach})).collect();
+            doc["grippers"] = self.card.grippers.iter().map(|(group,g)| json!({"group":group,"joint":g.joint,"open":g.open,"closed":g.closed})).collect();
+        }
+        doc
     }
 }
 

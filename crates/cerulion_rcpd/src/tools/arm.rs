@@ -30,7 +30,7 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     [
         (
             STATE,
-            "Read the newest driver observation.",
+            "Read measured joints and each tool tip position (x, y, z metres) and approach direction in the root frame named by describe_robot.",
             empty.clone(),
             SafetyClass::Read,
         ),
@@ -317,8 +317,15 @@ impl ToolHost {
                             call.deny("source_stale", "no driver observation has arrived")
                         })?
                         .0;
+                    let tips = body
+                        .observed_tips(&observation)
+                        .map_err(|message| call.deny("source_stale", message))?;
+                    let mut state = json!(observation);
+                    if body.tip_names().len() != 0 {
+                        state["tips"] = tips;
+                    }
                     let receipt = self.record(STATE, &call.digest, ReceiptOutcome::Ok);
-                    Ok(receipted_read(json!(observation), receipt.as_ref()))
+                    Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
                 MOVE => self.arm_move(body, &call, args, cancel).await,

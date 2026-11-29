@@ -669,6 +669,13 @@ from group names to case-sensitive joint names), and `sensors` (a list of
 `{name, kind}` objects). Groups and sensors may be empty. Unknown or repeated
 keys fail the load.
 
+An arm card may describe `tips` and `grippers`, both maps keyed by group.
+A tip needs a URDF `link`, a finite `point: [x, y, z]` in metres and a
+nonzero finite `approach: [x, y, z]` pointing along the tool, both in that
+link's frame. Every joint in its group must lie on the chain from the unique
+root to the link. A gripper names its group's only `joint` and its `open`
+and `closed` positions in the joint's units, within its URDF limits.
+
 ### URDF and limits
 
 Both sources must be regular files, up to 1 MiB each.
@@ -700,6 +707,8 @@ inspect each difference.
 | `identity`, `embodiment` | As declared by the card. |
 | `signature` | `absent` for card v1. |
 | `confirmation` | `status` is `confirmed_by_release` for a release-listed simulation and `unconfirmed` otherwise. The lowercase SHA-256 `fingerprint` covers the roles, paths and bytes of both Body sources, with the card first. |
+| `frame` | URDF root link used for tip positions and directions. Null when no unique root is declared; a tip requires one. |
+| `tips[]`, `grippers[]` | Each entry has its `group` and the fields declared in the card. Empty if none are declared. |
 | `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
 | `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
@@ -756,6 +765,11 @@ names. No driver or camera topic may repeat another one, a `state` topic or
 an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
 because no limit check could apply to its commands. RCP 1 rejects `driver`.
+
+When the card declares tips, the `tips` object in `state` gives each named group's measured `position`
+(x, y, z in metres) and unit `approach` (x, y, z), in the Body's `frame`.
+These use every joint on the chain, including joints outside the tip group.
+A missing chain joint returns `source_stale`; wait for a full observation.
 
 An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
 reads the newest driver observation as JSON, even while stopped, or returns

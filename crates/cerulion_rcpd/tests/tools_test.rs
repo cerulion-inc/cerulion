@@ -448,3 +448,21 @@ async fn local_only_journal_refuses_remote_tools_but_delivers_local_calls_and_em
     assert_eq!(delivered[0]["args"], json!({"q":[1.25,-2.5]}));
     assert_eq!(delivered[1]["tool"], ESTOP_TOOL);
 }
+
+#[tokio::test]
+async fn state_serves_the_declared_tool_point_from_the_observation_while_stopped() {
+    // docs/rcp.md:769-772. A 0.1 m lever rotated 0.25 rad about +z.
+    let card = arm_vectors::CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
+        + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [1, 0, 0]}}\n";
+    let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, false, true).await;
+    rig.observe(2, true).await;
+    let (error, state) = arm_vectors::call(&rig.client, "state", json!({})).await;
+    assert!(!error);
+    let tip = &state["tips"]["arm"];
+    for (axis, v) in [("x", 0.968912421711), ("y", 0.247403959255), ("z", 0.)] {
+        assert!((tip["position"][axis].as_f64().unwrap() - 0.1 * v).abs() < 1e-12);
+        assert!((tip["approach"][axis].as_f64().unwrap() - v).abs() < 1e-12);
+    }
+    assert_eq!(rig.stages("state").last().unwrap(), "ok");
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
