@@ -76,6 +76,31 @@ request may carry `x-cerulion-caller: <caller>` (1 to 200 characters from
 `[A-Za-z0-9:._@/-]`); a tool call it carries is receipted under that caller
 instead of `rcp-agent`, and a repeated or malformed value fails the call.
 
+## RCP version switch
+
+`CERULION_RCP` selects which protocol behaviour `cerulion-rcpd` serves, read
+once at launch:
+
+- unset or `1` selects RCP 1, the default;
+- `2` selects RCP 2, which is experimental and incomplete;
+- any other value, including the empty string, refuses to start with one
+  stderr line naming the allowed values and the given value, and exits with
+  status 2 before opening the manifest, the transport or the receipt lock.
+
+At launch `cerulion-rcpd` logs the resolved RCP number at `info` level
+(`rcp = 1` or `rcp = 2`) and reports it in the MCP `initialize` result under
+`capabilities.experimental["cerulion.rcp"]` as `{"number": 1}` or
+`{"number": 2}`.
+
+Under RCP 2, `cerulion-rcpd` starts stopped on every start: after taking
+`<receipts>.lock`, it creates `<receipts>.estop` when absent and leaves an
+existing file untouched. Calling `estop_clear` under
+`limits.estop_clear: agent` opens only the in-memory latch and never deletes
+`<receipts>.estop`, so every restart and any later RCP 1 launch on the same
+receipt log starts with the e-stop engaged. Deleting `<receipts>.estop`
+clears only RCP 1 and never releases RCP 2. Under RCP 1, behaviour is
+unchanged.
+
 ## The manifest
 
 ```yaml
