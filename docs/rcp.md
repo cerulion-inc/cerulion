@@ -596,16 +596,16 @@ clears it: a crash, a stop or restart of `cerulion-netd` (which stops
 `cerulion-netd` starts `cerulion-remoted` again, after a wait of at least
 5 s, only while this machine still serves (a live export or
 `CERULION_NETD_LISTEN`); when it no longer serves, `cerulion rcp` cannot reach
-rcpd, so clear rcpd's latch locally (delete `<receipts>.estop` and restart
-rcpd, or call `estop_clear` from a local client under
+rcpd, so clear rcpd's latch locally (under RCP 1, delete `<receipts>.estop`
+and restart rcpd; under either, call `estop_clear` from a local client under
 `limits.estop_clear: agent`). No verb reads the latch back, so
 while you need the e-stop engaged, engage it again after any reconnect or any
 restart you did not make to clear it. To clear both latches, restart
 `cerulion-remoted` on the robot, then clear rcpd's latch: `estop_clear` under
 `limits.estop_clear: agent` (after restarting the MCP server in your MCP
-client, since `cerulion rcp` exits when `cerulion-remoted` restarts), or
-deleting `<receipts>.estop` and restarting rcpd. rcpd's latch holds across
-rcpd restarts through that file. If rcpd cannot write the file, it logs an
+client, since `cerulion rcp` exits when `cerulion-remoted` restarts), or,
+under RCP 1, deleting `<receipts>.estop` and restarting rcpd. rcpd's latch
+holds across rcpd restarts through that file. If rcpd cannot write the file, it logs an
 error and its e-stop may not survive an rcpd restart: after one, engage the
 e-stop again. While the ops
 latch is clear, `estop_clear` reaches rcpd like any other tool call. Clients
