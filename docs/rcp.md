@@ -712,36 +712,19 @@ an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
 because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
-An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
-reads the newest driver observation as JSON, even while stopped, or returns
-`source_stale` if none has arrived. Reads do not publish commands.
+An arm Body adds `state {}` and `hold {}`. `state` reads the newest driver
+observation as JSON, even while stopped, or returns `source_stale` if none
+has arrived. Reads do not publish commands. An answered command returns
+`operation_id`, `outcome`, optional `reason`, `observation_seq`, `stop` and
+a terminal `receipt`.
 
-`move_joints` takes a nonempty `targets` object keyed by actuated joint name.
-Each joint target takes exactly two finite numbers, `position` and `speed`
-in the Body's units. The first failed check returns `invalid_args`,
-`unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
-`out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
-are inclusive and speed must be positive and at most the URDF maximum.
-Each refusal is receipted `denied` and publishes no command. A move needs
-every targeted joint in an observation received less than one second ago.
+`hold` and `estop` never wait behind another call. `hold` is refused while
+latched. Because both only reduce motion, they publish first and write their
+intent receipt right after. A receipt that cannot be written is logged as an
+error, and the published command stands. An acknowledged stop's `motion` can
+be `stopping`; read `state` to see how the joints settle.
 
-A move writes an intent receipt before publishing. Its deadline is the
-greatest absolute target distance divided by its requested speed, plus three
-seconds. If the driver does not answer, the result is `unknown` with
-`may_have_executed: true`, and the daemon engages the e-stop. After dispatch,
-the deadline and receipt still apply if the MCP client cancels its request;
-a move cancelled before dispatch is not published.
-An answered command returns `operation_id`, `outcome`, optional `reason`,
-`observation_seq`, optional `joints`, `stop` and a terminal `receipt`.
-
-`hold` and `estop` can reach the driver while a move waits for an outcome.
-`hold` is refused while latched. Because both only reduce motion, they
-publish first and write their intent receipt right after. A receipt that
-cannot be written is logged as an error, and the published command stands.
-An acknowledged stop's `motion` can be `stopping`; read `state` to see how
-the joints settle.
-
-Under RCP 2 all four commands carry a stop generation. With a driver, call
+Under RCP 2 `hold`, `estop` and `estop_clear` carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
 `estop_clear` uses the observed stop generation and opens the daemon's latch
 only after the driver acknowledges that generation and the terminal receipt

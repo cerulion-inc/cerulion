@@ -629,8 +629,8 @@ impl ToolHost {
                 .annotate(safety_annotations(SafetyClass::Read).idempotent(true)),
             );
         }
-        if let Some(body) = self.arm_body() {
-            out.extend(arm::catalog(body));
+        if self.arm_body().is_some() {
+            out.extend(arm::catalog());
         }
         out
     }
@@ -645,8 +645,7 @@ impl ToolHost {
         client_cancelled: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> CallToolResult {
         let urgent_stop = name == ESTOP_TOOL && self.rcp.is_v2() && self.journal.has_driver();
-        let arm_motion =
-            matches!(name.as_str(), arm::MOVE | arm::HOLD) && self.arm_body().is_some();
+        let arm_motion = name == arm::HOLD && self.arm_body().is_some();
         if !urgent_stop && !arm_motion {
             return self.call(&name, args).await;
         }
@@ -662,13 +661,8 @@ impl ToolHost {
                 if urgent_stop {
                     host.estop_after_engage(&args.unwrap_or_default()).await
                 } else {
-                    host.arm_call(
-                        host.arm_body().expect("arm Body"),
-                        &name,
-                        args.unwrap_or_default(),
-                        Some(cancelled),
-                    )
-                    .await
+                    host.arm_call(&name, args.unwrap_or_default(), Some(cancelled))
+                        .await
                 }
             };
             match caller {
@@ -690,11 +684,8 @@ impl ToolHost {
         if name == ESTOP_CLEAR_TOOL {
             return self.estop_clear(&args).await;
         }
-        if let Some(body) = self
-            .arm_body()
-            .filter(|_| matches!(name, arm::MOVE | arm::HOLD | arm::STATE))
-        {
-            return self.arm_call(body, name, args, None).await;
+        if self.arm_body().is_some() && matches!(name, arm::HOLD | arm::STATE) {
+            return self.arm_call(name, args, None).await;
         }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);

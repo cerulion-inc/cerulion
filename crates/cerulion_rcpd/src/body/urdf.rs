@@ -29,24 +29,7 @@ enum Kind {
     Prismatic,
 }
 
-pub(super) struct Actuation {
-    pub(super) position: Option<(f64, f64)>,
-    pub(super) speed: f64,
-}
-
 impl Joint {
-    pub(super) fn actuation(&self) -> Option<Actuation> {
-        self.effort?;
-        Some(Actuation {
-            position: if self.kind == Kind::Continuous {
-                None
-            } else {
-                Some((self.lower?, self.upper?))
-            },
-            speed: self.speed?,
-        })
-    }
-
     pub(super) fn missing_fields(&self) -> Vec<&'static str> {
         let bounded = self.kind != Kind::Continuous;
         [
