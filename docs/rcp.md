@@ -726,6 +726,8 @@ be `stopping`; read `state` to see how the joints settle.
 
 Under RCP 2 `hold`, `estop` and `estop_clear` carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
-`estop_clear` uses the observed stop generation and opens the daemon's latch
-only after the driver acknowledges that generation and the terminal receipt
-is durable. A newer stop wins, and the latch file stays on disk.
+`estop_clear` needs a driver observation received less than one second ago;
+otherwise it returns `source_stale` and publishes nothing. It uses the
+observed stop generation and opens the daemon's latch only after the driver
+acknowledges that generation and the terminal receipt is durable. A newer
+stop wins, and the latch file stays on disk.

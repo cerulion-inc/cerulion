@@ -21,7 +21,7 @@ pub(super) fn catalog() -> impl Iterator<Item = Tool> {
         ),
         (
             HOLD,
-            "Preempt the current move and hold the measured pose.",
+            "Hold the measured pose.",
             empty,
             SafetyClass::Reversible,
         ),

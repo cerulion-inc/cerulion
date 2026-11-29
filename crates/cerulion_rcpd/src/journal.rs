@@ -21,7 +21,9 @@
 //! pending. A latch-gated call (every mutating tool) is published only while
 //! the shared e-stop latch is clear; the check runs immediately before the
 //! publish. A latch-gated call whose caller stopped waiting is never
-//! published.
+//! published. Under RCP 2 the driver's `hold`, `estop` and `estop_clear`
+//! also ride the urgent queue, so none waits behind a slow call; an arm
+//! command other than a stop is dropped once its caller is gone.
 //!
 //! Because the calls topic is an input the graph consumes, a `--record` bag
 //! holds every published call, and `cerulion bag play --resim all --verify`
