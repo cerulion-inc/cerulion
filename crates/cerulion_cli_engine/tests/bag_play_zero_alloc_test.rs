@@ -345,6 +345,7 @@ fn the_play_loop_allocates_nothing_per_frame() {
     );
 
     assert_play_loop_is_flat(&small, &large, N);
+    assert_earlier_recipe_play_loop_is_flat();
 }
 
 /// The play loop of `small` and `large` (the same bag at N and 2N frames)
@@ -392,9 +393,10 @@ fn assert_play_loop_is_flat(small: &Path, large: &Path, n: usize) {
 /// A recording made with the earlier schema hash is played with the hash
 /// rewritten in a copy reserved before the loop: that adds no per-frame
 /// allocation. `geometry_msgs/PoseStamped` is a type whose hash moved; both
-/// hashes are wire captures, not computed here.
-#[test]
-fn the_play_loop_allocates_nothing_per_frame_for_an_earlier_recipe_bag() {
+/// hashes are wire captures, not computed here. Called from the one `#[test]`
+/// body above: a second `#[test]` would run concurrently and race the
+/// process-global counters.
+fn assert_earlier_recipe_play_loop_is_flat() {
     const CURRENT: u64 = 0x3fc2_d60f_d831_0b34;
     const EARLIER: u64 = 0x7bae_8da2_598b_0993;
     const N: usize = 5_000;
