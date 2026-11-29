@@ -17,6 +17,7 @@ pub(crate) fn command(raw: Result<&str, impl Display>) -> (Input, Option<String>
         Ok(raw) => raw,
         Err(err) => return (Input::CommandUnreadable(None), Some(err.to_string())),
     };
+    // The RCP JSON codec owns the strings and maps so commands can outlive the input loan.
     match CommandFrame::parse(raw) {
         Ok(frame) => (Input::Command(frame), None),
         Err(err) => {
@@ -45,6 +46,7 @@ pub(crate) fn joint_state(
     if nsec >= NS_PER_SECOND {
         return Err("joint state nanoseconds out of range");
     }
+    // Own decoded joint names and readings so the latest pose outlives the input loan.
     JointSample::from_parts(
         sec * NS_PER_SECOND + nsec,
         joint_names::decode(names).ok_or("invalid joint state name array")?,
