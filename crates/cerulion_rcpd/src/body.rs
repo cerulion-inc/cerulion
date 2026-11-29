@@ -246,6 +246,17 @@ impl BodyView {
         self.card.embodiment == "arm"
     }
 
+    pub(crate) fn camera_calibration(
+        &self,
+        name: &str,
+    ) -> Option<(calibration::Intrinsics, &calibration::Mount)> {
+        if !self.depth_cameras.contains(name) {
+            return None;
+        }
+        let sensor = self.card.sensors.iter().find(|s| s.name == name)?;
+        Some((sensor.intrinsics?, sensor.mount.as_ref()?))
+    }
+
     pub(crate) fn reconcile_cameras(
         &mut self,
         cameras: &BTreeMap<String, String>,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::camera::{frame_to_mcp_content, CameraLookupError};
+use crate::camera::{frame_to_mcp_content, Band, CameraLookupError};
 
 pub(crate) const LOOK: &str = "look";
 
@@ -33,7 +33,7 @@ impl ToolHost {
         let excluded = "the camera frame belongs to an excluded or unavailable producer";
         // A remote read needs both rules: the frame's producer was admitted
         // when it was captured, and the topic admits remote access now.
-        let _lease = match self.camera_feed.topic(camera) {
+        let _lease = match self.camera_feed.topic(camera, Band::Colour) {
             Some(topic) if crate::caller::remote().is_some() => {
                 match self.journal.remote_lease(&topic) {
                     Ok(lease) => Some(lease),
@@ -42,7 +42,10 @@ impl ToolHost {
             }
             _ => None,
         };
-        match self.camera_feed.lookup_with_visibility(camera) {
+        match self
+            .camera_feed
+            .lookup_with_visibility(camera, Band::Colour)
+        {
             Ok((_, false)) if crate::caller::remote().is_some() => deny("local_only", excluded),
             Ok((frame, _)) => {
                 let receipt = self.record(LOOK, &digest, ReceiptOutcome::Ok);

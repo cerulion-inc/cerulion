@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Newest-frame camera store and MCP image content builder.
 
-use crate::RcpdError;
+use crate::{manifest::DriverConfig, BodyView, RcpdError};
 use base64::Engine as _;
 use cerulion_core::transport::{
     failure_regime_latch::{FailureRegimeLatch, RegimeDecision},
@@ -50,6 +50,9 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub sha256: String,
+    /// A registered depth stream covers the pixels of this colour image.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub depth: bool,
     #[serde(skip)]
     pub bytes: Arc<[u8]>,
 }
@@ -79,26 +82,57 @@ type SharedStore = Arc<Mutex<BTreeMap<String, Slot>>>;
 
 /// Cheap-to-clone read handle on the newest validated frame per camera.
 #[derive(Debug, Clone, Default)]
-pub struct CameraFeed(SharedStore);
+pub struct CameraFeed {
+    colour: SharedStore,
+    depth: SharedStore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Band {
+    Colour,
+    Depth,
+}
+
+struct Input {
+    name: String,
+    topic: String,
+    band: Band,
+    dimensions: Option<[u32; 2]>,
+}
 
 impl CameraFeed {
+    fn store(&self, band: Band) -> &SharedStore {
+        match band {
+            Band::Colour => &self.colour,
+            Band::Depth => &self.depth,
+        }
+    }
+
     /// Return the newest validated frame for `name`.
     pub fn lookup(&self, name: &str) -> Result<Frame, CameraLookupError> {
-        self.lookup_with_visibility(name).map(|(frame, _)| frame)
+        self.lookup_with_visibility(name, Band::Colour)
+            .map(|(frame, _)| frame)
     }
 
     pub(crate) fn lookup_with_visibility(
         &self,
         name: &str,
+        band: Band,
     ) -> Result<(Frame, bool), CameraLookupError> {
-        let store = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = self
+            .store(band)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let slot = store.get(name).ok_or(CameraLookupError::UnknownCamera)?;
         slot.newest.clone().ok_or(CameraLookupError::NoFrameYet)
     }
 
     /// The topic of camera `name`, if it is configured.
-    pub(crate) fn topic(&self, name: &str) -> Option<String> {
-        let store = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    pub(crate) fn topic(&self, name: &str, band: Band) -> Option<String> {
+        let store = self
+            .store(band)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         store.get(name).map(|slot| slot.topic.clone())
     }
 }
@@ -136,35 +170,86 @@ impl CameraHost {
         manager: Arc<TransportManager>,
         cameras: BTreeMap<String, String>,
     ) -> Result<Self, RcpdError> {
-        for (n, t) in &cameras {
-            if n.is_empty() || !t.starts_with('/') || t.len() > MAX_TOPIC_BYTES {
+        Self::start(
+            manager,
+            cameras
+                .into_iter()
+                .map(|(name, topic)| Input {
+                    name,
+                    topic,
+                    band: Band::Colour,
+                    dimensions: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Subscribe to the colour and registered depth topics of a validated arm driver.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an invalid topic or a depth camera without Body calibration.
+    pub fn for_driver(
+        manager: Arc<TransportManager>,
+        driver: &DriverConfig,
+        body: &BodyView,
+    ) -> Result<Self, RcpdError> {
+        let mut inputs = Vec::new();
+        for (name, topic) in &driver.cameras {
+            let mut dimensions = None;
+            if let Some(depth) = driver.depth.get(name) {
+                let (i, _) = body
+                    .camera_calibration(name)
+                    .ok_or_else(|| RcpdError::Session {
+                        reason: format!("depth camera {name:?} needs calibration"),
+                    })?;
+                dimensions = Some([i.width, i.height]);
+                inputs.push(Input {
+                    name: name.clone(),
+                    topic: depth.clone(),
+                    band: Band::Depth,
+                    dimensions,
+                });
+            }
+            inputs.push(Input {
+                name: name.clone(),
+                topic: topic.clone(),
+                band: Band::Colour,
+                dimensions,
+            });
+        }
+        Self::start(manager, inputs)
+    }
+
+    fn start(manager: Arc<TransportManager>, inputs: Vec<Input>) -> Result<Self, RcpdError> {
+        let feed = CameraFeed::default();
+        for i in &inputs {
+            if i.name.is_empty() || !i.topic.starts_with('/') || i.topic.len() > MAX_TOPIC_BYTES {
                 return Err(RcpdError::Session {
                     reason: "invalid camera or topic".into(),
                 });
             }
-        }
-        let store: SharedStore = Arc::new(Mutex::new(
-            cameras
-                .iter()
-                .map(|(name, topic)| {
-                    let slot = Slot {
-                        topic: topic.clone(),
+            feed.store(i.band)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(
+                    i.name.clone(),
+                    Slot {
+                        topic: i.topic.clone(),
                         newest: None,
-                    };
-                    (name.clone(), slot)
-                })
-                .collect(),
-        ));
-        let feed = CameraFeed(Arc::clone(&store));
+                    },
+                );
+        }
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = if cameras.is_empty() {
+        let thread = if inputs.is_empty() {
             None
         } else {
             let t_stop = Arc::clone(&stop);
+            let store = feed.clone();
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             match std::thread::Builder::new()
                 .name("rcp-camera".into())
-                .spawn(move || run_camera(manager, cameras, store, t_stop, ready_tx))
+                .spawn(move || run_camera(manager, inputs, store, t_stop, ready_tx))
             {
                 Ok(t) => {
                     // A frame published once this returns is read.
@@ -195,8 +280,7 @@ impl CameraHost {
 }
 
 struct Port {
-    name: String,
-    topic: String,
+    input: Input,
     sub: Option<CerulionSubscriber>,
     failures: FailureRegimeLatch,
 }
@@ -239,23 +323,22 @@ fn drain_batch<E>(max: usize, mut take_one: impl FnMut() -> Result<bool, E>) -> 
 
 fn run_camera(
     mgr: Arc<TransportManager>,
-    cameras: BTreeMap<String, String>,
-    store: SharedStore,
+    inputs: Vec<Input>,
+    store: CameraFeed,
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<()>,
 ) {
-    let mut ports = Vec::with_capacity(cameras.len());
-    for (name, topic) in cameras {
+    let mut ports = Vec::with_capacity(inputs.len());
+    for input in inputs {
         let mut failures = FailureRegimeLatch::new();
         // A camera that cannot subscribe now stays empty and is retried
         // below; it never stops the daemon from serving.
-        let sub = open_topic(&mgr, &topic).unwrap_or_else(|e| {
-            log_failure(&mut failures, &name, &topic, &e.to_string());
+        let sub = open_topic(&mgr, &input.topic).unwrap_or_else(|e| {
+            log_failure(&mut failures, &input.name, &input.topic, &e.to_string());
             None
         });
         ports.push(Port {
-            name,
-            topic,
+            input,
             sub,
             failures,
         });
@@ -267,15 +350,20 @@ fn run_camera(
         if now >= retry_at {
             retry_at = now + OPEN_RETRY;
             for p in ports.iter_mut().filter(|p| p.sub.is_none()) {
-                match open_topic(&mgr, &p.topic) {
+                match open_topic(&mgr, &p.input.topic) {
                     Ok(Some(sub)) => {
                         if let Some(suppressed) = p.failures.on_success() {
-                            tracing::info!(camera = %p.name, topic = %p.topic, suppressed, "camera recovered");
+                            tracing::info!(camera = %p.input.name, topic = %p.input.topic, suppressed, "camera recovered");
                         }
                         p.sub = Some(sub);
                     }
                     Ok(None) => {}
-                    Err(e) => log_failure(&mut p.failures, &p.name, &p.topic, &e.to_string()),
+                    Err(e) => log_failure(
+                        &mut p.failures,
+                        &p.input.name,
+                        &p.input.topic,
+                        &e.to_string(),
+                    ),
                 }
             }
         }
@@ -285,12 +373,16 @@ fn run_camera(
                 return;
             }
             let Some(sub) = p.sub.as_ref() else { continue };
-            let (cam, topic, failures) = (p.name.as_str(), p.topic.as_str(), &mut p.failures);
+            let (cam, topic, failures) = (
+                p.input.name.as_str(),
+                p.input.topic.as_str(),
+                &mut p.failures,
+            );
             let mut newest = None;
             let read = drain_batch(DRAIN_BATCH, || {
                 sub.try_receive_one(|msg| {
                     busy = true;
-                    match parse_message(cam, &msg) {
+                    match parse_message(&p.input, &msg) {
                         Ok(frame) => {
                             if let Some(suppressed) = failures.on_success() {
                                 tracing::info!(camera = cam, topic, suppressed, "camera recovered");
@@ -316,8 +408,11 @@ fn run_camera(
                 log_failure(failures, cam, topic, &e.to_string());
             }
             if let Some(frame) = newest {
-                let mut g = store.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(slot) = g.get_mut(&p.name) {
+                let mut g = store
+                    .store(p.input.band)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(slot) = g.get_mut(&p.input.name) {
                     slot.newest = Some(frame);
                 }
             }
@@ -328,7 +423,28 @@ fn run_camera(
     }
 }
 
-fn parse_message(camera: &str, msg: &ReceivedMessage<'_>) -> Result<Frame, &'static str> {
+impl Input {
+    fn validate(
+        &self,
+        format: &str,
+        data: &[u8],
+    ) -> Result<(&'static str, u32, u32), &'static str> {
+        let (mime_type, width, height) = validate_frame(format, data)?;
+        if self.dimensions.is_some_and(|size| size != [width, height]) {
+            return Err("image dimensions differ from the camera calibration");
+        }
+        if self.band == Band::Depth
+            && (format != "16UC1; png compressed"
+                || mime_type != "image/png"
+                || data[24..26] != [16, 0])
+        {
+            return Err("expected a registered 16-bit greyscale depth PNG");
+        }
+        Ok((mime_type, width, height))
+    }
+}
+
+fn parse_message(input: &Input, msg: &ReceivedMessage<'_>) -> Result<Frame, &'static str> {
     let (hdr, payload) = (msg.header(), msg.payload());
     let min = CompressedImage::WIRE_FIXED_SIZE + 8 * CompressedImage::VARIABLE_FIELD_COUNT;
     if hdr.schema_hash != CompressedImage::SCHEMA_HASH || payload.len() < min {
@@ -337,16 +453,17 @@ fn parse_message(camera: &str, msg: &ReceivedMessage<'_>) -> Result<Frame, &'sta
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let r = CompressedImage::build_reader(payload);
         let data = r.data();
-        let (mime_type, width, height) =
-            validate_frame(r.format().map_err(|_| "invalid format field")?, data)?;
+        let format = r.format().map_err(|_| "invalid format field")?;
+        let (mime_type, width, height) = input.validate(format, data)?;
         Ok(Frame {
-            camera: camera.to_owned(),
+            camera: input.name.clone(),
             seq: u64::from(hdr.sequence),
             observed_at_ns: observed_at_ns(r.header_bytes(), hdr.timestamp_ns),
             mime_type,
             width,
             height,
             sha256: cerud::hash::sha256_hex(data),
+            depth: input.band == Band::Colour && input.dimensions.is_some(),
             bytes: Arc::from(data),
         })
     }))
@@ -490,6 +607,35 @@ mod tests {
         png.extend(method);
         png.extend([0; 4]);
         png
+    }
+
+    #[test]
+    fn registered_colour_and_depth_share_geometry_but_not_encoding() {
+        // docs/rcp.md, Camera images: registered depth has the calibrated size
+        // and exact greyscale sample type. Colour keeps its normal encoding.
+        let mut input = Input {
+            name: "front".into(),
+            topic: "/d".into(),
+            band: Band::Depth,
+            dimensions: Some([3, 2]),
+        };
+        let fmt = "16UC1; png compressed";
+        let depth = ihdr(3, 2, 16, 0, [0; 3]);
+        let rgb = ihdr(3, 2, 8, 2, [0; 3]);
+        for _ in 0..2 {
+            assert_eq!(input.validate(fmt, &depth), Ok(("image/png", 3, 2)));
+            for (declared, data) in [
+                (fmt, rgb.as_slice()),
+                ("png", &depth),
+                (fmt, &ihdr(2, 3, 16, 0, [0; 3])),
+                (fmt, &ihdr(3, 2, 16, 2, [0; 3])),
+            ] {
+                assert!(input.validate(declared, data).is_err());
+            }
+        }
+        input.band = Band::Colour;
+        assert_eq!(input.validate("png", &rgb), Ok(("image/png", 3, 2)));
+        assert!(input.validate("png", &ihdr(3, 3, 8, 2, [0; 3])).is_err());
     }
 
     #[test]

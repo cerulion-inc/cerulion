@@ -930,7 +930,14 @@ no valid frame returns `source_stale`.
 The first MCP content block is JSON text with `camera`, `seq`,
 `observed_at_ns`, `mime_type`, `width`, `height` and `sha256`. The second is
 an MCP image carrying the unchanged encoded bytes (`image/png` for the
-SO-101 cameras). A frame is kept only when it is PNG or baseline or
+SO-101 cameras). A camera in `driver.depth` adds `"depth": true` to the
+text block even when its first depth frame has not arrived. Its colour and
+depth streams must have the calibrated dimensions. The depth topic carries
+`sensor_msgs/CompressedImage` with `format: "16UC1; png compressed"`: a
+16-bit greyscale PNG registered to the colour pixels from the same capture.
+Samples give distance along optical z in millimetres; zero means no reading.
+
+A colour frame is kept only when it is PNG or baseline or
 progressive JPEG (SOF0 or SOF2) of at most 4 MiB, its header is valid, and
 its bytes match its `format`: `png`, `jpeg`, `jpg`, `image/png`,
 `image/jpeg`, or `<pixel format>; <png|jpeg|jpg> compressed [<pixel format>]`.
