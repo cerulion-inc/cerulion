@@ -51,7 +51,7 @@ The format crate is a byte-determinism contract plus a torn-tail crash model.
 | Payloads are COPIED into the chunk arena | `write_message` copies immediately; the caller's buffer carries no lifetime obligation after return | `bag_roundtrip_test` |
 | Torn tail is readable | A truncated bag (crash before finalize) recovers every complete chunk; a corrupted chunk body is detected, never silently returned | `bag_crash_recovery_test` |
 | Reserved prefix | `__cerulion/` topics (scheduler trace, nondeterminism markers) are writer-internal; user topics under the prefix are rejected | `bag_validation_test` |
-| Schema identity travels | Every schema entry carries `hash_recipe` (u32) = `HASH_RECIPE` in `cerulion_core::trace::bag`; an absent recipe in old artifacts means the original recipe | `bag_schema_catalog_test`, `bag_roundtrip_test` |
+| Schema identity travels | Every schema entry carries `hash_recipe` (u32) = `HASH_RECIPE` in `cerulion_core::trace::bag`; an absent recipe in old artifacts means the original recipe. A recipe-3 recording (`PREVIOUS_HASH_RECIPE`) is read through `BagReader::install_hash_remap`, a table `cerulion_cli_engine::bag_hash_remap` builds from definitions whose recipe-3 hash is the recorded one; `bag play` patches bytes 0 to 8 of a frame copy instead | `bag_schema_catalog_test`, `bag_roundtrip_test` |
 | Disk writes are `writev(2)` batches | IOV_MAX batching, partial-write resumption, EINTR retry, hard error on no progress | `bag_writer_syscall_test` |
 
 The recorder copies the payload rather than borrowing it. A pointer-stashing
