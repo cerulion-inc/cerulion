@@ -93,7 +93,10 @@ cerulion topic pub /so101/world/joint_target sensor_msgs/JointState \
 ```
 
 The arm turns and the gripper closes in the viewer. Closing the viewer window
-stops the run.
+stops the run. When the worker exits without that (for example the assets are
+not fetched, so it cannot load the scene; its error is in the log), the run
+stops by itself and `cerulion graph run` exits with status 3, naming the
+`mujoco_world` error.
 
 ## Record and replay
 
@@ -149,5 +152,6 @@ worker, which checks the joint, truth and camera cadence in simulation time
 and that a setpoint moves its joint. The others check the asset fetcher, the
 scene against `assets.lock`, the worker's frames and its headless OpenGL
 backend choice, the node's protocol decoder and setpoint rule against
-hand-written bytes, the node's socket handling against a scripted worker,
-and that the graph, the scene and the node name the same topics and cameras.
+hand-written bytes, the node's socket handling and what each of its four
+outputs delivers against a scripted worker, and that the graph, the scene and
+the node name the same topics and cameras.
