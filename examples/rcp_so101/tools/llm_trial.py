@@ -211,6 +211,7 @@ def agent_argv(args: argparse.Namespace, trial_dir: Path, server: list[str], env
             "-c", f'mcp_servers.{SERVER}.env={{CERULION_RCP="2"}}',
             "-c", f"mcp_servers.{SERVER}.startup_timeout_sec=180",
             "-c", f"mcp_servers.{SERVER}.tool_timeout_sec=300",
+            "-c", f'mcp_servers.{SERVER}.default_tools_approval_mode="approve"',
         ]
         if args.effort:
             argv += ["-c", f'model_reasoning_effort="{args.effort}"']
