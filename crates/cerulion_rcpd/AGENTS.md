@@ -5,7 +5,7 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 
 ## Invariants
 - Remote graph/state, journals and external eyes respect producer scope; cached private state stays private. Journal admission survives cancellation through the answer; e-stop stays independent.
-- `CERULION_RCP` is read once in `main` into `Rcp` (`V1` unset/`1`, `V2` for `2`; anything else incl. empty refuses with one stderr line, exit 2, before manifest/transport/lock). Pass `Rcp` explicitly (`ToolHost::with_rcp`, `RcpServer::with_rcp`); no global or second read. Start logs `rcp` at `info`; `initialize` advertises `capabilities.experimental["cerulion.rcp"] = {"number": 1 | 2}`.
+- `CERULION_RCP` is read once in `main` into `Rcp` (`V1` unset/`1`, `V2` for `2`; anything else incl. empty refuses with one stderr line, exit 2, before manifest/transport/lock). `ToolHost` owns it and `RcpServer::with_tools` inherits it; no global or second read. RCP 2 refuses `limits.estop_clear: operator` at startup. Start logs `rcp` at `info`; `initialize` advertises `capabilities.experimental["cerulion.rcp"] = {"number": 1 | 2}`.
 - Deny by default: callable tools are manifest `tools`, `estop`, and `estop_clear` under `limits.estop_clear: agent`. Other names receipt `denied` and never reach the graph. Built-ins cannot be declared.
 - RCP 2 with a Body serves `robot://body` and `describe_robot` from the same parsed document. The tool receipts a read without publishing; mutating manifest calls are denied before the journal.
 - Every call passing lookup receipts in the `cerud` hash chain; `reversible`/`irreversible` writes a synced `intent` before publishing and refuses while e-stopped.

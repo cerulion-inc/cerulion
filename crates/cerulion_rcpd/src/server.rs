@@ -39,7 +39,6 @@ pub struct RcpServer {
     legacy_subscription: Arc<Mutex<Option<AbortHandle>>>,
     tools: Option<Arc<ToolHost>>,
     state: Arc<Vec<StateResource>>,
-    rcp: Rcp,
 }
 
 impl RcpServer {
@@ -50,33 +49,18 @@ impl RcpServer {
             legacy_subscription: Arc::new(Mutex::new(None)),
             tools: None,
             state: Arc::new(Vec::new()),
-            rcp: Rcp::V1,
         }
     }
 
-    /// A handler that also serves `tools` and the `state` resources, using
-    /// `tools`'s configured RCP version.
+    /// A handler that also serves `tools` and the `state` resources, reporting
+    /// `tools`'s configured RCP version in `initialize`.
     pub fn with_tools(feed: GraphFeed, tools: Arc<ToolHost>, state: Vec<StateResource>) -> Self {
-        let rcp = tools.rcp();
         Self {
             feed,
             legacy_subscription: Arc::new(Mutex::new(None)),
             tools: Some(tools),
             state: Arc::new(state),
-            rcp,
         }
-    }
-
-    /// Set which RCP version this handler advertises in `initialize`.
-    #[must_use]
-    pub fn with_rcp(mut self, rcp: Rcp) -> Self {
-        self.rcp = rcp;
-        self
-    }
-
-    /// Which RCP version this handler advertises in `initialize`.
-    pub fn rcp(&self) -> Rcp {
-        self.rcp
     }
 
     fn replace_legacy_subscription(&self, next: Option<AbortHandle>) {
@@ -154,10 +138,11 @@ fn unknown_resource(uri: &str) -> ErrorData {
 
 impl ServerHandler for RcpServer {
     fn get_info(&self) -> ServerConfig {
+        let rcp = self.tools.as_deref().map_or(Rcp::V1, ToolHost::rcp);
         let mut rcp_cap = JsonObject::new();
         rcp_cap.insert(
             String::from("number"),
-            serde_json::Value::from(self.rcp.number()),
+            serde_json::Value::from(rcp.number()),
         );
         let mut experimental = ExperimentalCapabilities::new();
         experimental.insert(String::from(RCP_CAPABILITY_KEY), rcp_cap);
@@ -431,90 +416,46 @@ mod tests {
     }
 
     #[test]
-    fn get_info_reports_the_configured_rcp_number_in_experimental_capabilities() {
-        let mgr = cerulion_core::TransportManager::init_for_test(
-            cerulion_core::TransportConfig {
-                node_name: format!("rcpd_server_info_{}", std::process::id()),
-                ..Default::default()
-            },
-            cerulion_core::testing::iceoryx_test_config(),
-        )
-        .expect("transport");
-        let source = crate::observer::GraphSource::new(
-            mgr,
-            crate::manifest::RobotIdentity {
-                robot: String::from("unit"),
-                nodes: Vec::new(),
-            },
-        );
+    fn get_info_reports_the_rcp_number_in_experimental_capabilities() {
+        let num = |s: &RcpServer| -> Option<u64> {
+            let exp = s.get_info().capabilities.experimental?;
+            exp.get(RCP_CAPABILITY_KEY)?.get("number")?.as_u64()
+        };
+        let tag = format!("rcpd_server_info_{}", std::process::id());
+        let cfg = cerulion_core::TransportConfig {
+            node_name: tag.clone(),
+            ..Default::default()
+        };
+        let shm = cerulion_core::testing::iceoryx_test_config();
+        let mgr = cerulion_core::TransportManager::init_for_test(cfg, shm).expect("transport");
+        let id = crate::manifest::RobotIdentity {
+            robot: "unit".into(),
+            nodes: vec![],
+        };
+        let source = crate::observer::GraphSource::new(mgr.clone(), id);
+        assert_eq!(num(&RcpServer::new(source.feed())), Some(1));
         for (rcp, expected) in [(Rcp::V1, 1u64), (Rcp::V2, 2u64)] {
-            let server = RcpServer::new(source.feed()).with_rcp(rcp);
-            assert_eq!(server.rcp(), rcp);
-            let info = server.get_info();
-            let experimental = info
-                .capabilities
-                .experimental
-                .as_ref()
-                .expect("experimental capabilities present");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let receipts = dir.path().join("log.jsonl");
+            let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let lock = crate::tools::ReceiptLock::acquire(&receipts).expect("lock");
+            let jcfg = crate::manifest::JournalConfig {
+                calls_topic: format!("/{tag}_{expected}/calls"),
+                results_topic: format!("/{tag}_{expected}/results"),
+            };
+            let j = crate::journal::Journal::spawn(mgr.clone(), jcfg, vec![], latch.clone())
+                .expect("journal");
+            let host = ToolHost::open(vec![], j, latch, &receipts, lock)
+                .unwrap()
+                .with_rcp(rcp);
             assert_eq!(
-                experimental
-                    .get(RCP_CAPABILITY_KEY)
-                    .and_then(|o| o.get("number"))
-                    .and_then(serde_json::Value::as_u64),
+                num(&RcpServer::with_tools(
+                    source.feed(),
+                    Arc::new(host),
+                    vec![]
+                )),
                 Some(expected)
             );
         }
-    }
-
-    #[test]
-    fn with_tools_inherits_the_tool_hosts_rcp_version() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let receipts = dir.path().join("log.jsonl");
-        let tag = format!("rcpd_server_tools_rcp_{}", std::process::id());
-        let mgr = cerulion_core::TransportManager::init_for_test(
-            cerulion_core::TransportConfig {
-                node_name: tag.clone(),
-                ..Default::default()
-            },
-            cerulion_core::testing::iceoryx_test_config(),
-        )
-        .expect("transport");
-        let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let lock = crate::tools::ReceiptLock::acquire(&receipts).expect("lock");
-        crate::tools::ensure_latch_file(&receipts).expect("latch file");
-        let journal = crate::journal::Journal::spawn(
-            mgr.clone(),
-            crate::manifest::JournalConfig {
-                calls_topic: format!("/{tag}/calls"),
-                results_topic: format!("/{tag}/results"),
-            },
-            Vec::new(),
-            latch.clone(),
-        )
-        .expect("journal");
-        let host = Arc::new(
-            ToolHost::open(Vec::new(), journal, latch, &receipts, lock)
-                .expect("host")
-                .with_rcp(Rcp::V2),
-        );
-        let source = crate::observer::GraphSource::new(
-            mgr,
-            crate::manifest::RobotIdentity {
-                robot: String::from("unit"),
-                nodes: Vec::new(),
-            },
-        );
-        let server = RcpServer::with_tools(source.feed(), host, Vec::new());
-        assert_eq!(server.rcp(), Rcp::V2);
-        let info = server.get_info();
-        assert_eq!(
-            info.capabilities
-                .experimental
-                .as_ref()
-                .and_then(|e| e.get(RCP_CAPABILITY_KEY))
-                .and_then(|o| o.get("number"))
-                .and_then(serde_json::Value::as_u64),
-            Some(2)
-        );
     }
 }

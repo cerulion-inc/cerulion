@@ -61,6 +61,12 @@ pub enum RcpdError {
         /// The value that was set.
         value: String,
     },
+    /// `CERULION_RCP=2` was started with `limits.estop_clear: operator`.
+    #[error(
+        "RCP 2 cannot start with limits.estop_clear: operator: operator mode needs the \
+         Operator clear verb, which is not built yet; limits.estop_clear: agent works"
+    )]
+    Rcp2OperatorClear,
     /// The transport manager could not be opened.
     #[error("transport: {0}")]
     Transport(#[from] TransportError),
