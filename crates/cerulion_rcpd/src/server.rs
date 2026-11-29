@@ -28,7 +28,7 @@ use crate::caller::CALLER_HEADER;
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::tools::ToolHost;
-use crate::{Rcp, GRAPH_URI, RCP_CAPABILITY_KEY, SERVER_NAME, STATE_URI_PREFIX};
+use crate::{Rcp, RcpdError, GRAPH_URI, RCP_CAPABILITY_KEY, SERVER_NAME, STATE_URI_PREFIX};
 
 const GRAPH_MIME: &str = "application/json";
 
@@ -61,6 +61,34 @@ impl RcpServer {
             tools: Some(tools),
             state: Arc::new(state),
         }
+    }
+
+    /// Serve one MCP session on `transport` until it ends, then fail closed:
+    /// a move still queued or dispatched and unanswered engages the e-stop
+    /// and is recorded `unknown` before this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`RcpdError::Session`] when the session cannot start or ends with an
+    /// error; a move in flight is stopped first all the same.
+    pub async fn serve_session<T, E, A>(self, transport: T) -> Result<(), RcpdError>
+    where
+        T: rmcp::transport::IntoTransport<RoleServer, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        use rmcp::ServiceExt;
+        let host = self.tools.clone();
+        let fail = |e: &dyn std::fmt::Display| RcpdError::Session {
+            reason: e.to_string(),
+        };
+        let ended = match self.serve(transport).await {
+            Ok(session) => session.waiting().await.map(drop).map_err(|e| fail(&e)),
+            Err(e) => Err(fail(&e)),
+        };
+        if let Some(host) = host {
+            host.end_session().await;
+        }
+        ended
     }
 
     fn replace_legacy_subscription(&self, next: Option<AbortHandle>) {
@@ -211,11 +239,10 @@ impl ServerHandler for RcpServer {
         let Some(host) = self.tools.as_ref() else {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
-        let call = host.call_mcp(
-            request.name.into_owned(),
-            request.arguments,
-            context.ct.clone().cancelled_owned(),
-        );
+        let token = context.ct.clone();
+        let call = host.call_mcp(request.name.into_owned(), request.arguments, move || {
+            token.is_cancelled()
+        });
         match remote_caller(&context)? {
             Some(caller) => Ok(crate::caller::scope(caller, call).await.into()),
             None => Ok(call.await.into()),
