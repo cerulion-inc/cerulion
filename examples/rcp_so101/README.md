@@ -17,9 +17,13 @@ gripper finish closing against an object. The outcome reports the measured
 final position for each commanded joint.
 
 `hold` and `estop` freeze the joints at the latest measured pose and preempt
-the active move. An e-stop rejects further moves until a clear names its
-current generation. If either input loses a frame, the driver freezes,
-latches a new generation, and requires a clear from a later input batch.
+the active move, even if the command names an older generation. An e-stop
+rejects further moves until a clear names its current generation. If either
+input loses a frame or a command cannot be read, the driver freezes, latches
+a new generation, and requires a clear from a later input batch. An
+unreadable command with a recoverable call ID gets a `command_unreadable`
+rejection. Malformed joint state is ignored; every sample must include one
+position, velocity and effort per joint.
 Observations carry the measured joints and latch state every fifth sample
 and on state changes.
 

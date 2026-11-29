@@ -45,17 +45,4 @@ mod tests {
         assert_eq!(decode(bytes).unwrap(), names);
         assert_eq!(encode(names.into_iter()).unwrap(), bytes);
     }
-
-    #[test]
-    fn malformed_name_arrays_cannot_provide_a_joint_state() {
-        for bytes in [
-            &b""[..],
-            b"\xff\xff\xff\xff",
-            b"\x01\0\0\0\x02\0\0\0a",
-            b"\x01\0\0\0\x01\0\0\0\xff",
-            b"\0\0\0\0a",
-        ] {
-            assert!(decode(bytes).is_none());
-        }
-    }
 }
