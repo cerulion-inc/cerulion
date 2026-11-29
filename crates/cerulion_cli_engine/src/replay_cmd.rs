@@ -2053,7 +2053,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
             Ok(crate::resim_record_out::RecordOutPlan {
                 path,
                 channels,
-                catalog: reader.schema_catalog(),
+                catalog: earlier.catalog_as_served(reader.schema_catalog()),
                 current,
             })
         })
