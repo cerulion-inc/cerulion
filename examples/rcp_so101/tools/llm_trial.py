@@ -77,7 +77,7 @@ def judge(truth: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]
         "jar_on_plate_height": JAR_ON_PLATE_DZ_M[0] <= dz <= JAR_ON_PLATE_DZ_M[1],
         "jar_upright": tilt <= MAX_JAR_TILT_DEG,
         "jar_at_rest": window_ns >= REST_WINDOW_NS * 0.8 and drift <= MAX_REST_DRIFT_M,
-        "gripper_open": isinstance(gripper, (int, float)) and gripper >= MIN_OPEN_GRIPPER_RAD,
+        "gripper_open": pp._is_finite(gripper) and gripper >= MIN_OPEN_GRIPPER_RAD,
         "plate_upright": plate_tilt <= MAX_PLATE_TILT_DEG,
     }
     mug = None
