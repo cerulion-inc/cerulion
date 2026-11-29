@@ -8,10 +8,13 @@ use cerulion_rcp::{
 };
 use serde::Deserialize;
 
+mod plan;
+pub(crate) use plan::motion;
 mod stop;
 #[cfg(test)]
 mod tests;
 
+pub(crate) const MOVE_TIP: &str = "move_tip";
 pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
 pub(crate) const STATE: &str = "state";
@@ -48,6 +51,7 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
         ),
     ]
     .into_iter()
+    .chain(plan::catalog(body))
     .map(|(name, description, schema, class)| {
         Tool::new(
             name,
@@ -62,6 +66,7 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
 /// answered.
 pub(super) struct InFlight {
     caller: String,
+    tool: String,
     digest: String,
     stage: Stage,
 }
@@ -158,10 +163,19 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
+        self.deny_with(code, message, Value::Null)
+    }
+
+    fn deny_with(&self, code: &str, message: &str, extra: Value) -> CallToolResult {
         let receipt = self
             .host
             .record(self.name, &self.digest, ReceiptOutcome::Denied);
-        refusal(code, message, receipt.as_ref(), Value::Null)
+        let hint = if self.name == MOVE_TIP {
+            plan::next_step(code)
+        } else {
+            ""
+        };
+        refusal(code, &format!("{message}{hint}"), receipt.as_ref(), extra)
     }
 
     fn scope(
@@ -215,7 +229,11 @@ impl Call<'_> {
             .ok_or_else(|| {
                 refusal(
                     "receipt_failed",
-                    "the call was not published: its receipt could not be written",
+                    if self.name == MOVE_TIP {
+                        "The call was not published. Repair the receipt log before retrying."
+                    } else {
+                        "the call was not published: its receipt could not be written"
+                    },
                     None,
                     Value::Null,
                 )
@@ -328,7 +346,7 @@ impl ToolHost {
                     Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
-                MOVE => self.arm_move(body, &call, args, cancel).await,
+                MOVE | MOVE_TIP => self.arm_move(body, &call, args, cancel).await,
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
@@ -343,26 +361,7 @@ impl ToolHost {
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
-        // serde reads a struct from an array of its fields as well as from an
-        // object; every joint target must be an object.
-        let args = Value::Object(args);
-        let targets: Targets = Some(args)
-            .filter(|args| !holds_array(args))
-            .and_then(|args| serde_json::from_value(args).ok())
-            .filter(|t: &Targets| {
-                !t.targets.is_empty()
-                    && t.targets
-                        .values()
-                        .all(|t| t.position.is_finite() && t.speed.is_finite())
-            })
-            .ok_or_else(|| {
-                call.deny(
-                    "invalid_args",
-                    "supply at least one joint target with a finite position and speed",
-                )
-            })?;
-        body.judge(&targets.targets)
-            .map_err(|(code, message)| call.deny(code, message))?;
+        let request = plan::Request::parse(body, call, args)?;
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
         if self.estopped() {
@@ -385,14 +384,15 @@ impl ToolHost {
                 "the driver stop is engaged or its generation changed",
             ));
         }
-        let timeout = move_deadline(&targets.targets, &observation)
+        let (targets, extra) = request.resolve(body, call, &observation)?;
+        let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;
         let id = self.next_call_id();
         let frame = command_frame(
             id,
             Command::MoveJoints {
-                targets: targets.targets,
+                targets,
                 stop_generation: generation,
             },
         )
@@ -417,6 +417,7 @@ impl ToolHost {
                 id,
                 InFlight {
                     caller: crate::caller::current(),
+                    tool: call.name.to_owned(),
                     digest: call.digest.clone(),
                     stage: Stage::Queued,
                 },
@@ -462,7 +463,7 @@ impl ToolHost {
         if !certain {
             self.estop(&stop).await;
         }
-        let (result, receipted) = call.terminal(id, answer);
+        let (result, receipted) = call.terminal_with(id, answer, extra);
         if certain && !receipted {
             self.estop(&stop).await;
         }
@@ -524,7 +525,7 @@ impl ToolHost {
         for move_call in claimed {
             self.receipts.record(
                 &move_call.caller,
-                MOVE,
+                &move_call.tool,
                 &move_call.digest,
                 ReceiptOutcome::Error("unknown".into()),
             );
