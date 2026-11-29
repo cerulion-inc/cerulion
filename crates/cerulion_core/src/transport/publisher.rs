@@ -2935,6 +2935,62 @@ impl CerulionPublisher {
         }
     }
 
+    /// How many subscribers this publisher is connected to now: the subscribers
+    /// a send goes to, which is not the number the topic's data service has
+    /// registered.
+    ///
+    /// The data service counts a subscriber the moment it claims its slot. A
+    /// publisher that already exists can send to it only after it runs the
+    /// connection update every send starts with, which sees the subscriber a
+    /// moment later. A sender that waits for the service's count and then sends
+    /// once can therefore send into that gap and reach nobody. This count runs
+    /// the same update first, so a sender that waits for it to turn nonzero
+    /// reaches the subscriber it counted. The count belongs to this publisher
+    /// alone: it is not a topic total, and a subscriber whose queue is full is
+    /// still counted.
+    ///
+    /// On a publisher with history the update delivers the history to a
+    /// subscriber it newly connects, so a read delivers it earlier than the next
+    /// send would. The `SentHistory` wake still follows from the next
+    /// [`Self::check_subscriber_events`] drain, which notifies after any
+    /// successful update.
+    ///
+    /// Only an iceoryx2 that has `Publisher::number_of_connected_subscribers`
+    /// provides this (the workspace's fork does; the build script sets
+    /// `iceoryx2_connected_subscribers` when it is there). Without it the
+    /// callers keep reading the topic-wide count.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Publish`] when iceoryx2 returns a connection failure.
+    /// It does so only for a publisher whose degradation action is
+    /// `DegradeAndFail`; this publisher keeps iceoryx2's default `Warn`, under
+    /// which iceoryx2 logs the warning itself and returns the count without the
+    /// subscriber it could not connect to. Either way the other connections are
+    /// kept, and the failed one is not retried by a later call while the
+    /// subscribers stay as they are: that call counts the connections that
+    /// exist, so a caller that polls this never counts a subscriber it cannot
+    /// reach.
+    #[cfg(iceoryx2_connected_subscribers)]
+    pub fn connected_subscribers(&self) -> TransportResult<usize> {
+        self.publisher
+            .number_of_connected_subscribers()
+            .map_err(|e| TransportError::Publish {
+                topic: self.topic.to_string(),
+                reason: format!("not every connection to a subscriber could be established: {e}"),
+            })
+    }
+
+    /// [`Self::connected_subscribers`] for a caller that waits on a count and
+    /// cannot act on an error: an `Err` reads as no subscriber, after one
+    /// warning from here. Under the default `Warn` degradation there is no `Err`
+    /// to read: iceoryx2 logs the warning and the count leaves the unreachable
+    /// subscriber out, so a wait ends at its own deadline.
+    #[cfg(iceoryx2_connected_subscribers)]
+    pub(crate) fn reachable_subscribers(&self) -> usize {
+        reachable_or_zero(&self.topic, self.connected_subscribers())
+    }
+
     /// Returns the topic name.
     pub fn topic(&self) -> &str {
         &self.topic
@@ -3189,6 +3245,58 @@ impl RawShmLoanUninit {
         RawShmLoan {
             sample: Some(self.sample.assume_init()),
         }
+    }
+}
+
+/// The count a waiting caller acts on from the outcome of a
+/// [`CerulionPublisher::connected_subscribers`] read: the count, or zero after
+/// one warning on an `Err`. A publisher with iceoryx2's default `Warn`
+/// degradation never returns the `Err` arm (iceoryx2 logs and returns the count
+/// without the failed connection); it is reached only by a publisher built with
+/// `DegradeAndFail`. A caller that sees it waits on as for no subscriber.
+#[cfg(any(iceoryx2_connected_subscribers, test))]
+fn reachable_or_zero(topic: &str, counted: TransportResult<usize>) -> usize {
+    match counted {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(
+                topic = %topic,
+                error = %error,
+                "a subscriber could not be connected to this publisher, so it is not counted"
+            );
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod reachable_count_tests {
+    //! The policy a waiting caller gets from a connected-subscriber read. A
+    //! failed connection update cannot be induced through the public API, so the
+    //! outcome of the read is passed in.
+
+    use super::*;
+    use tracing_test::traced_test;
+
+    #[test]
+    #[traced_test]
+    fn a_count_passes_through_without_a_warning() {
+        for count in [0, 1, 7] {
+            assert_eq!(reachable_or_zero("t/count", Ok(count)), count);
+        }
+        assert!(!logs_contain("could not be connected"));
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_failed_update_reads_as_no_subscriber_and_warns_with_the_topic() {
+        let failed = Err(TransportError::Publish {
+            topic: "t/failed".to_string(),
+            reason: "not every connection to a subscriber could be established".to_string(),
+        });
+        assert_eq!(reachable_or_zero("t/failed", failed), 0);
+        assert!(logs_contain("could not be connected"));
+        assert!(logs_contain("t/failed"));
     }
 }
 
