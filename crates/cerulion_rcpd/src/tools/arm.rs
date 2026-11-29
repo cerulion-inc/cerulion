@@ -2,7 +2,7 @@
 //! The arm's driver-backed MCP tools.
 
 use super::*;
-use crate::journal::{ArmLane, DRIVER_FRESHNESS as FRESH, DRIVER_OBSERVATION};
+use crate::journal::{ArmLane, Cancel, DRIVER_FRESHNESS as FRESH, DRIVER_OBSERVATION};
 use cerulion_rcp::{Command, CommandFrame, Observation, Outcome, OutcomeKind};
 
 mod stop;
@@ -81,6 +81,17 @@ impl Call<'_> {
         self.deny(journal_class(&error), &error.to_string())
     }
 
+    /// Deny the command when its MCP request was cancelled before it was
+    /// queued.
+    fn check_cancel(&self, cancel: Option<&Cancel>) -> Result<(), CallToolResult> {
+        match cancel {
+            Some(cancel) if cancel.is_cancelled() => {
+                Err(self.dispatch_failure(JournalError::Cancelled))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn intent(&self) -> Result<Receipt, CallToolResult> {
         self.host
             .record(self.name, &self.digest, ReceiptOutcome::Intent)
@@ -95,6 +106,16 @@ impl Call<'_> {
     }
 
     fn terminal(&self, id: u64, outcome: Result<Outcome, String>) -> (CallToolResult, bool) {
+        self.terminal_with(id, outcome, JsonObject::new())
+    }
+
+    /// [`Self::terminal`] with `extra` fields added to the result.
+    fn terminal_with(
+        &self,
+        id: u64,
+        outcome: Result<Outcome, String>,
+        extra: JsonObject,
+    ) -> (CallToolResult, bool) {
         let stage = match &outcome {
             Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
             // The receipt stage is the outcome's wire name.
@@ -125,6 +146,7 @@ impl Call<'_> {
                 ("reason".into(), reason.into()),
             ]),
         };
+        result.extend(extra);
         result.insert("operation_id".into(), id.into());
         result.insert(
             "receipt".into(),
@@ -138,24 +160,29 @@ impl Call<'_> {
 }
 
 impl ToolHost {
+    /// The newest driver observation; a `remote` read needs the capture-time
+    /// scope and a current lease on its topic.
     pub(super) fn driver_observation(
         &self,
         remote: bool,
     ) -> Result<Option<(Observation, Instant)>, String> {
-        self.journal
-            .state_sample(DRIVER_OBSERVATION, remote)
-            .map(|sample| {
-                sample.and_then(|(text, arrived)| {
-                    Observation::parse(&text).ok().map(|frame| (frame, arrived))
-                })
+        let sample = if remote {
+            self.journal.remote_sample(DRIVER_OBSERVATION)
+        } else {
+            self.journal.state_sample(DRIVER_OBSERVATION, false)
+        };
+        sample.map(|sample| {
+            sample.and_then(|(text, arrived)| {
+                Observation::parse(&text).ok().map(|frame| (frame, arrived))
             })
+        })
     }
 
     pub(super) async fn arm_call(
         &self,
         name: &str,
         args: JsonObject,
-        cancelled: Option<Arc<AtomicBool>>,
+        cancel: Option<Cancel>,
     ) -> CallToolResult {
         let call = Call {
             host: self,
@@ -175,7 +202,7 @@ impl ToolHost {
                     let receipt = self.record(STATE, &call.digest, ReceiptOutcome::Ok);
                     Ok(receipted_read(json!(observation), receipt.as_ref()))
                 }
-                HOLD if args.is_empty() => self.arm_hold(&call, cancelled).await,
+                HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
@@ -186,8 +213,9 @@ impl ToolHost {
     async fn arm_hold(
         &self,
         call: &Call<'_>,
-        cancelled: Option<Arc<AtomicBool>>,
+        cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
+        call.check_cancel(cancel.as_ref())?;
         let scope = call.scope()?;
         let id = self.next_call_id();
         let mut dispatch = (|| {
@@ -198,12 +226,12 @@ impl ToolHost {
             if !self.journal.has_driver() {
                 return Err(("source_stale", "no driver is configured"));
             }
-            let stop_generation = self.stop_generation.load(Ordering::SeqCst);
+            let stop_generation = self.stops.stop_generation.load(Ordering::SeqCst);
             let frame = command_frame(id, Command::Hold { stop_generation })
                 .expect("a hold generation can be serialized");
             Ok(self
                 .journal
-                .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Hold, scope, cancelled))
+                .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Hold, scope, cancel))
         })()
         .map_err(|(code, message)| call.deny(code, message))?;
         let published = dispatch.published().await;
@@ -222,29 +250,28 @@ impl ToolHost {
 /// A cancelled or dropped MCP request cancels admission, but leaves a
 /// dispatched command with its outcome waiter and fail-closed deadline.
 pub(super) struct CancelOnDrop {
-    cancelled: Arc<AtomicBool>,
-    watch: tokio::task::JoinHandle<()>,
+    dropped: Arc<AtomicBool>,
+    cancel: Cancel,
 }
 
 impl CancelOnDrop {
     /// rmcp keeps a handler running after `notifications/cancelled`, so the
-    /// client's cancellation is watched as well as the request's drop.
-    pub(super) fn watch(
-        cancelled: Arc<AtomicBool>,
-        client_cancelled: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Self {
-        let flag = cancelled.clone();
-        let watch = tokio::spawn(async move {
-            client_cancelled.await;
-            flag.store(true, Ordering::SeqCst);
-        });
-        Self { cancelled, watch }
+    /// client's cancellation is read as well as the request's drop, both at
+    /// the moment of the check.
+    pub(super) fn new(client_cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let cancel = Cancel::new(move || flag.load(Ordering::SeqCst) || client_cancelled());
+        Self { dropped, cancel }
+    }
+
+    pub(super) fn cancel(&self) -> Cancel {
+        self.cancel.clone()
     }
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.watch.abort();
+        self.dropped.store(true, Ordering::SeqCst);
     }
 }

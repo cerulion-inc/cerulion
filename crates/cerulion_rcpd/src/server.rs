@@ -211,11 +211,10 @@ impl ServerHandler for RcpServer {
         let Some(host) = self.tools.as_ref() else {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
-        let call = host.call_mcp(
-            request.name.into_owned(),
-            request.arguments,
-            context.ct.clone().cancelled_owned(),
-        );
+        let token = context.ct.clone();
+        let call = host.call_mcp(request.name.into_owned(), request.arguments, move || {
+            token.is_cancelled()
+        });
         match remote_caller(&context)? {
             Some(caller) => Ok(crate::caller::scope(caller, call).await.into()),
             None => Ok(call.await.into()),

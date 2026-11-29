@@ -479,6 +479,11 @@ impl RcpManifest {
         if yaml.get("journal").is_some() {
             return Err("`driver` and `journal` cannot both be set".into());
         }
+        // The driver's command topic carries only typed arm commands, which a
+        // manifest tool's frame is not.
+        if yaml.get("tools").is_some() {
+            return Err("`driver` and `tools` cannot both be set".into());
+        }
         let driver: DriverConfig =
             serde_yaml::from_value(raw).map_err(|error| error.to_string())?;
         let mut seen: BTreeSet<&str> = self.state.iter().map(|s| s.topic.as_str()).collect();
@@ -516,20 +521,22 @@ impl RcpManifest {
     /// Load the manifest for a one-shot command (`jev`, `--verify-bag`).
     ///
     /// These commands never act on the Body and do not read `CERULION_RCP`,
-    /// so an RCP 2-only section is accepted without reading or checking its
-    /// sources. Every other section is checked as [`Self::load`] checks it.
+    /// so an RCP 2-only section is accepted without reading its sources. A
+    /// `driver` section replaces the journal topics as it does for the
+    /// daemon under RCP 2, so the same topic checks apply. Every other
+    /// section is checked as [`Self::load`] checks it.
     ///
     /// # Errors
     ///
     /// As [`Self::load`].
     pub fn load_settings(path: &Path) -> Result<ManifestSettings, RcpdError> {
-        let (_, manifest) = Self::read(path)?;
-        manifest
-            .check_surface()
-            .map_err(|reason| RcpdError::ManifestParse {
-                path: path.into(),
-                reason,
-            })?;
+        let (text, mut manifest) = Self::read(path)?;
+        let invalid = |reason: String| RcpdError::ManifestParse {
+            path: path.into(),
+            reason,
+        };
+        manifest.resolve_driver(&text, Rcp::V2).map_err(invalid)?;
+        manifest.check_surface().map_err(invalid)?;
         let (identity, _) = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
         Ok(ManifestSettings {
             identity,

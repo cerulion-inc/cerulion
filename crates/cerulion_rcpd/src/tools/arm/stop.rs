@@ -20,11 +20,14 @@ impl ToolHost {
                 .flatten()
                 .map_or(0, |(observation, _)| observation.stop.generation);
             let generation = self
+                .stops
                 .stop_generation
                 .load(Ordering::SeqCst)
                 .max(observed)
                 .saturating_add(1);
-            self.stop_generation.store(generation, Ordering::SeqCst);
+            self.stops
+                .stop_generation
+                .store(generation, Ordering::SeqCst);
             let frame = command_frame(
                 id,
                 Command::Estop {
@@ -36,7 +39,9 @@ impl ToolHost {
             let dispatch =
                 self.journal
                     .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Stop, Vec::new(), None);
-            self.driver_stops_queued.fetch_add(1, Ordering::SeqCst);
+            self.stops
+                .driver_stops_queued
+                .fetch_add(1, Ordering::SeqCst);
             (dispatch, generation)
         };
         if dispatch.published().await {
@@ -56,17 +61,25 @@ impl ToolHost {
             {
                 return Err("the driver did not acknowledge a latched stop".into());
             }
-            self.stop_generation
+            self.stops
+                .stop_generation
                 .fetch_max(outcome.stop.generation, Ordering::SeqCst);
             Ok(outcome)
         });
-        call.terminal(id, answer).0
+        // The operations plane reads `estopped` to know the daemon's latch
+        // closed, which `begin_estop` did before this call could wait.
+        let extra = JsonObject::from_iter([
+            ("estopped".into(), true.into()),
+            ("graph_acknowledged".into(), answer.is_ok().into()),
+        ]);
+        call.terminal_with(id, answer, extra).0
     }
 
     pub(in crate::tools) async fn driver_clear(
         &self,
         reason: String,
         digest: String,
+        cancel: Option<Cancel>,
     ) -> CallToolResult {
         let call = Call {
             host: self,
@@ -74,8 +87,9 @@ impl ToolHost {
             digest,
         };
         let answer: Result<CallToolResult, CallToolResult> = async {
-            let seen = self.engages.load(Ordering::SeqCst);
+            let seen = self.stops.engages.load(Ordering::SeqCst);
             let _serial = self.call_lock.lock().await;
+            call.check_cancel(cancel.as_ref())?;
             let (observation, arrived) = self
                 .driver_observation(crate::caller::remote().is_some())
                 .map_err(|reason| call.deny("local_only", &reason))?
@@ -89,11 +103,7 @@ impl ToolHost {
             let scope = call.scope()?;
             let id = self.next_call_id();
             let generation = observation.stop.generation;
-            let overtaken = || {
-                self.engages.load(Ordering::SeqCst) != seen
-                    || self.driver_stops_queued.load(Ordering::SeqCst) != seen
-                    || generation < self.stop_generation.load(Ordering::SeqCst)
-            };
+            let overtaken = || self.stops.overtake(seen, generation);
             let refuse_overtaken = || call.deny("estop_overtaken", "a newer stop is pending");
             if overtaken() {
                 return Err(refuse_overtaken());
@@ -124,14 +134,16 @@ impl ToolHost {
                 let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
                 (!overtaken()).then(|| {
                     self.latch.store(true, Ordering::SeqCst);
-                    self.journal.submit_arm(
-                        id,
-                        frame,
-                        ESTOP_TIMEOUT,
-                        ArmLane::Clear { arrived },
-                        scope,
-                        None,
-                    )
+                    // The journal checks the same snapshot again when it takes
+                    // the clear, so a stop queued behind it wins.
+                    let lane = ArmLane::Clear {
+                        arrived,
+                        stops: self.stops.clone(),
+                        seen,
+                        generation,
+                    };
+                    self.journal
+                        .submit_arm(id, frame, ESTOP_TIMEOUT, lane, scope, cancel)
                 })
             };
             let mut dispatch = dispatch.ok_or_else(refuse_overtaken)?;
@@ -159,7 +171,9 @@ impl ToolHost {
             let opened = {
                 let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
                 if acknowledged && receipted && !overtaken() {
-                    self.stop_generation.store(generation, Ordering::SeqCst);
+                    self.stops
+                        .stop_generation
+                        .store(generation, Ordering::SeqCst);
                     self.latch.store(false, Ordering::SeqCst);
                     if overtaken() {
                         self.latch.store(true, Ordering::SeqCst);
