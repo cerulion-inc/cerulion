@@ -19,6 +19,8 @@
 //! - [`eye`]: Jev, the gate's second eye: asks and answers on the graph, one
 //!   System One request per look, receipts, replay and `--verify-bag`.
 //! - [`caller`]: the remote caller a tool call is receipted and journaled under.
+//! - [`camera`]: newest-frame camera store and MCP image content builder for
+//!   `sensor_msgs/CompressedImage` topics.
 //! - [`server`]: the MCP handler.
 //! - [`http`]: the bearer-token streamable HTTP transport.
 //!
@@ -29,6 +31,7 @@
 
 pub mod audit;
 pub mod caller;
+pub mod camera;
 pub mod error;
 pub mod eye;
 pub mod graph;
