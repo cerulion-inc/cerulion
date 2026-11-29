@@ -1,18 +1,28 @@
-"""Oracle tests for the parts of world.py that need no MuJoCo: the URDF joint
-list and the sender's queue rules.
+"""Tests for world.py. The URDF joint list needs no MuJoCo; the headless run
+needs `mujoco` and the fetched assets, and is skipped without them.
 
 Run from the workspace root:
     sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker -v
 """
 
+import json
 import os
 import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import world  # noqa: E402
+
+WORKSPACE = Path(__file__).resolve().parents[3]
+try:
+    import mujoco
+except ImportError:
+    mujoco = None
 
 URDF = """<?xml version="1.0"?>
 <robot name="probe">
@@ -37,50 +47,62 @@ class UrdfJoints(unittest.TestCase):
             self.assertEqual(world.urdf_moving_joints(path), ["pan", "spin", "slide"])
 
 
-def read_exactly(sock, n):
-    out = b""
-    while len(out) < n:
-        chunk = sock.recv(n - len(out))
-        if not chunk:
-            break
-        out += chunk
-    return out
+def read_frame(sock):
+    """One worker frame as (kind, body)."""
+    head = sock.recv(5, socket.MSG_WAITALL)
+    length, kind = struct.unpack("<IB", head)
+    return chr(kind), sock.recv(length - 1, socket.MSG_WAITALL) if length > 1 else b""
 
 
-class SenderQueue(unittest.TestCase):
-    def setUp(self):
-        self.ours, self.theirs = socket.socketpair()
-        self.ours.settimeout(5)
-
-    def tearDown(self):
-        self.ours.close()
-        self.theirs.close()
-
-    def test_frames_arrive_in_order_with_the_last_frame_after_them(self):
-        s = world.Sender(self.theirs)
-        s.put(b"one")
-        s.put(b"two", droppable=False)
-        s.start()
-        s.close(5.0, last=b"bye")
-        self.assertEqual(read_exactly(self.ours, 9), b"onetwobye")
-        self.assertEqual(s.dropped, 0)
-
-    def test_a_droppable_frame_over_the_byte_cap_is_dropped_and_counted(self):
-        s = world.Sender(self.theirs)  # not started: the queue only fills
-        s.put(b"x" * world.MAX_QUEUED_BYTES)
-        s.put(b"y")
-        self.assertEqual(s.dropped, 1)
-        s.put(b"z", droppable=False)
-        self.assertEqual(s.dropped, 1)
-
-    def test_a_frame_put_after_close_is_dropped_and_counted(self):
-        s = world.Sender(self.theirs)
-        s.start()
-        s.close(5.0)
-        s.put(b"late")
-        self.assertEqual(s.dropped, 1)
-        self.theirs.close()
-        self.assertEqual(read_exactly(self.ours, 4), b"")
+@unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")
+@unittest.skipUnless((WORKSPACE / "body/robot.urdf").is_file(), "the assets are not fetched (tools/fetch_assets.py)")
+class HeadlessRun(unittest.TestCase):
+    def test_frames_keep_their_sim_time_cadence_and_a_setpoint_moves_the_joint(self):
+        ours, theirs = socket.socketpair()
+        ours.settimeout(30)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
+             "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
+            stdin=theirs, stdout=theirs, cwd=WORKSPACE)
+        theirs.close()
+        try:
+            kind, body = read_frame(ours)
+            self.assertEqual(kind, "H")
+            names, at = [], 3
+            for _ in range(body[2]):
+                names.append(body[at + 1:at + 1 + body[at]].decode())
+                at += 1 + body[at]
+            self.assertEqual(names, ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll",
+                                     "gripper"])
+            # shoulder_pan (hello index 0) to 0.5 rad.
+            ours.sendall(b"\x0b\x00\x00\x00S\x01\x00" + struct.pack("<d", 0.5))
+            joints, truths, images, pan = [], [], {0: [], 1: []}, []
+            while not joints or joints[-1] < 2_000_000_000:
+                kind, body = read_frame(ours)
+                if kind == "J":
+                    joints.append(struct.unpack_from("<Q", body)[0])
+                    pan.append(struct.unpack_from("<d", body, 9)[0])
+                elif kind == "T":
+                    truth = json.loads(body)
+                    self.assertEqual(sorted(truth["objects"]), ["mug", "plate", "spice_jar"])
+                    truths.append(truth["sim_time_ns"])
+                elif kind == "I":
+                    self.assertEqual(body[9:17], b"\x89PNG\r\n\x1a\n")
+                    images[body[8]].append(struct.unpack_from("<Q", body)[0])
+        finally:
+            ours.close()
+            proc.wait(10)
+        ms = 1_000_000
+        self.assertEqual(joints, [10 * ms * k for k in range(len(joints))])
+        self.assertEqual(truths, [100 * ms * k for k in range(len(truths))])
+        self.assertGreaterEqual(len(truths), 20)
+        for slot in (0, 1):
+            # Every 200 ms from the first step; the last render may still be in flight.
+            self.assertEqual(images[slot], [200 * ms * k for k in range(len(images[slot]))], slot)
+            self.assertGreaterEqual(len(images[slot]), 9, slot)
+        self.assertAlmostEqual(pan[0], 0.0, places=3)
+        self.assertAlmostEqual(pan[-1], 0.5, delta=0.02)
+        self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":

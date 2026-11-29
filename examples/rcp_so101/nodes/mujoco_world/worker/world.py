@@ -1,13 +1,13 @@
 """The MuJoCo World worker of the rcp_so101 workspace.
 
 The mujoco_world node starts this script in its external_source() with one end
-of a socket pair as fd 0 and fd 1; it is not meant to be started by hand. It:
+of a socket pair as fd 0 and fd 1. It:
 
 - steps MuJoCo at the model timestep, paced to the wall clock;
 - sends the joint state at 100 Hz and every free object's pose at 10 Hz,
   stamped with simulation time (step count times timestep);
-- renders the `front` and `wrist` cameras at 5 Hz on its own thread, from a
-  copy of the state, so the physics never waits for a render;
+- renders the front and wrist cameras at 5 Hz from simulation time 0 on its
+  own thread, from a copy of the state, so the physics never waits for a render;
 - applies each setpoint the node sends to that joint's position actuator;
 - shows the passive viewer unless `--headless`;
 - exits when the node closes the socket, and says goodbye when the viewer
@@ -18,8 +18,8 @@ The protocol is in wire.py.
 """
 
 import argparse
-import collections
 import os
+import queue
 import socket
 import sys
 import threading
@@ -42,8 +42,7 @@ VIEWER_PERIOD_S = 1.0 / 60.0
 MAX_BEHIND_S = 0.1
 SEND_BUFFER_BYTES = 4 * 1024 * 1024
 # Frames waiting for the socket beyond this are dropped and counted.
-MAX_QUEUED_BYTES = 32 * 1024 * 1024
-CAMERA_OUTPUTS = ("front", "wrist")
+MAX_QUEUED_FRAMES = 512
 
 
 def log(message):
@@ -75,58 +74,41 @@ class Sender(threading.Thread):
     def __init__(self, sock):
         super().__init__(name="sender", daemon=True)
         self._sock = sock
-        self._queue = collections.deque()
-        self._queued = 0
-        self._cond = threading.Condition()
-        self._closing = False
+        self._queue = queue.Queue(MAX_QUEUED_FRAMES)
         self.dropped = 0
         self.error = None
 
-    def put(self, frame, droppable=True):
-        with self._cond:
-            if self._closing:
-                # Only the camera thread can still be finishing a render.
-                self.dropped += 1
-                return
-            if droppable and self._queued + len(frame) > MAX_QUEUED_BYTES:
-                self.dropped += 1
-                return
-            self._queue.append(frame)
-            self._queued += len(frame)
-            self._cond.notify()
+    def put(self, frame):
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            self.dropped += 1
 
     def run(self):
-        while True:
-            with self._cond:
-                while not self._queue and not self._closing:
-                    self._cond.wait()
-                if not self._queue:
-                    return
-                frame = self._queue.popleft()
-                self._queued -= len(frame)
+        while (frame := self._queue.get()) is not None:
             try:
                 self._sock.sendall(frame)
             except OSError as e:
                 self.error = e
                 return
 
-    def close(self, timeout, last=None):
+    def close(self, timeout, last):
         """Queue `last` (if any) behind everything queued, send it all, then
-        stop, waiting at most `timeout` seconds."""
-        with self._cond:
-            if last is not None:
-                self._queue.append(last)
-                self._queued += len(last)
-            self._closing = True
-            self._cond.notify()
+        stop, waiting at most `timeout` seconds for each step."""
+        for frame in ([last] if last else []) + [None]:
+            try:
+                self._queue.put(frame, timeout=timeout)
+            except queue.Full:
+                self.dropped += 1
         self.join(timeout)
 
 
 class Cameras(threading.Thread):
-    """Renders the cameras from state snapshots, one snapshot at a time.
+    """Renders the cameras from state snapshots on its own thread.
 
-    `offer()` runs on the physics thread and only copies the state; when the
-    previous snapshot is still rendering, the new one is skipped and counted."""
+    `offer()` runs on the physics thread and only copies the state. One snapshot
+    can wait while another renders; one offered while a snapshot already waits
+    is skipped and counted."""
 
     def __init__(self, mujoco, model, camera_ids, sender):
         super().__init__(name="cameras", daemon=True)
@@ -135,101 +117,83 @@ class Cameras(threading.Thread):
         self._camera_ids = camera_ids
         self._sender = sender
         self._spec = mujoco.mjtState.mjSTATE_INTEGRATION
-        size = mujoco.mj_stateSize(model, self._spec)
-        import numpy as np
-        self._state = np.empty(size)
-        self._cond = threading.Condition()
-        self._busy = False
-        self._ready = False
-        self._stopping = False
-        self._sim_time_ns = 0
+        self._queue = queue.Queue(1)
+        self.ready = threading.Event()
         self.skipped = 0
         self.error = None
 
     def offer(self, data, sim_time_ns):
-        with self._cond:
-            if self._busy or self._ready:
-                self.skipped += 1
-                return
-            self._mj.mj_getState(self._m, data, self._state, self._spec)
-            self._sim_time_ns = sim_time_ns
-            self._ready = True
-            self._cond.notify()
+        import numpy as np
+        state = np.empty(self._mj.mj_stateSize(self._m, self._spec))
+        self._mj.mj_getState(self._m, data, state, self._spec)
+        try:
+            self._queue.put_nowait((sim_time_ns, state))
+        except queue.Full:
+            self.skipped += 1
 
     def stop(self, timeout):
-        with self._cond:
-            self._stopping = True
-            self._cond.notify()
+        try:
+            self._queue.put(None, timeout=timeout)
+        except queue.Full:
+            pass
         self.join(timeout)
+
+    def _render(self, renderer, data):
+        mj = self._mj
+        mj.mj_forward(self._m, data)
+        for cam in self._camera_ids:
+            renderer.update_scene(data, camera=cam)
+            renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
+            renderer.scene.flags[mj.mjtRndFlag.mjRND_REFLECTION] = 0
+            yield wire.png_rgb(renderer.render().tobytes(), CAMERA_WIDTH, CAMERA_HEIGHT, PNG_LEVEL)
 
     def run(self):
         mj = self._mj
         try:
             data = mj.MjData(self._m)
-            # The renderer and its GL context belong to this thread.
+            # The renderer and its GL context belong to this thread. Its first
+            # frame is slow, so it is rendered before the physics starts (the
+            # caller waits on `ready`) and the 5 Hz cadence holds from time 0.
             renderer = mj.Renderer(self._m, CAMERA_HEIGHT, CAMERA_WIDTH)
-            while True:
-                with self._cond:
-                    while not self._ready and not self._stopping:
-                        self._cond.wait()
-                    if self._stopping:
-                        break
-                    mj.mj_setState(self._m, data, self._state, self._spec)
-                    sim_time_ns = self._sim_time_ns
-                    self._ready = False
-                    self._busy = True
-                mj.mj_forward(self._m, data)
-                for index, cam in enumerate(self._camera_ids):
-                    renderer.update_scene(data, camera=cam)
-                    renderer.scene.flags[mj.mjtRndFlag.mjRND_SHADOW] = 0
-                    renderer.scene.flags[mj.mjtRndFlag.mjRND_REFLECTION] = 0
-                    rgb = renderer.render()
-                    png = wire.png_rgb(rgb.tobytes(), CAMERA_WIDTH, CAMERA_HEIGHT, PNG_LEVEL)
-                    self._sender.put(wire.image(sim_time_ns, index, CAMERA_WIDTH, CAMERA_HEIGHT, png))
-                with self._cond:
-                    self._busy = False
+            list(self._render(renderer, data))
+            self.ready.set()
+            while (item := self._queue.get()) is not None:
+                sim_time_ns, state = item
+                mj.mj_setState(self._m, data, state, self._spec)
+                for slot, png in enumerate(self._render(renderer, data)):
+                    self._sender.put(wire.image(sim_time_ns, slot, png))
             renderer.close()
         except Exception as e:  # reported by the physics loop, which then exits
             self.error = e
+            self.ready.set()
 
 
 class Robot:
     """The actuated joints, in joint order, and the free objects."""
 
     def __init__(self, mujoco, m):
+        hinge_or_slide = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
         joints = {}
         for a in range(m.nu):
-            if int(m.actuator_trntype[a]) != int(mujoco.mjtTrn.mjTRN_JOINT):
-                raise SystemExit(f"actuator {m.actuator(a).name!r} does not drive a joint")
             j = int(m.actuator_trnid[a, 0])
-            if j in joints:
-                raise SystemExit(f"joint {m.joint(j).name!r} has two actuators")
-            if int(m.jnt_type[j]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
-                raise SystemExit(f"actuated joint {m.joint(j).name!r} is not a hinge or slide joint")
+            if int(m.actuator_trntype[a]) != int(mujoco.mjtTrn.mjTRN_JOINT) or j in joints \
+                    or int(m.jnt_type[j]) not in hinge_or_slide:
+                raise SystemExit(f"actuator {m.actuator(a).name!r} must be the only one on a hinge or slide joint")
             joints[j] = a
         order = sorted(joints)
         self.names = [m.joint(j).name for j in order]
         self.qpos = [int(m.jnt_qposadr[j]) for j in order]
         self.dof = [int(m.jnt_dofadr[j]) for j in order]
         self.actuator = [joints[j] for j in order]
-        self.objects = []
-        self.object_qpos = []
-        for b in range(m.nbody):
-            if m.body_jntnum[b] > 0:
-                j = int(m.body_jntadr[b])
-                if int(m.jnt_type[j]) == int(mujoco.mjtJoint.mjJNT_FREE):
-                    self.objects.append(m.body(b).name)
-                    self.object_qpos.append(int(m.jnt_qposadr[j]))
+        free = int(mujoco.mjtJoint.mjJNT_FREE)
+        self.objects = {m.body(b).name: int(m.jnt_qposadr[m.body_jntadr[b]]) for b in range(m.nbody)
+                        if m.body_jntnum[b] > 0 and int(m.jnt_type[m.body_jntadr[b]]) == free}
 
     def joint_samples(self, d):
         return [(float(d.qpos[q]), float(d.qvel[v]), float(d.qfrc_actuator[v])) for q, v in zip(self.qpos, self.dof)]
 
     def poses(self, d):
-        return [tuple(float(x) for x in d.qpos[q:q + 7]) for q in self.object_qpos]
-
-    def hold(self, d):
-        for q, a in zip(self.qpos, self.actuator):
-            d.ctrl[a] = d.qpos[q]
+        return {name: [float(x) for x in d.qpos[q:q + 7]] for name, q in self.objects.items()}
 
 
 def load(mujoco, args):
@@ -244,13 +208,13 @@ def load(mujoco, args):
     for name in (args.front_camera, args.wrist_camera):
         cam = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, name)
         if cam < 0:
-            known = [m.camera(i).name for i in range(m.ncam)]
-            raise SystemExit(f"the scene has no camera {name!r}; it has {known}")
+            raise SystemExit(f"the scene has no camera {name!r}; it has {[m.camera(i).name for i in range(m.ncam)]}")
         camera_ids.append(cam)
     key = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "home")
     if key >= 0:
         mujoco.mj_resetDataKeyframe(m, d, key)
-    robot.hold(d)
+    for q, a in zip(robot.qpos, robot.actuator):
+        d.ctrl[a] = d.qpos[q]
     mujoco.mj_forward(m, d)
     return m, d, robot, camera_ids
 
@@ -262,8 +226,6 @@ def run(sock, args):
     timestep_ns = round(m.opt.timestep * 1e9)
     sender = Sender(sock)
     sender.start()
-    sender.put(wire.hello(timestep_ns, robot.names, list(CAMERA_OUTPUTS), robot.objects), droppable=False)
-
     viewer = None
     if not args.headless:
         import mujoco.viewer
@@ -275,6 +237,8 @@ def run(sock, args):
         viewer.sync()
     cameras = Cameras(mujoco, m, camera_ids, sender)
     cameras.start()
+    cameras.ready.wait()
+    sender.put(wire.hello(robot.names))
 
     reader = wire.SetpointReader(len(robot.names))
     sync_every = max(1, round(VIEWER_PERIOD_S / m.opt.timestep))
@@ -287,6 +251,8 @@ def run(sock, args):
     next_wall = time.perf_counter()
     try:
         while True:
+            if sender.error is not None or cameras.error is not None:
+                raise sender.error or cameras.error
             sim_time_ns = step * timestep_ns
             if sim_time_ns >= next_joint:
                 sender.put(wire.joints(sim_time_ns, robot.joint_samples(d)))
@@ -297,8 +263,6 @@ def run(sock, args):
             if sim_time_ns >= next_camera:
                 cameras.offer(d, sim_time_ns)
                 next_camera += CAMERA_PERIOD_NS
-            if sender.error is not None or cameras.error is not None:
-                raise sender.error or cameras.error
 
             try:
                 data = sock.recv(65536, socket.MSG_DONTWAIT)
@@ -318,7 +282,7 @@ def run(sock, args):
                 viewer.sync()
                 if not viewer.is_running():
                     reason = "the viewer window was closed"
-                    bye = wire.bye(wire.BYE_VIEWER_CLOSED)
+                    bye = wire.BYE
                     break
 
             next_wall += period_s
@@ -332,7 +296,7 @@ def run(sock, args):
         # The camera thread may still queue a frame; the bye goes after it,
         # so it is the last frame the node reads.
         cameras.stop(2.0)
-        sender.close(2.0, last=bye)
+        sender.close(2.0, bye)
         if viewer is not None:
             viewer.close()
     log(f"exiting: {reason}; {step} steps ({step * timestep_ns / 1e9:.2f} s simulated), "

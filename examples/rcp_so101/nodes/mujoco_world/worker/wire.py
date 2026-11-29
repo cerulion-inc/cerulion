@@ -11,13 +11,14 @@ Worker to node: `H` hello, `J` joint state, `I` camera image, `T` object truth,
 function that builds or reads it.
 """
 
+import json
+import math
 import struct
 import zlib
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_LEN = 8 * 1024 * 1024
-MAX_NAMES = 32
-BYE_VIEWER_CLOSED = 1
+MAX_JOINTS = 32
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -30,52 +31,45 @@ def _frame(kind, body):
     return struct.pack("<IB", len(body) + 1, ord(kind)) + body
 
 
-def _count(items, what):
-    if len(items) > MAX_NAMES:
-        raise ValueError(f"{len(items)} {what}, the limit is {MAX_NAMES}")
-    return struct.pack("<B", len(items))
-
-
-def _names(names):
-    out = [_count(names, "names")]
-    for name in names:
+def hello(joints):
+    """`u16 version`, `u8 count`, then per joint name `u8 len` + UTF-8."""
+    if len(joints) > MAX_JOINTS:
+        raise ValueError(f"{len(joints)} joints, the limit is {MAX_JOINTS}")
+    body = struct.pack("<HB", PROTOCOL_VERSION, len(joints))
+    for name in joints:
         raw = name.encode("utf-8")
-        if not raw or len(raw) > 255:
-            raise ValueError(f"name {name!r} must be 1 to 255 bytes")
-        out.append(struct.pack("<B", len(raw)) + raw)
-    return b"".join(out)
-
-
-def hello(timestep_ns, joints, cameras, objects):
-    """`u16 version`, `u64 timestep_ns`, then joints, cameras and objects, each
-    `u8 count` and per name `u8 len` + UTF-8."""
-    body = struct.pack("<HQ", PROTOCOL_VERSION, timestep_ns)
-    body += _names(joints) + _names(cameras) + _names(objects)
+        if not 0 < len(raw) < 256:
+            raise ValueError(f"joint name {name!r} must be 1 to 255 bytes")
+        body += struct.pack("<B", len(raw)) + raw
     return _frame("H", body)
 
 
 def joints(sim_time_ns, samples):
     """`u64 sim_time_ns`, `u8 count`, then per joint `f64` position, velocity, effort."""
-    body = struct.pack("<Q", sim_time_ns) + _count(samples, "joints")
-    body += b"".join(struct.pack("<3d", p, v, e) for p, v, e in samples)
-    return _frame("J", body)
+    body = struct.pack("<QB", sim_time_ns, len(samples))
+    return _frame("J", body + b"".join(struct.pack("<3d", *s) for s in samples))
 
 
-def image(sim_time_ns, camera, width, height, png):
-    """`u64 sim_time_ns`, `u8 camera`, `u32 width`, `u32 height`, then the PNG file."""
-    return _frame("I", struct.pack("<QBII", sim_time_ns, camera, width, height) + png)
+def image(sim_time_ns, camera, png):
+    """`u64 sim_time_ns`, `u8 camera` (0 the front output, 1 the wrist output), then the PNG file."""
+    return _frame("I", struct.pack("<QB", sim_time_ns, camera) + png)
 
 
 def truth(sim_time_ns, poses):
-    """`u64 sim_time_ns`, `u8 count`, then per object `f64` x, y, z, qw, qx, qy, qz."""
-    body = struct.pack("<Q", sim_time_ns) + _count(poses, "objects")
-    body += b"".join(struct.pack("<7d", *pose) for pose in poses)
-    return _frame("T", body)
+    """The whole body is the `/world/truth` JSON, UTF-8:
+    `{"sim_time_ns": <ns>, "objects": {"<name>": {"pos": [x, y, z], "quat": [w, x, y, z]}}}`,
+    compact, objects sorted by name, a non-finite number written as null.
+    `poses` maps each object's name to its x, y, z, qw, qx, qy, qz."""
+    def num(x):
+        return x if math.isfinite(x) else None
+    objects = {name: {"pos": [num(x) for x in p[:3]], "quat": [num(x) for x in p[3:]]}
+               for name, p in sorted(poses.items())}
+    text = json.dumps({"sim_time_ns": sim_time_ns, "objects": objects}, separators=(",", ":"), allow_nan=False)
+    return _frame("T", text.encode("utf-8"))
 
 
-def bye(reason):
-    """`u8 reason`."""
-    return _frame("B", struct.pack("<B", reason))
+# The viewer window was closed. Empty body.
+BYE = _frame("B", b"")
 
 
 class SetpointReader:
@@ -101,17 +95,12 @@ class SetpointReader:
             del self._buf[:4 + length]
             if kind != ord("S"):
                 raise ProtocolError(f"unknown frame kind 0x{kind:02x} from the node")
-            if not body:
-                raise ProtocolError("setpoint frame without a count")
-            count = body[0]
-            if len(body) != 1 + 9 * count:
-                raise ProtocolError(f"setpoint frame of {len(body)} bytes for {count} joints")
-            entries = []
-            for k in range(count):
-                joint, position = struct.unpack_from("<Bd", body, 1 + 9 * k)
+            if not body or len(body) != 1 + 9 * body[0]:
+                raise ProtocolError(f"setpoint frame of {len(body)} bytes does not match its count")
+            entries = [struct.unpack_from("<Bd", body, 1 + 9 * k) for k in range(body[0])]
+            for joint, _ in entries:
                 if joint >= self._joint_count:
                     raise ProtocolError(f"setpoint for joint index {joint}, the World has {self._joint_count}")
-                entries.append((joint, position))
             frames.append(entries)
         return frames
 
