@@ -537,6 +537,40 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
     let turn = tip["approach_change_deg"].as_f64().unwrap();
     assert!(turn > 40.);
     assert!((turn - (radians - 0.25).to_degrees()).abs() < 1e-9);
+    assert!(tip["roll_change_deg"].as_f64().unwrap() < 1e-9);
+    assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+}
+
+#[tokio::test]
+async fn move_tip_reports_twist_when_the_motion_requires_roll() {
+    // docs/rcp.md:871-883. A 0.1 m lever must rotate from 0.25 to near 1 radian
+    // about z to reach the target. Its declared approach is z throughout.
+    let card = rotary_tip_card().replace("approach: [1, 0, 0]", "approach: [0, 0, 1]");
+    let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
+    rig.observe(0, false).await;
+    let args = json!({
+        "position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
+        "approach":{"x":0,"y":0,"z":1},
+        "speed":0.05,
+    });
+    let peer = rig.client.peer().clone();
+    let task = tokio::spawn(async move { arm_vectors::call(&peer, "move_tip", args).await });
+    let command = rig.driver.next().await;
+    assert_eq!(command["tool"], "move_joints");
+    let radians = command["args"]["targets"]["shoulder"]["position"]
+        .as_f64()
+        .unwrap();
+    assert!((radians - 1.).abs() < 0.051);
+    rig.driver.outcome(&command, "completed", None, false, 0);
+    let (error, result) = task.await.unwrap();
+    assert!(!error);
+    assert_eq!(result["outcome"], "completed");
+    let tip = &result["tip"];
+    assert!(tip["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert_eq!(tip["approach_error_deg"].as_f64(), Some(0.));
+    assert_eq!(tip["approach_change_deg"].as_f64(), Some(0.));
+    let twist = tip["roll_change_deg"].as_f64().unwrap();
+    assert!((twist - (radians - 0.25).to_degrees()).abs() < 1e-9);
     assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
 }
 
@@ -569,6 +603,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
     assert!((best["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
+    assert!(best["roll_change_deg"].as_f64().unwrap() < 1e-9);
     let sideways =
         json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
     let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
@@ -593,9 +628,11 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let tools = rig.client.list_all_tools().await.unwrap();
     let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
     let description = tool.description.as_deref().unwrap();
-    assert!(description.contains("Omit approach to keep the hand pointing"));
+    assert!(description.contains("observed direction and roll"));
     assert!(description.contains("To change direction, give a unit approach"));
+    assert!(description.contains("use move_joints on the arm's roll joint"));
     assert!(description.contains("approach_change_deg"));
+    assert!(description.contains("roll_change_deg"));
     assert_eq!(
         tool.input_schema["required"],
         json!(["position", "speed", "tip"])

@@ -4253,7 +4253,7 @@ For `cerulion connect` / `login` and the WAN plane. See
 
 ### Robot Context Protocol
 
-For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental) and [arm driver tools](rcp.md#arm-driver-tools). An arm card can declare tip geometry and gripper positions; `state` reports measured tip poses in the Body frame. Use [Cartesian tip motion](rcp.md#cartesian-tip-motion) to move a declared tip. Omit `approach` to keep the current pointing direction as closely as the arm permits, or supply a unit direction to change it. [Grasp and release](rcp.md#gripper-actions) close and open a declared gripper. For a registered depth camera, [locate a pixel](rcp.md#locating-a-point) to measure its visible surface in the Body frame.
+For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental) and [arm driver tools](rcp.md#arm-driver-tools). An arm card can declare tip geometry and gripper positions; `state` reports measured tip poses in the Body frame. Use [Cartesian tip motion](rcp.md#cartesian-tip-motion) to move a declared tip. Omit `approach` to keep the observed direction and roll as closely as the arm permits. Supply a unit direction to turn the hand while preferring the same roll. Use `move_joints` on a roll joint to turn the jaws. [Grasp and release](rcp.md#gripper-actions) close and open a declared gripper. For a registered depth camera, [locate a pixel](rcp.md#locating-a-point) to measure its visible surface in the Body frame.
 With an RCP 2 arm driver, `state` reports both stops and the clear policy.
 One `estop_clear` call can clear the startup latch when the policy allows it.
 
