@@ -727,11 +727,11 @@ every targeted joint in an observation received less than one second ago.
 
 A move writes an intent receipt before publishing. Its deadline is the
 greatest absolute target distance divided by its requested speed, plus three
-seconds. If the driver does not answer, the result is `unknown` with
-`may_have_executed: true`, and the daemon engages the e-stop. After dispatch,
-the deadline and receipt still apply if the MCP client cancels its request;
-a move cancelled before dispatch is not published.
-An answered command returns `operation_id`, `outcome`, optional `reason`,
+seconds. If the driver does not answer, answers `unknown`, or its answer
+cannot be receipted, the result is `unknown` with `may_have_executed: true`,
+and the daemon engages the e-stop. After dispatch, the deadline and receipt
+still apply if the MCP client cancels its request; a move cancelled before
+dispatch is not published. An answered command returns `operation_id`, `outcome`, optional `reason`,
 `observation_seq`, optional `joints`, `stop` and a terminal `receipt`.
 
 `hold` and `estop` can reach the driver while a move waits for an outcome.

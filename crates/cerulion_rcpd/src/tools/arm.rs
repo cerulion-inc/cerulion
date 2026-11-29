@@ -42,7 +42,7 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
         ),
         (
             HOLD,
-            "Hold the measured pose.",
+            "Preempt the current move and hold the measured pose.",
             empty,
             SafetyClass::Reversible,
         ),

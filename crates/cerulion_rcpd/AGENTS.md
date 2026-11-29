@@ -20,8 +20,9 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
   digest and its URDF pin. Compare the digest witnesses to the manifest,
   graph and Body sources actually parsed by the daemon.
 - The RCP 2 arm tools send typed driver frames through the same journal.
-  Moves hold `call_lock`; urgent `hold` and `estop` never do. Gate a move on
-  the typed Body and arrival age again at dispatch. rmcp keeps a handler
+  Moves hold `call_lock`; urgent `hold` and `estop` never do. Judge a move
+  against the typed Body before `call_lock`; the journal re-checks the latch
+  and the observation age at dispatch. rmcp keeps a handler
   running after `notifications/cancelled`, so `call_mcp` watches the request
   token: a move cancelled before dispatch is dropped unpublished. After
   dispatch, keep its outcome waiter alive through MCP cancellation so timeout
