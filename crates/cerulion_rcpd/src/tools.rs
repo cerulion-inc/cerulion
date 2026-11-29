@@ -816,9 +816,10 @@ impl ToolHost {
     /// The locked half of `estop_clear`: inside `latch_io`, refuse when an
     /// `estop` was called since `seen` was read from `engages` (receipted
     /// `error:estop_overtaken`, nothing changed); otherwise write the `intent`
-    /// receipt, delete the file and open the latch. Writes no error line
-    /// itself: why a receipt was not written is returned in the [`Opened`],
-    /// with the intent and whether the latch was closed, or the refusal.
+    /// receipt, delete the file (under [`Rcp::V1`] only) and open the latch.
+    /// Writes no error line itself: why a receipt was not written is returned
+    /// in the [`Opened`], with the intent and whether the latch was closed, or
+    /// the refusal.
     fn open_latch(&self, digest: &str, seen: u64) -> Opened {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();

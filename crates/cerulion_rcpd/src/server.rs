@@ -448,4 +448,56 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn with_tools_inherits_the_tool_hosts_rcp_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipts = dir.path().join("log.jsonl");
+        let tag = format!("rcpd_server_tools_rcp_{}", std::process::id());
+        let mgr = cerulion_core::TransportManager::init_for_test(
+            cerulion_core::TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock = crate::tools::ReceiptLock::acquire(&receipts).expect("lock");
+        crate::tools::ensure_latch_file(&receipts).expect("latch file");
+        let journal = crate::journal::Journal::spawn(
+            mgr.clone(),
+            crate::manifest::JournalConfig {
+                calls_topic: format!("/{tag}/calls"),
+                results_topic: format!("/{tag}/results"),
+            },
+            Vec::new(),
+            latch.clone(),
+        )
+        .expect("journal");
+        let host = Arc::new(
+            ToolHost::open(Vec::new(), journal, latch, &receipts, lock)
+                .expect("host")
+                .with_rcp(Rcp::V2),
+        );
+        let source = crate::observer::GraphSource::new(
+            mgr,
+            crate::manifest::RobotIdentity {
+                robot: String::from("unit"),
+                nodes: Vec::new(),
+            },
+        );
+        let server = RcpServer::with_tools(source.feed(), host, Vec::new());
+        assert_eq!(server.rcp(), Rcp::V2);
+        let info = server.get_info();
+        assert_eq!(
+            info.capabilities
+                .experimental
+                .as_ref()
+                .and_then(|e| e.get(RCP_CAPABILITY_KEY))
+                .and_then(|o| o.get("number"))
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+    }
 }

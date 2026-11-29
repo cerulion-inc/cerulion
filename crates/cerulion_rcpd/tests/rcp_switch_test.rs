@@ -191,16 +191,15 @@ struct StdioDaemon {
 
 impl StdioDaemon {
     fn spawn(manifest: &Path, receipts: &Path, rcp_env: Option<&str>) -> Self {
-        let stderr_path = receipts
+        // Keep the test's stderr capture beside the manifest so the daemon
+        // itself creates the receipts directory when absent.
+        let stderr_path = manifest
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(format!(
                 "stderr_{}.log",
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
-        if let Some(dir) = stderr_path.parent() {
-            std::fs::create_dir_all(dir).expect("create stderr dir");
-        }
         let stderr = std::fs::File::create(&stderr_path).expect("stderr file");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"));
         cmd.arg("--manifest")
