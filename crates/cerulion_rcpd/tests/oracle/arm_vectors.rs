@@ -1034,6 +1034,74 @@ async fn one_startup_clear_synchronizes_then_clears_the_acknowledged_generation(
 }
 
 #[tokio::test]
+async fn a_startup_clear_accepts_a_latched_observation_at_the_synchronized_generation() {
+    // docs/rcp.md:841: the clear uses the synchronized generation; only a
+    // newer generation overtakes it, not the driver latched at that one.
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    rig.observe(0, false).await;
+    let (cleared, ()) = tokio::join!(
+        call(&rig.client, "estop_clear", json!({"reason":"start"})),
+        async {
+            let sync = rig.driver.next().await;
+            rig.driver.observe(1, true);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rig.driver.outcome(&sync, "completed", None, true, 1);
+            let clear = rig.driver.next().await;
+            assert_eq!(clear["tool"], "estop_clear");
+            assert_eq!(clear["args"]["stop_generation"], 1);
+            rig.driver.outcome(&clear, "completed", None, false, 1);
+        }
+    );
+    assert!(!cleared.0);
+    assert_eq!(cleared.1["outcome"], "completed");
+    assert_eq!(cleared.1["stop"]["generation"], 1);
+}
+
+#[tokio::test]
+async fn a_startup_clear_completes_when_the_synchronizing_stop_is_answered_late() {
+    // docs/rcp.md:833 and :836: the driver has 2 s to acknowledge, and the
+    // clear needs a fresh observation after it, not the one it started from.
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    rig.observe(0, false).await;
+    let (cleared, ()) = tokio::join!(
+        call(&rig.client, "estop_clear", json!({"reason":"start"})),
+        async {
+            let sync = rig.driver.next().await;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                rig.driver.observe(1, true);
+            }
+            rig.driver.outcome(&sync, "completed", None, true, 1);
+            let clear = rig.driver.next().await;
+            assert_eq!(clear["args"]["stop_generation"], 1);
+            rig.driver.outcome(&clear, "completed", None, false, 1);
+        }
+    );
+    assert!(!cleared.0, "{}", cleared.1);
+    assert_eq!(cleared.1["outcome"], "completed");
+}
+
+#[tokio::test]
+async fn an_out_of_step_driver_stop_refusal_gives_no_clear_advice() {
+    // docs/rcp.md:785: only a refusal caused by the daemon's latch explains
+    // the startup latch and who can clear it.
+    let mut rig = Rig::start(CARD, URDF, true, false).await;
+    rig.observe(0, true).await;
+    let (error, refused) = call(
+        &rig.client,
+        "move_joints",
+        json!({"targets":{"shoulder":{"position":1.0,"speed":0.5}}}),
+    )
+    .await;
+    assert!(error);
+    assert_eq!(
+        refused["error"],
+        json!({"code":"estopped","message":"the driver stop is engaged or its generation changed"})
+    );
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
 async fn an_unacknowledged_or_newer_driver_stop_never_leads_to_a_startup_clear() {
     // docs/rcp.md:834 and :843: a missing or mismatched acknowledgement
     // returns `estop_sync_failed`; a newer generation returns `estop_overtaken`.

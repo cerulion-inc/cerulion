@@ -174,9 +174,12 @@ impl Call<'_> {
     }
 
     fn deny_with(&self, code: &str, message: &str, extra: Value) -> CallToolResult {
+        // Only the daemon latch is cleared by estop_clear; a driver stop that
+        // is out of step with an open latch gets no clear advice.
         let guidance = if code == "estopped"
             && matches!(self.name, MOVE | HOLD | MOVE_TIP | GRASP | RELEASE)
             && self.host.journal.has_driver()
+            && self.host.estopped()
         {
             let clear = match self.host.estop_clear {
                 EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",

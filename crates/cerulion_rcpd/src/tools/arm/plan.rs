@@ -76,7 +76,7 @@ pub(super) fn next_step(code: &str) -> &'static str {
         "source_stale" => " Wait for fresh joints in state, then retry.",
         "local_only" => " Use the local MCP connection.",
         "out_of_limits" => " Choose a target and speed within the Body limits.",
-        "estopped" => " Read state and use estop_clear when it is safe to move.",
+        "estopped" => " Read state and have the operator check the driver's stop before retrying.",
         "publish_failed" | "journal_stopped" => {
             " Restore the driver connection, read state and retry."
         }

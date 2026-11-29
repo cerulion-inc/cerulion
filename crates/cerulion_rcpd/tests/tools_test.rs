@@ -476,6 +476,36 @@ fn rotary_tip_card() -> String {
 }
 
 #[tokio::test]
+async fn tip_and_gripper_calls_explain_which_stop_needs_attention() {
+    // docs/rcp.md:799-804, 904-906.
+    let card =
+        rotary_tip_card() + "grippers: {gripper: {joint: gripper, open: 0.04, closed: 0.001}}\n";
+    for daemon_latched in [false, true] {
+        let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, daemon_latched).await;
+        rig.observe(0, true).await;
+        for (name, args) in [
+            (
+                "move_tip",
+                json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05}),
+            ),
+            ("grasp", json!({})),
+            ("release", json!({})),
+        ] {
+            let (error, reply) = arm_vectors::call(&rig.client, name, args).await;
+            assert!(error);
+            assert_eq!(reply["error"]["code"], "estopped");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert_eq!(message.contains("estop_clear"), daemon_latched, "{message}");
+            if !daemon_latched {
+                assert!(message.contains("check the driver's stop"), "{message}");
+            }
+            assert_eq!(rig.stages(name), ["denied"]);
+        }
+        assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    }
+}
+
+#[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
     // docs/rcp.md:864-883. Rotating a 0.1 m lever by one radian.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
