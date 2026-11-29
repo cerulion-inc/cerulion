@@ -64,22 +64,24 @@ impl Drop for BagdGuard {
                 .lines()
                 .filter_map(|l| l.trim().parse::<i32>().ok())
             {
-                // SAFETY: killpg(2) on the grandchild bagd's own process group
-                // (spawned with process_group(0)) scoped strictly to this test's
-                // unique tempdir path.
-                unsafe {
-                    libc::killpg(pid, libc::SIGKILL);
-                }
+                let _ = Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
         }
     }
 }
 
-fn send_signal(pid: u32, sig: libc::c_int) {
-    // SAFETY: kill(2) with a PID owned by this test; no memory is touched.
-    unsafe {
-        libc::kill(pid as libc::pid_t, sig);
-    }
+fn send_signal(pid: u32, sig_name: &str) {
+    let status = Command::new("kill")
+        .args([&format!("-{sig_name}"), &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -{sig_name} {pid} failed: {status}");
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -515,6 +517,15 @@ fn rcp_v2_supervises_real_workspace_graph_and_stops_it_when_rcpd_exits() {
             stderr.contains("rcpd-stderr-line"),
             "rcpd stderr must pass through: {stderr}"
         );
+        assert!(
+            stderr.contains("started simulated workspace graph")
+                && stderr.contains("started cerulion-rcpd for simulated workspace"),
+            "supervisor lifecycle logs must go to stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("Recording") || stderr.contains("recording"),
+            "graph child output must be routed to CLI stderr: {stderr}"
+        );
         // Verify rcpd received exact args and env.
         let logged = std::fs::read_to_string(&rcpd_log).expect("rcpd log");
         let want_args = match http_addr {
@@ -557,92 +568,95 @@ fn rcp_v2_supervises_real_workspace_graph_and_stops_it_when_rcpd_exits() {
 
 #[test]
 #[serial]
-fn rcp_v2_sigterm_stops_rcpd_and_real_workspace_graph_gracefully() {
+fn rcp_v2_signals_stop_rcpd_and_real_workspace_graph_gracefully() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let ws = tmp.path().join("ws_sigterm");
-    let prefix = format!("rcp_sim_ws_{}_sigterm", std::process::id());
-    build_real_sim_workspace(&ws, &prefix);
-    let _bagd_guard = BagdGuard(ws.join("recordings"));
 
-    let rcpd_pid_file = tmp.path().join("rcpd.pid");
-    let rcpd_stopped = tmp.path().join("rcpd.stopped");
-    let rcpd_bin = tmp.path().join("long_rcpd.sh");
-    install_script(
-        &rcpd_bin,
-        &format!(
-            "#!/bin/sh\n\
-             trap 'echo rcpd-trapped-int > \"{stopped}\"; exit 0' INT\n\
-             echo $$ > '{pid}'\n\
-             while true; do sleep 0.05; done\n",
-            stopped = rcpd_stopped.display(),
-            pid = rcpd_pid_file.display(),
-        ),
-    );
+    for (arm, sig_name) in [("sigterm", "TERM"), ("sigint", "INT")] {
+        let ws = tmp.path().join(format!("ws_{arm}"));
+        let prefix = format!("rcp_sim_ws_{}_{arm}", std::process::id());
+        build_real_sim_workspace(&ws, &prefix);
+        let _bagd_guard = BagdGuard(ws.join("recordings"));
 
-    let stdout_file = tmp.path().join("sigterm_stdout.txt");
-    let stderr_file = tmp.path().join("sigterm_stderr.txt");
-    let mut cmd = base_cmd(&home, tmp.path());
-    cmd.env("CERULION_RCP", "2")
-        .env("CERULION_RCPD_BIN", &rcpd_bin)
-        .args(["rcp", "--sim", "--workspace", ws.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(std::fs::File::create(&stdout_file).unwrap()))
-        .stderr(Stdio::from(std::fs::File::create(&stderr_file).unwrap()));
+        let rcpd_pid_file = tmp.path().join(format!("rcpd_{arm}.pid"));
+        let rcpd_stopped = tmp.path().join(format!("rcpd_{arm}.stopped"));
+        let rcpd_bin = tmp.path().join(format!("long_rcpd_{arm}.sh"));
+        install_script(
+            &rcpd_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 trap 'echo rcpd-trapped-int > \"{stopped}\"; exit 0' INT\n\
+                 echo $$ > '{pid}'\n\
+                 while true; do sleep 0.05; done\n",
+                stopped = rcpd_stopped.display(),
+                pid = rcpd_pid_file.display(),
+            ),
+        );
 
-    let mut guard = ChildGuard(cmd.spawn().expect("spawn cerulion"));
-    let cli_pid = guard.0.id();
+        let stdout_file = tmp.path().join(format!("{arm}_stdout.txt"));
+        let stderr_file = tmp.path().join(format!("{arm}_stderr.txt"));
+        let mut cmd = base_cmd(&home, tmp.path());
+        cmd.env("CERULION_RCP", "2")
+            .env("CERULION_RCPD_BIN", &rcpd_bin)
+            .args(["rcp", "--sim", "--workspace", ws.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&stdout_file).unwrap()))
+            .stderr(Stdio::from(std::fs::File::create(&stderr_file).unwrap()));
 
-    // Wait until both rcpd AND the real graph recording are live.
-    let rcpd_pid: i32 = wait_for_file(&rcpd_pid_file, Duration::from_secs(10))
-        .trim()
-        .parse()
-        .expect("parse rcpd pid");
-    let mcap = wait_for_mcap(&ws.join("recordings"), Duration::from_secs(15));
+        let mut guard = ChildGuard(cmd.spawn().expect("spawn cerulion"));
+        let cli_pid = guard.0.id();
 
-    let graph_pids: Vec<i32> = child_pids_of(cli_pid)
-        .into_iter()
-        .filter(|&p| p != rcpd_pid)
-        .collect();
-    assert!(
-        !graph_pids.is_empty(),
-        "expected a live graph child under cerulion pid {cli_pid}"
-    );
+        // Wait until both rcpd AND the real graph recording are live.
+        let rcpd_pid: i32 = wait_for_file(&rcpd_pid_file, Duration::from_secs(10))
+            .trim()
+            .parse()
+            .expect("parse rcpd pid");
+        let mcap = wait_for_mcap(&ws.join("recordings"), Duration::from_secs(15));
 
-    let shutdown_start = Instant::now();
-    send_signal(cli_pid, libc::SIGTERM);
-    let status = wait_bounded(&mut guard.0, Duration::from_secs(15))
-        .expect("cerulion must exit cleanly after SIGTERM");
-    let shutdown_ms = shutdown_start.elapsed().as_millis();
-    eprintln!(
-        "[rcp_sim_workspace_e2e:sigterm] shutdown_ms={shutdown_ms} exit={:?}",
-        status.code()
-    );
+        let graph_pids: Vec<i32> = child_pids_of(cli_pid)
+            .into_iter()
+            .filter(|&p| p != rcpd_pid)
+            .collect();
+        assert!(
+            !graph_pids.is_empty(),
+            "expected a live graph child under cerulion pid {cli_pid}"
+        );
 
-    assert_eq!(status.code(), Some(0));
-    let sigterm_stdout = std::fs::read_to_string(&stdout_file).unwrap();
-    assert!(
-        sigterm_stdout.is_empty(),
-        "stdout must stay empty on SIGTERM: {sigterm_stdout:?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&rcpd_stopped)
-            .expect("rcpd trapped SIGINT")
-            .trim(),
-        "rcpd-trapped-int"
-    );
-    assert!(!pid_alive(rcpd_pid), "rcpd pid {rcpd_pid} must be reaped");
-    for gpid in graph_pids {
-        assert!(!pid_alive(gpid), "graph pid {gpid} must be reaped");
+        let shutdown_start = Instant::now();
+        send_signal(cli_pid, sig_name);
+        let status = wait_bounded(&mut guard.0, Duration::from_secs(15))
+            .unwrap_or_else(|| panic!("cerulion must exit cleanly after {sig_name}"));
+        let shutdown_ms = shutdown_start.elapsed().as_millis();
+        eprintln!(
+            "[rcp_sim_workspace_e2e:{arm}] shutdown_ms={shutdown_ms} exit={:?}",
+            status.code()
+        );
+
+        assert_eq!(status.code(), Some(0), "arm={arm}");
+        let signal_stdout = std::fs::read_to_string(&stdout_file).unwrap();
+        assert!(
+            signal_stdout.is_empty(),
+            "stdout must stay empty on {sig_name}: {signal_stdout:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rcpd_stopped)
+                .expect("rcpd trapped SIGINT")
+                .trim(),
+            "rcpd-trapped-int"
+        );
+        assert!(!pid_alive(rcpd_pid), "rcpd pid {rcpd_pid} must be reaped");
+        for gpid in graph_pids {
+            assert!(!pid_alive(gpid), "graph pid {gpid} must be reaped");
+        }
+
+        let reader = BagReader::open(&mcap).expect("finalized MCAP bag after signal");
+        let (_msgs, completeness) = reader.recover_messages().expect("recover messages");
+        assert!(
+            completeness.is_finalized(),
+            "MCAP bag must be finalized after {sig_name}: {completeness:?}"
+        );
     }
-
-    let reader = BagReader::open(&mcap).expect("finalized MCAP bag after SIGTERM");
-    let (_msgs, completeness) = reader.recover_messages().expect("recover messages");
-    assert!(
-        completeness.is_finalized(),
-        "MCAP bag must be finalized after SIGTERM: {completeness:?}"
-    );
 }
 
 #[test]
@@ -703,7 +717,7 @@ fn rcp_v2_real_graph_exit_first_stops_rcpd_and_exits_nonzero_with_one_line() {
 
     // Stop the graph child directly while rcpd stays alive.
     let shutdown_start = Instant::now();
-    send_signal(graph_pid as u32, libc::SIGINT);
+    send_signal(graph_pid as u32, "INT");
     let status = wait_bounded(&mut guard.0, Duration::from_secs(15))
         .expect("cerulion must exit when graph child exits first");
     let shutdown_ms = shutdown_start.elapsed().as_millis();

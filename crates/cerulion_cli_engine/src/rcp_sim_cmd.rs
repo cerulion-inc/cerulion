@@ -297,6 +297,20 @@ pub fn resolve_rcpd_bin_from_dirs(
     )))
 }
 
+/// Production `cerulion-rcpd` binary lookup beside `exe` (and its
+/// canonicalized target), overridden by `CERULION_RCPD_BIN`.
+fn resolve_rcpd_bin_for_exe(exe: &Path) -> CliResult<PathBuf> {
+    let env_override = std::env::var_os(RCPD_BIN_ENV).map(PathBuf::from);
+    let exe_dir = exe.parent().ok_or_else(|| {
+        CliError::Validation(format!(
+            "could not determine the directory of `cerulion` to locate `cerulion-rcpd`; build it with `cargo build -p cerulion_rcpd` or set {RCPD_BIN_ENV}"
+        ))
+    })?;
+    let resolved = std::fs::canonicalize(exe).ok();
+    let resolved_dir = resolved.as_deref().and_then(Path::parent);
+    resolve_rcpd_bin_from_dirs(env_override, exe_dir, resolved_dir, &|p| p.is_file())
+}
+
 /// Production `cerulion-rcpd` binary lookup: `CERULION_RCPD_BIN`, else beside
 /// `std::env::current_exe()` and its canonicalized target.
 ///
@@ -305,16 +319,10 @@ pub fn resolve_rcpd_bin_from_dirs(
 /// As [`resolve_rcpd_bin_from_dirs`], or if the current executable path cannot
 /// be read.
 pub fn resolve_rcpd_bin() -> CliResult<PathBuf> {
-    let env_override = std::env::var_os(RCPD_BIN_ENV).map(PathBuf::from);
-    let exe = std::env::current_exe()?;
-    let exe_dir = exe.parent().ok_or_else(|| {
-        CliError::Validation(format!(
-            "could not determine the directory of `cerulion` to locate `cerulion-rcpd`; build it with `cargo build -p cerulion_rcpd` or set {RCPD_BIN_ENV}"
-        ))
+    let exe = std::env::current_exe().map_err(|e| {
+        CliError::Validation(format!("could not locate current `cerulion` binary: {e}"))
     })?;
-    let resolved = std::fs::canonicalize(&exe).ok();
-    let resolved_dir = resolved.as_deref().and_then(Path::parent);
-    resolve_rcpd_bin_from_dirs(env_override, exe_dir, resolved_dir, &|p| p.is_file())
+    resolve_rcpd_bin_for_exe(&exe)
 }
 
 /// Build the pure two-child launch plan from args, `CERULION_RCP`, manifest
@@ -350,7 +358,26 @@ pub fn plan_sim_workspace_for_rcp(
     let http = args.http.as_deref().map(validate_http_arg).transpose()?;
     let manifest_path = args.workspace.join(MANIFEST_FILE);
     let graph_name = extract_manifest_graph_name(manifest_yaml, &manifest_path)?;
+    Ok(assemble_sim_workspace_plan(
+        &args.workspace,
+        manifest_path,
+        graph_name,
+        http,
+        rcp,
+        cerulion_bin,
+        rcpd_bin,
+    ))
+}
 
+fn assemble_sim_workspace_plan(
+    workspace: &Path,
+    manifest_path: PathBuf,
+    graph_name: String,
+    http: Option<&str>,
+    rcp: Rcp,
+    cerulion_bin: &Path,
+    rcpd_bin: &Path,
+) -> SimWorkspacePlan {
     let rcp_pair = (RCP_ENV.to_string(), rcp.as_str().to_string());
     let graph = ChildPlan {
         program: cerulion_bin.to_path_buf(),
@@ -360,7 +387,7 @@ pub fn plan_sim_workspace_for_rcp(
             OsString::from(graph_name),
             OsString::from("--record"),
         ],
-        cwd: Some(args.workspace.clone()),
+        cwd: Some(workspace.to_path_buf()),
         env: vec![rcp_pair.clone()],
         stdio: StdioRouting {
             stdin: ChildStdio::Null,
@@ -386,7 +413,7 @@ pub fn plan_sim_workspace_for_rcp(
         },
     };
 
-    Ok(SimWorkspacePlan { graph, rcpd })
+    SimWorkspacePlan { graph, rcpd }
 }
 
 /// Read `<dir>/rcp.yaml`, check that the named graph file exists, resolve
@@ -394,12 +421,14 @@ pub fn plan_sim_workspace_for_rcp(
 ///
 /// # Errors
 ///
-/// Non-V2 `rcp`, missing workspace directory, missing/unreadable/invalid
-/// `rcp.yaml`, missing graph file, or missing `cerulion-rcpd` binary.
+/// Non-V2 `rcp`, invalid `--http`, missing workspace directory,
+/// missing/unreadable/invalid `rcp.yaml`, missing graph file, or missing
+/// `cerulion-rcpd` binary.
 pub fn prepare_sim_workspace(args: &SimWorkspaceArgs, rcp: Rcp) -> CliResult<SimWorkspacePlan> {
     if rcp != Rcp::V2 {
         return Err(CliError::Validation(WORKSPACE_REQUIRES_RCP_V2.to_string()));
     }
+    let http = args.http.as_deref().map(validate_http_arg).transpose()?;
     if !args.workspace.is_dir() {
         return Err(CliError::Validation(format!(
             "workspace '{}' does not exist or is not a directory",
@@ -433,8 +462,16 @@ pub fn prepare_sim_workspace(args: &SimWorkspaceArgs, rcp: Rcp) -> CliResult<Sim
     let cerulion_bin = std::env::current_exe().map_err(|e| {
         CliError::Validation(format!("could not locate current `cerulion` binary: {e}"))
     })?;
-    let rcpd_bin = resolve_rcpd_bin()?;
-    plan_sim_workspace_for_rcp(args, rcp, &manifest_yaml, &cerulion_bin, &rcpd_bin)
+    let rcpd_bin = resolve_rcpd_bin_for_exe(&cerulion_bin)?;
+    Ok(assemble_sim_workspace_plan(
+        &args.workspace,
+        manifest_path,
+        graph_name,
+        http,
+        rcp,
+        &cerulion_bin,
+        &rcpd_bin,
+    ))
 }
 
 /// Convert a [`ChildStdio`] directive into a `std::process::Stdio`.
@@ -509,7 +546,7 @@ impl OwnedChild {
         self.child.id()
     }
 
-    fn try_wait(&mut self, name: &str) -> CliResult<Option<ExitStatus>> {
+    fn try_wait(&mut self, name: &str, running: &AtomicBool) -> CliResult<Option<ExitStatus>> {
         if self.reaped {
             return Ok(None);
         }
@@ -520,7 +557,12 @@ impl OwnedChild {
                     return Ok(Some(status));
                 }
                 Ok(None) => return Ok(None),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    if !running.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 Err(e) => {
                     return Err(CliError::Validation(format!(
                         "waiting on {name} failed: {e}"
@@ -638,7 +680,7 @@ pub fn supervise_sim_workspace_with_grace(
     );
 
     loop {
-        match rcpd.try_wait(rcpd_label.name) {
+        match rcpd.try_wait(rcpd_label.name, &running) {
             Ok(Some(rcpd_status)) => {
                 let _ = graph.stop_gracefully(&graph_label);
                 return Ok(exit_code_of(rcpd_status));
@@ -657,8 +699,18 @@ pub fn supervise_sim_workspace_with_grace(
             return Ok(rcpd_status.map(exit_code_of).unwrap_or(1));
         }
 
-        match graph.try_wait(graph_label.name) {
+        match graph.try_wait(graph_label.name, &running) {
             Ok(Some(graph_status)) => {
+                // Re-check rcpd and the shutdown signal before blaming the
+                // graph: a simultaneous terminal Ctrl-C or rcpd exit between
+                // the top of the loop and this poll follows normal shutdown.
+                if let Ok(Some(rcpd_status)) = rcpd.try_wait(rcpd_label.name, &running) {
+                    return Ok(exit_code_of(rcpd_status));
+                }
+                if !running.load(Ordering::SeqCst) {
+                    let rcpd_status = rcpd.stop_gracefully(&rcpd_label);
+                    return Ok(rcpd_status.map(exit_code_of).unwrap_or(1));
+                }
                 let _ = rcpd.stop_gracefully(&rcpd_label);
                 return Err(CliError::Validation(format!(
                     "workspace graph exited before cerulion-rcpd ({}); stopped cerulion-rcpd",
@@ -947,19 +999,24 @@ limits:
         );
 
         // Missing override refuses on one line and never falls through.
-        let err = resolve_rcpd_bin_from_dirs(
-            Some(override_bin.clone()),
-            link_dir,
-            Some(real_dir),
-            &|p| p == link_bin || p == real_bin,
-        )
-        .expect_err("missing override must refuse")
-        .to_string();
-        assert_eq!(
-            err,
-            "CERULION_RCPD_BIN points to '/custom/cerulion-rcpd', which does not exist; build it with `cargo build -p cerulion_rcpd` or update CERULION_RCPD_BIN"
-        );
-        assert!(!err.contains('\n'));
+        for bad_override in [override_bin.clone(), PathBuf::new()] {
+            let err = resolve_rcpd_bin_from_dirs(
+                Some(bad_override.clone()),
+                link_dir,
+                Some(real_dir),
+                &|p| p == link_bin || p == real_bin,
+            )
+            .expect_err("missing override must refuse")
+            .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "CERULION_RCPD_BIN points to '{}', which does not exist; build it with `cargo build -p cerulion_rcpd` or update CERULION_RCPD_BIN",
+                    bad_override.display()
+                )
+            );
+            assert!(!err.contains('\n'));
+        }
 
         // Invoked exe_dir beats resolved_dir when both exist.
         assert_eq!(

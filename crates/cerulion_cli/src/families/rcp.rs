@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `cerulion rcp`: serve a robot's `cerulion-rcpd` as a local stdio MCP
-//! server, or, with `--sim`, the Cerulion harness's tools with a simulated
-//! robot.
+//! server, or, with `--sim`, a simulated robot (the Cerulion harness under
+//! RCP 1, or a workspace graph plus `cerulion-rcpd` under `CERULION_RCP=2`).
 //!
 //! A verb family (see [`super`]): parsing and dispatch. The refusal and the
 //! helper plan live in `cerulion_cli_engine::rcp_cmd`; the session itself runs
-//! in the spawned `cerulion-connectd rcp`. `--sim` finds the harness and plans
-//! its launcher in `cerulion_cli_engine::harness_cmd`, and `cerulion rcp bench`
-//! is a nested verb (`super::nested::rcp_bench`).
+//! in the spawned `cerulion-connectd rcp`. `--sim` under RCP 1 finds the
+//! harness and plans its launcher in `cerulion_cli_engine::harness_cmd`;
+//! `--sim --workspace` under `CERULION_RCP=2` locates `cerulion-rcpd`, plans
+//! both children and supervises them in `cerulion_cli_engine::rcp_sim_cmd`; and
+//! `cerulion rcp bench` is a nested verb (`super::nested::rcp_bench`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
