@@ -23,10 +23,16 @@
 //!
 //! The window is a race, so the loss is probabilistic without the fix and
 //! absent with it: the oracle is "no round lost its frame", with the frame bytes
-//! written by hand in each test. Tests that read a count pin what it means (it
-//! follows subscribers coming and going, it equals the recipients of a send, a
-//! history read still wakes), and give the same values in a quiet run with
-//! either count: only a run that widens the window tells the two counts apart.
+//! written by hand in each test. On a quiet machine the window rarely opens, so
+//! the subscriber is created on a thread at the lowest priority, which is what a
+//! busy host does to it (see `deprioritize_this_thread`). Against the topic-wide
+//! count the loaded test
+//! (`a_fresh_publisher_that_waits_on_the_count_and_sends_once_loses_no_frame_under_load`)
+//! loses frames; against the publisher's own count it loses none. It is the one
+//! test here that fails against the topic-wide count. The others pin what the
+//! count means (it follows subscribers coming and going, it equals the recipients
+//! of a send, a history read still wakes) and give the same values in a quiet run
+//! with either count.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,6 +67,29 @@ struct Tally {
     never_received: u64,
 }
 
+/// Gives the calling thread the lowest scheduling priority, so it is the one a
+/// busy machine preempts. The subscriber is created on such a thread: that is
+/// how a loaded host widens the gap between a subscriber claiming its slot and
+/// a publisher being able to send to it, with no load generator and no
+/// competing busy loop. A no-op where the platform has no per-thread priority.
+fn deprioritize_this_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the QoS class of the calling thread; no pointers are passed.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `gettid` and `setpriority` take and return plain integers; the
+    // nice value applies to the calling thread only.
+    unsafe {
+        libc::setpriority(
+            libc::PRIO_PROCESS,
+            libc::syscall(libc::SYS_gettid) as libc::id_t,
+            19,
+        );
+    }
+}
+
 /// Wait up to [`ROUND_BOUND`] for `ready`, yielding between reads. A count that
 /// never turns nonzero fails the test instead of hanging it.
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -88,6 +117,7 @@ fn service_call_shape(transport: &Arc<TransportManager>, service: &str, rounds: 
         let sent = AtomicBool::new(false);
         let received = std::thread::scope(|s| {
             let server_thread = s.spawn(|| {
+                deprioritize_this_thread();
                 let mut server = transport
                     .create_service_server(service, SLICE, REQUEST_HASH, RESPONSE_HASH)
                     .expect("server");
@@ -167,6 +197,7 @@ fn topic_pub_shape(transport: &Arc<TransportManager>, topic: &str, rounds: u64) 
         let sent = AtomicBool::new(false);
         let received = std::thread::scope(|s| {
             let subscriber_thread = s.spawn(|| {
+                deprioritize_this_thread();
                 let subscriber = transport.create_subscriber(topic).expect("subscriber");
                 poll_for_frame(&sent, || {
                     let mut got = None;
@@ -222,10 +253,11 @@ fn unique(base: &str) -> String {
     )
 }
 
-/// The two fresh-publisher shapes run side by side. No round may lose its frame.
+/// The two fresh-publisher shapes run side by side, each with its subscriber on
+/// a lowest-priority thread. No round may lose its frame.
 #[test]
 #[serial]
-fn a_fresh_publisher_that_waits_on_the_count_and_sends_once_loses_no_frame() {
+fn a_fresh_publisher_that_waits_on_the_count_and_sends_once_loses_no_frame_under_load() {
     let transport = transport("load");
     let service = unique("svc");
     let topic = unique("topic");
