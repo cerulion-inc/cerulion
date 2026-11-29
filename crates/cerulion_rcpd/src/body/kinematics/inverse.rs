@@ -124,6 +124,84 @@ fn joint_step(axes: &[Axis<'_>], q: &[f64], mut jac: Vec<Task>, residual: Task) 
     }
 }
 
+fn position_error(target: V, planned: V) -> f64 {
+    norm(add(target, scale(planned, -1.)))
+}
+
+fn angle_deg(from: V, to: V) -> f64 {
+    norm(cross(from, to)).atan2(dot(from, to)).to_degrees()
+}
+
+fn search(
+    tip: &Tip,
+    chain: &[Segment],
+    axes: &[Axis<'_>],
+    start: &[f64],
+    pos: V,
+    approach: Option<V>,
+) -> (Vec<f64>, bool) {
+    let task = |(p, d): (V, V)| -> Task {
+        let d = if approach.is_some() {
+            scale(d, ANGLE_WEIGHT)
+        } else {
+            [0.; 3]
+        };
+        [p[0], p[1], p[2], d[0], d[1], d[2]]
+    };
+    let wanted = task((pos, approach.unwrap_or([0.; 3])));
+    let mut best = start.to_vec();
+    let mut best_score = f64::INFINITY;
+    let mut accepted = false;
+    for seed in 0..7 {
+        let mut q = start.to_vec();
+        for (j, axis) in axes.iter().enumerate() {
+            let i = axis.index;
+            q[i] = axis.seed(start[i], seed, j);
+        }
+        for _ in 0..96 {
+            let pose = forward(tip, chain, &q);
+            let distance = position_error(pos, pose.0);
+            let degrees = approach.map_or(0., |v| angle_deg(pose.1, v));
+            let fits = distance <= POSITION_TOLERANCE && degrees <= ANGLE_TOLERANCE;
+            let cost = distance.hypot(degrees * (POSITION_TOLERANCE / ANGLE_TOLERANCE));
+            if (fits && !accepted) || (fits == accepted && cost < best_score) {
+                accepted = fits;
+                best_score = cost;
+                best.clone_from(&q);
+            }
+            if cost < 0.00002 {
+                break;
+            }
+            let value = task(pose);
+            let residual = std::array::from_fn(|k| wanted[k] - value[k]);
+            let jac: Vec<Task> = axes
+                .iter()
+                .map(|axis| {
+                    const EPS: f64 = 1e-6;
+                    let old = q[axis.index];
+                    q[axis.index] = old + EPS;
+                    let shifted = task(forward(tip, chain, &q));
+                    q[axis.index] = old;
+                    std::array::from_fn(|k| (shifted[k] - value[k]) / EPS)
+                })
+                .collect();
+            let delta = joint_step(axes, &q, jac, residual);
+            let largest = delta.iter().map(|v| v.abs()).fold(0., f64::max);
+            if largest < 1e-9 || !largest.is_finite() {
+                break;
+            }
+            let step = (0.20 / largest).min(1.);
+            for (axis, d) in axes.iter().zip(delta) {
+                q[axis.index] = (q[axis.index] + d * step).clamp(axis.lo, axis.hi);
+            }
+        }
+        if accepted {
+            break;
+        }
+    }
+    (best, accepted)
+}
+
 fn synchronized(
     tip: &Tip,
     chain: &[Segment],
@@ -202,73 +280,10 @@ impl BodyView {
         }
         let pos = goal.position.vector();
         let approach = goal.approach.and_then(|a| unit(a.vector()));
-        let task = |(p, d): (V, V)| -> Task {
-            let d = if approach.is_some() {
-                scale(d, ANGLE_WEIGHT)
-            } else {
-                [0.; 3]
-            };
-            [p[0], p[1], p[2], d[0], d[1], d[2]]
-        };
-        let wanted = task((pos, approach.unwrap_or([0.; 3])));
-        let errors = |(p, d): (V, V)| {
-            (
-                norm(add(pos, scale(p, -1.))),
-                approach.map(|v| norm(cross(d, v)).atan2(dot(d, v)).to_degrees()),
-            )
-        };
-        let mut best = start.clone();
-        let mut best_score = f64::INFINITY;
-        let mut accepted = false;
-        for seed in 0..7 {
-            let mut q = start.clone();
-            for (j, axis) in axes.iter().enumerate() {
-                let i = axis.index;
-                q[i] = axis.seed(start[i], seed, j);
-            }
-            for _ in 0..96 {
-                let pose = forward(tip, chain, &q);
-                let (distance, angle) = errors(pose);
-                let degrees = angle.unwrap_or(0.);
-                let fits = distance <= POSITION_TOLERANCE && degrees <= ANGLE_TOLERANCE;
-                let cost = distance.hypot(degrees * (POSITION_TOLERANCE / ANGLE_TOLERANCE));
-                if (fits && !accepted) || (fits == accepted && cost < best_score) {
-                    accepted = fits;
-                    best_score = cost;
-                    best.clone_from(&q);
-                }
-                if cost < 0.00002 {
-                    break;
-                }
-                let value = task(pose);
-                let residual = std::array::from_fn(|k| wanted[k] - value[k]);
-                let jac: Vec<Task> = axes
-                    .iter()
-                    .map(|axis| {
-                        const EPS: f64 = 1e-6;
-                        let old = q[axis.index];
-                        q[axis.index] = old + EPS;
-                        let shifted = task(forward(tip, chain, &q));
-                        q[axis.index] = old;
-                        std::array::from_fn(|k| (shifted[k] - value[k]) / EPS)
-                    })
-                    .collect();
-                let delta = joint_step(&axes, &q, jac, residual);
-                let largest = delta.iter().map(|v| v.abs()).fold(0., f64::max);
-                if largest < 1e-9 || !largest.is_finite() {
-                    break;
-                }
-                let step = (0.20 / largest).min(1.);
-                for (axis, d) in axes.iter().zip(delta) {
-                    q[axis.index] = (q[axis.index] + d * step).clamp(axis.lo, axis.hi);
-                }
-            }
-            if accepted {
-                break;
-            }
-        }
+        let (best, accepted) = search(tip, chain, &axes, &start, pos, approach);
         let (p, d) = forward(tip, chain, &best);
-        let (distance, angle) = errors((p, d));
+        let distance = position_error(pos, p);
+        let angle = approach.map(|v| angle_deg(d, v));
         if !distance.is_finite() {
             return Err(PlanError::Refuse(
                 "out_of_limits",
