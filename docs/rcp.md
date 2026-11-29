@@ -627,9 +627,9 @@ status 1.
 
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
-Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. If exactly one exists, startup refuses and names the
-missing file. RCP 1 rejects the key and ignores the default files.
+Both paths are relative to the manifest. Omit `body` to use those paths if both exist (a symbolic link counts as present even when its target is missing).
+If exactly one exists, startup refuses and names the missing file. Under RCP 1 the daemon rejects the key and ignores the default files.
+The `jev` and `--verify-bag` commands do not read `CERULION_RCP`: they accept the key and never read the Body.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
