@@ -42,6 +42,7 @@ pub(crate) enum Input {
     },
     JointState(JointSample),
     FrameDropped,
+    CommandUnreadable(Option<u64>),
 }
 
 #[derive(Debug, Default)]
@@ -59,10 +60,13 @@ impl Driver {
                 retained_after_drop,
             } => self.command(frame, retained_after_drop),
             Input::JointState(sample) => self.on_measurement(sample),
-            Input::FrameDropped => {
-                let generation = self.next_generation();
-                self.stop(generation, true, "input_dropped", None)
-            }
+            Input::FrameDropped => self.stop(self.next_generation(), true, "input_dropped", None),
+            Input::CommandUnreadable(call_id) => self.stop(
+                self.next_generation(),
+                true,
+                "command_unreadable",
+                call_id.map(|id| (id, OutcomeKind::Rejected)),
+            ),
         }
     }
 
@@ -104,10 +108,21 @@ impl Driver {
                 return self.rejected(call_id, "estop_overtaken");
             }
         };
-        self.stop(generation, latch, reason, Some(call_id))
+        self.stop(
+            generation,
+            latch,
+            reason,
+            Some((call_id, OutcomeKind::Completed)),
+        )
     }
 
-    fn stop(&mut self, generation: u64, latch: bool, reason: &str, ack: Option<u64>) -> Outputs {
+    fn stop(
+        &mut self,
+        generation: u64,
+        latch: bool,
+        reason: &str,
+        ack: Option<(u64, OutcomeKind)>,
+    ) -> Outputs {
         let preempted = self.operation();
         let measured = self.latest.as_ref().map(JointSample::measured_positions);
         self.generation = self.generation.max(generation);
@@ -122,10 +137,11 @@ impl Driver {
                 .outcomes
                 .push(self.outcome(call_id, OutcomeKind::Preempted, Some(reason)));
         }
-        if let Some(call_id) = ack {
+        if let Some((call_id, kind)) = ack {
+            let rejection = (kind == OutcomeKind::Rejected).then_some(reason);
             outputs
                 .outcomes
-                .push(self.outcome(call_id, OutcomeKind::Completed, None));
+                .push(self.outcome(call_id, kind, rejection));
         }
         outputs
     }

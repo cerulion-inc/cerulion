@@ -34,16 +34,22 @@ impl JointSample {
         positions: &[f64],
         velocities: &[f64],
         efforts: &[f64],
-    ) -> Option<Self> {
+    ) -> Result<Self, &'static str> {
         let len = names.len();
-        if len == 0 || [positions.len(), velocities.len(), efforts.len()] != [len; 3] {
-            return None;
+        if len == 0 {
+            return Err("empty joint state name array");
+        }
+        if [positions.len(), velocities.len(), efforts.len()] != [len; 3] {
+            return Err("joint state array lengths differ");
         }
         let mut joints = BTreeMap::new();
         for (i, name) in names.into_iter().enumerate() {
             let (position, velocity, effort) = (positions[i], velocities[i], efforts[i]);
-            if name.is_empty() || ![position, velocity, effort].into_iter().all(f64::is_finite) {
-                return None;
+            if name.is_empty() {
+                return Err("empty joint name");
+            }
+            if ![position, velocity, effort].into_iter().all(f64::is_finite) {
+                return Err("non-finite joint state value");
             }
             if joints
                 .insert(
@@ -56,10 +62,10 @@ impl JointSample {
                 )
                 .is_some()
             {
-                return None;
+                return Err("duplicate joint name");
             }
         }
-        Some(Self { stamp_ns, joints })
+        Ok(Self { stamp_ns, joints })
     }
 
     pub(crate) fn measured_positions(&self) -> Setpoints {

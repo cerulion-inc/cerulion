@@ -7,16 +7,19 @@
 mod driver;
 mod joint_names;
 mod motion;
+mod wire;
 
 use std::collections::VecDeque;
 
 use cerulion_core::prelude::*;
-use cerulion_rcp::{CommandFrame, FrameError};
-use native_ros2_messages::sensor_msgs::{JointState, JointStateShm};
-use native_ros2_messages::std_msgs::{HeaderShm, String as RosString};
+// The prelude has no flood suppression policy for application frames.
+use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
+use cerulion_rcp::FrameError;
+use native_ros2_messages::sensor_msgs::JointState;
+use native_ros2_messages::std_msgs::String as RosString;
 
 use driver::{Driver, Input, Outputs};
-use motion::{JointSample, Setpoints};
+use motion::Setpoints;
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -39,6 +42,10 @@ pub struct So101Driver {
     observations: VecDeque<(u64, String)>,
     outcomes: VecDeque<(u64, String)>,
     sent_observation_seq: u64,
+    #[cerulion(reconstruct)]
+    command_faults: FailureRegimeLatch,
+    #[cerulion(reconstruct)]
+    state_faults: FailureRegimeLatch,
 }
 
 #[cerulion_node_impl]
@@ -59,28 +66,39 @@ impl So101Driver {
             .joint_state
             .iter()
             .filter_map(|frame| {
-                let sample = decode_joint_state(&frame)?;
-                Some((frame.wire_timestamp_ns(), Input::JointState(sample)))
+                let sample = wire::joint_state(
+                    frame.header_bytes(),
+                    frame.name_bytes(),
+                    frame.position(),
+                    frame.velocity(),
+                    frame.effort(),
+                );
+                report_read(
+                    &mut self.state_faults,
+                    "joint_state",
+                    sample.as_ref().err().copied(),
+                );
+                sample
+                    .ok()
+                    .map(|sample| (frame.wire_timestamp_ns(), Input::JointState(sample)))
             })
-            .chain(self.command.iter().filter_map(|frame| {
-                let parsed = CommandFrame::parse(frame.data().ok()?);
-                match parsed {
-                    Ok(command) => Some((
-                        frame.wire_timestamp_ns(),
-                        Input::Command {
-                            frame: command,
-                            retained_after_drop: had_drop,
-                        },
-                    )),
-                    Err(error) => {
-                        tracing::debug!(%error, "invalid driver command frame");
-                        None
-                    }
-                }
+            .chain(self.command.iter().map(|frame| {
+                let (input, error) = wire::command(frame.data());
+                report_read(&mut self.command_faults, "command", error.as_deref());
+                (frame.wire_timestamp_ns(), input)
             }))
             .collect();
         frames.sort_by_key(|(stamp, _)| *stamp);
-        for (_, input) in frames {
+        let mut fenced = had_drop;
+        for (_, mut input) in frames {
+            match &mut input {
+                Input::CommandUnreadable(_) => fenced = true,
+                Input::Command {
+                    retained_after_drop,
+                    ..
+                } => *retained_after_drop = fenced,
+                _ => {}
+            }
             let outputs = self.driver.on_frame(input);
             self.queue(outputs, &mut target)?;
         }
@@ -142,24 +160,24 @@ impl So101Driver {
     }
 }
 
-fn decode_joint_state(frame: &JointStateShm<'_>) -> Option<JointSample> {
-    let bytes = frame.header_bytes();
-    if bytes.len() < HeaderShm::OFFSET_TABLE_OFFSET + HeaderShm::OFFSET_TABLE_BYTES {
-        return None;
+fn report_read(latch: &mut FailureRegimeLatch, input: &str, error: Option<&str>) {
+    if let Some(error) = error {
+        if latch.on_failure() == RegimeDecision::Loud {
+            tracing::warn!(
+                input,
+                error,
+                total_failures = latch.total_failures(),
+                "invalid driver input"
+            );
+        }
+    } else if let Some(suppressed) = latch.on_success() {
+        tracing::info!(
+            input,
+            suppressed,
+            total_failures = latch.total_failures(),
+            "driver input recovered"
+        );
     }
-    let header = HeaderShm::from_bytes(bytes);
-    let sec = u64::try_from(header.stamp.sec).ok()?;
-    let nanosec = u64::from(header.stamp.nanosec);
-    if nanosec >= NS_PER_SECOND {
-        return None;
-    }
-    JointSample::from_parts(
-        sec * NS_PER_SECOND + nanosec,
-        joint_names::decode(frame.name_bytes())?,
-        frame.position(),
-        frame.velocity(),
-        frame.effort(),
-    )
 }
 
 fn json_error(error: FrameError) -> NodeError {
