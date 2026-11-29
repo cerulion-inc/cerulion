@@ -284,7 +284,7 @@ impl ToolHost {
             ));
         }
         let _intent = call.intent()?;
-        let dispatch = self.journal.submit_arm(
+        let mut dispatch = self.journal.submit_arm(
             id,
             frame,
             timeout,
@@ -292,11 +292,13 @@ impl ToolHost {
             scope,
             cancelled,
         );
+        let published = dispatch.published().await;
         let answer = match dispatch.answer().await {
             Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
             Err(JournalError::Timeout { .. }) => {
                 Err("the driver did not answer before the move deadline".into())
             }
+            Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(self.arm_dispatch_failure(call, error)),
         };
         let certain = answer
@@ -336,12 +338,13 @@ impl ToolHost {
                 .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Hold, scope, cancelled))
         })()
         .map_err(|(code, message)| call.deny(code, message))?;
-        if dispatch.published().await {
+        let published = dispatch.published().await;
+        if published {
             self.record(HOLD, &call.digest, ReceiptOutcome::Intent);
         }
         let answer = match dispatch.answer().await {
             Ok(value) => Outcome::parse(&value.to_string()).map_err(|e| e.to_string()),
-            Err(error @ JournalError::Timeout { .. }) => Err(error.to_string()),
+            Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(self.arm_dispatch_failure(call, error)),
         };
         Ok(call.terminal(id, answer).0)

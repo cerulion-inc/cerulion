@@ -196,7 +196,7 @@ fn target(joint: &str, position: f64, speed: f64) -> Value {
 
 #[test]
 fn the_driver_section_is_versioned_and_excludes_the_journal() {
-    // docs/rcp.md:696-699.
+    // docs/rcp.md:704-707.
     let manifest = "driver: {command_topic: /cmd, outcome_topic: /out, observation_topic: /obs}\n";
     assert!(RcpManifest::parse(manifest)
         .unwrap_err()
@@ -217,7 +217,7 @@ fn the_driver_section_is_versioned_and_excludes_the_journal() {
 
 #[tokio::test]
 async fn every_move_refusal_is_receipted_without_publication() {
-    // docs/rcp.md:705-712.
+    // docs/rcp.md:713-720.
     let mismatched = CARD.replace("elbow, shoulder", "shoulder");
     let incomplete = URDF.replace(" effort=\"3\"", "");
     for (card, urdf, confirmed, latched, inputs) in [
@@ -286,7 +286,7 @@ async fn every_move_refusal_is_receipted_without_publication() {
 
 #[tokio::test]
 async fn hold_and_estop_preempt_waiting_moves_and_clear_names_the_stop_generation() {
-    // docs/rcp.md:714-732.
+    // docs/rcp.md:722-739.
     let mut rig = Rig::start(CARD, URDF, true, false).await;
     let tools = rig.client.list_all_tools().await.unwrap();
     let mv = tools.iter().find(|t| t.name == "move_joints").unwrap();
@@ -349,7 +349,7 @@ async fn hold_and_estop_preempt_waiting_moves_and_clear_names_the_stop_generatio
 
 #[tokio::test]
 async fn a_silent_move_reports_uncertainty_and_queues_an_estop() {
-    // docs/rcp.md:714-720.
+    // docs/rcp.md:722-728.
     let mut rig = Rig::start(CARD, URDF, true, false).await;
     rig.observe(0, false).await;
     let (movement, ()) = tokio::join!(
@@ -371,7 +371,7 @@ async fn a_silent_move_reports_uncertainty_and_queues_an_estop() {
 
 #[tokio::test]
 async fn cancelling_a_dispatched_move_does_not_cancel_the_deadline_stop() {
-    // docs/rcp.md:714-718.
+    // docs/rcp.md:722-726.
     let mut rig = Rig::start(CARD, URDF, true, false).await;
     rig.observe(0, false).await;
     let args = target("shoulder", 0.25, 0.5);

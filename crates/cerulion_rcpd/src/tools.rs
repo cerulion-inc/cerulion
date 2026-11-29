@@ -345,6 +345,7 @@ pub struct ToolHost {
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
+    driver_stops_queued: AtomicU64,
     stop_generation: AtomicU64,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
@@ -507,6 +508,7 @@ impl ToolHost {
             body: None,
             latch_io: Mutex::new(()),
             engages: AtomicU64::new(0),
+            driver_stops_queued: AtomicU64::new(0),
             stop_generation: AtomicU64::new(0),
             call_epoch,
             next_call: AtomicU64::new(1),

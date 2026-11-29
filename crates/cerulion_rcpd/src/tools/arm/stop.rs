@@ -11,7 +11,7 @@ impl ToolHost {
             digest,
         };
         let id = self.next_call_id();
-        let mut dispatch = {
+        let (mut dispatch, generation) = {
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
             self.latch.store(true, Ordering::SeqCst);
             let observed = self
@@ -33,8 +33,11 @@ impl ToolHost {
                 },
             )
             .expect("an e-stop reason and generation can be serialized");
-            self.journal
-                .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Stop, Vec::new(), None)
+            let dispatch =
+                self.journal
+                    .submit_arm(id, frame, ESTOP_TIMEOUT, ArmLane::Stop, Vec::new(), None);
+            self.driver_stops_queued.fetch_add(1, Ordering::SeqCst);
+            (dispatch, generation)
         };
         if dispatch.published().await {
             self.record(ESTOP_TOOL, &call.digest, ReceiptOutcome::Intent);
@@ -47,7 +50,10 @@ impl ToolHost {
                 Outcome::parse(&value.to_string()).map_err(|error| error.to_string())
             });
         let answer = answer.and_then(|outcome| {
-            if outcome.outcome != OutcomeKind::Completed || !outcome.stop.latched {
+            if outcome.outcome != OutcomeKind::Completed
+                || !outcome.stop.latched
+                || outcome.stop.generation < generation
+            {
                 return Err("the driver did not acknowledge a latched stop".into());
             }
             self.stop_generation
@@ -85,6 +91,7 @@ impl ToolHost {
             let generation = observation.stop.generation;
             let overtaken = || {
                 self.engages.load(Ordering::SeqCst) != seen
+                    || self.driver_stops_queued.load(Ordering::SeqCst) != seen
                     || generation < self.stop_generation.load(Ordering::SeqCst)
             };
             let refuse_overtaken = || call.deny("estop_overtaken", "a newer stop is pending");
@@ -127,10 +134,11 @@ impl ToolHost {
                     )
                 })
             };
-            let dispatch = dispatch.ok_or_else(refuse_overtaken)?;
+            let mut dispatch = dispatch.ok_or_else(refuse_overtaken)?;
+            let published = dispatch.published().await;
             let answer = match dispatch.answer().await {
                 Ok(value) => Outcome::parse(&value.to_string()).map_err(|error| error.to_string()),
-                Err(error @ JournalError::Timeout { .. }) => Err(error.to_string()),
+                Err(error) if published => Err(error.to_string()),
                 Err(error) => return Err(self.arm_dispatch_failure(&call, error)),
             };
             if overtaken() {
