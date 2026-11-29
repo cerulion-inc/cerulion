@@ -264,3 +264,19 @@ fn typed_frames_are_deterministic_and_report_sim_time_and_effort() {
     assert_eq!(stamps, [(1, 0), (2, 40_000_000), (3, 90_000_000)]);
     assert_eq!(result(&out[13].outcomes[0]), (1, Preempted, Some("estop")));
 }
+
+#[test]
+fn a_stop_freezes_a_joint_the_newest_sample_omits_at_its_last_measured_pose() {
+    for stop in [estop(None), hold(0), Input::FrameDropped] {
+        let mut d = moving(0);
+        let partial =
+            JointSample::from_parts(300_000_000, vec!["pan".into()], [&[0.2], &[0.25], &[0.0]]);
+        d.test_frame(Input::JointState(partial.unwrap()));
+        d.test_frame(stop);
+        assert_eq!(
+            pose(&d),
+            [0.2, 0.75, 0.5],
+            "roll and grip keep their last measured pose"
+        );
+    }
+}

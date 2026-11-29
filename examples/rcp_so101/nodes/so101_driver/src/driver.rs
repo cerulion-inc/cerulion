@@ -25,6 +25,9 @@ pub(crate) struct Driver {
     setpoints: Setpoints,
     generation: u64,
     latest: Option<JointSample>,
+    // The last measured position of every joint seen, so a stop freezes a
+    // joint that the newest sample omits instead of leaving its old target.
+    measured: Setpoints,
     observation_seq: u64,
     unobserved_feedback: bool,
     sample_phase: u8,
@@ -104,8 +107,8 @@ impl Driver {
         } else {
             self.held_state()
         };
-        if let Some(sample) = &self.latest {
-            self.setpoints = sample.measured_positions().collect();
+        if !self.measured.is_empty() {
+            self.setpoints.clone_from(&self.measured);
         }
         let observation = self.observe();
         let preempted =
@@ -161,6 +164,7 @@ impl Driver {
     }
 
     fn record_measurement(&mut self, sample: JointSample) {
+        self.measured.extend(sample.measured_positions());
         self.latest = Some(sample);
         self.unobserved_feedback = true;
         self.sample_phase = (self.sample_phase + 1) % 5;
