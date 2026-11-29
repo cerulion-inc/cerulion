@@ -22,12 +22,14 @@ directory:
 
 ```bash
 uv sync --project sim                 # Python 3.12 environment with mujoco 4.0.1, in sim/.venv
-python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/robot.urdf
+python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/
 ```
 
 `tools/fetch_assets.py` downloads each file that `assets.lock` names from its
 upstream repository at the pinned commit and keeps it only when its sha256
-matches. On a mismatch it deletes the file at that path and exits 1.
+matches. On a mismatch it deletes the file at that path and exits 1. It then
+copies the URDF to `body/robot.urdf` and each mesh the URDF names to
+`body/assets/`, so a URDF loader opens `body/robot.urdf` as it is.
 
 ## Upstream files and licenses
 
@@ -36,7 +38,7 @@ Each source's license is one of the files `tools/fetch_assets.py` fetches.
 | What | Source | License |
 |---|---|---|
 | SO-101 MJCF model and meshes (`assets/mujoco_menagerie/robotstudio_so101/`) | [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie), `robotstudio_so101`, commit `3abca2e302625cec9429c49806121ea2855cef81` | Apache-2.0 |
-| SO-101 URDF (`body/robot.urdf`, a copy of the file in `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
+| SO-101 URDF and its meshes (`body/robot.urdf` and `body/assets/`, copies of the files in `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf` and `Simulation/SO101/assets/`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
 | MuJoCo 4.0.1 (`mujoco`, `mujoco-core`, `mujoco-studio`, `mujoco-studio-wasm`) | PyPI, pinned in `sim/uv.lock` | Apache-2.0 |
 | `glfw` | PyPI, pinned in `sim/uv.lock` | MIT |
 | `numpy` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause, with bundled parts under 0BSD, MIT, Zlib and CC0-1.0 |
@@ -54,4 +56,5 @@ sim/.venv/bin/python -B -I -m unittest discover -s tools -v
 They check the asset fetcher against a local folder, and that the scene
 includes only files `assets.lock` pins. With the environment's interpreter
 and the fetched assets they also load the scene and check its joints, both
-cameras and the three objects; with `python3` that test is skipped.
+cameras and the three objects, and load `body/robot.urdf` with all its meshes;
+with `python3` those tests are skipped.

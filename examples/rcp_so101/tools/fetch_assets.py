@@ -6,7 +6,8 @@ the lock pins (each source's LICENSE is one of its files) and lands under
 `assets/` only when its sha256 matches. A file already there with the right
 digest is kept. A download that does not match is not written, any older file
 at that path is deleted, and the run fails. The robot URDF is then copied to
-`body/robot.urdf`.
+`body/robot.urdf`, with each mesh it names at the same path relative to it
+(`body/assets/`), so a URDF loader finds them.
 """
 
 import hashlib
@@ -14,6 +15,7 @@ import json
 import shutil
 import sys
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 WORKSPACE = Path(__file__).resolve().parent.parent
@@ -35,9 +37,11 @@ def under_assets(dest, path):
 
 def fetch(root):
     lock = json.loads((root / "assets.lock").read_text(encoding="utf-8"))
+    pinned = set()
     for source in lock["sources"]:
         for path, digest in source["files"].items():
             rel = under_assets(source["dest"], path)
+            pinned.add(rel)
             target = root / rel
             if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
                 print(f"ok      {rel}")
@@ -52,15 +56,32 @@ def fetch(root):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             print(f"fetched {rel}")
-    (root / URDF_TO).parent.mkdir(exist_ok=True)
-    shutil.copyfile(root / URDF_FROM, root / URDF_TO)
-    print(f"copied  {URDF_TO}")
+    copies = body_copies(root, pinned)
+    for src, dst in copies.items():
+        (root / dst).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / src, root / dst)
+    print(f"copied  {URDF_TO} and {len(copies) - 1} meshes beside it")
+
+
+def body_copies(root, pinned):
+    """{fetched file: body/ path}: the URDF and each mesh it names, at the same
+    path relative to the copy. Refused when the URDF names a mesh the lock does
+    not pin (a pinned path never holds `..` or a root), so nothing is copied from
+    an unverified file or to a place outside body/."""
+    copies = {URDF_FROM: URDF_TO}
+    for mesh in ET.parse(root / URDF_FROM).getroot().iter("mesh"):
+        name = PurePosixPath(mesh.get("filename", ""))
+        src = Path(URDF_FROM.parent, *name.parts)
+        if src not in pinned:
+            raise FetchError(f"{URDF_FROM} names a mesh that assets.lock does not pin: {name}")
+        copies[src] = Path(URDF_TO.parent, *name.parts)
+    return copies
 
 
 def main(root=WORKSPACE):
     try:
         fetch(root)
-    except (FetchError, OSError, ValueError, KeyError) as e:
+    except (FetchError, OSError, ValueError, KeyError, ET.ParseError) as e:
         print(f"fetch_assets: {e}", file=sys.stderr)
         return 1
     print("fetch_assets: every file matches assets.lock")
