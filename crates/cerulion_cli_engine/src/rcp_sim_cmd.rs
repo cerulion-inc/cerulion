@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+use cerulion_pairing::identity::CERULION_HOME_ENV;
 
 use crate::connect_cmd::{
     exit_code_of, forward_shutdown_to_child, resolve_sibling_bin_for_exe, ChildName, SiblingBin,
@@ -17,7 +21,7 @@ use crate::error::{CliError, CliResult};
 use crate::rcp_cmd::{Rcp, RCP_ENV};
 #[cfg(unix)]
 use crate::run_dir::{
-    run_dir_root, run_manifest_state_ring_consumer, StateRingConsumerReport, RUN_MANIFEST_FILE,
+    run_manifest_state_ring_consumer, StateRingConsumerReport, RUN_MANIFEST_FILE,
 };
 
 const WORKSPACE_REQUIRES_RCP_V2: &str = "`cerulion rcp --sim --workspace` requires CERULION_RCP=2";
@@ -43,6 +47,12 @@ const _: () = assert!(
     GRAPH_SHUTDOWN_GRACE.as_secs()
         > crate::graph_cmd::DRAIN_DEADLINE.as_secs()
             + crate::graph_cmd::RECORDING_FINALIZE_DEADLINE.as_secs()
+            + crate::ipc_cleanup::EXIT_HYGIENE_BUDGET.as_secs()
+);
+#[cfg(not(unix))]
+const _: () = assert!(
+    GRAPH_SHUTDOWN_GRACE.as_secs()
+        > crate::graph_cmd::DRAIN_DEADLINE.as_secs()
             + crate::ipc_cleanup::EXIT_HYGIENE_BUDGET.as_secs()
 );
 
@@ -79,7 +89,7 @@ struct ChildSpec {
     program: PathBuf,
     argv: Vec<OsString>,
     cwd: Option<PathBuf>,
-    env: [(&'static str, &'static str); 1],
+    env: Vec<(&'static str, OsString)>,
     /// True: stdin null, stdout routed to parent stderr, stderr inherited. False: all inherited.
     graph_stdio: bool,
 }
@@ -90,6 +100,26 @@ pub struct SimWorkspacePlan {
     graph_name: String,
     graph: ChildSpec,
     rcpd: ChildSpec,
+}
+
+#[cfg(unix)]
+impl SimWorkspacePlan {
+    /// Run directory root derived from the anchored `CERULION_HOME` passed to
+    /// both children, so parent readiness polling and the graph child always
+    /// observe the same path.
+    fn runs_root(&self) -> CliResult<PathBuf> {
+        self.graph
+            .env
+            .iter()
+            .find_map(|(k, v)| (*k == CERULION_HOME_ENV).then(|| PathBuf::from(v).join("runs")))
+            .ok_or_else(|| {
+                CliError::Validation(
+                    "cannot resolve a run directory: neither CERULION_HOME nor a home \
+                     directory is set"
+                        .to_string(),
+                )
+            })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -105,6 +135,7 @@ fn build_sim_workspace_plan(
     http: Option<&str>,
     cerulion_bin: &Path,
     rcpd_bin: &Path,
+    cerulion_home: Option<&Path>,
 ) -> CliResult<SimWorkspacePlan> {
     let mf = ws.join("rcp.yaml");
     let doc: ManifestGraph = serde_yaml::from_str(yaml).map_err(|e| {
@@ -139,14 +170,17 @@ fn build_sim_workspace_plan(
         // `--http=ADDR` binds ADDR so rcpd validates it and never parses '-' as another flag.
         rcpd_argv.push(format!("--http={addr}").into());
     }
-    let env = [(RCP_ENV, "2")];
+    let mut env = vec![(RCP_ENV, OsString::from("2"))];
+    if let Some(home) = cerulion_home {
+        env.push((CERULION_HOME_ENV, home.as_os_str().to_os_string()));
+    }
     let graph = ChildSpec {
         program: cerulion_bin.into(),
         argv: ["graph", "run", graph_name, "--local", "--record"]
             .map(OsString::from)
             .into(),
         cwd: Some(ws.into()),
-        env,
+        env: env.clone(),
         graph_stdio: true,
     };
     let rcpd = ChildSpec {
@@ -194,7 +228,9 @@ pub fn prepare_sim_workspace(workspace: &Path, http: Option<&str>) -> CliResult<
     let abs_ws = anchor_to_dir(workspace, &caller_cwd);
     let bin = anchor_to_dir(&std::env::current_exe()?, &caller_cwd);
     let rcpd = anchor_to_dir(&resolve_sibling_bin_for_exe(&RCPD_BIN, &bin)?, &caller_cwd);
-    build_sim_workspace_plan(&abs_ws, &yaml, http, &bin, &rcpd)
+    let cerulion_home =
+        crate::auth::cerulion_config_dir().map(|dir| anchor_to_dir(&dir, &caller_cwd));
+    build_sim_workspace_plan(&abs_ws, &yaml, http, &bin, &rcpd, cerulion_home.as_deref())
 }
 
 struct OwnedChild {
@@ -207,7 +243,8 @@ struct OwnedChild {
 impl OwnedChild {
     fn spawn(spec: &ChildSpec, label: ChildName, leads_group: bool) -> CliResult<Self> {
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.argv).envs(spec.env);
+        cmd.args(&spec.argv)
+            .envs(spec.env.iter().map(|(k, v)| (*k, v.as_os_str())));
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }
@@ -328,6 +365,7 @@ fn check_graph_shutdown(status: Option<ExitStatus>) -> CliResult<()> {
     }
 }
 
+#[cfg(unix)]
 fn format_wait_duration(timeout: Duration) -> String {
     if timeout.subsec_millis() == 0 {
         format!("{}s", timeout.as_secs())
@@ -435,7 +473,7 @@ pub fn supervise_sim_workspace(
     running: Arc<AtomicBool>,
 ) -> CliResult<i32> {
     #[cfg(unix)]
-    let runs_root = run_dir_root()?;
+    let runs_root = plan.runs_root()?;
     #[cfg(not(unix))]
     let runs_root = PathBuf::new();
     let r_grace = Duration::from_secs(5);
@@ -559,7 +597,6 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -581,27 +618,49 @@ mod tests {
         assert_eq!(err_d(Rcp::V2, None), RCP_V2_REQUIRES_WORKSPACE);
 
         let y = "robot: sim\ngraph: ./graphs/sim.yaml\nunknown_future: 1\n";
+        let home = Path::new("/caller/.state");
         for (ws, want_mf) in [(rel_ws, "rcp.yaml"), (abs_ws, "/w/ws/rcp.yaml")] {
-            let plan = |yaml, http| build_sim_workspace_plan(ws, yaml, http, bin, rcpd);
-            for (http, extra) in [
-                (None, None),
-                (Some("127.0.0.1:8765"), Some("--http=127.0.0.1:8765")),
+            for (cerulion_home, want_env) in [
+                (
+                    Some(home),
+                    vec![
+                        (RCP_ENV, OsString::from("2")),
+                        (CERULION_HOME_ENV, OsString::from("/caller/.state")),
+                    ],
+                ),
+                (None, vec![(RCP_ENV, OsString::from("2"))]),
             ] {
-                let p = plan(y, http).unwrap();
-                let mut argv = os(&["--manifest", want_mf]);
-                if let Some(f) = extra {
-                    argv.push(f.into());
+                let plan =
+                    |yaml, http| build_sim_workspace_plan(ws, yaml, http, bin, rcpd, cerulion_home);
+                for (http, extra) in [
+                    (None, None),
+                    (Some("127.0.0.1:8765"), Some("--http=127.0.0.1:8765")),
+                ] {
+                    let p = plan(y, http).unwrap();
+                    let mut argv = os(&["--manifest", want_mf]);
+                    if let Some(f) = extra {
+                        argv.push(f.into());
+                    }
+                    let (g, r) = (&p.graph, &p.rcpd);
+                    assert_eq!(p.graph_name, "sim");
+                    assert_eq!(g.argv, os(&["graph", "run", "sim", "--local", "--record"]));
+                    assert!(g.program == bin && g.cwd.as_deref() == Some(ws));
+                    assert!(g.env == want_env && g.graph_stdio && !r.graph_stdio);
+                    assert!(r.program == rcpd && r.argv == argv && r.cwd.as_deref() == Some(ws));
+                    assert!(r.env == want_env && plan(y, http).unwrap() == p);
+                    #[cfg(unix)]
+                    match cerulion_home {
+                        Some(h) => assert_eq!(p.runs_root().unwrap(), h.join("runs")),
+                        None => assert!(p
+                            .runs_root()
+                            .unwrap_err()
+                            .to_string()
+                            .contains(CERULION_HOME_ENV)),
+                    }
                 }
-                let (g, r) = (&p.graph, &p.rcpd);
-                assert_eq!(p.graph_name, "sim");
-                assert_eq!(g.argv, os(&["graph", "run", "sim", "--local", "--record"]));
-                assert!(g.program == bin && g.cwd.as_deref() == Some(ws));
-                assert!(g.env == [(RCP_ENV, "2")] && g.graph_stdio && !r.graph_stdio);
-                assert!(r.program == rcpd && r.argv == argv && r.cwd.as_deref() == Some(ws));
-                assert!(r.env == [(RCP_ENV, "2")] && plan(y, http).unwrap() == p);
             }
         }
-        let plan = |yaml, http| build_sim_workspace_plan(rel_ws, yaml, http, bin, rcpd);
+        let plan = |yaml, http| build_sim_workspace_plan(rel_ws, yaml, http, bin, rcpd, Some(home));
         let bads = [
             "",
             "robot: s\n",
@@ -624,13 +683,14 @@ mod tests {
         );
         assert_eq!(e, want);
 
-        assert_eq!(format_wait_duration(Duration::from_secs(60)), "60s");
-        assert_eq!(format_wait_duration(Duration::from_millis(250)), "250ms");
-
         let base = Path::new("/caller/dir");
         assert_eq!(
             anchor_to_dir(Path::new("/abs/rcpd"), base),
             PathBuf::from("/abs/rcpd")
+        );
+        assert_eq!(
+            anchor_to_dir(Path::new(".state"), base),
+            PathBuf::from("/caller/dir/.state")
         );
         assert_eq!(
             anchor_to_dir(Path::new("cerulion-rcpd"), base),
@@ -649,6 +709,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_manifest_readiness_oracle() {
+        assert_eq!(format_wait_duration(Duration::from_secs(60)), "60s");
+        assert_eq!(format_wait_duration(Duration::from_millis(250)), "250ms");
         let ready = br#"{"supervisor_pid":42,"graph_name":"sim","state_ring_consumer":"standing"}"#;
         let ready_none =
             br#"{"supervisor_pid":42,"graph_name":"sim","state_ring_consumer":"none: off"}"#;
@@ -674,6 +736,7 @@ mod tests {
     #[test]
     fn supervision_table_and_error_arms() {
         use crate::fresh_executable::install_script;
+        use std::fs;
         use std::os::unix::process::ExitStatusExt;
 
         let raw = ExitStatus::from_raw;
@@ -734,7 +797,7 @@ mod tests {
             program: sh.clone(),
             argv: os(&[r, mode, &d.display().to_string(), &rr.display().to_string()]),
             cwd: Some(ws.clone()),
-            env: [(RCP_ENV, "2")],
+            env: vec![(RCP_ENV, OsString::from("2"))],
             graph_stdio: r == "graph",
         };
         let (g, ready_t) = (Duration::from_millis(150), Duration::from_secs(5));
@@ -852,7 +915,7 @@ mod tests {
                     program: order_rcpd,
                     argv: os(&[&d.display().to_string()]),
                     cwd: Some(ws.clone()),
-                    env: [(RCP_ENV, "2")],
+                    env: vec![(RCP_ENV, OsString::from("2"))],
                     graph_stdio: false,
                 },
             };
@@ -885,7 +948,7 @@ mod tests {
                     program: msh.clone(),
                     argv: vec![],
                     cwd: Some(ws.clone()),
-                    env: [(RCP_ENV, "2")],
+                    env: vec![(RCP_ENV, OsString::from("2"))],
                     graph_stdio: false,
                 },
             };
@@ -928,7 +991,7 @@ mod tests {
                     program: msh.clone(),
                     argv: vec![],
                     cwd: Some(ws.clone()),
-                    env: [(RCP_ENV, "2")],
+                    env: vec![(RCP_ENV, OsString::from("2"))],
                     graph_stdio: false,
                 },
             };
@@ -942,7 +1005,7 @@ mod tests {
         // Spawn failures, early shutdown before rcpd starts, and Drop process-group kill.
         let (no_g, no_r) = (dir.path().join("no-g"), dir.path().join("no-r"));
         let plan_of = |gb, rb| {
-            build_sim_workspace_plan(&ws, "graph: graphs/sim.yaml\n", None, gb, rb).unwrap()
+            build_sim_workspace_plan(&ws, "graph: graphs/sim.yaml\n", None, gb, rb, None).unwrap()
         };
         let r0 = Arc::new(AtomicBool::new(true));
         let e = supervise(&plan_of(&no_g, &msh), r0, dir.path(), ready_t, g, g, |_| {})
