@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+// The prelude does not export the derive used to capture samples and trajectories.
 use cerulion_core::state::CerulionState;
 use cerulion_rcp::{IndexMap, JointSample as JointReading, JointTarget};
 

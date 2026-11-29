@@ -17,6 +17,10 @@
 //! newest setpoint until another frame names it. A frame that names an unknown
 //! joint, names one twice, or carries a non-finite position is refused whole.
 //!
+//! The node stops the run when its worker ends: cleanly on the worker's
+//! goodbye (the viewer window was closed), and with a fatal error on end of
+//! input without one or on bytes that break the protocol.
+//!
 //! A resim never calls `external_source()`, so it starts no worker and this
 //! node publishes nothing: the recording supplies the World's frames.
 
@@ -367,6 +371,13 @@ impl MujocoWorld {
         };
         let result = self.step(&mut link, dropped);
         self.link = Some(link);
+        if let Err(NodeError::Fatal(_)) = &result {
+            // The runtime stops this node, not the run, and a run whose World
+            // is gone only waits: stop it as a bye does. The error still goes
+            // to the runtime, so the run exits with it.
+            tracing::info!(node_id = NODE, "the World cannot go on: stopping the run");
+            self.request_shutdown();
+        }
         result
     }
 
