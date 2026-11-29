@@ -2448,8 +2448,13 @@ jobs:
       - name: Simulated arm plant (examples/aspire_arm)
         run: cd examples/aspire_arm && cargo test --timings -p arm_sim --lib
 
+      # The worker's wire.py is standard library only, so its tests need no
+      # MuJoCo environment.
       - name: MuJoCo World protocol (examples/rcp_so101)
-        run: cd examples/rcp_so101 && cargo test --timings -p mujoco_world --lib
+        run: |
+          cd examples/rcp_so101
+          cargo test --timings -p mujoco_world --lib
+          python3 -I -m unittest discover -s nodes/mujoco_world/worker -v
 
       - name: Collect the cargo timing reports
         if: always()

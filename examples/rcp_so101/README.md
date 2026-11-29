@@ -1,6 +1,137 @@
 # rcp_so101
 
-Experimental: not in any release; build from source.
+Experimental: not in any release; build from source. Measured on macOS
+(Apple silicon) only.
 
 One SO-101 arm on a kitchen table, simulated by MuJoCo 4.0.1, as a Cerulion
-workspace. The setup, run and replay steps follow.
+workspace. The World runs in a viewer window, publishes the arm's joints, two
+camera streams and the true pose of every object on the table, and moves the
+arm to the joint setpoints it receives.
+
+```
+/so101/world/joint_target  sensor_msgs/JointState (position = setpoint per named joint)
+   │
+   ▼
+mujoco_world ──► /so101/world/joint_state  sensor_msgs/JointState, 100 Hz, stamped with simulation time
+     │       ├─► /so101/cameras/front      sensor_msgs/CompressedImage, PNG 640x480, 5 Hz
+     │       ├─► /so101/cameras/wrist      sensor_msgs/CompressedImage, PNG 640x480, 5 Hz
+     │       └─► /world/truth              std_msgs/String, JSON object poses, 10 Hz
+     ▼
+MuJoCo worker (Python, its own process): physics, viewer, cameras
+```
+
+- **`mujoco_world`** (`nodes/mujoco_world/`) is an `external` node. Its
+  `external_source()` starts the worker (`worker/world.py`) as a child process
+  and hands the runtime its end of their socket, so each worker frame wakes the
+  node. The worker steps the physics at the model timestep (5 ms), paced to the
+  wall clock, and renders the cameras on its own thread so the physics never
+  waits for a render. The byte protocol between them is in
+  `nodes/mujoco_world/src/proto.rs`.
+- **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
+  `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`. The worker checks at
+  start that the scene's actuated joints are exactly the URDF's moving joints.
+- **Setpoints.** Each `joint_target` frame sets the position actuator of every
+  joint it names (`name` and `position`, one position per name, in rad). A
+  joint keeps its newest setpoint until another frame names it; at start every
+  joint holds its start pose. A frame that names an unknown joint, names one
+  joint twice, has a position count other than its name count, or carries a
+  non-finite position is refused whole and logged. MuJoCo clamps a setpoint to
+  the joint's control range. The World does not limit speed: a far setpoint
+  moves the joint as fast as its actuator allows.
+- **`/world/truth`** is MuJoCo's own pose of each free object:
+  `{"sim_time_ns": <ns>, "objects": {"<name>": {"pos": [x, y, z], "quat": [w, x, y, z]}}}`,
+  in m, world frame, objects sorted by name.
+- **The scene** (`scene/kitchen.xml`) includes the MuJoCo Menagerie SO-101
+  model unchanged and adds a table, a spice jar, a mug, a plate and the fixed
+  `front` camera. The `wrist` output is the model's `wrist_cam`.
+
+## Set it up
+
+You need [uv](https://docs.astral.sh/uv/) and Python 3 on PATH. From this
+directory:
+
+```bash
+uv sync --project sim                 # Python 3.12 environment with mujoco 4.0.1, in sim/.venv
+python3 -I tools/fetch_assets.py      # the pinned model files, into assets/ and body/robot.urdf
+cerulion node build mujoco_world --release
+cerulion graph validate sim
+```
+
+`tools/fetch_assets.py` downloads each file that `assets.lock` names from its
+upstream repository at the pinned commit, checks its sha256, and deletes it
+and stops if the digest differs. `python3 -I tools/fetch_assets.py --check`
+verifies the files on disk without downloading.
+
+The node starts the worker with `sim/.venv/bin/mjpython` on macOS (the viewer
+needs it) and `sim/.venv/bin/python` elsewhere. To use another interpreter
+with `mujoco==4.0.1` installed, set `MUJOCO_WORLD_PYTHON` to its path before
+`cerulion graph run`.
+
+## Run it
+
+```bash
+cerulion graph run sim --release                   # viewer window; Ctrl+C stops it
+cerulion graph run sim --release headless:=true    # no window
+```
+
+In a second terminal:
+
+```bash
+cerulion topic hz /so101/world/joint_state
+cerulion topic echo /world/truth
+cerulion topic pub /so101/world/joint_target sensor_msgs/JointState \
+  '{name: [shoulder_pan, gripper], position: [0.8, 0.2]}'
+```
+
+The arm turns and the gripper closes in the viewer. Closing the viewer window
+stops the run.
+
+## Record and replay
+
+```bash
+cerulion graph run sim --release --record           # Ctrl+C stops it and finalizes the bag
+cerulion bag play recordings/sim_<ts>.mcap --resim all --verify
+```
+
+A resim never calls `external_source()`, so it starts no worker and opens no
+window: the World's frames are recorded inputs, fed to the nodes that read
+them. With the World as the only node, nothing reads them, so the verdict
+compares no topic (`0/0`) and says so in its `NOTE:` lines.
+
+## Scope
+
+- The simulation runs in real time on the wall clock. Two live runs with the
+  same setpoints are not identical frame for frame; the recording is what a
+  replay re-executes.
+- When the node falls behind its worker, it publishes only the newest frame of
+  each kind and counts the others (`superseded_frames` in its stop line).
+- The objects are rigid primitives. The model's joint limits and actuator
+  gains are Menagerie's; the URDF's effort and velocity limits are not
+  enforced by the simulation.
+
+## Upstream files and licenses
+
+`tools/fetch_assets.py` writes each source's license beside its files.
+
+| What | Source | License |
+|---|---|---|
+| SO-101 MJCF model and meshes (`assets/mujoco_menagerie/robotstudio_so101/`) | [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie), `robotstudio_so101`, commit `3abca2e302625cec9429c49806121ea2855cef81` | Apache-2.0 |
+| SO-101 URDF (`body/robot.urdf`, from `assets/so_arm100/`) | [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100), `Simulation/SO101/so101_new_calib.urdf`, commit `5f6d2b876a53a4872e405b991dd925556c9e38a4` | Apache-2.0 |
+| MuJoCo 4.0.1 (`mujoco`, `mujoco-core`, `mujoco-studio`, `mujoco-studio-wasm`) | PyPI, pinned in `sim/uv.lock` | Apache-2.0 |
+| `glfw` | PyPI, pinned in `sim/uv.lock` | MIT |
+| `numpy` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause, with bundled parts under 0BSD, MIT, Zlib and CC0-1.0 |
+| `pyopengl` | PyPI, pinned in `sim/uv.lock` | BSD |
+| `websockets` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause |
+
+The scene file, the node and the worker are this repository's.
+
+## Tests
+
+```bash
+cargo test -p mujoco_world --lib
+sim/.venv/bin/python -I -m unittest discover -s nodes/mujoco_world/worker
+```
+
+The Rust tests check the node's protocol decoder, the setpoint rule and the
+truth JSON against hand-written bytes; the Python tests check the worker's
+frames and PNG encoder against the same bytes.
