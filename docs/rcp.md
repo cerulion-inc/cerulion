@@ -65,7 +65,7 @@ The launcher requires `<dir>/rcp.yaml`, reads only its `graph:` key (`graphs/<na
 
 `cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set, otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
 
-When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, bounded wait, then `SIGKILL` to its process group) so its recording finalizes cleanly and no child process is left behind, and exits with `cerulion-rcpd`'s exit code. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
+When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, so its recording finalizes cleanly; after a bounded wait, `SIGKILL` to its process group), and exits with `cerulion-rcpd`'s exit code. The recorder and the worker processes of the graph run in process groups of their own, so if the graph has to be killed they can keep running; stop them by their process ids. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
 
 ## Run it
 

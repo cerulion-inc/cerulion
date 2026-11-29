@@ -33,7 +33,7 @@ fn run_cli(
         .env("CERULION_HOME", home.join(".cerulion"));
     c.envs([("DO_NOT_TRACK", "1"), ("NO_COLOR", "1")])
         .current_dir(cwd);
-    for k in "CERULION_RCP CERULION_RCPD_BIN CERULION_RCP_TOKEN CERULION_HARNESS_DIR CERULION_NETWORK CERULION_LOGIN_GATE RUST_LOG".split_whitespace() {
+    for k in "CARGO_TARGET_DIR CERULION_RCP CERULION_RCPD_BIN CERULION_RCP_TOKEN CERULION_HARNESS_DIR CERULION_NETWORK CERULION_LOGIN_GATE RUST_LOG".split_whitespace() {
         c.env_remove(k);
     }
     let o = c
@@ -72,7 +72,11 @@ fn rcp_sim_workspace_refusal_wiring_v1_routing_and_graph_exit_first() {
     };
     let v1_msg = "Error: `cerulion rcp --sim --workspace` requires CERULION_RCP=2";
     refuse(&[], &sw, v1_msg);
-    refuse(&[("CERULION_RCP", "3")], &["rcp", "--sim"], "1 or 2");
+    refuse(
+        &[("CERULION_RCP", "3")],
+        &["rcp", "--sim"],
+        "allowed values are 1, 2",
+    );
     refuse(&[v2, hd_env], &["rcp", "--sim"], "--workspace");
     refuse(&[v2], &sw, "rcp.yaml");
     assert!(!mark.exists());
