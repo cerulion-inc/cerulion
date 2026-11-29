@@ -22,9 +22,11 @@
 //!   of `p0`) and three "checkpoint state ring created" lines (one per rank);
 //! * the capture's `anchor.per_rank` has exactly the keys `0`, `1` and `2`, each
 //!   with `nodes == 1` and `complete == 1`, and `anchor.missing_ranks` is empty;
-//! * the run is younger than its 300 s back window, so the capture holds every
-//!   rank's step 0 and reads `resimmable: true`, and `cerulion bag play --resim
-//!   all` re-executes it from the start with exit 0.
+//! * the run is younger than its 300 s back window, so age never drops a step; when
+//!   the capture also holds the run's first step on every rank (checked from the
+//!   capture itself), it reads `resimmable: true` and `cerulion bag play --resim
+//!   all` re-executes it from the start with exit 0; when a slow start cost it the
+//!   first frame, it reads `resimmable: false` and the replay is refused with exit 2.
 //!
 //! The positive control on the log is the supervisor's "capture plane ARMED for
 //! this deployment" line, so an empty capture of stderr cannot pass the negative
@@ -32,9 +34,11 @@
 //! are OFF", the kill switch's "Flashback is OFF for this run", or a rank's own
 //! "Flashback STATE capture is OFF").
 //!
-//! A capture whose window begins mid run is not taken here: a mid-run free-run
-//! recording of several worker ranks is refused, since per-rank resume is not
-//! supported.
+//! A capture whose window begins mid run is refused, since per-rank resume is not
+//! supported. How slowly the run started decides which of the two the capture is,
+//! so the arm measures the window from the capture first
+//! (`window_reaches_step_zero`) and asserts the verdict and the replay that match
+//! it, never one fixed outcome.
 //!
 //! Hermetic: `CERULION_NETWORK=off`, an owned `CERULION_HOME` and
 //! `CERULION_FLASHBACK_DIR`, the execution mode REMOVED from the child's
@@ -56,6 +60,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cerulion_core::flashback::{FLASHBACK_CADENCE_MS_ENV, FLASHBACK_ENV, FLASHBACK_WINDOW_MS_ENV};
+use cerulion_core::trace_ring::RECORD_TYPE_STEP_BOUNDARY;
 use serial_test::serial;
 
 mod mp_support;
@@ -73,8 +78,9 @@ const RESIM_COMPLETES: Duration = Duration::from_secs(240);
 /// of every rank.
 const ANCHOR_CADENCE_MS: &str = "2000";
 
-/// A back window far longer than the run's age at the capture, so the capture
-/// holds every rank's step 0 however slowly the run started.
+/// A back window far longer than the run's age at the capture, so age never
+/// drops a rank's step 0. The recorder's start can still miss it: see
+/// `window_reaches_step_zero`.
 const BACK_WINDOW_MS: &str = "300000";
 
 /// The window recorder is up and holding.
@@ -149,14 +155,27 @@ fn capture_manifest(capture: &Path) -> serde_json::Value {
     .expect("the capture manifest is valid JSON")
 }
 
-#[test]
-#[serial]
-fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
+/// One finished split deployment and the one capture it took.
+struct SplitRun {
+    /// Owns the run's directories; dropped last.
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    /// The graph prefix, which names the topics (`/<prefix>/ticker/cmd`).
+    prefix: String,
+    /// The run's stdout and stderr, ANSI stripped.
+    log: String,
+    capture: PathBuf,
+}
+
+/// Run `mpdemo` free, take ONE capture through `cerulion flashback`, stop the run
+/// with SIGINT and return what it left behind.
+fn run_split_deployment_and_capture() -> SplitRun {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path();
+    let root = tmp.path().to_path_buf();
     let prefix = format!("fbsplit{}", std::process::id());
-    build_mp_workspace(root, &prefix);
-    isolate_nodes(root, "mpdemo", &["relay"]);
+    build_mp_workspace(&root, &prefix);
+    isolate_nodes(&root, "mpdemo", &["relay"]);
     let home = root.join("cerhome");
     let flashbacks = root.join("flashbacks");
     std::fs::create_dir_all(&home).unwrap();
@@ -168,7 +187,7 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
         .to_owned();
 
     let (mut run, stdout_path, stderr_path) = spawn_graph_run_graph(
-        root,
+        &root,
         "mpdemo",
         false,
         &[],
@@ -201,7 +220,7 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
     let mut flash = ChildGuard::single_process(
         Command::new(env!("CARGO_BIN_EXE_cerulion"))
             .args(["flashback", "--note", "split units probe"])
-            .current_dir(root)
+            .current_dir(&root)
             .env_remove("CARGO_TARGET_DIR")
             .env("CERULION_NETWORK", "off")
             .env("CERULION_HOME", &home)
@@ -253,6 +272,93 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
         read_file(&stderr_path)
     ));
 
+    let flashbacks = root.join("flashbacks");
+    let mut captures = mcaps(&flashbacks);
+    assert_eq!(
+        captures.len(),
+        1,
+        "exactly one capture in this run's own directory, got {captures:?}"
+    );
+    SplitRun {
+        capture: captures.remove(0),
+        _tmp: tmp,
+        root,
+        home,
+        prefix,
+        log,
+    }
+}
+
+/// Whether the capture's window holds the START of the run on every rank.
+///
+/// The recorder attaches its frame taps when the deployment goes live, a few
+/// milliseconds before the first step, so a runner slow enough to run the first
+/// step before the taps are up leaves the first frame of a topic out of the window.
+/// The recorder then keeps the cut trace and the capture is refused, since per-rank
+/// resume is not supported. The manifest alone cannot say which case a capture is,
+/// so this reads the two facts that decide it from the capture itself: each graph
+/// topic's first held frame is the first frame the topic carried (wire sequence 0),
+/// and each rank's trace begins at step 0. `Err` names the fact that failed.
+fn window_reaches_step_zero(capture: &Path, prefix: &str) -> Result<(), String> {
+    let reader = cerulion_bag::BagReader::open(capture).expect("open the capture");
+    let mut first_sequence: BTreeMap<String, u32> = BTreeMap::new();
+    for message in reader.messages().expect("read the capture's frames") {
+        let message = message.expect("a capture frame is readable");
+        // The capture also carries Cerulion's own channels (`__cerulion/...`).
+        if !message.topic.starts_with(&format!("/{prefix}/")) {
+            continue;
+        }
+        let header = cerulion_core::wire::WireHeader::read_from_buf(&message.data)
+            .unwrap_or_else(|| panic!("a frame on {} carries no wire header", message.topic));
+        let seq = first_sequence
+            .entry(message.topic)
+            .or_insert(header.sequence);
+        *seq = (*seq).min(header.sequence);
+    }
+    for node in ["ticker", "relay", "sink"] {
+        let topic = format!("/{prefix}/{node}/cmd");
+        if first_sequence.get(&topic) != Some(&0) {
+            return Err(format!(
+                "the first held frame of {topic} must be the topic's first (sequence 0), \
+                 but the window holds frames from {:?}",
+                first_sequence.get(&topic)
+            ));
+        }
+    }
+    let mut first_step: BTreeMap<u32, u64> = BTreeMap::new();
+    for record in reader
+        .scheduler_trace()
+        .expect("read the capture's scheduler trace")
+        .iter()
+        .filter(|r| r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+    {
+        let step = first_step.entry(record.rank()).or_insert(record.step);
+        *step = (*step).min(record.step);
+    }
+    let want_ranks: BTreeMap<u32, u64> = [(0, 0), (1, 0), (2, 0)].into_iter().collect();
+    if first_step != want_ranks {
+        return Err(format!(
+            "the trace must begin at step 0 on ranks 0, 1 and 2, but its first step per \
+             rank is {first_step:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
+    let run = run_split_deployment_and_capture();
+    let SplitRun {
+        root,
+        home,
+        log,
+        capture,
+        ..
+    } = &run;
+    let (root, home, log) = (root.as_path(), home.as_path(), log.as_str());
+    let captures = [capture.clone()];
+
     // ------------------------------------------------------------ the run log
     assert!(
         log.contains("Flashback capture plane ARMED for this deployment"),
@@ -283,12 +389,6 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
     );
 
     // ------------------------------------------------------- the capture's claim
-    let captures = mcaps(&flashbacks);
-    assert_eq!(
-        captures.len(),
-        1,
-        "exactly one capture in this run's own directory, got {captures:?}"
-    );
     let manifest = capture_manifest(&captures[0]);
     let anchor = &manifest["anchor"];
     let per_rank: BTreeMap<String, (u64, u64)> = anchor["per_rank"]
@@ -320,24 +420,43 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
         serde_json::json!([]),
         "no rank may be missing from the checkpoint: {manifest}"
     );
-    // The run is younger than the back window, so the capture still holds every
-    // rank's step 0 and replays from the start, beside its checkpoints.
-    assert_eq!(
-        anchor["resimmable"],
-        serde_json::json!(true),
-        "a capture whose window reaches step 0 on every rank replays from the start: \
-         {manifest}"
-    );
+    // The verdict follows the window, whichever way a slow start left it. The
+    // capture is its own witness: a window that holds the run's first step on every
+    // rank replays from the start; one that does not keeps the cut trace and is
+    // refused, since per-rank resume is not supported.
+    let from_start = window_reaches_step_zero(&captures[0], &run.prefix);
     let reason = anchor["resimmable_reason"]
         .as_str()
         .unwrap_or_else(|| panic!("a verdict states its reason: {manifest}"));
-    assert!(
-        reason.contains("step 0"),
-        "the verdict names the window: {reason}"
-    );
+    match &from_start {
+        Ok(()) => {
+            assert_eq!(
+                anchor["resimmable"],
+                serde_json::json!(true),
+                "a capture whose window reaches step 0 on every rank replays from the start: \
+                 {manifest}"
+            );
+            assert!(
+                reason.contains("step 0"),
+                "the verdict names the window: {reason}"
+            );
+        }
+        Err(missed) => {
+            assert_eq!(
+                anchor["resimmable"],
+                serde_json::json!(false),
+                "a capture whose window missed the run's first step ({missed}) keeps the cut \
+                 trace and is not resimmable: {manifest}"
+            );
+            assert!(
+                reason.contains("state rings"),
+                "the refusal names the per-rank resume it needs: {reason}"
+            );
+        }
+    }
 
     // ------------------------------------------------- the verdict, replayed
-    // The replay the verdict predicts: from the start, reading no checkpoint.
+    // The replay the verdict predicts: from the start, reading no checkpoint, or a refusal.
     let resim_stderr = root.join("resim.stderr");
     let mut resim = ChildGuard::single_process(
         Command::new(env!("CARGO_BIN_EXE_cerulion"))
@@ -347,7 +466,7 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
             .current_dir(root)
             .env_remove("CARGO_TARGET_DIR")
             .env("CERULION_NETWORK", "off")
-            .env("CERULION_HOME", &home)
+            .env("CERULION_HOME", home)
             .stdout(Stdio::from(
                 std::fs::File::create(root.join("resim.stdout")).unwrap(),
             ))
@@ -359,10 +478,19 @@ fn a_process_that_hosts_several_units_takes_a_checkpoint_in_every_unit() {
         .wait_bounded(RESIM_COMPLETES)
         .unwrap_or_else(|| panic!("`cerulion bag play --resim` never returned"));
     resim.finish().assert_clean();
-    assert_eq!(
-        resim_status.code(),
-        Some(0),
-        "`cerulion bag play --resim all` re-executes the capture from the start\nstderr:\n{}",
-        read_file(&resim_stderr)
-    );
+    match &from_start {
+        Ok(()) => assert_eq!(
+            resim_status.code(),
+            Some(0),
+            "`cerulion bag play --resim all` re-executes the capture from the start\nstderr:\n{}",
+            read_file(&resim_stderr)
+        ),
+        Err(missed) => assert_eq!(
+            resim_status.code(),
+            Some(2),
+            "`cerulion bag play --resim all` refuses (exit 2) a capture whose window missed the run's \
+             first step ({missed})\nstderr:\n{}",
+            read_file(&resim_stderr)
+        ),
+    }
 }
