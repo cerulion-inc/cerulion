@@ -104,16 +104,13 @@ impl Driver {
                 return self.rejected(call_id, "estop_overtaken");
             }
         };
-        match self.check_generation(generation) {
-            Ok(()) => self.stop(generation, latch, reason, Some(call_id)),
-            Err(reason) => self.rejected(call_id, reason),
-        }
+        self.stop(generation, latch, reason, Some(call_id))
     }
 
     fn stop(&mut self, generation: u64, latch: bool, reason: &str, ack: Option<u64>) -> Outputs {
         let preempted = self.operation();
         let measured = self.latest.as_ref().map(JointSample::measured_positions);
-        self.generation = generation;
+        self.generation = self.generation.max(generation);
         self.state = if latch || self.latched() {
             State::Latched(measured)
         } else {

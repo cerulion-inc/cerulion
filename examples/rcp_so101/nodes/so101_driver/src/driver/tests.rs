@@ -228,17 +228,31 @@ fn estop_preempts_at_measured_pose_until_the_matching_clear() {
         "stale_generation",
         4,
     );
-    assert_refusal(driver.on_frame(hold(19, 1)), 19, "stale_generation", 4);
-    assert_refusal(
-        driver.on_frame(estop(20, Some(1))),
-        20,
-        "stale_generation",
-        4,
-    );
-    assert!(driver
-        .on_frame(movement(21, 2, &[("gripper", 1.0, 1.0)]))
-        .outcomes
-        .is_empty());
+    for (input, reason, motion, latched) in [
+        (hold(19, 1), "hold", MotionState::Holding, false),
+        (estop(20, Some(1)), "estop", MotionState::Stopped, true),
+    ] {
+        assert!(driver
+            .on_frame(movement(21, 2, &[("gripper", 1.0, 1.0)]))
+            .outcomes
+            .is_empty());
+        let ramp = driver.on_frame(sample(
+            driver.latest.as_ref().unwrap().stamp_ns / 1_000_000 + 250,
+            [0.125, 0.75, 0.5],
+            [0.25; 3],
+        ));
+        assert!(ramp.setpoints.is_some());
+        let stopped = driver.on_frame(input);
+        let obs = stopped.observation.unwrap();
+        assert_eq!(
+            (obs.motion, obs.stop.latched, obs.stop.generation),
+            (motion, latched, 2)
+        );
+        assert_eq!(stopped.setpoints.unwrap().1["gripper"], 0.5);
+        assert_eq!(stopped.outcomes[0].outcome, OutcomeKind::Preempted);
+        assert_eq!(stopped.outcomes[0].reason.as_deref(), Some(reason));
+        assert_eq!(stopped.outcomes[1].outcome, OutcomeKind::Completed);
+    }
 }
 
 #[test]
