@@ -12,11 +12,12 @@
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ResourceUpdatedNotification, ResourceUpdatedNotificationParam,
-    ServerCapabilities, ServerConfig, ServerNotification, SubscribeRequestParams,
-    SubscriptionFilter, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, ExperimentalCapabilities, Implementation, JsonObject,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents,
+    ResourceUpdatedNotification, ResourceUpdatedNotificationParam, ServerCapabilities,
+    ServerConfig, ServerNotification, SubscribeRequestParams, SubscriptionFilter,
+    UnsubscribeRequestParams,
 };
 use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -26,7 +27,7 @@ use crate::caller::CALLER_HEADER;
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::tools::ToolHost;
-use crate::{GRAPH_URI, SERVER_NAME, STATE_URI_PREFIX};
+use crate::{Rcp, GRAPH_URI, RCP_CAPABILITY_KEY, SERVER_NAME, STATE_URI_PREFIX};
 
 const GRAPH_MIME: &str = "application/json";
 
@@ -37,6 +38,7 @@ pub struct RcpServer {
     legacy_subscription: Arc<Mutex<Option<AbortHandle>>>,
     tools: Option<Arc<ToolHost>>,
     state: Arc<Vec<StateResource>>,
+    rcp: Rcp,
 }
 
 impl RcpServer {
@@ -47,17 +49,33 @@ impl RcpServer {
             legacy_subscription: Arc::new(Mutex::new(None)),
             tools: None,
             state: Arc::new(Vec::new()),
+            rcp: Rcp::V1,
         }
     }
 
-    /// A handler that also serves `tools` and the `state` resources.
+    /// A handler that also serves `tools` and the `state` resources, using
+    /// `tools`'s configured RCP version.
     pub fn with_tools(feed: GraphFeed, tools: Arc<ToolHost>, state: Vec<StateResource>) -> Self {
+        let rcp = tools.rcp();
         Self {
             feed,
             legacy_subscription: Arc::new(Mutex::new(None)),
             tools: Some(tools),
             state: Arc::new(state),
+            rcp,
         }
+    }
+
+    /// Set which RCP version this handler advertises in `initialize`.
+    #[must_use]
+    pub fn with_rcp(mut self, rcp: Rcp) -> Self {
+        self.rcp = rcp;
+        self
+    }
+
+    /// Which RCP version this handler advertises in `initialize`.
+    pub fn rcp(&self) -> Rcp {
+        self.rcp
     }
 
     fn replace_legacy_subscription(&self, next: Option<AbortHandle>) {
@@ -135,14 +153,23 @@ fn unknown_resource(uri: &str) -> ErrorData {
 
 impl ServerHandler for RcpServer {
     fn get_info(&self) -> ServerConfig {
+        let mut rcp_cap = JsonObject::new();
+        rcp_cap.insert(
+            String::from("number"),
+            serde_json::Value::from(self.rcp.number()),
+        );
+        let mut experimental = ExperimentalCapabilities::new();
+        experimental.insert(String::from(RCP_CAPABILITY_KEY), rcp_cap);
         let capabilities = if self.tools.is_some() {
             ServerCapabilities::builder()
+                .enable_experimental_with(experimental)
                 .enable_resources()
                 .enable_resources_subscribe()
                 .enable_tools()
                 .build()
         } else {
             ServerCapabilities::builder()
+                .enable_experimental_with(experimental)
                 .enable_resources()
                 .enable_resources_subscribe()
                 .build()
@@ -383,6 +410,42 @@ mod tests {
             let mut h = hyper::HeaderMap::new();
             h.insert(CALLER_HEADER, HeaderValue::from_str(bad).unwrap());
             assert!(caller_from_headers(&h).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn get_info_reports_the_configured_rcp_number_in_experimental_capabilities() {
+        let mgr = cerulion_core::TransportManager::init_for_test(
+            cerulion_core::TransportConfig {
+                node_name: format!("rcpd_server_info_{}", std::process::id()),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let source = crate::observer::GraphSource::new(
+            mgr,
+            crate::manifest::RobotIdentity {
+                robot: String::from("unit"),
+                nodes: Vec::new(),
+            },
+        );
+        for (rcp, expected) in [(Rcp::V1, 1u64), (Rcp::V2, 2u64)] {
+            let server = RcpServer::new(source.feed()).with_rcp(rcp);
+            assert_eq!(server.rcp(), rcp);
+            let info = server.get_info();
+            let experimental = info
+                .capabilities
+                .experimental
+                .as_ref()
+                .expect("experimental capabilities present");
+            assert_eq!(
+                experimental
+                    .get(RCP_CAPABILITY_KEY)
+                    .and_then(|o| o.get("number"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(expected)
+            );
         }
     }
 }

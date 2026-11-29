@@ -16,8 +16,8 @@ use cerulion_rcpd::journal::Journal;
 use cerulion_rcpd::manifest::RcpManifest;
 use cerulion_rcpd::observer::GraphSource;
 use cerulion_rcpd::server::RcpServer;
-use cerulion_rcpd::tools::{ReceiptLock, ToolHost};
-use cerulion_rcpd::{RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
+use cerulion_rcpd::tools::{ensure_latch_file, ReceiptLock, ToolHost};
+use cerulion_rcpd::{Rcp, RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
 use clap::Parser;
 use rmcp::ServiceExt;
 
@@ -101,13 +101,30 @@ async fn main() -> ExitCode {
     if let Some(bag) = args.verify_bag.as_deref() {
         return verify_eye_bag(bag, args.manifest.as_deref(), args.receipts.as_deref());
     }
-    match run(args).await {
+    let rcp = match Rcp::from_env() {
+        Ok(rcp) => rcp,
+        Err(e) => {
+            refuse_rcp(&e);
+            return ExitCode::from(2);
+        }
+    };
+    match run(args, rcp).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "cerulion-rcpd stopped");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Print an invalid `CERULION_RCP` refusal as one stderr line regardless of
+/// `RUST_LOG`.
+#[allow(
+    clippy::print_stderr,
+    reason = "startup refusal printed as one stderr line regardless of RUST_LOG"
+)]
+fn refuse_rcp(error: &RcpdError) {
+    eprintln!("{error}");
 }
 
 /// `--verify-receipts`: the chain check, reported on stderr (stdout stays
@@ -342,7 +359,7 @@ fn init_tracing() {
         .init();
 }
 
-async fn run(args: Args) -> Result<(), RcpdError> {
+async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let token = match args.http {
         Some(_) => Some(BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?),
         None => None,
@@ -355,6 +372,13 @@ async fn run(args: Args) -> Result<(), RcpdError> {
     // The receipt lock first: a second daemon on the same log stops here,
     // before it opens anything on the transport.
     let lock = ReceiptLock::acquire(&receipts)?;
+    tracing::info!(rcp = rcp.number(), "cerulion-rcpd starting");
+    // Under RCP 2, create `<receipts>.estop` before `ToolHost::open` so every
+    // RCP 2 start (and any later RCP 1 start on the same workspace) starts
+    // latched.
+    if rcp.is_v2() {
+        ensure_latch_file(&receipts)?;
+    }
     let latch = Arc::new(AtomicBool::new(false));
     let journal = Journal::spawn(
         manager.clone(),
@@ -364,7 +388,8 @@ async fn run(args: Args) -> Result<(), RcpdError> {
     )?;
     let host = Arc::new(
         ToolHost::open(loaded.tools, journal, latch, &receipts, lock)?
-            .with_estop_clear(loaded.limits.estop_clear),
+            .with_estop_clear(loaded.limits.estop_clear)
+            .with_rcp(rcp),
     );
     tracing::info!(
         receipts = %receipts.display(),
@@ -393,7 +418,8 @@ async fn run(args: Args) -> Result<(), RcpdError> {
     let feed = source.feed();
     let _observer = source.spawn()?;
     let state = loaded.state;
-    let make_server = move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone());
+    let make_server =
+        move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone()).with_rcp(rcp);
     match (args.http, token) {
         (Some(addr), Some(token)) => serve_http(addr, token, make_server).await,
         _ => serve_stdio(make_server()).await,
