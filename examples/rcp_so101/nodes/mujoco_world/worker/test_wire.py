@@ -108,6 +108,21 @@ class Png(unittest.TestCase):
         with self.assertRaises(ValueError):
             wire.png_rgb(b"\x00\x00", 1, 1)
 
+    def test_depth_png_has_big_endian_samples_in_top_to_bottom_rows(self):
+        depths = b"\x00\x00\x01\x02\xff\xff\x00\x01"  # 0, 258 / 65535, 1 mm
+        png = wire.png_gray16(depths, 2, 2)
+        self.assertEqual(png[:8], PNG_SIG)
+        parts = chunks(png)
+        self.assertEqual([p[0] for p in parts], [b"IHDR", b"IDAT", b"IEND"])
+        self.assertEqual(parts[0][1], b"\x00\x00\x00\x02\x00\x00\x00\x02\x10\x00\x00\x00\x00")
+        self.assertEqual(zlib.decompress(parts[1][1]), b"\x00\x00\x00\x01\x02\x00\xff\xff\x00\x01")
+        self.assertEqual(wire.png_gray16(depths, 2, 2), png)
+
+    def test_depth_png_refuses_empty_dimensions_and_mismatched_bytes(self):
+        for pixels, width, height in [(b"", 0, 1), (b"", 1, 0), (b"\x00", 1, 1)]:
+            with self.subTest(width=width, height=height), self.assertRaises(ValueError):
+                wire.png_gray16(pixels, width, height)
+
 
 if __name__ == "__main__":
     unittest.main()

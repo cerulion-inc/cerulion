@@ -83,6 +83,19 @@ def urdf_moving_joints(path):
     return [j.get("name") for j in root.findall("joint") if j.get("type") != "fixed"]
 
 
+def depth_png(depth_m, clear_depth_m):
+    """Encode MuJoCo optical-axis metres as unsigned 16-bit millimetres."""
+    import numpy as np
+
+    # The clear value is measured in the same projection and depth buffer.
+    # Comparing two bounds also excludes NaN and infinity.
+    metres = np.where((depth_m > 0) & (depth_m < clear_depth_m), depth_m, 0)
+    mm = np.rint(metres.astype(np.float64) * 1000)
+    mm[mm > 65535] = 0
+    height, width = depth_m.shape
+    return wire.png_gray16(mm.astype(">u2").tobytes(), width, height, PNG_LEVEL)
+
+
 class Sender(threading.Thread):
     """Writes queued frames to the socket in order; the only writer."""
 

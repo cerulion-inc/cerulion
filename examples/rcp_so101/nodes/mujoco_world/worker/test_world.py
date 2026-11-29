@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -104,6 +105,25 @@ class ReadFrame(unittest.TestCase):
         for data, message in [(b"\x03\x00", "after 2 of 5 bytes"), (b"\x03\x00\x00\x00Ta", "after 1 of 2 bytes")]:
             with self.assertRaisesRegex(AssertionError, message):
                 read_frame(Trickle(data))
+
+
+@unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")
+class DepthValues(unittest.TestCase):
+    def test_depth_rounds_to_nearest_mm_and_zeros_invalid_samples(self):
+        import numpy as np
+
+        depths = np.array(
+            [[0.0006, 0.1234, 0.1236, 65.535, 65.536],
+             [0.0, -0.1, float("nan"), float("inf"), 70.0]],
+            dtype=np.float32,
+        )
+        png = world.depth_png(depths, 70.0)
+        idat_len = int.from_bytes(png[33:37], "big")
+        self.assertEqual(png[37:41], b"IDAT")
+        self.assertEqual(
+            zlib.decompress(png[41:41 + idat_len]),
+            b"\x00\x00\x01\x00\x7b\x00\x7c\xff\xff\x00\x00" + b"\x00" * 11,
+        )
 
 
 @unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")

@@ -109,6 +109,12 @@ def _chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
 
+def _png(pixels, width, height, stride, bit_depth, colour_type, level):
+    raw = b"".join(b"\x00" + pixels[y * stride:(y + 1) * stride] for y in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, colour_type, 0, 0, 0)
+    return _PNG_SIGNATURE + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level)) + _chunk(b"IEND", b"")
+
+
 def png_rgb(rgb, width, height, level=6):
     """Encode packed 8-bit RGB rows (`width * height * 3` bytes, top row first) as a PNG file.
 
@@ -116,6 +122,12 @@ def png_rgb(rgb, width, height, level=6):
     stride = width * 3
     if len(rgb) != stride * height:
         raise ValueError(f"{len(rgb)} bytes is not a {width}x{height} RGB image")
-    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return _PNG_SIGNATURE + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level)) + _chunk(b"IEND", b"")
+    return _png(rgb, width, height, stride, 8, 2, level)
+
+
+def png_gray16(pixels, width, height, level=6):
+    """Encode 16-bit greyscale samples (big-endian, top row first)."""
+    stride = width * 2
+    if width <= 0 or height <= 0 or len(pixels) != stride * height:
+        raise ValueError(f"{len(pixels)} bytes is not a {width}x{height} 16-bit greyscale image")
+    return _png(pixels, width, height, stride, 16, 0, level)
