@@ -627,9 +627,9 @@ status 1.
 
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
-Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. If exactly one exists, startup refuses and names the
-missing file. RCP 1 rejects the key and ignores the default files.
+Both paths are relative to the manifest. Omit `body` to use those paths if both exist (a symbolic link counts as present even when its target is missing).
+If exactly one exists, startup refuses and names the missing file. Under RCP 1 the daemon rejects the key and ignores the default files.
+The `jev` and `--verify-bag` commands do not read `CERULION_RCP`: they accept the key and never read the Body.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
@@ -694,12 +694,31 @@ the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
 `assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
-`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
-named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
-the remaining relative file paths and exact bytes in sorted path order.
-Changing any of those files, adding an unlisted node type, or changing the
-fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
-files or directories within the workspace; symbolic links are ineligible.
+`sim/pyproject.toml` and `sim/uv.lock`. It skips each node crate's own
+`target` build directory (directly under `nodes/<type>/`) and regular files
+named `.DS_Store`. It hashes the remaining relative file paths and exact
+bytes in sorted path order. Changing any of those files, adding an unlisted
+node type, or changing the fetched URDF keeps the Body unconfirmed. Fixture
+entries must be regular files or directories within the workspace; symbolic
+links are ineligible.
+
+A `__pycache__` directory anywhere in the hashed directories keeps the Body
+unconfirmed (`reason` `python_bytecode`), because Python can load its cached
+bytecode in place of the hashed source. The example runs Python with `-B`, so
+it writes none. To clear a run that left some, delete the `__pycache__`
+directories, for example with
+`find nodes scene -name __pycache__ -type d -prune -exec rm -r {} +` in the
+workspace.
+
+The digest covers `assets.lock` but not the files it pins, which the simulation
+loads from `assets/`. So a listed fixture is confirmed only when every file
+that `assets.lock` pins is a regular file at `assets/<dest>/<path>`, with no
+symbolic link on the way, whose SHA-256 matches its pin. A missing pinned file
+keeps the Body unconfirmed with `reason` `asset_unavailable`, and an edited one
+with `asset_changed`. A lock that pins more than 4096 files, or more than
+256 MiB in total, is refused the same way (`asset_entry_limit`,
+`asset_size_limit`). Files under `assets/` that the lock does not pin are not
+checked.
 
 ### Arm driver tools
 

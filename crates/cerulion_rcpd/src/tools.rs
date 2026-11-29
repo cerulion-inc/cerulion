@@ -125,7 +125,17 @@ pub fn ensure_latch_file(receipts: &Path) -> Result<(), RcpdError> {
         .map_err(|e| fail("create", e))?;
     file.write_all(b"rcp 2 start\n")
         .and_then(|()| file.sync_all())
-        .map_err(|e| fail("sync", e))
+        .map_err(|e| fail("sync", e))?;
+    // Syncing the file does not persist its new directory entry; without the
+    // parent's sync a power loss can drop the marker a later RCP 1 start
+    // reads to decide whether it starts stopped.
+    let dir = latch_file
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| fail("sync the directory of", e))
 }
 
 fn lock_path(receipts: &Path) -> PathBuf {

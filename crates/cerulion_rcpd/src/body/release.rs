@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Release-listed simulation workspaces.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path};
@@ -19,6 +19,7 @@ const URDF: &str = "body/robot.urdf";
 const ASSETS: &str = "assets.lock";
 const MAX_ENTRIES: usize = 4096;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Plan {
@@ -66,7 +67,10 @@ pub(crate) fn confirm(
         if !safe_entry(base, URDF).is_some_and(|entry| entry.is_file()) {
             return Err("urdf_unavailable");
         }
-        Ok(fixture.classify(list, &body.sources[1].sha256))
+        match fixture.classify(list, &body.sources[1].sha256) {
+            Plan::Simulation => fixture.check_assets(base).map(|()| Plan::Simulation),
+            real => Ok(real),
+        }
     })()
     .unwrap_or_else(Plan::Real);
 }
@@ -77,6 +81,8 @@ struct Fixture {
     graph: String,
     card: String,
     urdf_pin: String,
+    // Each fetched file's path under the workspace, with its pin.
+    assets: BTreeMap<String, String>,
 }
 
 impl Fixture {
@@ -91,6 +97,29 @@ impl Fixture {
         } else {
             Plan::Real("fixture_not_listed")
         }
+    }
+
+    // The digest covers `assets.lock`, not the files it pins, which the sim
+    // loads from `assets/`: each must still hold its pinned bytes.
+    fn check_assets(&self, base: &Path) -> Result<(), &'static str> {
+        if self.assets.len() > MAX_ENTRIES {
+            return Err("asset_entry_limit");
+        }
+        let mut room = MAX_ASSET_BYTES;
+        for (path, pin) in &self.assets {
+            let entry = safe_entry(base, path)
+                .filter(fs::Metadata::is_file)
+                .ok_or("asset_unavailable")?;
+            room = room.checked_sub(entry.len()).ok_or("asset_size_limit")?;
+            let mut bytes = Vec::new();
+            File::open(base.join(path))
+                .and_then(|file| file.take(entry.len() + 1).read_to_end(&mut bytes))
+                .map_err(|_| "asset_unavailable")?;
+            if bytes.len() as u64 != entry.len() || !sha256_hex(&bytes).eq_ignore_ascii_case(pin) {
+                return Err("asset_changed");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -126,6 +155,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
     record.extend(1u32.to_be_bytes());
     record.extend((files.len() as u32).to_be_bytes());
     let mut hashes = [None, None, None, None];
+    let mut assets = None;
     for path in files {
         if !safe_entry(base, &path).is_some_and(|entry| entry.is_file()) {
             return Err("fixture_entry_unavailable");
@@ -147,13 +177,16 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         }
         if path == ASSETS {
             hashes[3] = Some(pinned_urdf(&bytes).ok_or("assets_lock_urdf_pin")?);
+            assets = Some(pinned_assets(&bytes).ok_or("assets_lock_pins")?);
         }
         for field in [path.as_bytes(), &bytes] {
             record.extend((field.len() as u64).to_be_bytes());
             record.extend(field);
         }
     }
-    let [Some(manifest), Some(graph), Some(card), Some(urdf_pin)] = hashes else {
+    let ([Some(manifest), Some(graph), Some(card), Some(urdf_pin)], Some(assets)) =
+        (hashes, assets)
+    else {
         return Err("fixture_witness_missing");
     };
     Ok(Fixture {
@@ -162,6 +195,7 @@ fn fingerprint(base: &Path, graph: &str, nodes: &[DeclaredNode]) -> Result<Fixtu
         graph,
         card,
         urdf_pin,
+        assets,
     })
 }
 
@@ -193,6 +227,8 @@ fn collect(
     remaining: &mut usize,
     files: &mut BTreeSet<String>,
 ) -> Result<(), &'static str> {
+    // Cargo writes its build output only directly under a node crate.
+    let build_dir = root.starts_with("nodes/").then(|| format!("{root}/target"));
     let mut todo = vec![root];
     while let Some(path) = todo.pop() {
         *remaining = remaining.checked_sub(1).ok_or("fixture_entry_limit")?;
@@ -207,7 +243,12 @@ fn collect(
                     .into_string()
                     .map_err(|_| "fixture_entry_name")?;
                 let kind = item.file_type().map_err(|_| "fixture_entry_unavailable")?;
-                if (kind.is_dir() && matches!(name.as_str(), "target" | "__pycache__"))
+                let child = format!("{path}/{name}");
+                if kind.is_dir() && name == "__pycache__" {
+                    // Python can load a cached `.pyc` in place of its hashed source.
+                    return Err("python_bytecode");
+                }
+                if (kind.is_dir() && build_dir.as_deref() == Some(child.as_str()))
                     || (kind.is_file() && name == ".DS_Store")
                 {
                     continue;
@@ -215,7 +256,7 @@ fn collect(
                 if todo.len() == *remaining {
                     return Err("fixture_entry_limit");
                 }
-                todo.push(format!("{path}/{name}"));
+                todo.push(child);
             }
         } else {
             return Err("fixture_entry_type");
@@ -249,6 +290,32 @@ fn pinned_urdf(bytes: &[u8]) -> Option<String> {
     let pin = sources.next()?.files.urdf?;
     (sources.next().is_none() && pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| pin.to_ascii_lowercase())
+}
+
+// Every file the lock pins, at `assets/<dest>/<path>` where the fetcher
+// writes it. A path named twice keeps its last pin, as the fetcher does.
+fn pinned_assets(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Lock {
+        sources: Vec<Source>,
+    }
+    #[derive(Deserialize)]
+    struct Source {
+        dest: String,
+        files: BTreeMap<String, String>,
+    }
+
+    let lock: Lock = serde_json::from_slice(bytes).ok()?;
+    Some(
+        lock.sources
+            .into_iter()
+            .flat_map(|Source { dest, files }| {
+                files
+                    .into_iter()
+                    .map(move |(path, pin)| (format!("assets/{dest}/{path}"), pin))
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
