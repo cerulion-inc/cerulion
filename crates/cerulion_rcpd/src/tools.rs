@@ -26,12 +26,14 @@
 //! The latch is persisted as a file beside the receipt log
 //! (`<receipts>.estop`). A daemon that starts and finds the file starts with
 //! the latch closed (so does a file whose presence cannot be read). Under
-//! `limits.estop_clear: agent` (the default) `estop_clear` writes an `intent`
-//! receipt, deletes the file, opens the latch and journals its own
-//! latch-gated frame; deleting the file and restarting the daemon also clears
-//! it. Under `operator` `estop_clear` is not listed, a call to it is receipted
-//! as `denied`, and deleting the file and restarting the daemon is the only
-//! way to clear it.
+//! [`Rcp::V1`] with `limits.estop_clear: agent` (the default) `estop_clear`
+//! writes an `intent` receipt, deletes the file, opens the latch and journals
+//! its own latch-gated frame; deleting the file and restarting the daemon also
+//! clears it. Under [`Rcp::V1`] `operator`, `estop_clear` is not listed, a
+//! call to it is receipted as `denied`, and deleting the file and restarting
+//! the daemon is the only way to clear it. Under [`Rcp::V2`],
+//! [`ensure_latch_file`] creates the file at start and `estop_clear` opens
+//! only the in-memory latch without deleting the file.
 //!
 //! `estop` closes the latch first, then takes `latch_io`, closes it again,
 //! writes the file and its `intent` receipt, and queues its frame.
@@ -54,7 +56,7 @@ use serde_json::{json, Value};
 
 use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
-use crate::RcpdError;
+use crate::{Rcp, RcpdError};
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -91,6 +93,36 @@ pub fn latch_path(receipts: &Path) -> PathBuf {
     let mut name = receipts.as_os_str().to_owned();
     name.push(".estop");
     PathBuf::from(name)
+}
+
+/// Ensure `<receipts>.estop` exists on disk, creating and syncing it when
+/// absent. An existing file is left untouched.
+///
+/// Called under [`Rcp::V2`] after [`ReceiptLock::acquire`] and before
+/// [`ToolHost::open`] so every RCP 2 start (and any later RCP 1 start on the
+/// same workspace) starts latched.
+///
+/// # Errors
+///
+/// [`RcpdError::Receipts`] when the file cannot be checked, created or synced.
+pub fn ensure_latch_file(receipts: &Path) -> Result<(), RcpdError> {
+    let latch_file = latch_path(receipts);
+    let fail = |op: &str, e: std::io::Error| RcpdError::Receipts {
+        path: receipts.to_path_buf(),
+        reason: format!("cannot {op} latch file {}: {e}", latch_file.display()),
+    };
+    if latch_file.try_exists().map_err(|e| fail("check", e))? {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut file = File::options()
+        .create_new(true)
+        .write(true)
+        .open(&latch_file)
+        .map_err(|e| fail("create", e))?;
+    file.write_all(b"rcp 2 start\n")
+        .and_then(|()| file.sync_all())
+        .map_err(|e| fail("sync", e))
 }
 
 fn lock_path(receipts: &Path) -> PathBuf {
@@ -302,6 +334,8 @@ pub struct ToolHost {
     call_lock: tokio::sync::Mutex<()>,
     /// Who clears the latch.
     estop_clear: EstopClear,
+    /// Which RCP version this host serves.
+    rcp: Rcp,
     /// Held while the latch and its file change together.
     latch_io: Mutex<()>,
     /// How many times `estop` has been called; a clear refuses when it moved
@@ -448,6 +482,7 @@ impl ToolHost {
             receipts: ReceiptSink(Arc::new(Mutex::new(log))),
             call_lock: tokio::sync::Mutex::new(()),
             estop_clear: EstopClear::Agent,
+            rcp: Rcp::V1,
             latch_io: Mutex::new(()),
             engages: AtomicU64::new(0),
             call_epoch,
@@ -462,6 +497,22 @@ impl ToolHost {
     pub fn with_estop_clear(mut self, estop_clear: EstopClear) -> Self {
         self.estop_clear = estop_clear;
         self
+    }
+
+    /// Set which RCP version this host serves. A host built without this call
+    /// serves [`Rcp::V1`]. Under [`Rcp::V2`] the in-memory latch starts closed.
+    #[must_use]
+    pub fn with_rcp(mut self, rcp: Rcp) -> Self {
+        self.rcp = rcp;
+        if rcp.is_v2() {
+            self.latch.store(true, Ordering::SeqCst);
+        }
+        self
+    }
+
+    /// Which RCP version this host serves.
+    pub fn rcp(&self) -> Rcp {
+        self.rcp
     }
 
     /// The handle for state reads.
@@ -599,14 +650,18 @@ impl ToolHost {
         let mutating = spec.safety_class.is_mutating();
         if mutating && self.estopped() {
             let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
-            let message = match self.estop_clear {
-                EstopClear::Agent => {
+            let message = match (self.rcp, self.estop_clear) {
+                (Rcp::V1, EstopClear::Agent) => {
                     "the e-stop is engaged; call estop_clear, or delete the latch file and \
                      restart cerulion-rcpd"
                 }
-                EstopClear::Operator => {
+                (Rcp::V1, EstopClear::Operator) => {
                     "the e-stop is engaged; an operator must delete the latch file and restart \
                      cerulion-rcpd"
+                }
+                (Rcp::V2, EstopClear::Agent) => "the e-stop is engaged; call estop_clear",
+                (Rcp::V2, EstopClear::Operator) => {
+                    "the e-stop is engaged; an operator must clear the e-stop"
                 }
             };
             return refusal("estopped", message, receipt.as_ref(), class);
@@ -746,9 +801,10 @@ impl ToolHost {
     /// The locked half of `estop_clear`: inside `latch_io`, refuse when an
     /// `estop` was called since `seen` was read from `engages` (receipted
     /// `error:estop_overtaken`, nothing changed); otherwise write the `intent`
-    /// receipt, delete the file and open the latch. Writes no error line
-    /// itself: why a receipt was not written is returned in the [`Opened`],
-    /// with the intent and whether the latch was closed, or the refusal.
+    /// receipt, delete the file (under [`Rcp::V1`] only) and open the latch.
+    /// Writes no error line itself: why a receipt was not written is returned
+    /// in the [`Opened`], with the intent and whether the latch was closed, or
+    /// the refusal.
     fn open_latch(&self, digest: &str, seen: u64) -> Opened {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();
@@ -780,7 +836,14 @@ impl ToolHost {
                 });
             }
         };
-        match std::fs::remove_file(&self.latch_file) {
+        // Under RCP 2, `<receipts>.estop` stays on disk so every restart and
+        // any later RCP 1 launch starts latched; `estop_clear` opens only memory.
+        let remove = if self.rcp.is_v2() {
+            Ok(())
+        } else {
+            std::fs::remove_file(&self.latch_file)
+        };
+        match remove {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -812,10 +875,16 @@ impl ToolHost {
         let digest = args_digest(&Value::Object(args.clone()));
         if self.estop_clear == EstopClear::Operator {
             let receipt = self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Denied);
+            let message = match self.rcp {
+                Rcp::V1 => {
+                    "limits.estop_clear is operator: an operator clears the e-stop by deleting \
+                     the latch file and restarting cerulion-rcpd"
+                }
+                Rcp::V2 => "limits.estop_clear is operator: an agent cannot clear the e-stop",
+            };
             return refusal(
                 "estop_clear_disabled",
-                "limits.estop_clear is operator: an operator clears the e-stop by deleting the \
-                 latch file and restarting cerulion-rcpd",
+                message,
                 receipt.as_ref(),
                 Value::Null,
             );
@@ -1113,5 +1182,46 @@ mod tests {
             host.journal_clear(1, frame).await,
             Err(JournalError::Estopped)
         );
+    }
+
+    #[test]
+    fn ensure_latch_file_creates_preserves_and_refuses_bad_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path().join("log.jsonl");
+        let latch = latch_path(&r);
+        super::ensure_latch_file(&r).expect("create absent");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "rcp 2 start\n");
+        std::fs::write(&latch, "operator stop\n").unwrap();
+        super::ensure_latch_file(&r).expect("preserve existing");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "operator stop\n");
+
+        let missing = dir.path().join("missing/log.jsonl");
+        assert!(matches!(
+            super::ensure_latch_file(&missing),
+            Err(crate::RcpdError::Receipts { .. })
+        ));
+        assert!(!latch_path(&missing).exists());
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.jsonl");
+            std::os::unix::fs::symlink(dir.path().join("missing/t"), latch_path(&sym)).unwrap();
+            assert!(matches!(
+                super::ensure_latch_file(&sym),
+                Err(crate::RcpdError::Receipts { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rcp2_open_latch_opens_memory_without_deleting_the_latch_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path().join("log.jsonl");
+        super::ensure_latch_file(&r).unwrap();
+        let h = host("rcp2_keep", &r).0.with_rcp(crate::Rcp::V2);
+        assert!(h.rcp() == crate::Rcp::V2 && h.estopped());
+        let seen = h.engages.load(Ordering::SeqCst);
+        let (_, was) = h.open_latch("d", seen).result.expect("clear");
+        assert!(was && !h.estopped() && latch_path(&r).exists());
     }
 }
