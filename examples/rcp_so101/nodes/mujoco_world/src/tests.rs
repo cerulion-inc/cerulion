@@ -405,9 +405,9 @@ fn the_graph_scene_and_lock_agree_with_the_node() {
     // The public surface has no graph reader; the runtime's parser reads it.
     let yaml = include_str!("../../../graphs/sim.yaml");
     let graph = cerulion_core::graph::parse_graph_raw(yaml).unwrap();
-    let [node] = &graph.nodes[..] else {
-        panic!("one node")
-    };
+    let node = (graph.nodes.iter())
+        .find(|n| n.id == NODE)
+        .expect("the World node");
     assert_eq!((node.id.as_str(), node.node_type.as_str()), (NODE, NODE));
     let ports: Vec<_> = (node.outputs.iter())
         .map(|o| {
