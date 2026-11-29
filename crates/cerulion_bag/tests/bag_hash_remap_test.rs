@@ -505,3 +505,82 @@ fn a_32_byte_header_bag_past_the_copy_limit_names_migrate_only_when_migrate_take
         other => panic!("expected the copy limit refusal, got {:?}", other.err()),
     }
 }
+
+/// A recipe 3 channel whose hash the table keeps is served from the map and
+/// checked in place: it takes no copy, so a limit below the bag's size does
+/// not refuse its walk, and its stray frame is still counted once.
+#[test]
+fn a_kept_hash_channel_is_checked_in_place_and_costs_no_copy() {
+    let stray = frame(0x0BAD_0BAD_0BAD_0BAD, 2);
+    let frames = || vec![frame(POSE, 1), stray.clone(), frame(POSE, 3)];
+    let spec = || Spec {
+        topic: "/pose_fixed",
+        schema: "geometry_msgs/Pose",
+        recipe: 3,
+        hash: POSE,
+        frames: frames(),
+    };
+    let want: Vec<(String, Vec<u8>)> = frames()
+        .into_iter()
+        .map(|f| ("/pose_fixed".to_string(), f))
+        .collect();
+
+    // Three 64-byte frames; a limit of 0 leaves room for no copy at all.
+    let r = BagReader::from_bytes(bag(&[spec()]));
+    r.install_hash_remap(table()).unwrap();
+    r.set_legacy_upgrade_cap_for_test(0);
+    assert_eq!(walked(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 1, "checked once, in place");
+    assert_eq!(walked(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 1, "a second walk checks nothing");
+
+    // Next to a channel the table changes, only the changed one is copied
+    // and counted against the limit: 192 bytes, not 384.
+    let mixed = || {
+        BagReader::from_bytes(bag(&[
+            spec(),
+            pose_stamped_spec(3, POSE_STAMPED_R3, three()),
+        ]))
+    };
+    let r = mixed();
+    r.install_hash_remap(table()).unwrap();
+    r.set_legacy_upgrade_cap_for_test(192);
+    let got = walked(&r);
+    assert_eq!(got.len(), 6);
+    assert_eq!(r.hash_remap_miss_count(), 1);
+    let r = mixed();
+    r.install_hash_remap(table()).unwrap();
+    r.set_legacy_upgrade_cap_for_test(191);
+    match r.user_frames() {
+        Err(BagError::LegacyUpgrade { reason }) => {
+            assert!(reason.contains("192 bytes"), "{reason}");
+            assert!(reason.contains("without `--resim`"), "{reason}");
+        }
+        other => panic!("expected the copy limit refusal, got {:?}", other.err()),
+    }
+    assert_eq!(
+        r.hash_remap_miss_count(),
+        0,
+        "a refused build checks nothing, so a retry counts nothing twice"
+    );
+}
+
+/// A version 1 (32-byte header) channel whose hash the table keeps is checked
+/// during its header upgrade.
+#[test]
+fn a_32_byte_header_kept_hash_channel_is_still_checked_during_its_upgrade() {
+    let cur = BagReader::from_bytes(downgrade_bag_to_v1(&restamp_bag_with_earlier_hash(
+        &current_bag_of_pose_frames(),
+        &BTreeMap::from([("/pose".to_string(), POSE_STAMPED_R3)]),
+    )));
+    let mut t = HashRemap::new();
+    t.insert(POSE_STAMPED_R3, POSE_STAMPED_R3);
+    cur.install_hash_remap(t).unwrap();
+    let got = walked(&cur);
+    assert_eq!(got.len(), 3);
+    for (_, f) in &got {
+        assert_eq!(f[..8], POSE_STAMPED_R3.to_le_bytes(), "the hash is kept");
+        assert_eq!(f.len(), 64, "and the header is the current 40 bytes");
+    }
+    assert_eq!(cur.hash_remap_miss_count(), 0);
+}

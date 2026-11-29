@@ -558,7 +558,8 @@ The recording is not changed.
   since the recording, with its definition in the recording, refuses the
   frames, which is the check working.
 - **What is rewritten.** The first 8 bytes of each frame, the hash, on a copy
-  reserved before the first frame. A type that kept its hash plays as it is.
+  reserved before the first frame. A type that kept its hash plays as it is,
+  takes no part of that copy and is checked in place.
   A frame that does not carry its channel's recorded hash is not published
   and is counted as rejected in the summary.
 - **What is refused.** A recorded hash that no definition reproduces, or that
