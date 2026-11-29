@@ -378,7 +378,7 @@ def read_metadata(source):
 # LIVE_ORACLE_MEASURED is False while a measurement is outstanding, and the live
 # arm then reports a miss rather than passing on numbers nobody measured.
 LIVE_ORACLE_MEASURED = True
-LIVE_MEMBER_COUNT = 93
+LIVE_MEMBER_COUNT = 94
 LIVE_ORACLE = {
     'cerulion_bag': (75, 10),
     'cerulion_cli': (1, 1),

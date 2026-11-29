@@ -5296,6 +5296,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_ops_proto (selected: $SELECTED)"
+      - name: cerulion_rcp tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp')
+        run: cargo test --timings -p cerulion_rcp
+      - name: selection marker, cerulion_rcp
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: cargo test --timings -p cerulion_rcpd
