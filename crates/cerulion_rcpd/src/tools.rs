@@ -26,12 +26,14 @@
 //! The latch is persisted as a file beside the receipt log
 //! (`<receipts>.estop`). A daemon that starts and finds the file starts with
 //! the latch closed (so does a file whose presence cannot be read). Under
-//! `limits.estop_clear: agent` (the default) `estop_clear` writes an `intent`
-//! receipt, deletes the file, opens the latch and journals its own
-//! latch-gated frame; deleting the file and restarting the daemon also clears
-//! it. Under `operator` `estop_clear` is not listed, a call to it is receipted
-//! as `denied`, and deleting the file and restarting the daemon is the only
-//! way to clear it.
+//! [`Rcp::V1`] with `limits.estop_clear: agent` (the default) `estop_clear`
+//! writes an `intent` receipt, deletes the file, opens the latch and journals
+//! its own latch-gated frame; deleting the file and restarting the daemon also
+//! clears it. Under [`Rcp::V1`] `operator`, `estop_clear` is not listed, a
+//! call to it is receipted as `denied`, and deleting the file and restarting
+//! the daemon is the only way to clear it. Under [`Rcp::V2`],
+//! [`ensure_latch_file`] creates the file at start and `estop_clear` opens
+//! only the in-memory latch without deleting the file.
 //!
 //! `estop` closes the latch first, then takes `latch_io`, closes it again,
 //! writes the file and its `intent` receipt, and queues its frame.
@@ -45,16 +47,21 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerud::receipt::{args_digest, Receipt, ReceiptLog, ReceiptOutcome};
 use cerud::CerudError;
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool, ToolAnnotations};
 use serde_json::{json, Value};
 
+use crate::body::DESCRIBE_ROBOT;
+use crate::camera::CameraFeed;
 use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
-use crate::RcpdError;
+use crate::{BodyView, Rcp, RcpdError};
+
+pub(crate) mod arm;
+pub(crate) mod look;
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -91,6 +98,36 @@ pub fn latch_path(receipts: &Path) -> PathBuf {
     let mut name = receipts.as_os_str().to_owned();
     name.push(".estop");
     PathBuf::from(name)
+}
+
+/// Ensure `<receipts>.estop` exists on disk, creating and syncing it when
+/// absent. An existing file is left untouched.
+///
+/// Called under [`Rcp::V2`] after [`ReceiptLock::acquire`] and before
+/// [`ToolHost::open`] so every RCP 2 start (and any later RCP 1 start on the
+/// same workspace) starts latched.
+///
+/// # Errors
+///
+/// [`RcpdError::Receipts`] when the file cannot be checked, created or synced.
+pub fn ensure_latch_file(receipts: &Path) -> Result<(), RcpdError> {
+    let latch_file = latch_path(receipts);
+    let fail = |op: &str, e: std::io::Error| RcpdError::Receipts {
+        path: receipts.to_path_buf(),
+        reason: format!("cannot {op} latch file {}: {e}", latch_file.display()),
+    };
+    if latch_file.try_exists().map_err(|e| fail("check", e))? {
+        return Ok(());
+    }
+    use std::io::Write;
+    let mut file = File::options()
+        .create_new(true)
+        .write(true)
+        .open(&latch_file)
+        .map_err(|e| fail("create", e))?;
+    file.write_all(b"rcp 2 start\n")
+        .and_then(|()| file.sync_all())
+        .map_err(|e| fail("sync", e))
 }
 
 fn lock_path(receipts: &Path) -> PathBuf {
@@ -302,11 +339,17 @@ pub struct ToolHost {
     call_lock: tokio::sync::Mutex<()>,
     /// Who clears the latch.
     estop_clear: EstopClear,
+    /// Which RCP version this host serves.
+    rcp: Rcp,
+    body: Option<Arc<BodyView>>,
+    camera_feed: CameraFeed,
     /// Held while the latch and its file change together.
     latch_io: Mutex<()>,
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
+    driver_stops_queued: AtomicU64,
+    stop_generation: AtomicU64,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -328,6 +371,21 @@ impl std::fmt::Debug for ToolHost {
 
 fn receipt_json(receipt: &Receipt) -> Value {
     json!({ "seq": receipt.seq, "hash": receipt.entry_hash, "prev": receipt.prev_hash })
+}
+
+fn with_receipt(mut result: CallToolResult, receipt: Option<&Receipt>) -> CallToolResult {
+    result.meta = Some(MetaObject(JsonObject::from_iter([(
+        "receipt".into(),
+        json!(receipt.map(receipt_json)),
+    )])));
+    result
+}
+
+fn receipted_read(value: Value, receipt: Option<&Receipt>) -> CallToolResult {
+    with_receipt(
+        CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+        receipt,
+    )
 }
 
 fn refusal(code: &str, message: &str, receipt: Option<&Receipt>, extra: Value) -> CallToolResult {
@@ -354,6 +412,7 @@ fn journal_class(error: &JournalError) -> &'static str {
         JournalError::Timeout { .. } => "timeout",
         JournalError::Publish { .. } => "publish_failed",
         JournalError::Estopped => "estopped",
+        JournalError::SourceStale => "source_stale",
         JournalError::Stopped => "journal_stopped",
     }
 }
@@ -448,8 +507,13 @@ impl ToolHost {
             receipts: ReceiptSink(Arc::new(Mutex::new(log))),
             call_lock: tokio::sync::Mutex::new(()),
             estop_clear: EstopClear::Agent,
+            rcp: Rcp::V1,
+            body: None,
+            camera_feed: CameraFeed::default(),
             latch_io: Mutex::new(()),
             engages: AtomicU64::new(0),
+            driver_stops_queued: AtomicU64::new(0),
+            stop_generation: AtomicU64::new(0),
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
@@ -461,6 +525,45 @@ impl ToolHost {
     #[must_use]
     pub fn with_estop_clear(mut self, estop_clear: EstopClear) -> Self {
         self.estop_clear = estop_clear;
+        self
+    }
+
+    /// Set which RCP version this host serves. A host built without this call
+    /// serves [`Rcp::V1`]. Under [`Rcp::V2`] the in-memory latch starts closed.
+    #[must_use]
+    pub fn with_rcp(mut self, rcp: Rcp) -> Self {
+        self.rcp = rcp;
+        if rcp.is_v2() {
+            self.latch.store(true, Ordering::SeqCst);
+        }
+        self
+    }
+
+    /// Which RCP version this host serves.
+    pub fn rcp(&self) -> Rcp {
+        self.rcp
+    }
+
+    /// Attach the Body loaded from the manifest.
+    #[must_use]
+    pub fn with_body(mut self, body: Option<Arc<BodyView>>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// The shared Body, exposed only under RCP 2.
+    pub fn body(&self) -> Option<&BodyView> {
+        self.body.as_deref().filter(|_| self.rcp.is_v2())
+    }
+
+    fn arm_body(&self) -> Option<&BodyView> {
+        self.body().filter(|body| body.is_arm())
+    }
+
+    /// Attach the read handle for the configured camera store.
+    #[must_use]
+    pub fn with_camera_feed(mut self, feed: CameraFeed) -> Self {
+        self.camera_feed = feed;
         self
     }
 
@@ -492,7 +595,7 @@ impl ToolHost {
     }
 
     /// `tools/list`: the manifest's tools, then `estop`, then `estop_clear`
-    /// under `limits.estop_clear: agent`.
+    /// under `limits.estop_clear: agent`, then `describe_robot` if a Body is served.
     pub fn list(&self) -> Vec<Tool> {
         let mut out: Vec<Tool> = self.tools.iter().map(manifest_tool).collect();
         let estop = estop_schema().as_object().cloned().unwrap_or_default();
@@ -526,7 +629,68 @@ impl ToolHost {
                 .annotate(builtin_annotations().destructive(true)),
             );
         }
+        if self.body().is_some() {
+            let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+            out.push(
+                Tool::new(
+                    DESCRIBE_ROBOT,
+                    "Read the declared Robot card and URDF as a Body document.",
+                    Arc::new(schema.as_object().cloned().unwrap_or_default()),
+                )
+                .annotate(safety_annotations(SafetyClass::Read).idempotent(true)),
+            );
+        }
+        if let Some(body) = self.arm_body() {
+            out.extend(arm::catalog(body));
+            out.push(look::tool());
+        }
         out
+    }
+
+    /// `tools/call` from MCP. An arm command or a driver e-stop runs on its own
+    /// task, so `client_cancelled` and a dropped request cancel only what has
+    /// not been dispatched yet.
+    pub(crate) async fn call_mcp(
+        self: &Arc<Self>,
+        name: String,
+        args: Option<JsonObject>,
+        client_cancelled: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> CallToolResult {
+        let urgent_stop = name == ESTOP_TOOL && self.rcp.is_v2() && self.journal.has_driver();
+        let arm_motion =
+            matches!(name.as_str(), arm::MOVE | arm::HOLD) && self.arm_body().is_some();
+        if !urgent_stop && !arm_motion {
+            return self.call(&name, args).await;
+        }
+        if urgent_stop {
+            self.begin_estop();
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = arm::CancelOnDrop::watch(cancelled.clone(), client_cancelled);
+        let host = self.clone();
+        let caller = crate::caller::remote();
+        let worker = async move {
+            let call = async {
+                if urgent_stop {
+                    host.estop_after_engage(&args.unwrap_or_default()).await
+                } else {
+                    host.arm_call(
+                        host.arm_body().expect("arm Body"),
+                        &name,
+                        args.unwrap_or_default(),
+                        Some(cancelled),
+                    )
+                    .await
+                }
+            };
+            match caller {
+                Some(caller) => crate::caller::scope(caller, call).await,
+                None => call.await,
+            }
+        };
+        tokio::spawn(worker).await.unwrap_or_else(|error| {
+            refusal("journal_stopped", &error.to_string(), None, Value::Null)
+        })
     }
 
     /// `tools/call`.
@@ -538,8 +702,31 @@ impl ToolHost {
         if name == ESTOP_CLEAR_TOOL {
             return self.estop_clear(&args).await;
         }
+        if name == look::LOOK && self.arm_body().is_some() {
+            return self.look(args);
+        }
+        if let Some(body) = self
+            .arm_body()
+            .filter(|_| matches!(name, arm::MOVE | arm::HOLD | arm::STATE))
+        {
+            return self.arm_call(body, name, args, None).await;
+        }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);
+        if let (DESCRIBE_ROBOT, Some(body)) = (name, self.body()) {
+            if !args.is_empty() {
+                let receipt =
+                    self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
+                return refusal(
+                    "invalid_args",
+                    "describe_robot takes no arguments",
+                    receipt.as_ref(),
+                    Value::Null,
+                );
+            }
+            let receipt = self.record(name, &digest, ReceiptOutcome::Ok);
+            return receipted_read(body.body_json(), receipt.as_ref());
+        }
         let Some(spec) = self.tools.iter().find(|t| t.name == name) else {
             let verb = if valid_tool_name(name) {
                 name
@@ -549,11 +736,12 @@ impl ToolHost {
             let receipt = self.record(verb, &digest, ReceiptOutcome::Denied);
             return refusal(
                 "not_in_manifest",
-                match self.estop_clear {
-                    EstopClear::Agent => {
+                match (self.body().is_some(), self.estop_clear) {
+                    (true, _) => "no such tool: see tools/list for available tools",
+                    (false, EstopClear::Agent) => {
                         "no such tool: only the manifest's tools, estop and estop_clear exist"
                     }
-                    EstopClear::Operator => {
+                    (false, EstopClear::Operator) => {
                         "no such tool: only the manifest's tools and estop exist"
                     }
                 },
@@ -562,6 +750,15 @@ impl ToolHost {
             );
         };
         let class = json!({ "safety_class": spec.safety_class.as_str() });
+        if self.body().is_some() && spec.safety_class.is_mutating() {
+            let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+            return refusal(
+                "limits_missing",
+                "the manifest tool has no binding to the Body limits",
+                receipt.as_ref(),
+                class,
+            );
+        }
         if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
             let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
             return refusal("invalid_args", &reason, receipt.as_ref(), class);
@@ -599,14 +796,18 @@ impl ToolHost {
         let mutating = spec.safety_class.is_mutating();
         if mutating && self.estopped() {
             let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
-            let message = match self.estop_clear {
-                EstopClear::Agent => {
+            let message = match (self.rcp, self.estop_clear) {
+                (Rcp::V1, EstopClear::Agent) => {
                     "the e-stop is engaged; call estop_clear, or delete the latch file and \
                      restart cerulion-rcpd"
                 }
-                EstopClear::Operator => {
+                (Rcp::V1, EstopClear::Operator) => {
                     "the e-stop is engaged; an operator must delete the latch file and restart \
                      cerulion-rcpd"
+                }
+                (Rcp::V2, EstopClear::Agent) => "the e-stop is engaged; call estop_clear",
+                (Rcp::V2, EstopClear::Operator) => {
+                    "the e-stop is engaged; an operator must clear the e-stop"
                 }
             };
             return refusal("estopped", message, receipt.as_ref(), class);
@@ -662,16 +863,38 @@ impl ToolHost {
         }
     }
 
-    async fn estop(&self, args: &JsonObject) -> CallToolResult {
+    fn begin_estop(&self) {
         // Count the engage, then close the latch, before anything that can
         // fail or wait.
         self.engages.fetch_add(1, Ordering::SeqCst);
         self.latch.store(true, Ordering::SeqCst);
+    }
+
+    async fn estop(&self, args: &JsonObject) -> CallToolResult {
+        self.begin_estop();
+        self.estop_after_engage(args).await
+    }
+
+    async fn estop_after_engage(&self, args: &JsonObject) -> CallToolResult {
         let reason = reason_arg(args);
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_estop(reason).await;
+        }
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::Estop {
+                    reason: reason.clone(),
+                    stop_generation: Some(self.engages.load(Ordering::SeqCst)),
+                },
+            )
+            .expect("an e-stop reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_TOOL, &clean)
+        };
         // `engage_latch` returns with the frame queued and `latch_io`
         // released; its failed writes are logged after that.
         let (intent, answer) = self
@@ -746,9 +969,10 @@ impl ToolHost {
     /// The locked half of `estop_clear`: inside `latch_io`, refuse when an
     /// `estop` was called since `seen` was read from `engages` (receipted
     /// `error:estop_overtaken`, nothing changed); otherwise write the `intent`
-    /// receipt, delete the file and open the latch. Writes no error line
-    /// itself: why a receipt was not written is returned in the [`Opened`],
-    /// with the intent and whether the latch was closed, or the refusal.
+    /// receipt, delete the file (under [`Rcp::V1`] only) and open the latch.
+    /// Writes no error line itself: why a receipt was not written is returned
+    /// in the [`Opened`], with the intent and whether the latch was closed, or
+    /// the refusal.
     fn open_latch(&self, digest: &str, seen: u64) -> Opened {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();
@@ -780,7 +1004,14 @@ impl ToolHost {
                 });
             }
         };
-        match std::fs::remove_file(&self.latch_file) {
+        // Under RCP 2, `<receipts>.estop` stays on disk so every restart and
+        // any later RCP 1 launch starts latched; `estop_clear` opens only memory.
+        let remove = if self.rcp.is_v2() {
+            Ok(())
+        } else {
+            std::fs::remove_file(&self.latch_file)
+        };
+        match remove {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -812,10 +1043,16 @@ impl ToolHost {
         let digest = args_digest(&Value::Object(args.clone()));
         if self.estop_clear == EstopClear::Operator {
             let receipt = self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Denied);
+            let message = match self.rcp {
+                Rcp::V1 => {
+                    "limits.estop_clear is operator: an operator clears the e-stop by deleting \
+                     the latch file and restarting cerulion-rcpd"
+                }
+                Rcp::V2 => "limits.estop_clear is operator: an agent cannot clear the e-stop",
+            };
             return refusal(
                 "estop_clear_disabled",
-                "limits.estop_clear is operator: an operator clears the e-stop by deleting the \
-                 latch file and restarting cerulion-rcpd",
+                message,
                 receipt.as_ref(),
                 Value::Null,
             );
@@ -829,6 +1066,9 @@ impl ToolHost {
             return refusal("invalid_args", &reason, receipt.as_ref(), Value::Null);
         }
         let reason = reason_arg(args);
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_clear(reason, digest).await;
+        }
         let clean = json!({ "reason": reason });
         // Read before waiting behind a call in flight: an estop engaged while
         // this clear waits is not cleared by it.
@@ -856,7 +1096,18 @@ impl ToolHost {
         }
         tracing::warn!(reason = %reason, "e-stop cleared");
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::EstopClear {
+                    reason,
+                    stop_generation: seen,
+                },
+            )
+            .expect("a clear reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean)
+        };
         let answer = self.journal_clear(call_id, frame).await;
         let (result, graph_error) = match answer {
             Ok(result) => {
@@ -1113,5 +1364,46 @@ mod tests {
             host.journal_clear(1, frame).await,
             Err(JournalError::Estopped)
         );
+    }
+
+    #[test]
+    fn ensure_latch_file_creates_preserves_and_refuses_bad_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path().join("log.jsonl");
+        let latch = latch_path(&r);
+        super::ensure_latch_file(&r).expect("create absent");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "rcp 2 start\n");
+        std::fs::write(&latch, "operator stop\n").unwrap();
+        super::ensure_latch_file(&r).expect("preserve existing");
+        assert_eq!(std::fs::read_to_string(&latch).unwrap(), "operator stop\n");
+
+        let missing = dir.path().join("missing/log.jsonl");
+        assert!(matches!(
+            super::ensure_latch_file(&missing),
+            Err(crate::RcpdError::Receipts { .. })
+        ));
+        assert!(!latch_path(&missing).exists());
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.jsonl");
+            std::os::unix::fs::symlink(dir.path().join("missing/t"), latch_path(&sym)).unwrap();
+            assert!(matches!(
+                super::ensure_latch_file(&sym),
+                Err(crate::RcpdError::Receipts { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn rcp2_open_latch_opens_memory_without_deleting_the_latch_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = dir.path().join("log.jsonl");
+        super::ensure_latch_file(&r).unwrap();
+        let h = host("rcp2_keep", &r).0.with_rcp(crate::Rcp::V2);
+        assert!(h.rcp() == crate::Rcp::V2 && h.estopped());
+        let seen = h.engages.load(Ordering::SeqCst);
+        let (_, was) = h.open_latch("d", seen).result.expect("clear");
+        assert!(was && !h.estopped() && latch_path(&r).exists());
     }
 }

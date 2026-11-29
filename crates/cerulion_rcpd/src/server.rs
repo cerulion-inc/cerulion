@@ -12,21 +12,23 @@
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ResourceUpdatedNotification, ResourceUpdatedNotificationParam,
-    ServerCapabilities, ServerConfig, ServerNotification, SubscribeRequestParams,
-    SubscriptionFilter, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, ExperimentalCapabilities, Implementation, JsonObject,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents,
+    ResourceUpdatedNotification, ResourceUpdatedNotificationParam, ServerCapabilities,
+    ServerConfig, ServerNotification, SubscribeRequestParams, SubscriptionFilter,
+    UnsubscribeRequestParams,
 };
 use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
+use crate::body::BODY_URI;
 use crate::caller::CALLER_HEADER;
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::tools::ToolHost;
-use crate::{GRAPH_URI, SERVER_NAME, STATE_URI_PREFIX};
+use crate::{Rcp, GRAPH_URI, RCP_CAPABILITY_KEY, SERVER_NAME, STATE_URI_PREFIX};
 
 const GRAPH_MIME: &str = "application/json";
 
@@ -50,7 +52,8 @@ impl RcpServer {
         }
     }
 
-    /// A handler that also serves `tools` and the `state` resources.
+    /// A handler that also serves `tools` and the `state` resources, reporting
+    /// `tools`'s configured RCP version in `initialize`.
     pub fn with_tools(feed: GraphFeed, tools: Arc<ToolHost>, state: Vec<StateResource>) -> Self {
         Self {
             feed,
@@ -135,14 +138,24 @@ fn unknown_resource(uri: &str) -> ErrorData {
 
 impl ServerHandler for RcpServer {
     fn get_info(&self) -> ServerConfig {
+        let rcp = self.tools.as_deref().map_or(Rcp::V1, ToolHost::rcp);
+        let mut rcp_cap = JsonObject::new();
+        rcp_cap.insert(
+            String::from("number"),
+            serde_json::Value::from(rcp.number()),
+        );
+        let mut experimental = ExperimentalCapabilities::new();
+        experimental.insert(String::from(RCP_CAPABILITY_KEY), rcp_cap);
         let capabilities = if self.tools.is_some() {
             ServerCapabilities::builder()
+                .enable_experimental_with(experimental)
                 .enable_resources()
                 .enable_resources_subscribe()
                 .enable_tools()
                 .build()
         } else {
             ServerCapabilities::builder()
+                .enable_experimental_with(experimental)
                 .enable_resources()
                 .enable_resources_subscribe()
                 .build()
@@ -158,6 +171,9 @@ impl ServerHandler for RcpServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         let remote = remote_caller(&context)?.is_some();
         let mut resources = vec![graph_resource()];
+        if self.tools.as_deref().and_then(ToolHost::body).is_some() {
+            resources.push(Resource::new(BODY_URI, "robot body").with_mime_type(GRAPH_MIME));
+        }
         resources.extend(
             self.state
                 .iter()
@@ -195,7 +211,11 @@ impl ServerHandler for RcpServer {
         let Some(host) = self.tools.as_ref() else {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
-        let call = host.call(&request.name, request.arguments);
+        let call = host.call_mcp(
+            request.name.into_owned(),
+            request.arguments,
+            context.ct.clone().cancelled_owned(),
+        );
         match remote_caller(&context)? {
             Some(caller) => Ok(crate::caller::scope(caller, call).await.into()),
             None => Ok(call.await.into()),
@@ -208,6 +228,19 @@ impl ServerHandler for RcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let remote = remote_caller(&context)?.is_some();
+        if request.uri == BODY_URI {
+            let body = self
+                .tools
+                .as_deref()
+                .and_then(ToolHost::body)
+                .ok_or_else(|| unknown_resource(BODY_URI))?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                body.body_json().to_string(),
+                BODY_URI,
+            )
+            .with_mime_type(GRAPH_MIME)])
+            .into());
+        }
         if let Some(name) = request.uri.strip_prefix(STATE_URI_PREFIX) {
             let known = self.state.iter().any(|entry| entry.name == name);
             let host = self.tools.as_ref().filter(|_| known);
@@ -383,6 +416,50 @@ mod tests {
             let mut h = hyper::HeaderMap::new();
             h.insert(CALLER_HEADER, HeaderValue::from_str(bad).unwrap());
             assert!(caller_from_headers(&h).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn get_info_reports_the_rcp_number_in_experimental_capabilities() {
+        let num = |s: &RcpServer| -> Option<u64> {
+            let exp = s.get_info().capabilities.experimental?;
+            exp.get(RCP_CAPABILITY_KEY)?.get("number")?.as_u64()
+        };
+        let tag = format!("rcpd_server_info_{}", std::process::id());
+        let cfg = cerulion_core::TransportConfig {
+            node_name: tag.clone(),
+            ..Default::default()
+        };
+        let shm = cerulion_core::testing::iceoryx_test_config();
+        let mgr = cerulion_core::TransportManager::init_for_test(cfg, shm).expect("transport");
+        let id = crate::manifest::RobotIdentity {
+            robot: "unit".into(),
+            nodes: vec![],
+        };
+        let source = crate::observer::GraphSource::new(mgr.clone(), id);
+        assert_eq!(num(&RcpServer::new(source.feed())), Some(1));
+        for (rcp, expected) in [(Rcp::V1, 1u64), (Rcp::V2, 2u64)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let receipts = dir.path().join("log.jsonl");
+            let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let lock = crate::tools::ReceiptLock::acquire(&receipts).expect("lock");
+            let jcfg = crate::manifest::JournalConfig {
+                calls_topic: format!("/{tag}_{expected}/calls"),
+                results_topic: format!("/{tag}_{expected}/results"),
+            };
+            let j = crate::journal::Journal::spawn(mgr.clone(), jcfg, vec![], latch.clone())
+                .expect("journal");
+            let host = ToolHost::open(vec![], j, latch, &receipts, lock)
+                .unwrap()
+                .with_rcp(rcp);
+            assert_eq!(
+                num(&RcpServer::with_tools(
+                    source.feed(),
+                    Arc::new(host),
+                    vec![]
+                )),
+                Some(expected)
+            );
         }
     }
 }

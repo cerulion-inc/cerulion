@@ -1678,6 +1678,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_rcp"
+version = "2.1.0"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cerulion_rcpd"
 version = "2.1.0"
 dependencies = [
@@ -1685,6 +1695,7 @@ dependencies = [
  "cerud",
  "cerulion_bag",
  "cerulion_core",
+ "cerulion_rcp",
  "cerulion_rcpd",
  "clap",
  "http-body-util",
@@ -1694,6 +1705,7 @@ dependencies = [
  "native_ros2_messages",
  "rcgen",
  "rmcp",
+ "roxmltree",
  "rustls",
  "rustls-platform-verifier",
  "serde",

@@ -8,16 +8,17 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use cerulion_rcpd::camera::CameraHost;
 use cerulion_rcpd::eye::host::{EyeHost, EyeSettings};
 use cerulion_rcpd::eye::verify::{verify_bag, EyeTopics};
 use cerulion_rcpd::eye::{switch, JEV_KEY_FILE_ENV};
 use cerulion_rcpd::http::{BearerToken, HttpServer};
 use cerulion_rcpd::journal::Journal;
-use cerulion_rcpd::manifest::RcpManifest;
+use cerulion_rcpd::manifest::{EstopClear, RcpManifest};
 use cerulion_rcpd::observer::GraphSource;
 use cerulion_rcpd::server::RcpServer;
-use cerulion_rcpd::tools::{ReceiptLock, ToolHost};
-use cerulion_rcpd::{RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
+use cerulion_rcpd::tools::{ensure_latch_file, ReceiptLock, ToolHost};
+use cerulion_rcpd::{Rcp, RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
 use clap::Parser;
 use rmcp::ServiceExt;
 
@@ -101,13 +102,37 @@ async fn main() -> ExitCode {
     if let Some(bag) = args.verify_bag.as_deref() {
         return verify_eye_bag(bag, args.manifest.as_deref(), args.receipts.as_deref());
     }
-    match run(args).await {
+    let rcp = match Rcp::from_env() {
+        Ok(rcp) => rcp,
+        Err(e) => {
+            refuse_startup(&e);
+            return ExitCode::from(2);
+        }
+    };
+    match run(args, rcp).await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e @ RcpdError::Rcp2OperatorClear) => {
+            refuse_startup(&e);
+            ExitCode::from(2)
+        }
+        Err(e @ RcpdError::Body { .. }) => {
+            refuse_startup(&e);
+            ExitCode::FAILURE
+        }
         Err(e) => {
             tracing::error!(error = %e, "cerulion-rcpd stopped");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Print a startup refusal as one stderr line regardless of `RUST_LOG`.
+#[allow(
+    clippy::print_stderr,
+    reason = "startup refusal printed as one stderr line regardless of RUST_LOG"
+)]
+fn refuse_startup(error: &RcpdError) {
+    eprintln!("{error}");
 }
 
 /// `--verify-receipts`: the chain check, reported on stderr (stdout stays
@@ -342,29 +367,60 @@ fn init_tracing() {
         .init();
 }
 
-async fn run(args: Args) -> Result<(), RcpdError> {
+async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let token = match args.http {
         Some(_) => Some(BearerToken::from_env_value(std::env::var(TOKEN_ENV).ok())?),
         None => None,
     };
     let manifest = args.manifest.unwrap_or_default();
-    let loaded = RcpManifest::load_full(&manifest)?;
+    let loaded = RcpManifest::load_full_for(&manifest, rcp)?;
+    if rcp.is_v2() && loaded.limits.estop_clear == EstopClear::Operator {
+        return Err(RcpdError::Rcp2OperatorClear);
+    }
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
     let eye_settings = eye_settings(&manifest, &loaded, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;
     // The receipt lock first: a second daemon on the same log stops here,
     // before it opens anything on the transport.
     let lock = ReceiptLock::acquire(&receipts)?;
+    tracing::info!(rcp = rcp.number(), "cerulion-rcpd starting");
+    // Under RCP 2, create `<receipts>.estop` before `ToolHost::open` so every
+    // RCP 2 start (and any later RCP 1 start on the same workspace) starts
+    // latched.
+    if rcp.is_v2() {
+        if let Some(reason) = loaded
+            .body
+            .as_ref()
+            .map_or(Some("body_missing"), |body| body.simulation_refusal())
+        {
+            tracing::info!(plan = "real", reason, "RCP plan selected");
+        } else {
+            tracing::info!(plan = "simulation", "RCP plan selected");
+        }
+        ensure_latch_file(&receipts)?;
+    }
     let latch = Arc::new(AtomicBool::new(false));
     let journal = Journal::spawn(
         manager.clone(),
         loaded.journal.clone(),
-        loaded.state.clone(),
+        loaded.journal_state(),
         latch.clone(),
     )?;
+    let cameras = loaded
+        .driver
+        .as_ref()
+        .map(|driver| CameraHost::spawn(manager.clone(), driver.cameras.clone()))
+        .transpose()?;
     let host = Arc::new(
         ToolHost::open(loaded.tools, journal, latch, &receipts, lock)?
-            .with_estop_clear(loaded.limits.estop_clear),
+            .with_estop_clear(loaded.limits.estop_clear)
+            .with_rcp(rcp)
+            .with_body(loaded.body)
+            .with_camera_feed(
+                cameras
+                    .as_ref()
+                    .map_or_else(Default::default, CameraHost::feed),
+            ),
     );
     tracing::info!(
         receipts = %receipts.display(),

@@ -19,6 +19,9 @@
 //! - [`eye`]: Jev, the gate's second eye: asks and answers on the graph, one
 //!   System One request per look, receipts, replay and `--verify-bag`.
 //! - [`caller`]: the remote caller a tool call is receipted and journaled under.
+//! - [`rcp`]: the `CERULION_RCP` version switch read once at launch.
+//! - [`camera`]: newest-frame camera store and MCP image content builder for
+//!   `sensor_msgs/CompressedImage` topics.
 //! - [`server`]: the MCP handler.
 //! - [`http`]: the bearer-token streamable HTTP transport.
 //!
@@ -28,7 +31,9 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod audit;
+mod body;
 pub mod caller;
+pub mod camera;
 pub mod error;
 pub mod eye;
 pub mod graph;
@@ -36,11 +41,14 @@ pub mod http;
 pub mod journal;
 pub mod manifest;
 pub mod observer;
+pub mod rcp;
 pub mod schema;
 pub mod server;
 pub mod tools;
 
+pub use body::BodyView;
 pub use error::RcpdError;
+pub use rcp::{Rcp, RCP_CAPABILITY_KEY, RCP_ENV};
 
 /// The MCP server name reported to clients.
 pub const SERVER_NAME: &str = "cerulion-rcp";

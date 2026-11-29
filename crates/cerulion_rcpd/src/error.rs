@@ -25,6 +25,14 @@ pub enum RcpdError {
         /// The parser's explanation.
         reason: String,
     },
+    /// A Body manifest section or source could not be loaded.
+    #[error("Body {path:?}: {reason}")]
+    Body {
+        /// The manifest or source that failed.
+        path: PathBuf,
+        /// One-line explanation of the failure.
+        reason: String,
+    },
     /// The graph YAML named by the manifest could not be read.
     #[error("cannot read graph {}: {source}", path.display())]
     GraphRead {
@@ -44,6 +52,21 @@ pub enum RcpdError {
     /// `--http` was asked for without a bearer token.
     #[error("the HTTP transport needs a bearer token: set {}", crate::TOKEN_ENV)]
     MissingToken,
+    /// `CERULION_RCP` held a value other than `1` or `2`.
+    #[error(
+        "invalid {} value {value:?}: allowed values are 1, 2 (or unset for 1)",
+        crate::RCP_ENV
+    )]
+    InvalidRcp {
+        /// The value that was set.
+        value: String,
+    },
+    /// `CERULION_RCP=2` was started with `limits.estop_clear: operator`.
+    #[error(
+        "RCP 2 cannot start with limits.estop_clear: operator: operator mode needs the \
+         Operator clear verb, which is not built yet; limits.estop_clear: agent works"
+    )]
+    Rcp2OperatorClear,
     /// The transport manager could not be opened.
     #[error("transport: {0}")]
     Transport(#[from] TransportError),

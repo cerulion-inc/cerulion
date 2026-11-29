@@ -367,6 +367,10 @@ members = [
     # not axum, so its only new crates are rmcp, its small helpers and `h2`
     # (the Jev eye's HTTP/2 client).
     "crates/cerulion_rcpd",
+    # Experimental transport-free RCP driver-facing frame types (command,
+    # outcome and observation JSON codecs). Pure serde + indexmap + thiserror;
+    # adds no new dependencies to the default build.
+    "crates/cerulion_rcp",
 ]
 # default-members: the LEAN build set — every workspace member EXCEPT the
 # heavy-tree crates: the `cerulion_viz/*` crates (the `rerun` SDK, ~39 crates) AND
@@ -422,6 +426,9 @@ default-members = [
     # the default build: its HTTP server and its Jev client run on hyper,
     # already here.
     "crates/cerulion_rcpd",
+    # Experimental transport-free RCP driver frame types (serde + indexmap +
+    # thiserror only).
+    "crates/cerulion_rcp",
     # NOTE: `cerulion_netd` is a `members` entry but is
     # DELIBERATELY NOT in `default-members` — its `wan` feature is default-on, and a
     # default-member netd would unify the iroh tree into the CLI + vizd via

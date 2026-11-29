@@ -1,0 +1,10 @@
+[project]
+name = "rcp-so101-sim"
+version = "0.1.0"
+description = "Python environment of the rcp_so101 MuJoCo World worker"
+requires-python = ">=3.11"
+dependencies = ["mujoco==4.0.1"]
+
+[tool.uv]
+# An environment for the worker script, not a package to install.
+package = false

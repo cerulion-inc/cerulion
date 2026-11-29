@@ -25,12 +25,23 @@
 //!
 //! Unknown keys are refused, so a typo never silently drops a setting.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
-use crate::RcpdError;
+use crate::journal::DRIVER_OBSERVATION;
+use crate::tools::arm::{HOLD, MOVE, STATE};
+use crate::tools::look::LOOK;
+use crate::{BodyView, Rcp, RcpdError};
+
+const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
+const DRIVER_REQUIRES_RCP2: &str = "`driver` requires CERULION_RCP=2";
+const DEFAULT_CARD: &str = "body/robot-card.yaml";
+const DEFAULT_URDF: &str = "body/robot.urdf";
 
 /// The manifest as written.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -57,6 +68,39 @@ pub struct RcpManifest {
     /// Instruments that answer the graph's asks; see [`crate::eye`].
     #[serde(default)]
     pub eyes: EyesConfig,
+    // Retain explicit null so RCP 1 rejects the key before interpreting its value.
+    #[serde(default, deserialize_with = "present_yaml")]
+    body: Option<serde_yaml::Value>,
+    #[serde(default, deserialize_with = "present_yaml")]
+    driver: Option<serde_yaml::Value>,
+}
+
+fn present_yaml<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_yaml::Value>, D::Error> {
+    serde_yaml::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyPaths {
+    card: String,
+    urdf: String,
+}
+
+/// Driver connections configured by an RCP 2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverConfig {
+    /// Where command frames are published.
+    pub command_topic: String,
+    /// Where the driver publishes terminal outcomes.
+    pub outcome_topic: String,
+    /// Where the driver publishes measured observations.
+    pub observation_topic: String,
+    /// Experimental map from camera names to compressed image topics.
+    #[serde(default)]
+    pub cameras: BTreeMap<String, String>,
 }
 
 /// The topic pair a tool call travels on.
@@ -203,6 +247,24 @@ pub struct LoadedManifest {
     pub tools: Vec<ToolSpec>,
     /// The `eyes` section.
     pub eyes: EyesConfig,
+    /// The parsed RCP 2 Body, when its sources are configured or found.
+    pub body: Option<Arc<BodyView>>,
+    /// The configured RCP 2 driver, if present.
+    pub driver: Option<DriverConfig>,
+}
+
+impl LoadedManifest {
+    /// State inputs for the journal, including the driver observation stream.
+    pub fn journal_state(&self) -> Vec<StateResource> {
+        let mut state = self.state.clone();
+        if let Some(driver) = &self.driver {
+            state.push(StateResource {
+                name: DRIVER_OBSERVATION.into(),
+                topic: driver.observation_topic.clone(),
+            });
+        }
+        state
+    }
 }
 
 /// A node the manifest's graph declares.
@@ -223,13 +285,67 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+fn resolve_body(
+    path: &Path,
+    base: &Path,
+    section: Option<serde_yaml::Value>,
+    rcp: Rcp,
+) -> Result<Option<BodyView>, RcpdError> {
+    if !rcp.is_v2() {
+        return if section.is_some() {
+            Err(body_error(path, BODY_REQUIRES_RCP2))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(section) = section {
+        let paths: BodyPaths = serde_yaml::from_value(section)
+            .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
+        if [&paths.card, &paths.urdf]
+            .iter()
+            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
+        {
+            return Err(body_error(
+                path,
+                "`body.card` and `body.urdf` must be relative file paths",
+            ));
+        }
+        return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
+    }
+
+    let exists = |name| {
+        let source = base.join(name);
+        source
+            .try_exists()
+            .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
+    };
+    match (exists(DEFAULT_CARD)?, exists(DEFAULT_URDF)?) {
+        (true, true) => BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF).map(Some),
+        (false, false) => Ok(None),
+        (card_exists, _) => {
+            let missing = if card_exists {
+                DEFAULT_URDF
+            } else {
+                DEFAULT_CARD
+            };
+            Err(body_error(&base.join(missing), "missing default Body file"))
+        }
+    }
+}
+
 impl RcpManifest {
-    /// Parse manifest text.
+    /// Parse manifest text without resolving version-specific sources.
     ///
     /// # Errors
     ///
     /// The parser's message when the text is not a valid manifest.
     pub fn parse(yaml: &str) -> Result<Self, String> {
+        let manifest = Self::parse_yaml(yaml)?;
+        manifest.check_surface()?;
+        Ok(manifest)
+    }
+
+    fn parse_yaml(yaml: &str) -> Result<Self, String> {
         let parsed: Option<Self> = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
         let manifest = parsed.unwrap_or_default();
         if manifest
@@ -239,7 +355,6 @@ impl RcpManifest {
         {
             return Err(String::from("`robot` must not be blank"));
         }
-        manifest.check_surface()?;
         Ok(manifest)
     }
 
@@ -254,26 +369,89 @@ impl RcpManifest {
         Self::load_full(path).map(|loaded| loaded.identity)
     }
 
-    /// [`Self::load`], keeping the journal, state and tool sections.
+    /// [`Self::load`], keeping the journal, state and tool sections, under RCP 1.
     ///
     /// # Errors
     ///
     /// As [`Self::load`].
     pub fn load_full(path: &Path) -> Result<LoadedManifest, RcpdError> {
+        Self::load_full_for(path, Rcp::V1)
+    }
+
+    /// Load the manifest and resolve its declared sources for the selected RCP version.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], or a Body error if the section or a source is invalid.
+    pub fn load_full_for(path: &Path, rcp: Rcp) -> Result<LoadedManifest, RcpdError> {
+        Self::load_with_release_list(path, rcp, release::RELEASE_FIXTURES)
+    }
+
+    pub(crate) fn load_with_release_list(
+        path: &Path,
+        rcp: Rcp,
+        list: &str,
+    ) -> Result<LoadedManifest, RcpdError> {
         let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
             path: path.to_path_buf(),
             source,
         })?;
-        let manifest = Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
+        let mut manifest = Self::parse_yaml(&text).map_err(|reason| RcpdError::ManifestParse {
             path: path.to_path_buf(),
             reason,
         })?;
+        let invalid = |reason: String| RcpdError::ManifestParse {
+            path: path.into(),
+            reason,
+        };
+        let driver = manifest.resolve_driver(&text, rcp).map_err(invalid)?;
+        manifest.check_surface().map_err(invalid)?;
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
+        // Fail closed: without an arm Body no limit check applies to a driver command.
+        if driver.is_some() && !body.as_ref().is_some_and(BodyView::is_arm) {
+            return Err(body_error(path, "`driver` requires an arm Body"));
+        }
+        if body.is_some()
+            && manifest
+                .tools
+                .iter()
+                .any(|tool| tool.name == DESCRIBE_ROBOT)
+        {
+            return Err(body_error(
+                path,
+                "`describe_robot` is built in and cannot be declared with a Body",
+            ));
+        }
+        if body.as_ref().is_some_and(BodyView::is_arm) {
+            if let Some(tool) = manifest
+                .tools
+                .iter()
+                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD | LOOK))
+            {
+                return Err(body_error(
+                    path,
+                    format!(
+                        "`{}` is built in and cannot be declared with an arm Body",
+                        tool.name
+                    ),
+                ));
+            }
+        }
         let journal = manifest.journal.clone();
         let limits = manifest.limits;
         let state = manifest.state.clone();
         let tools = manifest.tools.clone();
         let eyes = manifest.eyes.clone();
-        let identity = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
+        let (identity, graph_text) = manifest.resolve(base)?;
+        if let (Some(body), Some(graph), Some(graph_text)) =
+            (&mut body, &manifest.graph, graph_text)
+        {
+            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes, list);
+        }
+        if let (Some(body), Some(driver)) = (&mut body, &driver) {
+            body.reconcile_cameras(&driver.cameras);
+        }
         Ok(LoadedManifest {
             identity,
             journal,
@@ -281,7 +459,55 @@ impl RcpManifest {
             state,
             tools,
             eyes,
+            body: body.map(Arc::new),
+            driver,
         })
+    }
+
+    fn resolve_driver(&mut self, text: &str, rcp: Rcp) -> Result<Option<DriverConfig>, String> {
+        let Some(raw) = self.driver.take() else {
+            return Ok(None);
+        };
+        if !rcp.is_v2() {
+            return Err(DRIVER_REQUIRES_RCP2.into());
+        }
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(text).map_err(|error| error.to_string())?;
+        if yaml.get("journal").is_some() {
+            return Err("`driver` and `journal` cannot both be set".into());
+        }
+        let driver: DriverConfig =
+            serde_yaml::from_value(raw).map_err(|error| error.to_string())?;
+        let mut seen: BTreeSet<&str> = self.state.iter().map(|s| s.topic.as_str()).collect();
+        if let Some(jev) = &self.eyes.jev {
+            seen.extend([jev.frame_topic.as_str(), &jev.ask_topic, &jev.answer_topic]);
+        }
+        for topic in [
+            &driver.command_topic,
+            &driver.outcome_topic,
+            &driver.observation_topic,
+        ]
+        .into_iter()
+        .chain(driver.cameras.values())
+        {
+            if !topic.starts_with('/') || topic.len() == 1 || !seen.insert(topic) {
+                return Err(format!(
+                    "driver topic {topic:?} must be absolute and used once"
+                ));
+            }
+        }
+        if driver
+            .cameras
+            .keys()
+            .any(|name| !crate::tools::valid_tool_name(name))
+        {
+            return Err("driver camera names must use the same characters as tool names".into());
+        }
+        self.journal = JournalConfig {
+            calls_topic: driver.command_topic.clone(),
+            results_topic: driver.outcome_topic.clone(),
+        };
+        Ok(Some(driver))
     }
 
     /// Refuse a tool or state section the daemon could not serve as written.
@@ -381,15 +607,19 @@ impl RcpManifest {
     }
 
     /// Resolve the graph path against `base_dir` and build the identity.
-    fn resolve(self, base_dir: &Path) -> Result<RobotIdentity, RcpdError> {
-        let Some(graph) = self.graph else {
+    fn resolve(&self, base_dir: &Path) -> Result<(RobotIdentity, Option<String>), RcpdError> {
+        let Some(graph) = &self.graph else {
             let robot = self
                 .robot
+                .clone()
                 .unwrap_or_else(|| cerulion_core::graph::default_prefix(""));
-            return Ok(RobotIdentity {
-                robot,
-                nodes: Vec::new(),
-            });
+            return Ok((
+                RobotIdentity {
+                    robot,
+                    nodes: Vec::new(),
+                },
+                None,
+            ));
         };
         let path = base_dir.join(graph);
         let yaml = std::fs::read_to_string(&path).map_err(|source| RcpdError::GraphRead {
@@ -409,9 +639,12 @@ impl RcpManifest {
                 node_type: node.node_type,
             })
             .collect();
-        Ok(RobotIdentity {
-            robot: self.robot.unwrap_or(config.prefix),
-            nodes,
-        })
+        Ok((
+            RobotIdentity {
+                robot: self.robot.clone().unwrap_or(config.prefix),
+                nodes,
+            },
+            Some(yaml),
+        ))
     }
 }

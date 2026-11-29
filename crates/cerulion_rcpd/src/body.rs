@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! One immutable Body built from the Robot card and URDF.
+
+pub(crate) mod release;
+mod urdf;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::RcpdError;
+
+pub(crate) const BODY_URI: &str = "robot://body";
+pub(crate) const DESCRIBE_ROBOT: &str = "describe_robot";
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+
+/// The parsed Body shared by the resource and tool. Its sources are read once.
+#[derive(Debug, PartialEq)]
+pub struct BodyView {
+    card: RobotCard,
+    joints: Vec<urdf::Joint>,
+    /// Card and URDF disagreements; any one blocks motion.
+    differences: Vec<Value>,
+    /// `driver.cameras` names the card does not list; listed, never blocking.
+    unmapped_cameras: Vec<String>,
+    plan: release::Plan,
+    fingerprint: String,
+    sources: [Source; 2],
+    available_cameras: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RobotCard {
+    schema: String,
+    identity: Identity,
+    embodiment: String,
+    groups: BTreeMap<String, Vec<String>>,
+    sensors: Vec<Sensor>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    make: String,
+    model: String,
+    serial: String,
+    hardware_revision: String,
+    firmware: String,
+}
+
+impl Identity {
+    fn unavailable(&self) -> impl Iterator<Item = &'static str> + '_ {
+        [
+            ("identity.make", &self.make),
+            ("identity.model", &self.model),
+            ("identity.serial", &self.serial),
+            ("identity.hardware_revision", &self.hardware_revision),
+            ("identity.firmware", &self.firmware),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| (value == "unknown").then_some(field))
+    }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sensor {
+    name: String,
+    kind: String,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Source {
+    role: &'static str,
+    path: String,
+    sha256: String,
+}
+
+impl BodyView {
+    pub(crate) fn load(base: &Path, card_path: &str, urdf_path: &str) -> Result<Self, RcpdError> {
+        let card_file = base.join(card_path);
+        let card_bytes = read_source(&card_file)?;
+        // Deserialize mappings before the typed card so repeated group keys fail
+        // instead of overwriting a group's membership.
+        let card: RobotCard = serde_yaml::from_slice(&card_bytes)
+            .and_then(serde_yaml::from_value)
+            .map_err(|err| body_error(&card_file, err.to_string()))?;
+        if card.schema != "rcp.card/1" {
+            return Err(body_error(
+                &card_file,
+                format!("expected rcp.card/1, got {:?}", card.schema),
+            ));
+        }
+        let urdf_file = base.join(urdf_path);
+        let urdf_bytes = read_source(&urdf_file)?;
+        let (mut joints, fixed) = urdf::parse(&urdf_file, &urdf_bytes)?;
+        let differences = reconcile(&card.groups, &mut joints, &fixed);
+        let records = [
+            ("robot_card", card_path, card_bytes.as_slice()),
+            ("urdf", urdf_path, urdf_bytes.as_slice()),
+        ];
+        Ok(Self {
+            card,
+            joints,
+            differences,
+            unmapped_cameras: Vec::new(),
+            plan: release::Plan::Real("graph_missing"),
+            fingerprint: fingerprint(&records),
+            sources: records.map(|(role, path, bytes)| Source {
+                role,
+                path: path.to_owned(),
+                sha256: cerud::hash::sha256_hex(bytes),
+            }),
+            available_cameras: BTreeSet::new(),
+        })
+    }
+
+    /// Whether the Body and workspace match a release-listed simulation.
+    pub fn is_release_simulation(&self) -> bool {
+        self.plan == release::Plan::Simulation
+    }
+
+    /// Why the workspace was not recognized as a release-listed simulation.
+    pub fn simulation_refusal(&self) -> Option<&'static str> {
+        match self.plan {
+            release::Plan::Real(reason) => Some(reason),
+            release::Plan::Simulation => None,
+        }
+    }
+
+    pub(crate) fn is_arm(&self) -> bool {
+        self.card.embodiment == "arm"
+    }
+
+    pub(crate) fn reconcile_cameras(&mut self, cameras: &BTreeMap<String, String>) {
+        for name in cameras.keys() {
+            if self
+                .card
+                .sensors
+                .iter()
+                .any(|sensor| sensor.kind == "camera" && sensor.name == *name)
+            {
+                self.available_cameras.insert(name.clone());
+            } else {
+                self.unmapped_cameras.push(name.clone());
+            }
+        }
+    }
+
+    pub(crate) fn judge(
+        &self,
+        targets: &cerulion_rcp::IndexMap<String, cerulion_rcp::JointTarget>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let joints = targets
+            .iter()
+            .map(|(name, target)| {
+                self.joints
+                    .iter()
+                    .find(|joint| &joint.name == name)
+                    .map(|joint| (joint, target))
+                    .ok_or(("unknown_joint", "a target is not an actuated Body joint"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !self.differences.is_empty() {
+            return Err(("body_mismatch", "the Robot card and URDF disagree"));
+        }
+        if !self.is_release_simulation() {
+            return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
+        }
+        let complete = joints
+            .into_iter()
+            .map(|(joint, target)| {
+                joint.actuation().map(|limits| (limits, target)).ok_or((
+                    "limits_missing",
+                    "an actuated joint is missing a URDF limit",
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if complete.into_iter().any(|(limits, target)| {
+            limits
+                .position
+                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&target.position))
+                || !(target.speed > 0.0 && target.speed <= limits.speed)
+        }) {
+            return Err((
+                "out_of_limits",
+                "a position or speed lies outside the URDF limits",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn target_schema(&self) -> BTreeMap<&str, Value> {
+        self.joints
+            .iter()
+            .map(|joint| {
+                let mut position = json!({"type":"number"});
+                let mut speed = json!({"type":"number","exclusiveMinimum":0});
+                if let Some(limits) = joint.actuation() {
+                    if let Some((lo, hi)) = limits.position {
+                        position["minimum"] = json!(lo);
+                        position["maximum"] = json!(hi);
+                    }
+                    speed["maximum"] = json!(limits.speed);
+                }
+                (
+                    joint.name.as_str(),
+                    json!({"type":"object","additionalProperties":false,
+                "required":["position","speed"],"properties":{"position":position,"speed":speed}}),
+                )
+            })
+            .collect()
+    }
+
+    /// Confirm a hand-written Body fixture to exercise motion admission over MCP.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn confirm_for_test(&mut self) {
+        self.plan = release::Plan::Simulation;
+    }
+
+    /// The `rcp.body/1` document sent by both MCP reads.
+    pub fn body_json(&self) -> Value {
+        let missing: Vec<_> = self
+            .joints
+            .iter()
+            .filter_map(|joint| {
+                let fields = joint.missing_fields();
+                (!fields.is_empty()).then(|| json!({ "joint": joint.name, "fields": fields }))
+            })
+            .collect();
+        let sensors: Vec<_> = self
+            .card
+            .sensors
+            .iter()
+            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind,
+                "available": sensor.kind == "camera" && self.available_cameras.contains(&sensor.name) }))
+            .collect();
+        json!({
+            "schema": "rcp.body/1",
+            "identity": self.card.identity,
+            "embodiment": self.card.embodiment,
+            "signature": "absent",
+            "confirmation": { "status": self.plan.confirmation(), "fingerprint": self.fingerprint },
+            "joints": self.joints.iter().map(urdf::Joint::json).collect::<Vec<_>>(),
+            "limits": { "complete": missing.is_empty(), "missing": missing },
+            "sensors": sensors,
+            "sources": self.sources,
+            "differences": self.differences.iter().cloned().chain(self.unmapped_cameras.iter()
+                .map(|camera| json!({"kind":"camera_not_in_card","camera":camera})))
+                .collect::<Vec<_>>(),
+            "unavailable": self.card.identity.unavailable().collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn reconcile(
+    groups: &BTreeMap<String, Vec<String>>,
+    joints: &mut [urdf::Joint],
+    fixed: &BTreeSet<String>,
+) -> Vec<Value> {
+    let names: BTreeSet<_> = joints.iter().map(|joint| joint.name.as_str()).collect();
+    let mut memberships = BTreeMap::<&str, Vec<&str>>::new();
+    let mut differences = Vec::new();
+    for (group, entries) in groups {
+        for name in entries {
+            if names.contains(name.as_str()) {
+                memberships.entry(name).or_default().push(group);
+            } else {
+                let kind = if fixed.contains(name) {
+                    "fixed_joint_in_card"
+                } else {
+                    "card_joint_not_in_urdf"
+                };
+                differences.push(json!({ "kind": kind, "joint": name, "group": group }));
+            }
+        }
+    }
+    for joint in joints {
+        match memberships.remove(joint.name.as_str()).as_deref() {
+            Some([group]) => joint.group = Some((*group).into()),
+            None => {
+                differences.push(json!({ "kind": "urdf_joint_not_in_card", "joint": joint.name }))
+            }
+            Some(groups) => differences.push(json!({
+                "kind": "multiple_group_memberships", "joint": joint.name, "groups": groups,
+            })),
+        }
+    }
+    differences
+}
+
+fn read_source(path: &Path) -> Result<Vec<u8>, RcpdError> {
+    let io_error = |e| body_error(path, format!("cannot read: {e}"));
+    let meta = std::fs::metadata(path).map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(body_error(path, "expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(io_error)?
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(body_error(path, "source exceeds 1 MiB"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn body_error(path: &Path, reason: impl AsRef<str>) -> RcpdError {
+    RcpdError::Body {
+        path: path.to_path_buf(),
+        reason: reason.as_ref().replace(['\r', '\n'], " "),
+    }
+}
+
+// Domain, big-endian u32 version and count, then role-sorted records of
+// role, declared path and bytes, each with its big-endian u64 byte length.
+fn fingerprint(records: &[(&str, &str, &[u8])]) -> String {
+    let mut preimage = b"cerulion.rcp.body\0".to_vec();
+    preimage.extend(1u32.to_be_bytes());
+    preimage.extend((records.len() as u32).to_be_bytes());
+    for (role, path, bytes) in records {
+        for field in [role.as_bytes(), path.as_bytes(), *bytes] {
+            preimage.extend((field.len() as u64).to_be_bytes());
+            preimage.extend(field);
+        }
+    }
+    cerud::hash::sha256_hex(&preimage)
+}
+
+#[cfg(test)]
+mod tests;

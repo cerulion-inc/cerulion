@@ -96,6 +96,34 @@ request may carry `x-cerulion-caller: <caller>` (1 to 200 characters from
 `[A-Za-z0-9:._@/-]`); a tool call it carries is receipted under that caller
 instead of `rcp-agent`, and a repeated or malformed value fails the call.
 
+## RCP version switch
+
+`CERULION_RCP` selects which protocol behaviour `cerulion-rcpd` serves, read
+once at launch:
+
+- unset or `1` selects RCP 1, the default;
+- `2` selects RCP 2, which is experimental and incomplete;
+- any other value, including the empty string, refuses to start with one
+  stderr line naming the allowed values and the given value, and exits with
+  status 2 before opening the manifest, the transport or the receipt lock.
+
+At launch `cerulion-rcpd` logs the resolved RCP number at `info` level
+(`rcp = 1` or `rcp = 2`) and reports it in the MCP `initialize` result under
+`capabilities.experimental["cerulion.rcp"]` as `{"number": 1}` or
+`{"number": 2}`.
+
+Under RCP 2, `cerulion-rcpd` starts stopped on every start: after taking
+`<receipts>.lock`, it creates `<receipts>.estop` when absent (holding the
+fixed note `rcp 2 start`, not a reason) and leaves an existing file untouched.
+Calling `estop_clear` under `limits.estop_clear: agent` opens only the
+in-memory latch and never deletes `<receipts>.estop`, so every restart and any
+later RCP 1 launch on the same receipt log starts with the e-stop engaged. Deleting `<receipts>.estop`
+clears only RCP 1 and never releases RCP 2. Under RCP 2,
+`limits.estop_clear: operator` refuses to start with one stderr line and exit
+status 2 before opening the transport or the receipt lock (operator mode needs
+the Operator clear verb, which is not built yet; `limits.estop_clear: agent`
+works). Under RCP 1, behaviour is unchanged.
+
 ## The manifest
 
 ```yaml
@@ -142,7 +170,7 @@ all differ.
 
 | Key | Values | Effect |
 |---|---|---|
-| `estop_clear` | `agent` (default), `operator` | `agent`: the built-in `estop_clear` tool is listed and clears the e-stop. `operator`: `estop_clear` is not listed, a call to it is refused (`estop_clear_disabled`), and only deleting the latch file and restarting the daemon clears the e-stop. |
+| `estop_clear` | `agent` (default), `operator` | `agent`: the built-in `estop_clear` tool is listed and clears the e-stop. `operator`: under RCP 1, `estop_clear` is not listed, a call to it is refused (`estop_clear_disabled`), and only deleting the latch file and restarting the daemon clears the e-stop; under RCP 2, `operator` refuses to start (see [RCP version switch](#rcp-version-switch)). |
 | `irreversible` | `allow` (default), `refuse` | `allow`: a tool whose `safety_class` is `irreversible` is served. `refuse`: the manifest fails to load, naming the first such tool, and the daemon exits with status 1. |
 
 ## Safety classes
@@ -166,8 +194,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. Nothing else can be called. A call runs these steps in
-order:
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
    receipted `denied`. A name outside the tool name rule (1 to 128
@@ -218,8 +246,10 @@ already accepted but not yet published. A `reversible` or `irreversible`
 call whose MCP request is cancelled before it is published is never
 published. The latch is also written to `<receipts>.estop`, a file holding
 the `reason` of the `estop` that wrote it (cut to 200 characters), then a
-newline, and a daemon that starts and finds that file starts with the latch
-closed (so does one that cannot tell whether the file exists).
+newline (under RCP 2, the start file holds a fixed note, not a reason; see
+[RCP version switch](#rcp-version-switch)), and a daemon that starts and finds
+that file starts with the latch closed (so does one that cannot tell whether
+the file exists).
 
 `estop_clear` takes the same optional `reason` (at most 200 characters; any
 other argument is refused as `invalid_args`, receipted
@@ -229,9 +259,11 @@ other argument is refused as `invalid_args`, receipted
    nothing changed, when an `estop` was called after the clear was
    requested (the refusal carries `estopped`, the state of the latch);
    otherwise appends an `intent` receipt and syncs it to disk;
-2. deletes `<receipts>.estop` and opens the latch (a file that cannot be
-   deleted leaves the latch closed and returns `clear_failed`, receipted
-   `error:clear_failed`);
+2. under RCP 1, deletes `<receipts>.estop` and opens the latch (a file that
+   cannot be deleted leaves the latch closed and returns `clear_failed`,
+   receipted `error:clear_failed`); under RCP 2, opens only the in-memory
+   latch without deleting `<receipts>.estop` (see
+   [RCP version switch](#rcp-version-switch));
 3. when the latch was closed, publishes
    `{"call_id": N, "tool": "estop_clear", "args": {"reason": ...}}` on the
    calls topic, latch-gated like a motion call, and waits up to 2 s for the
@@ -251,8 +283,8 @@ the file again.
 `estop` closes the latch, then, inside a lock, closes it again, writes the
 file and its `intent` receipt, and queues its frame ahead of everything else,
 so a clear that follows it publishes after that frame; `estop_clear` writes
-its `intent`, deletes the
-file and opens the latch inside the same lock. The receipt log therefore
+its `intent`, deletes the file (under RCP 1) and opens the latch inside the
+same lock. The receipt log therefore
 orders engages and clears as they took effect. An `estop` that lands while
 a clear holds that lock closes the latch at once and publishes its frame
 after the clear's receipt write. When `estop` cannot write the latch file or
@@ -269,8 +301,9 @@ already cancelled when the journal takes it from its queue is dropped, not
 published. A
 cancelled `estop_clear` that already opened the latch leaves it open without
 an `estop_clear` frame on the calls topic.
-Deleting the file and restarting the daemon clears the e-stop under either
-`limits.estop_clear` value.
+Under RCP 1, deleting the file and restarting the daemon clears the e-stop
+under either `limits.estop_clear` value (under RCP 2 it never releases the
+latch; see [RCP version switch](#rcp-version-switch)).
 
 ## Receipts
 
@@ -583,16 +616,16 @@ clears it: a crash, a stop or restart of `cerulion-netd` (which stops
 `cerulion-netd` starts `cerulion-remoted` again, after a wait of at least
 5 s, only while this machine still serves (a live export or
 `CERULION_NETD_LISTEN`); when it no longer serves, `cerulion rcp` cannot reach
-rcpd, so clear rcpd's latch locally (delete `<receipts>.estop` and restart
-rcpd, or call `estop_clear` from a local client under
+rcpd, so clear rcpd's latch locally (under RCP 1, delete `<receipts>.estop`
+and restart rcpd; under either, call `estop_clear` from a local client under
 `limits.estop_clear: agent`). No verb reads the latch back, so
 while you need the e-stop engaged, engage it again after any reconnect or any
 restart you did not make to clear it. To clear both latches, restart
 `cerulion-remoted` on the robot, then clear rcpd's latch: `estop_clear` under
 `limits.estop_clear: agent` (after restarting the MCP server in your MCP
-client, since `cerulion rcp` exits when `cerulion-remoted` restarts), or
-deleting `<receipts>.estop` and restarting rcpd. rcpd's latch holds across
-rcpd restarts through that file. If rcpd cannot write the file, it logs an
+client, since `cerulion rcp` exits when `cerulion-remoted` restarts), or,
+under RCP 1, deleting `<receipts>.estop` and restarting rcpd. rcpd's latch
+holds across rcpd restarts through that file. If rcpd cannot write the file, it logs an
 error and its e-stop may not survive an rcpd restart: after one, engage the
 e-stop again. While the ops
 latch is clear, `estop_clear` reaches rcpd like any other tool call. Clients
@@ -609,3 +642,153 @@ engaged, every other request gets the same session-lost error, and
 notifications are dropped. Restarting the MCP server in the MCP client opens a
 new session; when the robot ends the session first, `cerulion rcp` exits with
 status 1.
+
+## The Body (RCP 2, experimental)
+
+Start `cerulion-rcpd` with `CERULION_RCP=2` and set
+`body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
+Both paths are relative to the manifest. Omit `body` to use those paths if
+both files exist. If exactly one exists, startup refuses and names the
+missing file. RCP 1 rejects the key and ignores the default files.
+An unreadable or invalid Body stops startup with one line naming the file and reason.
+
+MCP lists the `robot://body` resource and the read-only `describe_robot`
+tool. Read the resource or call the tool with `{}` for identical JSON text,
+even while e-stopped. The tool writes a read receipt, returns it in
+`_meta.receipt`, and never publishes. Extra arguments return `invalid_args`.
+A manifest cannot declare the same tool name with a Body. Read-only manifest
+tools still work; mutating manifest calls are denied with `limits_missing`.
+
+### Robot card v1
+
+The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
+`serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
+from group names to case-sensitive joint names), and `sensors` (a list of
+`{name, kind}` objects). Groups and sensors may be empty. Unknown or repeated
+keys fail the load.
+
+### URDF and limits
+
+Both sources must be regular files, up to 1 MiB each.
+The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes and 128 nested elements.
+DTDs and custom XML entities are refused. Standard XML character escapes work.
+Only the robot's direct `joint` children are declarations. Joint names must
+be nonblank and unique. Fixed joints are omitted; revolute, continuous and
+prismatic joints appear in URDF order. Other types and mimic joints are
+unsupported. A joint can have at most one `limit` element.
+
+Revolute and prismatic joints need both `lower` and `upper`, in that order
+numerically. Zero is a valid position limit. Continuous joints have an
+unbounded angle. All three kinds need `velocity` and `effort` greater than
+zero. A missing attribute or nonpositive velocity or effort makes that
+joint's limits incomplete (`limits_missing` for motion).
+An invalid or non-finite number refuses the URDF and names the joint and
+attribute.
+
+Every group entry must name a non-fixed URDF joint, and every non-fixed
+URDF joint must occur exactly once in the groups. A name, count or
+membership difference prevents motion. You can still read the Body and
+inspect each difference.
+
+### Body JSON
+
+| Field | Meaning |
+|---|---|
+| `schema` | `rcp.body/1`. |
+| `identity`, `embodiment` | As declared by the card. |
+| `signature` | `absent` for card v1. |
+| `confirmation` | `status` is `confirmed_by_release` for a release-listed simulation and `unconfirmed` otherwise. The lowercase SHA-256 `fingerprint` covers the roles, paths and bytes of both Body sources, with the card first. |
+| `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
+| `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
+| `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
+| `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
+| `differences[]` | A joint row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. Any joint row makes motion refuse with `body_mismatch`. A camera row has `kind` `camera_not_in_card` and a `camera` (a `driver.cameras` name the card does not list), has no `joint`, and does not block motion. Joint rows come first. |
+| `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
+
+### Release-listed simulations
+
+Under RCP 2, the daemon logs `plan=simulation` only when the workspace
+matches a release-listed fixture and the loaded `body/robot.urdf` digest
+matches the fetched URDF pin in `assets.lock`. Otherwise it logs `plan=real` and
+the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
+
+The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
+`assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
+`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
+named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
+the remaining relative file paths and exact bytes in sorted path order.
+Changing any of those files, adding an unlisted node type, or changing the
+fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
+files or directories within the workspace; symbolic links are ineligible.
+
+### Arm driver tools
+
+Under RCP 2, `driver` replaces `journal`; the manifest cannot set both.
+`command_topic`, `outcome_topic` and `observation_topic` are distinct,
+absolute `std_msgs/String` topics. The experimental `cameras` map reserves
+absolute image topics by name. Camera names use the characters of tool
+names. No driver or camera topic may repeat another one, a `state` topic or
+an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
+(a card with `embodiment: arm`): without one the daemon refuses to start,
+because no limit check could apply to its commands. RCP 1 rejects `driver`.
+
+An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
+reads the newest driver observation as JSON, even while stopped, or returns
+`source_stale` if none has arrived. Reads do not publish commands.
+
+`move_joints` takes a nonempty `targets` object keyed by actuated joint name.
+Each joint target takes exactly two finite numbers, `position` and `speed`
+in the Body's units. The first failed check returns `invalid_args`,
+`unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
+`out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
+are inclusive and speed must be positive and at most the URDF maximum.
+Each refusal is receipted `denied` and publishes no command. A move needs
+every targeted joint in an observation received less than one second ago.
+
+A move writes an intent receipt before publishing. Its deadline is the
+greatest absolute target distance divided by its requested speed, plus three
+seconds. If the driver does not answer, answers `unknown`, or its answer
+cannot be receipted, the result is `unknown` with `may_have_executed: true`,
+and the daemon engages the e-stop. After dispatch, the deadline and receipt
+still apply if the MCP client cancels its request; a move cancelled before
+dispatch is not published. An answered command returns `operation_id`, `outcome`, optional `reason`,
+`observation_seq`, optional `joints`, `stop` and a terminal `receipt`.
+
+`hold` and `estop` can reach the driver while a move waits for an outcome.
+`hold` is refused while latched. Because both only reduce motion, they
+publish first and write their intent receipt right after. A receipt that
+cannot be written is logged as an error, and the published command stands.
+An acknowledged stop's `motion` can be `stopping`; read `state` to see how
+the joints settle.
+
+Under RCP 2 all four commands carry a stop generation. With a driver, call
+`estop` if its stop is open while the daemon's is closed, such as at startup.
+`estop_clear` needs a driver observation received less than one second ago;
+otherwise it returns `source_stale` and publishes nothing. It uses the
+observed stop generation and opens the daemon's latch only after the driver
+acknowledges that generation and the terminal receipt is durable. A newer
+stop wins, and the latch file stays on disk.
+
+### Camera images
+
+An arm Body under RCP 2 adds `look {camera}`. `look {"camera":"front"}`
+reads the newest frame from the named `driver.cameras` topic, even while
+e-stopped. It writes a read receipt and sends no command. An unknown camera
+or bad arguments returns `invalid_args`. A configured camera that has sent
+no valid frame returns `source_stale`.
+
+The first MCP content block is JSON text with `camera`, `seq`,
+`observed_at_ns`, `mime_type`, `width`, `height` and `sha256`. The second is
+an MCP image carrying the unchanged encoded bytes (`image/png` for the
+SO-101 cameras). A frame is kept only when it is PNG or baseline or
+progressive JPEG (SOF0 or SOF2) of at most 4 MiB, its header is valid, and
+its bytes match its `format`: `png`, `jpeg`, `jpg`, `image/png`,
+`image/jpeg`, or `<pixel format>; <png|jpeg|jpg> compressed [<pixel format>]`.
+Any other frame is dropped and the last valid one stays. `look` returns that
+last valid frame at any age; read `observed_at_ns` to judge how old it is.
+
+A `driver.cameras` entry that the Robot card does not name appears in the
+Body's `differences` as `camera_not_in_card`; it does not block motion. A
+frame keeps the producer scope seen when it was captured: a remote caller
+asking for a frame captured from an excluded or unavailable producer gets
+`local_only`, and the call is receipted `denied`.
