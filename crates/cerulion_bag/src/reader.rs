@@ -1003,9 +1003,11 @@ impl BagReader {
     /// installed [`HashRemap`] rewrites. One raw walk sizes the copy exactly
     /// (refused above [`LEGACY_UPGRADE_CAP_BYTES`]), a second fills it; a
     /// third, after the copy is built, checks the frames of the channels whose
-    /// hash the remap keeps in place on the map. A bag with no such channel (or whose channel table cannot be read; the walk
-    /// that needs the copy fails on its own then) gets an empty table and pays
-    /// nothing more.
+    /// hash the remap keeps in place on the map. A bag with no rewritten and
+    /// no kept channel (or whose channel table cannot be read; the walk that
+    /// needs the copy fails on its own then) gets an empty table and pays
+    /// nothing more. A bag with only kept channels copies nothing but still
+    /// pays the one checking walk.
     // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
     fn legacy_frames(&self) -> BagResult<&LegacyFrames> {
         if let Some(built) = self.legacy.get() {
@@ -1172,8 +1174,8 @@ impl BagReader {
     /// channel whose hash the table keeps has no byte to rewrite: with the
     /// current 40-byte header its frames stay in the map and are checked in
     /// place, once per reader, taking no memory and no share of that limit (a
-    /// 32-byte header channel is copied for its header, kept hash or not). A caller
-    /// that holds one frame at a time should rewrite it with
+    /// 32-byte header channel is copied for its header, kept hash or not). A
+    /// caller that holds one frame at a time should rewrite it with
     /// [`remap_frame_schema_hash`] on its own copy instead and install
     /// nothing.
     ///
