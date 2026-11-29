@@ -304,7 +304,43 @@ def _kill_tracked(tracked: dict[int, str]) -> list[int]:
     return sorted(set(killed))
 
 
+SIM_LOCK = Path(tempfile.gettempdir()) / "cerulion-rcp-sim.lock"
+
+
+def acquire_sim_lock(poll_s: float = 5.0) -> None:
+    """Graph topics are machine-wide, so only one simulation runs at a time on this computer."""
+    while True:
+        try:
+            SIM_LOCK.mkdir()
+            (SIM_LOCK / "owner").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            return
+        except FileExistsError:
+            try:
+                pid = int((SIM_LOCK / "owner").read_text(encoding="utf-8").strip())
+                os.kill(pid, 0)
+            except (OSError, ValueError):
+                shutil.rmtree(SIM_LOCK, ignore_errors=True)
+                continue
+            time.sleep(poll_s)
+
+
+def release_sim_lock() -> None:
+    try:
+        if int((SIM_LOCK / "owner").read_text(encoding="utf-8").strip()) == os.getpid():
+            shutil.rmtree(SIM_LOCK, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
+
+
 def run_trial(args: argparse.Namespace, index: int, cli: Path, rcpd: Path, out: Path) -> dict[str, Any]:
+    acquire_sim_lock()
+    try:
+        return _run_trial(args, index, cli, rcpd, out)
+    finally:
+        release_sim_lock()
+
+
+def _run_trial(args: argparse.Namespace, index: int, cli: Path, rcpd: Path, out: Path) -> dict[str, Any]:
     workspace = args.workspace.resolve()
     trial_dir = out / f"trial-{index:02d}"
     trial_dir.mkdir(parents=True, exist_ok=False)
