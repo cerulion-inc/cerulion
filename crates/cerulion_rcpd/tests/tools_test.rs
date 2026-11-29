@@ -451,13 +451,16 @@ async fn local_only_journal_refuses_remote_tools_but_delivers_local_calls_and_em
 
 #[tokio::test]
 async fn state_serves_the_declared_tool_point_from_the_observation_while_stopped() {
-    // docs/rcp.md:769-772. A 0.1 m lever rotated 0.25 rad about +z.
+    // docs/rcp.md:772-782. A 0.1 m lever rotated 0.25 rad about +z.
     let card = arm_vectors::CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
         + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [1, 0, 0]}}\n";
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, false, true).await;
     rig.observe(2, true).await;
     let (error, state) = arm_vectors::call(&rig.client, "state", json!({})).await;
     assert!(!error);
+    assert_eq!(state["estopped"], true);
+    assert_eq!(state["stop"]["latched"], true);
+    assert_eq!(state["estop_clear_policy"], "agent");
     let tip = &state["tips"]["arm"];
     for (axis, v) in [("x", 0.968912421711), ("y", 0.247403959255), ("z", 0.)] {
         assert!((tip["position"][axis].as_f64().unwrap() - 0.1 * v).abs() < 1e-12);
@@ -474,7 +477,7 @@ fn rotary_tip_card() -> String {
 
 #[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
-    // docs/rcp.md:840-859. Rotating a 0.1 m lever by one radian.
+    // docs/rcp.md:864-883. Rotating a 0.1 m lever by one radian.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},"speed":0.05});
@@ -500,7 +503,7 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
 
 #[tokio::test]
 async fn invalid_or_unreachable_cartesian_goals_never_publish() {
-    // docs/rcp.md:840-859. A horizontal rotary arm cannot move up one metre.
+    // docs/rcp.md:864-883. A horizontal rotary arm cannot move up one metre.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({"position":{"x":0.1,"y":0,"z":1},"speed":0.05});
@@ -539,7 +542,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
 
 #[tokio::test]
 async fn multiple_tips_require_selection_and_obey_body_admission_before_motion() {
-    // docs/rcp.md:840-859, "Specify tip by group name if more than one is declared".
+    // docs/rcp.md:864-883, "Specify tip by group name if more than one is declared".
     let card = rotary_tip_card().replace(
         "tips: {arm:",
         "tips: {forearm: {link: elbow_link, point: [0,0,0], approach: [0,0,1]}, arm:",
@@ -568,7 +571,7 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
 
 #[tokio::test]
 async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
-    // docs/rcp.md:863-878. A 0.5 m stroke with 2 m/s maximum defaults to 0.2 m/s.
+    // docs/rcp.md:887-902. A 0.5 m stroke with 2 m/s maximum defaults to 0.2 m/s.
     let card = arm_vectors::CARD
         .replace("[elbow, shoulder]", "[elbow, gripper]")
         .replace("gripper: [gripper]", "jaw: [shoulder]")
@@ -625,7 +628,7 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
 
 #[tokio::test]
 async fn gripper_selection_and_speed_refusals_publish_nothing() {
-    // docs/rcp.md:863-878, "Specify gripper if more than one group is declared".
+    // docs/rcp.md:887-902, "Specify gripper if more than one group is declared".
     let card=arm_vectors::CARD.replace("[elbow, shoulder]","[shoulder]\n  finger: [elbow]")
         + "grippers: {gripper: {joint: gripper, open: 0.04, closed: 0.001}, finger: {joint: elbow, open: 0, closed: 2}}\n";
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
@@ -649,7 +652,7 @@ async fn gripper_selection_and_speed_refusals_publish_nothing() {
 
 #[tokio::test]
 async fn a_completed_close_without_new_feedback_does_not_claim_a_grip() {
-    // docs/rcp.md:870-878. The outcome is durable even if the gripper cannot be observed settling.
+    // docs/rcp.md:894-902. The outcome is durable even if the gripper cannot be observed settling.
     let card = arm_vectors::CARD.replace("[elbow, shoulder]", "[elbow]\n  hand: [shoulder]")
         + "grippers: {hand: {joint: shoulder, open: 1.0, closed: 0.0}}\n";
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;

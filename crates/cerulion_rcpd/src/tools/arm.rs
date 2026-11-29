@@ -28,33 +28,36 @@ struct Targets {
     targets: IndexMap<String, JointTarget>,
 }
 
-pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
+pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Tool> {
     let empty = json!({"type":"object","additionalProperties":false});
     let targets = json!({"type":"object","additionalProperties":false,"required":["targets"],
         "properties":{"targets":{"type":"object","minProperties":1,"additionalProperties":false,
             "properties":body.target_schema()}}});
+    let mut state = if driver {
+        "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy."
+    } else {
+        "Read the newest driver observation."
+    }
+    .to_owned();
+    if body.tip_names().len() != 0 {
+        state.push_str(" Each measured tip has a position (x, y, z metres) and an approach direction in the root frame named by describe_robot.");
+    }
     [
-        (
-            STATE,
-            "Read measured joints and each tool tip position (x, y, z metres) and approach direction in the root frame named by describe_robot.",
-            empty.clone(),
-            SafetyClass::Read,
-        ),
+        (STATE, state, empty.clone(), SafetyClass::Read),
         (
             MOVE,
-            "Move one or more joints within their position and speed limits.",
+            "Move one or more joints within their position and speed limits.".to_owned(),
             targets,
             SafetyClass::Reversible,
         ),
         (
             HOLD,
-            "Preempt the current move and hold the measured pose.",
+            "Preempt the current move and hold the measured pose.".to_owned(),
             empty,
             SafetyClass::Reversible,
         ),
     ]
     .into_iter()
-    .map(|(n,d,s,c)| (n,d.to_owned(),s,c))
     .chain(plan::catalog(body))
     .map(|(name, description, schema, class)| {
         Tool::new(
@@ -171,15 +174,31 @@ impl Call<'_> {
     }
 
     fn deny_with(&self, code: &str, message: &str, extra: Value) -> CallToolResult {
+        let guidance = if code == "estopped"
+            && matches!(self.name, MOVE | HOLD | MOVE_TIP | GRASP | RELEASE)
+            && self.host.journal.has_driver()
+        {
+            let clear = match self.host.estop_clear {
+                EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
+                EstopClear::Operator => "Only the operator can clear it on this robot.",
+            };
+            Some(format!(
+                "{message}. Every daemon session starts with the e-stop engaged. {clear}"
+            ))
+        } else if matches!(self.name, MOVE_TIP | GRASP | RELEASE) {
+            Some(format!("{message}{}", plan::next_step(code)))
+        } else {
+            None
+        };
         let receipt = self
             .host
             .record(self.name, &self.digest, ReceiptOutcome::Denied);
-        let hint = if matches!(self.name, MOVE_TIP | GRASP | RELEASE) {
-            plan::next_step(code)
-        } else {
-            ""
-        };
-        refusal(code, &format!("{message}{hint}"), receipt.as_ref(), extra)
+        refusal(
+            code,
+            guidance.as_deref().unwrap_or(message),
+            receipt.as_ref(),
+            extra,
+        )
     }
 
     fn scope(
@@ -194,7 +213,15 @@ impl Call<'_> {
             .map_err(|error| self.deny("local_only", &error.to_string()))
     }
 
-    /// Deny a command the journal answered without publishing it.
+    fn fresh_driver_observation(&self) -> Result<(Observation, Instant), CallToolResult> {
+        self.host
+            .driver_observation(crate::caller::remote().is_some())
+            .map_err(|reason| self.deny("local_only", &reason))?
+            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+            .ok_or_else(|| self.dispatch_failure(JournalError::SourceStale))
+    }
+
+    /// Deny an arm command with the same error used by the journal gate.
     fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
         self.deny(journal_class(&error), &error.to_string())
     }
@@ -248,6 +275,18 @@ impl Call<'_> {
         self.terminal_with(id, outcome, JsonObject::new())
     }
 
+    fn record_terminal(&self, outcome: &Result<Outcome, String>) -> Option<Receipt> {
+        let stage = match outcome {
+            Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
+            // The receipt stage is the outcome's wire name.
+            Ok(frame) => {
+                ReceiptOutcome::Error(json!(frame.outcome).as_str().unwrap_or("unknown").into())
+            }
+            Err(_) => ReceiptOutcome::Error("unknown".into()),
+        };
+        self.host.record(self.name, &self.digest, stage)
+    }
+
     /// [`Self::terminal`] with `extra` fields added to the result.
     fn terminal_with(
         &self,
@@ -265,15 +304,7 @@ impl Call<'_> {
         outcome: Result<Outcome, String>,
         extra: JsonObject,
     ) -> (JsonObject, bool) {
-        let stage = match &outcome {
-            Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
-            // The receipt stage is the outcome's wire name.
-            Ok(frame) => {
-                ReceiptOutcome::Error(json!(frame.outcome).as_str().unwrap_or("unknown").into())
-            }
-            Err(_) => ReceiptOutcome::Error("unknown".into()),
-        };
-        let receipt = self.host.record(self.name, &self.digest, stage);
+        let receipt = self.record_terminal(&outcome);
         let receipted = receipt.is_some();
         let outcome = if receipted {
             outcome
@@ -357,6 +388,12 @@ impl ToolHost {
                     if body.tip_names().len() != 0 {
                         state["tips"] = tips;
                     }
+                    state["estopped"] = self.estopped().into();
+                    state["estop_clear_policy"] = match self.estop_clear {
+                        EstopClear::Agent => "agent",
+                        EstopClear::Operator => "operator",
+                    }
+                    .into();
                     let receipt = self.record(STATE, &call.digest, ReceiptOutcome::Ok);
                     Ok(receipted_read(state, receipt.as_ref()))
                 }
@@ -380,18 +417,14 @@ impl ToolHost {
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
         if self.estopped() {
-            return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
+            let message = if self.journal.has_driver() {
+                "the e-stop is engaged"
+            } else {
+                "the e-stop is engaged; call estop_clear"
+            };
+            return Err(call.deny("estopped", message));
         }
-        let (observation, arrived) = self
-            .driver_observation(crate::caller::remote().is_some())
-            .map_err(|reason| call.deny("local_only", &reason))?
-            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
-            .ok_or_else(|| {
-                call.deny(
-                    "source_stale",
-                    "no driver observation received in the last second",
-                )
-            })?;
+        let (observation, arrived) = call.fresh_driver_observation()?;
         let generation = self.stops.stop_generation.load(Ordering::SeqCst);
         if observation.stop.latched || observation.stop.generation != generation {
             return Err(call.deny(

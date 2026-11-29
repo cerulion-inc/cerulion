@@ -77,7 +77,7 @@ def judge(truth: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]
         "jar_on_plate_height": JAR_ON_PLATE_DZ_M[0] <= dz <= JAR_ON_PLATE_DZ_M[1],
         "jar_upright": tilt <= MAX_JAR_TILT_DEG,
         "jar_at_rest": window_ns >= REST_WINDOW_NS * 0.8 and drift <= MAX_REST_DRIFT_M,
-        "gripper_open": isinstance(gripper, (int, float)) and gripper >= MIN_OPEN_GRIPPER_RAD,
+        "gripper_open": pp._is_finite(gripper) and gripper >= MIN_OPEN_GRIPPER_RAD,
         "plate_upright": plate_tilt <= MAX_PLATE_TILT_DEG,
     }
     mug = None
@@ -185,8 +185,9 @@ def server_command(cli: Path, workspace: Path, stderr_log: Path) -> list[str]:
 
 
 def agent_argv(args: argparse.Namespace, trial_dir: Path, server: list[str], env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    server_env = {key: env[key] for key in ("CERULION_RCP", "CERULION_RCPD_BIN") if key in env}
     if args.agent == "claude":
-        cfg = {"mcpServers": {SERVER: {"type": "stdio", "command": server[0], "args": server[1:], "env": {"CERULION_RCP": "2"}}}}
+        cfg = {"mcpServers": {SERVER: {"type": "stdio", "command": server[0], "args": server[1:], "env": server_env}}}
         (trial_dir / "mcp.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         config_dir = trial_dir / "claude-config"
         config_dir.mkdir(exist_ok=True)
@@ -201,6 +202,7 @@ def agent_argv(args: argparse.Namespace, trial_dir: Path, server: list[str], env
         return argv, {**env, "CLAUDE_CONFIG_DIR": str(config_dir), "MCP_TIMEOUT": "180000", "MCP_TOOL_TIMEOUT": "300000"}
     if args.agent == "codex":
         toml_args = "[" + ", ".join(json.dumps(a) for a in server[1:]) + "]"
+        toml_env = "{" + ", ".join(f"{key}={json.dumps(value)}" for key, value in server_env.items()) + "}"
         argv = [
             "codex", "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
             "-m", args.model, "-s", "read-only",
@@ -208,7 +210,7 @@ def agent_argv(args: argparse.Namespace, trial_dir: Path, server: list[str], env
             "-c", "features.apply_patch_freeform=false", "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
             "-c", f"mcp_servers.{SERVER}.command={json.dumps(server[0])}",
             "-c", f"mcp_servers.{SERVER}.args={toml_args}",
-            "-c", f'mcp_servers.{SERVER}.env={{CERULION_RCP="2"}}',
+            "-c", f"mcp_servers.{SERVER}.env={toml_env}",
             "-c", f"mcp_servers.{SERVER}.startup_timeout_sec=180",
             "-c", f"mcp_servers.{SERVER}.tool_timeout_sec=300",
         ]
@@ -218,10 +220,10 @@ def agent_argv(args: argparse.Namespace, trial_dir: Path, server: list[str], env
     raise ValueError(f"unknown agent {args.agent!r}")
 
 
-async def run_oracle(server: list[str], transcript: Path) -> dict[str, Any]:
+async def run_oracle(server: list[str], transcript: Path, env: dict[str, str]) -> dict[str, Any]:
     proc = await asyncio.create_subprocess_exec(
         *server, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        env=clean_env("oracle"), limit=16 * 1024 * 1024,
+        env=env, limit=16 * 1024 * 1024,
     )
     tracked: dict[int, str] = {}
     with transcript.open("w", encoding="utf-8") as log:
@@ -358,7 +360,7 @@ def _run_trial(args: argparse.Namespace, index: int, cli: Path, rcpd: Path, out:
     leftover: list[int] = []
     try:
         if args.agent == "oracle":
-            record["agent_summary"] = asyncio.run(run_oracle(server, trial_dir / "agent.jsonl"))
+            record["agent_summary"] = asyncio.run(run_oracle(server, trial_dir / "agent.jsonl", env))
             record["agent_exit"] = 0
         else:
             argv, agent_env = agent_argv(args, trial_dir, server, env)

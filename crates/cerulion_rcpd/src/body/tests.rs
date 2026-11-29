@@ -252,7 +252,7 @@ const HAND: &str = "tips:\n  arm: {link: tip_link, point: [1, 0, 0], approach: [
 
 #[test]
 fn tool_declarations_require_a_chain_and_bounded_gripper_setpoints() {
-    // docs/rcp.md:672-677, 710-711.
+    // docs/rcp.md:675-680, 713-714.
     let card = format!("{CARD}{HAND}");
     let body = load(&card, URDF.as_bytes()).unwrap().body_json();
     assert_eq!(body["frame"], "base");
@@ -325,7 +325,7 @@ fn obs(names: &[&str], q: &[f64]) -> cerulion_rcp::Observation {
 
 #[test]
 fn measured_tip_includes_fixed_links_and_joints_outside_its_group() {
-    // docs/rcp.md:769-772.
+    // docs/rcp.md:772-775.
     let card = format!("{CARD}{HAND}").replace("tip_link", "jaw");
     let body = load(&card, URDF.as_bytes()).unwrap();
     let half_pi = std::f64::consts::FRAC_PI_2;
@@ -348,7 +348,7 @@ fn measured_tip_includes_fixed_links_and_joints_outside_its_group() {
 #[test]
 #[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
 fn so101_tip_matches_the_gripperframe_site() {
-    // docs/rcp.md:769-772.
+    // docs/rcp.md:772-775.
     // MuJoCo 4.0.1 mj_kinematics, kitchen.xml: gripperframe xpos and xmat column zero.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
     let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
@@ -396,7 +396,7 @@ fn so101_tip_matches_the_gripperframe_site() {
 
 #[test]
 fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
-    // docs/rcp.md:840-859. A unit lever yawed by 0.5 and pitched by 0.4 rad.
+    // docs/rcp.md:864-883. A unit lever yawed by 0.5 and pitched by 0.4 rad.
     use super::kinematics::inverse::TipGoal;
     let body = load(&format!("{CARD}{HAND}"), URDF.as_bytes()).unwrap();
     let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
@@ -425,7 +425,7 @@ fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
 #[test]
 #[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
 fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
-    // docs/rcp.md:840-859. The target is an independently measured MuJoCo site.
+    // docs/rcp.md:864-883. The target is an independently measured MuJoCo site.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
     let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
         .unwrap()

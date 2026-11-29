@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn grip_needs_distinct_still_measurements_after_the_command_and_a_directional_gap() {
-        // docs/rcp.md:870-878. The same fractions apply to a rotary or sliding jaw.
+        // docs/rcp.md:894-902. The same fractions apply to a rotary or sliding jaw.
         for (open, closed, position, holding) in [
             (1., 0., 0.205, true),
             (1., 0., -0.01, false),
