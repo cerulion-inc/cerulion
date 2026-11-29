@@ -98,8 +98,11 @@ existing file untouched. Calling `estop_clear` under
 `limits.estop_clear: agent` opens only the in-memory latch and never deletes
 `<receipts>.estop`, so every restart and any later RCP 1 launch on the same
 receipt log starts with the e-stop engaged. Deleting `<receipts>.estop`
-clears only RCP 1 and never releases RCP 2. Under RCP 1, behaviour is
-unchanged.
+clears only RCP 1 and never releases RCP 2. Under RCP 2,
+`limits.estop_clear: operator` refuses to start with one stderr line and exit
+status 2 before opening the transport or the receipt lock (operator mode needs
+the Operator clear verb, which is not built yet; `limits.estop_clear: agent`
+works). Under RCP 1, behaviour is unchanged.
 
 ## The manifest
 

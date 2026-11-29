@@ -789,31 +789,53 @@ fn rcp2_preserves_existing_estop_file_and_fails_closed_on_dangling_symlink() {
     }
 }
 
-/// docs/rcp.md, RCP version switch & The manifest (`limits.estop_clear`):
-/// under RCP 2 with `limits.estop_clear: operator`, `estop_clear` is unlisted
-/// and refused (`estop_clear_disabled`) without promising latch-file deletion.
+/// docs/rcp.md, RCP version switch: under RCP 2, `limits.estop_clear: operator`
+/// refuses to start with one stderr line and exit status 2 before opening the
+/// transport or the receipt lock; RCP 1 operator mode is unchanged.
 #[test]
-fn rcp2_operator_clear_unlists_and_refuses_estop_clear() {
+fn rcp2_operator_clear_refuses_to_start_while_rcp1_operator_stays_unchanged() {
     let dir = tempfile::tempdir().expect("tempdir");
     let prefix = unique_prefix("rcp2_operator");
     let manifest = write_manifest(dir.path(), &prefix, "limits:\n  estop_clear: operator\n");
-    let receipts = dir.path().join("state/receipts.jsonl");
+    let receipts_dir = dir.path().join("never_created");
+    let receipts = receipts_dir.join("receipts.jsonl");
 
-    let mut daemon = StdioDaemon::spawn(&manifest, &receipts, Some("2"));
-    let listed = daemon.list_tools();
-    assert_eq!(listed, vec!["arm.step", "arm.peek", "estop"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"))
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--receipts")
+        .arg(&receipts)
+        .env(RCP_ENV, "2")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run cerulion-rcpd");
 
-    let (clear_err, clear_body) = daemon.call_tool(ESTOP_CLEAR_TOOL, json!({}));
+    assert_eq!(out.status.code(), Some(2), "{:?}", out.status);
+    assert!(out.stdout.is_empty(), "stdout stays clean");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        vec![
+            "RCP 2 cannot start with limits.estop_clear: operator: operator mode needs the \
+             Operator clear verb, which is not built yet; limits.estop_clear: agent works"
+        ]
+    );
+    assert!(!receipts_dir.exists(), "refusal happens before lock");
+    assert!(!latch_path(&receipts).exists());
+
+    // RCP 1 operator mode still starts and unlists `estop_clear`.
+    let rcp1_receipts = dir.path().join("rcp1/receipts.jsonl");
+    let mut rcp1 = StdioDaemon::spawn(&manifest, &rcp1_receipts, Some("1"));
+    assert_eq!(rcp1.list_tools(), vec!["arm.step", "arm.peek", "estop"]);
+    let (clear_err, clear_body) = rcp1.call_tool(ESTOP_CLEAR_TOOL, json!({}));
     assert!(clear_err, "{clear_body}");
     assert_eq!(
         clear_body["error"]["code"],
         json!("estop_clear_disabled"),
         "{clear_body}"
     );
-    let msg = clear_body["error"]["message"].as_str().unwrap_or("");
-    assert!(!msg.contains("deleting the latch file"), "{msg}");
-    assert!(latch_path(&receipts).exists());
-    let _ = daemon.stop();
+    let _ = rcp1.stop();
 }
 
 /// docs/rcp.md, RCP version switch: two identical RCP 2 runs produce identical
