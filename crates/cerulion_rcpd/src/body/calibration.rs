@@ -50,3 +50,13 @@ impl Sensor {
         Ok(())
     }
 }
+
+impl Intrinsics {
+    pub(crate) fn deproject(self, x: u32, y: u32, depth: f64) -> [f64; 3] {
+        [
+            (f64::from(x) - self.cx) / self.fx * depth,
+            (f64::from(y) - self.cy) / self.fy * depth,
+            depth,
+        ]
+    }
+}

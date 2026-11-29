@@ -510,3 +510,69 @@ fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
     assert!(report["approach_error_deg"].as_f64().unwrap() <= 5.);
     assert_eq!(targets.len(), 5);
 }
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn registered_camera_points_match_mujoco_cap_rays() {
+    // docs/rcp.md, Locating a point. MuJoCo 4.0.1 mj_ray against kitchen.xml:
+    // both pixel-centre rays hit jar_cap at world z=0.082. The PNG rounds
+    // the optical depth to mm. The wrist pose differs from home only in lift.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let wrist = obs(
+        &[
+            "shoulder_pan",
+            "shoulder_lift",
+            "elbow_flex",
+            "wrist_flex",
+            "wrist_roll",
+        ],
+        &[0., -0.15, 0., 1.6, 1.5844],
+    );
+    for (name, x, y, depth, observation, world) in [
+        (
+            "front",
+            393,
+            232,
+            0.950,
+            None,
+            [0.218850657, -0.001871991, 0.082124515],
+        ),
+        (
+            "wrist",
+            321,
+            243,
+            0.073,
+            Some(&wrist),
+            [0.219961574, -0.001969480, 0.082056484],
+        ),
+    ] {
+        let (i, m) = body.camera_calibration(name).unwrap();
+        let (root, measured) = body
+            .camera_point(m, i.deproject(x, y, depth), observation)
+            .unwrap();
+        assert_eq!(root, "base_link");
+        for (a, b) in measured.into_iter().zip(world) {
+            assert!((a - b).abs() < 1e-5, "{name}: {measured:?} vs {world:?}");
+        }
+    }
+}
+
+#[test]
+fn a_fixed_camera_chain_needs_no_observation_and_applies_both_rotations() {
+    // docs/rcp.md, Locating a point. Optical +z is rotated to link +y and
+    // then to root -x. A fixed URDF joint has no motion axis.
+    let card = CARD.replace("front, kind: camera","front, kind: camera, mount: {link: bracket, position: [0,1,0], orientation: [0.7071067811865476,-0.7071067811865476,0,0]}");
+    let xml = URDF.replace("</robot>",r#"<link name="bracket"/><joint name="mount" type="fixed"><parent link="base"/><child link="bracket"/><axis xyz="0 0 0"/><origin xyz="3 0 1" rpy="0 0 1.5707963267948966"/></joint></robot>"#);
+    let body = load(&card, xml.as_bytes()).unwrap();
+    let mount = body.card.sensors[0].mount.as_ref().unwrap();
+    assert!(!body.mount_moves(mount));
+    let (root, p) = body.camera_point(mount, [0., 0., 2.], None).unwrap();
+    assert_eq!(root, "base");
+    for (a, b) in p.into_iter().zip([0., 0., 1.]) {
+        assert!((a - b).abs() < 1e-12);
+    }
+}

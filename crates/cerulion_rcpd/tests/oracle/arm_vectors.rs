@@ -42,7 +42,7 @@ const BODY: &str = include_str!("../fixtures/body-arm-expected.json");
 pub(crate) struct Driver {
     commands: CerulionSubscriber,
     outcomes: CerulionPublisher,
-    observations: CerulionPublisher,
+    pub(crate) observations: CerulionPublisher,
     pub(crate) observation_topic: String,
     seen: VecDeque<String>,
     seq: u64,
@@ -133,6 +133,7 @@ pub(crate) struct Rig {
     pub(crate) cameras: CameraHost,
     /// The `front` camera's publisher, when the rig maps cameras.
     pub(crate) front: Option<CerulionPublisher>,
+    pub(crate) depth: Option<[CerulionPublisher; 2]>,
     /// The MCP session as `cerulion-rcpd` serves stdio; it ends when the
     /// client closes.
     pub(crate) session: tokio::task::JoinHandle<Result<(), cerulion_rcpd::RcpdError>>,
@@ -142,7 +143,19 @@ pub(crate) struct Rig {
     _dir: tempfile::TempDir,
 }
 
+#[derive(PartialEq)]
+enum Cameras {
+    None,
+    Colour,
+    FullSpare,
+    Depth,
+}
+
 impl Rig {
+    pub(crate) async fn with_depth(card: &str, urdf: &str) -> Self {
+        Self::start_rig(card, urdf, false, true, Cameras::Depth, "agent").await
+    }
+
     pub(crate) async fn start(card: &str, urdf: &str, confirmed: bool, latched: bool) -> Self {
         Self::start_with_cameras(card, urdf, confirmed, latched, false).await
     }
@@ -156,13 +169,25 @@ impl Rig {
         latched: bool,
         with_cameras: bool,
     ) -> Self {
-        Self::start_rig(card, urdf, confirmed, latched, with_cameras, false, "agent").await
+        Self::start_rig(
+            card,
+            urdf,
+            confirmed,
+            latched,
+            if with_cameras {
+                Cameras::Colour
+            } else {
+                Cameras::None
+            },
+            "agent",
+        )
+        .await
     }
 
     /// [`Self::start_with_cameras`] with cameras, whose `spare` topic has no
     /// free subscriber slot when the daemon starts.
     pub(crate) async fn start_with_full_spare(card: &str, urdf: &str) -> Self {
-        Self::start_rig(card, urdf, false, false, true, true, "agent").await
+        Self::start_rig(card, urdf, false, false, Cameras::FullSpare, "agent").await
     }
 
     async fn start_rig(
@@ -170,8 +195,7 @@ impl Rig {
         urdf: &str,
         confirmed: bool,
         latched: bool,
-        with_cameras: bool,
-        full_spare: bool,
+        setup: Cameras,
         clear_policy: &str,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -180,7 +204,11 @@ impl Rig {
         std::fs::write(dir.path().join("body/robot.urdf"), urdf).unwrap();
         let tag = unique("arm_vectors");
         let manifest = dir.path().join("rcp.yaml");
-        let cameras = if with_cameras {
+        let with_cameras = setup != Cameras::None;
+        let full_spare = setup == Cameras::FullSpare;
+        let cameras = if setup == Cameras::Depth {
+            format!("  cameras: {{front: /{tag}/front, wrist: /{tag}/wrist, spare: /{tag}/spare}}\n  depth: {{front: /{tag}/front/d, wrist: /{tag}/wrist/d}}\n")
+        } else if with_cameras {
             format!("  cameras: {{front: /{tag}/front, spare: /{tag}/spare}}\n")
         } else {
             String::new()
@@ -216,6 +244,8 @@ impl Rig {
             seen: VecDeque::new(),
             seq: 11,
         };
+        let depth = (setup == Cameras::Depth)
+            .then(|| ["front", "wrist"].map(|n| publisher(&format!("/{tag}/{n}/d"))));
         let front = with_cameras.then(|| publisher(&format!("/{tag}/front")));
         let full_spare = full_spare.then(|| {
             let topic = format!("/{tag}/spare");
@@ -229,9 +259,12 @@ impl Rig {
             );
             (spare, held)
         });
-        let cameras =
-            CameraHost::spawn(mgr.clone(), loaded.driver.as_ref().unwrap().cameras.clone())
-                .unwrap();
+        let cameras = CameraHost::for_driver(
+            mgr.clone(),
+            loaded.driver.as_ref().unwrap(),
+            loaded.body.as_deref().unwrap(),
+        )
+        .unwrap();
         let host = ToolHost::open(loaded.tools, journal, latch.clone(), &receipts, lock)
             .unwrap()
             .with_rcp(Rcp::V2)
@@ -256,6 +289,7 @@ impl Rig {
             manager: mgr,
             cameras,
             front,
+            depth,
             session,
             _full_spare: full_spare,
             _dir: dir,
@@ -553,7 +587,8 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             "state",
             "move_joints",
             "hold",
-            "look"
+            "look",
+            "locate"
         ]
     );
     // docs/rcp.md:767 and :787: `state` lists `estopped` and
@@ -608,7 +643,7 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             .map(|t| t.name.into_owned())
             .collect();
         assert_eq!(names, listed);
-        for name in ["state", "hold", "move_joints", "look"] {
+        for name in ["state", "hold", "move_joints", "look", "locate"] {
             let reply = host.call(name, None).await;
             let body: Value =
                 serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
@@ -688,7 +723,7 @@ async fn an_open_driver_stop_does_not_hide_the_daemon_latch_or_clear_policy() {
             false,
         ),
     ] {
-        let mut rig = Rig::start_rig(CARD, URDF, true, true, false, false, policy).await;
+        let mut rig = Rig::start_rig(CARD, URDF, true, true, Cameras::None, policy).await;
         rig.observe(0, false).await;
         let (error, state) = call(&rig.client, "state", json!({})).await;
         assert!(!error);
