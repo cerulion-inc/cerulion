@@ -2531,10 +2531,9 @@ pub unsafe extern "C" fn rmw_publisher_count_matched_subscriptions(
     publisher: *const ffi::rmw_publisher_t,
     subscription_count: *mut usize,
 ) -> rmw_ret_t {
-    // ffi_guard: the count probe descends into iceoryx2's service
-    // builder (panic-capable on corrupt SHM); rclcpp wait-for-matched
-    // loops hammer this entry point, and a panic crossing the C ABI
-    // aborts the host process.
+    // ffi_guard: the read runs iceoryx2's connection update (panic-capable on
+    // corrupt SHM); rclcpp wait-for-matched loops hammer this entry point, and a
+    // panic crossing the C ABI aborts the host process.
     ffi::ffi_guard(ffi::RMW_RET_ERROR, || unsafe {
         if publisher.is_null() || subscription_count.is_null() {
             return RMW_RET_INVALID_ARGUMENT;
@@ -2547,7 +2546,7 @@ pub unsafe extern "C" fn rmw_publisher_count_matched_subscriptions(
         // the subscriptions a publish from it reaches. The topic-wide count turns
         // nonzero a moment before this publisher can send to a new subscription,
         // so a loop that waits for it and publishes once (`get_subscription_count()`
-        // in rclcpp/rclpy, `ros2 topic pub --once`, rcl_action availability) could
+        // in rclcpp/rclpy, `ros2 topic pub --once`) could
         // reach nobody. The read runs the connection update a publish runs, under
         // the lock a publish holds.
         let (ret, count) = crate::replay::graph(

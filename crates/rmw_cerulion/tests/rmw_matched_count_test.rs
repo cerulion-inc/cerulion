@@ -22,12 +22,13 @@
 //! busy host does to it (see [`deprioritize_this_thread`]), with no load
 //! generator and no busy loop. Against the topic-wide count the loaded test
 //! [`a_fresh_publisher_that_waits_on_the_count_and_publishes_once_loses_no_message_under_load`]
-//! loses messages; against the publisher's own count it loses none. It is the
-//! one test here that fails against the topic-wide count: the others pin what
-//! the count means (it follows subscriptions coming and going, it equals the
-//! subscriptions a publish reaches, it is the same on every run, its error arms,
-//! a TRANSIENT_LOCAL read) and give the same values in a quiet run with either
-//! count.
+//! loses messages; against the publisher's own count it loses none. Two tests
+//! fail against the topic-wide count: the loaded test, and the wedged-publisher
+//! arm (the topic-wide count answers where the publisher's count must refuse).
+//! The others pin what the count means (it follows subscriptions coming and
+//! going, it equals the subscriptions a publish reaches, it is the same on every
+//! run, the other error arms, a TRANSIENT_LOCAL read) and give the same values
+//! in a quiet run with either count.
 //!
 //! Shares the iceoryx2 SHM singleton, so run serial:
 //!
