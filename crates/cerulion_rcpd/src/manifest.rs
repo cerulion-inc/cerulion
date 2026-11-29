@@ -285,8 +285,56 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+fn resolve_body(
+    path: &Path,
+    base: &Path,
+    section: Option<serde_yaml::Value>,
+    rcp: Rcp,
+) -> Result<Option<BodyView>, RcpdError> {
+    if !rcp.is_v2() {
+        return if section.is_some() {
+            Err(body_error(path, BODY_REQUIRES_RCP2))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(section) = section {
+        let paths: BodyPaths = serde_yaml::from_value(section)
+            .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
+        if [&paths.card, &paths.urdf]
+            .iter()
+            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
+        {
+            return Err(body_error(
+                path,
+                "`body.card` and `body.urdf` must be relative file paths",
+            ));
+        }
+        return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
+    }
+
+    let exists = |name| {
+        let source = base.join(name);
+        source
+            .try_exists()
+            .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
+    };
+    match (exists(DEFAULT_CARD)?, exists(DEFAULT_URDF)?) {
+        (true, true) => BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF).map(Some),
+        (false, false) => Ok(None),
+        (card_exists, _) => {
+            let missing = if card_exists {
+                DEFAULT_URDF
+            } else {
+                DEFAULT_CARD
+            };
+            Err(body_error(&base.join(missing), "missing default Body file"))
+        }
+    }
+}
+
 impl RcpManifest {
-    /// Parse RCP 1 manifest text.
+    /// Parse manifest text without resolving version-specific sources.
     ///
     /// # Errors
     ///
@@ -294,12 +342,6 @@ impl RcpManifest {
     pub fn parse(yaml: &str) -> Result<Self, String> {
         let manifest = Self::parse_yaml(yaml)?;
         manifest.check_surface()?;
-        if manifest.driver.is_some() {
-            return Err(DRIVER_REQUIRES_RCP2.into());
-        }
-        if manifest.body.is_some() {
-            return Err(BODY_REQUIRES_RCP2.into());
-        }
         Ok(manifest)
     }
 
@@ -342,6 +384,14 @@ impl RcpManifest {
     ///
     /// As [`Self::load`], or a Body error if the section or a source is invalid.
     pub fn load_full_for(path: &Path, rcp: Rcp) -> Result<LoadedManifest, RcpdError> {
+        Self::load_with_release_list(path, rcp, release::RELEASE_FIXTURES)
+    }
+
+    pub(crate) fn load_with_release_list(
+        path: &Path,
+        rcp: Rcp,
+        list: &str,
+    ) -> Result<LoadedManifest, RcpdError> {
         let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
             path: path.to_path_buf(),
             source,
@@ -357,38 +407,11 @@ impl RcpManifest {
         let driver = manifest.resolve_driver(&text, rcp).map_err(invalid)?;
         manifest.check_surface().map_err(invalid)?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let mut body = if let Some(section) = manifest.body.take() {
-            if !rcp.is_v2() {
-                return Err(body_error(path, BODY_REQUIRES_RCP2));
-            }
-            let paths: BodyPaths = serde_yaml::from_value(section).map_err(|e| {
-                body_error(path, format!("`body` requires card and urdf paths: {e}"))
-            })?;
-            if [&paths.card, &paths.urdf]
-                .iter()
-                .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
-            {
-                return Err(body_error(
-                    path,
-                    "`body.card` and `body.urdf` must be relative file paths",
-                ));
-            }
-            Some(BodyView::load(base, &paths.card, &paths.urdf)?)
-        } else if rcp.is_v2() {
-            let exists = |name| {
-                let source = base.join(name);
-                source
-                    .try_exists()
-                    .map_err(|e| body_error(&source, format!("cannot check file: {e}")))
-            };
-            if exists(DEFAULT_CARD)? && exists(DEFAULT_URDF)? {
-                Some(BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF)?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
+        // Fail closed: without an arm Body no limit check applies to a driver command.
+        if driver.is_some() && !body.as_ref().is_some_and(BodyView::is_arm) {
+            return Err(body_error(path, "`driver` requires an arm Body"));
+        }
         if body.is_some()
             && manifest
                 .tools
@@ -424,7 +447,7 @@ impl RcpManifest {
         if let (Some(body), Some(graph), Some(graph_text)) =
             (&mut body, &manifest.graph, graph_text)
         {
-            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes);
+            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes, list);
         }
         if let (Some(body), Some(driver)) = (&mut body, &driver) {
             body.reconcile_cameras(&driver.cameras);

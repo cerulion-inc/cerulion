@@ -401,7 +401,7 @@ const BODY_STANZA: &str = "body: {card: body/robot-card.yaml, urdf: body/robot.u
 
 #[test]
 fn invalid_body_refuses_on_one_stderr_line_before_starting() {
-    // docs/rcp.md:620-624.
+    // docs/rcp.md: The Body (RCP 2, experimental).
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("rcp.yaml");
     let receipts = dir.path().join("state/receipts.jsonl");
@@ -413,6 +413,10 @@ fn invalid_body_refuses_on_one_stderr_line_before_starting() {
         ("1", BODY_STANZA, "rcp.yaml", "CERULION_RCP=2"),
         ("1", "body: null", "rcp.yaml", "CERULION_RCP=2"),
         ("2", "body: null", "rcp.yaml", "card"),
+        ("2", "body: {card: x}", "rcp.yaml", "missing field `urdf`"),
+        ("2", "body: {card: x, urdf: y, extra: z}", "rcp.yaml", "unknown field `extra`"),
+        ("2", "body: {card: ' ', urdf: y}", "rcp.yaml", "relative"),
+        ("2", "body: {card: body/robot-card.yaml, urdf: absent.urdf}", "absent.urdf", "cannot read"),
         ("2", "body: {card: /outside, urdf: robot.urdf}", "rcp.yaml", "relative"),
         ("2", "body: {card: missing.yaml, urdf: robot.urdf}", "missing.yaml", "cannot read"),
         ("2", "body: {card: body, urdf: robot.urdf}", "body", "regular file"),
@@ -421,22 +425,74 @@ fn invalid_body_refuses_on_one_stderr_line_before_starting() {
     ];
     for (version, yaml, file, reason) in cases {
         std::fs::write(&manifest, yaml).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"))
-            .arg("--manifest")
-            .arg(&manifest)
-            .arg("--receipts")
-            .arg(&receipts)
-            .env(RCP_ENV, version)
-            .env("RUST_LOG", "off")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{stderr}");
-        assert!(out.stdout.is_empty() && !receipts.parent().unwrap().exists());
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(stderr.contains(file) && stderr.contains(reason), "{stderr}");
+        assert_body_startup_refusal(&manifest, &receipts, version, file, reason);
     }
+    std::fs::write(dir.path().join("body/robot.urdf"), BODY_URDF).unwrap();
+    let tool = TOOLS_YAML.replace("arm.peek", "describe_robot");
+    std::fs::write(&manifest, format!("{BODY_STANZA}\n{tool}")).unwrap();
+    assert_body_startup_refusal(
+        &manifest,
+        &receipts,
+        "2",
+        "rcp.yaml",
+        "`describe_robot` is built in",
+    );
+}
+
+fn assert_body_startup_refusal(
+    manifest: &Path,
+    receipts: &Path,
+    version: &str,
+    file: &str,
+    reason: &str,
+) {
+    let out = run_bin(manifest, receipts, version);
+    let lines = stderr_lines(&out);
+    assert_eq!(out.status.code(), Some(1), "{lines:?}");
+    assert!(out.stdout.is_empty() && !receipts.parent().unwrap().exists());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(file) && lines[0].contains(reason),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn either_missing_default_body_file_refuses_before_creating_receipts() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    for (present, bytes, missing) in [
+        ("robot-card.yaml", BODY_CARD, "robot.urdf"),
+        ("robot.urdf", BODY_URDF, "robot-card.yaml"),
+    ] {
+        let (dir, _, manifest, receipts, _) = env("half_body", "");
+        let body = dir.path().join("body");
+        std::fs::create_dir(&body).unwrap();
+        std::fs::write(body.join(present), bytes).unwrap();
+        assert_body_startup_refusal(
+            &manifest,
+            &receipts,
+            "2",
+            missing,
+            "missing default Body file",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_default_body_file_that_cannot_be_checked_refuses_startup() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    let (dir, _, manifest, receipts, _) = env("unreadable_body", "");
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::os::unix::fs::symlink("robot-card.yaml", body.join("robot-card.yaml")).unwrap();
+    assert_body_startup_refusal(
+        &manifest,
+        &receipts,
+        "2",
+        "robot-card.yaml",
+        "cannot check file",
+    );
 }
 
 #[test]
@@ -461,7 +517,7 @@ fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
     ];
     for (i, (version, stanza, served)) in cases.into_iter().enumerate() {
         if i == 3 {
-            std::fs::remove_file(&urdf).unwrap();
+            std::fs::remove_dir_all(&body).unwrap();
         }
         std::fs::write(&manifest, format!("{base}{stanza}\n")).unwrap();
         let receipts = dir.path().join(format!("{i}.jsonl"));
@@ -514,4 +570,43 @@ fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
         let _ = daemon.stop();
     }
     assert_eq!(graph.tools(), ["arm.peek", "arm.peek"]);
+}
+
+#[test]
+fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom_motion() {
+    // docs/rcp.md: The Body (RCP 2, experimental) and URDF and limits.
+    let (dir, prefix, manifest, receipts, _) = env("unsafe_body", "");
+    let graph = Graph::spawn(&prefix);
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(
+        body.join("robot-card.yaml"),
+        BODY_CARD.replace("shoulder", "spare"),
+    )
+    .unwrap();
+    std::fs::write(
+        body.join("robot.urdf"),
+        BODY_URDF.replace(" velocity=\"2\"", ""),
+    )
+    .unwrap();
+
+    let mut daemon = Daemon::spawn(&manifest, &receipts, Some("2"));
+    let (error, body) = daemon.call("describe_robot", json!({}));
+    assert!(!error);
+    assert_eq!(
+        body["differences"],
+        json!([
+            {"kind":"card_joint_not_in_urdf","joint":"spare","group":"arm"},
+            {"kind":"urdf_joint_not_in_card","joint":"shoulder"}
+        ])
+    );
+    assert_eq!(
+        body["limits"],
+        json!({"complete":false,"missing":[{"joint":"shoulder","fields":["velocity"]}]})
+    );
+    let (error, denied) = daemon.call("arm.step", json!({"q":0.0}));
+    assert!(error);
+    assert_eq!(denied["error"]["code"], "limits_missing");
+    assert!(!daemon.call("arm.peek", json!({})).0);
+    assert_eq!(graph.tools(), ["arm.peek"]);
 }

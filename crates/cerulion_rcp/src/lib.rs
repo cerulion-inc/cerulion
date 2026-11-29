@@ -44,6 +44,30 @@ impl From<serde_json::Error> for FrameError {
     }
 }
 
+// Every frame holds only objects, strings, numbers, booleans and null, but
+// serde's derived readers also take a struct from an array of its fields.
+// A remote call's `caller` is dropped unread, so its shape is not checked.
+fn refuse_arrays(json: &str) -> Result<(), FrameError> {
+    fn holds_array(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(_) => true,
+            serde_json::Value::Object(map) => map.values().any(holds_array),
+            _ => false,
+        }
+    }
+    let frame: serde_json::Value = serde_json::from_str(json)?;
+    let holds = match &frame {
+        serde_json::Value::Object(map) => {
+            (map.iter()).any(|(key, value)| key != "caller" && holds_array(value))
+        }
+        other => holds_array(other),
+    };
+    if holds {
+        return Err(FrameError::Json("a frame holds no JSON arrays".into()));
+    }
+    Ok(())
+}
+
 fn check_finite(value: f64, field: impl FnOnce() -> String) -> Result<(), FrameError> {
     if !value.is_finite() {
         return Err(FrameError::NonFinite { field: field() });
@@ -122,6 +146,7 @@ struct RawCommandFrame<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoveJointsArgs {
+    #[serde(deserialize_with = "unique_joints")]
     targets: IndexMap<String, JointTarget>,
     stop_generation: u64,
 }
@@ -140,6 +165,7 @@ struct ReasonArgs<G> {
 impl CommandFrame {
     /// Parse and validate a JSON command frame from `driver.command_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let raw: RawCommandFrame<'_> = serde_json::from_str(json)?;
         let args = raw.args.get();
         let command = match raw.tool.as_str() {
@@ -267,7 +293,11 @@ pub struct Outcome {
     /// Sequence number of the driver [`Observation`] matching this state.
     pub observation_seq: u64,
     /// Optional per-joint target and final positions, preserving insertion order.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "unique_joints_opt"
+    )]
     pub joints: Option<IndexMap<String, JointResult>>,
     /// Emergency-stop status at the moment the outcome was produced.
     pub stop: StopStatus,
@@ -276,6 +306,7 @@ pub struct Outcome {
 impl Outcome {
     /// Parse and validate a JSON outcome frame from `driver.outcome_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let frame: Self = serde_json::from_str(json)?;
         frame.validate().map(|()| frame)
     }
@@ -343,6 +374,44 @@ fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Er
     Option::deserialize(d)
 }
 
+// A joint named twice is ambiguous; serde's map default keeps the last entry silently.
+fn unique_joints<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+) -> Result<IndexMap<String, V>, D::Error> {
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
+        type Value = IndexMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of joint names")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = IndexMap::new();
+            while let Some((joint, value)) = map.next_entry::<String, V>()? {
+                if out.contains_key(&joint) {
+                    return Err(serde::de::Error::custom(format!(
+                        "joint `{joint}` appears twice"
+                    )));
+                }
+                out.insert(joint, value);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+fn unique_joints_opt<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<IndexMap<String, V>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(bound = "V: Deserialize<'de>")]
+    struct Wrap<V>(#[serde(deserialize_with = "unique_joints")] IndexMap<String, V>);
+    Ok(Option::<Wrap<V>>::deserialize(d)?.map(|w| w.0))
+}
+
 /// Periodic driver observation published on `driver.observation_topic`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,6 +421,7 @@ pub struct Observation {
     /// Deterministic source timestamp in nanoseconds from the joint state stamp.
     pub observed_at_ns: u64,
     /// Measured samples keyed by URDF joint name, preserving insertion order.
+    #[serde(deserialize_with = "unique_joints")]
     pub joints: IndexMap<String, JointSample>,
     /// Emergency-stop latch status and generation.
     pub stop: ObservedStop,
@@ -365,6 +435,7 @@ pub struct Observation {
 impl Observation {
     /// Parse and validate a JSON observation frame from `driver.observation_topic`.
     pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
         let frame: Self = serde_json::from_str(json)?;
         frame.validate().map(|()| frame)
     }

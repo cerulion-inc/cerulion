@@ -628,7 +628,8 @@ status 1.
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
 Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. RCP 1 rejects the key and ignores the default files.
+both files exist. If exactly one exists, startup refuses and names the
+missing file. RCP 1 rejects the key and ignores the default files.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
@@ -666,8 +667,8 @@ attribute.
 
 Every group entry must name a non-fixed URDF joint, and every non-fixed
 URDF joint must occur exactly once in the groups. A name, count or
-membership difference blocks motion (`body_mismatch`). You can still read
-the Body and inspect each difference.
+membership difference prevents motion. You can still read the Body and
+inspect each difference.
 
 ### Body JSON
 
@@ -681,30 +682,35 @@ the Body and inspect each difference.
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
 | `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
 | `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
-| `differences[]` | Each row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. |
+| `differences[]` | A joint row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. Any joint row makes motion refuse with `body_mismatch`. A camera row has `kind` `camera_not_in_card` and a `camera` (a `driver.cameras` name the card does not list), has no `joint`, and does not block motion. Joint rows come first. |
 | `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
 
 ### Release-listed simulations
 
 Under RCP 2, the daemon logs `plan=simulation` only when the workspace
 matches a release-listed fixture and the loaded `body/robot.urdf` digest
-matches its copy entry in `assets.lock`. Otherwise it logs `plan=real` and
-the Body stays `unconfirmed`.
+matches the fetched URDF pin in `assets.lock`. Otherwise it logs `plan=real` and
+the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
 
 The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
-`assets.lock`, every file under the graph's `nodes/<type>/` directories
-(except `target/`), `scene/`, `sim/pyproject.toml` and `sim/uv.lock`. It hashes
-the relative paths and exact bytes in sorted path order. Changing any of
-those files, adding an unlisted node type, or changing the fetched URDF
-keeps the Body unconfirmed. Fixture entries must be regular files or
-directories within the workspace; symbolic links are ineligible.
+`assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
+`sim/pyproject.toml` and `sim/uv.lock`. At any depth it skips directories
+named `__pycache__` or `target` and regular files named `.DS_Store`. It hashes
+the remaining relative file paths and exact bytes in sorted path order.
+Changing any of those files, adding an unlisted node type, or changing the
+fetched URDF keeps the Body unconfirmed. Fixture entries must be regular
+files or directories within the workspace; symbolic links are ineligible.
 
 ### Arm driver tools
 
 Under RCP 2, `driver` replaces `journal`; the manifest cannot set both.
 `command_topic`, `outcome_topic` and `observation_topic` are distinct,
 absolute `std_msgs/String` topics. The experimental `cameras` map reserves
-absolute image topics by name. RCP 1 rejects `driver`.
+absolute image topics by name. Camera names use the characters of tool
+names. No driver or camera topic may repeat another one, a `state` topic or
+an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
+(a card with `embodiment: arm`): without one the daemon refuses to start,
+because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
 An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
 reads the newest driver observation as JSON, even while stopped, or returns
@@ -721,32 +727,43 @@ every targeted joint in an observation received less than one second ago.
 
 A move writes an intent receipt before publishing. Its deadline is the
 greatest absolute target distance divided by its requested speed, plus three
-seconds. If the driver does not answer, the result is `unknown` with
-`may_have_executed: true`, and the daemon engages the e-stop. After dispatch,
-the deadline and receipt still apply if the MCP client cancels its request.
-An answered command returns `operation_id`, `outcome`, optional `reason`,
+seconds. If the driver does not answer, answers `unknown`, or its answer
+cannot be receipted, the result is `unknown` with `may_have_executed: true`,
+and the daemon engages the e-stop. After dispatch, the deadline and receipt
+still apply if the MCP client cancels its request; a move cancelled before
+dispatch is not published. An answered command returns `operation_id`, `outcome`, optional `reason`,
 `observation_seq`, optional `joints`, `stop` and a terminal `receipt`.
 
 `hold` and `estop` can reach the driver while a move waits for an outcome.
-`hold` is refused while latched. Both urgent commands write their intent
-receipt after dispatch. An acknowledged stop's `motion` can be `stopping`;
-read `state` to see how the joints settle.
+`hold` is refused while latched. Because both only reduce motion, they
+publish first and write their intent receipt right after. A receipt that
+cannot be written is logged as an error, and the published command stands.
+An acknowledged stop's `motion` can be `stopping`; read `state` to see how
+the joints settle.
 
 Under RCP 2 all four commands carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
-`estop_clear` uses the observed stop generation and opens the daemon's latch
-only after the driver acknowledges that generation and the terminal receipt
-is durable. A newer stop wins, and the latch file stays on disk.
+`estop_clear` needs a driver observation received less than one second ago;
+otherwise it returns `source_stale` and publishes nothing. It uses the
+observed stop generation and opens the daemon's latch only after the driver
+acknowledges that generation and the terminal receipt is durable. A newer
+stop wins, and the latch file stays on disk.
 
 ### Camera images
 
-`look {"camera":"front"}` reads the newest frame from the named
-`driver.cameras` topic, even while e-stopped. It writes a read receipt and
-sends no command. An unknown camera or bad arguments returns `invalid_args`.
-A configured camera that has sent no valid frame returns `source_stale`.
+An arm Body under RCP 2 adds `look {camera}`. `look {"camera":"front"}`
+reads the newest frame from the named `driver.cameras` topic, even while
+e-stopped. It writes a read receipt and sends no command. An unknown camera
+or bad arguments returns `invalid_args`. A configured camera that has sent
+no valid frame returns `source_stale`.
 
 The first MCP content block is JSON text with `camera`, `seq`,
 `observed_at_ns`, `mime_type`, `width`, `height` and `sha256`. The second is
 an MCP image carrying the unchanged encoded bytes (`image/png` for the
-SO-101 cameras). A camera topic without a corresponding camera in the Robot
-card appears in the Body's `differences`. Private frames remain local.
+SO-101 cameras).
+
+A `driver.cameras` entry that the Robot card does not name appears in the
+Body's `differences` as `camera_not_in_card`; it does not block motion. A
+frame keeps the producer scope seen when it was captured: a remote caller
+asking for a frame captured from an excluded or unavailable producer gets
+`local_only`, and the call is receipted `denied`.

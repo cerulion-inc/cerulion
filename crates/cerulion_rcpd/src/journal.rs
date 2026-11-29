@@ -21,7 +21,10 @@
 //! pending. A latch-gated call (every mutating tool) is published only while
 //! the shared e-stop latch is clear; the check runs immediately before the
 //! publish. A latch-gated call whose caller stopped waiting is never
-//! published.
+//! published. Under RCP 2 the driver's `hold`, `estop` and `estop_clear`
+//! also ride the urgent queue, so none waits behind a slow call or a move;
+//! `move_joints` rides the normal queue. An arm command other than a stop is
+//! dropped once its caller is gone.
 //!
 //! Because the calls topic is an input the graph consumes, a `--record` bag
 //! holds every published call, and `cerulion bag play --resim all --verify`
@@ -100,6 +103,7 @@ struct CallRequest {
     arm: Option<ArmAdmission>,
 }
 
+#[derive(Debug)]
 pub(crate) enum ArmLane {
     Move { arrived: Instant },
     Hold,
@@ -456,6 +460,33 @@ fn gate(bypass_latch: bool, latch: &AtomicBool, reply_closed: impl FnOnce() -> b
     }
 }
 
+/// What happens at dispatch to an arm command that passed [`gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmGate {
+    /// Publish the frame.
+    Publish,
+    /// The caller is gone; nothing is published or answered.
+    Drop,
+    /// Answer [`JournalError::SourceStale`]; nothing is published.
+    Stale,
+}
+
+/// A stop always publishes. Any other arm command is dropped once its caller
+/// is gone, and a move or clear whose observation arrived [`DRIVER_FRESHNESS`]
+/// or longer before `now` is refused.
+fn arm_gate(lane: &ArmLane, caller_gone: bool, now: Instant) -> ArmGate {
+    match lane {
+        ArmLane::Stop => ArmGate::Publish,
+        _ if caller_gone => ArmGate::Drop,
+        ArmLane::Move { arrived } | ArmLane::Clear { arrived }
+            if now.saturating_duration_since(*arrived) >= DRIVER_FRESHNESS =>
+        {
+            ArmGate::Stale
+        }
+        _ => ArmGate::Publish,
+    }
+}
+
 /// The smallest `std_msgs/String` payload a reader can be built over: the
 /// fixed section plus one 8-byte offset table entry per variable field.
 const MIN_STRING_PAYLOAD: usize = RosString::WIRE_FIXED_SIZE + 8 * RosString::VARIABLE_FIELD_COUNT;
@@ -617,19 +648,18 @@ impl Ports {
             Gate::Drop => return,
         }
         if let Some(arm) = &request.arm {
-            if !matches!(arm.lane, ArmLane::Stop)
-                && (request.reply.is_closed()
-                    || arm
-                        .cancelled
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::SeqCst)))
-            {
-                return;
-            }
-            if matches!(arm.lane, ArmLane::Move { arrived } | ArmLane::Clear { arrived } if arrived.elapsed() >= DRIVER_FRESHNESS)
-            {
-                let _ = request.reply.send(Err(JournalError::SourceStale));
-                return;
+            let caller_gone = request.reply.is_closed()
+                || arm
+                    .cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+            match arm_gate(&arm.lane, caller_gone, Instant::now()) {
+                ArmGate::Publish => {}
+                ArmGate::Drop => return,
+                ArmGate::Stale => {
+                    let _ = request.reply.send(Err(JournalError::SourceStale));
+                    return;
+                }
             }
         }
         let topic = self.calls_topic.clone();
@@ -748,7 +778,35 @@ impl Ports {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use super::{decode_string, gate, Gate};
+    use std::time::{Duration, Instant};
+
+    use super::{arm_gate, decode_string, gate, ArmGate, ArmLane, Gate, DRIVER_FRESHNESS};
+
+    #[test]
+    fn an_arm_command_is_dropped_without_its_caller_and_refused_on_an_aged_observation() {
+        // docs/rcp.md, Arm driver tools: a move needs an observation received
+        // less than one second ago, and a refusal publishes no command.
+        let now = Instant::now();
+        let young = now - (DRIVER_FRESHNESS - Duration::from_millis(1));
+        let aged = now - DRIVER_FRESHNESS;
+        for (lane, caller_gone, expected) in [
+            (ArmLane::Stop, true, ArmGate::Publish),
+            (ArmLane::Stop, false, ArmGate::Publish),
+            (ArmLane::Hold, false, ArmGate::Publish),
+            (ArmLane::Hold, true, ArmGate::Drop),
+            (ArmLane::Move { arrived: now }, false, ArmGate::Publish),
+            (ArmLane::Move { arrived: young }, false, ArmGate::Publish),
+            (ArmLane::Move { arrived: aged }, false, ArmGate::Stale),
+            (ArmLane::Move { arrived: aged }, true, ArmGate::Drop),
+            (ArmLane::Clear { arrived: young }, false, ArmGate::Publish),
+            (ArmLane::Clear { arrived: aged }, false, ArmGate::Stale),
+            (ArmLane::Clear { arrived: now }, true, ArmGate::Drop),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(arm_gate(&lane, caller_gone, now), expected, "{lane:?}");
+            }
+        }
+    }
 
     #[test]
     fn cached_state_visibility_never_promotes_a_private_or_retired_origin() {

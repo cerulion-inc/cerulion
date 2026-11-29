@@ -139,7 +139,7 @@ impl ToolHost {
             let answer = match dispatch.answer().await {
                 Ok(value) => Outcome::parse(&value.to_string()).map_err(|error| error.to_string()),
                 Err(error) if published => Err(error.to_string()),
-                Err(error) => return Err(self.arm_dispatch_failure(&call, error)),
+                Err(error) => return Err(call.dispatch_failure(error)),
             };
             if overtaken() {
                 return Err(refuse_overtaken());

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+//! RCP 2 driver vectors: the manifest `driver` section, `state`, `hold`,
+//! `estop` and `estop_clear` with stop generations, over MCP against a
+//! hand-driven stand-in driver. Each test cites the `docs/rcp.md` section it pins.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +18,7 @@ use cerulion_rcpd::{
     server::RcpServer,
 };
 use cerulion_rcpd::{
-    tools::{ensure_latch_file, latch_path, ReceiptLock, ToolHost},
+    tools::{ensure_latch_file, latch_path, ReceiptLock, ReceiptSink, ToolHost},
     Rcp,
 };
 use native_ros2_messages::std_msgs::String as RosString;
@@ -31,15 +34,18 @@ use super::{
     receipt_pairs,
 };
 
-const CARD: &str = include_str!("../fixtures/body-arm-card.yaml");
-const URDF: &str = include_str!("../fixtures/body-arm.urdf");
-const WAIT: Duration = Duration::from_secs(15);
+pub(crate) const CARD: &str = include_str!("../fixtures/body-arm-card.yaml");
+pub(crate) const URDF: &str = include_str!("../fixtures/body-arm.urdf");
+pub(crate) const WAIT: Duration = Duration::from_secs(15);
+const BODY: &str = include_str!("../fixtures/body-arm-expected.json");
 
-struct Driver {
+pub(crate) struct Driver {
     commands: CerulionSubscriber,
     outcomes: CerulionPublisher,
     observations: CerulionPublisher,
-    seen: VecDeque<Value>,
+    pub(crate) observation_topic: String,
+    seen: VecDeque<String>,
+    seq: u64,
 }
 
 impl Driver {
@@ -49,12 +55,13 @@ impl Driver {
                 let ros = RosString::build_reader(msg.payload());
                 let text = ros.data().unwrap();
                 CommandFrame::parse(text).expect("typed command");
-                self.seen.push_back(serde_json::from_str(text).unwrap());
+                self.seen.push_back(text.to_owned());
             })
             .unwrap();
     }
 
-    async fn next(&mut self) -> Value {
+    /// The next command frame exactly as published.
+    pub(crate) async fn next_raw(&mut self) -> String {
         tokio::time::timeout(WAIT, async {
             loop {
                 self.drain();
@@ -68,7 +75,22 @@ impl Driver {
         .expect("driver received command")
     }
 
-    fn outcome(
+    pub(crate) async fn next(&mut self) -> Value {
+        serde_json::from_str(&self.next_raw().await).unwrap()
+    }
+
+    /// Whether no command arrives within `settle`.
+    pub(crate) async fn quiet_for(&mut self, settle: Duration) -> bool {
+        tokio::time::sleep(settle).await;
+        self.drain();
+        self.seen.is_empty()
+    }
+
+    pub(crate) fn answer(&mut self, frame: &Value) {
+        publish_json(&mut self.outcomes, frame);
+    }
+
+    pub(crate) fn outcome(
         &mut self,
         command: &Value,
         kind: &str,
@@ -81,39 +103,47 @@ impl Driver {
         if let Some(reason) = reason {
             frame["reason"] = reason.into();
         }
-        publish_json(&mut self.outcomes, &frame);
+        self.answer(&frame);
     }
 
-    fn observe(&mut self, generation: u64, latched: bool) {
+    /// Publish an observation of the shoulder at 0.25; returns its `seq`.
+    pub(crate) fn observe(&mut self, generation: u64, latched: bool) -> u64 {
+        let seq = self.seq;
+        self.seq += 1;
         publish_json(
             &mut self.observations,
             &json!({
-                "seq":11,"observed_at_ns":17,"motion":if latched {"stopped"} else {"idle"},"operation":null,
+                "seq":seq,"observed_at_ns":17,"motion":if latched {"stopped"} else {"idle"},"operation":null,
                 "stop":{"latched":latched,"generation":generation},
                 "joints":{"shoulder":{"position":0.25,"velocity":0,"effort":0}},
             }),
         );
+        seq
     }
 }
 
-struct Rig {
-    client: RunningService<RoleClient, ()>,
-    driver: Driver,
-    receipts: PathBuf,
-    latch: Arc<AtomicBool>,
-    cameras: CameraHost,
-    front: Option<CerulionPublisher>,
-    manager: Arc<TransportManager>,
-    host: Arc<ToolHost>,
+pub(crate) struct Rig {
+    pub(crate) client: RunningService<RoleClient, ()>,
+    pub(crate) driver: Driver,
+    pub(crate) receipts: PathBuf,
+    pub(crate) latch: Arc<AtomicBool>,
+    pub(crate) sink: ReceiptSink,
+    pub(crate) host: Arc<ToolHost>,
+    pub(crate) manager: Arc<TransportManager>,
+    pub(crate) cameras: CameraHost,
+    /// The `front` camera's publisher, when the rig maps cameras.
+    pub(crate) front: Option<CerulionPublisher>,
     _dir: tempfile::TempDir,
 }
 
 impl Rig {
-    async fn start(card: &str, urdf: &str, confirmed: bool, latched: bool) -> Self {
+    pub(crate) async fn start(card: &str, urdf: &str, confirmed: bool, latched: bool) -> Self {
         Self::start_with_cameras(card, urdf, confirmed, latched, false).await
     }
 
-    async fn start_with_cameras(
+    /// [`Self::start`], mapping `front` (in the card) and `spare` (not in it)
+    /// to camera topics when `with_cameras` is set.
+    pub(crate) async fn start_with_cameras(
         card: &str,
         urdf: &str,
         confirmed: bool,
@@ -125,13 +155,13 @@ impl Rig {
         std::fs::write(dir.path().join("body/robot-card.yaml"), card).unwrap();
         std::fs::write(dir.path().join("body/robot.urdf"), urdf).unwrap();
         let tag = unique("arm_vectors");
-        let camera_yaml = if with_cameras {
+        let manifest = dir.path().join("rcp.yaml");
+        let cameras = if with_cameras {
             format!("  cameras: {{front: /{tag}/front, spare: /{tag}/spare}}\n")
         } else {
             String::new()
         };
-        let manifest = dir.path().join("rcp.yaml");
-        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{camera_yaml}")).unwrap();
+        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{cameras}")).unwrap();
         let mut loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
         if confirmed {
             Arc::get_mut(loaded.body.as_mut().unwrap())
@@ -158,7 +188,9 @@ impl Rig {
             commands: mgr.create_subscriber(&loaded.journal.calls_topic).unwrap(),
             outcomes: publisher(&loaded.journal.results_topic),
             observations: publisher(&loaded.driver.as_ref().unwrap().observation_topic),
+            observation_topic: loaded.driver.as_ref().unwrap().observation_topic.clone(),
             seen: VecDeque::new(),
+            seq: 11,
         };
         let front = with_cameras.then(|| publisher(&format!("/{tag}/front")));
         let cameras =
@@ -169,9 +201,10 @@ impl Rig {
             .with_rcp(Rcp::V2)
             .with_body(loaded.body)
             .with_camera_feed(cameras.feed());
+        let sink = host.receipt_sink();
+        let host = Arc::new(host);
         latch.store(latched, Ordering::SeqCst);
         let feed = GraphSource::new(mgr.clone(), loaded.identity).feed();
-        let host = Arc::new(host);
         let server = RcpServer::with_tools(feed, host.clone(), loaded.state);
         let (client, peer) = tokio::io::duplex(65536);
         tokio::spawn(async move { server.serve(peer).await.unwrap().waiting().await });
@@ -181,21 +214,26 @@ impl Rig {
             driver,
             receipts,
             latch,
+            sink,
+            host,
+            manager: mgr,
             cameras,
             front,
-            manager: mgr,
-            host,
             _dir: dir,
         }
     }
 
-    async fn observe(&mut self, generation: u64, latched: bool) {
-        self.driver.observe(generation, latched);
+    /// Publish an observation and wait until `state` serves it.
+    pub(crate) async fn observe(&mut self, generation: u64, latched: bool) {
+        let seq = self.driver.observe(generation, latched);
         tokio::time::timeout(WAIT, async {
             loop {
                 let (_, state) = call(&self.client, "state", json!({})).await;
-                if state["stop"] == json!({"generation":generation,"latched":latched}) {
-                    assert_eq!(state["observed_at_ns"], 17);
+                if state["seq"] == seq {
+                    assert_eq!(
+                        state["stop"],
+                        json!({"generation":generation,"latched":latched})
+                    );
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -204,9 +242,42 @@ impl Rig {
         .await
         .unwrap();
     }
+
+    /// `name` called by a remote caller, as its error code or `ok`.
+    pub(crate) async fn remote(&self, name: &str, args: Value) -> String {
+        let reply = cerulion_rcpd::caller::scope(
+            "iroh:arm-oracle".into(),
+            self.host
+                .call(name, Some(args.as_object().unwrap().clone())),
+        )
+        .await;
+        let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
+        body["error"]["code"].as_str().unwrap_or("ok").to_owned()
+    }
+
+    /// The receipt stages written for `verb`, in log order.
+    pub(crate) fn stages(&self, verb: &str) -> Vec<String> {
+        stages(&self.receipts, verb)
+    }
+
+    /// The `{seq, hash}` of the newest receipt, as a terminal result names it.
+    pub(crate) fn newest_receipt(&self) -> Value {
+        let entries = cerud::receipt::read_all(&self.receipts).unwrap();
+        let newest = entries.last().unwrap();
+        json!({"seq":newest.seq,"hash":newest.entry_hash})
+    }
 }
 
-async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> (bool, Value) {
+/// The receipt stages written for `verb` in the log at `receipts`, in order.
+pub(crate) fn stages(receipts: &Path, verb: &str) -> Vec<String> {
+    receipt_pairs(receipts)
+        .into_iter()
+        .filter(|(v, _)| v == verb)
+        .map(|(_, stage)| stage)
+        .collect()
+}
+
+pub(crate) async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> (bool, Value) {
     let reply = client
         .call_tool(
             CallToolRequestParams::new(name.to_owned())
@@ -220,313 +291,634 @@ async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> (bool, Valu
     )
 }
 
-fn target(joint: &str, position: f64, speed: f64) -> Value {
-    json!({"targets":{(joint):{"position":position,"speed":speed}}})
+/// A terminal result without its `receipt`, which [`Rig::newest_receipt`] pins.
+pub(crate) fn without_receipt(mut result: Value) -> Value {
+    result.as_object_mut().unwrap().remove("receipt");
+    result
+}
+
+/// A workspace with the arm Body files and `manifest` as `rcp.yaml`.
+fn workspace(dir: &Path, card: &str, manifest: &str) -> PathBuf {
+    std::fs::create_dir_all(dir.join("body")).unwrap();
+    std::fs::write(dir.join("body/robot-card.yaml"), card).unwrap();
+    std::fs::write(dir.join("body/robot.urdf"), URDF).unwrap();
+    let path = dir.join("rcp.yaml");
+    std::fs::write(&path, manifest).unwrap();
+    path
+}
+
+const DRIVER: &str =
+    "driver: {command_topic: /cmd, outcome_topic: /out, observation_topic: /obs}\n";
+
+fn read_tool(name: &str) -> String {
+    format!(
+        "tools:\n  - {{name: {name}, description: d, safety_class: read, input_schema: {{type: object}}}}\n"
+    )
 }
 
 #[test]
-fn the_driver_section_is_versioned_and_excludes_the_journal() {
-    // docs/rcp.md:704-707.
-    let manifest = "driver: {command_topic: /cmd, outcome_topic: /out, observation_topic: /obs}\n";
-    assert!(RcpManifest::parse(manifest)
-        .unwrap_err()
-        .contains("CERULION_RCP=2"));
+fn the_driver_section_refuses_every_invalid_form() {
+    // docs/rcp.md, Arm driver tools: the driver topics, camera names, the
+    // arm Body requirement and the RCP number.
+    let topic = |t: &str| format!("driver topic {t:?} must be absolute and used once");
+    let swap = |from: &str, to: &str| DRIVER.replace(from, to);
+    let with = |extra: &str| format!("{DRIVER}{extra}");
+    let cameras = |map: &str| swap("/obs}", &format!("/obs, cameras: {map}}}"));
+    let builtin =
+        |name: &str| format!("`{name}` is built in and cannot be declared with an arm Body");
+    let both = String::from("`driver` and `journal` cannot both be set");
+    let arm = String::from("`driver` requires an arm Body");
+    let quadruped = CARD.replace("embodiment: arm", "embodiment: quadruped");
+    let mut rows: Vec<(String, &str, Rcp, String)> = vec![
+        (
+            DRIVER.into(),
+            CARD,
+            Rcp::V1,
+            "`driver` requires CERULION_RCP=2".into(),
+        ),
+        (DRIVER.into(), &quadruped, Rcp::V2, arm.clone()),
+    ];
+    for (manifest, expected) in [
+        (with("journal: {}\n"), both.clone()),
+        (with("journal: {calls_topic: /calls}\n"), both),
+        (swap("/cmd", "cmd"), topic("cmd")),
+        (swap("/cmd", "/"), topic("/")),
+        (swap("/out", "/cmd"), topic("/cmd")),
+        (swap("/obs", "/out"), topic("/out")),
+        (cameras("{front: /cmd}"), topic("/cmd")),
+        (cameras("{front: cam}"), topic("cam")),
+        (cameras("{front: /f, wrist: /f}"), topic("/f")),
+        (with("state: [{name: arm, topic: /obs}]\n"), topic("/obs")),
+        (
+            cameras("{front cam: /f}"),
+            "driver camera names must use the same characters as tool names".into(),
+        ),
+        (
+            swap("/obs}", "/obs, rate: 20}"),
+            "unknown field `rate`".into(),
+        ),
+        (
+            swap(", observation_topic: /obs", ""),
+            "missing field `observation_topic`".into(),
+        ),
+        (with(&read_tool("state")), builtin("state")),
+        (with(&read_tool("move_joints")), builtin("move_joints")),
+        (with(&read_tool("hold")), builtin("hold")),
+        (with(&read_tool("look")), builtin("look")),
+    ] {
+        rows.push((manifest, CARD, Rcp::V2, expected));
+    }
+    for (manifest, card, rcp, expected) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let path = workspace(dir.path(), card, &manifest);
+        for _ in 0..2 {
+            let error = RcpManifest::load_full_for(&path, rcp)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&expected), "{manifest}: {error}");
+        }
+    }
+    // No Body files at all: the driver has no limits to apply.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rcp.yaml");
-    for (suffix, error) in [
-        ("journal: {}\n", "cannot both be set"),
-        ("state: [{name: arm, topic: /obs}]\n", "used once"),
-    ] {
-        std::fs::write(&path, format!("{manifest}{suffix}")).unwrap();
-        assert!(RcpManifest::load_full_for(&path, Rcp::V2)
-            .unwrap_err()
-            .to_string()
-            .contains(error));
-    }
+    std::fs::write(&path, DRIVER).unwrap();
+    let error = RcpManifest::load_full_for(&path, Rcp::V2)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&arm), "{error}");
 }
 
-#[tokio::test]
-async fn every_move_refusal_is_receipted_without_publication() {
-    // docs/rcp.md:713-720.
-    let mismatched = CARD.replace("elbow, shoulder", "shoulder");
-    let incomplete = URDF.replace(" effort=\"3\"", "");
-    for (card, urdf, confirmed, latched, inputs) in [
-        (
-            CARD,
-            URDF,
-            true,
-            true,
-            vec![
-                (json!({"targets":{}}), "invalid_args"),
-                (
-                    json!({"targets":{"shoulder":{"position":1,"speed":null}}}),
-                    "invalid_args",
-                ),
-                (target("tip", 0.0, 1.0), "unknown_joint"),
-                (target("shoulder", 1.5001, 2.0), "out_of_limits"),
-                (target("shoulder", -1.25, 2.0001), "out_of_limits"),
-                (target("shoulder", -1.25, 0.0), "out_of_limits"),
-                (target("shoulder", -1.25, 2.0), "estopped"),
-            ],
-        ),
-        (
-            &mismatched,
-            URDF,
-            false,
-            true,
-            vec![(target("shoulder", 0.0, 1.0), "body_mismatch")],
-        ),
-        (
-            CARD,
-            URDF,
-            false,
-            true,
-            vec![(target("shoulder", 0.0, 1.0), "body_unconfirmed")],
-        ),
-        (
-            CARD,
-            &incomplete,
-            true,
-            true,
-            vec![(target("shoulder", 0.0, 1.0), "limits_missing")],
-        ),
-        (
-            CARD,
-            URDF,
-            true,
-            false,
-            vec![(target("shoulder", -1.25, 2.0), "source_stale")],
-        ),
-    ] {
-        let mut rig = Rig::start(card, urdf, confirmed, latched).await;
-        let checks = inputs.len();
-        for (args, expected) in inputs {
-            let (error, result) = call(&rig.client, "move_joints", args).await;
-            assert!(error, "{result}");
-            assert_eq!(result["error"]["code"], expected);
-        }
-        rig.driver.drain();
-        assert!(rig.driver.seen.is_empty());
-        assert_eq!(
-            receipt_pairs(&rig.receipts),
-            vec![("move_joints".into(), "denied".into()); checks]
-        );
-    }
-}
-
-#[tokio::test]
-async fn hold_and_estop_preempt_waiting_moves_and_clear_names_the_stop_generation() {
-    // docs/rcp.md:722-739.
-    let mut rig = Rig::start(CARD, URDF, true, false).await;
-    let tools = rig.client.list_all_tools().await.unwrap();
-    let mv = tools.iter().find(|t| t.name == "move_joints").unwrap();
+#[test]
+fn a_valid_driver_section_rewires_the_journal_and_adds_the_observation_stream() {
+    // docs/rcp.md, Arm driver tools: `driver` replaces `journal`.
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = format!(
+        "{}state: [{{name: arm, topic: /arm}}]\n",
+        DRIVER.replace("/obs}", "/obs, cameras: {front: /f, wrist_2: /w}}")
+    );
+    let path = workspace(dir.path(), CARD, &manifest);
+    let loaded = RcpManifest::load_full_for(&path, Rcp::V2).unwrap();
+    assert_eq!(loaded.journal.calls_topic, "/cmd");
+    assert_eq!(loaded.journal.results_topic, "/out");
+    let driver = loaded.driver.as_ref().unwrap();
     assert_eq!(
-        mv.input_schema["properties"]["targets"]["properties"]["shoulder"]["properties"],
-        json!({"position":{"type":"number","minimum":-1.25,"maximum":1.5},
-            "speed":{"type":"number","exclusiveMinimum":0,"maximum":2.0}})
+        (
+            driver.command_topic.as_str(),
+            driver.outcome_topic.as_str(),
+            driver.observation_topic.as_str()
+        ),
+        ("/cmd", "/out", "/obs")
     );
-    for (tool, latched, generation) in [("hold", false, 0), ("estop", true, 1)] {
-        rig.observe(0, false).await;
-        let args = target("shoulder", 1.5, 2.0);
-        let (movement, (urgent, id)) =
-            tokio::join!(call(&rig.client, "move_joints", args.clone()), async {
-                let command = rig.driver.next().await;
-                assert_eq!(
-                    command["args"],
-                    json!({"targets":args["targets"],"stop_generation":0})
-                );
-                assert_eq!(
-                    receipt_pairs(&rig.receipts).last(),
-                    Some(&("move_joints".into(), "intent".into()))
-                );
-                let (urgent, ()) = tokio::join!(call(&rig.client, tool, json!({})), async {
-                    let frame = rig.driver.next().await;
-                    assert_eq!(frame["tool"], tool);
-                    assert_eq!(frame["args"]["stop_generation"], generation);
-                    rig.driver
-                        .outcome(&command, "preempted", Some(tool), latched, generation);
-                    rig.driver
-                        .outcome(&frame, "completed", None, latched, generation);
-                });
-                (urgent, command["call_id"].clone())
-            });
-        assert!(!movement.0 && !urgent.0);
-        assert_eq!(movement.1["operation_id"], id);
-        assert_eq!(movement.1["outcome"], "preempted");
-        assert_eq!(movement.1["reason"], tool);
-        assert_eq!(urgent.1["outcome"], "completed");
-    }
-    let (refused, hold) = call(&rig.client, "hold", json!({})).await;
-    assert!(refused);
-    assert_eq!(hold["error"]["code"], "estopped");
-    rig.driver.drain();
-    assert!(rig.driver.seen.is_empty());
-    rig.observe(1, true).await;
-    for (acknowledged, outcome) in [(0, "unknown"), (1, "completed")] {
-        let (clear, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
-            let frame = rig.driver.next().await;
-            assert_eq!(frame["tool"], "estop_clear");
-            assert_eq!(frame["args"], json!({"reason":"","stop_generation":1}));
-            assert!(rig.latch.load(Ordering::SeqCst));
-            rig.driver
-                .outcome(&frame, "completed", None, false, acknowledged);
-        });
-        assert_eq!(clear.1["outcome"], outcome);
-        assert_eq!(rig.latch.load(Ordering::SeqCst), acknowledged == 0);
-    }
-    assert!(latch_path(&rig.receipts).exists());
+    assert_eq!(
+        driver.cameras,
+        BTreeMap::from([
+            ("front".into(), "/f".into()),
+            ("wrist_2".into(), "/w".into())
+        ])
+    );
+    let topics: Vec<_> = loaded
+        .journal_state()
+        .into_iter()
+        .map(|state| state.topic)
+        .collect();
+    assert_eq!(topics, ["/arm", "/obs"]);
+    assert_eq!(loaded.state.len(), 1, "the observation is not a resource");
+}
+
+/// A host for `manifest` over the arm card or a non-arm one, without MCP.
+fn host_for(dir: &Path, card: &str, manifest: &str, rcp: Rcp) -> ToolHost {
+    let path = workspace(dir, card, manifest);
+    let loaded = RcpManifest::load_full_for(&path, rcp).unwrap();
+    let receipts = dir.join("receipts.jsonl");
+    let latch = Arc::new(AtomicBool::new(false));
+    let journal = Journal::spawn(
+        manager("arm_catalog"),
+        loaded.journal.clone(),
+        loaded.journal_state(),
+        latch.clone(),
+    )
+    .unwrap();
+    let lock = ReceiptLock::acquire(&receipts).unwrap();
+    ToolHost::open(loaded.tools, journal, latch, &receipts, lock)
+        .unwrap()
+        .with_rcp(rcp)
+        .with_body(loaded.body)
 }
 
 #[tokio::test]
-async fn a_silent_move_reports_uncertainty_and_queues_an_estop() {
-    // docs/rcp.md:722-728.
-    let mut rig = Rig::start(CARD, URDF, true, false).await;
-    rig.observe(0, false).await;
-    let (movement, ()) = tokio::join!(
-        call(&rig.client, "move_joints", target("shoulder", 0.25, 0.5)),
+async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
+    // docs/rcp.md, Arm driver tools: "An arm Body adds `state {}`,
+    // `move_joints {targets}` and `hold {}`." Camera images: "An arm Body
+    // under RCP 2 adds `look {camera}`."
+    let rig = Rig::start(CARD, URDF, false, false).await;
+    let tools = rig.client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        [
+            "estop",
+            "estop_clear",
+            "describe_robot",
+            "state",
+            "move_joints",
+            "hold",
+            "look"
+        ]
+    );
+    for name in ["state", "hold"] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            Value::Object((*tool.input_schema).clone()),
+            json!({"type":"object","additionalProperties":false})
+        );
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(name == "state"));
+        assert_eq!(annotations.destructive_hint, Some(false));
+    }
+    let look = tools.iter().find(|t| t.name == "look").unwrap();
+    assert_eq!(
+        Value::Object((*look.input_schema).clone()),
+        json!({"type":"object","additionalProperties":false,"required":["camera"],
+            "properties":{"camera":{"type":"string"}}})
+    );
+    assert_eq!(
+        look.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+    let quadruped = CARD.replace("embodiment: arm", "embodiment: quadruped");
+    for (card, rcp, listed) in [
+        (
+            quadruped.as_str(),
+            Rcp::V2,
+            vec!["estop", "estop_clear", "describe_robot"],
+        ),
+        (CARD, Rcp::V1, vec!["estop", "estop_clear"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_for(dir.path(), card, "robot: arm\n", rcp);
+        let names: Vec<_> = host
+            .list()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        assert_eq!(names, listed);
+        for name in ["state", "hold", "move_joints", "look"] {
+            let reply = host.call(name, None).await;
+            let body: Value =
+                serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(body["error"]["code"], "not_in_manifest", "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn describe_robot_serves_the_body_document_beside_the_driver() {
+    // docs/rcp.md, The Body: `describe_robot` returns the `robot://body` document.
+    let expected: Value = serde_json::from_str(BODY).unwrap();
+    for confirmed in [false, true] {
+        let rig = Rig::start(CARD, URDF, confirmed, false).await;
+        let (error, body) = call(&rig.client, "describe_robot", json!({})).await;
+        assert!(!error);
+        let mut expected = expected.clone();
+        if confirmed {
+            expected["confirmation"]["status"] = "confirmed_by_release".into();
+        }
+        assert_eq!(body, expected);
+        assert_eq!(rig.stages("describe_robot"), ["ok"]);
+        assert!(rig.stages("state").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn state_serves_the_whole_newest_observation_even_while_latched() {
+    // docs/rcp.md, Arm driver tools: "`state` reads the newest driver
+    // observation as JSON, even while stopped, or returns `source_stale` if
+    // none has arrived. Reads do not publish commands."
+    let mut rig = Rig::start(CARD, URDF, true, true).await;
+    for (args, code, message) in [
+        (
+            json!({}),
+            "source_stale",
+            "no driver observation has arrived",
+        ),
+        (
+            json!({"x":1}),
+            "invalid_args",
+            "the tool takes no arguments",
+        ),
+    ] {
+        let (error, reply) = call(&rig.client, "state", args).await;
+        assert!(error);
+        assert_eq!(reply["error"], json!({"code":code,"message":message}));
+    }
+    assert_eq!(rig.stages("state"), ["denied", "denied"]);
+    rig.observe(2, true).await;
+    let (error, state) = call(&rig.client, "state", json!({})).await;
+    assert!(!error);
+    assert_eq!(
+        state,
+        json!({"seq":11,"observed_at_ns":17,
+            "joints":{"shoulder":{"position":0.25,"velocity":0.0,"effort":0.0}},
+            "stop":{"latched":true,"generation":2},"motion":"stopped","operation":null})
+    );
+    assert_eq!(rig.stages("state").last().unwrap(), "ok");
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn hold_publishes_its_generation_before_its_receipt() {
+    // docs/rcp.md, Arm driver tools: `hold` publishes first and writes its
+    // intent receipt right after; a failed write leaves the command standing.
+    for failed_intent in [false, true] {
+        let mut rig = Rig::start(CARD, URDF, false, false).await;
+        let (error, reply) = call(&rig.client, "hold", json!({"x":1})).await;
+        assert!(error);
+        assert_eq!(reply["error"]["code"], "invalid_args");
+        if failed_intent {
+            rig.sink.fail_next_sync_for_test();
+        }
+        let (held, id) = tokio::join!(call(&rig.client, "hold", json!({})), async {
+            let raw = rig.driver.next_raw().await;
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            let id = frame["call_id"].as_u64().unwrap();
+            assert_eq!(
+                raw,
+                format!(r#"{{"call_id":{id},"tool":"hold","args":{{"stop_generation":0}}}}"#)
+            );
+            rig.driver.outcome(&frame, "completed", None, false, 0);
+            id
+        });
+        assert!(!held.0);
+        assert_eq!(held.1["receipt"], rig.newest_receipt());
+        assert_eq!(
+            without_receipt(held.1),
+            json!({"operation_id":id,"outcome":"completed","observation_seq":11,
+                "stop":{"latched":false,"generation":0,"motion":"stopped"}})
+        );
+        let expected: &[&str] = if failed_intent {
+            &["denied", "ok"]
+        } else {
+            &["denied", "intent", "ok"]
+        };
+        assert_eq!(rig.stages("hold"), expected);
+        assert!(!rig.latch.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn hold_reports_a_driver_rejection_and_is_refused_while_latched() {
+    // docs/rcp.md, Arm driver tools: "`hold` is refused while latched."
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    let (held, id) = tokio::join!(call(&rig.client, "hold", json!({})), async {
+        let frame = rig.driver.next().await;
+        rig.driver
+            .outcome(&frame, "rejected", Some("no pose"), false, 0);
+        frame["call_id"].clone()
+    });
+    assert_eq!(
+        without_receipt(held.1),
+        json!({"operation_id":id,"outcome":"rejected","reason":"no pose","observation_seq":11,
+            "stop":{"latched":false,"generation":0,"motion":"stopped"}})
+    );
+    rig.latch.store(true, Ordering::SeqCst);
+    let (error, refused) = call(&rig.client, "hold", json!({})).await;
+    assert!(error);
+    assert_eq!(
+        refused["error"],
+        json!({"code":"estopped","message":"the e-stop is engaged"})
+    );
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    assert_eq!(rig.stages("hold"), ["intent", "error:rejected", "denied"]);
+}
+
+#[tokio::test]
+async fn estop_trusts_only_a_latched_acknowledgement_of_its_generation() {
+    // docs/rcp.md, Arm driver tools: all four commands carry a stop
+    // generation; the latch stays closed whatever the driver answers.
+    let untrusted = "the driver did not acknowledge a latched stop";
+    for (answer, observed, trusted) in [
+        (Some(("completed", true, 1)), None, true),
+        (Some(("completed", true, 8)), Some(7), true),
+        (Some(("completed", false, 1)), None, false),
+        (Some(("completed", true, 0)), None, false),
+        (Some(("rejected", true, 1)), None, false),
+        (None, None, false),
+    ] {
+        let mut rig = Rig::start(CARD, URDF, false, false).await;
+        if let Some(generation) = observed {
+            rig.observe(generation, false).await;
+        }
+        let expected_generation = observed.map_or(1, |g| g + 1);
+        let (stopped, ()) = tokio::join!(
+            call(&rig.client, "estop", json!({"reason":"r"})),
+            async {
+                let raw = rig.driver.next_raw().await;
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                let id = &frame["call_id"];
+                assert_eq!(
+                    raw,
+                    format!(
+                        r#"{{"call_id":{id},"tool":"estop","args":{{"reason":"r","stop_generation":{expected_generation}}}}}"#
+                    )
+                );
+                assert!(rig.latch.load(Ordering::SeqCst));
+                if let Some((kind, latched, generation)) = answer {
+                    rig.driver.outcome(&frame, kind, None, latched, generation);
+                }
+            }
+        );
+        assert!(!stopped.0);
+        let (outcome, terminal) = if trusted {
+            ("completed", "ok")
+        } else {
+            ("unknown", "error:unknown")
+        };
+        assert_eq!(stopped.1["outcome"], outcome, "{answer:?}");
+        let reason = stopped.1["reason"].as_str();
+        match (trusted, answer) {
+            (true, _) => assert_eq!(reason, None),
+            (false, Some(_)) => assert_eq!(reason, Some(untrusted)),
+            (false, None) => assert!(reason.unwrap().starts_with("no answer on")),
+        }
+        assert_eq!(stopped.1.get("may_have_executed").is_some(), !trusted);
+        assert_eq!(rig.stages("estop"), ["intent", terminal]);
+        assert!(rig.latch.load(Ordering::SeqCst));
+    }
+}
+
+/// Start latched against a driver that observed `generation` latched.
+async fn latched_rig(generation: u64) -> Rig {
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    rig.observe(generation, true).await;
+    rig
+}
+
+#[tokio::test]
+async fn estop_clear_opens_the_latch_only_on_an_acknowledged_generation() {
+    // docs/rcp.md, Arm driver tools: "`estop_clear` uses the observed stop
+    // generation and opens the daemon's latch only after the driver
+    // acknowledges that generation and the terminal receipt is durable."
+    let unacknowledged = "the driver did not acknowledge the cleared generation";
+    for (kind, latched, generation, outcome, reason, terminal) in [
+        ("completed", false, 1, "completed", None, "ok"),
+        (
+            "completed",
+            false,
+            0,
+            "unknown",
+            Some(unacknowledged),
+            "error:unknown",
+        ),
+        (
+            "completed",
+            true,
+            1,
+            "unknown",
+            Some(unacknowledged),
+            "error:unknown",
+        ),
+        ("rejected", true, 1, "rejected", None, "error:rejected"),
+    ] {
+        let mut rig = latched_rig(1).await;
+        let (cleared, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+            let raw = rig.driver.next_raw().await;
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            let id = &frame["call_id"];
+            assert_eq!(
+                raw,
+                format!(
+                    r#"{{"call_id":{id},"tool":"estop_clear","args":{{"reason":"","stop_generation":1}}}}"#
+                )
+            );
+            assert!(rig.latch.load(Ordering::SeqCst));
+            rig.driver.outcome(&frame, kind, None, latched, generation);
+        });
+        assert!(!cleared.0);
+        assert_eq!(cleared.1["outcome"], outcome);
+        assert_eq!(cleared.1["reason"], json!(reason));
+        assert_eq!(rig.latch.load(Ordering::SeqCst), terminal != "ok");
+        assert_eq!(rig.stages("estop_clear"), ["intent", terminal]);
+        assert!(latch_path(&rig.receipts).exists());
+    }
+}
+
+#[tokio::test]
+async fn estop_clear_keeps_the_latch_closed_when_its_terminal_receipt_fails() {
+    // docs/rcp.md, Arm driver tools: the latch opens only once the terminal
+    // receipt is durable.
+    let mut rig = latched_rig(1).await;
+    let (cleared, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+        let frame = rig.driver.next().await;
+        rig.sink.fail_next_sync_for_test();
+        rig.driver.outcome(&frame, "completed", None, false, 1);
+    });
+    assert_eq!(cleared.1["outcome"], "unknown");
+    assert_eq!(
+        cleared.1["reason"],
+        "the terminal receipt could not be written"
+    );
+    assert_eq!(cleared.1["receipt"], Value::Null);
+    assert!(rig.latch.load(Ordering::SeqCst));
+    assert_eq!(rig.stages("estop_clear"), ["intent"]);
+}
+
+#[tokio::test]
+async fn estop_clear_refuses_without_a_fresh_synchronized_stop() {
+    // docs/rcp.md, Arm driver tools: call `estop` first if the driver's stop
+    // is open while the daemon's is closed; a newer stop wins.
+    let stale = "no driver observation received in the last second";
+    // Nothing observed yet.
+    let mut rig = Rig::start(CARD, URDF, false, true).await;
+    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert_eq!(
+        reply["error"],
+        json!({"code":"source_stale","message":stale})
+    );
+    // An observation older than one second.
+    rig.observe(1, true).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert_eq!(
+        reply["error"],
+        json!({"code":"source_stale","message":stale})
+    );
+    // The driver's stop is open while the daemon's is closed.
+    rig.observe(1, false).await;
+    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert_eq!(
+        reply["error"],
+        json!({"code":"estopped",
+            "message":"call estop to synchronize the driver's stop before clearing"})
+    );
+    // Both open: nothing to clear and nothing published.
+    rig.latch.store(false, Ordering::SeqCst);
+    let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert!(!error);
+    assert_eq!(reply, json!({"estopped":false,"was_estopped":false}));
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    assert_eq!(
+        rig.stages("estop_clear"),
+        ["denied", "denied", "denied", "ok"]
+    );
+}
+
+#[tokio::test]
+async fn estop_clear_is_overtaken_by_a_newer_stop() {
+    // docs/rcp.md, Arm driver tools: "A newer stop wins, and the latch file
+    // stays on disk."
+    let overtaken = json!({"code":"estop_overtaken","message":"a newer stop is pending"});
+    // Before dispatch: the daemon sent generation 1, the driver still shows 0.
+    let mut rig = latched_rig(0).await;
+    let ((), ()) = tokio::join!(
         async {
-            let command = rig.driver.next().await;
-            assert_eq!(command["tool"], "move_joints");
-            let stop = rig.driver.next().await;
-            assert_eq!(stop["tool"], "estop");
-            assert_eq!(stop["args"]["stop_generation"], 1);
-            rig.driver.outcome(&stop, "completed", None, true, 1);
+            call(&rig.client, "estop", json!({})).await;
+        },
+        async {
+            let frame = rig.driver.next().await;
+            rig.driver.outcome(&frame, "completed", None, true, 1);
         }
     );
-    assert_eq!(movement.1["outcome"], "unknown");
-    assert_eq!(movement.1["may_have_executed"], true);
+    rig.observe(0, true).await;
+    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
+    assert_eq!(reply["error"], overtaken);
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    // During dispatch: an estop lands after the clear frame and before its
+    // acknowledgement.
+    let mut rig = latched_rig(1).await;
+    let (cleared, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+        let clear = rig.driver.next().await;
+        assert_eq!(clear["tool"], "estop_clear");
+        let (stopped, ()) = tokio::join!(call(&rig.client, "estop", json!({})), async {
+            let stop = rig.driver.next().await;
+            assert_eq!(stop["args"]["stop_generation"], 2);
+            rig.driver.outcome(&stop, "completed", None, true, 2);
+        });
+        assert_eq!(stopped.1["outcome"], "completed");
+        rig.driver.outcome(&clear, "completed", None, false, 1);
+    });
+    assert!(cleared.0);
+    assert_eq!(cleared.1["error"], overtaken);
     assert!(rig.latch.load(Ordering::SeqCst));
-    assert!(receipt_pairs(&rig.receipts).contains(&("move_joints".into(), "error:unknown".into())));
+    assert_eq!(rig.stages("estop_clear"), ["intent", "denied"]);
+    assert_eq!(rig.stages("estop"), ["intent", "ok"]);
 }
 
 #[tokio::test]
-async fn cancelling_a_dispatched_move_does_not_cancel_the_deadline_stop() {
-    // docs/rcp.md:722-726.
-    let mut rig = Rig::start(CARD, URDF, true, false).await;
+async fn a_remote_caller_never_reads_an_observation_captured_while_private() {
+    // docs/rcp.md, scope: "Cached private state stays local after its
+    // producer exits."
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    let private = rig
+        .manager
+        .exclude_remote_topic(&rig.driver.observation_topic)
+        .unwrap();
     rig.observe(0, false).await;
-    let args = target("shoulder", 0.25, 0.5);
-    let request = CallToolRequest::new(
-        CallToolRequestParams::new("move_joints").with_arguments(args.as_object().unwrap().clone()),
-    );
+    assert_eq!(rig.remote("state", json!({})).await, "local_only");
+    drop(private);
+    assert_eq!(rig.remote("state", json!({})).await, "local_only");
+    rig.latch.store(true, Ordering::SeqCst);
+    assert_eq!(rig.remote("estop_clear", json!({})).await, "local_only");
+    rig.observe(0, false).await;
+    assert_eq!(rig.remote("state", json!({})).await, "ok");
+    assert_eq!(rig.stages("state").last().unwrap(), "ok");
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
+}
+
+#[tokio::test]
+async fn estop_publishes_before_its_intent_receipt() {
+    // docs/rcp.md, Arm driver tools: `estop` publishes first; a receipt that
+    // cannot be written leaves the published command standing.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    rig.sink.fail_next_sync_for_test();
+    let (stopped, ()) = tokio::join!(call(&rig.client, "estop", json!({})), async {
+        let frame = rig.driver.next().await;
+        rig.driver.outcome(&frame, "completed", None, true, 1);
+    });
+    assert_eq!(stopped.1["outcome"], "completed");
+    assert!(rig.latch.load(Ordering::SeqCst));
+    assert_eq!(rig.stages("estop"), ["ok"]);
+}
+
+#[tokio::test]
+async fn estop_clear_without_an_answer_stays_latched() {
+    // docs/rcp.md, Arm driver tools: the latch opens only after the driver
+    // acknowledges the generation.
+    let mut rig = latched_rig(1).await;
+    let (cleared, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+        assert_eq!(rig.driver.next().await["tool"], "estop_clear");
+    });
+    assert_eq!(cleared.1["outcome"], "unknown");
+    assert!(cleared.1["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("no answer on"));
+    assert!(rig.latch.load(Ordering::SeqCst));
+    assert_eq!(rig.stages("estop_clear"), ["intent", "error:unknown"]);
+}
+
+#[tokio::test]
+async fn a_hold_cancelled_after_dispatch_still_records_its_outcome() {
+    // docs/rcp.md, Arm driver tools: a published `hold` stands, and its
+    // receipts follow the driver's answer even when the client cancels.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    let request = CallToolRequest::new(CallToolRequestParams::new("hold"));
     let handle = rig
         .client
         .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
         .await
         .unwrap();
-    assert_eq!(rig.driver.next().await["tool"], "move_joints");
+    let frame = rig.driver.next().await;
+    assert_eq!(frame["tool"], "hold");
     handle.cancel(None).await.unwrap();
-    let stop = rig.driver.next().await;
-    assert_eq!(stop["tool"], "estop");
-    rig.driver.outcome(&stop, "completed", None, true, 1);
-    assert!(rig.latch.load(Ordering::SeqCst));
+    rig.driver.outcome(&frame, "completed", None, false, 0);
     tokio::time::timeout(WAIT, async {
-        while !receipt_pairs(&rig.receipts)
-            .contains(&("move_joints".into(), "error:unknown".into()))
-        {
-            tokio::task::yield_now().await;
+        while rig.stages("hold") != ["intent", "ok"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-}
-#[tokio::test]
-async fn look_serves_exact_png_bytes_while_latched_and_never_publishes_a_command() {
-    // docs/rcp.md:743-752.
-    use base64::Engine as _;
-    use native_ros2_messages::sensor_msgs::CompressedImage;
-    use rmcp::model::ReadResourceRequestParams;
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4EyBnFPAHAAopAum7t5LIAAAAAElFTkSuQmCC";
-    let codec = base64::engine::general_purpose::STANDARD;
-    let bytes = codec.decode(PNG).unwrap();
-    let mut rig = Rig::start_with_cameras(CARD, URDF, false, true, true).await;
-    let body = rig
-        .client
-        .read_resource(ReadResourceRequestParams::new("robot://body"))
-        .await
-        .unwrap();
-    let body = serde_json::to_value(body).unwrap();
-    let body: Value = serde_json::from_str(body["contents"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        body["sensors"],
-        json!([
-            {"name":"front","kind":"camera","available":true},
-            {"name":"wrist","kind":"camera","available":false},
-        ])
-    );
-    assert_eq!(
-        body["differences"],
-        json!([{"kind":"camera_not_in_card","camera":"spare"}])
-    );
-    for (args, error) in [
-        (json!({"camera":"wrist"}), "invalid_args"),
-        (json!({"camera":"front"}), "source_stale"),
-        (json!({"camera":5}), "invalid_args"),
-    ] {
-        let (is_error, reply) = call(&rig.client, "look", args).await;
-        assert!(is_error);
-        assert_eq!(reply["error"]["code"], error);
-    }
-    let camera = rig.front.as_mut().unwrap();
-    let private = rig.manager.exclude_remote_topic(camera.topic()).unwrap();
-    let seq = u64::from(camera.sequence());
-    {
-        let mut frame = camera.loan_proxy::<CompressedImage>().unwrap();
-        frame
-            .with_header(|header| {
-                header.set_frame_id("")?;
-                header.stamp.sec = 2;
-                header.stamp.nanosec = 10;
-                Ok(())
-            })
-            .unwrap();
-        frame.set_format("png").unwrap();
-        frame.set_data(&bytes).unwrap();
-    }
-    tokio::time::timeout(WAIT, async {
-        while rig.cameras.feed().lookup("front").is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let params = CallToolRequestParams::new("look")
-        .with_arguments(json!({"camera":"front"}).as_object().unwrap().clone());
-    let expected = json!({"camera":"front","seq":seq,"observed_at_ns":2_000_000_010u64,
-        "mime_type":"image/png","width":2,"height":1,
-        "sha256":"5134db1bc51068b10e9adbb72fb51ccd1493c440d32a19c9c4ba48f4d6248567"});
-    for _ in 0..2 {
-        let result = rig.client.call_tool(params.clone()).await.unwrap();
-        assert_eq!(result.content.len(), 2);
-        assert_ne!(result.is_error, Some(true));
-        assert_eq!(
-            serde_json::from_str::<Value>(&result.content[0].as_text().unwrap().text).unwrap(),
-            expected
-        );
-        let image = result.content[1].as_image().unwrap();
-        assert_eq!(image.mime_type, "image/png");
-        assert_eq!(image.data, PNG);
-        assert_eq!(codec.decode(&image.data).unwrap(), bytes);
-    }
-    drop(rig.front.take());
-    drop(private);
-    let denied = cerulion_rcpd::caller::scope(
-        "iroh:camera-oracle".into(),
-        rig.host.call(
-            "look",
-            Some(json!({"camera":"front"}).as_object().unwrap().clone()),
-        ),
-    )
-    .await;
-    assert_eq!(denied.is_error, Some(true));
-    assert_eq!(denied.content.len(), 1);
-    let refusal: Value = serde_json::from_str(&denied.content[0].as_text().unwrap().text).unwrap();
-    assert_eq!(refusal["error"]["code"], "local_only");
-    rig.driver.drain();
-    assert!(rig.driver.seen.is_empty());
-    assert!(rig.latch.load(Ordering::SeqCst));
-    assert_eq!(
-        receipt_pairs(&rig.receipts),
-        ["denied", "denied", "denied", "ok", "ok", "denied"]
-            .map(|outcome| ("look".into(), outcome.into()))
-    );
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
