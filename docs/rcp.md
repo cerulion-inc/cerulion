@@ -672,6 +672,15 @@ from group names to case-sensitive joint names), and `sensors` (a list of
 `{name, kind}` objects). Groups and sensors may be empty. Unknown or repeated
 keys fail the load.
 
+A camera may declare pinhole `intrinsics: {width, height, fx, fy, cx, cy}`
+in pixels. Dimensions are positive integers, focal lengths are positive and
+all values are finite. Integer coordinates address pixel centres: (0, 0) is
+the top-left pixel. The centre of a 640 by 480 image is (319.5, 239.5).
+Its optional `mount: {link, position, orientation}` is the pose of the optical
+frame (x right, y down, z forward) in a named URDF link: translation [x,y,z]
+in metres and a unit quaternion [w,x,y,z]. The link must belong to the tree
+of the unique root. Only cameras can declare these fields.
+
 An arm card may describe `tips` and `grippers`, both maps keyed by group.
 A tip needs a URDF `link`, a finite `point: [x, y, z]` in metres and a
 nonzero finite `approach: [x, y, z]` pointing along the tool, both in that
@@ -714,7 +723,7 @@ inspect each difference.
 | `tips[]`, `grippers[]` | Each entry has its `group` and the fields declared in the card. Empty if none are declared. |
 | `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
-| `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
+| `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. Each camera shows its `intrinsics` and `mount` (null when absent), and `depth` (true when a registered depth topic is configured). |
 | `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
 | `differences[]` | A joint row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. Any joint row makes motion refuse with `body_mismatch`. A camera row has `kind` `camera_not_in_card` and a `camera` (a `driver.cameras` name the card does not list), has no `joint`, and does not block motion. Joint rows come first. |
 | `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
@@ -768,6 +777,11 @@ names. No driver or camera topic may repeat another one, a `state` topic or
 an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
 because no limit check could apply to its commands. RCP 1 rejects `driver`.
+
+The optional `driver.depth` map binds a name in `driver.cameras` to an
+absolute, distinct depth topic (at most 249 bytes). Each depth name must
+identify exactly one camera on the card, with both intrinsics and mount.
+An unknown name, missing calibration or repeated topic refuses startup.
 
 When the card declares tips, the `tips` object in `state` gives each named group's measured `position`
 (x, y, z in metres) and unit `approach` (x, y, z), in the Body's `frame`.

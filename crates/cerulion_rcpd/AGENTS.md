@@ -23,6 +23,7 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - Driver `state` reports the daemon's `estopped` flag and manifest `estop_clear_policy` alongside the driver's `stop`.
 - When the driver reports an open stop and the daemon is latched, a clear sends and receipts a synchronization stop first. It keeps the original engage fence, requires an acknowledged generation and fresh state, and still checks cancellation before publishing the clear.
 - RCP 2 `look` reads one camera store (bytes, metadata, capture scope). No camera blocks motion or start (a failed subscribe retries); a pass drains `DRAIN_BATCH` each.
+- A registered depth topic requires a calibrated card camera on a link of the Body's unique URDF tree. Pixel indices address centres.
 - Jev eye (`src/eye/`) runs on `rcp-eye` under `eyes.jev`; a failed spawn leaves the daemon serving. Replay asks drop first, then `EyeCore::intake`/`admit` before receipt/network; answers receipt `eye.jev` before publishing. The key goes only in `Authorization`.
 
 ## Testing

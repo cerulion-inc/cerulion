@@ -169,7 +169,7 @@ impl BodyView {
         obs: &Observation,
     ) -> Result<(Targets, Value), PlanError> {
         let tip = &self.card.tips[group];
-        let chain = &self.geometry.chains[group];
+        let chain = &self.geometry.chains[&tip.link];
         let start = coordinates(chain, obs).map_err(|e| PlanError::Refuse("source_stale", e))?;
         let mut axes = Vec::new();
         for (index, s) in chain.iter().enumerate() {

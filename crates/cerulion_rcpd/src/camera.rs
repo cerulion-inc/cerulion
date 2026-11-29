@@ -24,7 +24,7 @@ pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const OPEN_RETRY: Duration = Duration::from_millis(10);
 /// The longest camera topic the transport can name: its service names hold
 /// 255 characters, less the `/event` suffix.
-const MAX_TOPIC_BYTES: usize = 249;
+pub(crate) const MAX_TOPIC_BYTES: usize = 249;
 /// The most frames one camera's queue gives up per pass of the camera thread,
 /// so a camera that publishes faster than the thread reads cannot hold up
 /// the store, the other cameras or a stop.
