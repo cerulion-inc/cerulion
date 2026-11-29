@@ -3,5 +3,10 @@ graph: graphs/sim.yaml
 body:
   card: body/robot-card.yaml
   urdf: body/robot.urdf
+# The so101_driver node reads its commands and answers on these topics
+# (graphs/sim.yaml).
+journal:
+  calls_topic: /so101/rcp/command
+  results_topic: /so101/rcp/outcome
 limits:
   estop_clear: agent

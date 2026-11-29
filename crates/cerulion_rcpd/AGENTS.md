@@ -8,7 +8,7 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - `CERULION_RCP` read once in `main` into `Rcp` (unset/`1`=`V1`, `2`=`V2`, else 1 stderr line, exit 2 before manifest/transport/lock). `ToolHost` owns it (`RcpServer::with_tools` inherits); `initialize` reports `capabilities.experimental["cerulion.rcp"]`.
 - Deny by default: callable tools are manifest `tools`, `estop`, and `estop_clear` under `limits.estop_clear: agent`. Other names receipt `denied`, never reach the graph. Built-ins cannot be declared.
 - RCP 2 serves one parsed Body via `robot://body` and `describe_robot`; mutating manifest tools are denied before the journal.
-- RCP 2 confirms a sim Body only by the compiled release fixture digest and URDF pin, on the bytes the daemon parsed. Bless: `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
+- RCP 2 confirms a sim Body only by the compiled fixture digest (a `__pycache__` refuses), URDF pin and each `assets.lock` pin, on parsed and fetched bytes. Bless: `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
 - Only daemon launch builds the Body; `jev`/`--verify-bag` use `RcpManifest::load_settings` (RCP 2-only keys unread). A default Body file is present by `symlink_metadata` (dangling link refuses).
 - Every call passing lookup receipts in the `cerud` hash chain; `reversible`/`irreversible` writes a synced `intent` before publishing and refuses while e-stopped.
 - Latch: `AtomicBool` shared with journal (re-checked before latch-gated send); file `<receipts>.estop` starts daemon latched. Under RCP 2, `ensure_latch_file` creates it after `ReceiptLock::acquire` and `estop_clear` never deletes it.
