@@ -20,6 +20,12 @@ pub const WORKER_SCRIPT: &str = "nodes/mujoco_world/worker/world.py";
 /// The environment variable that names another Python interpreter.
 pub const PYTHON_ENV: &str = "MUJOCO_WORLD_PYTHON";
 
+/// The dynamic loader's fallback search path on macOS.
+pub const LIBRARY_PATH_ENV: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+
+/// What macOS searches when the fallback path is unset.
+const DEFAULT_LIBRARY_PATH: &str = "/usr/local/lib:/usr/lib";
+
 /// The interpreter `uv sync --project sim` makes, relative to the workspace
 /// root. On macOS the viewer needs MuJoCo's `mjpython` launcher.
 pub fn default_python() -> &'static str {
@@ -45,6 +51,29 @@ pub struct WorkerArgs<'a> {
     pub wrist_camera: &'a str,
     /// Run without the viewer window.
     pub headless: bool,
+    /// The fallback library path of the environment the run started in.
+    pub library_path: &'a str,
+}
+
+/// The fallback library path `mjpython` needs to find `libpython`.
+///
+/// `mjpython` loads the interpreter its virtual environment links to, and a
+/// `uv` environment links to a standalone Python whose library sits in that
+/// Python's own `lib` folder, which the loader does not search. So on macOS the
+/// worker gets that folder in front of the inherited path. `None` when the
+/// interpreter's folder has no `python3` link to follow.
+fn mjpython_library_path(python: &Path, inherited: &str) -> Option<String> {
+    let real = std::fs::canonicalize(python.parent()?.join("python3")).ok()?;
+    let lib = real.parent()?.parent()?.join("lib");
+    if !lib.is_dir() {
+        return None;
+    }
+    let rest = if inherited.is_empty() {
+        DEFAULT_LIBRARY_PATH
+    } else {
+        inherited
+    };
+    Some(format!("{}:{rest}", lib.display()))
 }
 
 /// Start the worker and return it with the node's end of the socket.
@@ -79,6 +108,11 @@ pub fn spawn(args: &WorkerArgs<'_>) -> io::Result<(Child, UnixStream)> {
         .arg(args.wrist_camera);
     if args.headless {
         cmd.arg("--headless");
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(path) = mjpython_library_path(Path::new(args.python), args.library_path) {
+            cmd.env(LIBRARY_PATH_ENV, path);
+        }
     }
     // Its own process group: Ctrl+C on `cerulion graph run` stops the graph,
     // and the graph stops the worker by closing the socket. A worker that got

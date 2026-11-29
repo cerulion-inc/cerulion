@@ -221,6 +221,8 @@ pub struct MujocoWorld {
 
     /// The interpreter, from `MUJOCO_WORLD_PYTHON` or the default.
     python: String,
+    /// The inherited fallback library path (macOS), extended for the worker.
+    library_path: String,
     /// The first worker-less tick was logged.
     noted_no_worker: bool,
 
@@ -234,6 +236,7 @@ impl MujocoWorld {
         // Configuration only. `init()` also runs in a resim, so the worker
         // starts in `external_source()`, which a resim never calls.
         self.python = ctx.env_str(worker::PYTHON_ENV, worker::default_python());
+        self.library_path = ctx.env_str(worker::LIBRARY_PATH_ENV, "");
         Ok(())
     }
 
@@ -245,6 +248,7 @@ impl MujocoWorld {
             front_camera: &self.front_camera,
             wrist_camera: &self.wrist_camera,
             headless: self.headless,
+            library_path: &self.library_path,
         };
         match worker::spawn(&args) {
             Ok((child, sock)) => {
@@ -365,25 +369,24 @@ impl MujocoWorld {
     /// Fold this tick's `joint_target` frames into the pending setpoints.
     fn take_targets(&mut self, link: &mut Link, dropped: u64) {
         if dropped > 0 {
-            let total = link.dropped_targets.total_failures() + dropped;
-            for _ in 1..dropped {
-                let _ = link.dropped_targets.on_failure();
-            }
-            match link.dropped_targets.on_failure() {
-                RegimeDecision::Loud | RegimeDecision::StillFailing { .. } => tracing::warn!(
+            let loud = record_failures(&mut link.dropped_targets, dropped);
+            let total = link.dropped_targets.total_failures();
+            if loud {
+                tracing::warn!(
                     node_id = "mujoco_world",
                     input = "joint_target",
                     dropped,
                     total_failures = total,
                     "joint_target frames were dropped before the World read them; the newer frames still apply"
-                ),
-                RegimeDecision::Suppressed { .. } => tracing::debug!(
+                );
+            } else {
+                tracing::debug!(
                     node_id = "mujoco_world",
                     input = "joint_target",
                     dropped,
                     total_failures = total,
                     "joint_target frames dropped again"
-                ),
+                );
             }
         } else if let Some(suppressed) = link.dropped_targets.on_success() {
             tracing::info!(
@@ -449,34 +452,29 @@ impl MujocoWorld {
     }
 
     /// Count frames a newer frame of the same kind replaced in one tick.
+    ///
+    /// The count is the run's loss of intermediate samples, so its regime never
+    /// closes: the first one warns, then each decade of the total (10, 100, ...).
     fn note_superseded(&mut self, link: &mut Link, scan: &Scan) {
         if scan.superseded == 0 {
-            if let Some(suppressed) = link.superseded.on_success() {
-                tracing::info!(
-                    node_id = "mujoco_world",
-                    suppressed_count = suppressed,
-                    "the World publishes every worker frame again"
-                );
-            }
             return;
         }
-        let total = link.superseded.total_failures() + scan.superseded;
-        for _ in 1..scan.superseded {
-            let _ = link.superseded.on_failure();
-        }
-        match link.superseded.on_failure() {
-            RegimeDecision::Loud | RegimeDecision::StillFailing { .. } => tracing::warn!(
+        let loud = record_failures(&mut link.superseded, scan.superseded);
+        let total = link.superseded.total_failures();
+        if loud {
+            tracing::warn!(
                 node_id = "mujoco_world",
                 superseded = scan.superseded,
                 total_failures = total,
-                "the node fell behind its worker: only the newest frame of each kind was published"
-            ),
-            RegimeDecision::Suppressed { .. } => tracing::debug!(
+                "the node fell behind its worker: when that happens only the newest frame of each kind is published"
+            );
+        } else {
+            tracing::debug!(
                 node_id = "mujoco_world",
                 superseded = scan.superseded,
                 total_failures = total,
                 "worker frames superseded again"
-            ),
+            );
         }
     }
 
@@ -524,4 +522,13 @@ impl MujocoWorld {
         self.wrist.data = &rx[mark.start..mark.end];
         Ok(())
     }
+}
+
+/// Record `count` failures on `latch`; true when any of them is a loud one.
+fn record_failures(latch: &mut FailureRegimeLatch, count: u64) -> bool {
+    let mut loud = false;
+    for _ in 0..count {
+        loud |= !matches!(latch.on_failure(), RegimeDecision::Suppressed { .. });
+    }
+    loud
 }
