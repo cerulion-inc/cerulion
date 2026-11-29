@@ -19,10 +19,10 @@ use crate::connect_cmd::{
 use crate::error::{CliError, CliResult};
 use crate::graph_cmd::{network_env_kill_from, NetworkEnvKill};
 
-/// The environment variable selecting the local RCP protocol generation.
+/// Environment variable selecting the local RCP protocol generation (`1` or `2`).
 pub const RCP_ENV: &str = "CERULION_RCP";
 
-/// The local RCP protocol generation read once at launch from [`RCP_ENV`].
+/// Local RCP protocol generation read once at launch from [`RCP_ENV`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rcp {
     /// RCP 1 (default when [`RCP_ENV`] is unset or `1`).
@@ -31,58 +31,27 @@ pub enum Rcp {
     V2,
 }
 
-impl Rcp {
-    /// The numeric protocol generation (`1` or `2`).
-    pub const fn number(self) -> u8 {
-        match self {
-            Self::V1 => 1,
-            Self::V2 => 2,
-        }
-    }
-
-    /// The environment variable spelling (`"1"` or `"2"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::V1 => "1",
-            Self::V2 => "2",
-        }
-    }
-}
-
-/// Parse [`RCP_ENV`] into a typed [`Rcp`] value. PURE.
-///
-/// Unset means [`Rcp::V1`]. `"1"` means [`Rcp::V1`]; `"2"` means [`Rcp::V2`].
-/// Any other value, empty included, refuses with one line naming the allowed
-/// values.
-///
-/// # Errors
-///
-/// An empty, unrecognized, or non-UTF-8 value.
+/// Parse [`RCP_ENV`] into [`Rcp`] (`None`/`"1"` -> `V1`, `"2"` -> `V2`). PURE.
 pub fn parse_rcp_env(value: Option<&OsStr>) -> CliResult<Rcp> {
-    let Some(raw) = value else {
+    let Some(v) = value else {
         return Ok(Rcp::V1);
     };
-    match raw.to_str() {
+    match v.to_str() {
         Some("1") => Ok(Rcp::V1),
         Some("2") => Ok(Rcp::V2),
-        Some(other) => Err(CliError::Validation(format!(
+        Some(s) => Err(CliError::Validation(format!(
             "invalid {RCP_ENV}='{}'; allowed values are 1 or 2 (or unset for 1)",
-            other.escape_debug()
+            s.escape_debug()
         ))),
         None => Err(CliError::Validation(format!(
-            "invalid {RCP_ENV}={raw:?}; allowed values are 1 or 2 (or unset for 1)"
+            "invalid {RCP_ENV}={v:?}; allowed values are 1 or 2 (or unset for 1)"
         ))),
     }
 }
 
-/// Read [`RCP_ENV`] once from this process's environment into [`Rcp`].
-///
-/// # Errors
-///
-/// As [`parse_rcp_env`].
+/// Read [`RCP_ENV`] once from the environment into [`Rcp`].
 pub fn rcp_from_env() -> CliResult<Rcp> {
-    let value = std::env::var_os(RCP_ENV);
-    parse_rcp_env(value.as_deref())
+    parse_rcp_env(std::env::var_os(RCP_ENV).as_deref())
 }
 
 /// The exit code of a `cerulion rcp` the kill-switch refuses: the usage
@@ -268,78 +237,41 @@ mod tests {
     }
 
     #[test]
-    fn rcp_env_accepts_unset_one_and_two_and_is_deterministic() {
-        assert_eq!(parse_rcp_env(None).expect("unset is V1"), Rcp::V1);
-        assert_eq!(
-            parse_rcp_env(Some(OsStr::new("1"))).expect("1 is V1"),
-            Rcp::V1
-        );
-        assert_eq!(
-            parse_rcp_env(Some(OsStr::new("2"))).expect("2 is V2"),
-            Rcp::V2
-        );
-        assert_eq!(Rcp::V1.number(), 1);
-        assert_eq!(Rcp::V1.as_str(), "1");
-        assert_eq!(Rcp::V2.number(), 2);
-        assert_eq!(Rcp::V2.as_str(), "2");
-        assert_eq!(
-            parse_rcp_env(Some(OsStr::new("2"))).expect("first"),
-            parse_rcp_env(Some(OsStr::new("2"))).expect("second")
-        );
-    }
-
-    #[test]
-    fn rcp_env_refuses_empty_whitespace_and_unknown_values_on_one_line() {
-        for (raw, want) in [
-            (
-                "",
-                "invalid CERULION_RCP=''; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                " ",
-                "invalid CERULION_RCP=' '; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                " 2 ",
-                "invalid CERULION_RCP=' 2 '; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                "0",
-                "invalid CERULION_RCP='0'; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                "3",
-                "invalid CERULION_RCP='3'; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                "v2",
-                "invalid CERULION_RCP='v2'; allowed values are 1 or 2 (or unset for 1)",
-            ),
-            (
-                "2\nforged",
-                "invalid CERULION_RCP='2\\nforged'; allowed values are 1 or 2 (or unset for 1)",
-            ),
-        ] {
-            let err = parse_rcp_env(Some(OsStr::new(raw)))
-                .expect_err(&format!("must refuse {raw:?}"))
-                .to_string();
-            assert_eq!(err, want, "raw={raw:?}");
-            assert!(!err.contains('\n'), "must stay one line: {err:?}");
+    fn parse_rcp_env_accepts_unset_1_2_and_refuses_others_on_one_line() {
+        for (raw, want) in [(None, Rcp::V1), (Some("1"), Rcp::V1), (Some("2"), Rcp::V2)] {
+            let v = raw.map(OsStr::new);
+            assert_eq!(parse_rcp_env(v).unwrap(), want);
+            assert_eq!(parse_rcp_env(v).unwrap(), want);
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rcp_env_refuses_non_utf8_bytes_on_one_line() {
-        use std::os::unix::ffi::OsStrExt;
-        let raw = OsStr::from_bytes(b"\xff");
-        let err = parse_rcp_env(Some(raw))
-            .expect_err("non-utf8 must refuse")
-            .to_string();
-        assert_eq!(
-            err,
-            "invalid CERULION_RCP=\"\\xFF\"; allowed values are 1 or 2 (or unset for 1)"
-        );
-        assert!(!err.contains('\n'), "must stay one line: {err:?}");
+        let bad = [
+            ("", ""),
+            (" ", " "),
+            (" 2 ", " 2 "),
+            ("0", "0"),
+            ("3", "3"),
+            ("v2", "v2"),
+            ("2\nx", "2\\nx"),
+        ];
+        for (raw, esc) in bad {
+            let e = parse_rcp_env(Some(OsStr::new(raw)))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                format!("invalid CERULION_RCP='{esc}'; allowed values are 1 or 2 (or unset for 1)")
+            );
+            assert!(!e.contains('\n'));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let e = parse_rcp_env(Some(OsStr::from_bytes(b"\xff")))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                "invalid CERULION_RCP=\"\\xFF\"; allowed values are 1 or 2 (or unset for 1)"
+            );
+        }
     }
 }

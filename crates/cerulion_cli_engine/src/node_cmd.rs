@@ -1640,7 +1640,7 @@ fn run_cargo_streaming(
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     // SAFETY: `killpg` takes a process-group id and touches no memory; the
     // group is the one `process_group(0)` made for this child.
     unsafe {
@@ -1649,7 +1649,7 @@ fn kill_process_group(pid: u32) {
 }
 
 #[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
+pub(crate) fn kill_process_group(_pid: u32) {}
 
 /// Map a `cargo` spawn failure to the CLI's `BuildFailed` `reason` text.
 ///
