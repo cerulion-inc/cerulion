@@ -19,6 +19,7 @@
 //! - [`eye`]: Jev, the gate's second eye: asks and answers on the graph, one
 //!   System One request per look, receipts, replay and `--verify-bag`.
 //! - [`caller`]: the remote caller a tool call is receipted and journaled under.
+//! - [`rcp`]: the `CERULION_RCP` version switch read once at launch.
 //! - [`server`]: the MCP handler.
 //! - [`http`]: the bearer-token streamable HTTP transport.
 //!
@@ -36,11 +37,13 @@ pub mod http;
 pub mod journal;
 pub mod manifest;
 pub mod observer;
+pub mod rcp;
 pub mod schema;
 pub mod server;
 pub mod tools;
 
 pub use error::RcpdError;
+pub use rcp::{Rcp, RCP_CAPABILITY_KEY, RCP_ENV};
 
 /// The MCP server name reported to clients.
 pub const SERVER_NAME: &str = "cerulion-rcp";
