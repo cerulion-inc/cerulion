@@ -19,6 +19,12 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - Under RCP 2, confirm a simulation only from the compiled release fixture
   digest and its URDF pin. Compare the digest witnesses to the manifest,
   graph and Body sources actually parsed by the daemon.
+- The RCP 2 arm tools send typed driver frames through the same journal.
+  Moves hold `call_lock`; urgent `hold` and `estop` never do. Gate a move on
+  the typed Body and arrival age again at dispatch. After dispatch, keep its
+  outcome waiter alive through MCP cancellation so timeout can engage the
+  stop. A driver clear opens the latch only on a durably receipted reply for
+  its generation, with no newer engage.
 - Jev eye (`src/eye/`) runs on `rcp-eye` only under `eyes.jev`; failed `EyeHost::spawn` leaves daemon serving. Receipts share log lock with `estop`. Replay asks (`eye/source.rs`) drop first, then `EyeCore::intake` and `admit` before receipt/network; answers receipt `eye.jev` before publishing. `Look` has no `Default` or `bool`; key goes only in `Authorization`.
 
 ## Testing

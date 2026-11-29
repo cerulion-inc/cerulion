@@ -396,7 +396,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let journal = Journal::spawn(
         manager.clone(),
         loaded.journal.clone(),
-        loaded.state.clone(),
+        loaded.journal_state(),
         latch.clone(),
     )?;
     let host = Arc::new(

@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::message::ShmMessage;
+use cerulion_core::transport::egress_scope::RemoteTopicLease;
 use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::{CerulionPublisher, CerulionSubscriber, TransportManager};
 use native_ros2_messages::std_msgs::String as RosString;
@@ -53,6 +54,8 @@ pub const MAX_CALL_JSON_BYTES: usize = MAX_CALL_BYTES as usize - 1024;
 
 /// How long the loop sleeps when nothing is queued or pending.
 const IDLE: Duration = Duration::from_millis(1);
+pub(crate) const DRIVER_OBSERVATION: &str = "\0driver.observation";
+pub(crate) const DRIVER_FRESHNESS: Duration = Duration::from_secs(1);
 
 /// Why a journaled call produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -77,6 +80,9 @@ pub enum JournalError {
     /// The e-stop latch closed before the call was published; it was not.
     #[error("the e-stop engaged before the call was published")]
     Estopped,
+    /// The observation expired before dispatch; the call was not published.
+    #[error("no driver observation received in the last second")]
+    SourceStale,
     /// The journal thread is gone.
     #[error("the journal thread stopped")]
     Stopped,
@@ -91,6 +97,35 @@ struct CallRequest {
     bypass_latch: bool,
     remote_scope: Vec<cerulion_core::transport::egress_scope::RemoteTopicLease>,
     reply: oneshot::Sender<Result<Value, JournalError>>,
+    arm: Option<ArmAdmission>,
+}
+
+pub(crate) enum ArmLane {
+    Move { arrived: Instant },
+    Hold,
+    Stop,
+    Clear { arrived: Instant },
+}
+
+struct ArmAdmission {
+    lane: ArmLane,
+    cancelled: Option<Arc<AtomicBool>>,
+    published: oneshot::Sender<()>,
+}
+
+pub(crate) struct ArmDispatch {
+    published: oneshot::Receiver<()>,
+    answer: oneshot::Receiver<Result<Value, JournalError>>,
+}
+
+impl ArmDispatch {
+    pub(crate) async fn published(&mut self) -> bool {
+        (&mut self.published).await.is_ok()
+    }
+
+    pub(crate) async fn answer(self) -> Result<Value, JournalError> {
+        self.answer.await.map_err(|_| JournalError::Stopped)?
+    }
 }
 
 /// The newest frame per state resource name.
@@ -100,6 +135,7 @@ type NewestState = Arc<Mutex<BTreeMap<String, Option<StateFrame>>>>;
 struct StateFrame {
     text: String,
     remotely_visible: bool,
+    arrived: Instant,
 }
 
 fn captured_state_visible(
@@ -269,11 +305,52 @@ impl Journal {
             bypass_latch: true,
             remote_scope: Vec::new(),
             reply,
+            arm: None,
         });
         async move {
             queued.map_err(|_| JournalError::Stopped)?;
             answer.await.map_err(|_| JournalError::Stopped)?
         }
+    }
+
+    pub(crate) fn submit_arm(
+        &self,
+        call_id: u64,
+        frame: String,
+        timeout: Duration,
+        lane: ArmLane,
+        remote_scope: Vec<RemoteTopicLease>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> ArmDispatch {
+        let queue = if matches!(lane, ArmLane::Move { .. }) {
+            &self.normal
+        } else {
+            &self.urgent
+        };
+        let (reply, answer) = oneshot::channel();
+        let (sent, published) = oneshot::channel();
+        let bypass_latch = matches!(lane, ArmLane::Stop | ArmLane::Clear { .. });
+        let _ = queue.send(CallRequest {
+            call_id,
+            frame,
+            timeout,
+            bypass_latch,
+            remote_scope,
+            reply,
+            arm: Some(ArmAdmission {
+                lane,
+                cancelled,
+                published: sent,
+            }),
+        });
+        ArmDispatch { published, answer }
+    }
+
+    pub(crate) fn has_driver(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(DRIVER_OBSERVATION)
     }
 
     async fn submit(
@@ -293,6 +370,7 @@ impl Journal {
                 bypass_latch,
                 remote_scope,
                 reply,
+                arm: None,
             })
             .map_err(|_| JournalError::Stopped)?;
         answer.await.map_err(|_| JournalError::Stopped)?
@@ -301,24 +379,30 @@ impl Journal {
     /// The newest frame seen on the state topic named `name`; `None` when the
     /// name is unknown or nothing has arrived yet.
     pub fn state(&self, name: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .cloned()
+        self.state_sample(name, false)
+            .ok()
             .flatten()
-            .map(|frame| frame.text)
+            .map(|(text, _)| text)
     }
 
     /// Serve only state captured from an admitted live producer, even after it exits.
     pub fn remote_state(&self, name: &str) -> Result<Option<String>, String> {
+        self.state_sample(name, true)
+            .map(|sample| sample.map(|(text, _)| text))
+    }
+
+    pub(crate) fn state_sample(
+        &self,
+        name: &str,
+        remote: bool,
+    ) -> Result<Option<(String, Instant)>, String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.get(name).and_then(Option::as_ref) {
-            Some(frame) if !frame.remotely_visible => {
+            Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
             }
-            frame => Ok(frame.map(|frame| frame.text.clone())),
+            frame => Ok(frame.map(|frame| (frame.text.clone(), frame.arrived))),
         }
     }
 }
@@ -532,6 +616,22 @@ impl Ports {
             }
             Gate::Drop => return,
         }
+        if let Some(arm) = &request.arm {
+            if !matches!(arm.lane, ArmLane::Stop)
+                && (request.reply.is_closed()
+                    || arm
+                        .cancelled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst)))
+            {
+                return;
+            }
+            if matches!(arm.lane, ArmLane::Move { arrived } | ArmLane::Clear { arrived } if arrived.elapsed() >= DRIVER_FRESHNESS)
+            {
+                let _ = request.reply.send(Err(JournalError::SourceStale));
+                return;
+            }
+        }
         let topic = self.calls_topic.clone();
         let fail = |reason: String| JournalError::Publish { topic, reason };
         let published = match self.calls.loan_proxy::<RosString>() {
@@ -543,6 +643,9 @@ impl Ports {
         };
         match published {
             Ok(()) => {
+                if let Some(arm) = request.arm {
+                    let _ = arm.published.send(());
+                }
                 self.pending.insert(
                     request.call_id,
                     Pending {
@@ -607,6 +710,7 @@ impl Ports {
     fn refresh_state(&mut self) {
         for (name, topic, subscriber) in &self.state {
             if let Some(frame) = drain_stamped_strings(subscriber, topic).pop() {
+                let arrived = Instant::now();
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
                 // The refresh loop never waits for a marker being torn down.
@@ -632,6 +736,7 @@ impl Ports {
                         Some(StateFrame {
                             text: frame.text,
                             remotely_visible,
+                            arrived,
                         }),
                     );
             }

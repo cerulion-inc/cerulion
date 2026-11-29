@@ -24,6 +24,7 @@ path = "src/main.rs"
 
 [dependencies]
 cerulion_core = { workspace = true }
+cerulion_rcp = { path = "../cerulion_rcp", version = "=2.1.0" }
 native_ros2_messages = { workspace = true }
 # The hash-chained receipt log.
 cerud = { path = "../cerud" }

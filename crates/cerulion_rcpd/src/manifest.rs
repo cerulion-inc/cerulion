@@ -25,6 +25,7 @@
 //!
 //! Unknown keys are refused, so a typo never silently drops a setting.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,9 +33,12 @@ use serde::Deserialize;
 
 use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
+use crate::journal::DRIVER_OBSERVATION;
+use crate::tools::arm::{HOLD, MOVE, STATE};
 use crate::{BodyView, Rcp, RcpdError};
 
 const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
+const DRIVER_REQUIRES_RCP2: &str = "`driver` requires CERULION_RCP=2";
 const DEFAULT_CARD: &str = "body/robot-card.yaml";
 const DEFAULT_URDF: &str = "body/robot.urdf";
 
@@ -66,6 +70,8 @@ pub struct RcpManifest {
     // Retain explicit null so RCP 1 rejects the key before interpreting its value.
     #[serde(default, deserialize_with = "present_yaml")]
     body: Option<serde_yaml::Value>,
+    #[serde(default, deserialize_with = "present_yaml")]
+    driver: Option<serde_yaml::Value>,
 }
 
 fn present_yaml<'de, D: serde::Deserializer<'de>>(
@@ -79,6 +85,21 @@ fn present_yaml<'de, D: serde::Deserializer<'de>>(
 struct BodyPaths {
     card: String,
     urdf: String,
+}
+
+/// Driver connections configured by an RCP 2 manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverConfig {
+    /// Where command frames are published.
+    pub command_topic: String,
+    /// Where the driver publishes terminal outcomes.
+    pub outcome_topic: String,
+    /// Where the driver publishes measured observations.
+    pub observation_topic: String,
+    /// Experimental map from camera names to compressed image topics.
+    #[serde(default)]
+    pub cameras: BTreeMap<String, String>,
 }
 
 /// The topic pair a tool call travels on.
@@ -227,6 +248,22 @@ pub struct LoadedManifest {
     pub eyes: EyesConfig,
     /// The parsed RCP 2 Body, when its sources are configured or found.
     pub body: Option<Arc<BodyView>>,
+    /// The configured RCP 2 driver, if present.
+    pub driver: Option<DriverConfig>,
+}
+
+impl LoadedManifest {
+    /// State inputs for the journal, including the driver observation stream.
+    pub fn journal_state(&self) -> Vec<StateResource> {
+        let mut state = self.state.clone();
+        if let Some(driver) = &self.driver {
+            state.push(StateResource {
+                name: DRIVER_OBSERVATION.into(),
+                topic: driver.observation_topic.clone(),
+            });
+        }
+        state
+    }
 }
 
 /// A node the manifest's graph declares.
@@ -255,6 +292,10 @@ impl RcpManifest {
     /// The parser's message when the text is not a valid manifest.
     pub fn parse(yaml: &str) -> Result<Self, String> {
         let manifest = Self::parse_yaml(yaml)?;
+        manifest.check_surface()?;
+        if manifest.driver.is_some() {
+            return Err(DRIVER_REQUIRES_RCP2.into());
+        }
         if manifest.body.is_some() {
             return Err(BODY_REQUIRES_RCP2.into());
         }
@@ -271,7 +312,6 @@ impl RcpManifest {
         {
             return Err(String::from("`robot` must not be blank"));
         }
-        manifest.check_surface()?;
         Ok(manifest)
     }
 
@@ -309,6 +349,12 @@ impl RcpManifest {
             path: path.to_path_buf(),
             reason,
         })?;
+        let invalid = |reason: String| RcpdError::ManifestParse {
+            path: path.into(),
+            reason,
+        };
+        let driver = manifest.resolve_driver(&text, rcp).map_err(invalid)?;
+        manifest.check_surface().map_err(invalid)?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
         let mut body = if let Some(section) = manifest.body.take() {
             if !rcp.is_v2() {
@@ -353,6 +399,21 @@ impl RcpManifest {
                 "`describe_robot` is built in and cannot be declared with a Body",
             ));
         }
+        if body.as_ref().is_some_and(BodyView::is_arm) {
+            if let Some(tool) = manifest
+                .tools
+                .iter()
+                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD))
+            {
+                return Err(body_error(
+                    path,
+                    format!(
+                        "`{}` is built in and cannot be declared with an arm Body",
+                        tool.name
+                    ),
+                ));
+            }
+        }
         let journal = manifest.journal.clone();
         let limits = manifest.limits;
         let state = manifest.state.clone();
@@ -372,7 +433,54 @@ impl RcpManifest {
             tools,
             eyes,
             body: body.map(Arc::new),
+            driver,
         })
+    }
+
+    fn resolve_driver(&mut self, text: &str, rcp: Rcp) -> Result<Option<DriverConfig>, String> {
+        let Some(raw) = self.driver.take() else {
+            return Ok(None);
+        };
+        if !rcp.is_v2() {
+            return Err(DRIVER_REQUIRES_RCP2.into());
+        }
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(text).map_err(|error| error.to_string())?;
+        if yaml.get("journal").is_some() {
+            return Err("`driver` and `journal` cannot both be set".into());
+        }
+        let driver: DriverConfig =
+            serde_yaml::from_value(raw).map_err(|error| error.to_string())?;
+        let mut seen: BTreeSet<&str> = self.state.iter().map(|s| s.topic.as_str()).collect();
+        if let Some(jev) = &self.eyes.jev {
+            seen.extend([jev.frame_topic.as_str(), &jev.ask_topic, &jev.answer_topic]);
+        }
+        for topic in [
+            &driver.command_topic,
+            &driver.outcome_topic,
+            &driver.observation_topic,
+        ]
+        .into_iter()
+        .chain(driver.cameras.values())
+        {
+            if !topic.starts_with('/') || topic.len() == 1 || !seen.insert(topic) {
+                return Err(format!(
+                    "driver topic {topic:?} must be absolute and used once"
+                ));
+            }
+        }
+        if driver
+            .cameras
+            .keys()
+            .any(|name| !crate::tools::valid_tool_name(name))
+        {
+            return Err("driver camera names must use the same characters as tool names".into());
+        }
+        self.journal = JournalConfig {
+            calls_topic: driver.command_topic.clone(),
+            results_topic: driver.outcome_topic.clone(),
+        };
+        Ok(Some(driver))
     }
 
     /// Refuse a tool or state section the daemon could not serve as written.

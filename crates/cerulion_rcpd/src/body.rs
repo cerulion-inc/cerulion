@@ -119,6 +119,82 @@ impl BodyView {
         self.plan == release::Plan::Simulation
     }
 
+    pub(crate) fn is_arm(&self) -> bool {
+        self.card.embodiment == "arm"
+    }
+
+    pub(crate) fn judge(
+        &self,
+        targets: &cerulion_rcp::IndexMap<String, cerulion_rcp::JointTarget>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let joints = targets
+            .iter()
+            .map(|(name, target)| {
+                self.joints
+                    .iter()
+                    .find(|joint| &joint.name == name)
+                    .map(|joint| (joint, target))
+                    .ok_or(("unknown_joint", "a target is not an actuated Body joint"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !self.differences.is_empty() {
+            return Err(("body_mismatch", "the Robot card and URDF disagree"));
+        }
+        if !self.is_release_simulation() {
+            return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
+        }
+        let complete = joints
+            .into_iter()
+            .map(|(joint, target)| {
+                joint.actuation().map(|limits| (limits, target)).ok_or((
+                    "limits_missing",
+                    "an actuated joint is missing a URDF limit",
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if complete.into_iter().any(|(limits, target)| {
+            limits
+                .position
+                .is_some_and(|(lo, hi)| !(lo..=hi).contains(&target.position))
+                || !(target.speed > 0.0 && target.speed <= limits.speed)
+        }) {
+            return Err((
+                "out_of_limits",
+                "a position or speed lies outside the URDF limits",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn target_schema(&self) -> BTreeMap<&str, Value> {
+        self.joints
+            .iter()
+            .map(|joint| {
+                let mut position = json!({"type":"number"});
+                let mut speed = json!({"type":"number","exclusiveMinimum":0});
+                if let Some(limits) = joint.actuation() {
+                    if let Some((lo, hi)) = limits.position {
+                        position["minimum"] = json!(lo);
+                        position["maximum"] = json!(hi);
+                    }
+                    speed["maximum"] = json!(limits.speed);
+                }
+                (
+                    joint.name.as_str(),
+                    json!({"type":"object","additionalProperties":false,
+                "required":["position","speed"],"properties":{"position":position,"speed":speed}}),
+                )
+            })
+            .collect()
+    }
+
+    /// Confirm a hand-written Body fixture to exercise motion admission over MCP.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn confirm_for_test(&mut self) {
+        self.plan = release::Plan::Simulation;
+    }
+
     /// The `rcp.body/1` document sent by both MCP reads.
     pub fn body_json(&self) -> Value {
         let missing: Vec<_> = self
