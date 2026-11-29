@@ -1,0 +1,56 @@
+# The SO-101 kitchen World: MuJoCo 4.0.1 in a Python worker that the
+# mujoco_world node starts, with the viewer window open.
+#
+#   cerulion graph run sim                  # viewer window
+#   cerulion graph run sim headless:=true   # no window
+#
+# Paths are relative to this workspace's root. See the README for the setup
+# (`uv sync --project sim`, `python3 -I tools/fetch_assets.py`).
+args:
+  headless: false
+prefix: so101
+nodes:
+  - id: mujoco_world
+    type: mujoco_world
+    inputs:
+      - name: joint_target
+        source: /so101/world/joint_target
+    outputs:
+      - name: joint_state
+        schema: sensor_msgs/JointState
+        topic: /so101/world/joint_state
+      - name: front
+        schema: sensor_msgs/CompressedImage
+        topic: /so101/cameras/front
+        max_slice_len: 4194304
+      - name: wrist
+        schema: sensor_msgs/CompressedImage
+        topic: /so101/cameras/wrist
+        max_slice_len: 4194304
+      - name: truth
+        schema: std_msgs/String
+        topic: /world/truth
+    params:
+      scene: scene/kitchen.xml
+      urdf: body/robot.urdf
+      front_camera: front
+      wrist_camera: wrist_cam
+      headless: ${headless}
+
+  - id: so101_driver
+    type: so101_driver
+    inputs:
+      - name: command
+        source: /so101/rcp/command
+      - name: joint_state
+        source: /so101/world/joint_state
+    outputs:
+      - name: outcome
+        schema: std_msgs/String
+        topic: /so101/rcp/outcome
+      - name: observation
+        schema: std_msgs/String
+        topic: /so101/rcp/observation
+      - name: joint_target
+        schema: sensor_msgs/JointState
+        topic: /so101/world/joint_target

@@ -2408,10 +2408,10 @@ jobs:
           done < <(git ls-files -- '*Cargo.lock' | sort)
           # A walk that matched nothing would be a silent green. The floor is
           # the exact number of standalone lockfiles in the tree (three under
-          # benches, eight examples, the Python wheel, the Android sample
+          # benches, nine examples, the Python wheel, the Android sample
           # runtime), so losing any one of them trips it. Raise it in the
           # commit that adds a lockfile.
-          if [ "$checked" -lt 13 ]; then
+          if [ "$checked" -lt 14 ]; then
             echo "::error::only ${checked} standalone lockfile(s) were checked: the walk is not reaching them"
             exit 1
           fi
@@ -2447,6 +2447,12 @@ jobs:
 
       - name: Simulated arm plant (examples/aspire_arm)
         run: cd examples/aspire_arm && cargo test --timings -p arm_sim --lib
+
+      - name: MuJoCo World protocol (examples/rcp_so101)
+        run: cd examples/rcp_so101 && cargo test --timings -p mujoco_world --lib
+
+      - name: SO-101 driver state machine (examples/rcp_so101)
+        run: cd examples/rcp_so101 && cargo test --timings -p so101_driver --lib
 
       - name: Collect the cargo timing reports
         if: always()
@@ -5288,6 +5294,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_ops_proto (selected: $SELECTED)"
+      - name: cerulion_rcp tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp')
+        run: cargo test --timings -p cerulion_rcp
+      - name: selection marker, cerulion_rcp
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcp') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: cargo test --timings -p cerulion_rcpd
