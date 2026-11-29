@@ -25,31 +25,13 @@ pub enum RcpdError {
         /// The parser's explanation.
         reason: String,
     },
-    /// A Robot card or URDF could not be read.
-    #[error("cannot read Body source {path:?}: {source}")]
-    BodySourceRead {
-        /// The resolved source path.
+    /// A Body manifest section or source could not be loaded.
+    #[error("Body {path:?}: {reason}")]
+    Body {
+        /// The manifest or source that failed.
         path: PathBuf,
-        /// The underlying I/O error.
-        source: std::io::Error,
-    },
-    /// A Robot card or URDF did not satisfy its format.
-    #[error("invalid Body source {path:?}: {reason}")]
-    BodySourceInvalid {
-        /// The resolved source path.
-        path: PathBuf,
-        /// Why the source was refused.
+        /// One-line explanation of the failure.
         reason: String,
-    },
-    /// A URDF joint limit was not a finite number.
-    #[error("invalid Body source {path:?}: joint {joint:?} limit {attribute} is not finite")]
-    NonFiniteJointLimit {
-        /// The resolved URDF path.
-        path: PathBuf,
-        /// The joint's name.
-        joint: String,
-        /// The URDF limit attribute.
-        attribute: &'static str,
     },
     /// The graph YAML named by the manifest could not be read.
     #[error("cannot read graph {}: {source}", path.display())]

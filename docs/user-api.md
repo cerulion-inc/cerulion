@@ -4252,7 +4252,7 @@ For `cerulion connect` / `login` and the WAN plane. See
 
 ### Robot Context Protocol
 
-For the `cerulion-rcpd` MCP server. See `docs/rcp.md`.
+For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental).
 
 | Variable | Meaning |
 |---|---|

@@ -1,33 +1,24 @@
 <?xml version="1.0"?>
 <robot name="arm">
-  <link name="base"/>
-  <link name="shoulder_link"/>
-  <link name="elbow_link"/>
-  <link name="tip_link"/>
-  <link name="jaw"/>
+  <link name="base"/><link name="shoulder_link"/><link name="elbow_link"/>
+  <link name="tip_link"/><link name="jaw"/>
   <joint name="shoulder" type="revolute">
-    <parent link="base"/>
-    <child link="shoulder_link"/>
+    <parent link="base"/><child link="shoulder_link"/>
     <axis xyz="0 0 1"/>
     <limit lower="-1.25" upper="1.5" velocity="2" effort="3"/>
   </joint>
   <joint name="tip" type="fixed">
-    <parent link="elbow_link"/>
-    <child link="tip_link"/>
+    <parent link="elbow_link"/><child link="tip_link"/>
   </joint>
   <joint name="elbow" type="revolute">
-    <parent link="shoulder_link"/>
-    <child link="elbow_link"/>
+    <parent link="shoulder_link"/><child link="elbow_link"/>
     <axis xyz="0 1 0"/>
     <limit lower="0" upper="2.5" velocity="1" effort="1.5"/>
   </joint>
   <joint name="gripper" type="prismatic">
-    <parent link="tip_link"/>
-    <child link="jaw"/>
+    <parent link="tip_link"/><child link="jaw"/>
     <axis xyz="1 0 0"/>
     <limit lower="0.001" upper="0.04" velocity="0.05" effort="8"/>
   </joint>
-  <transmission name="drive">
-    <joint name="shoulder"/>
-  </transmission>
+  <transmission name="drive"><joint name="shoulder"/></transmission>
 </robot>

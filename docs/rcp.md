@@ -171,8 +171,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. Nothing else can be called. A call runs these steps in
-order:
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
    receipted `denied`. A name outside the tool name rule (1 to 128
@@ -617,32 +617,26 @@ status 1.
 
 ## The Body (RCP 2, experimental)
 
-The Body describes the robot as declared by its Robot card and URDF. It
-does not report the robot's current joint positions or sensor readings.
+Start `cerulion-rcpd` with `CERULION_RCP=2` and set
+`body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
+Both paths are relative to the manifest. Omit `body` to use those paths if
+both files exist. RCP 1 rejects the key and ignores the default files.
+An unreadable or invalid Body stops startup with one line naming the file and reason.
+
+MCP lists the `robot://body` resource and the read-only `describe_robot`
+tool. Read the resource or call the tool with `{}` for identical JSON text,
+even while e-stopped. The tool writes a read receipt, returns it in
+`_meta.receipt`, and never publishes. Extra arguments return `invalid_args`.
+A manifest cannot declare the same tool name with a Body. Read-only manifest
+tools still work; mutating manifest calls are denied with `limits_missing`.
 
 ### Robot card v1
 
-The Robot card is YAML. These are all its keys:
-
-```yaml
-schema: rcp.card/1
-identity:
-  make: Example
-  model: Arm
-  serial: unknown
-  hardware_revision: unknown
-  firmware: unknown
-embodiment: arm
-groups:
-  arm: [shoulder, elbow]
-  gripper: [gripper]
-sensors:
-  - {name: front, kind: camera}
-```
-
-All shown fields are required; `groups` and `sensors` may be empty.
-Group names are map keys; group entries are URDF joint names. Names are
-case sensitive. Unknown keys and repeated keys fail the load.
+The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
+`serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
+from group names to case-sensitive joint names), and `sensors` (a list of
+`{name, kind}` objects). Groups and sensors may be empty. Unknown or repeated
+keys fail the load.
 
 ### URDF and limits
 
@@ -658,7 +652,7 @@ Revolute and prismatic joints need both `lower` and `upper`, in that order
 numerically. Zero is a valid position limit. Continuous joints have an
 unbounded angle. All three kinds need `velocity` and `effort` greater than
 zero. A missing attribute or nonpositive velocity or effort makes that
-joint's limits incomplete; a joint with incomplete limits cannot move.
+joint's limits incomplete (`limits_missing` for motion).
 An invalid or non-finite number refuses the URDF and names the joint and
 attribute.
 

@@ -23,6 +23,7 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
+use crate::body::BODY_URI;
 use crate::caller::CALLER_HEADER;
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
@@ -185,6 +186,9 @@ impl ServerHandler for RcpServer {
     ) -> Result<ListResourcesResult, ErrorData> {
         let remote = remote_caller(&context)?.is_some();
         let mut resources = vec![graph_resource()];
+        if self.tools.as_deref().and_then(ToolHost::body).is_some() {
+            resources.push(Resource::new(BODY_URI, "robot body").with_mime_type(GRAPH_MIME));
+        }
         resources.extend(
             self.state
                 .iter()
@@ -235,6 +239,19 @@ impl ServerHandler for RcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let remote = remote_caller(&context)?.is_some();
+        if request.uri == BODY_URI {
+            let body = self
+                .tools
+                .as_deref()
+                .and_then(ToolHost::body)
+                .ok_or_else(|| unknown_resource(BODY_URI))?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                body.body_json().to_string(),
+                BODY_URI,
+            )
+            .with_mime_type(GRAPH_MIME)])
+            .into());
+        }
         if let Some(name) = request.uri.strip_prefix(STATE_URI_PREFIX) {
             let known = self.state.iter().any(|entry| entry.name == name);
             let host = self.tools.as_ref().filter(|_| known);

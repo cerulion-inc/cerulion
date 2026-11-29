@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! URDF joint declarations; complete limits have no absent fields.
+//! URDF joint declarations and limits.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use roxmltree::{Document, Node, ParsingOptions};
-use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::RcpdError;
 
@@ -14,129 +14,61 @@ const MAX_DEPTH: usize = 128;
 #[derive(Debug, PartialEq)]
 pub(super) struct Joint {
     pub(super) name: String,
-    pub(super) limits: Limits,
-}
-
-pub(super) struct Urdf {
-    pub(super) joints: Vec<Joint>,
-    pub(super) fixed: BTreeSet<String>,
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) enum Limits {
-    Complete(LimitSet<Finite, Positive>),
-    Missing(ReportedLimits),
-}
-
-type ReportedLimits = LimitSet<Option<Finite>, Option<Positive>>;
-
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub(super) struct Finite(f64);
-
-#[derive(Debug, Copy, Clone, PartialEq, Serialize)]
-#[serde(transparent)]
-pub(super) struct Positive(Finite);
-
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub(super) struct LimitSet<P, M> {
-    pub(super) position: Position<P>,
-    pub(super) speed: M,
-    pub(super) effort: M,
+    pub(super) group: Option<String>,
+    kind: Kind,
+    lower: Option<f64>,
+    upper: Option<f64>,
+    speed: Option<f64>,
+    effort: Option<f64>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
-pub(super) enum Position<T> {
-    Revolute { lower: T, upper: T },
+enum Kind {
+    Revolute,
     Continuous,
-    Prismatic { lower: T, upper: T },
+    Prismatic,
 }
 
-impl<T> Position<T> {
-    pub(super) fn kind(&self) -> &'static str {
-        match self {
-            Self::Revolute { .. } => "revolute",
-            Self::Continuous => "continuous",
-            Self::Prismatic { .. } => "prismatic",
-        }
-    }
-}
-
-impl Limits {
-    fn from_reported(reported: ReportedLimits) -> Self {
-        let position = match reported.position {
-            Position::Revolute { lower, upper } => lower
-                .zip(upper)
-                .map(|(lower, upper)| Position::Revolute { lower, upper }),
-            Position::Continuous => Some(Position::Continuous),
-            Position::Prismatic { lower, upper } => lower
-                .zip(upper)
-                .map(|(lower, upper)| Position::Prismatic { lower, upper }),
-        };
-        match (position, reported.speed, reported.effort) {
-            (Some(position), Some(speed), Some(effort)) => Self::Complete(LimitSet {
-                position,
-                speed,
-                effort,
-            }),
-            _ => Self::Missing(reported),
-        }
-    }
-
-    pub(super) fn reported(&self) -> ReportedLimits {
-        match *self {
-            Self::Complete(LimitSet {
-                position,
-                speed,
-                effort,
-            }) => LimitSet {
-                position: match position {
-                    Position::Revolute { lower, upper } => Position::Revolute {
-                        lower: Some(lower),
-                        upper: Some(upper),
-                    },
-                    Position::Continuous => Position::Continuous,
-                    Position::Prismatic { lower, upper } => Position::Prismatic {
-                        lower: Some(lower),
-                        upper: Some(upper),
-                    },
-                },
-                speed: Some(speed),
-                effort: Some(effort),
-            },
-            Self::Missing(reported) => reported,
-        }
-    }
-
+impl Joint {
     pub(super) fn missing_fields(&self) -> Vec<&'static str> {
-        let Self::Missing(limits) = self else {
-            return Vec::new();
+        let bounded = self.kind != Kind::Continuous;
+        [
+            (bounded && self.lower.is_none(), "lower"),
+            (bounded && self.upper.is_none(), "upper"),
+            (self.speed.is_none(), "velocity"),
+            (self.effort.is_none(), "effort"),
+        ]
+        .into_iter()
+        .filter_map(|(missing, field)| missing.then_some(field))
+        .collect()
+    }
+
+    pub(super) fn json(&self) -> Value {
+        let (kind, unit, speed, effort) = match self.kind {
+            Kind::Revolute => ("revolute", "rad", "rad/s", "N*m"),
+            Kind::Continuous => ("continuous", "rad", "rad/s", "N*m"),
+            Kind::Prismatic => ("prismatic", "m", "m/s", "N"),
         };
-        let mut fields = Vec::new();
-        if let Position::Revolute { lower, upper } | Position::Prismatic { lower, upper } =
-            limits.position
-        {
-            if lower.is_none() {
-                fields.push("lower");
-            }
-            if upper.is_none() {
-                fields.push("upper");
-            }
-        }
-        if limits.speed.is_none() {
-            fields.push("velocity");
-        }
-        if limits.effort.is_none() {
-            fields.push("effort");
-        }
-        fields
+        let position = if self.kind == Kind::Continuous {
+            json!({ "unbounded": true, "unit": unit })
+        } else {
+            json!({ "lower": self.lower, "upper": self.upper, "unit": unit })
+        };
+        json!({
+            "name": self.name, "group": self.group, "kind": kind, "position": position,
+            "speed": { "max": self.speed, "unit": speed },
+            "effort": { "max": self.effort, "unit": effort },
+        })
     }
 }
 
-pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<Urdf, RcpdError> {
-    let xml = std::str::from_utf8(bytes).map_err(|err| super::invalid(path, err.to_string()))?;
+pub(super) fn parse(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(Vec<Joint>, BTreeSet<String>), RcpdError> {
+    let xml = std::str::from_utf8(bytes).map_err(|err| super::body_error(path, err.to_string()))?;
     if exceeds_depth(xml) {
-        return Err(super::invalid(path, "XML nesting exceeds 128 elements"));
+        return Err(super::body_error(path, "XML nesting exceeds 128 elements"));
     }
     let document = Document::parse_with_options(
         xml,
@@ -145,10 +77,10 @@ pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<Urdf, RcpdError> {
             nodes_limit: 1024,
         },
     )
-    .map_err(|err| super::invalid(path, err.to_string()))?;
+    .map_err(|err| super::body_error(path, err.to_string()))?;
     let root = document.root_element();
     if !tag(root, "robot") {
-        return Err(super::invalid(path, "expected a robot root element"));
+        return Err(super::body_error(path, "expected a robot root element"));
     }
     let mut seen = BTreeSet::new();
     let mut fixed = BTreeSet::new();
@@ -159,53 +91,62 @@ pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<Urdf, RcpdError> {
         let name = joint
             .attribute("name")
             .filter(|n| !n.trim().is_empty())
-            .ok_or_else(|| super::invalid(path, "joint has no name"))?;
-        let fail = |reason: &str| super::invalid(path, format!("joint {name:?}: {reason}"));
+            .ok_or_else(|| super::body_error(path, "joint has no name"))?;
+        let fail = |reason: &str| super::body_error(path, format!("joint {name:?}: {reason}"));
         if !seen.insert(name) {
             return Err(fail("duplicate name"));
         }
         let mut limits = joint.children().filter(|&node| tag(node, "limit"));
-        let limit = limits.next();
-        if limits.next().is_some() {
+        let [limit, extra] = [limits.next(), limits.next()];
+        if extra.is_some() {
             return Err(fail("more than one limit element"));
         }
-        let lower = number(path, name, limit, "lower")?;
-        let upper = number(path, name, limit, "upper")?;
-        let speed = positive(number(path, name, limit, "velocity")?);
-        let effort = positive(number(path, name, limit, "effort")?);
-        let kind = joint.attribute("type");
-        let position = match kind {
+        let field = |attribute| {
+            let Some(raw) = limit.and_then(|node| node.attribute(attribute)) else {
+                return Ok(None);
+            };
+            let number = raw
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| fail(&format!("limit {attribute} is not a number")))?;
+            if !number.is_finite() {
+                return Err(super::body_error(
+                    path,
+                    format!("joint {name:?} limit {attribute} is not finite"),
+                ));
+            }
+            Ok(Some(number))
+        };
+        let (lower, upper) = (field("lower")?, field("upper")?);
+        let (speed, effort) = (field("velocity")?, field("effort")?);
+        let kind = match joint.attribute("type") {
             Some("fixed") => {
                 fixed.insert(name.to_owned());
                 continue;
             }
-            Some("continuous") => Position::Continuous,
-            Some("revolute" | "prismatic") => {
-                if lower.zip(upper).is_some_and(|(lower, upper)| lower > upper) {
-                    return Err(fail("lower limit exceeds upper limit"));
-                }
-                if kind == Some("revolute") {
-                    Position::Revolute { lower, upper }
-                } else {
-                    Position::Prismatic { lower, upper }
-                }
-            }
+            Some("continuous") => Kind::Continuous,
+            Some("revolute") => Kind::Revolute,
+            Some("prismatic") => Kind::Prismatic,
             Some(other) => return Err(fail(&format!("unsupported joint type {other:?}"))),
             None => return Err(fail("missing joint type")),
         };
         if joint.children().any(|node| tag(node, "mimic")) {
             return Err(fail("mimic joints are not supported"));
         }
+        if kind != Kind::Continuous && lower.zip(upper).is_some_and(|(lo, hi)| lo > hi) {
+            return Err(fail("lower limit exceeds upper limit"));
+        }
         joints.push(Joint {
             name: name.to_owned(),
-            limits: Limits::from_reported(LimitSet {
-                position,
-                speed,
-                effort,
-            }),
+            group: None,
+            kind,
+            lower,
+            upper,
+            speed: speed.filter(|n| *n > 0.0),
+            effort: effort.filter(|n| *n > 0.0),
         });
     }
-    Ok(Urdf { joints, fixed })
+    Ok((joints, fixed))
 }
 
 /// Bound nesting before roxmltree recurses. This counts tags and leaves
@@ -259,33 +200,4 @@ fn exceeds_depth(mut xml: &str) -> bool {
 
 fn tag(node: Node<'_, '_>, name: &str) -> bool {
     node.has_tag_name(name) && node.tag_name().namespace().is_none()
-}
-
-fn positive(number: Option<Finite>) -> Option<Positive> {
-    number.filter(|n| n.0 > 0.0).map(Positive)
-}
-
-fn number(
-    path: &Path,
-    joint: &str,
-    limit: Option<Node<'_, '_>>,
-    attribute: &'static str,
-) -> Result<Option<Finite>, RcpdError> {
-    let Some(text) = limit.and_then(|node| node.attribute(attribute)) else {
-        return Ok(None);
-    };
-    let number = text.trim().parse::<f64>().map_err(|_| {
-        super::invalid(
-            path,
-            format!("joint {joint:?} limit {attribute} is not a number"),
-        )
-    })?;
-    if !number.is_finite() {
-        return Err(RcpdError::NonFiniteJointLimit {
-            path: path.to_path_buf(),
-            joint: joint.to_owned(),
-            attribute,
-        });
-    }
-    Ok(Some(Finite(number)))
 }

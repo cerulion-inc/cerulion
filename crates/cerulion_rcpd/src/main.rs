@@ -104,12 +104,16 @@ async fn main() -> ExitCode {
     let rcp = match Rcp::from_env() {
         Ok(rcp) => rcp,
         Err(e) => {
-            refuse_rcp(&e);
+            refuse_launch(&e);
             return ExitCode::from(2);
         }
     };
     match run(args, rcp).await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e @ RcpdError::Body { .. }) => {
+            refuse_launch(&e);
+            ExitCode::FAILURE
+        }
         Err(e) => {
             tracing::error!(error = %e, "cerulion-rcpd stopped");
             ExitCode::FAILURE
@@ -117,13 +121,12 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Print an invalid `CERULION_RCP` refusal as one stderr line regardless of
-/// `RUST_LOG`.
+/// Print a version or Body refusal regardless of `RUST_LOG`.
 #[allow(
     clippy::print_stderr,
     reason = "startup refusal printed as one stderr line regardless of RUST_LOG"
 )]
-fn refuse_rcp(error: &RcpdError) {
+fn refuse_launch(error: &RcpdError) {
     eprintln!("{error}");
 }
 
@@ -365,7 +368,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
         None => None,
     };
     let manifest = args.manifest.unwrap_or_default();
-    let loaded = RcpManifest::load_full(&manifest)?;
+    let loaded = RcpManifest::load_full_for(&manifest, rcp)?;
     let receipts = receipts_path(&manifest, args.receipts.as_deref());
     let eye_settings = eye_settings(&manifest, &loaded, &receipts)?;
     let manager = cerulion_core::TransportManager::init_default()?;
@@ -389,7 +392,8 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let host = Arc::new(
         ToolHost::open(loaded.tools, journal, latch, &receipts, lock)?
             .with_estop_clear(loaded.limits.estop_clear)
-            .with_rcp(rcp),
+            .with_rcp(rcp)
+            .with_body(loaded.body),
     );
     tracing::info!(
         receipts = %receipts.display(),
@@ -418,8 +422,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let feed = source.feed();
     let _observer = source.spawn()?;
     let state = loaded.state;
-    let make_server =
-        move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone()).with_rcp(rcp);
+    let make_server = move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone());
     match (args.http, token) {
         (Some(addr), Some(token)) => serve_http(addr, token, make_server).await,
         _ => serve_stdio(make_server()).await,
