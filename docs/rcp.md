@@ -60,12 +60,12 @@ CERULION_RCP=2 CERULION_RCP_TOKEN=... cerulion rcp --sim --workspace examples/rc
 
 The launcher requires `<dir>/rcp.yaml`, reads only its `graph:` key (`graphs/<name>.yaml`, leaving all other manifest checks to `cerulion-rcpd`), and supervises two child processes by PID:
 
-1. `cerulion graph run <name> --record` with working directory `<dir>`, `CERULION_RCP=2`, stdin connected to null, and both stdout and stderr routed to stderr so stdout carries only MCP messages.
-2. `cerulion-rcpd --manifest <dir>/rcp.yaml` (plus `--http ADDR` when given, keeping `cerulion-rcpd`'s `CERULION_RCP_TOKEN` requirement), with inherited stdio and `CERULION_RCP=2`.
+1. `cerulion graph run <name> --local --record` with working directory `<dir>`, `CERULION_RCP=2`, stdin connected to null, and both stdout and stderr routed to stderr so stdout carries only MCP messages. `--local` keeps the simulated graph on this machine (no network gateway or `cerulion-netd`); local MCP reads over stdio and loopback `--http` stay available.
+2. Once the graph's run manifest (`run.json`) reports bring-up complete (bounded 60 s wait; on timeout the launcher stops the graph and exits 1 naming the wait), `cerulion-rcpd --manifest <dir>/rcp.yaml` (plus `--http ADDR` when given, keeping `cerulion-rcpd`'s `CERULION_RCP_TOKEN` requirement), with working directory `<dir>`, inherited stdio and `CERULION_RCP=2`.
 
-`cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set, otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
+`cerulion-rcpd` is located from `CERULION_RCPD_BIN` when set (a relative override is anchored to the caller's working directory before spawning), otherwise beside the `cerulion` binary. Build it from source with `cargo build -p cerulion_rcpd`.
 
-When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, so its recording finalizes cleanly; after a bounded wait, `SIGKILL` to its process group), and exits with `cerulion-rcpd`'s exit code. The recorder and the worker processes of the graph run in process groups of their own, so if the graph has to be killed they can keep running; stop them by their process ids. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
+When `cerulion-rcpd` exits, or on `SIGINT`/`SIGTERM`, the CLI stops the graph child gracefully (`SIGINT`, waiting for worker drain and recording finalization before `SIGKILL` to its process group), and exits with `cerulion-rcpd`'s exit code unless `cerulion-rcpd` exited 0 and the graph stopped non-zero or was killed, in which case it prints one line and exits 1. The recorder and the worker processes of the graph run in process groups of their own, so if the graph has to be killed they can keep running; stop them by their process ids. If the graph child exits first, the CLI stops `cerulion-rcpd` and exits non-zero with one line.
 
 ## Run it
 

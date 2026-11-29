@@ -9671,7 +9671,7 @@ const _: () = assert!(
 /// straggler. A barrier-blocked peer poisons at the boundary timeout (~5s) and
 /// exits on its own; 20s covers that with headroom. Overridable via the hidden
 /// `CERULION_MP_DRAIN_MS` test seam — see [`drain_window_from_env`].
-const DRAIN_DEADLINE: Duration = Duration::from_secs(20);
+pub(crate) const DRAIN_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Upper clamp on the `CERULION_MP_DRAIN_MS` seam: the value
 /// arms `Instant::now() + drain_window` on the NORMAL shutdown path, where an
@@ -24360,7 +24360,7 @@ fn build_workspace_schema_wire_sizes(
 /// Bounded wait for the bagd recorder to finalize after
 /// SIGTERM. Generous (a large bag's final chunk flush + index write is I/O).
 #[cfg(unix)]
-const RECORDING_FINALIZE_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const RECORDING_FINALIZE_DEADLINE: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {
