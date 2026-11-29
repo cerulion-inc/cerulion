@@ -19,6 +19,7 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - `limits.irreversible: refuse` fails the load; `allow` adds `destructiveHint`, a `(safety class: irreversible)` suffix and `safety_class` in results.
 - On stdio, stdout carries only MCP; logs go to stderr.
 - RCP 2 arm tools: typed driver frames (`driver` refuses `tools`); moves hold `call_lock` after the Body check; urgent `hold`/`estop` skip it; `estop` keeps `estopped`. At dispatch the journal re-checks latch, observation age, `Cancel` (not `estop`; rmcp runs cancelled handlers) and `Stops` (a clear's engages, a move's hold fence). A move's waiter outlives its request; `end_session` stops one unanswered at stdio end. Clears open on a durable ack.
+- Driver `state` reports the daemon's `estopped` flag and manifest `estop_clear_policy` alongside the driver's `stop`.
 - RCP 2 `look` reads one camera store (bytes, metadata, capture scope). No camera blocks motion or start (a failed subscribe retries); a pass drains `DRAIN_BATCH` each.
 - Jev eye (`src/eye/`) runs on `rcp-eye` under `eyes.jev`; a failed spawn leaves the daemon serving. Replay asks drop first, then `EyeCore::intake`/`admit` before receipt/network; answers receipt `eye.jev` before publishing. The key goes only in `Authorization`.
 

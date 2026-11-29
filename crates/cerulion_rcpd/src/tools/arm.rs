@@ -22,7 +22,7 @@ struct Targets {
     targets: IndexMap<String, JointTarget>,
 }
 
-pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
+pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Tool> {
     let empty = json!({"type":"object","additionalProperties":false});
     let targets = json!({"type":"object","additionalProperties":false,"required":["targets"],
         "properties":{"targets":{"type":"object","minProperties":1,"additionalProperties":false,
@@ -30,7 +30,11 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     [
         (
             STATE,
-            "Read the newest driver observation.",
+            if driver {
+                "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy."
+            } else {
+                "Read the newest driver observation."
+            },
             empty.clone(),
             SafetyClass::Read,
         ),
@@ -158,10 +162,22 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
+        let guidance = (code == "estopped" && matches!(self.name, MOVE | HOLD) && self.host.journal.has_driver()).then(|| {
+            let clear = match self.host.estop_clear {
+                EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
+                EstopClear::Operator => "Only the operator can clear it on this robot.",
+            };
+            format!("{message}. Every daemon session starts with the e-stop engaged. {clear}")
+        });
         let receipt = self
             .host
             .record(self.name, &self.digest, ReceiptOutcome::Denied);
-        refusal(code, message, receipt.as_ref(), Value::Null)
+        refusal(
+            code,
+            guidance.as_deref().unwrap_or(message),
+            receipt.as_ref(),
+            Value::Null,
+        )
     }
 
     fn scope(
@@ -317,8 +333,15 @@ impl ToolHost {
                             call.deny("source_stale", "no driver observation has arrived")
                         })?
                         .0;
+                    let mut state = json!(observation);
+                    state["estopped"] = self.estopped().into();
+                    state["estop_clear_policy"] = match self.estop_clear {
+                        EstopClear::Agent => "agent",
+                        EstopClear::Operator => "operator",
+                    }
+                    .into();
                     let receipt = self.record(STATE, &call.digest, ReceiptOutcome::Ok);
-                    Ok(receipted_read(json!(observation), receipt.as_ref()))
+                    Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
                 MOVE => self.arm_move(body, &call, args, cancel).await,
@@ -359,7 +382,12 @@ impl ToolHost {
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
         if self.estopped() {
-            return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
+            let message = if self.journal.has_driver() {
+                "the e-stop is engaged"
+            } else {
+                "the e-stop is engaged; call estop_clear"
+            };
+            return Err(call.deny("estopped", message));
         }
         let (observation, arrived) = self
             .driver_observation(crate::caller::remote().is_some())

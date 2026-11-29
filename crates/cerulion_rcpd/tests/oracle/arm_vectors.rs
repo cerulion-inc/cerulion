@@ -156,13 +156,13 @@ impl Rig {
         latched: bool,
         with_cameras: bool,
     ) -> Self {
-        Self::start_rig(card, urdf, confirmed, latched, with_cameras, false).await
+        Self::start_rig(card, urdf, confirmed, latched, with_cameras, false, "agent").await
     }
 
     /// [`Self::start_with_cameras`] with cameras, whose `spare` topic has no
     /// free subscriber slot when the daemon starts.
     pub(crate) async fn start_with_full_spare(card: &str, urdf: &str) -> Self {
-        Self::start_rig(card, urdf, false, false, true, true).await
+        Self::start_rig(card, urdf, false, false, true, true, "agent").await
     }
 
     async fn start_rig(
@@ -172,6 +172,7 @@ impl Rig {
         latched: bool,
         with_cameras: bool,
         full_spare: bool,
+        clear_policy: &str,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("body")).unwrap();
@@ -184,7 +185,7 @@ impl Rig {
         } else {
             String::new()
         };
-        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{cameras}")).unwrap();
+        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{cameras}limits:\n  estop_clear: {clear_policy}\n")).unwrap();
         let mut loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
         if confirmed {
             Arc::get_mut(loaded.body.as_mut().unwrap())
@@ -234,6 +235,7 @@ impl Rig {
         let host = ToolHost::open(loaded.tools, journal, latch.clone(), &receipts, lock)
             .unwrap()
             .with_rcp(Rcp::V2)
+            .with_estop_clear(loaded.limits.estop_clear)
             .with_body(loaded.body)
             .with_camera_feed(cameras.feed());
         let sink = host.receipt_sink();
@@ -554,6 +556,21 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             "look"
         ]
     );
+    // docs/rcp.md, Arm driver tools: `state` lists `estopped` and
+    // `estop_clear` explains the startup latch and the agent policy.
+    for (name, description) in [
+        (
+            "state",
+            "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy.",
+        ),
+        (
+            "estop_clear",
+            "Every daemon session starts with the e-stop engaged. This robot lets the agent clear it when the workspace is safe. Waits behind a call in flight.",
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(tool.description.as_deref(), Some(description));
+    }
     for name in ["state", "hold"] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         assert_eq!(
@@ -622,7 +639,7 @@ async fn describe_robot_serves_the_body_document_beside_the_driver() {
 async fn state_serves_the_whole_newest_observation_even_while_latched() {
     // docs/rcp.md, Arm driver tools: "`state` reads the newest driver
     // observation as JSON, even while stopped, or returns `source_stale` if
-    // none has arrived. Reads do not publish commands."
+    // none has arrived." It adds `estopped` and `estop_clear_policy`.
     let mut rig = Rig::start(CARD, URDF, true, true).await;
     for (args, code, message) in [
         (
@@ -648,10 +665,65 @@ async fn state_serves_the_whole_newest_observation_even_while_latched() {
         state,
         json!({"seq":11,"observed_at_ns":17,
             "joints":{"shoulder":{"position":0.25,"velocity":0.0,"effort":0.0}},
-            "stop":{"latched":true,"generation":2},"motion":"stopped","operation":null})
+            "stop":{"latched":true,"generation":2},"motion":"stopped","operation":null,
+            "estopped":true,"estop_clear_policy":"agent"})
     );
     assert_eq!(rig.stages("state").last().unwrap(), "ok");
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn an_open_driver_stop_does_not_hide_the_daemon_latch_or_clear_policy() {
+    // docs/rcp.md, Arm driver tools: `state` reports both stops and the clear
+    // policy. A motion refusal explains the startup latch and who can clear.
+    for (policy, guidance, can_clear) in [
+        (
+            "agent",
+            "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
+            true,
+        ),
+        (
+            "operator",
+            "Only the operator can clear it on this robot.",
+            false,
+        ),
+    ] {
+        let mut rig = Rig::start_rig(CARD, URDF, true, true, false, false, policy).await;
+        rig.observe(0, false).await;
+        let (error, state) = call(&rig.client, "state", json!({})).await;
+        assert!(!error);
+        assert_eq!(state["estopped"], true);
+        assert_eq!(state["stop"], json!({"latched":false,"generation":0}));
+        assert_eq!(state["estop_clear_policy"], policy);
+        let tools = rig.client.list_all_tools().await.unwrap();
+        assert_eq!(tools.iter().any(|t| t.name == "estop_clear"), can_clear);
+        for (name, args) in [
+            ("hold", json!({})),
+            (
+                "move_joints",
+                json!({"targets":{"shoulder":{"position":1.0,"speed":0.5}}}),
+            ),
+        ] {
+            let (error, reply) = call(&rig.client, name, args).await;
+            assert!(error);
+            assert_eq!(
+                reply["error"],
+                json!({"code":"estopped","message":format!(
+                    "the e-stop is engaged. Every daemon session starts with the e-stop engaged. {guidance}"
+                )})
+            );
+            assert_eq!(rig.stages(name), ["denied"]);
+        }
+        if !can_clear {
+            let (error, reply) = call(&rig.client, "estop_clear", json!({})).await;
+            assert!(error);
+            assert_eq!(reply["error"]["code"], "estop_clear_disabled");
+            assert_eq!(rig.stages("estop_clear"), ["denied"]);
+        }
+        assert!(rig.latch.load(Ordering::SeqCst));
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -714,7 +786,7 @@ async fn hold_reports_a_driver_rejection_and_is_refused_while_latched() {
     assert!(error);
     assert_eq!(
         refused["error"],
-        json!({"code":"estopped","message":"the e-stop is engaged"})
+        json!({"code":"estopped","message":"the e-stop is engaged. Every daemon session starts with the e-stop engaged. This robot lets the agent clear it. Call estop_clear when the workspace is safe."})
     );
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
     assert_eq!(rig.stages("hold"), ["intent", "error:rejected", "denied"]);

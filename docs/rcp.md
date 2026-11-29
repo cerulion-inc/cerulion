@@ -759,7 +759,10 @@ because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
 An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
 reads the newest driver observation as JSON, even while stopped, or returns
-`source_stale` if none has arrived. A remote caller reads an observation
+`source_stale` if none has arrived. Alongside the driver's `stop`, it reports
+the daemon's `estopped` flag (true while its latch is closed) and the manifest's
+`estop_clear_policy` (`agent` or `operator`). The tool description names both
+fields. A remote caller reads an observation
 only when its producer admitted remote access when it was captured and its
 topic admits remote access now; otherwise the call returns `local_only`,
 receipted `denied`. Reads do not publish commands. `state` and `hold` take
@@ -776,6 +779,12 @@ Each joint target is an object of exactly two finite numbers, `position` and
 are inclusive and speed must be positive and at most the URDF maximum.
 Each refusal is receipted `denied` and publishes no command. A move needs
 every targeted joint in an observation received less than one second ago.
+An `estopped` refusal of `move_joints` or `hold` explains that the daemon starts
+every session with the latch closed and says who can clear it. When the policy
+is `agent`, the refusal and the `estop_clear` description tell the agent it can
+clear the stop when the workspace is safe. The description also explains the
+startup latch. An `operator` policy permits only the operator to clear the stop;
+the RCP 2 binary refuses this policy until it can serve an operator clear.
 
 A move writes an intent receipt before publishing. Its deadline is the
 greatest absolute target distance divided by its requested speed, plus three
