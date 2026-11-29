@@ -32,7 +32,7 @@ fn node(name: &str) -> DeclaredNode {
 
 #[test]
 fn every_fixture_byte_and_the_urdf_pin_fence_release_confirmation() {
-    // docs/rcp.md:681-692.
+    // docs/rcp.md:689-700.
     let lock = format!("{{\"schema\":1,\"copies\":[{{\"from\":\"assets/upstream/arm.urdf\",\"to\":\"body/robot.urdf\"}}],\"sources\":[{{\"dest\":\"assets/upstream\",\"files\":[{{\"path\":\"arm.urdf\",\"sha256\":\"{PIN}\"}}]}}]}}\n");
     let files = FILES.iter().copied().chain([(ASSETS, lock.as_str())]);
     let dir = tempfile::tempdir().unwrap();
@@ -80,7 +80,7 @@ fn every_fixture_byte_and_the_urdf_pin_fence_release_confirmation() {
 
 #[test]
 fn so101_release_list_matches_workspace() {
-    // docs/rcp.md:681-692.
+    // docs/rcp.md:689-700.
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let base = crate_dir.join("../../examples/rcp_so101");
     let manifest: serde_yaml::Value =
