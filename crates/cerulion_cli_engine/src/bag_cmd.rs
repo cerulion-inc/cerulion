@@ -179,10 +179,12 @@ pub struct ChannelScan {
     /// The hash recipe the channel's descriptor states; `None` without a
     /// descriptor.
     pub hash_recipe: Option<u32>,
-    /// The hash `bag play` publishes this channel's frames with: the recorded
-    /// one, unless the channel was recorded with the earlier hash recipe and a
-    /// definition reproduces its hash (see [`apply_earlier_hashes`]).
-    pub publish_hash: Option<u64>,
+    /// The hash `bag play` publishes this channel's frames with, when the
+    /// channel was recorded with the earlier hash recipe and a definition
+    /// reproduces its hash (see [`apply_earlier_hashes`]); `None` otherwise,
+    /// and the recorded [`schema_hash`](Self::schema_hash) is published. It
+    /// can equal the recorded hash, for a type that kept its hash.
+    pub current_hash: Option<u64>,
     /// Frames counted on this channel.
     pub frames: u64,
     /// The largest frame (full wire frame: 40-byte header + payload) in bytes.
@@ -817,7 +819,7 @@ pub fn resolve_schema(
     // The walker knows the current hash of each type, the bag's own bindings
     // the hash it recorded: a channel recorded with the earlier hash recipe is
     // looked up by each in its own terms.
-    if let Some(name) = walker.schema_name_for_hash(channel.publish_hash.unwrap_or(hash)) {
+    if let Some(name) = walker.schema_name_for_hash(channel.current_hash.unwrap_or(hash)) {
         return SchemaReading::Local {
             name: name.to_string(),
         };
@@ -1137,7 +1139,7 @@ fn new_channel_scan(topic: &str, meta: Option<&BagChannel>) -> ChannelScan {
             .unwrap_or_else(|| ATTACH_SCHEMA_NAME.to_string()),
         schema_hash: meta.and_then(|m| m.descriptor).map(|d| d.schema_hash),
         hash_recipe: meta.and_then(|m| m.descriptor).map(|d| d.hash_recipe),
-        publish_hash: meta.and_then(|m| m.descriptor).map(|d| d.schema_hash),
+        current_hash: None,
         frames: 0,
         max_frame_len: 0,
         first_log_time: None,
@@ -1150,7 +1152,7 @@ fn new_channel_scan(topic: &str, meta: Option<&BagChannel>) -> ChannelScan {
 /// reproduces its recorded hash ([`crate::bag_hash_remap::EarlierHashes`]); a
 /// hash no definition reproduces stays as recorded and is listed in
 /// [`BagScan::earlier_hash_unmatched`]. `bag play` then rewrites each frame of
-/// a channel whose [`ChannelScan::publish_hash`] is not its recorded hash. A
+/// a channel whose [`ChannelScan::current_hash`] is not its recorded hash. A
 /// bag whose channel table cannot be read (it is not finalized) has nothing to
 /// settle.
 pub fn apply_earlier_hashes(
@@ -1171,7 +1173,7 @@ pub fn apply_earlier_hashes(
         }
         match earlier.effective_hash(recipe, recorded) {
             Some(current) => {
-                c.publish_hash = Some(current);
+                c.current_hash = Some(current);
                 if current != recorded {
                     scan.earlier_hash_topics.push(c.topic.clone());
                 }
@@ -4957,7 +4959,7 @@ fn open_route(
     // The injector admits the hash a node built with this release computes;
     // for a channel recorded with the earlier hash recipe that is not the
     // recorded one, and each frame is rewritten to it.
-    let schema_hash = c.publish_hash.unwrap_or(recorded_hash);
+    let schema_hash = c.current_hash.unwrap_or(recorded_hash);
     let rewrite = (schema_hash != recorded_hash).then_some((recorded_hash, schema_hash));
     manager
         .create_ingress_injector(&c.topic, schema_hash, max_slice_len)
@@ -9224,7 +9226,7 @@ mod tests {
                     schema_name: "geometry_msgs/Vector3".to_string(),
                     schema_hash: Some(builtin_hash()),
                     hash_recipe: Some(cerulion_core::trace::bag::HASH_RECIPE),
-                    publish_hash: Some(builtin_hash()),
+                    current_hash: None,
                     frames: *n,
                     max_frame_len: 64,
                     first_log_time: Some(0),
