@@ -299,6 +299,7 @@ fn the_driver_section_refuses_every_invalid_form() {
     let builtin =
         |name: &str| format!("`{name}` is built in and cannot be declared with an arm Body");
     let both = String::from("`driver` and `journal` cannot both be set");
+    let tools = String::from("`driver` and `tools` cannot both be set");
     let arm = String::from("`driver` requires an arm Body");
     let quadruped = CARD.replace("embodiment: arm", "embodiment: quadruped");
     let mut rows: Vec<(String, &str, Rcp, String)> = vec![
@@ -333,9 +334,14 @@ fn the_driver_section_refuses_every_invalid_form() {
             swap(", observation_topic: /obs", ""),
             "missing field `observation_topic`".into(),
         ),
-        (with(&read_tool("state")), builtin("state")),
-        (with(&read_tool("move_joints")), builtin("move_joints")),
-        (with(&read_tool("hold")), builtin("hold")),
+        // The driver's command topic carries only arm commands, so no
+        // manifest tool rides beside it, read-only or not.
+        (with(&read_tool("arm.peek")), tools.clone()),
+        (with("tools: []\n"), tools),
+        // Without a driver an arm Body still reserves its tool names.
+        (read_tool("state"), builtin("state")),
+        (read_tool("move_joints"), builtin("move_joints")),
+        (read_tool("hold"), builtin("hold")),
     ] {
         rows.push((manifest, CARD, Rcp::V2, expected));
     }
@@ -394,6 +400,52 @@ fn a_valid_driver_section_rewires_the_journal_and_adds_the_observation_stream() 
         .collect();
     assert_eq!(topics, ["/arm", "/obs"]);
     assert_eq!(loaded.state.len(), 1, "the observation is not a resource");
+}
+
+#[test]
+fn one_shot_commands_check_the_driver_topics_in_place_of_the_journal() {
+    // docs/rcp.md, Arm driver tools: "`jev` and `--verify-bag` check the
+    // `driver` topics in place of the journal topics, as the daemon does,
+    // without reading the Body."
+    let dir = tempfile::tempdir().unwrap();
+    // A state resource on the default results topic, which the driver replaces.
+    let accepted = format!("{DRIVER}state: [{{name: arm, topic: /rcp/results}}]\n");
+    let path = workspace(dir.path(), CARD, &accepted);
+    for _ in 0..2 {
+        RcpManifest::load_settings(&path).unwrap();
+        RcpManifest::load_full_for(&path, Rcp::V2).unwrap();
+    }
+    // The one-shot load reads no Body file: with none, only the daemon refuses.
+    std::fs::remove_dir_all(dir.path().join("body")).unwrap();
+    RcpManifest::load_settings(&path).unwrap();
+    let daemon = RcpManifest::load_full_for(&path, Rcp::V2)
+        .unwrap_err()
+        .to_string();
+    assert!(daemon.contains("`driver` requires an arm Body"), "{daemon}");
+    for (manifest, expected) in [
+        (
+            format!("{DRIVER}state: [{{name: arm, topic: /out}}]\n"),
+            "driver topic \"/out\" must be absolute and used once",
+        ),
+        (
+            format!("{DRIVER}{}", read_tool("arm.peek")),
+            "`driver` and `tools` cannot both be set",
+        ),
+        (
+            format!("{DRIVER}journal: {{}}\n"),
+            "`driver` and `journal` cannot both be set",
+        ),
+    ] {
+        let path = workspace(dir.path(), CARD, &manifest);
+        for _ in 0..2 {
+            let one_shot = RcpManifest::load_settings(&path).unwrap_err().to_string();
+            let daemon = RcpManifest::load_full_for(&path, Rcp::V2)
+                .unwrap_err()
+                .to_string();
+            assert!(one_shot.contains(expected), "{manifest}: {one_shot}");
+            assert_eq!(one_shot, daemon, "{manifest}");
+        }
+    }
 }
 
 /// A host for `manifest` over the arm card or a non-arm one, without MCP.
@@ -640,9 +692,34 @@ async fn estop_trusts_only_a_latched_acknowledgement_of_its_generation() {
             (false, None) => assert!(reason.unwrap().starts_with("no answer on")),
         }
         assert_eq!(stopped.1.get("may_have_executed").is_some(), !trusted);
+        // The operations plane reads these two fields.
+        assert_eq!(stopped.1["estopped"], true);
+        assert_eq!(stopped.1["graph_acknowledged"], trusted);
         assert_eq!(rig.stages("estop"), ["intent", terminal]);
         assert!(rig.latch.load(Ordering::SeqCst));
     }
+}
+
+#[tokio::test]
+async fn a_driver_estop_result_keeps_the_fields_the_operations_plane_reads() {
+    // docs/rcp.md, Arm driver tools: "`estop` also returns `estopped: true`
+    // (the daemon's latch is closed) and `graph_acknowledged`"; One e-stop for
+    // the ops and rcp planes: the ops delivery stops once rcpd answers that its
+    // latch closed.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    let (stopped, id) = tokio::join!(call(&rig.client, "estop", json!({"reason":"ops"})), async {
+        let frame = rig.driver.next().await;
+        rig.driver.outcome(&frame, "completed", None, true, 1);
+        frame["call_id"].clone()
+    });
+    assert!(!stopped.0);
+    assert_eq!(stopped.1["receipt"], rig.newest_receipt());
+    assert_eq!(
+        without_receipt(stopped.1),
+        json!({"operation_id":id,"outcome":"completed","observation_seq":11,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},
+            "estopped":true,"graph_acknowledged":true})
+    );
 }
 
 /// Start latched against a driver that observed `generation` latched.
@@ -826,6 +903,75 @@ async fn a_remote_caller_never_reads_an_observation_captured_while_private() {
 }
 
 #[tokio::test]
+async fn a_remote_caller_loses_a_public_observation_once_its_topic_turns_local_only() {
+    // docs/rcp.md, Arm driver tools: a remote `state` needs the observation
+    // captured from an admitted producer and its topic admitting remote
+    // access now; scope: remote state respects producer scope.
+    let mut rig = Rig::start(CARD, URDF, false, false).await;
+    rig.observe(0, true).await;
+    let before = rig.stages("state").len();
+    assert_eq!(rig.remote("state", json!({})).await, "ok");
+    // A local-only producer claims the topic after the frame was captured.
+    let claimed = rig
+        .manager
+        .exclude_remote_topic(&rig.driver.observation_topic)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(rig.remote("state", json!({})).await, "local_only");
+    }
+    rig.latch.store(true, Ordering::SeqCst);
+    assert_eq!(rig.remote("estop_clear", json!({})).await, "local_only");
+    drop(claimed);
+    assert_eq!(rig.remote("state", json!({})).await, "ok");
+    assert_eq!(
+        rig.stages("state")[before..],
+        ["ok", "denied", "denied", "ok"]
+    );
+    assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
+}
+
+#[tokio::test]
+async fn an_array_in_an_argument_is_refused_unpublished_but_never_stops_an_estop() {
+    // docs/rcp.md, Arm driver tools: "`state` and `hold` take no arguments:
+    // any argument, an array included, returns `invalid_args` and publishes
+    // nothing. `estop` never refuses its arguments: a `reason` that is not a
+    // string is sent as an empty one." The Body: `describe_robot` extra
+    // arguments return `invalid_args`; E-stop: any other `estop_clear`
+    // argument is refused as `invalid_args`.
+    let mut rig = latched_rig(1).await;
+    let pair = json!([0.5, 0.25]);
+    for (tool, args, stage) in [
+        ("state", json!({ "x": pair }), "denied"),
+        ("hold", json!({ "x": pair }), "denied"),
+        ("describe_robot", json!({ "x": pair }), "error:invalid_args"),
+        (
+            "estop_clear",
+            json!({ "reason": ["r"] }),
+            "error:invalid_args",
+        ),
+    ] {
+        // `latched_rig` read `state` until the observation arrived.
+        let before = rig.stages(tool).len();
+        for _ in 0..2 {
+            let (error, reply) = call(&rig.client, tool, args.clone()).await;
+            assert!(error, "{tool}");
+            assert_eq!(reply["error"]["code"], "invalid_args", "{tool}");
+        }
+        assert_eq!(rig.stages(tool)[before..], [stage, stage], "{tool}");
+    }
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    let (stopped, frame) =
+        tokio::join!(call(&rig.client, "estop", json!({"reason":["r"]})), async {
+            let frame = rig.driver.next().await;
+            rig.driver.outcome(&frame, "completed", None, true, 2);
+            frame
+        });
+    assert_eq!(frame["args"], json!({"reason":"","stop_generation":2}));
+    assert_eq!(stopped.1["estopped"], true);
+}
+
+#[tokio::test]
 async fn estop_publishes_before_its_intent_receipt() {
     // docs/rcp.md, Arm driver tools: `estop` publishes first; a receipt that
     // cannot be written leaves the published command standing.
@@ -855,6 +1001,45 @@ async fn estop_clear_without_an_answer_stays_latched() {
         .starts_with("no answer on"));
     assert!(rig.latch.load(Ordering::SeqCst));
     assert_eq!(rig.stages("estop_clear"), ["intent", "error:unknown"]);
+}
+
+#[tokio::test]
+async fn a_clear_cancelled_while_it_waits_for_the_call_lock_is_never_published() {
+    // docs/rcp.md, Arm driver tools: "A `hold` or `estop_clear` whose MCP
+    // request is cancelled or dropped before it is published is never
+    // published and is receipted `denied`."
+    let mut rig = latched_rig(1).await;
+    let (first, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
+        let frame = rig.driver.next().await;
+        // The first clear holds the call lock until the driver answers.
+        let request = CallToolRequest::new(CallToolRequestParams::new("estop_clear"));
+        let queued = rig
+            .client
+            .send_cancellable_request(request.into(), PeerRequestOptions::no_options())
+            .await
+            .unwrap();
+        queued.cancel(None).await.unwrap();
+        // The server reads messages in order: an answer to a later request
+        // means it has read the cancellation.
+        call(&rig.client, "state", json!({})).await;
+        // The driver stays latched, so the queued clear would still apply.
+        rig.driver
+            .outcome(&frame, "rejected", Some("busy"), true, 1);
+    });
+    assert_eq!(first.1["outcome"], "rejected");
+    tokio::time::timeout(WAIT, async {
+        while rig.stages("estop_clear").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rig.stages("estop_clear"),
+        ["intent", "error:rejected", "denied"]
+    );
+    assert!(rig.driver.quiet_for(Duration::from_millis(200)).await);
+    assert!(rig.latch.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
