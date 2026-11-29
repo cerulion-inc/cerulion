@@ -650,7 +650,7 @@ keys fail the load.
 ### URDF and limits
 
 Both sources must be regular files, up to 1 MiB each.
-The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes.
+The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes and 128 nested elements.
 DTDs and custom XML entities are refused. Standard XML character escapes work.
 Only the robot's direct `joint` children are declarations. Joint names must
 be nonblank and unique. Fixed joints are omitted; revolute, continuous and

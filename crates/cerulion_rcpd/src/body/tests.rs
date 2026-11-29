@@ -110,22 +110,42 @@ fn source_errors_name_the_file_and_reason() {
 }
 
 #[test]
-fn xml_node_limit_is_the_same_for_wide_and_deep_urdfs() {
+fn urdf_accepts_exactly_1024_xml_nodes() {
     // docs/rcp.md: URDF and limits. The document and robot roots use two nodes.
-    for make in [
-        (|count| format!("<robot>{}</robot>", "<link/>".repeat(count))) as fn(usize) -> String,
-        |count| {
-            format!(
-                "<robot>{}{}</robot>",
-                "<x>".repeat(count),
-                "</x>".repeat(count)
-            )
-        },
+    let xml = |count| format!("<robot>{}</robot>", "<link/>".repeat(count));
+    assert_eq!(
+        load(CARD, xml(1022).as_bytes()).unwrap().body_json()["joints"],
+        json!([])
+    );
+    let error = load(CARD, xml(1023).as_bytes()).unwrap_err().to_string();
+    assert!(error.contains("nodes limit"), "{error}");
+}
+
+#[test]
+fn urdf_bounds_nested_elements_before_the_tokenizer_recurses() {
+    // docs/rcp.md: URDF and limits. Only elements count toward nesting.
+    let xml = |count, inner: &str| {
+        format!(
+            "<?xml version='1.0'?><robot>{}{inner}{}</robot>",
+            "<x marker='/>'>".repeat(count),
+            "</x>".repeat(count)
+        )
+    };
+    for (depth, inner) in [
+        (127, ""),
+        (126, "<link/>"),
+        (127, "<?note test?><!-- <x> --><![CDATA[<x>]]>"),
     ] {
-        let body = load(CARD, make(1022).as_bytes()).unwrap();
-        assert_eq!(body.body_json()["joints"], json!([]));
-        let error = load(CARD, make(1023).as_bytes()).unwrap_err().to_string();
-        assert!(error.contains("nodes limit"), "{error}");
+        load(CARD, xml(depth, inner).as_bytes()).unwrap();
+    }
+    for (depth, inner) in [(128, ""), (127, "<link/>")] {
+        let error = load(CARD, xml(depth, inner).as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("XML nesting exceeds 128 elements"),
+            "{error}"
+        );
     }
 }
 
