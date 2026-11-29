@@ -571,8 +571,8 @@ The recording is not changed.
 `bag play --resim` serves such a recording the same way,
 from the in-memory copy described under "What a bag carries about its own
 types", and the schema-drift check compares a rewritten channel by the hash it
-is served with. `bag migrate` does not write such a recording as a current
-one: it refuses it (see below).
+is served with. `bag migrate` writes such a recording as a current one, with
+the same mapping (see below).
 
 ### Topics already owned by a live producer are refused BY NAME
 
@@ -1004,6 +1004,17 @@ re-simulate as recorded. It covers two cases:
   copy would pass 2 GiB; `bag migrate` upgrades one message at a time and
   writes a current copy of any size.
 
+- A recording made with the earlier schema hash (a channel whose descriptor
+  says `hash_recipe` 3, see "A recording made with the earlier schema hash"
+  under `bag play`) is migrated even when its graph parses, or when it has no
+  graph. Each such channel is written with the hash `bag play` serves it with:
+  the first 8 bytes of every frame, the channel descriptor, which now says
+  `hash_recipe` 4, and the hash binding in `__cerulion/schemas.json`. A type
+  that kept its hash is rewritten too, since its descriptor changes recipe.
+  The two verbs share one mapping, so a channel `bag play` serves as recorded
+  is never rewritten here. The result is a bag a node built with this release
+  takes with no rewrite on play.
+
 It lists every key it would remove, with its path and its line in the embedded
 document, and every topic whose frames it upgrades, and asks before writing.
 `--dry-run` shows the list and writes nothing (it wins over `--yes`); `--yes`
@@ -1014,14 +1025,20 @@ writes without asking and is required when stdin is not a terminal.
 | Input | Read, never modified. The migrated bag is a second file, `<name>.migrated.mcap` beside the original unless `-o` says otherwise. |
 | Output path | A path that already exists, or that is the input, is refused rather than overwritten. |
 | Frames | Every recorded frame (user topics and Cerulion's internal streams alike) is copied with its topic, sequence, timestamps and payload bytes, in file order, except the header upgrade above. |
-| Attachments | The scheduler trace and every other attachment are copied unchanged. `graph.yaml`, when the bag has one, is replaced by the corrected graph, and one new `__cerulion/migration.json` attachment records the date, the source bag's name, size and SHA-256, the keys removed, and the upgraded topics under `wire_header_upgraded_topics`. |
+| Attachments | The scheduler trace and every other attachment are copied unchanged, except that the hash bindings of `__cerulion/schemas.json` for a channel recorded with the earlier schema hash name the current hash. `graph.yaml`, when the bag has one, is replaced by the corrected graph, and one new `__cerulion/migration.json` attachment records the date, the source bag's name, size and SHA-256, the keys removed, and the upgraded topics under `wire_header_upgraded_topics` (32-byte header) and `hash_recipe_upgraded_topics` (earlier schema hash). |
 | The migrated graph | When the bag has one, re-rendered from the parsed config, so YAML comments and key order do not survive (the same normalization `graph run --record` applies). Your own `graphs/<name>.yaml` is not touched. |
 
 It refuses, writing nothing, when:
 
-- the bag's graph already parses and its frames already carry the current
-  header, or it has no embedded graph and its frames carry the current header
-  (nothing to migrate);
+- the bag's graph already parses, its frames already carry the current header
+  and its channels the current hash recipe, or it has no embedded graph and
+  its frames and channels are current (nothing to migrate);
+- a channel was recorded with the earlier schema hash and no single
+  definition in the recording or on this machine reproduces its hash. The
+  refusal names the channel and its hash; add the type to the workspace
+  `schemas/` folder and migrate again, or play the recording with the release
+  that made it, as `bag play` does for such a channel;
+- a frame of such a channel does not carry the hash its channel recorded;
 - a 32-byte-header frame cannot be upgraded (shorter than the header, or
   declaring a size past its end); `cerulion bag info` counts such frames;
 - the bag is not finalized (a torn bag has no attachment index;
@@ -1029,13 +1046,14 @@ It refuses, writing nothing, when:
 - the graph fails to parse for a reason other than an undefined key, which is
   YAML damage a rewrite cannot repair;
 - the bag already carries a `__cerulion/migration.json` attachment and still
-  needs migrating; migrate the original recording instead;
+  needs migrating (the refusal says why: the graph, the 32-byte header or the
+  earlier schema hash; `bag play` still plays a recording made with the earlier
+  schema hash); migrate the original recording instead;
 - the bag records a channel this build's bag writer cannot register (it was
   written by a newer release); migrate with that release;
 - a channel's schema descriptor, hash recipe or encoding is one this build
-  cannot reproduce faithfully. A recording made with the earlier schema hash
-  (`hash_recipe` 3) is one: `bag migrate` does not rewrite its hashes, and
-  `bag play` plays it as described above.
+  cannot reproduce faithfully. A recording made with a hash recipe before the
+  earlier one (`hash_recipe` 2 or lower) is one.
 
 If the graph has simply moved on, re-recording from the current graph is the
 better answer; migration is for a recording of something you cannot do again.
@@ -1690,8 +1708,9 @@ a bag whose copy would pass 2 GiB, naming `cerulion bag migrate`, which writes a
 current copy of any size. A channel recorded with the earlier schema hash
 (`hash_recipe` 3) joins that copy, with its hash rewritten to the current one
 (see "A recording made with the earlier schema hash" under `bag play`), and the
-same limit applies; the refusal then says to play the recording with the release
-that made it, since `bag migrate` refuses it. `bag info` reads the recorded
+same limit applies; the refusal then names `bag play` without `--resim`, which
+holds none of them, and `bag migrate` writes a current copy of any size with
+the hash mapped as `bag play` maps it. `bag info` reads the recorded
 bytes and builds no copy; it reports how much a walk would hold and which
 topics `bag play` would publish with another hash.
 

@@ -365,7 +365,8 @@ fn a_version_1_bag_past_the_upgrade_limit_is_refused_by_the_walk_only() {
     match r.user_frames() {
         Err(cerulion_bag::BagError::LegacyUpgrade { reason }) => {
             assert!(reason.contains("192 bytes"), "{reason}");
-            // The fixture carries the earlier hash recipe, which `bag migrate` refuses.
+            // The fixture carries the earlier hash recipe and no mapping is installed,
+            // so `bag migrate` has no hash to write for it.
             assert!(!reason.contains("migrate"), "{reason}");
             assert!(reason.contains("release that recorded it"), "{reason}");
         }

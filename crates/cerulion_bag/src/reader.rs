@@ -1001,7 +1001,9 @@ impl BagReader {
             return Ok(built);
         }
         let mut built = LegacyFrames::default();
-        // Whether `cerulion bag migrate` takes every version 1 channel.
+        // Whether `cerulion bag migrate` takes every version 1 channel: one of
+        // the current recipe, or of the previous one with a hash the installed
+        // remap holds.
         let mut migrate_takes_all = true;
         if let Ok(chans) = self.channels() {
             for c in &chans {
@@ -1012,6 +1014,11 @@ impl BagReader {
                         built.channels.insert(c.id);
                         migrate_takes_all &= c.descriptor.is_none_or(|d| {
                             d.hash_recipe == cerulion_core::trace::bag::HASH_RECIPE
+                                || (d.hash_recipe == PREVIOUS_HASH_RECIPE
+                                    && self
+                                        .hash_remap
+                                        .get()
+                                        .is_some_and(|r| r.get(d.schema_hash).is_some()))
                         });
                     }
                     ChannelHeader::Unsupported(v) => return Err(unsupported(&c.topic, v)),
