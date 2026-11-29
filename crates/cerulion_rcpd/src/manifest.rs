@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::body::{body_error, DESCRIBE_ROBOT};
+use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::{BodyView, Rcp, RcpdError};
 
@@ -310,7 +310,7 @@ impl RcpManifest {
             reason,
         })?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let body = if let Some(section) = manifest.body.take() {
+        let mut body = if let Some(section) = manifest.body.take() {
             if !rcp.is_v2() {
                 return Err(body_error(path, BODY_REQUIRES_RCP2));
             }
@@ -358,7 +358,12 @@ impl RcpManifest {
         let state = manifest.state.clone();
         let tools = manifest.tools.clone();
         let eyes = manifest.eyes.clone();
-        let identity = manifest.resolve(base)?;
+        let (identity, graph_text) = manifest.resolve(base)?;
+        if let (Some(body), Some(graph), Some(graph_text)) =
+            (&mut body, &manifest.graph, graph_text)
+        {
+            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes);
+        }
         Ok(LoadedManifest {
             identity,
             journal,
@@ -467,15 +472,19 @@ impl RcpManifest {
     }
 
     /// Resolve the graph path against `base_dir` and build the identity.
-    fn resolve(self, base_dir: &Path) -> Result<RobotIdentity, RcpdError> {
-        let Some(graph) = self.graph else {
+    fn resolve(&self, base_dir: &Path) -> Result<(RobotIdentity, Option<String>), RcpdError> {
+        let Some(graph) = &self.graph else {
             let robot = self
                 .robot
+                .clone()
                 .unwrap_or_else(|| cerulion_core::graph::default_prefix(""));
-            return Ok(RobotIdentity {
-                robot,
-                nodes: Vec::new(),
-            });
+            return Ok((
+                RobotIdentity {
+                    robot,
+                    nodes: Vec::new(),
+                },
+                None,
+            ));
         };
         let path = base_dir.join(graph);
         let yaml = std::fs::read_to_string(&path).map_err(|source| RcpdError::GraphRead {
@@ -495,9 +504,12 @@ impl RcpManifest {
                 node_type: node.node_type,
             })
             .collect();
-        Ok(RobotIdentity {
-            robot: self.robot.unwrap_or(config.prefix),
-            nodes,
-        })
+        Ok((
+            RobotIdentity {
+                robot: self.robot.clone().unwrap_or(config.prefix),
+                nodes,
+            },
+            Some(yaml),
+        ))
     }
 }

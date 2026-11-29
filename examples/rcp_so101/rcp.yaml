@@ -1,0 +1,7 @@
+robot: so101-sim
+graph: graphs/sim.yaml
+body:
+  card: body/robot-card.yaml
+  urdf: body/robot.urdf
+limits:
+  estop_clear: agent

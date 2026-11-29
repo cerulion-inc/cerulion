@@ -668,10 +668,25 @@ the Body and inspect each difference.
 | `schema` | `rcp.body/1`. |
 | `identity`, `embodiment` | As declared by the card. |
 | `signature` | `absent` for card v1. |
-| `confirmation` | `status` is `unconfirmed`; `fingerprint` is a lowercase SHA-256 hex string. A change to either source's path or bytes changes the fingerprint. The versioned record contains each source's role, relative path and exact file bytes, with the card first. |
+| `confirmation` | `status` is `confirmed_by_release` for a release-listed simulation and `unconfirmed` otherwise. The lowercase SHA-256 `fingerprint` covers the roles, paths and bytes of both Body sources, with the card first. |
 | `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
 | `sensors[]` | `name` and `kind` from the card, in card order. `available` is false. |
 | `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
 | `differences[]` | Each row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. |
 | `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
+
+### Release-listed simulations
+
+Under RCP 2, the daemon logs `plan=simulation` only when the workspace
+matches a release-listed fixture and the loaded `body/robot.urdf` digest
+matches its copy entry in `assets.lock`. Otherwise it logs `plan=real` and
+the Body stays `unconfirmed`.
+
+The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
+`assets.lock`, every file under the graph's `nodes/<type>/` directories
+(except `target/`), `scene/`, `sim/pyproject.toml` and `sim/uv.lock`. It hashes
+the relative paths and exact bytes in sorted path order. Changing any of
+those files, adding an unlisted node type, or changing the fetched URDF
+keeps the Body unconfirmed. Fixture entries must be regular files or
+directories within the workspace; symbolic links are ineligible.

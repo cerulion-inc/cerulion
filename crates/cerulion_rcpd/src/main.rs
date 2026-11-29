@@ -380,6 +380,16 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     // RCP 2 start (and any later RCP 1 start on the same workspace) starts
     // latched.
     if rcp.is_v2() {
+        let plan = if loaded
+            .body
+            .as_ref()
+            .is_some_and(|body| body.is_release_simulation())
+        {
+            "simulation"
+        } else {
+            "real"
+        };
+        tracing::info!(plan, "RCP plan selected");
         ensure_latch_file(&receipts)?;
     }
     let latch = Arc::new(AtomicBool::new(false));

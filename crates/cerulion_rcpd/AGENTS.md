@@ -16,9 +16,15 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - `limits.estop_clear: operator` unlists `estop_clear` and refuses it (`estop_clear_disabled`, `denied`). Binary applies `ToolHost::with_estop_clear`; default is `agent`.
 - `limits.irreversible: refuse` fails manifest load naming the tool; `allow` (default) adds `destructiveHint: true`, `(safety class: irreversible)` suffix and `safety_class` in results. Receipts record tool name, not class.
 - stdout carries only the MCP stream in stdio mode; logs go to stderr.
+- Under RCP 2, confirm a simulation only from the compiled release fixture
+  digest and its URDF pin. Compare the digest witnesses to the manifest,
+  graph and Body sources actually parsed by the daemon.
 - Jev eye (`src/eye/`) runs on `rcp-eye` only under `eyes.jev`; failed `EyeHost::spawn` leaves daemon serving. Receipts share log lock with `estop`. Replay asks (`eye/source.rs`) drop first, then `EyeCore::intake` and `admit` before receipt/network; answers receipt `eye.jev` before publishing. `Look` has no `Default` or `bool`; key goes only in `Authorization`.
 
 ## Testing
 - `cargo test -p cerulion_rcpd`: parallel-safe. In-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn the binary on the default root with per-test/per-process unique topics.
 - `eye_*_test.rs` hit a local stand-in route (no key/network); `eye_graph_test.rs` installs the log subscriber (one test per binary).
 - `tools_test.rs` runs `tests/oracle/` vectors over MCP (citing `docs/rcp.md`); `binary_smoke_test.rs` checks manifest switches; `rcp_switch_test.rs` checks `CERULION_RCP`, `initialize` capability and RCP 2 latch.
+- Refresh the SO-101 fixture digest from a clean workspace with
+  `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
+  Rerun without that variable to check the compiled list.
