@@ -424,8 +424,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let feed = source.feed();
     let _observer = source.spawn()?;
     let state = loaded.state;
-    let make_server =
-        move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone()).with_rcp(rcp);
+    let make_server = move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone());
     match (args.http, token) {
         (Some(addr), Some(token)) => serve_http(addr, token, make_server).await,
         _ => serve_stdio(make_server()).await,

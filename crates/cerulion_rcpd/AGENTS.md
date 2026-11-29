@@ -1,23 +1,42 @@
 # cerulion_rcpd - agent notes
 
-Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
-`robot://graph`, `robot://state/{name}` and manifest tools. User ref: docs/rcp.md.
+The Robot Context Protocol daemon: an MCP server (stdio, bearer-token streamable
+HTTP) serving `robot://graph`, `robot://state/{name}` and the manifest's tools.
+User reference: docs/rcp.md.
 
 ## Invariants
-- Remote graph/state, journals and external eyes respect producer scope; cached private state stays private. Journal admission survives cancellation through the answer; e-stop stays independent.
-- `CERULION_RCP` is read once in `main` into `Rcp` (`V1` unset/`1`, `V2` for `2`; anything else incl. empty refuses with one stderr line, exit 2, before manifest/transport/lock). Pass `Rcp` explicitly (`ToolHost::with_rcp`, `RcpServer::with_rcp`); no global or second read. Start logs `rcp` at `info`; `initialize` advertises `capabilities.experimental["cerulion.rcp"] = {"number": 1 | 2}`.
-- Deny by default: callable tools are manifest `tools`, `estop`, and `estop_clear` under `limits.estop_clear: agent`. Other names receipt `denied` and never reach the graph. Built-ins cannot be declared.
-- Every call passing lookup receipts in the `cerud` hash chain; `reversible`/`irreversible` writes a synced `intent` before publishing and refuses while e-stopped.
-- Latch is an `AtomicBool` shared with the journal thread, re-checked right before publishing a latch-gated frame. File is `<receipts>.estop`; finding it starts latched. Under `Rcp::V2`, `ensure_latch_file` creates it after `ReceiptLock::acquire` and before `ToolHost::open`; `estop_clear` opens only the in-memory latch and never deletes the file.
-- `estop` closes the latch before any await and queues urgent; never waits on `call_lock`.
-- `estop_clear` reads `engages`, takes `call_lock`; inside `latch_io` (std mutex held across no await/rcpd log, only cerud rotation) it refuses (`estop_overtaken`) if `engages` moved, else writes `intent`, deletes `<receipts>.estop` (`Rcp::V1` only) and opens the latch; then journals a latch-gated frame so an earlier `estop` stays last (`estop_overtaken`). `estop` re-closes the latch, writes file + `intent`, and queues urgent inside `latch_io`, ordering engages/clears in log and topic (urgent before normal). Undeletable file keeps latch closed (`clear_failed`); unreadable file at start counts as present.
-- Journal `gate` checks the latch, then drops a latch-gated request whose caller dropped its reply (cancelled MCP request); `estop` and read frames always publish.
-- `limits.estop_clear: operator` unlists `estop_clear` and refuses it (`estop_clear_disabled`, `denied`). Binary applies `ToolHost::with_estop_clear`; default is `agent`.
-- `limits.irreversible: refuse` fails manifest load naming the tool; `allow` (default) adds `destructiveHint: true`, `(safety class: irreversible)` suffix and `safety_class` in results. Receipts record tool name, not class.
+- Remote graph/state, journals and external eyes respect producer scope; cached private state stays private. Journal admission survives cancellation through the answer; emergency-stop operations remain independent.
+- `CERULION_RCP` read once in `main` into `Rcp` (unset/`1`=`V1`, `2`=`V2`, else 1 stderr line, exit 2 before manifest/transport/lock). `ToolHost` owns it (`RcpServer::with_tools` inherits); `initialize` reports `capabilities.experimental["cerulion.rcp"]`.
+- Deny by default: the callable tools are the manifest's `tools`, `estop`, and
+  `estop_clear` under `limits.estop_clear: agent`. Any other name is receipted
+  `denied` and never reaches the graph. Built-in names cannot be declared.
+- Every call that passes lookup is receipted in the `cerud` hash chain; a
+  `reversible` or `irreversible` call writes its `intent` receipt (synced)
+  before it is published, and is refused while the e-stop latch is closed.
+- Latch: `AtomicBool` shared with journal (re-checked before latch-gated send); file `<receipts>.estop` starts daemon latched. Under RCP 2, `ensure_latch_file` creates it after `ReceiptLock::acquire` and `estop_clear` never deletes it.
+- `estop` closes the latch before anything that can await and publishes on the
+  journal's urgent queue; it never waits on `call_lock`.
+- `estop_clear` reads `engages`, takes `call_lock`, then inside `latch_io` (std mutex held across no await/rcpd log, only cerud rotation) refuses (`estop_overtaken`) if `engages` moved, else writes `intent`, deletes the file (RCP 1 only) and opens the latch; then journals a latch-gated frame so a racing `estop` stays last (`estop_overtaken`). `estop` re-closes latch, writes file + `intent`, and queues urgent inside `latch_io` (urgent before normal). Undeletable file keeps latch closed (`clear_failed`); unreadable file at start counts as present.
+- The journal's `gate` reads the latch, then drops a latch-gated request whose
+  caller dropped its reply (a cancelled MCP request); estop and read frames
+  always publish.
+- `limits.estop_clear: operator` unlists/refuses `estop_clear` (`estop_clear_disabled`, `denied`; `ToolHost::with_estop_clear`, default `agent`); under RCP 2 it refuses to start.
+- `limits.irreversible: refuse` fails the manifest load naming the tool;
+  `allow` (default) serves it with `destructiveHint: true`, a
+  `(safety class: irreversible)` description suffix and `safety_class` in
+  every call result. Receipt lines carry the tool name, not the class.
 - stdout carries only the MCP stream in stdio mode; logs go to stderr.
-- Jev eye (`src/eye/`) runs on `rcp-eye` only under `eyes.jev`; failed `EyeHost::spawn` leaves daemon serving. Receipts share log lock with `estop`. Replay asks (`eye/source.rs`) drop first, then `EyeCore::intake` and `admit` before receipt/network; answers receipt `eye.jev` before publishing. `Look` has no `Default` or `bool`; key goes only in `Authorization`.
+- The Jev eye (`src/eye/`) runs on its own `rcp-eye` thread, only under
+  `eyes.jev`; a failed `EyeHost::spawn` leaves the daemon serving. Its receipts
+  share the receipt log's lock with the e-stop's intent receipt. An ask from a
+  replay node (`eye/source.rs`) is dropped first, then the ask bound
+  (`EyeCore::intake`) and `admit` run, all before any receipt or network call;
+  each answer is receipted `eye.jev` before it is published. `Look` has no
+  `Default` or `bool`; the key is sent only in the `Authorization` header.
 
 ## Testing
-- `cargo test -p cerulion_rcpd`: parallel-safe. In-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn the binary on the default root with per-test/per-process unique topics.
-- `eye_*_test.rs` hit a local stand-in route (no key/network); `eye_graph_test.rs` installs the log subscriber (one test per binary).
-- `tools_test.rs` runs `tests/oracle/` vectors over MCP (citing `docs/rcp.md`); `binary_smoke_test.rs` checks manifest switches; `rcp_switch_test.rs` checks `CERULION_RCP`, `initialize` capability and RCP 2 latch.
+
+- `cargo test -p cerulion_rcpd`: parallel-safe. In-process tests use `init_for_test` SHM roots and unique topics; `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn the binary on the default root with unique per-test/per-process topics.
+- `eye_*_test.rs` run against a local stand-in route (no key, no network);
+  `eye_graph_test.rs` installs the log subscriber, so one test per binary.
+- `tools_test.rs` plays `tests/oracle/` over MCP; `binary_smoke_test.rs` checks manifest switches; `rcp_switch_test.rs` checks `CERULION_RCP` and RCP 2 latch.
