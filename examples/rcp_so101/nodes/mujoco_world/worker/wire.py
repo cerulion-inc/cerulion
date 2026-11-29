@@ -30,10 +30,14 @@ def _frame(kind, body):
     return struct.pack("<IB", len(body) + 1, ord(kind)) + body
 
 
+def _count(items, what):
+    if len(items) > MAX_NAMES:
+        raise ValueError(f"{len(items)} {what}, the limit is {MAX_NAMES}")
+    return struct.pack("<B", len(items))
+
+
 def _names(names):
-    if len(names) > MAX_NAMES:
-        raise ValueError(f"{len(names)} names, the limit is {MAX_NAMES}")
-    out = [struct.pack("<B", len(names))]
+    out = [_count(names, "names")]
     for name in names:
         raw = name.encode("utf-8")
         if not raw or len(raw) > 255:
@@ -52,7 +56,7 @@ def hello(timestep_ns, joints, cameras, objects):
 
 def joints(sim_time_ns, samples):
     """`u64 sim_time_ns`, `u8 count`, then per joint `f64` position, velocity, effort."""
-    body = struct.pack("<QB", sim_time_ns, len(samples))
+    body = struct.pack("<Q", sim_time_ns) + _count(samples, "joints")
     body += b"".join(struct.pack("<3d", p, v, e) for p, v, e in samples)
     return _frame("J", body)
 
@@ -64,7 +68,7 @@ def image(sim_time_ns, camera, width, height, png):
 
 def truth(sim_time_ns, poses):
     """`u64 sim_time_ns`, `u8 count`, then per object `f64` x, y, z, qw, qx, qy, qz."""
-    body = struct.pack("<QB", sim_time_ns, len(poses))
+    body = struct.pack("<Q", sim_time_ns) + _count(poses, "objects")
     body += b"".join(struct.pack("<7d", *pose) for pose in poses)
     return _frame("T", body)
 

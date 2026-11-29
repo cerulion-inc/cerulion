@@ -26,14 +26,6 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-# The protocol moves off fd 1 before anything is imported, so a stray print
-# from any library goes to stderr instead of corrupting the frames.
-_PROTO_FD = os.dup(1)
-os.dup2(2, 1)
-_NULL = os.open(os.devnull, os.O_RDONLY)
-os.dup2(_NULL, 0)
-os.close(_NULL)
-
 # `-I` leaves the script's folder off sys.path; wire.py lives beside this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wire  # noqa: E402
@@ -92,6 +84,10 @@ class Sender(threading.Thread):
 
     def put(self, frame, droppable=True):
         with self._cond:
+            if self._closing:
+                # Only the camera thread can still be finishing a render.
+                self.dropped += 1
+                return
             if droppable and self._queued + len(frame) > MAX_QUEUED_BYTES:
                 self.dropped += 1
                 return
@@ -114,9 +110,13 @@ class Sender(threading.Thread):
                 self.error = e
                 return
 
-    def close(self, timeout):
-        """Send what is queued, then stop, waiting at most `timeout` seconds."""
+    def close(self, timeout, last=None):
+        """Queue `last` (if any) behind everything queued, send it all, then
+        stop, waiting at most `timeout` seconds."""
         with self._cond:
+            if last is not None:
+                self._queue.append(last)
+                self._queued += len(last)
             self._closing = True
             self._cond.notify()
         self.join(timeout)
@@ -282,6 +282,7 @@ def run(sock, args):
     next_joint = next_truth = next_camera = 0
     late_restarts = 0
     reason = "the node closed the socket"
+    bye = None
     period_s = timestep_ns / 1e9
     next_wall = time.perf_counter()
     try:
@@ -317,7 +318,7 @@ def run(sock, args):
                 viewer.sync()
                 if not viewer.is_running():
                     reason = "the viewer window was closed"
-                    sender.put(wire.bye(wire.BYE_VIEWER_CLOSED), droppable=False)
+                    bye = wire.bye(wire.BYE_VIEWER_CLOSED)
                     break
 
             next_wall += period_s
@@ -328,8 +329,10 @@ def run(sock, args):
                 next_wall = now
                 late_restarts += 1
     finally:
+        # The camera thread may still queue a frame; the bye goes after it,
+        # so it is the last frame the node reads.
         cameras.stop(2.0)
-        sender.close(2.0)
+        sender.close(2.0, last=bye)
         if viewer is not None:
             viewer.close()
     log(f"exiting: {reason}; {step} steps ({step * timestep_ns / 1e9:.2f} s simulated), "
@@ -337,9 +340,22 @@ def run(sock, args):
         f"{sender.dropped} frames dropped")
 
 
+def take_protocol_fd():
+    """Move the protocol off fd 1 and point fd 1 at stderr and fd 0 at
+    /dev/null, so a stray print from any library cannot corrupt the frames.
+    Runs before MuJoCo is imported."""
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    return proto_fd
+
+
 def main(argv):
+    proto_fd = take_protocol_fd()
     args = parse_args(argv)
-    sock = socket.socket(fileno=_PROTO_FD)
+    sock = socket.socket(fileno=proto_fd)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
     try:
         run(sock, args)

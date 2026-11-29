@@ -42,6 +42,18 @@ class WorkerFrames(unittest.TestCase):
         with self.assertRaises(ValueError):
             wire.hello(0, [f"j{i}" for i in range(wire.MAX_NAMES + 1)], [], [])
 
+    def test_hello_takes_a_255_byte_name_and_refuses_a_256_byte_one(self):
+        frame = wire.hello(0, [], ["c" * 255], [])
+        self.assertEqual(frame, framed(b"H", b"\x01\x00" + bytes(8) + b"\x00" + b"\x01\xff" + b"c" * 255 + b"\x00"))
+        with self.assertRaises(ValueError):
+            wire.hello(0, [], ["c" * 256], [])
+
+    def test_joints_and_truth_refuse_more_entries_than_the_limit(self):
+        with self.assertRaises(ValueError):
+            wire.joints(0, [(0.0, 0.0, 0.0)] * (wire.MAX_NAMES + 1))
+        with self.assertRaises(ValueError):
+            wire.truth(0, [(0.0,) * 7] * (wire.MAX_NAMES + 1))
+
     def test_joints_carry_position_velocity_effort_per_joint(self):
         body = bytes([0x80, 0x96, 0x98, 0, 0, 0, 0, 0]) + b"\x02" + F_1 + F_NEG_2_5 + F_0_25 + F_0_5 + F_2 + F_NEG_1
         self.assertEqual(wire.joints(10_000_000, [(1.0, -2.5, 0.25), (0.5, 2.0, -1.0)]), framed(b"J", body))

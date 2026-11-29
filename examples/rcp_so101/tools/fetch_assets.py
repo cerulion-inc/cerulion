@@ -3,9 +3,10 @@
 Run from anywhere with `python3 -I tools/fetch_assets.py`; it uses only the
 standard library. Each file comes from its upstream repository at the commit
 the lock pins, is checked against its sha256, and lands under `assets/`; the
-robot URDF is then copied to `body/robot.urdf`. A file whose digest differs is
-deleted and the run fails. Files already present with the right digest are
-kept. `--check` verifies the files on disk and downloads nothing.
+robot URDF is then copied to `body/robot.urdf`. A download whose digest
+differs is deleted and the run fails, and a file already there stays until a
+download matches. Files already present with the right digest are kept.
+`--check` verifies the files on disk and downloads nothing.
 
 Each source's upstream LICENSE is fetched beside its files.
 """
@@ -104,8 +105,7 @@ def fetch(files, copies, check_only):
         if check_only:
             bad.append(f"{rel}: missing or not the pinned file")
             continue
-        if target.exists():
-            target.unlink()
+        # A file already there is replaced only once the download matches.
         download(url, target, digest)
         print(f"fetched {rel}")
     for src, dst in copies:

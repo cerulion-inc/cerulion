@@ -808,3 +808,137 @@ fn two_sessions_fed_the_same_bytes_agree() {
     assert_eq!(a.joints(), b.joints());
     assert_eq!(a.truth_json(), b.truth_json());
 }
+
+// ---- frames split across reads, buffer compaction, failure counting --------
+
+#[test]
+fn a_frame_split_across_two_reads_is_read_whole_after_compaction() {
+    let whole = cat(&[&hello_bytes(), &joints_bytes()]);
+    let image = image_bytes(1);
+    let mut buf = vec![0u8; 256];
+    let first = cat(&[&whole, &image[..10]]);
+    buf[..first.len()].copy_from_slice(&first);
+    let mut filled = first.len();
+
+    let mut s = Session::default();
+    let scan = s.scan(&buf[..filled]).unwrap();
+    assert_eq!(scan.consumed, whole.len());
+    filled = crate::drop_front(&mut buf, filled, scan.consumed);
+    assert_eq!(&buf[..filled], &image[..10]);
+
+    buf[filled..filled + image.len() - 10].copy_from_slice(&image[10..]);
+    filled += image.len() - 10;
+    let scan = s.scan(&buf[..filled]).unwrap();
+    assert_eq!(scan.consumed, image.len());
+    let mark = scan.images[1].expect("the completed wrist image");
+    assert_eq!(
+        &buf[mark.start..mark.end],
+        &cat(&[&PNG_SIG, &[0xab, 0xcd]])[..]
+    );
+}
+
+#[test]
+fn dropping_the_front_keeps_the_tail_in_order() {
+    let mut buf = *b"abcdefgh";
+    assert_eq!(crate::drop_front(&mut buf, 6, 4), 2);
+    assert_eq!(&buf[..2], b"ef");
+    assert_eq!(crate::drop_front(&mut buf, 2, 2), 0);
+    assert_eq!(crate::drop_front(&mut buf, 3, 0), 3);
+    assert_eq!(&buf[..3], b"efc");
+}
+
+#[test]
+fn failures_are_loud_at_the_first_and_at_each_decade_of_the_total() {
+    use cerulion_core::transport::failure_regime_latch::FailureRegimeLatch;
+    let mut latch = FailureRegimeLatch::new();
+    assert!(
+        crate::record_failures(&mut latch, 1),
+        "failure 1 opens the regime"
+    );
+    assert!(
+        !crate::record_failures(&mut latch, 8),
+        "failures 2 to 9 are quiet"
+    );
+    assert!(
+        crate::record_failures(&mut latch, 1),
+        "failure 10 is a decade"
+    );
+    assert!(
+        !crate::record_failures(&mut latch, 89),
+        "failures 11 to 99 are quiet"
+    );
+    assert!(
+        crate::record_failures(&mut latch, 5),
+        "a batch that crosses 100 is loud"
+    );
+    assert_eq!(latch.total_failures(), 104);
+}
+
+// ---- more error arms ----------------------------------------------------------
+
+#[test]
+fn a_frame_of_exactly_the_limit_waits_for_its_bytes() {
+    let len = (MAX_FRAME_LEN as u32).to_le_bytes();
+    assert_eq!(proto::next_frame(&cat(&[&len, b"I"])), Ok(None));
+}
+
+#[test]
+fn a_joints_frame_longer_than_its_count_is_refused() {
+    let body = cat(&[&[0; 8], &[0], &F_1]);
+    assert_eq!(
+        proto::next_frame(&framed(b'J', &body)),
+        Err(ProtoError::BadLength {
+            kind: 'J',
+            expected: 9,
+            got: 17
+        })
+    );
+}
+
+#[test]
+fn a_hello_naming_a_camera_or_object_twice_is_refused() {
+    let cameras = cat(&[
+        &[1, 0],
+        &[0; 8],
+        &[0],
+        &[
+            2, 5, b'f', b'r', b'o', b'n', b't', 5, b'f', b'r', b'o', b'n', b't',
+        ],
+        &[0],
+    ]);
+    assert_eq!(
+        scan_err(&framed(b'H', &cameras)),
+        ProtoError::DuplicateName {
+            what: "camera",
+            name: "front".into()
+        }
+    );
+    let objects = cat(&[&[1, 0], &[0; 8], &[0], &[0], &[2, 1, b'm', 1, b'm']]);
+    assert_eq!(
+        scan_err(&framed(b'H', &objects)),
+        ProtoError::DuplicateName {
+            what: "object",
+            name: "m".into()
+        }
+    );
+}
+
+#[test]
+fn a_hello_with_too_many_objects_is_refused() {
+    let body = cat(&[&[1, 0], &[0; 8], &[0], &[0], &[MAX_NAMES as u8 + 1]]);
+    assert_eq!(
+        proto::next_frame(&framed(b'H', &body)),
+        Err(ProtoError::TooManyNames(MAX_NAMES + 1))
+    );
+}
+
+#[test]
+fn a_target_with_more_positions_than_names_is_refused() {
+    assert_eq!(
+        refuse(&name_array(&["gripper"]), &[0.0, 1.0]),
+        TargetRefusal::LengthMismatch {
+            names: 1,
+            positions: 2
+        }
+    );
+}

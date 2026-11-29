@@ -70,6 +70,8 @@ struct Link {
     filled: usize,
     session: Session,
     eof: bool,
+    /// The worker said goodbye; the run is stopping.
+    closing: bool,
     /// Newest setpoint per joint (worker order) not yet sent.
     pending: [Option<f64>; MAX_NAMES],
     out: [u8; SETPOINT_FRAME_MAX],
@@ -83,6 +85,7 @@ struct Link {
     refused_targets: FailureRegimeLatch,
     dropped_targets: FailureRegimeLatch,
     write_stalls: FailureRegimeLatch,
+    unpublished: FailureRegimeLatch,
 }
 
 impl Link {
@@ -94,6 +97,7 @@ impl Link {
             filled: 0,
             session: Session::default(),
             eof: false,
+            closing: false,
             pending: [None; MAX_NAMES],
             out: [0u8; SETPOINT_FRAME_MAX],
             out_len: 0,
@@ -106,6 +110,7 @@ impl Link {
             refused_targets: FailureRegimeLatch::new(),
             dropped_targets: FailureRegimeLatch::new(),
             write_stalls: FailureRegimeLatch::new(),
+            unpublished: FailureRegimeLatch::new(),
         }
     }
 
@@ -129,8 +134,7 @@ impl Link {
 
     /// Drop the scanned frames from the front of the buffer.
     fn compact(&mut self, consumed: usize) {
-        self.rx.copy_within(consumed..self.filled, 0);
-        self.filled -= consumed;
+        self.filled = drop_front(&mut self.rx, self.filled, consumed);
     }
 
     /// Send the pending setpoints, finishing an earlier partial write first.
@@ -312,6 +316,7 @@ impl MujocoWorld {
             refused_targets = link.refused_targets.total_failures(),
             dropped_targets = link.dropped_targets.total_failures(),
             superseded_frames = link.superseded.total_failures(),
+            unpublished_frames = link.unpublished.total_failures(),
             "World stopping"
         );
         match worker::stop(link.child, link.sock, STOP_GRACE)? {
@@ -331,6 +336,9 @@ impl MujocoWorld {
     /// One live tick: read the worker, publish its newest frames, forward the
     /// new setpoints.
     fn step(&mut self, link: &mut Link, dropped: u64) -> Result<(), NodeError> {
+        if link.closing {
+            return Ok(());
+        }
         link.read_available()?;
         let scan = link
             .session
@@ -350,13 +358,14 @@ impl MujocoWorld {
         }
         self.note_superseded(link, &scan);
         self.take_targets(link, dropped);
-        self.publish(link, &scan)?;
+        self.publish(link, &scan);
         link.compact(scan.consumed);
         if scan.bye {
             tracing::info!(
                 node_id = "mujoco_world",
                 "the viewer window was closed: stopping the run"
             );
+            link.closing = true;
             self.request_shutdown();
             return Ok(());
         }
@@ -482,31 +491,54 @@ impl MujocoWorld {
     }
 
     /// Publish the newest frame of each kind the scan found.
-    fn publish(&mut self, link: &mut Link, scan: &Scan) -> Result<(), NodeError> {
+    ///
+    /// A frame that cannot be written (for example a PNG above the output's
+    /// `max_slice_len`) is dropped, counted and logged; the other outputs of the
+    /// tick still publish.
+    fn publish(&mut self, link: &mut Link, scan: &Scan) {
+        let mut failed = 0u64;
         if scan.joints {
-            let j = link.session.joints();
-            self.joint_state.header.stamp = Time::from_ns(j.sim_time_ns);
-            self.joint_state.header.frame_id = "";
-            self.joint_state.name = j.name_bytes;
-            self.joint_state.position = j.position;
-            self.joint_state.velocity = j.velocity;
-            self.joint_state.effort = j.effort;
-            link.published_joint_states += 1;
+            match self.write_joint_state(link.session.joints()) {
+                Ok(()) => link.published_joint_states += 1,
+                Err(e) => failed += note_unpublished(&mut link.unpublished, "joint_state", &e),
+            }
         }
         if let Some(mark) = scan.images[0] {
-            self.write_front(&link.rx, mark)?;
-            link.published_images[0] += 1;
+            match self.write_front(&link.rx, mark) {
+                Ok(()) => link.published_images[0] += 1,
+                Err(e) => failed += note_unpublished(&mut link.unpublished, "front", &e),
+            }
         }
         if let Some(mark) = scan.images[1] {
-            self.write_wrist(&link.rx, mark)?;
-            link.published_images[1] += 1;
+            match self.write_wrist(&link.rx, mark) {
+                Ok(()) => link.published_images[1] += 1,
+                Err(e) => failed += note_unpublished(&mut link.unpublished, "wrist", &e),
+            }
         }
         if scan.truth {
-            let json = std::str::from_utf8(link.session.truth_json())
-                .map_err(|e| NodeError::Logic(format!("truth JSON is not UTF-8: {e}")))?;
-            self.truth.data = json;
-            link.published_truths += 1;
+            match self.write_truth(link.session.truth_json()) {
+                Ok(()) => link.published_truths += 1,
+                Err(e) => failed += note_unpublished(&mut link.unpublished, "truth", &e),
+            }
         }
+        if failed == 0 {
+            if let Some(suppressed) = link.unpublished.on_success() {
+                tracing::info!(
+                    node_id = "mujoco_world",
+                    suppressed_count = suppressed,
+                    "the World publishes its frames again"
+                );
+            }
+        }
+    }
+
+    fn write_joint_state(&mut self, j: session::Joints<'_>) -> Result<(), NodeError> {
+        self.joint_state.header.stamp = Time::from_ns(j.sim_time_ns);
+        self.joint_state.header.frame_id = "";
+        self.joint_state.name = j.name_bytes;
+        self.joint_state.position = j.position;
+        self.joint_state.velocity = j.velocity;
+        self.joint_state.effort = j.effort;
         Ok(())
     }
 
@@ -525,6 +557,44 @@ impl MujocoWorld {
         self.wrist.data = &rx[mark.start..mark.end];
         Ok(())
     }
+
+    fn write_truth(&mut self, json: &[u8]) -> Result<(), NodeError> {
+        let json = std::str::from_utf8(json)
+            .map_err(|e| NodeError::Logic(format!("truth JSON is not UTF-8: {e}")))?;
+        self.truth.data = json;
+        Ok(())
+    }
+}
+
+/// Log one output frame that could not be written; returns 1 to count it.
+fn note_unpublished(latch: &mut FailureRegimeLatch, output: &str, error: &NodeError) -> u64 {
+    let loud = record_failures(latch, 1);
+    let total = latch.total_failures();
+    if loud {
+        tracing::warn!(
+            node_id = "mujoco_world",
+            output,
+            %error,
+            total_failures = total,
+            "a World frame could not be written and was dropped"
+        );
+    } else {
+        tracing::debug!(
+            node_id = "mujoco_world",
+            output,
+            %error,
+            total_failures = total,
+            "a World frame was dropped again"
+        );
+    }
+    1
+}
+
+/// Move the bytes `consumed..filled` of `buf` to its front and return the new
+/// fill level.
+fn drop_front(buf: &mut [u8], filled: usize, consumed: usize) -> usize {
+    buf.copy_within(consumed..filled, 0);
+    filled - consumed
 }
 
 /// Record `count` failures on `latch`; true when any of them is a loud one.

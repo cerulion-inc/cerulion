@@ -37,7 +37,10 @@ MuJoCo worker (Python, its own process): physics, viewer, cameras
   joint twice, has a position count other than its name count, or carries a
   non-finite position is refused whole and logged. MuJoCo clamps a setpoint to
   the joint's control range. The World does not limit speed: a far setpoint
-  moves the joint as fast as its actuator allows.
+  moves the joint as fast as its actuator allows. The World reads up to 16
+  frames per tick; older ones are dropped, counted and logged, so a publisher
+  that names every joint in every frame loses nothing a later frame does not
+  restore.
 - **`/world/truth`** is MuJoCo's own pose of each free object:
   `{"sim_time_ns": <ns>, "objects": {"<name>": {"pos": [x, y, z], "quat": [w, x, y, z]}}}`,
   in m, world frame, objects sorted by name.
