@@ -203,6 +203,93 @@ fn rcp_v2_live_workspace_supervision_and_finalized_recording() {
 
 #[test]
 #[serial]
+fn rcp_v2_live_workspace_anchors_relative_cerulion_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = fs::canonicalize(tmp.path()).unwrap();
+    let (home, ws) = (p.join("home"), p.join("ws"));
+    for d in ["graphs", "nodes/ticker/src", "target/debug"] {
+        fs::create_dir_all(ws.join(d)).unwrap();
+    }
+    fs::create_dir_all(&home).unwrap();
+    let g = format!(
+        "name: sim\nprefix: rcp_rel_home_{}\nnodes:\n- id: ticker\n  type: ticker\n  inputs: []\n  outputs:\n  - name: cmd\n    schema: geometry_msgs/Vector3\n",
+        std::process::id()
+    );
+    for (rel, body) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = []\n",
+        ),
+        ("rcp.yaml", "robot: sim-rel-home\ngraph: graphs/sim.yaml\n"),
+        ("graphs/sim.yaml", g.as_str()),
+    ] {
+        fs::write(ws.join(rel), body).unwrap();
+    }
+    let cr = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let fx = cr.join("test_fixtures/test_node_macro_period_cdylib/src/lib.rs");
+    fs::copy(fx, ws.join("nodes/ticker/src/lib.rs")).unwrap();
+    let lib = format!(
+        "{}ticker{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let cdylib = cerulion_core::testing::find_fixture_cdylib("test_node_macro_period_cdylib");
+    fs::copy(cdylib, ws.join("target/debug").join(lib)).unwrap();
+    let _bagd = BagdGuard(ws.join("recordings"));
+
+    let (log, rcpd) = (p.join("rcpd.log"), p.join("rel-home-rcpd.sh"));
+    let body = format!(
+        "#!/bin/sh\nprintf 'home=%s\\n' \"$CERULION_HOME\" > '{}'\n\
+         i=0; while [ \"$i\" -lt 300 ]; do for f in '{}'/*.mcap; do [ -s \"$f\" ] && {{ printf '{{\"ok\":1}}\\n'; exit 0; }}; done; sleep 0.05; i=$((i+1)); done; exit 99\n",
+        log.display(),
+        ws.join("recordings").display()
+    );
+    install_script(&rcpd, &body);
+    let envs = [
+        ("CERULION_RCP", "2"),
+        ("CERULION_HOME", ".state"),
+        ("CERULION_RCPD_BIN", rcpd.to_str().unwrap()),
+    ];
+    let (code, out, err) = run_cli(&home, &p, &envs, &["rcp", "--sim", "--workspace", "ws"]);
+    assert!(
+        code == Some(0) && out == "{\"ok\":1}\n",
+        "code={code:?} out={out:?} err={err}"
+    );
+    let want_home = p.join(".state");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!("home={}\n", want_home.display())
+    );
+    assert!(
+        want_home.join("runs").is_dir(),
+        "expected graph run dir under {}",
+        want_home.display()
+    );
+    assert!(
+        !ws.join(".state").exists(),
+        "graph must not create relative CERULION_HOME inside workspace"
+    );
+    let ok = |f: &PathBuf| {
+        f.extension() == Some("mcap".as_ref()) && fs::metadata(f).is_ok_and(|m| m.len() > 0)
+    };
+    let mcap = fs::read_dir(ws.join("recordings"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(ok)
+        .expect(".mcap");
+    let reader = BagReader::open(&mcap).unwrap();
+    assert!(reader.recover_messages().unwrap().1.is_finalized());
+    let raw = reader.attachment("env.json").unwrap().unwrap().data;
+    let env_json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        env_json["CERULION_HOME"],
+        serde_json::json!(want_home.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+#[serial]
 fn rcp_v2_real_daemon_reads_graph_from_custom_namespace_outside_workspace() {
     let tmp = tempfile::tempdir().unwrap();
     let (p, home, ws) = (tmp.path(), tmp.path().join("home"), tmp.path().join("ws"));
