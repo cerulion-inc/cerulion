@@ -568,11 +568,15 @@ impl ToolHost {
 
     /// The shared Body, exposed only under RCP 2.
     pub fn body(&self) -> Option<&BodyView> {
-        self.body.as_deref().filter(|_| self.rcp.is_v2())
+        self.shared_body().map(Arc::as_ref)
     }
 
-    fn arm_body(&self) -> Option<&BodyView> {
-        self.body().filter(|body| body.is_arm())
+    fn shared_body(&self) -> Option<&Arc<BodyView>> {
+        self.body.as_ref().filter(|_| self.rcp.is_v2())
+    }
+
+    fn arm_body(&self) -> Option<&Arc<BodyView>> {
+        self.shared_body().filter(|body| body.is_arm())
     }
 
     /// Attach the read handle for the configured camera store.

@@ -888,8 +888,24 @@ The solver tries other starting poses only if the observed-start search fails.
 It allows 0.005 m of position error and 5 degrees for an explicit approach.
 It prefers to retain orientation (roll for an explicit approach), then move
 the joints as little as possible. The hand can turn to reach the position or
-stay put if already within tolerance. An `unreachable` refusal sends no motion
-and reports the closest pose found; try a nearer point or relax the approach.
+stay put if already within tolerance. An `unreachable` refusal sends no motion.
+Its `tip.planned` is the closest pose the solver found for the original
+request and may miss the requested direction.
+
+With an explicit approach, the refusal also gives `tip.nearest_reachable_position`:
+a replacement `{x,y,z}` in the same frame, or `null` when no suggestion is available.
+If it suits the task and the path is clear, retry `move_tip` with that position
+and the same approach. For example, place an object a little closer to the
+base while keeping it upright. The retry checks the current observation again.
+
+The search samples a 1 cm grid: from the target up to 8 cm horizontally toward
+the root's z axis without crossing it, and up to 2 cm above or below the
+requested height. It tries the nearest grid points first by straight-line
+distance. Ties prefer the smallest height change, then the higher point.
+The first point that passes the same position, approach and joint limits is
+returned. If none passes, or the search stops early, the refusal says which.
+Other positions may still be reachable.
+
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
 Small corrections leave room for newer joint readings. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.
 

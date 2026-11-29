@@ -600,6 +600,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert!(error);
     assert_eq!(result["error"]["code"], "unreachable");
     let best = &result["tip"];
+    assert!(best.get("nearest_reachable_position").is_none());
     assert!((best["position_error_m"].as_f64().unwrap() - 1.).abs() < 0.0001);
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
@@ -612,9 +613,79 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert_eq!(result["error"]["code"], "unreachable");
     assert!(result["tip"]["position_error_m"].as_f64().unwrap() < 0.0001);
     assert_eq!(result["tip"]["approach_error_deg"], 90.);
+    assert_eq!(
+        result["tip"].get("nearest_reachable_position"),
+        Some(&Value::Null)
+    );
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no nearby position"));
     assert!((result["tip"]["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
+    // The +x approach can be met on the arc, but a metre below the request
+    // is outside the height search.
+    rig.observe(0, false).await;
+    let far = json!({"position":{"x":0.1,"y":0,"z":1},"speed":0.05,"approach":{"x":1,"y":0,"z":0}});
+    let (error, result) = arm_vectors::call(&rig.client, "move_tip", far).await;
+    assert!(error);
+    assert_eq!(result["error"]["code"], "unreachable");
+    assert_eq!(
+        result["tip"].get("nearest_reachable_position"),
+        Some(&Value::Null)
+    );
     assert!(rig.stages("move_tip").iter().all(|s| s == "denied"));
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
+    // docs/rcp.md:895-906. The slide ends at x=1.5 and its
+    // tip is 10 cm ahead. Every shorter x on the rail is feasible at z=0.
+    // On the diagonal rail x-z=0.10, both (0.10,0) and (0.11,0.01)
+    // are 1 cm from (0.11,0); the unchanged height wins.
+    for (axis, x, z, wanted_x) in [
+        ("1 0 0", 1.62, 0.01, 1.60),
+        ("1 0 0", 0., -0.01, 0.),
+        ("1 0 1", 0.11, 0., 0.10),
+    ] {
+        let rail = arm_vectors::URDF
+            .replacen(
+                "name=\"shoulder\" type=\"revolute\"",
+                "name=\"shoulder\" type=\"prismatic\"",
+                1,
+            )
+            .replacen(
+                "<axis xyz=\"0 0 1\"/>",
+                &format!("<axis xyz=\"{axis}\"/>"),
+                1,
+            );
+        let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), &rail, true, false).await;
+        let args =
+            json!({"position":{"x":x,"y":0,"z":z},"speed":0.05,"approach":{"x":3,"y":0,"z":0}});
+        let mut previous = None;
+        for _ in 0..2 {
+            rig.observe(0, false).await;
+            let (error, reply) = arm_vectors::call(&rig.client, "move_tip", args.clone()).await;
+            assert!(error);
+            assert_eq!(reply["error"]["code"], "unreachable");
+            let tip = &reply["tip"];
+            assert_eq!(tip["target"]["approach"], json!({"x":1.0,"y":0.0,"z":0.0}));
+            let p = tip
+                .get("nearest_reachable_position")
+                .expect("a reachable retry");
+            for (axis, want) in [("x", wanted_x), ("y", 0.), ("z", 0.)] {
+                assert!((p[axis].as_f64().unwrap() - want).abs() < 1e-12, "{tip}");
+            }
+            if let Some(first) = previous.replace(tip.clone()) {
+                assert_eq!(
+                    serde_json::to_vec(tip).unwrap(),
+                    serde_json::to_vec(&first).unwrap()
+                );
+            }
+        }
+        assert_eq!(rig.stages("move_tip"), ["denied"; 2]);
+        assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    }
 }
 
 #[tokio::test]
@@ -632,6 +703,8 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     assert!(description.contains("observed direction and roll"));
     assert!(description.contains("finite nonzero approach"));
     assert!(description.contains("tip.target.approach"));
+    assert!(description.contains("tip.nearest_reachable_position"));
+    assert!(description.contains("same approach"));
     assert!(description.contains("use move_joints on the arm's roll joint"));
     assert!(description.contains("approach_change_deg"));
     assert!(description.contains("roll_change_deg"));

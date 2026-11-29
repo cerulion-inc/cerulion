@@ -364,7 +364,7 @@ impl ToolHost {
 
     pub(super) async fn arm_call(
         &self,
-        body: &BodyView,
+        body: &Arc<BodyView>,
         name: &str,
         args: JsonObject,
         cancel: Option<Cancel>,
@@ -411,7 +411,7 @@ impl ToolHost {
 
     async fn arm_move(
         &self,
-        body: &BodyView,
+        body: &Arc<BodyView>,
         call: &Call<'_>,
         args: JsonObject,
         cancel: Option<Cancel>,
@@ -439,7 +439,7 @@ impl ToolHost {
             targets,
             extra,
             grasp,
-        } = request.resolve(body, call, &observation)?;
+        } = request.resolve(body, call, &observation).await?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;

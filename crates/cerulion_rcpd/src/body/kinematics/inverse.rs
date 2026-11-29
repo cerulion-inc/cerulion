@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded damped least squares with position, approach and roll objectives.
 
+mod reach;
+
 use super::*;
 use cerulion_rcp::{IndexMap, JointTarget};
 use serde::Deserialize;
@@ -55,6 +57,10 @@ const TASK_ROWS: usize = 9;
 type Task = [f64; TASK_ROWS];
 
 impl TipGoal {
+    pub(crate) fn has_approach(&self) -> bool {
+        self.approach.is_some()
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.speed > 0.
             && self.speed <= MAX_TIP_SPEED
@@ -449,7 +455,7 @@ mod tests {
 
     #[test]
     fn approach_normalization_preserves_direction_at_finite_extremes() {
-        // docs/rcp.md, Cartesian tip motion: any finite nonzero direction.
+        // docs/rcp.md:882-884. Any finite nonzero vector sets the direction.
         let direction = |[x, y, z]: V| Approach::try_from(Point { x, y, z }).ok().map(|a| a.0);
         let c = std::f64::consts::FRAC_1_SQRT_2;
         for (v, want) in [

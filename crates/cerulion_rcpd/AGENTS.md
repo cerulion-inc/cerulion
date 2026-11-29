@@ -22,6 +22,7 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - Arm tip poses use the URDF root and measured joints along the entire chain; a group selects which joints may move. A planned tip move uses the same joint limits, move lane and receipts as a joint command. Gripper actions use that lane too. Only distinct settled observations after a completed grasp can report holding.
 - A tip move prefers the observed orientation, or its roll when an explicit approach is required, then the smallest joint change. Try other seeds only when the observed-start search fails. The plan reports direction and roll changes from the observation.
 - Normalize an explicit finite nonzero approach at input. Both a plan and an unreachable diagnostic report that unit direction in `tip.target.approach`.
+- A refused explicit tip goal may suggest a nearby position from the same observation. Check candidates with the normal solver and joint admission, off the MCP executor; only a separate caller request can move the arm.
 - Tip ramps count a small travel allowance for newer driver observations against the same joint and tip speed limits.
 - Driver `state` reports the daemon's `estopped` flag and manifest `estop_clear_policy` alongside the driver's `stop`.
 - When the driver reports an open stop and the daemon is latched, a clear sends and receipts a synchronization stop first. It keeps the original engage fence, requires an acknowledged generation and fresh state, and still checks cancellation before publishing the clear.
