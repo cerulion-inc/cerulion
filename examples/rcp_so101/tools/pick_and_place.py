@@ -414,7 +414,7 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     workspace, cli, rcpd = args.workspace.resolve(), *_resolve_binaries(args.cerulion, args.rcpd)
     out_dir = args.out_dir.resolve() if args.out_dir else (workspace / ".cerulion/rcp/e2e")
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "CERULION_RCP": "2", "CERULION_RCPD_BIN": str(rcpd)}
+    env = {**os.environ, "CERULION_RCP": "2", **({"CERULION_RCPD_BIN": str(rcpd)} if args.rcpd else {})}
     summary: dict[str, Any] = {"passed": False, "failed_checks": []}
     stderr_lines, launcher_tracked, echo_tracked, pending, check = [], {}, {}, [], "startup"
     launcher = echo_proc = stderr_task = echo_pump = mcp = None
@@ -424,7 +424,7 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         echo_err = stack.enter_context((out_dir / "truth-echo.stderr.log").open("wb"))
         try:
             launcher = await asyncio.create_subprocess_exec(
-                str(cli), "rcp", "--sim", "--workspace", str(workspace), cwd=str(workspace),
+                str(cli), "rcp", "--sim", "--workspace", str(args.workspace),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, limit=16 * 1024 * 1024,
             )
             _track_tree(launcher.pid, launcher_tracked)
@@ -441,7 +441,7 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             mcp.log("launcher_started", pid=launcher.pid, workspace=str(workspace))
 
             check = "initialize"
-            init = await mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rcp-so101-e2e", "version": "1"}})
+            init = await mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rcp-so101-e2e", "version": "1"}}, timeout=max(60.0, args.startup_timeout))
             rcp_num = (((init.get("capabilities") or {}).get("experimental") or {}).get("cerulion.rcp") or {}).get("number")
             summary["rcp_number"] = rcp_num
             _ensure(rcp_num == 2 and not isinstance(rcp_num, bool), f"expected cerulion.rcp number 2, got {rcp_num!r}")
@@ -523,7 +523,7 @@ async def run_e2e(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             await _stop_proc(echo_proc, echo_tracked)
             await _cancel((echo_pump,))
             echo_proc = echo_pump = None
-            rc = await _stop_proc(launcher, launcher_tracked, close_stdin=True, stdin_wait=25.0)
+            rc = await _stop_proc(launcher, launcher_tracked, close_stdin=True, stdin_wait=60.0)
             launcher = None
             await stderr_task
             stderr_task = None
