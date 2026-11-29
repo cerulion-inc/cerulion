@@ -9,8 +9,6 @@ use serde_json::{json, Value};
 
 use crate::RcpdError;
 
-const MAX_DEPTH: usize = 128;
-
 #[derive(Debug, PartialEq)]
 pub(super) struct Joint {
     pub(super) name: String,
@@ -67,9 +65,6 @@ pub(super) fn parse(
     bytes: &[u8],
 ) -> Result<(Vec<Joint>, BTreeSet<String>), RcpdError> {
     let xml = std::str::from_utf8(bytes).map_err(|err| super::body_error(path, err.to_string()))?;
-    if exceeds_depth(xml) {
-        return Err(super::body_error(path, "XML nesting exceeds 128 elements"));
-    }
     let document = Document::parse_with_options(
         xml,
         ParsingOptions {
@@ -147,55 +142,6 @@ pub(super) fn parse(
         });
     }
     Ok((joints, fixed))
-}
-
-/// Bound nesting before roxmltree recurses. This counts tags and leaves
-/// validation to the parser, which stops at unclosed or invalid markup.
-fn exceeds_depth(mut xml: &str) -> bool {
-    let mut depth = 0usize;
-    while let Some((_, rest)) = xml.split_once('<') {
-        if let Some((rest, end)) = rest
-            .strip_prefix("!--")
-            .map(|s| (s, "-->"))
-            .or_else(|| rest.strip_prefix("![CDATA[").map(|s| (s, "]]>")))
-            .or_else(|| rest.strip_prefix('?').map(|s| (s, "?>")))
-        {
-            let Some((_, tail)) = rest.split_once(end) else {
-                break;
-            };
-            xml = tail;
-            continue;
-        }
-        if rest.starts_with('!') {
-            // DTDs and other declarations are refused by the parser.
-            break;
-        }
-        let mut quote = None;
-        let end = rest.bytes().position(|byte| match (quote, byte) {
-            (Some(open), close) if open == close => {
-                quote = None;
-                false
-            }
-            (None, b'\'' | b'"') => {
-                quote = Some(byte);
-                false
-            }
-            (None, b'>') => true,
-            _ => false,
-        });
-        let Some(end) = end else {
-            break;
-        };
-        if rest.starts_with('/') {
-            depth = depth.saturating_sub(1);
-        } else if depth == MAX_DEPTH {
-            return true;
-        } else if !rest[..end].ends_with('/') {
-            depth += 1;
-        }
-        xml = &rest[end + 1..];
-    }
-    false
 }
 
 fn tag(node: Node<'_, '_>, name: &str) -> bool {

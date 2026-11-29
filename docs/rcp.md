@@ -628,7 +628,8 @@ status 1.
 Start `cerulion-rcpd` with `CERULION_RCP=2` and set
 `body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
 Both paths are relative to the manifest. Omit `body` to use those paths if
-both files exist. RCP 1 rejects the key and ignores the default files.
+both files exist. If exactly one exists, startup refuses and names the
+missing file. RCP 1 rejects the key and ignores the default files.
 An unreadable or invalid Body stops startup with one line naming the file and reason.
 
 MCP lists the `robot://body` resource and the read-only `describe_robot`
@@ -649,7 +650,7 @@ keys fail the load.
 ### URDF and limits
 
 Both sources must be regular files, up to 1 MiB each.
-The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes and 128 nested elements.
+The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes.
 DTDs and custom XML entities are refused. Standard XML character escapes work.
 Only the robot's direct `joint` children are declarations. Joint names must
 be nonblank and unique. Fixed joints are omitted; revolute, continuous and
@@ -666,8 +667,8 @@ attribute.
 
 Every group entry must name a non-fixed URDF joint, and every non-fixed
 URDF joint must occur exactly once in the groups. A name, count or
-membership difference blocks motion (`body_mismatch`). You can still read
-the Body and inspect each difference.
+membership difference prevents motion. You can still read the Body and
+inspect each difference.
 
 ### Body JSON
 
