@@ -2,9 +2,12 @@
 //! Convert arm requests into limited joint targets from one observation.
 use super::*;
 use crate::body::kinematics::inverse::{PlanError, TipGoal, MAX_TIP_SPEED};
+use crate::body::Gripper;
 
 pub(crate) fn motion(body: &BodyView, name: &str) -> bool {
-    matches!(name, MOVE | HOLD) || (name == MOVE_TIP && body.tip_names().len() != 0)
+    matches!(name, MOVE | HOLD)
+        || (name == MOVE_TIP && body.tip_names().len() != 0)
+        || (matches!(name, GRASP | RELEASE) && body.gripper_names().len() != 0)
 }
 
 fn selection(
@@ -18,7 +21,7 @@ fn selection(
     json!({"type":"string","enum":names.map(|n|n.as_ref().to_owned()).collect::<Vec<_>>()})
 }
 
-pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, &'static str, Value, SafetyClass)> {
+pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, SafetyClass)> {
     let mut tools = vec![];
     if motion(body, MOVE_TIP) {
         let coord = json!({"type":"number"});
@@ -26,8 +29,30 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, &'static str, Value
             "properties":{"x":coord,"y":coord,"z":coord}});
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
-        tools.push((MOVE_TIP,"Move the hand to position {x,y,z} in metres in the root frame from describe_robot. Optional approach {x,y,z} is the unit direction the tool points in that frame; omit to allow any direction. Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. The hand follows a joint-space path, not a straight line. Use clear waypoints above objects. The result gives the planned pose and errors; read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.",
+        tools.push((MOVE_TIP,"Move the hand to position {x,y,z} in metres in the root frame from describe_robot. Optional approach {x,y,z} is the unit direction the tool points in that frame; omit to allow any direction. Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. The hand follows a joint-space path, not a straight line. Use clear waypoints above objects. The result gives the planned pose and errors; read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.".into(),
         json!({"type":"object","additionalProperties":false,"required":required,"properties":{"position":vector,"approach":vector,"tip":tip,"speed":{"type":"number","exclusiveMinimum":0,"maximum":MAX_TIP_SPEED}}}),SafetyClass::Reversible));
+    }
+    if motion(body, GRASP) {
+        let mut required = Vec::new();
+        let names = selection(body.gripper_names(), "gripper", &mut required);
+        let units = body
+            .gripper_names()
+            .map(|n| format!("{n}: {}", body.gripper(n).1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut speed = json!({"type":"number","exclusiveMinimum":0});
+        if body.gripper_names().len() == 1 {
+            if let Some(max) = body.gripper(body.gripper_names().next().unwrap()).2 {
+                speed["maximum"] = json!(max);
+            }
+        }
+        let schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":{"gripper":names,"speed":speed}});
+        for (name,action) in [
+            (GRASP,"Close to the declared closed position. On completion, holding=true means the settled joint stopped more than 5% of its stroke short of closed; it suggests contact, not the identity of an object. holding=false means no such obstruction; null means unconfirmed. gripper_position is the measured joint position."),
+            (RELEASE,"Open to the declared open position to let go. Check outcome and inspect state for the measured opening."),
+        ] {
+            tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed is in the joint's units ({units}); the default is 10% of its URDF speed maximum."),schema.clone(),SafetyClass::Reversible));
+        }
     }
     tools
 }
@@ -70,8 +95,14 @@ fn admit(
     Ok(targets)
 }
 
+pub(super) struct PlannedMove {
+    pub targets: IndexMap<String, JointTarget>,
+    pub extra: JsonObject,
+    pub grasp: Option<Gripper>,
+}
+
 pub(super) enum Request {
-    Joints(IndexMap<String, JointTarget>),
+    Joints(PlannedMove),
     Tip(String, TipGoal),
 }
 impl Request {
@@ -100,7 +131,39 @@ impl Request {
                         "supply at least one joint target with a finite position and speed",
                     )
                 })?;
-            return Ok(Self::Joints(admit(body, call, t.targets)?));
+            return Ok(Self::Joints(PlannedMove {
+                targets: admit(body, call, t.targets)?,
+                extra: JsonObject::new(),
+                grasp: None,
+            }));
+        }
+        if matches!(call.name, GRASP | RELEASE) {
+            let args:gripper::Args = object.and_then(|a| serde_json::from_value(a).ok()).ok_or_else(||call.deny("invalid_args","Pass an optional gripper group and an optional positive speed in that joint's speed units."))?;
+            let name = select(body.gripper_names(), args.gripper.as_deref()).ok_or_else(|| {
+                call.deny(
+                    "invalid_args",
+                    "Choose one gripper group from describe_robot.",
+                )
+            })?;
+            body.motion_ready().map_err(|(c, m)| call.deny(c, m))?;
+            let (g, _, max) = body.gripper(name);
+            let max = max.ok_or_else(|| {
+                call.deny(
+                    "limits_missing",
+                    "Supply a positive URDF velocity limit for this gripper.",
+                )
+            })?;
+            let close = call.name == GRASP;
+            let target = JointTarget {
+                position: if close { g.closed } else { g.open },
+                speed: args.speed.unwrap_or(max * gripper::DEFAULT_SPEED_FRACTION),
+            };
+            let targets = admit(body, call, IndexMap::from_iter([(g.joint.clone(), target)]))?;
+            return Ok(Self::Joints(PlannedMove {
+                targets,
+                extra: JsonObject::from_iter([("gripper".into(), json!(name))]),
+                grasp: close.then(|| g.clone()),
+            }));
         }
         let t: TipGoal = object.and_then(|a| serde_json::from_value(a).ok())
             .filter(TipGoal::valid).ok_or_else(|| {
@@ -117,9 +180,9 @@ impl Request {
         body: &BodyView,
         call: &Call<'_>,
         obs: &Observation,
-    ) -> Result<(IndexMap<String, JointTarget>, JsonObject), CallToolResult> {
+    ) -> Result<PlannedMove, CallToolResult> {
         match self {
-            Self::Joints(t) => Ok((t, JsonObject::new())),
+            Self::Joints(t) => Ok(t),
             Self::Tip(group, t) => {
                 let (targets, report) = body.solve_tip(&group, &t, obs).map_err(|error| match error {
                     PlanError::Refuse(code, message) => call.deny(code, message),
@@ -129,10 +192,11 @@ impl Request {
                         json!({"tip":report}),
                     ),
                 })?;
-                Ok((
-                    admit(body, call, targets)?,
-                    JsonObject::from_iter([("tip".into(), report)]),
-                ))
+                Ok(PlannedMove {
+                    targets: admit(body, call, targets)?,
+                    extra: JsonObject::from_iter([("tip".into(), report)]),
+                    grasp: None,
+                })
             }
         }
     }
