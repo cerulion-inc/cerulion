@@ -42,6 +42,8 @@ cerulion topic pub --local /so101/rcp/command std_msgs/String \
 
 For replay, start `cerulion graph run sim --local --record` with a command
 publisher present when the recorder opens the bag, so the bag includes
-`/so101/rcp/command`. Stop the graph and verify the printed bag path with
-`cerulion bag play <bag> --resim all --verify`. The comparison checks the
-driver's outcome, observation and joint target frames.
+`/so101/rcp/command`. If the publisher creates that service before the graph,
+set its iceoryx2 `subscriber-max-borrowed-samples` to at least 3. Send the move
+after the first observation. Stop the graph and verify the printed bag path
+with `cerulion bag play <bag> --resim all --verify`. The comparison checks
+the driver's outcome, observation and joint target frames.
