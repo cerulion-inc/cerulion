@@ -1,12 +1,14 @@
 """Tests for world.py. The URDF joint list, the OpenGL backend choice and the
-frame reader need no MuJoCo; the headless run needs `mujoco` and the fetched
-assets, and is skipped without them.
+frame reader need no MuJoCo; the headless run and camera ray checks need
+`mujoco` and the fetched assets, and are skipped without them.
 
 Run from the workspace root:
     sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 """
 
+from contextlib import contextmanager
 import json
+import math
 import os
 import socket
 import struct
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -83,6 +86,12 @@ def read_frame(sock):
     return chr(kind), read_exactly(sock, length - 1)
 
 
+def camera_pair(body):
+    stamp, camera, rgb_len = struct.unpack_from("<QBI", body)
+    split = 13 + rgb_len
+    return stamp, camera, body[13:split], body[split:]
+
+
 class Trickle:
     """A socket that returns its bytes one at a time, then end of input."""
 
@@ -107,17 +116,51 @@ class ReadFrame(unittest.TestCase):
 
 
 @unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")
+class DepthValues(unittest.TestCase):
+    def test_depth_rounds_to_nearest_mm_and_zeros_invalid_samples(self):
+        import numpy as np
+
+        depths = np.array(
+            [[0.0006, 0.1234, 0.1236, 65.535, 65.536],
+             [0.0, -0.1, float("nan"), float("inf"), 70.0]],
+            dtype=np.float32,
+        )
+        png = world.depth_png(depths, 70.0)
+        idat_len = int.from_bytes(png[33:37], "big")
+        self.assertEqual(png[37:41], b"IDAT")
+        self.assertEqual(
+            zlib.decompress(png[41:41 + idat_len]),
+            b"\x00\x00\x01\x00\x7b\x00\x7c\xff\xff\x00\x00" + b"\x00" * 11,
+        )
+
+
+@unittest.skipIf(mujoco is None, "mujoco is not installed (uv sync --project sim)")
 @unittest.skipUnless((WORKSPACE / "body/robot.urdf").is_file(), "the assets are not fetched (tools/fetch_assets.py)")
 class HeadlessRun(unittest.TestCase):
-    def test_frames_keep_their_sim_time_cadence_and_a_setpoint_moves_the_joint(self):
+    @contextmanager
+    def worker_socket(self):
         ours, theirs = socket.socketpair()
-        ours.settimeout(30)
-        proc = subprocess.Popen(
-            [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
-             "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
-            stdin=theirs, stdout=theirs, cwd=WORKSPACE)
-        theirs.close()
-        try:
+        with ours, theirs:
+            ours.settimeout(30)
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-I", "nodes/mujoco_world/worker/world.py", "--scene", "scene/kitchen.xml",
+                 "--urdf", "body/robot.urdf", "--front-camera", "front", "--wrist-camera", "wrist_cam", "--headless"],
+                stdin=theirs, stdout=theirs, cwd=WORKSPACE)
+            theirs.close()
+            try:
+                yield ours
+            finally:
+                ours.close()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+            self.assertEqual(proc.returncode, 0)
+
+    def test_frames_keep_their_sim_time_cadence_and_a_setpoint_moves_the_joint(self):
+        with self.worker_socket() as ours:
             kind, body = read_frame(ours)
             self.assertEqual(kind, "H")
             names, at = [], 3
@@ -139,11 +182,12 @@ class HeadlessRun(unittest.TestCase):
                     self.assertEqual(sorted(truth["objects"]), ["mug", "plate", "spice_jar"])
                     truths.append(truth["sim_time_ns"])
                 elif kind == "I":
-                    self.assertEqual(body[9:17], b"\x89PNG\r\n\x1a\n")
-                    images[body[8]].append(struct.unpack_from("<Q", body)[0])
-        finally:
-            ours.close()
-            proc.wait(10)
+                    stamp, slot, rgb, depth = camera_pair(body)
+                    # Signature and IHDR: 640 x 480, 8-bit RGB and 16-bit greyscale.
+                    header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x80\x00\x00\x01\xe0"
+                    self.assertEqual(rgb[:29], header + b"\x08\x02\x00\x00\x00")
+                    self.assertEqual(depth[:29], header + b"\x10\x00\x00\x00\x00")
+                    images[slot].append(stamp)
         ms = 1_000_000
         self.assertEqual(joints, [10 * ms * k for k in range(len(joints))])
         self.assertEqual(truths, [100 * ms * k for k in range(len(truths))])
@@ -154,7 +198,72 @@ class HeadlessRun(unittest.TestCase):
             self.assertGreaterEqual(len(images[slot]), 9, slot)
         self.assertAlmostEqual(pan[0], 0.0, places=3)
         self.assertAlmostEqual(pan[-1], 0.5, delta=0.02)
-        self.assertEqual(proc.returncode, 0)
+
+    def first_camera_pairs(self):
+        pairs = {}
+        with self.worker_socket() as ours:
+            self.assertEqual(read_frame(ours)[0], "H")
+            for _ in range(220):
+                kind, body = read_frame(ours)
+                if kind == "I":
+                    stamp, slot, rgb, depth = camera_pair(body)
+                    self.assertEqual(stamp, 0)
+                    self.assertNotIn(slot, pairs)
+                    pairs[slot] = (rgb, depth)
+                    if len(pairs) == 2:
+                        break
+        self.assertEqual(set(pairs), {0, 1})
+        return pairs
+
+    def test_first_depth_frames_match_rays_at_pixel_centres_and_repeat_byte_for_byte(self):
+        import numpy as np
+
+        pairs = self.first_camera_pairs()
+        model = mujoco.MjModel.from_xml_path(str(WORKSPACE / "scene/kitchen.xml"))
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
+        mujoco.mj_forward(model, data)
+        near = model.vis.map.znear * model.stat.extent
+        far = model.vis.map.zfar * model.stat.extent
+        groups = mujoco.MjvOption().geomgroup
+        # At home: (slot, column, row, visible geom, z-depth in mm).
+        vectors = (
+            (0, 393, 232, "jar_cap", 950),
+            (0, 500, 240, "table_top", 1087),
+            (0, 320, 300, "plate_rim", 887),
+            (1, 319, 0, "jar_cap", 104),
+            (1, 0, 100, "table_top", 246),
+            (1, 0, 479, None, 0),
+        )
+        for slot, name in enumerate(("front", "wrist_cam")):
+            camera = model.camera(name).id
+            rotation = data.cam_xmat[camera].reshape(3, 3)
+            focal_px = 240 / math.tan(math.radians(model.cam_fovy[camera]) / 2)
+            png = pairs[slot][1]
+            idat_len = int.from_bytes(png[33:37], "big")
+            self.assertEqual(png[37:41], b"IDAT")
+            raster = zlib.decompress(png[41:41 + idat_len])
+            stride = 1 + 640 * 2
+            self.assertEqual(len(raster), stride * 480)
+            self.assertEqual(raster[::stride], b"\x00" * 480)
+            for sample_slot, x, y, geom, expected_mm in vectors:
+                if sample_slot != slot:
+                    continue
+                with self.subTest(camera=name, x=x, y=y):
+                    local = np.array([(x + 0.5 - 320) / focal_px, (240 - y - 0.5) / focal_px, -1.0])
+                    ray = rotation @ (local / np.linalg.norm(local))
+                    cos_to_axis = ray @ -rotation[:, 2]
+                    # Start on the near plane to ignore clipped geometry such as the wrist lens.
+                    origin = data.cam_xpos[camera] + ray * (near / cos_to_axis)
+                    hit = np.empty(1, dtype=np.int32)
+                    distance = mujoco.mj_ray(model, data, origin, ray, groups, True, -1, hit)
+                    z = near + distance * cos_to_axis
+                    visible = distance >= 0 and z < far
+                    self.assertEqual(model.geom(int(hit[0])).name if visible else None, geom)
+                    self.assertEqual(round(z * 1000) if visible else 0, expected_mm)
+                    (pixel,) = struct.unpack_from(">H", raster, y * stride + 1 + x * 2)
+                    self.assertEqual(pixel, expected_mm)
+        self.assertEqual(self.first_camera_pairs(), pairs)
 
 
 if __name__ == "__main__":

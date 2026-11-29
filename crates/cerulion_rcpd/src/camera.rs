@@ -25,7 +25,7 @@ const OPEN_RETRY: Duration = Duration::from_millis(10);
 /// The longest camera topic the transport can name: its service names hold
 /// 255 characters, less the `/event` suffix.
 pub(crate) const MAX_TOPIC_BYTES: usize = 249;
-/// The most frames one camera's queue gives up per pass of the camera thread,
+/// The most frames one colour or depth queue gives up per pass of the camera thread,
 /// so a camera that publishes faster than the thread reads cannot hold up
 /// the store, the other cameras or a stop.
 const DRAIN_BATCH: usize = 8;
@@ -572,8 +572,8 @@ mod tests {
 
     #[test]
     fn one_pass_reads_at_most_a_batch_from_a_camera() {
-        // docs/rcp.md, Camera images: "Each camera is read at most eight
-        // frames per pass".
+        // docs/rcp.md, Camera images: each colour or depth topic is read at
+        // most eight frames per pass.
         for (queued, error_at, reads, result) in [
             // A camera that never runs dry gives up one batch, no more.
             (usize::MAX, None, DRAIN_BATCH, Ok(())),

@@ -4,18 +4,20 @@ Experimental: not in any release; build from source. Measured on macOS
 (Apple silicon) only.
 
 One SO-101 arm on a kitchen table, simulated by MuJoCo 4.0.1, as a Cerulion
-workspace. The World runs in a viewer window, publishes the arm's joints, two
-camera streams and the true pose of every object on the table, and moves the
-arm to the joint setpoints it receives.
+workspace. The World runs in a viewer window, publishes the arm's joints,
+colour and depth from two cameras, and the true pose of every object on the
+table. It moves the arm to the joint setpoints it receives.
 
 ```
 /so101/world/joint_target  sensor_msgs/JointState (position = setpoint per named joint)
    │
    ▼
 mujoco_world ──► /so101/world/joint_state  sensor_msgs/JointState, 100 Hz, stamped with simulation time
-     │       ├─► /so101/cameras/front      sensor_msgs/CompressedImage, PNG 640x480, 5 Hz
-     │       ├─► /so101/cameras/wrist      sensor_msgs/CompressedImage, PNG 640x480, 5 Hz
-     │       └─► /world/truth              std_msgs/String, JSON object poses, 10 Hz
+     │       ├─► /so101/cameras/front         sensor_msgs/CompressedImage, colour PNG 640x480, 5 Hz
+     │       ├─► /so101/cameras/wrist         sensor_msgs/CompressedImage, colour PNG 640x480, 5 Hz
+     │       ├─► /so101/cameras/front/depth   sensor_msgs/CompressedImage, 16-bit PNG 640x480, 5 Hz
+     │       ├─► /so101/cameras/wrist/depth   sensor_msgs/CompressedImage, 16-bit PNG 640x480, 5 Hz
+     │       └─► /world/truth                 std_msgs/String, JSON object poses, 10 Hz
      ▼
 MuJoCo worker (Python, its own process): physics, viewer, cameras
 ```
@@ -25,6 +27,12 @@ MuJoCo worker (Python, its own process): physics, viewer, cameras
   `front` camera. The `wrist` output is the model's `wrist_cam`.
 - **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
   `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`.
+- **Depth.** Each `/depth` message has format `16UC1; png compressed` and
+  holds a 16-bit greyscale PNG. A pixel is the distance along the camera's
+  optical axis in millimetres, rounded to the nearest integer. Zero marks
+  no surface within the far clip or an invalid or out-of-range sample.
+  Pixels line up with the colour image from the same camera, and both
+  headers carry the simulation time of the same render step.
 - **The worker** (`nodes/mujoco_world/worker/world.py`) steps the physics at
   the model timestep (5 ms), paced to the wall clock. It checks at start that
   the scene's actuated joints are exactly the URDF's moving joints, renders
@@ -172,12 +180,12 @@ With `python3` instead of the environment's interpreter, the tests that need
 MuJoCo or the fetched assets are skipped: the scene load, the load of
 `body/robot.urdf` with all its meshes, and a two-second headless run of the
 worker, which checks the joint, truth and camera cadence in simulation time
-and that a setpoint moves its joint. The others check the asset fetcher, the
-scene against `assets.lock`, the worker's frames and its headless OpenGL
-backend choice, the node's protocol decoder and setpoint rule against
-hand-written bytes, the node's socket handling and what each of its four
-outputs delivers against a scripted worker, and that the graph, the scene and
-the node name the same topics and cameras.
+and that a setpoint moves its joint. The depth checks compare PNG pixels to
+MuJoCo ray hits. The others check the asset fetcher, the scene against
+`assets.lock`, the worker's frames and its headless OpenGL backend choice,
+the node's protocol decoder and setpoint rule against hand-written bytes,
+what each node output delivers, and that the graph, the scene and the node
+name the same topics and cameras.
 
 ## SO-101 driver
 

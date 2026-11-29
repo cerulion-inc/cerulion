@@ -6,7 +6,7 @@ Standard library only, so the tests run with any Python. The node side is
 Every frame, in both directions: `u32 len` (the bytes after the length field),
 `u8 kind`, then the body. Little-endian; floats are IEEE 754 f64.
 
-Worker to node: `H` hello, `J` joint state, `I` camera image, `T` object truth,
+Worker to node: `H` hello, `J` joint state, `I` camera pair, `T` object truth,
 `B` bye. Node to worker: `S` setpoints. The body of each is described at the
 function that builds or reads it.
 """
@@ -16,7 +16,7 @@ import math
 import struct
 import zlib
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_FRAME_LEN = 8 * 1024 * 1024
 MAX_JOINTS = 32
 
@@ -50,9 +50,11 @@ def joints(sim_time_ns, samples):
     return _frame("J", body + b"".join(struct.pack("<3d", *s) for s in samples))
 
 
-def image(sim_time_ns, camera, png):
-    """`u64 sim_time_ns`, `u8 camera` (0 the front output, 1 the wrist output), then the PNG file."""
-    return _frame("I", struct.pack("<QB", sim_time_ns, camera) + png)
+def image(sim_time_ns, camera, rgb, depth):
+    """`u64 sim_time_ns`, `u8 camera`, `u32 rgb_len`, then RGB and depth PNGs.
+
+    Camera 0 is front, 1 is wrist. The depth PNG fills the rest of the frame."""
+    return _frame("I", struct.pack("<QBI", sim_time_ns, camera, len(rgb)) + rgb + depth)
 
 
 def truth(sim_time_ns, poses):
@@ -109,6 +111,12 @@ def _chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
 
+def _png(pixels, width, height, stride, bit_depth, colour_type, level):
+    raw = b"".join(b"\x00" + pixels[y * stride:(y + 1) * stride] for y in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, colour_type, 0, 0, 0)
+    return _PNG_SIGNATURE + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level)) + _chunk(b"IEND", b"")
+
+
 def png_rgb(rgb, width, height, level=6):
     """Encode packed 8-bit RGB rows (`width * height * 3` bytes, top row first) as a PNG file.
 
@@ -116,6 +124,12 @@ def png_rgb(rgb, width, height, level=6):
     stride = width * 3
     if len(rgb) != stride * height:
         raise ValueError(f"{len(rgb)} bytes is not a {width}x{height} RGB image")
-    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return _PNG_SIGNATURE + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level)) + _chunk(b"IEND", b"")
+    return _png(rgb, width, height, stride, 8, 2, level)
+
+
+def png_gray16(pixels, width, height, level=6):
+    """Encode 16-bit greyscale samples (big-endian, top row first)."""
+    stride = width * 2
+    if width <= 0 or height <= 0 or len(pixels) != stride * height:
+        raise ValueError(f"{len(pixels)} bytes is not a {width}x{height} 16-bit greyscale image")
+    return _png(pixels, width, height, stride, 16, 0, level)

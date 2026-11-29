@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `H` hello, worker to node, first and once | `u16 version`, `u8 count`, then per joint name `u8 len` + UTF-8 |
 //! | `J` joint state, worker to node | `u64 sim_time_ns`, `u8 count`, then per joint `f64` position, velocity, effort, in hello order |
-//! | `I` camera image, worker to node | `u64 sim_time_ns`, `u8 camera` (its index in [`CAMERAS`]), then the PNG file |
+//! | `I` camera pair, worker to node | `u64 sim_time_ns`, `u8 camera` (index in [`CAMERAS`]), `u32 rgb_len`, then the RGB and depth PNGs |
 //! | `T` object truth, worker to node | the `/world/truth` JSON, UTF-8 |
 //! | `B` bye, worker to node: the viewer window was closed | empty |
 //! | `S` setpoints, node to worker | `u8 count`, then per joint `u8 joint` (hello index), `f64 position` |
@@ -18,18 +18,19 @@ use std::fmt;
 use std::ops::Range;
 
 /// The protocol version both sides speak. A hello with another one is refused.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// The largest `len` either side accepts; a larger one means a broken stream.
 pub const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 /// The most joints a hello may name.
 pub const MAX_JOINTS: usize = 32;
 /// The largest setpoint frame: prefix, count and one entry per joint.
 pub const SETPOINT_FRAME_MAX: usize = 6 + MAX_JOINTS * 9;
-/// The camera outputs, in the order of an image frame's camera byte.
+/// Camera frame IDs, in the order of an image frame's camera byte.
 pub const CAMERAS: [&str; 2] = ["front", "wrist"];
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 const JOINT_SAMPLE_LEN: usize = 24;
+const CAMERA_HEADER_LEN: usize = 13;
 
 /// A byte stream that breaks the protocol: the worker and the node disagree,
 /// so the node stops rather than guess.
@@ -68,6 +69,15 @@ pub fn next_frame(buf: &[u8]) -> Result<Option<(u8, &[u8])>, ProtoError> {
     Ok(buf.get(4..4 + len).map(|f| (f[0], &f[1..])))
 }
 
+/// PNG ranges in the same snapshot, so discarding an older pair cannot
+/// separate a colour frame from its depth frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraFrame {
+    pub sim_time_ns: u64,
+    pub rgb: Range<usize>,
+    pub depth: Range<usize>,
+}
+
 /// What one scan of the bytes read so far found. Ranges index those bytes;
 /// only the newest frame of each kind is kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,8 +88,8 @@ pub struct Scan {
     pub hello: bool,
     /// The newest joint state: its sim time and its samples.
     pub joints: Option<(u64, Range<usize>)>,
-    /// The newest image per [`CAMERAS`] index: its sim time and its PNG file.
-    pub images: [Option<(u64, Range<usize>)>; 2],
+    /// The newest camera pair per [`CAMERAS`] index.
+    pub images: [Option<CameraFrame>; 2],
     /// The newest truth JSON.
     pub truth: Option<Range<usize>>,
     /// The worker said goodbye.
@@ -128,15 +138,24 @@ impl Stream {
                     scan.joints.replace((u64_at(body), tail(9))).is_some()
                 }
                 b'I' => {
-                    let png = body.get(9..).ok_or(ProtoError::BadLength('I'))?;
+                    let rgb_len = u32_at(body, 9).ok_or(ProtoError::BadLength('I'))? as usize;
                     let slot = scan
                         .images
                         .get_mut(usize::from(body[8]))
                         .ok_or(ProtoError::UnknownCamera(body[8]))?;
-                    if !png.starts_with(&PNG_SIGNATURE) {
+                    let (rgb, depth) = body[CAMERA_HEADER_LEN..]
+                        .split_at_checked(rgb_len)
+                        .ok_or(ProtoError::BadLength('I'))?;
+                    if !rgb.starts_with(&PNG_SIGNATURE) || !depth.starts_with(&PNG_SIGNATURE) {
                         return Err(ProtoError::NotPng);
                     }
-                    slot.replace((u64_at(body), tail(9))).is_some()
+                    let split = CAMERA_HEADER_LEN + rgb_len;
+                    slot.replace(CameraFrame {
+                        sim_time_ns: u64_at(body),
+                        rgb: start + CAMERA_HEADER_LEN..start + split,
+                        depth: tail(split),
+                    })
+                    .is_some()
                 }
                 b'T' => {
                     std::str::from_utf8(body).map_err(|_| ProtoError::NotUtf8)?;

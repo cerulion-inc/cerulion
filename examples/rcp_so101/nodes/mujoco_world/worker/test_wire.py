@@ -32,12 +32,13 @@ def framed(kind, body):
 class WorkerFrames(unittest.TestCase):
     def test_each_frame_matches_its_hand_written_bytes(self):
         cases = [
-            (wire.hello(["a", "bc"]), framed(b"H", b"\x01\x00\x02\x01a\x02bc")),
-            (wire.hello(["c" * 255]), framed(b"H", b"\x01\x00\x01\xff" + b"c" * 255)),
+            (wire.hello(["a", "bc"]), framed(b"H", b"\x02\x00\x02\x01a\x02bc")),
+            (wire.hello(["c" * 255]), framed(b"H", b"\x02\x00\x01\xff" + b"c" * 255)),
             (wire.joints(10_000_000, [(1.0, -2.5, 0.25), (0.5, 2.0, -1.0)]),
              framed(b"J", bytes([0x80, 0x96, 0x98, 0, 0, 0, 0, 0, 2]) + F_1 + F_NEG_2_5 + F_0_25 + F_0_5 + F_2 + F_NEG_1)),
-            (wire.image(200_000_000, 1, PNG_SIG + b"\xab"),
-             framed(b"I", bytes([0x00, 0xC2, 0xEB, 0x0B, 0, 0, 0, 0, 1]) + PNG_SIG + b"\xab")),
+            (wire.image(200_000_000, 1, PNG_SIG + b"\xab", PNG_SIG + b"\xcd\xef"),
+             framed(b"I", b"\x00\xc2\xeb\x0b\x00\x00\x00\x00\x01\x09\x00\x00\x00"
+                    + PNG_SIG + b"\xab" + PNG_SIG + b"\xcd\xef")),
             (wire.truth(100_000_000, {"mug": [0.5, 1.0, 2.0, 1.0, 0.0, 0.0, 0.0], "jar": [float("nan"), 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]}),
              framed(b"T", b'{"sim_time_ns":100000000,"objects":{"jar":{"pos":[null,0.0,0.0],"quat":[1.0,0.0,0.0,0.0]},'
                           b'"mug":{"pos":[0.5,1.0,2.0],"quat":[1.0,0.0,0.0,0.0]}}}')),
@@ -107,6 +108,21 @@ class Png(unittest.TestCase):
     def test_a_buffer_of_the_wrong_size_is_refused(self):
         with self.assertRaises(ValueError):
             wire.png_rgb(b"\x00\x00", 1, 1)
+
+    def test_depth_png_has_big_endian_samples_in_top_to_bottom_rows(self):
+        depths = b"\x00\x00\x01\x02\xff\xff\x00\x01"  # 0, 258 / 65535, 1 mm
+        png = wire.png_gray16(depths, 2, 2)
+        self.assertEqual(png[:8], PNG_SIG)
+        parts = chunks(png)
+        self.assertEqual([p[0] for p in parts], [b"IHDR", b"IDAT", b"IEND"])
+        self.assertEqual(parts[0][1], b"\x00\x00\x00\x02\x00\x00\x00\x02\x10\x00\x00\x00\x00")
+        self.assertEqual(zlib.decompress(parts[1][1]), b"\x00\x00\x00\x01\x02\x00\xff\xff\x00\x01")
+        self.assertEqual(wire.png_gray16(depths, 2, 2), png)
+
+    def test_depth_png_refuses_empty_dimensions_and_mismatched_bytes(self):
+        for pixels, width, height in [(b"", 0, 1), (b"", 1, 0), (b"\x00", 1, 1)]:
+            with self.subTest(width=width, height=height), self.assertRaises(ValueError):
+                wire.png_gray16(pixels, width, height)
 
 
 if __name__ == "__main__":

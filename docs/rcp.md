@@ -959,7 +959,7 @@ than 249 bytes), but a topic that cannot be subscribed (for example because
 every subscriber slot is taken) leaves that camera empty (`look` returns
 `source_stale`), logs a warning naming it, and is retried while the daemon
 serves everything else. If the camera thread cannot start, every camera
-stays empty. Each camera is read at most eight frames per pass, so a camera
+stays empty. Each colour or depth topic is read at most eight frames per pass, so a camera
 that publishes faster than the daemon reads it holds up neither the other
 cameras nor a stop.
 

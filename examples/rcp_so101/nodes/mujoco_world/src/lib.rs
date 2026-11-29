@@ -8,9 +8,9 @@
 //! (`worker/world.py`) as a child process and hands the runtime the node's end
 //! of their socket, so every worker frame wakes the node. The node publishes
 //! the newest frame of each kind it read: the joint state (100 Hz, stamped
-//! with simulation time, URDF joint names) on `joint_state`, a PNG of each
-//! camera (5 Hz) on `front` and `wrist`, and every free object's pose as JSON
-//! (10 Hz) on `truth`.
+//! with simulation time, URDF joint names) on `joint_state`, paired RGB and
+//! depth PNGs for each camera (5 Hz), and every free object's pose as JSON
+//! (10 Hz) on `truth`. A camera's two frames carry the same simulation stamp.
 //!
 //! Each `joint_target` frame (`name` and `position`, one position per name)
 //! sets the position actuator of every joint it names; a joint keeps its
@@ -47,6 +47,7 @@ use native_ros2_messages::std_msgs::String as RosString;
 use proto::{Scan, Stream, CAMERAS, MAX_FRAME_LEN, MAX_JOINTS, SETPOINT_FRAME_MAX};
 
 const NODE: &str = "mujoco_world";
+const DEPTH_FORMAT: &str = "16UC1; png compressed";
 /// Two of the largest frames: a tick can finish one while the next starts.
 const RX_CAPACITY: usize = 2 * MAX_FRAME_LEN;
 /// How long `shutdown()` waits for the worker to exit before it kills it.
@@ -283,6 +284,12 @@ pub struct MujocoWorld {
     /// The camera on the gripper, PNG at 5 Hz.
     #[output]
     wrist: CompressedImage,
+    /// Fixed camera optical-axis depth, 16-bit PNG in mm at 5 Hz.
+    #[output]
+    front_depth: CompressedImage,
+    /// Gripper camera optical-axis depth, 16-bit PNG in mm at 5 Hz.
+    #[output]
+    wrist_depth: CompressedImage,
     /// Every free object's pose at 10 Hz, as JSON.
     #[output]
     truth: RosString,
@@ -432,17 +439,27 @@ impl MujocoWorld {
             self.joint_state.velocity = &link.joint_values[1][..n];
             self.joint_state.effort = &link.joint_values[2][..n];
         }
-        if let Some((sim_time_ns, png)) = scan.images[0].clone() {
-            self.front.header.stamp = Time::from_ns(sim_time_ns);
+        if let Some(frame) = &scan.images[0] {
+            let stamp = Time::from_ns(frame.sim_time_ns);
+            self.front.header.stamp = stamp;
             self.front.header.frame_id = CAMERAS[0];
             self.front.format = "png";
-            self.front.data = &link.rx[png];
+            self.front.data = &link.rx[frame.rgb.clone()];
+            self.front_depth.header.stamp = stamp;
+            self.front_depth.header.frame_id = CAMERAS[0];
+            self.front_depth.format = DEPTH_FORMAT;
+            self.front_depth.data = &link.rx[frame.depth.clone()];
         }
-        if let Some((sim_time_ns, png)) = scan.images[1].clone() {
-            self.wrist.header.stamp = Time::from_ns(sim_time_ns);
+        if let Some(frame) = &scan.images[1] {
+            let stamp = Time::from_ns(frame.sim_time_ns);
+            self.wrist.header.stamp = stamp;
             self.wrist.header.frame_id = CAMERAS[1];
             self.wrist.format = "png";
-            self.wrist.data = &link.rx[png];
+            self.wrist.data = &link.rx[frame.rgb.clone()];
+            self.wrist_depth.header.stamp = stamp;
+            self.wrist_depth.header.frame_id = CAMERAS[1];
+            self.wrist_depth.format = DEPTH_FORMAT;
+            self.wrist_depth.data = &link.rx[frame.depth.clone()];
         }
         if let Some(json) = scan.truth.clone() {
             // The scan checked it is UTF-8.
