@@ -138,7 +138,7 @@ struct StateFrame {
     arrived: Instant,
 }
 
-fn captured_state_visible(
+pub(crate) fn captured_state_visible(
     producer_allowed: bool,
     origin: u128,
     publishers: &[cerulion_core::transport::TopicPublisherNode],

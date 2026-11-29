@@ -35,6 +35,7 @@ use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::journal::DRIVER_OBSERVATION;
 use crate::tools::arm::{HOLD, MOVE, STATE};
+use crate::tools::look::LOOK;
 use crate::{BodyView, Rcp, RcpdError};
 
 const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
@@ -403,7 +404,7 @@ impl RcpManifest {
             if let Some(tool) = manifest
                 .tools
                 .iter()
-                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD))
+                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD | LOOK))
             {
                 return Err(body_error(
                     path,
@@ -424,6 +425,9 @@ impl RcpManifest {
             (&mut body, &manifest.graph, graph_text)
         {
             release::confirm(body, path, &text, graph, &graph_text, &identity.nodes);
+        }
+        if let (Some(body), Some(driver)) = (&mut body, &driver) {
+            body.reconcile_cameras(&driver.cameras);
         }
         Ok(LoadedManifest {
             identity,

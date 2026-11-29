@@ -27,6 +27,7 @@ pub struct BodyView {
     plan: release::Plan,
     fingerprint: String,
     sources: [Source; 2],
+    available_cameras: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -111,6 +112,7 @@ impl BodyView {
                 path: path.to_owned(),
                 sha256: cerud::hash::sha256_hex(bytes),
             }),
+            available_cameras: BTreeSet::new(),
         })
     }
 
@@ -121,6 +123,22 @@ impl BodyView {
 
     pub(crate) fn is_arm(&self) -> bool {
         self.card.embodiment == "arm"
+    }
+
+    pub(crate) fn reconcile_cameras(&mut self, cameras: &BTreeMap<String, String>) {
+        for name in cameras.keys() {
+            if self
+                .card
+                .sensors
+                .iter()
+                .any(|sensor| sensor.kind == "camera" && sensor.name == *name)
+            {
+                self.available_cameras.insert(name.clone());
+            } else {
+                self.differences
+                    .push(json!({"kind":"camera_not_in_card", "camera":name}));
+            }
+        }
     }
 
     pub(crate) fn judge(
@@ -138,7 +156,7 @@ impl BodyView {
             })
             .collect::<Result<Vec<_>, _>>()?;
         if !self.differences.is_empty() {
-            return Err(("body_mismatch", "the Robot card and URDF disagree"));
+            return Err(("body_mismatch", "the Body sources disagree"));
         }
         if !self.is_release_simulation() {
             return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
@@ -209,7 +227,8 @@ impl BodyView {
             .card
             .sensors
             .iter()
-            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind, "available": false }))
+            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind,
+                "available": sensor.kind == "camera" && self.available_cameras.contains(&sensor.name) }))
             .collect();
         json!({
             "schema": "rcp.body/1",

@@ -55,11 +55,13 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool, To
 use serde_json::{json, Value};
 
 use crate::body::DESCRIBE_ROBOT;
+use crate::camera::CameraFeed;
 use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
 use crate::{BodyView, Rcp, RcpdError};
 
 pub(crate) mod arm;
+pub(crate) mod look;
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -340,6 +342,7 @@ pub struct ToolHost {
     /// Which RCP version this host serves.
     rcp: Rcp,
     body: Option<Arc<BodyView>>,
+    camera_feed: CameraFeed,
     /// Held while the latch and its file change together.
     latch_io: Mutex<()>,
     /// How many times `estop` has been called; a clear refuses when it moved
@@ -506,6 +509,7 @@ impl ToolHost {
             estop_clear: EstopClear::Agent,
             rcp: Rcp::V1,
             body: None,
+            camera_feed: CameraFeed::default(),
             latch_io: Mutex::new(()),
             engages: AtomicU64::new(0),
             driver_stops_queued: AtomicU64::new(0),
@@ -554,6 +558,13 @@ impl ToolHost {
 
     fn arm_body(&self) -> Option<&BodyView> {
         self.body().filter(|body| body.is_arm())
+    }
+
+    /// Attach the read handle for the configured camera store.
+    #[must_use]
+    pub fn with_camera_feed(mut self, feed: CameraFeed) -> Self {
+        self.camera_feed = feed;
+        self
     }
 
     /// The handle for state reads.
@@ -631,6 +642,7 @@ impl ToolHost {
         }
         if let Some(body) = self.arm_body() {
             out.extend(arm::catalog(body));
+            out.push(look::tool());
         }
         out
     }
@@ -685,6 +697,9 @@ impl ToolHost {
         }
         if name == ESTOP_CLEAR_TOOL {
             return self.estop_clear(&args).await;
+        }
+        if name == look::LOOK && self.arm_body().is_some() {
+            return self.look(args);
         }
         if let Some(body) = self
             .arm_body()

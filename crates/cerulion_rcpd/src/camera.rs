@@ -3,7 +3,10 @@
 
 use crate::RcpdError;
 use base64::Engine as _;
-use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
+use cerulion_core::transport::{
+    failure_regime_latch::{FailureRegimeLatch, RegimeDecision},
+    TeardownWait,
+};
 use cerulion_core::{message::ShmMessage, CerulionSubscriber, ReceivedMessage, TransportManager};
 use native_ros2_messages::{sensor_msgs::CompressedImage, std_msgs::Header};
 use rmcp::model::ContentBlock;
@@ -57,7 +60,7 @@ pub fn frame_to_mcp_content(frame: &Frame) -> Vec<ContentBlock> {
     ]
 }
 
-type SharedStore = Arc<Mutex<BTreeMap<String, Option<Frame>>>>;
+type SharedStore = Arc<Mutex<BTreeMap<String, Option<(Frame, bool)>>>>;
 
 /// Cheap-to-clone read handle on the newest validated frame per camera.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +69,13 @@ pub struct CameraFeed(SharedStore);
 impl CameraFeed {
     /// Return the newest validated frame for `name`.
     pub fn lookup(&self, name: &str) -> Result<Frame, CameraLookupError> {
+        self.lookup_with_visibility(name).map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn lookup_with_visibility(
+        &self,
+        name: &str,
+    ) -> Result<(Frame, bool), CameraLookupError> {
         let store = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = store.get(name).ok_or(CameraLookupError::UnknownCamera)?;
         slot.clone().ok_or(CameraLookupError::NoFrameYet)
@@ -217,7 +227,17 @@ fn run_camera(
                         if let Some(suppressed) = failures.on_success() {
                             tracing::info!(camera = cam, topic, suppressed, "camera recovered");
                         }
-                        newest = Some(frame);
+                        // Remember the producer's scope at capture; later teardown
+                        // cannot make an excluded image public.
+                        let scope = mgr.retain_local_topic_scope(topic, TeardownWait::Never);
+                        let visible = mgr.topic_publisher_nodes(topic).is_ok_and(|publishers| {
+                            crate::journal::captured_state_visible(
+                                matches!(&scope, Ok(None)),
+                                msg.origin(),
+                                &publishers,
+                            )
+                        });
+                        newest = Some((frame, visible));
                     }
                     Err(reason) => log_failure(failures, cam, topic, reason),
                 }

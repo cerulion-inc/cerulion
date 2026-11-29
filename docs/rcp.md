@@ -679,7 +679,7 @@ the Body and inspect each difference.
 | `confirmation` | `status` is `confirmed_by_release` for a release-listed simulation and `unconfirmed` otherwise. The lowercase SHA-256 `fingerprint` covers the roles, paths and bytes of both Body sources, with the card first. |
 | `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
-| `sensors[]` | `name` and `kind` from the card, in card order. `available` is false. |
+| `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
 | `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
 | `differences[]` | Each row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. |
 | `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
@@ -737,3 +737,16 @@ Under RCP 2 all four commands carry a stop generation. With a driver, call
 `estop_clear` uses the observed stop generation and opens the daemon's latch
 only after the driver acknowledges that generation and the terminal receipt
 is durable. A newer stop wins, and the latch file stays on disk.
+
+### Camera images
+
+`look {"camera":"front"}` reads the newest frame from the named
+`driver.cameras` topic, even while e-stopped. It writes a read receipt and
+sends no command. An unknown camera or bad arguments returns `invalid_args`.
+A configured camera that has sent no valid frame returns `source_stale`.
+
+The first MCP content block is JSON text with `camera`, `seq`,
+`observed_at_ns`, `mime_type`, `width`, `height` and `sha256`. The second is
+an MCP image carrying the unchanged encoded bytes (`image/png` for the
+SO-101 cameras). A camera topic without a corresponding camera in the Robot
+card appears in the Body's `differences`. Private frames remain local.

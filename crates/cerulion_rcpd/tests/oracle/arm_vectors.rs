@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerulion_core::{
-    message::ShmMessage, wire::MaxSliceLen, CerulionPublisher, CerulionSubscriber,
+    message::ShmMessage, wire::MaxSliceLen, CerulionPublisher, CerulionSubscriber, TransportManager,
 };
 use cerulion_rcp::CommandFrame;
 use cerulion_rcpd::{
-    journal::Journal, manifest::RcpManifest, observer::GraphSource, server::RcpServer,
+    camera::CameraHost, journal::Journal, manifest::RcpManifest, observer::GraphSource,
+    server::RcpServer,
 };
 use cerulion_rcpd::{
     tools::{ensure_latch_file, latch_path, ReceiptLock, ToolHost},
@@ -100,18 +101,37 @@ struct Rig {
     driver: Driver,
     receipts: PathBuf,
     latch: Arc<AtomicBool>,
+    cameras: CameraHost,
+    front: Option<CerulionPublisher>,
+    manager: Arc<TransportManager>,
+    host: Arc<ToolHost>,
     _dir: tempfile::TempDir,
 }
 
 impl Rig {
     async fn start(card: &str, urdf: &str, confirmed: bool, latched: bool) -> Self {
+        Self::start_with_cameras(card, urdf, confirmed, latched, false).await
+    }
+
+    async fn start_with_cameras(
+        card: &str,
+        urdf: &str,
+        confirmed: bool,
+        latched: bool,
+        with_cameras: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("body")).unwrap();
         std::fs::write(dir.path().join("body/robot-card.yaml"), card).unwrap();
         std::fs::write(dir.path().join("body/robot.urdf"), urdf).unwrap();
         let tag = unique("arm_vectors");
+        let camera_yaml = if with_cameras {
+            format!("  cameras: {{front: /{tag}/front, spare: /{tag}/spare}}\n")
+        } else {
+            String::new()
+        };
         let manifest = dir.path().join("rcp.yaml");
-        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n")).unwrap();
+        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{camera_yaml}")).unwrap();
         let mut loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
         if confirmed {
             Arc::get_mut(loaded.body.as_mut().unwrap())
@@ -130,7 +150,7 @@ impl Rig {
             latch.clone(),
         )
         .unwrap();
-        let publisher = |topic| {
+        let publisher = |topic: &str| {
             mgr.create_publisher_simple(topic, MaxSliceLen::const_new(4096))
                 .unwrap()
         };
@@ -140,13 +160,19 @@ impl Rig {
             observations: publisher(&loaded.driver.as_ref().unwrap().observation_topic),
             seen: VecDeque::new(),
         };
+        let front = with_cameras.then(|| publisher(&format!("/{tag}/front")));
+        let cameras =
+            CameraHost::spawn(mgr.clone(), loaded.driver.as_ref().unwrap().cameras.clone())
+                .unwrap();
         let host = ToolHost::open(loaded.tools, journal, latch.clone(), &receipts, lock)
             .unwrap()
             .with_rcp(Rcp::V2)
-            .with_body(loaded.body);
+            .with_body(loaded.body)
+            .with_camera_feed(cameras.feed());
         latch.store(latched, Ordering::SeqCst);
-        let feed = GraphSource::new(mgr, loaded.identity).feed();
-        let server = RcpServer::with_tools(feed, Arc::new(host), loaded.state);
+        let feed = GraphSource::new(mgr.clone(), loaded.identity).feed();
+        let host = Arc::new(host);
+        let server = RcpServer::with_tools(feed, host.clone(), loaded.state);
         let (client, peer) = tokio::io::duplex(65536);
         tokio::spawn(async move { server.serve(peer).await.unwrap().waiting().await });
         let client = ().serve(client).await.unwrap();
@@ -155,6 +181,10 @@ impl Rig {
             driver,
             receipts,
             latch,
+            cameras,
+            front,
+            manager: mgr,
+            host,
             _dir: dir,
         }
     }
@@ -398,4 +428,105 @@ async fn cancelling_a_dispatched_move_does_not_cancel_the_deadline_stop() {
     })
     .await
     .unwrap();
+}
+#[tokio::test]
+async fn look_serves_exact_png_bytes_while_latched_and_never_publishes_a_command() {
+    // docs/rcp.md:743-752.
+    use base64::Engine as _;
+    use native_ros2_messages::sensor_msgs::CompressedImage;
+    use rmcp::model::ReadResourceRequestParams;
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4EyBnFPAHAAopAum7t5LIAAAAAElFTkSuQmCC";
+    let codec = base64::engine::general_purpose::STANDARD;
+    let bytes = codec.decode(PNG).unwrap();
+    let mut rig = Rig::start_with_cameras(CARD, URDF, false, true, true).await;
+    let body = rig
+        .client
+        .read_resource(ReadResourceRequestParams::new("robot://body"))
+        .await
+        .unwrap();
+    let body = serde_json::to_value(body).unwrap();
+    let body: Value = serde_json::from_str(body["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body["sensors"],
+        json!([
+            {"name":"front","kind":"camera","available":true},
+            {"name":"wrist","kind":"camera","available":false},
+        ])
+    );
+    assert_eq!(
+        body["differences"],
+        json!([{"kind":"camera_not_in_card","camera":"spare"}])
+    );
+    for (args, error) in [
+        (json!({"camera":"wrist"}), "invalid_args"),
+        (json!({"camera":"front"}), "source_stale"),
+        (json!({"camera":5}), "invalid_args"),
+    ] {
+        let (is_error, reply) = call(&rig.client, "look", args).await;
+        assert!(is_error);
+        assert_eq!(reply["error"]["code"], error);
+    }
+    let camera = rig.front.as_mut().unwrap();
+    let private = rig.manager.exclude_remote_topic(camera.topic()).unwrap();
+    let seq = u64::from(camera.sequence());
+    {
+        let mut frame = camera.loan_proxy::<CompressedImage>().unwrap();
+        frame
+            .with_header(|header| {
+                header.set_frame_id("")?;
+                header.stamp.sec = 2;
+                header.stamp.nanosec = 10;
+                Ok(())
+            })
+            .unwrap();
+        frame.set_format("png").unwrap();
+        frame.set_data(&bytes).unwrap();
+    }
+    tokio::time::timeout(WAIT, async {
+        while rig.cameras.feed().lookup("front").is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let params = CallToolRequestParams::new("look")
+        .with_arguments(json!({"camera":"front"}).as_object().unwrap().clone());
+    let expected = json!({"camera":"front","seq":seq,"observed_at_ns":2_000_000_010u64,
+        "mime_type":"image/png","width":2,"height":1,
+        "sha256":"5134db1bc51068b10e9adbb72fb51ccd1493c440d32a19c9c4ba48f4d6248567"});
+    for _ in 0..2 {
+        let result = rig.client.call_tool(params.clone()).await.unwrap();
+        assert_eq!(result.content.len(), 2);
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.content[0].as_text().unwrap().text).unwrap(),
+            expected
+        );
+        let image = result.content[1].as_image().unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.data, PNG);
+        assert_eq!(codec.decode(&image.data).unwrap(), bytes);
+    }
+    drop(rig.front.take());
+    drop(private);
+    let denied = cerulion_rcpd::caller::scope(
+        "iroh:camera-oracle".into(),
+        rig.host.call(
+            "look",
+            Some(json!({"camera":"front"}).as_object().unwrap().clone()),
+        ),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(denied.content.len(), 1);
+    let refusal: Value = serde_json::from_str(&denied.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(refusal["error"]["code"], "local_only");
+    rig.driver.drain();
+    assert!(rig.driver.seen.is_empty());
+    assert!(rig.latch.load(Ordering::SeqCst));
+    assert_eq!(
+        receipt_pairs(&rig.receipts),
+        ["denied", "denied", "denied", "ok", "ok", "denied"]
+            .map(|outcome| ("look".into(), outcome.into()))
+    );
 }
