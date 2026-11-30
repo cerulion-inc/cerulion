@@ -17,3 +17,9 @@ the `Authorization` header.
 - `tools_test.rs` plays `tests/oracle/` over MCP.
 - `eye_*_test.rs` uses a local stand-in with no key or network access.
   `eye_graph_test.rs` installs a log subscriber; keep one test in that binary.
+
+### SO-101 solver
+
+With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`.
+
+- Lift and sideways vectors bound direction changes to 0.1 degree.
