@@ -789,7 +789,8 @@ and a terminal `receipt`. `estop` also returns `estopped: true` (the
 daemon's latch is closed) and `graph_acknowledged` (whether the driver
 acknowledged a latched stop of its generation), which the ops plane reads.
 
-When the stdio MCP session ends while a move is queued or dispatched and
+When the stdio MCP session ends or the HTTP daemon receives Ctrl-C,
+the daemon refuses new moves and clears. If a move is queued or dispatched and
 unanswered, the daemon engages the e-stop before it exits: it publishes
 `estop`, waits at most one second for the driver to acknowledge it, then
 records the move `error:unknown`. It first gives a queued move up to 100 ms
