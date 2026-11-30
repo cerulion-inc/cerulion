@@ -762,27 +762,44 @@ fn round_frame(round: u32) -> Vec<u8> {
 /// Peer threads that keep two cores busy until dropped, or for one minute at
 /// most, so the reader's thread competes for a core as it does on a loaded
 /// host. Two threads, a flag and a time limit: nothing here outlives the test.
+/// A thread that reaches the limit sets `expired`, so a run that outlasted its
+/// load is reported instead of passing as an idle run.
 struct Load {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Load {
     fn two_cores() -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let threads = (0..2)
             .map(|_| {
                 let stop = std::sync::Arc::clone(&stop);
+                let expired = std::sync::Arc::clone(&expired);
                 std::thread::spawn(move || {
                     let limit = Instant::now() + Duration::from_secs(60);
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < limit
-                    {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if Instant::now() >= limit {
+                            expired.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
                         std::hint::spin_loop();
                     }
                 })
             })
             .collect();
-        Self { stop, threads }
+        Self {
+            stop,
+            expired,
+            threads,
+        }
+    }
+
+    /// Whether a load thread gave up at its time limit.
+    fn expired(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -807,6 +824,9 @@ struct Rounds {
     /// for the next round's wait, so the next round gets a new service. Unrelated
     /// to which count the sender waits on.
     leaked_registrations: u32,
+    /// The load stopped at its time limit before the last round, so the run
+    /// was partly idle and proves nothing about a loaded host.
+    load_expired: bool,
 }
 
 /// The shape of every send in this binary that waits on a count: a writer and
@@ -822,7 +842,7 @@ fn contended_rounds(
 ) -> Rounds {
     use iceoryx2::service::port_factory::PortFactory as _;
     use std::sync::mpsc::channel;
-    let _load = loaded.then(Load::two_cores);
+    let load = loaded.then(Load::two_cores);
     let (attach_tx, attach_rx) = channel::<String>();
     let (sent_tx, sent_rx) = channel::<()>();
     let (result_tx, result_rx) = channel::<Option<Vec<u8>>>();
@@ -830,6 +850,7 @@ fn contended_rounds(
         received: Vec::new(),
         recipients: Vec::new(),
         leaked_registrations: 0,
+        load_expired: false,
     };
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -889,6 +910,7 @@ fn contended_rounds(
         }
         drop(attach_tx);
     });
+    out.load_expired = load.as_ref().is_some_and(Load::expired);
     out
 }
 
@@ -920,6 +942,10 @@ fn a_send_after_the_connected_wait_reaches_the_reader_it_counted_under_load() {
         .filter(|&(_, &reached)| reached == 0)
         .map(|(round, _)| round)
         .collect();
+    assert!(
+        !run.load_expired,
+        "the load stopped at its time limit before the last round"
+    );
     assert!(
         to_nobody.is_empty(),
         "rounds whose send reached nobody: {to_nobody:?}"
