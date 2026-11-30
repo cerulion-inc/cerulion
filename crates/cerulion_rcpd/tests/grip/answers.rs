@@ -102,7 +102,7 @@ impl Hands {
 
 #[tokio::test]
 async fn every_carry_answer_reports_each_grip_and_release_reports_the_open_jaw() {
-    // docs/rcp.md:936-956. Positive change means closure for both directions.
+    // docs/rcp.md:944-963. Positive change means closure for both directions.
     let mut h = Hands::new().await;
     let tools = h.rig.client.list_all_tools().await.unwrap();
     for name in [
@@ -185,7 +185,10 @@ async fn every_carry_answer_reports_each_grip_and_release_reports_the_open_jaw()
     let released = json!({"position":0.03515625,"settled_position":0.01953125,
         "change_fraction":-0.5,"holding":false,"slipping":false});
     assert_eq!(steady["slipping"], false);
-    h.rig.driver.outcome(&frame, "completed", None, false, 0);
+    h.rig
+        .driver
+        .answer(&json!({"call_id":frame["call_id"],"observation_seq":h.seq,
+        "outcome":"completed","stop":{"latched":false,"generation":0,"motion":"stopped"}}));
     let (error, reply) = opening.await.unwrap();
     assert!(!error);
     assert_eq!(reply["holding"], false);
@@ -250,7 +253,7 @@ async fn a_motion_waits_for_its_outcome_observation_before_reporting_a_stable_gr
 
 #[tokio::test]
 async fn a_second_session_cannot_read_the_first_grasp_and_its_release_ends_that_grasp() {
-    // docs/rcp.md:950-952. The baseline is private; both clients operate the same jaw.
+    // docs/rcp.md:954-964. The baseline is private; both clients operate the same jaw.
     let mut h = Hands::new().await;
     h.observe(0, false).await;
     assert_eq!(h.grasp("forearm").await["holding"], true);
@@ -273,7 +276,11 @@ async fn a_second_session_cannot_read_the_first_grasp_and_its_release_ends_that_
     let release =
         tokio::spawn(async move { call(&peer, "release", json!({"gripper":"forearm"})).await });
     let frame = h.rig.driver.next().await;
-    h.rig.driver.outcome(&frame, "completed", None, false, 0);
+    // No joint frame at or after the release outcome is made visible.
+    h.rig.driver.answer(
+        &json!({"call_id":frame["call_id"],"observation_seq":h.seq+1,
+        "outcome":"completed","stop":{"latched":false,"generation":0,"motion":"stopped"}}),
+    );
     let (error, opened) = release.await.unwrap();
     assert!(!error && opened["outcome"] == "completed");
     assert!(opened.get("grip").is_none());

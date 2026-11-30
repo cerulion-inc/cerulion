@@ -174,14 +174,48 @@ pub(super) fn command_frame(call_id: u64, command: Command) -> Result<String, St
     Ok(frame)
 }
 
+#[derive(Default)]
+struct Progress {
+    total: usize,
+    dispatched: usize,
+    completed: usize,
+}
+
+struct MoveLane<'a> {
+    body: &'a BodyView,
+    generation: u64,
+    engages: u64,
+    path_fence: Option<u64>,
+    cancel: Option<Cancel>,
+}
+struct MoveSegment<'a> {
+    targets: IndexMap<String, JointTarget>,
+    observation: &'a Observation,
+    arrived: Instant,
+    gripper: Option<&'a str>,
+    last: bool,
+}
+
 struct Call<'a> {
     host: &'a ToolHost,
     grips: &'a GripSession,
     name: &'a str,
     digest: String,
+    progress: Option<Progress>,
 }
 
 impl Call<'_> {
+    fn progress_fields(&self, mut value: Value) -> Value {
+        if let Some(p) = &self.progress {
+            value["waypoints_completed"] = p.completed.into();
+            value["waypoints_dispatched"] = p.dispatched.into();
+            if p.total != 0 {
+                value["waypoints_total"] = p.total.into();
+            }
+        }
+        value
+    }
+
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
         self.deny_with(code, message, Value::Null)
     }
@@ -213,11 +247,11 @@ impl Call<'_> {
             code,
             guidance.as_deref().unwrap_or(message),
             receipt.as_ref(),
-            if code == "local_only" {
+            self.progress_fields(if code == "local_only" {
                 extra
             } else {
                 self.with_current_grip(extra)
-            },
+            }),
         )
     }
 
@@ -241,6 +275,46 @@ impl Call<'_> {
             .ok_or_else(|| self.dispatch_failure(JournalError::SourceStale))
     }
 
+    async fn path_observation(
+        &self,
+        after: Option<(u64, u64)>,
+        fence: u64,
+        generation: u64,
+        cancel: Option<&Cancel>,
+    ) -> Result<(Observation, Instant), CallToolResult> {
+        let until = tokio::time::Instant::now() + FRESH;
+        loop {
+            self.check_cancel(cancel)?;
+            if self.host.estopped() {
+                return Err(self.dispatch_failure(JournalError::Estopped));
+            }
+            if self.host.stops.hold_fence() != fence {
+                return Err(self.fenced(self.host.next_call_id()));
+            }
+            let sample = self
+                .host
+                .driver_observation(crate::caller::remote().is_some())
+                .map_err(|m| self.deny("local_only", &m))?;
+            if let Some(current) = sample.filter(|(_, arrival)| arrival.elapsed() < FRESH) {
+                if current.0.stop.latched || current.0.stop.generation != generation {
+                    return Err(self.deny(
+                        "estopped",
+                        "the driver stop is engaged or its generation changed",
+                    ));
+                }
+                if after.is_none_or(|(outcome, previous)| {
+                    current.0.seq >= outcome && current.0.seq > previous
+                }) {
+                    return Ok(current);
+                }
+            }
+            if after.is_none() || tokio::time::Instant::now() >= until {
+                return Err(self.dispatch_failure(JournalError::SourceStale));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Deny an arm command with the same error used by the journal gate.
     fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
         self.deny(journal_class(&error), &error.to_string())
@@ -261,7 +335,8 @@ impl Call<'_> {
             "receipt": receipt.map(|r| json!({"seq":r.seq,"hash":r.entry_hash})),
         });
         CallToolResult::success(vec![ContentBlock::text(
-            self.with_current_grip(result).to_string(),
+            self.progress_fields(self.with_current_grip(result))
+                .to_string(),
         )])
     }
 
@@ -288,7 +363,7 @@ impl Call<'_> {
                         "the call was not published: its receipt could not be written"
                     },
                     None,
-                    self.with_current_grip(Value::Null),
+                    self.progress_fields(self.with_current_grip(Value::Null)),
                 )
             })
     }
@@ -389,7 +464,8 @@ impl ToolHost {
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> CallToolResult {
-        let call = Call {
+        let mut call = Call {
+            progress: (name == MOVE_TIP).then(Progress::default),
             host: self,
             grips,
             name,
@@ -426,7 +502,9 @@ impl ToolHost {
                     Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
-                MOVE | MOVE_TIP | GRASP | RELEASE => self.arm_move(body, &call, args, cancel).await,
+                MOVE | MOVE_TIP | GRASP | RELEASE => {
+                    self.arm_move(body, &mut call, args, cancel).await
+                }
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
@@ -437,10 +515,11 @@ impl ToolHost {
     async fn arm_move(
         &self,
         body: &Arc<BodyView>,
-        call: &Call<'_>,
+        call: &mut Call<'_>,
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let path_fence = (call.name == MOVE_TIP).then(|| self.stops.hold_fence());
         let request = plan::Request::parse(body, call, args)?;
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
@@ -462,11 +541,65 @@ impl ToolHost {
             ));
         }
         let plan::PlannedMove {
-            targets,
+            steps,
             extra,
             gripper,
         } = request.resolve(body, call, &observation).await?;
-        let timeout = move_deadline(&targets, &observation)
+        let count = steps.len();
+        if let Some(progress) = call.progress.as_mut() {
+            progress.total = count;
+        }
+        let lane = MoveLane {
+            body,
+            generation,
+            engages,
+            path_fence,
+            cancel,
+        };
+        let mut current = (observation, arrived);
+        let mut after = None;
+        for i in 0..count {
+            if let Some(fence) = path_fence {
+                current = call
+                    .path_observation(after, fence, generation, lane.cancel.as_ref())
+                    .await?;
+            }
+            let targets = steps
+                .targets(i, body, &current.0)
+                .map_err(|(c, m)| call.deny(c, m))?;
+            let last = i + 1 == count;
+            let segment = MoveSegment {
+                targets,
+                observation: &current.0,
+                arrived: current.1,
+                gripper: gripper.as_deref(),
+                last,
+            };
+            let (mut fields, seq) = self.dispatch_move(call, &lane, segment).await?;
+            if last || seq.is_none() {
+                fields.extend(extra);
+                return Ok(motion_result(fields));
+            }
+            after = seq.map(|seq| (seq, current.0.seq));
+        }
+        unreachable!("a move contains at least one target")
+    }
+
+    async fn dispatch_move(
+        &self,
+        call: &mut Call<'_>,
+        lane: &MoveLane<'_>,
+        segment: MoveSegment<'_>,
+    ) -> Result<(JsonObject, Option<u64>), CallToolResult> {
+        let MoveSegment {
+            targets,
+            observation,
+            arrived,
+            gripper,
+            last,
+        } = segment;
+        let (body, generation, engages) = (lane.body, lane.generation, lane.engages);
+        let timeout = move_deadline(&targets, observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;
         let id = self.next_call_id();
@@ -486,11 +619,11 @@ impl ToolHost {
         }
         let _intent = call.intent()?;
         let (mut dispatch, fence) = {
-            // A hold queues inside this lock too, so the fence read here
-            // orders this move before or after every hold.
+            // Single commands take their fence at this queue boundary. A path
+            // keeps its original fence so a hold cannot restart it halfway.
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
-            let fence = self.stops.hold_fence();
-            let lane = ArmLane::Move {
+            let fence = lane.path_fence.unwrap_or_else(|| self.stops.hold_fence());
+            let command_lane = ArmLane::Move {
                 arrived,
                 stops: self.stops.clone(),
                 fence,
@@ -505,15 +638,23 @@ impl ToolHost {
                 },
             );
             (
-                self.journal
-                    .submit_arm(id, frame, timeout, lane, scope, cancel),
+                self.journal.submit_arm(
+                    id,
+                    frame,
+                    timeout,
+                    command_lane,
+                    scope,
+                    lane.cancel.clone(),
+                ),
                 fence,
             )
         };
         let published = dispatch.published().await;
+        if let Some(p) = call.progress.as_mut().filter(|_| published) {
+            p.dispatched += 1;
+        }
         // Only a published gripper command ends the previous grasp.
         let settled = gripper
-            .as_deref()
             .filter(|_| published)
             .and_then(|name| call.grips.end(name, generation, engages));
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
@@ -532,7 +673,7 @@ impl ToolHost {
                 "session_ended",
                 "the MCP session ended before the move was answered",
                 None,
-                Value::Null,
+                call.progress_fields(Value::Null),
             ));
         }
         let _answered = Answered { host: self, id };
@@ -542,7 +683,7 @@ impl ToolHost {
                 Err("the driver did not answer before the move deadline".into())
             }
             // Nothing was published, so nothing moved and no stop is owed.
-            Err(JournalError::Fenced) => return Ok(call.fenced(id)),
+            Err(JournalError::Fenced) => return Err(call.fenced(id)),
             Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(call.dispatch_failure(error)),
         };
@@ -559,17 +700,17 @@ impl ToolHost {
             .ok()
             .filter(|a| a.outcome == OutcomeKind::Completed)
             .map(|a| (a.observation_seq, a.stop.generation));
-        let (mut fields, receipted) = call.terminal_fields(id, answer, extra);
+        let (mut fields, receipted) = call.terminal_fields(id, answer, JsonObject::new());
         if certain && !receipted {
             self.estop(&stop).await;
         }
-        if let Some(name) = gripper.as_ref().filter(|_| call.name == GRASP) {
+        if let Some(name) = gripper.filter(|_| call.name == GRASP) {
             let grip = body.gripper(name).0;
             let measured = if let Some((seq, generation)) = completed.filter(|_| receipted) {
                 let reading = self.settled_grip(grip, seq, generation, fence).await;
                 if let Some((true, position, seq)) = reading {
                     call.grips
-                        .start(name.clone(), grip, position, seq, generation, engages);
+                        .start(name.to_owned(), grip, position, seq, generation, engages);
                 }
                 reading
             } else {
@@ -590,9 +731,15 @@ impl ToolHost {
                 );
             }
         }
-        if call.name != GRASP {
+        let complete_seq = completed.filter(|_| receipted).map(|(seq, _)| seq);
+        if let Some(p) = call.progress.as_mut() {
+            p.completed += usize::from(complete_seq.is_some());
+            fields.insert("waypoints_dispatched".into(), p.dispatched.into());
+            fields.insert("waypoints_completed".into(), p.completed.into());
+            fields.insert("waypoints_total".into(), p.total.into());
+        }
+        if call.name != GRASP && (last || complete_seq.is_none()) {
             let released = gripper
-                .as_deref()
                 .filter(|_| call.name == RELEASE)
                 .map(|name| grip::Released {
                     name,
@@ -600,12 +747,14 @@ impl ToolHost {
                     settled,
                     before: observation.seq,
                     generation,
-                    completed: receipted && completed.is_some_and(|(_, g)| g == generation),
+                    completed: receipted
+                        && completed
+                            .is_some_and(|(seq, g)| g == generation && seq > observation.seq),
                 });
             call.add_grip_after(&mut fields, outcome_seq, engages, released)
                 .await;
         }
-        Ok(motion_result(fields))
+        Ok((fields, complete_seq))
     }
 
     fn moves(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, InFlight>> {

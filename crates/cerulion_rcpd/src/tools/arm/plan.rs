@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Convert arm requests into limited joint targets from one observation.
 use super::*;
-use crate::body::kinematics::inverse::{PlanError, TipGoal, MAX_TIP_SPEED};
+use crate::body::kinematics::inverse::{PlanError, TipGoal, TipSegment, MAX_TIP_SPEED};
 
 pub(crate) fn motion(body: &BodyView, name: &str) -> bool {
     matches!(name, MOVE | HOLD)
@@ -29,14 +29,14 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
         tools.push((MOVE_TIP,concat!(
-            "Translate the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
+            "Move the tip in a straight line to position {x,y,z} in metres in the root frame from describe_robot. ",
             "Omit approach to keep the observed direction. To aim the hand, give any finite nonzero approach {x,y,z}; tip.target.approach reports its unit direction. ",
-            "The planned direction must be within 5 degrees of the observed or requested direction. Jaw roll may change by at most 10 degrees from the observation. ",
+            "Each waypoint must be within 5 degrees of its interpolated direction. Jaw roll may change by at most 10 degrees from the observation. ",
             "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
             "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
-            "The hand follows a joint-space path that can curve. Use clear waypoints above objects. ",
+            "The whole path is checked first, with waypoints at most 4 mm and 2 degrees apart. To back away after release, move straight up first. Choose a clear path. ",
             "The result gives the planned pose, errors and changes in degrees (approach_change_deg and roll_change_deg). ",
-            "Read state for the measured pose. An unreachable goal sends no motion. ",
+            "Read state for the measured pose. waypoints_dispatched and waypoints_completed count progress. An unreachable path sends no motion; tip.failed_waypoint locates the failure. ",
             "Use tip.nearest_reachable_position as the next position if it is clear and suitable; keep the same approach or leave it omitted. ",
             "If it is null, read the refusal for the next step. The diagnostic planned pose may miss the requested direction.",
         ).into(),
@@ -59,7 +59,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":{"gripper":names,"speed":speed}});
         for (name,action) in [
             (GRASP,"Close to the declared closed position. On completion, holding=true means the settled joint stopped more than 5% of its stroke short of closed; it suggests contact, not the identity of an object. holding=false means no such obstruction; null means unconfirmed. gripper_position is the measured joint position."),
-            (RELEASE,"Open to the declared open position to let go. Check outcome and inspect state for the measured opening."),
+            (RELEASE,"Open to the declared open position to let go. To back away from the object, move straight up first."),
         ] {
             tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed is in the joint's units ({units}); the default is 10% of its URDF speed maximum."),schema.clone(),SafetyClass::Reversible));
         }
@@ -105,8 +105,34 @@ fn admit(
     Ok(targets)
 }
 
+pub(super) enum Steps {
+    Joints(IndexMap<String, JointTarget>),
+    Tip {
+        group: String,
+        path: Vec<TipSegment>,
+    },
+}
+impl Steps {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Joints(_) => 1,
+            Self::Tip { path, .. } => path.len(),
+        }
+    }
+    pub fn targets(
+        &self,
+        i: usize,
+        body: &BodyView,
+        obs: &Observation,
+    ) -> Result<IndexMap<String, JointTarget>, (&'static str, &'static str)> {
+        match self {
+            Self::Joints(t) => Ok(t.clone()),
+            Self::Tip { group, path } => path[i].dispatch_targets(body, group, obs),
+        }
+    }
+}
 pub(super) struct PlannedMove {
-    pub targets: IndexMap<String, JointTarget>,
+    pub steps: Steps,
     pub extra: JsonObject,
     pub gripper: Option<String>,
 }
@@ -142,7 +168,7 @@ impl Request {
                     )
                 })?;
             return Ok(Self::Joints(PlannedMove {
-                targets: admit(body, call, t.targets)?,
+                steps: Steps::Joints(admit(body, call, t.targets)?),
                 extra: JsonObject::new(),
                 gripper: None,
             }));
@@ -170,7 +196,7 @@ impl Request {
             };
             let targets = admit(body, call, IndexMap::from_iter([(g.joint.clone(), target)]))?;
             return Ok(Self::Joints(PlannedMove {
-                targets,
+                steps: Steps::Joints(targets),
                 extra: JsonObject::from_iter([("gripper".into(), json!(name))]),
                 gripper: Some(name.to_owned()),
             }));
@@ -194,7 +220,13 @@ impl Request {
         match self {
             Self::Joints(t) => Ok(t),
             Self::Tip(group, t) => {
-                let (targets, report) = match body.solve_tip(&group, &t, obs) {
+                let planning_body = Arc::clone(body);
+                let start = obs.clone();
+                let worker = tokio::task::spawn_blocking(move || {
+                    (planning_body.straight_tip(&group, &t, &start), group, t)
+                });
+                let (path, group, t) = planned(worker.await).map_err(|(c, m)| call.deny(c, m))?;
+                let (segments, report) = match path {
                     Ok(plan) => plan,
                     Err(PlanError::Refuse(code, message)) => return Err(call.deny(code, message)),
                     Err(PlanError::Unreachable(report)) => {
@@ -202,13 +234,28 @@ impl Request {
                     }
                 };
                 Ok(PlannedMove {
-                    targets: admit(body, call, targets)?,
+                    steps: Steps::Tip {
+                        group,
+                        path: segments,
+                    },
                     extra: JsonObject::from_iter([("tip".into(), report)]),
                     gripper: None,
                 })
             }
         }
     }
+}
+
+fn planned<T>(
+    result: Result<T, tokio::task::JoinError>,
+) -> Result<T, (&'static str, &'static str)> {
+    result.map_err(|error| {
+        tracing::error!(%error,"Straight tip planning stopped");
+        (
+            "planning_failed",
+            "No motion sent. Straight path planning stopped; read state and retry.",
+        )
+    })
 }
 
 async fn unreachable_reply(
@@ -228,10 +275,13 @@ async fn unreachable_reply(
     .await;
     let (position, guidance) = retry_advice(search);
     report["nearest_reachable_position"] = position;
+    let failed = &report["failed_waypoint"];
+    let index = &failed["index"];
+    let total = &failed["total"];
     call.deny_with(
         "unreachable",
         &format!(
-            "No motion sent. {guidance} To turn the jaws, use move_joints on the arm's roll joint, if it has one."
+            "No motion sent. The straight path fails at waypoint {index} of {total}. {guidance} To turn the jaws, use move_joints on the arm's roll joint, if it has one."
         ),
         json!({"tip":report}),
     )
@@ -251,6 +301,20 @@ fn retry_advice(search: Result<Option<Value>, tokio::task::JoinError>) -> (Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_interrupted_planner_never_returns_a_partial_path() {
+        // docs/rcp.md:891-895. Only a complete plan can enter the move lane.
+        let worker = tokio::spawn(std::future::pending::<()>());
+        worker.abort();
+        assert_eq!(
+            planned(worker.await),
+            Err((
+                "planning_failed",
+                "No motion sent. Straight path planning stopped; read state and retry."
+            ))
+        );
+    }
 
     #[tokio::test]
     async fn interrupted_search_reports_no_position_and_asks_for_a_fresh_state() {

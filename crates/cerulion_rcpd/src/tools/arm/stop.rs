@@ -87,6 +87,7 @@ impl ToolHost {
     ) -> CallToolResult {
         let digest = args_digest(&json!({ "reason": reason }));
         let call = Call {
+            progress: None,
             host: self,
             grips: &self.grips,
             name: ESTOP_TOOL,
@@ -124,6 +125,7 @@ impl ToolHost {
         observed: u64,
     ) -> Result<u64, CallToolResult> {
         let call = Call {
+            progress: None,
             host: self,
             grips: &self.grips,
             name: ESTOP_TOOL,
@@ -173,6 +175,7 @@ impl ToolHost {
         cancel: Option<Cancel>,
     ) -> CallToolResult {
         let call = Call {
+            progress: None,
             host: self,
             grips: &self.grips,
             name: ESTOP_CLEAR_TOOL,
