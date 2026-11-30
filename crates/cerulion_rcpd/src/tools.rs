@@ -341,6 +341,7 @@ impl Opened {
 
 /// The tools, the receipt log, the e-stop latch and the journal.
 pub struct ToolHost {
+    pub(crate) grips: arm::GripSession,
     tools: Vec<ToolSpec>,
     journal: Journal,
     latch: Arc<AtomicBool>,
@@ -518,6 +519,7 @@ impl ToolHost {
             .map_or(0, |d| (d.as_millis() & 0xF_FFFF) as u64);
         Ok(Self {
             tools,
+            grips: arm::GripSession::default(),
             journal,
             latch,
             latch_file,
@@ -682,6 +684,7 @@ impl ToolHost {
     /// yet dispatched; a driver `estop` never reads them and always publishes.
     pub(crate) async fn call_mcp(
         self: &Arc<Self>,
+        grips: &arm::GripSession,
         name: String,
         args: Option<JsonObject>,
         client_cancelled: impl Fn() -> bool + Send + Sync + 'static,
@@ -690,6 +693,11 @@ impl ToolHost {
         let urgent_stop = name == ESTOP_TOOL && driver;
         let driver_clear = name == ESTOP_CLEAR_TOOL && driver;
         let arm_motion = self.arm_body().is_some_and(|b| arm::motion(b, &name));
+        if let Some(body) = self.arm_body().filter(|_| name == arm::STATE) {
+            return self
+                .arm_call(body, grips, &name, args.unwrap_or_default(), None)
+                .await;
+        }
         if !urgent_stop && !driver_clear && !arm_motion {
             return self.call(&name, args).await;
         }
@@ -699,6 +707,7 @@ impl ToolHost {
         let cancel_on_drop = arm::CancelOnDrop::new(client_cancelled);
         let cancel = cancel_on_drop.cancel();
         let host = self.clone();
+        let grips = grips.clone();
         let caller = crate::caller::remote();
         let worker = async move {
             let call = async {
@@ -710,6 +719,7 @@ impl ToolHost {
                 } else {
                     host.arm_call(
                         host.arm_body().expect("arm Body"),
+                        &grips,
                         &name,
                         args,
                         Some(cancel),
@@ -746,7 +756,7 @@ impl ToolHost {
             .arm_body()
             .filter(|b| name == arm::STATE || arm::motion(b, name))
         {
-            return self.arm_call(body, name, args, None).await;
+            return self.arm_call(body, &self.grips, name, args, None).await;
         }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);
@@ -1395,7 +1405,7 @@ mod tests {
         let hold_queued = journal_read(Arc::new(move || stops.queue_hold()));
         let fenced = body_of(
             &host
-                .call_mcp("move_joints".into(), args(), hold_queued)
+                .call_mcp(&host.grips, "move_joints".into(), args(), hold_queued)
                 .await,
         );
         assert_eq!(fenced["outcome"], "preempted");
@@ -1407,11 +1417,15 @@ mod tests {
         };
         let cancelled = body_of(
             &host
-                .call_mcp("move_joints".into(), args(), open_once())
+                .call_mcp(&host.grips, "move_joints".into(), args(), open_once())
                 .await,
         );
         assert_eq!(cancelled["error"]["code"], "cancelled");
-        let early = body_of(&host.call_mcp("move_joints".into(), args(), || true).await);
+        let early = body_of(
+            &host
+                .call_mcp(&host.grips, "move_joints".into(), args(), || true)
+                .await,
+        );
         assert_eq!(early["error"]["code"], "cancelled");
         assert!(!host.estopped(), "nothing moved, so no stop is owed");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1444,17 +1458,23 @@ mod tests {
             "code": "cancelled",
             "message": "the request was cancelled before its command was published",
         });
-        let hold = host.call_mcp("hold".into(), None, || true).await;
+        let hold = host
+            .call_mcp(&host.grips, "hold".into(), None, || true)
+            .await;
         let body: serde_json::Value =
             serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
         assert_eq!(body["error"], cancelled);
         host.latch.store(true, Ordering::SeqCst);
-        let clear = host.call_mcp(ESTOP_CLEAR_TOOL.into(), None, || true).await;
+        let clear = host
+            .call_mcp(&host.grips, ESTOP_CLEAR_TOOL.into(), None, || true)
+            .await;
         let body: serde_json::Value =
             serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");
         assert_eq!(body["error"], cancelled);
         assert!(host.estopped(), "a cancelled clear leaves the latch closed");
-        let estop = host.call_mcp(ESTOP_TOOL.into(), None, || true).await;
+        let estop = host
+            .call_mcp(&host.grips, ESTOP_TOOL.into(), None, || true)
+            .await;
         let body: serde_json::Value =
             serde_json::from_str(&estop.content[0].as_text().expect("text").text).expect("JSON");
         assert_eq!(body["estopped"], true);
@@ -1490,7 +1510,9 @@ mod tests {
             "code": "cancelled",
             "message": "the request was cancelled before its command was published",
         });
-        let hold = host.call_mcp("hold".into(), None, open_once()).await;
+        let hold = host
+            .call_mcp(&host.grips, "hold".into(), None, open_once())
+            .await;
         let body: serde_json::Value =
             serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
         assert_eq!(body["error"], cancelled);
@@ -1498,7 +1520,7 @@ mod tests {
         observe(&host, &mgr, &commands, true).await;
         host.latch.store(true, Ordering::SeqCst);
         let clear = host
-            .call_mcp(ESTOP_CLEAR_TOOL.into(), None, open_once())
+            .call_mcp(&host.grips, ESTOP_CLEAR_TOOL.into(), None, open_once())
             .await;
         let body: serde_json::Value =
             serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");

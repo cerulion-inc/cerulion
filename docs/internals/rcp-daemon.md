@@ -19,6 +19,13 @@ joint observation and check the chain speeds in that observation. Transport
 timestamps do not identify the source exposure. Decode off the MCP executor;
 never consult simulation truth.
 
+## Grip reports
+
+An active grip belongs to the grasping MCP session and caller. Report fresh
+measured closure relative to the settled reading, including the last sample
+before a release opens the jaw. A driver stop, daemon e-stop, session end,
+loss of obstruction or another published gripper action invalidates the baseline.
+
 ## Tests
 
 - In-process tests use isolated `init_for_test` shared memory and unique topics.

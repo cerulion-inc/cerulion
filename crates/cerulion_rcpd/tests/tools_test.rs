@@ -9,6 +9,8 @@
 
 #[path = "oracle/arm_vectors.rs"]
 mod arm_vectors;
+#[path = "grip/answers.rs"]
+mod grip_answers;
 #[path = "oracle/locate_vectors.rs"]
 mod locate_vectors;
 #[path = "oracle/look_vectors.rs"]

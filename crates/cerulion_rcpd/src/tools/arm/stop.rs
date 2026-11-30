@@ -91,6 +91,7 @@ impl ToolHost {
         let digest = args_digest(&json!({ "reason": reason }));
         let call = Call {
             host: self,
+            grips: &self.grips,
             name: ESTOP_TOOL,
             digest,
         };
@@ -127,6 +128,7 @@ impl ToolHost {
     ) -> Result<u64, CallToolResult> {
         let call = Call {
             host: self,
+            grips: &self.grips,
             name: ESTOP_TOOL,
             digest: args_digest(&json!({ "reason": SYNC_STOP_REASON })),
         };
@@ -215,6 +217,7 @@ impl ToolHost {
     ) -> CallToolResult {
         let call = Call {
             host: self,
+            grips: &self.grips,
             name: ESTOP_CLEAR_TOOL,
             digest,
         };

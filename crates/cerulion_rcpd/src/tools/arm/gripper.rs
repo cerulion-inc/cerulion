@@ -4,7 +4,6 @@ use super::*;
 use crate::body::Gripper;
 
 pub(super) const DEFAULT_SPEED_FRACTION: f64 = 0.1;
-const BLOCKED_FRACTION: f64 = 0.05;
 const SETTLE_NS: u64 = 100_000_000;
 const SETTLE_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -53,12 +52,7 @@ impl Settling {
             self.anchor = Some((stamp, position));
             return None;
         }
-        (stamp - t >= SETTLE_NS).then(|| {
-            (
-                (position - g.closed) * (g.open - g.closed).signum() > span * BLOCKED_FRACTION,
-                position,
-            )
-        })
+        (stamp - t >= SETTLE_NS).then(|| (g.holding_at(position), position))
     }
 }
 impl ToolHost {
@@ -68,7 +62,7 @@ impl ToolHost {
         seq: u64,
         generation: u64,
         fence: u64,
-    ) -> Option<(bool, f64)> {
+    ) -> Option<(bool, f64, u64)> {
         let mut settling = Settling::default();
         let until = tokio::time::Instant::now() + SETTLE_DEADLINE;
         loop {
@@ -83,9 +77,9 @@ impl ToolHost {
                 .ok()?
             {
                 if arrived.elapsed() < FRESH {
-                    if let Some(result) = settling.read(g, &obs, seq, generation) {
+                    if let Some((holding, position)) = settling.read(g, &obs, seq, generation) {
                         return (!self.estopped() && self.stops.hold_fence() == fence)
-                            .then_some(result);
+                            .then_some((holding, position, obs.seq));
                     }
                 }
             }
