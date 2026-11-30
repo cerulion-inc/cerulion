@@ -887,24 +887,24 @@ Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when 
 The solver tries other starting poses only if the observed-start search fails.
 It accepts a plan only within 0.005 m of the position, within 5 degrees of
 the requested or observed direction, and within 10 degrees of the observed
-jaw roll. A hand already within tolerance can stay put. An `unreachable`
-refusal sends no motion. Its `tip.planned` is a diagnostic for the original
-request. The solver prefers poses within the roll and direction bounds;
-if it cannot meet the requested direction, the diagnostic can miss it.
+jaw roll. Among fits it prefers smaller angular errors, then less joint travel.
+A hand already within tolerance can stay put. An `unreachable` refusal sends
+no motion. Its `tip.planned` favors poses within the roll and direction bounds;
+this diagnostic can miss the requested direction if the solver cannot meet it.
 
 The refusal also gives `tip.nearest_reachable_position`:
 a replacement `{x,y,z}` in the same frame, or `null` when no suggestion is available.
 If it suits the task and the path is clear, retry `move_tip` with that position
-and the same approach, leaving it omitted if it was omitted. For example, place an object a little closer to the
-base while keeping it upright. The retry checks the current observation again.
+and the same approach, leaving it omitted if it was omitted. For example, place an
+object closer to the base while keeping it upright. The retry checks the current observation again.
 
 The search samples a 1 cm grid: from the target up to 8 cm horizontally toward
-the root's z axis without crossing it, and up to 2 cm above or below the
+the root's z axis without crossing it, and up to 8 cm above or below the
 requested height. It tries the nearest grid points first by straight-line
 distance. Ties prefer the smallest height change, then the higher point.
-From the original observation, the first point that passes the same position,
-direction, jaw roll and joint limits is returned. If none passes, or the search stops early, the refusal says which.
-Other positions may still be reachable.
+It returns the first point that meets the position, direction, jaw roll and
+joint limits from the original observation. If none passes, or the search
+stops early, the refusal says which. Other positions may still be reachable.
 
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
 Small corrections leave room for newer joint readings. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.

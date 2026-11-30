@@ -468,6 +468,53 @@ mod tests {
     }
 
     #[test]
+    fn near_a_reversal_admission_uses_the_twist_from_the_observed_hand() {
+        // docs/rcp.md:888-890,912-915. The half turn from +z to -z
+        // keeps x fixed. Pitching that target by 2 degrees keeps its twist
+        // from the target zero, yet its twist from the observed hand is 180.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let target = Pose {
+            position: [0.; 3],
+            orientation: observed.toward(scale(Z, -1.)),
+        };
+        let search = Search {
+            tip: target,
+            chain: &[],
+            axes: &[],
+            start: &[],
+            observed,
+            target,
+        };
+        let at = |orientation| {
+            search
+                .rank(
+                    Pose {
+                        orientation,
+                        ..target
+                    },
+                    &[],
+                )
+                .fits()
+        };
+        let pitched = target.orientation.map(|v| rotate(v, Y, 2_f64.to_radians()));
+        assert!(!at(pitched));
+        for (angle, fits) in [
+            (9.99_f64, true),
+            (10.01, false),
+            (-9.99, true),
+            (-10.01, false),
+        ] {
+            assert_eq!(
+                at(target.orientation.map(|v| rotate(v, Z, angle.to_radians()))),
+                fits
+            );
+        }
+    }
+
+    #[test]
     fn a_newer_driver_sample_does_not_stall_a_small_tip_correction() {
         // docs/rcp.md:807-812, 877-878. Two unit levers give the shoulder twice
         // the tip speed contribution of the wrist. The driver sees 3 milliradians

@@ -4,19 +4,18 @@
 use super::{unit, xyz, BodyView, Observation, Point, TipGoal, Value};
 
 const STEP_M: f64 = 0.01;
-const INWARD_STEPS: i32 = 8;
-const HEIGHT_STEPS: i32 = 2;
+const REACH_STEPS: i32 = 8;
 
 fn nearby(target: Point) -> impl Iterator<Item = Point> {
     let Point { x, y, z } = target;
     let radius = x.hypot(y);
     let radial = unit([x, y, 0.]).unwrap_or([0.; 3]);
     let mut offsets = Vec::new();
-    for r in 0..=INWARD_STEPS {
+    for r in 0..=REACH_STEPS {
         if f64::from(r) * STEP_M > radius {
             break;
         }
-        for h in -HEIGHT_STEPS..=HEIGHT_STEPS {
+        for h in -REACH_STEPS..=REACH_STEPS {
             if (r, h) != (0, 0) {
                 offsets.push((r, h));
             }
