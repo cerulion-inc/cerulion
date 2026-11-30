@@ -17,10 +17,10 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - Follow [the depth, Jev and test rules](../../docs/internals/rcp-daemon.md).
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
 - Tip plan prefers observed orientation (roll for explicit approach), then smallest joint change. Try other seeds only if the observed start fails; report direction and roll changes.
-- Tip ramps charge a small travel allowance for newer observations against the same joint/tip speed limits.
-
+- Tip ramps budget newer samples, including still axes, within joint and tip speed limits.
+- Normalize finite nonzero explicit approach at input; plan and unreachable diagnostic report it in `tip.target.approach`.
+- Refused explicit tip goals may suggest nearby positions from the same observation. Use normal solver/admission off the MCP executor; only a new caller request can move the arm.
 - Card map keys are strings. A fixed joint's axis does not affect a tip pose.
-- Tip speed budgets include targets at their already observed positions.
 
 ## Testing
 

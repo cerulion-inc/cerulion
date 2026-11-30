@@ -36,3 +36,6 @@ With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignor
 - Lift and sideways vectors bound direction changes to 0.1 degree.
 - Small moves bound wrist travel to 0.15 rad per waypoint (0.25 rad near the
   wrist flex limit) and tip roll to 0.5 degree.
+- For the straight-down plate, bound the suggested offset by a known gripper
+  site 4 cm inward and 2 cm lower. The retry must meet ordinary position and
+  approach tolerances.
