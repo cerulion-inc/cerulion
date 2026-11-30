@@ -59,7 +59,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":{"gripper":names,"speed":speed}});
         for (name,action) in [
             (GRASP,"Close to the declared closed position. On completion, holding=true means the settled joint stopped more than 5% of its stroke short of closed; it suggests contact, not the identity of an object. holding=false means no such obstruction; null means unconfirmed. gripper_position is the measured joint position."),
-            (RELEASE,"Open to the declared open position to let go. Check outcome and inspect state for the measured opening."),
+            (RELEASE,"Open to the declared open position to let go. Before moving straight up, check that neither open jaw is under a rim or overhang."),
         ] {
             tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed is in the joint's units ({units}); the default is 10% of its URDF speed maximum."),schema.clone(),SafetyClass::Reversible));
         }
