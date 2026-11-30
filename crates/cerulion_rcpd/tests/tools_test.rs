@@ -773,7 +773,7 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
         );
         assert_eq!(rig.stages(name), ["intent"]);
         rig.driver.outcome(&frame, "completed", None, false, 0);
-        if name == "grasp" {
+        {
             let mut feedback = rig
                 .manager
                 .create_publisher_simple(
@@ -781,7 +781,7 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
                     MaxSliceLen::const_new(4096),
                 )
                 .unwrap();
-            let mut seq = 12;
+            let mut seq = if name == "release" { 12 } else { 50 };
             let mut cadence = tokio::time::interval(Duration::from_millis(20));
             while !result.is_finished() && seq < 70 {
                 cadence.tick().await;
@@ -800,6 +800,10 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
         if name == "grasp" {
             assert_eq!(reply["holding"], true);
             assert_eq!(reply["gripper_position"], 0.2);
+        } else {
+            // docs/rcp.md:946-948. A measured partial opening proves neither a hold nor a release.
+            assert_eq!(reply["gripper_position"], 0.2);
+            assert_eq!(reply.get("holding"), Some(&Value::Null));
         }
         assert_eq!(rig.stages(name), ["intent", "ok"]);
     }

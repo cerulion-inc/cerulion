@@ -101,7 +101,7 @@ impl Hands {
 }
 
 #[tokio::test]
-async fn every_carry_answer_reports_each_grip_and_release_uses_its_pre_open_reading() {
+async fn every_carry_answer_reports_each_grip_and_release_reports_the_open_jaw() {
     // docs/rcp.md:936-956. Positive change means closure for both directions.
     let mut h = Hands::new().await;
     let tools = h.rig.client.list_all_tools().await.unwrap();
@@ -181,11 +181,15 @@ async fn every_carry_answer_reports_each_grip_and_release_uses_its_pre_open_read
     h.sliding = 0.03515625;
     h.rotary = 1.;
     let remaining = h.observe(0, false).await;
-    let (steady, released) = (&remaining["grip"]["forearm"], &expected["gripper"]);
+    let steady = &remaining["grip"]["forearm"];
+    let released = json!({"position":0.03515625,"settled_position":0.01953125,
+        "change_fraction":-0.5,"holding":false,"slipping":false});
     assert_eq!(steady["slipping"], false);
     h.rig.driver.outcome(&frame, "completed", None, false, 0);
     let (error, reply) = opening.await.unwrap();
     assert!(!error);
+    assert_eq!(reply["holding"], false);
+    assert_eq!(reply["gripper_position"], 0.03515625);
     assert_eq!(reply["grip"], json!({"forearm":steady,"gripper":released}));
     assert!(h.observe(0, false).await["grip"].get("gripper").is_none());
 }
@@ -273,6 +277,8 @@ async fn a_second_session_cannot_read_the_first_grasp_and_its_release_ends_that_
     let (error, opened) = release.await.unwrap();
     assert!(!error && opened["outcome"] == "completed");
     assert!(opened.get("grip").is_none());
+    assert_eq!(opened.get("holding"), Some(&Value::Null));
+    assert_eq!(opened.get("gripper_position"), Some(&Value::Null));
     assert!(h.observe(0, false).await.get("grip").is_none());
     client.cancel().await.unwrap();
     session.await.unwrap().unwrap();
