@@ -2434,6 +2434,96 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_publisher(
     })
 }
 
+/// Flood suppression for a matched-subscriptions read that could not count a
+/// publisher's connections. `rclcpp` wait loops hammer that entry point.
+static MATCHED_COUNT_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+
+/// The count `rmw_publisher_count_matched_subscriptions` reports from a read of
+/// the publisher's connected count: the count, or zero after a flood-latched
+/// warning when the read failed. A publisher with iceoryx2's default `Warn`
+/// degradation never fails the read (iceoryx2 logs the subscriber it could not
+/// connect to and leaves it out of the count); the `Err` arm is reached only by
+/// a publisher built with `DegradeAndFail`. A caller that sees zero waits on, as
+/// for no subscription.
+fn matched_count_or_zero(topic: &str, counted: Result<usize, TransportError>) -> usize {
+    match counted {
+        Ok(count) => {
+            let recovered = lock_regime_latch(&MATCHED_COUNT_FAILURES).on_success();
+            if let Some(suppressed_count) = recovered {
+                tracing::info!(
+                    topic = %topic,
+                    suppressed_count,
+                    "rmw publisher count: subscriptions are counted again after failures"
+                );
+            }
+            count
+        }
+        Err(error) => {
+            let decision = lock_regime_latch(&MATCHED_COUNT_FAILURES).on_failure();
+            match decision {
+                RegimeDecision::Loud => tracing::warn!(
+                    topic = %topic,
+                    error = %error,
+                    "rmw publisher count: a subscription could not be connected to this \
+                     publisher, so it is not counted. Repeats log at debug"
+                ),
+                RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                    topic = %topic,
+                    error = %error,
+                    total_failures = total,
+                    suppressed,
+                    "rmw publisher count: subscriptions still could not be connected"
+                ),
+                RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                    topic = %topic,
+                    error = %error,
+                    suppressed,
+                    "rmw publisher count: a subscription could not be connected \
+                     (suppressed repeat)"
+                ),
+            }
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod matched_count_tests {
+    //! The policy of a matched-subscriptions read. A failed connection update
+    //! cannot be induced through the public API (it needs a `DegradeAndFail`
+    //! publisher), so the outcome of the read is passed in.
+
+    use super::*;
+
+    #[test]
+    fn a_count_passes_through_and_a_failed_read_counts_as_none_until_a_read_recovers() {
+        let failed = || {
+            Err(TransportError::Publish {
+                topic: "t/failed".to_string(),
+                reason: "not every connection to a subscriber could be established".to_string(),
+            })
+        };
+        for count in [0, 1, 7] {
+            assert_eq!(matched_count_or_zero("t/count", Ok(count)), count);
+        }
+        assert_eq!(
+            lock_regime_latch(&MATCHED_COUNT_FAILURES).total_failures(),
+            0
+        );
+
+        assert_eq!(matched_count_or_zero("t/failed", failed()), 0);
+        assert_eq!(matched_count_or_zero("t/failed", failed()), 0);
+        assert_eq!(
+            lock_regime_latch(&MATCHED_COUNT_FAILURES).total_failures(),
+            2
+        );
+        assert!(lock_regime_latch(&MATCHED_COUNT_FAILURES).is_failing());
+
+        assert_eq!(matched_count_or_zero("t/failed", Ok(3)), 3);
+        assert!(!lock_regime_latch(&MATCHED_COUNT_FAILURES).is_failing());
+    }
+}
+
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
@@ -2441,10 +2531,9 @@ pub unsafe extern "C" fn rmw_publisher_count_matched_subscriptions(
     publisher: *const ffi::rmw_publisher_t,
     subscription_count: *mut usize,
 ) -> rmw_ret_t {
-    // ffi_guard: the count probe descends into iceoryx2's service
-    // builder (panic-capable on corrupt SHM); rclcpp wait-for-matched
-    // loops hammer this entry point, and a panic crossing the C ABI
-    // aborts the host process.
+    // ffi_guard: the read runs iceoryx2's connection update (panic-capable on
+    // corrupt SHM); rclcpp wait-for-matched loops hammer this entry point, and a
+    // panic crossing the C ABI aborts the host process.
     ffi::ffi_guard(ffi::RMW_RET_ERROR, || unsafe {
         if publisher.is_null() || subscription_count.is_null() {
             return RMW_RET_INVALID_ARGUMENT;
@@ -2453,22 +2542,32 @@ pub unsafe extern "C" fn rmw_publisher_count_matched_subscriptions(
             return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
         }
         let data = &*((*publisher).data as *const PublisherData);
-        // Transport-level (iceoryx2 dynamic config): counts subscribers in
-        // ALL processes. The local registry only sees this process — which
-        // breaks cross-process readiness checks (rclcpp wait-for-matched,
-        // rcl_action availability).
+        // The publisher's own connected count, from every process on the host:
+        // the subscriptions a publish from it reaches. The topic-wide count turns
+        // nonzero a moment before this publisher can send to a new subscription,
+        // so a loop that waits for it and publishes once (`get_subscription_count()`
+        // in rclcpp/rclpy, `ros2 topic pub --once`) could
+        // reach nobody. The read runs the connection update a publish runs, under
+        // the lock a publish holds.
         let (ret, count) = crate::replay::graph(
             GraphQuery::PublisherMatchedSubscriptions,
             &data.topic,
             || {
-                let n = match runtime::runtime() {
-                    Ok(rt) => rt.transport.topic_subscriber_count(&data.topic),
-                    Err(_) => 0,
+                // A poisoned lock means wedged: never re-enter torn iceoryx2 state.
+                let Some(inner) = runtime::lock_unpoisoned(&data.inner) else {
+                    tracing::error!("entity wedged by an earlier panic; failing call");
+                    return (RMW_RET_ERROR, 0);
                 };
-                (RMW_RET_OK, n as u64)
+                let counted = inner.publisher.connected_subscribers();
+                (
+                    RMW_RET_OK,
+                    matched_count_or_zero(&data.topic, counted) as u64,
+                )
             },
         );
-        *subscription_count = count as usize;
+        if ret == RMW_RET_OK {
+            *subscription_count = count as usize;
+        }
         ret
     })
 }
