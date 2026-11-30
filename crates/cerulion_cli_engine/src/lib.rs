@@ -33,6 +33,11 @@ pub mod account_robots;
 // like `replay_cmd`.
 #[cfg(unix)]
 pub mod bag_cmd;
+// Which current schema hash a recording made with the earlier hash recipe maps
+// to: the table `bag play` and `bag play --resim` apply on read. Reads bags via
+// `cerulion_bag`, so `cfg(unix)` like `bag_cmd`.
+#[cfg(unix)]
+pub mod bag_hash_remap;
 // `cerulion bag migrate` — rewrite a bag whose embedded `graph.yaml`
 // carries keys the graph format no longer defines (an older bag embeds the
 // ON-DISK graph file, which could still carry a legacy `policy:` block, and
