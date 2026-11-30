@@ -235,3 +235,23 @@ passes:
   `cerulion-rcpd --verify-receipts`, and replays the recording with
   `cerulion bag play <bag> --resim all --verify --report`, confirming that all
   three driver output topics were compared and matched byte for byte.
+
+
+## Run repeated pickup trials
+
+Use the same workspace setup as the end-to-end check. Choose the scripted
+`oracle` client, or use an installed and authenticated `claude` or `codex`
+client. For example:
+
+```bash
+python3 -I tools/llm_trial.py --agent oracle --trials 3 --out .cerulion/rcp/trials
+```
+
+Each run writes a result, transcript and check logs in its numbered trial
+directory. The launcher uses the resolved daemon and your simulator settings.
+For an external client, omit `--model` to use that client's default.
+Replay verification requires a finalized recording unless you pass
+`--skip-resim`. A trial with no robot tool calls is `invalid`: the summary
+counts it separately and excludes it from the pass rate and Wilson interval.
+If every trial is invalid, both statistics are null. The command exits zero
+only when every requested trial passes.
