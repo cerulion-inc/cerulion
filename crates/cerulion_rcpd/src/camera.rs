@@ -75,7 +75,15 @@ pub fn frame_to_mcp_content(frame: &Frame) -> Vec<ContentBlock> {
 #[derive(Debug, Default)]
 struct Slot {
     topic: String,
-    newest: Option<(Frame, bool)>,
+    newest: Option<CapturedFrame>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedFrame {
+    pub(crate) frame: Frame,
+    pub(crate) remotely_visible: bool,
+    pub(crate) source_stamp_ns: Option<u64>,
+    pub(crate) arrived: Instant,
 }
 
 type SharedStore = Arc<Mutex<BTreeMap<String, Slot>>>;
@@ -110,15 +118,15 @@ impl CameraFeed {
 
     /// Return the newest validated frame for `name`.
     pub fn lookup(&self, name: &str) -> Result<Frame, CameraLookupError> {
-        self.lookup_with_visibility(name, Band::Colour)
-            .map(|(frame, _)| frame)
+        self.capture(name, Band::Colour)
+            .map(|capture| capture.frame)
     }
 
-    pub(crate) fn lookup_with_visibility(
+    pub(crate) fn capture(
         &self,
         name: &str,
         band: Band,
-    ) -> Result<(Frame, bool), CameraLookupError> {
+    ) -> Result<CapturedFrame, CameraLookupError> {
         let store = self
             .store(band)
             .lock()
@@ -383,7 +391,7 @@ fn run_camera(
                 sub.try_receive_one(|msg| {
                     busy = true;
                     match parse_message(&p.input, &msg) {
-                        Ok(frame) => {
+                        Ok((frame, source_stamp_ns)) => {
                             if let Some(suppressed) = failures.on_success() {
                                 tracing::info!(camera = cam, topic, suppressed, "camera recovered");
                             }
@@ -398,7 +406,12 @@ fn run_camera(
                                         &publishers,
                                     )
                                 });
-                            newest = Some((frame, visible));
+                            newest = Some(CapturedFrame {
+                                frame,
+                                remotely_visible: visible,
+                                source_stamp_ns,
+                                arrived: Instant::now(),
+                            });
                         }
                         Err(reason) => log_failure(failures, cam, topic, reason),
                     }
@@ -444,7 +457,10 @@ impl Input {
     }
 }
 
-fn parse_message(input: &Input, msg: &ReceivedMessage<'_>) -> Result<Frame, &'static str> {
+fn parse_message(
+    input: &Input,
+    msg: &ReceivedMessage<'_>,
+) -> Result<(Frame, Option<u64>), &'static str> {
     let (hdr, payload) = (msg.header(), msg.payload());
     let min = CompressedImage::WIRE_FIXED_SIZE + 8 * CompressedImage::VARIABLE_FIELD_COUNT;
     if hdr.schema_hash != CompressedImage::SCHEMA_HASH || payload.len() < min {
@@ -455,17 +471,21 @@ fn parse_message(input: &Input, msg: &ReceivedMessage<'_>) -> Result<Frame, &'st
         let data = r.data();
         let format = r.format().map_err(|_| "invalid format field")?;
         let (mime_type, width, height) = input.validate(format, data)?;
-        Ok(Frame {
-            camera: input.name.clone(),
-            seq: u64::from(hdr.sequence),
-            observed_at_ns: observed_at_ns(r.header_bytes(), hdr.timestamp_ns),
-            mime_type,
-            width,
-            height,
-            sha256: cerud::hash::sha256_hex(data),
-            depth: input.band == Band::Colour && input.dimensions.is_some(),
-            bytes: Arc::from(data),
-        })
+        let source_stamp_ns = source_stamp_ns(r.header_bytes());
+        Ok((
+            Frame {
+                camera: input.name.clone(),
+                seq: u64::from(hdr.sequence),
+                observed_at_ns: source_stamp_ns.unwrap_or(hdr.timestamp_ns),
+                mime_type,
+                width,
+                height,
+                sha256: cerud::hash::sha256_hex(data),
+                depth: input.band == Band::Colour && input.dimensions.is_some(),
+                bytes: Arc::from(data),
+            },
+            source_stamp_ns,
+        ))
     }))
     .unwrap_or(Err("the reader refused the payload"))
 }
@@ -551,16 +571,16 @@ fn validate_frame(format: &str, bytes: &[u8]) -> Result<(&'static str, u32, u32)
         .ok_or("format mismatch")
 }
 
-fn observed_at_ns(header_bytes: &[u8], wire_ns: u64) -> u64 {
+fn source_stamp_ns(header_bytes: &[u8]) -> Option<u64> {
     if header_bytes.len() < Header::WIRE_FIXED_SIZE {
-        return wire_ns;
+        return None;
     }
     let s = Header::build_reader(header_bytes).stamp;
     match u64::try_from(s.sec) {
         Ok(sec) if u64::from(s.nanosec) < NANOS_PER_SECOND && (sec > 0 || s.nanosec > 0) => {
-            sec * NANOS_PER_SECOND + u64::from(s.nanosec)
+            Some(sec * NANOS_PER_SECOND + u64::from(s.nanosec))
         }
-        _ => wire_ns,
+        _ => None,
     }
 }
 
@@ -810,17 +830,17 @@ mod tests {
     }
 
     #[test]
-    fn the_capture_time_is_the_header_stamp_or_the_wire_time() {
+    fn only_a_valid_nonzero_header_stamp_identifies_the_source_capture_time() {
         let mk = |sec: i32, ns: u32| [sec.to_le_bytes(), ns.to_le_bytes()].concat();
-        assert_eq!(observed_at_ns(&mk(12, 345), 99), 12_000_000_345);
-        assert_eq!(observed_at_ns(&mk(0, 1), 99), 1);
+        assert_eq!(source_stamp_ns(&mk(12, 345)), Some(12_000_000_345));
+        assert_eq!(source_stamp_ns(&mk(0, 1)), Some(1));
         for raw in [
             &[][..],
             &mk(0, 0),
             &mk(-1, 0),
             &mk(1, NANOS_PER_SECOND as u32),
         ] {
-            assert_eq!(observed_at_ns(raw, 99), 99);
+            assert_eq!(source_stamp_ns(raw), None);
         }
     }
 }

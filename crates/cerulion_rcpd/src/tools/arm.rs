@@ -474,9 +474,12 @@ impl ToolHost {
             targets,
             extra,
             gripper,
-        } = request.resolve(body, call, &observation).await?;
+        } = request
+            .resolve(body, call, &observation, cancel.as_ref())
+            .await?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
+        let addressed = grip::addressed_grippers(body, &targets);
         let scope = call.scope()?;
         let id = self.next_call_id();
         let frame = command_frame(
@@ -524,11 +527,13 @@ impl ToolHost {
             )
         };
         let published = dispatch.published().await;
-        // Only a published gripper command ends the previous grasp.
-        let settled = gripper
-            .as_deref()
-            .filter(|_| published)
-            .and_then(|name| call.grips.end(name, generation, engages));
+        let release = gripper.as_deref().filter(|_| call.name == RELEASE);
+        let settled = if published {
+            call.grips
+                .end_addressed(&addressed, release, generation, engages)
+        } else {
+            None
+        };
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
             entry.stage = Stage::Dispatched;
         }
@@ -604,17 +609,15 @@ impl ToolHost {
             }
         }
         if call.name != GRASP {
-            let released = gripper
-                .as_deref()
-                .filter(|_| call.name == RELEASE)
-                .map(|name| grip::Released {
-                    name,
-                    jaw: body.gripper(name).0,
-                    settled,
-                    before: observation.seq,
-                    generation,
-                    completed: receipted && completed.is_some_and(|(_, g)| g == generation),
-                });
+            let released = release.map(|name| grip::Released {
+                name,
+                jaw: body.gripper(name).0,
+                settled,
+                before: observation.seq,
+                generation,
+                completed: receipted
+                    && completed.is_some_and(|(seq, g)| g == generation && seq > observation.seq),
+            });
             call.add_grip_after(&mut fields, outcome_seq, engages, released)
                 .await;
         }

@@ -14,15 +14,18 @@ Register depth only for a calibrated card camera on a link of the Body's unique
 URDF tree. Pixel indices address centres.
 
 `locate` is a receipted read. Check the captured and current depth scope. For
-an actuated chain, require fresh visible joint readings and check the measured
-chain speeds. Decode off the MCP executor; never consult simulation truth.
+an actuated chain, match the image header's source stamp to a fresh, visible
+joint observation and check the chain speeds in that observation. Transport
+timestamps do not identify the source exposure. Decode off the MCP executor;
+never consult simulation truth.
 
 ## Grip reports
 
 An active grip belongs to the grasping MCP session and caller. Report fresh
-measured closure relative to the settled reading, including the last sample
-before a release opens the jaw. A driver stop, daemon e-stop, session end,
-loss of obstruction or another published gripper action invalidates the baseline.
+measured closure relative to the settled reading. A release uses feedback at
+or after its completion sequence, newer than the preceding observation. A
+driver stop, daemon e-stop, session end, loss of obstruction or another
+published target for the jaw invalidates the baseline.
 
 ## Tests
 

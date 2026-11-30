@@ -9,6 +9,8 @@ use native_ros2_messages::sensor_msgs::CompressedImage;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+const CAPTURE_NS: u64 = 2_000_000_007;
+
 fn png(samples: &[u16]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, 7, 7);
@@ -28,11 +30,15 @@ fn png(samples: &[u16]) -> Vec<u8> {
 }
 
 fn send(p: &mut CerulionPublisher, fmt: &str, data: &[u8]) -> u64 {
+    send_at(p, fmt, data, CAPTURE_NS)
+}
+
+fn send_at(p: &mut CerulionPublisher, fmt: &str, data: &[u8], stamp_ns: u64) -> u64 {
     let seq = u64::from(p.sequence());
     let mut msg = p.loan_proxy::<CompressedImage>().unwrap();
     msg.with_header(|h| {
-        h.stamp.sec = 2;
-        h.stamp.nanosec = 7;
+        h.stamp.sec = (stamp_ns / 1_000_000_000).try_into().unwrap();
+        h.stamp.nanosec = (stamp_ns % 1_000_000_000).try_into().unwrap();
         h.set_frame_id("")
     })
     .unwrap();
@@ -151,32 +157,79 @@ async fn locate_reads_a_registered_pixel_even_while_stopped_without_publishing()
         "local_only"
     );
 
-    let seq = send(&mut wrist, fmt, &png(&[1000; 49]));
+    let uniform = png(&[1000; 49]);
+    send(&mut wrist, fmt, &uniform);
     assert_eq!(
         call(&rig.client, "locate", wrist_pixel.clone()).await.1["error"]["code"],
         "source_stale"
     );
-    let observe = |p: &mut CerulionPublisher, seq, vel, joints: bool| {
+    let observe = |p: &mut CerulionPublisher, seq, stamp, pos, vel, joints: bool| {
         let mut readings = json!({"gripper":{"position":0.01,"velocity":1.0,"effort":0}});
         if joints {
-            readings["shoulder"] =
-                json!({"position":std::f64::consts::FRAC_PI_2,"velocity":vel,"effort":0});
+            readings["shoulder"] = json!({"position":pos,"velocity":vel,"effort":0});
         }
         publish_json(
             p,
-            &json!({"joints":readings,"seq":seq,"observed_at_ns":11,"motion":"moving","operation":null,"stop":{"latched":true,"generation":0}}),
+            &json!({"joints":readings,"seq":seq,"observed_at_ns":stamp,"motion":"moving","operation":null,"stop":{"latched":true,"generation":0}}),
         );
     };
-    observe(&mut rig.driver.observations, 1, 0.02, true);
+    observe(&mut rig.driver.observations, 1, CAPTURE_NS, 0.0, 0.02, true);
     until(&rig, &wrist_pixel, "camera_moving").await;
-    observe(&mut rig.driver.observations, 2, 0.0, false);
-    until(&rig, &wrist_pixel, "source_stale").await;
-    observe(&mut rig.driver.observations, 3, -0.0199, true);
+    let right_angle = std::f64::consts::FRAC_PI_2;
+    let fresh_ns = CAPTURE_NS + 200_000_000;
+    observe(
+        &mut rig.driver.observations,
+        2,
+        fresh_ns,
+        right_angle,
+        0.0,
+        true,
+    );
+    tokio::time::timeout(WAIT, async {
+        while call(&rig.client, "state", json!({})).await.1["seq"] != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // A newer settled wrist must not be used to project the old exposure.
+    assert_eq!(
+        call(&rig.client, "locate", wrist_pixel.clone()).await.1["error"]["code"],
+        "camera_moving"
+    );
+    let seq = send_at(&mut wrist, fmt, &uniform, fresh_ns);
     let point = until(&rig, &wrist_pixel, "ok").await;
     assert_eq!(point["seq"], seq);
     for (k, n) in [("x", -2.0), ("y", 1.0), ("z", 4.0)] {
         assert!((point["point"][k].as_f64().unwrap() - n).abs() < 1e-12);
     }
+    send_at(&mut wrist, fmt, &uniform, 0);
+    until(&rig, &wrist_pixel, "source_stale").await;
+    send_at(&mut wrist, fmt, &uniform, fresh_ns);
+    until(&rig, &wrist_pixel, "ok").await;
+    send_at(&mut wrist, fmt, &uniform, fresh_ns + 1);
+    until(&rig, &wrist_pixel, "source_stale").await;
+    // Refresh a same-clock frame for privacy and arrival-age checks.
+    let last_ns = fresh_ns + 200_000_000;
+    observe(
+        &mut rig.driver.observations,
+        3,
+        last_ns,
+        right_angle,
+        -0.0199,
+        false,
+    );
+    send_at(&mut wrist, fmt, &uniform, last_ns);
+    until(&rig, &wrist_pixel, "source_stale").await;
+    observe(
+        &mut rig.driver.observations,
+        4,
+        last_ns,
+        right_angle,
+        -0.0199,
+        true,
+    );
+    until(&rig, &wrist_pixel, "ok").await;
     let private = rig
         .manager
         .exclude_remote_topic(&rig.driver.observation_topic)
@@ -186,7 +239,7 @@ async fn locate_reads_a_registered_pixel_even_while_stopped_without_publishing()
         "local_only"
     );
     drop(private);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.host.journal().age_driver_observation_for_test();
     assert_eq!(
         call(&rig.client, "locate", wrist_pixel).await.1["error"]["code"],
         "source_stale"

@@ -190,6 +190,7 @@ impl Request {
         body: &Arc<BodyView>,
         call: &Call<'_>,
         obs: &Observation,
+        cancel: Option<&Cancel>,
     ) -> Result<PlannedMove, CallToolResult> {
         match self {
             Self::Joints(t) => Ok(t),
@@ -198,7 +199,9 @@ impl Request {
                     Ok(plan) => plan,
                     Err(PlanError::Refuse(code, message)) => return Err(call.deny(code, message)),
                     Err(PlanError::Unreachable(report)) => {
-                        return Err(unreachable_reply(body, call, group, t, obs, report).await);
+                        return Err(
+                            unreachable_reply(body, call, group, t, obs, report, cancel).await
+                        );
                     }
                 };
                 Ok(PlannedMove {
@@ -218,14 +221,24 @@ async fn unreachable_reply(
     goal: TipGoal,
     obs: &Observation,
     mut report: Value,
+    cancel: Option<&Cancel>,
 ) -> CallToolResult {
+    if let Err(reply) = call.check_cancel(cancel) {
+        return reply;
+    }
     let body = Arc::clone(body);
     let observation = obs.clone();
+    let cancelled = cancel.cloned();
     // Keep the bounded search off the executor that handles stop and hold.
     let search = tokio::task::spawn_blocking(move || {
-        body.nearest_reachable_position(&group, goal, &observation)
+        body.nearest_reachable_position(&group, goal, &observation, || {
+            cancelled.as_ref().is_some_and(Cancel::is_cancelled)
+        })
     })
     .await;
+    if let Err(reply) = call.check_cancel(cancel) {
+        return reply;
+    }
     let (position, guidance) = retry_advice(search);
     report["nearest_reachable_position"] = position;
     call.deny_with(

@@ -777,7 +777,7 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
 
 #[tokio::test]
 async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
-    // docs/rcp.md:887-902. A 0.5 m stroke with 2 m/s maximum defaults to 0.2 m/s.
+    // docs/rcp.md:927-932,954-956. A 0.5 m stroke with 2 m/s maximum defaults to 0.2 m/s.
     let card = arm_vectors::CARD
         .replace("[elbow, shoulder]", "[elbow, gripper]")
         .replace("gripper: [gripper]", "jaw: [shoulder]")
@@ -785,9 +785,26 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
     let urdf =
         arm_vectors::URDF.replace("shoulder\" type=\"revolute", "shoulder\" type=\"prismatic");
     let mut rig = arm_vectors::Rig::start(&card, &urdf, true, false).await;
-    rig.observe(0, false).await;
+    let mut feedback = rig
+        .manager
+        .create_publisher_simple(&rig.driver.observation_topic, MaxSliceLen::const_new(4096))
+        .unwrap();
     let tools = rig.client.list_all_tools().await.unwrap();
     for (name, target) in [("release", 0.6), ("grasp", 0.1)] {
+        let before = if name == "release" { 20_u64 } else { 150 };
+        publish_json(
+            &mut feedback,
+            &json!({"seq":before,"observed_at_ns":before*50_000_000,
+            "joints":{"shoulder":{"position":0.25,"velocity":0,"effort":0}},
+            "motion":"idle","operation":null,"stop":{"latched":false,"generation":0}}),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while arm_vectors::call(&rig.client, "state", json!({})).await.1["seq"] != before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         assert!(tool.description.as_ref().unwrap().contains("jaw: m/s"));
         let peer = rig.client.peer().clone();
@@ -799,18 +816,14 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
             json!({"shoulder":{"position":target,"speed":0.2}})
         );
         assert_eq!(rig.stages(name), ["intent"]);
-        rig.driver.outcome(&frame, "completed", None, false, 0);
+        let mut seq = before + 1;
+        rig.driver.answer(
+            &json!({"call_id":frame["call_id"],"outcome":"completed","observation_seq":seq,
+            "stop":{"latched":false,"generation":0,"motion":"stopped"}}),
+        );
         {
-            let mut feedback = rig
-                .manager
-                .create_publisher_simple(
-                    &rig.driver.observation_topic,
-                    MaxSliceLen::const_new(4096),
-                )
-                .unwrap();
-            let mut seq = if name == "release" { 12 } else { 50 };
             let mut cadence = tokio::time::interval(Duration::from_millis(20));
-            while !result.is_finished() && seq < 70 {
+            while !result.is_finished() && seq < before + 110 {
                 cadence.tick().await;
                 publish_json(
                     &mut feedback,
@@ -828,7 +841,7 @@ async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
             assert_eq!(reply["holding"], true);
             assert_eq!(reply["gripper_position"], 0.2);
         } else {
-            // docs/rcp.md:946-948. A measured partial opening proves neither a hold nor a release.
+            // docs/rcp.md:954-956. A measured partial opening proves neither a hold nor a release.
             assert_eq!(reply["gripper_position"], 0.2);
             assert_eq!(reply.get("holding"), Some(&Value::Null));
         }
