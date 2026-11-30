@@ -35,6 +35,15 @@ pub(super) struct Actuation {
 }
 
 impl Joint {
+    pub(super) fn contains_position(&self, value: f64) -> bool {
+        value.is_finite()
+            && (self.kind == Kind::Continuous
+                || self
+                    .lower
+                    .zip(self.upper)
+                    .is_some_and(|(lo, hi)| (lo..=hi).contains(&value)))
+    }
+
     pub(super) fn actuation(&self) -> Option<Actuation> {
         self.effort?;
         Some(Actuation {
@@ -82,7 +91,8 @@ impl Joint {
 pub(super) fn parse(
     path: &Path,
     bytes: &[u8],
-) -> Result<(Vec<Joint>, BTreeSet<String>), RcpdError> {
+    card: &super::RobotCard,
+) -> Result<(Vec<Joint>, BTreeSet<String>, super::kinematics::Geometry), RcpdError> {
     let xml = std::str::from_utf8(bytes).map_err(|err| super::body_error(path, err.to_string()))?;
     if exceeds_depth(xml) {
         return Err(super::body_error(path, "XML nesting exceeds 128 elements"));
@@ -163,7 +173,11 @@ pub(super) fn parse(
             effort: effort.filter(|n| *n > 0.0),
         });
     }
-    Ok((joints, fixed))
+    Ok((
+        joints,
+        fixed,
+        super::kinematics::Geometry::load(root, card).map_err(|e| super::body_error(path, e))?,
+    ))
 }
 
 /// Bound nesting before roxmltree recurses. This counts tags and leaves
@@ -215,6 +229,6 @@ fn exceeds_depth(mut xml: &str) -> bool {
     false
 }
 
-fn tag(node: Node<'_, '_>, name: &str) -> bool {
+pub(super) fn tag(node: Node<'_, '_>, name: &str) -> bool {
     node.has_tag_name(name) && node.tag_name().namespace().is_none()
 }

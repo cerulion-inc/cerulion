@@ -3,6 +3,9 @@
   "identity": {"make": "Example", "model": "Arm", "serial": "unknown", "hardware_revision": "unknown", "firmware": "unknown"},
   "embodiment": "arm",
   "signature": "absent",
+  "frame": "base",
+  "tips": [],
+  "grippers": [],
   "confirmation": {"status": "unconfirmed", "fingerprint": "5dec745b7c65b755fba466bd2d33b199abfccaab803770beafd18b5cc9a8ad46"},
   "joints": [
     {"name": "shoulder", "group": "arm", "kind": "revolute", "position": {"lower": -1.25, "upper": 1.5, "unit": "rad"}, "speed": {"max": 2.0, "unit": "rad/s"}, "effort": {"max": 3.0, "unit": "N*m"}},

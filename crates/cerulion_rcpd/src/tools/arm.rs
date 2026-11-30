@@ -27,26 +27,26 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
     let targets = json!({"type":"object","additionalProperties":false,"required":["targets"],
         "properties":{"targets":{"type":"object","minProperties":1,"additionalProperties":false,
             "properties":body.target_schema()}}});
+    let mut state = if driver {
+        "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy."
+    } else {
+        "Read the newest driver observation."
+    }
+    .to_owned();
+    if body.tip_names().len() != 0 {
+        state.push_str(" Each measured tip has a position (x, y, z metres) and an approach direction in the root frame named by describe_robot.");
+    }
     [
-        (
-            STATE,
-            if driver {
-                "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy."
-            } else {
-                "Read the newest driver observation."
-            },
-            empty.clone(),
-            SafetyClass::Read,
-        ),
+        (STATE, state, empty.clone(), SafetyClass::Read),
         (
             MOVE,
-            "Move one or more joints within their position and speed limits.",
+            "Move one or more joints within their position and speed limits.".to_owned(),
             targets,
             SafetyClass::Reversible,
         ),
         (
             HOLD,
-            "Preempt the current move and hold the measured pose.",
+            "Preempt the current move and hold the measured pose.".to_owned(),
             empty,
             SafetyClass::Reversible,
         ),
@@ -358,7 +358,13 @@ impl ToolHost {
                             call.deny("source_stale", "no driver observation has arrived")
                         })?
                         .0;
+                    let tips = body
+                        .observed_tips(&observation)
+                        .map_err(|message| call.deny("source_stale", message))?;
                     let mut state = json!(observation);
+                    if body.tip_names().len() != 0 {
+                        state["tips"] = tips;
+                    }
                     state["estopped"] = self.estopped().into();
                     state["estop_clear_policy"] = match self.estop_clear {
                         EstopClear::Agent => "agent",

@@ -13,6 +13,37 @@ fn load(card: &str, urdf: &[u8]) -> Result<BodyView, RcpdError> {
 }
 
 #[test]
+fn card_maps_require_string_keys_before_typed_deserialization() {
+    // docs/rcp.md, Robot card: numeric keys are refused rather than
+    // shadowing a quoted string of the same name.
+    for (key, entry) in [("groups", "[]"), ("tips", "{}"), ("grippers", "{}")] {
+        let base = if key == "groups" {
+            CARD.replace(
+                "groups:\n  arm: [elbow, shoulder]\n  gripper: [gripper]\n",
+                "",
+            )
+        } else {
+            CARD.to_owned()
+        };
+        let card = format!("{base}\n{key}:\n  \"1\": {entry}\n  1: {entry}\n");
+        let error = load(&card, URDF.as_bytes()).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{key} keys must be strings")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_blank_identity_field_is_not_read_as_an_empty_string() {
+    // docs/rcp.md, Robot card: an unknown revision is declared as the string
+    // "unknown", not as a YAML null.
+    let card = CARD.replace("  hardware_revision: unknown", "  hardware_revision:");
+    let error = load(&card, URDF.as_bytes()).unwrap_err().to_string();
+    assert!(error.contains("expected a string"), "{error}");
+}
+
+#[test]
 fn missing_limits_and_unbounded_angle_are_reported_separately() {
     // docs/rcp.md:651-655, 672-673.
     let xml = URDF
@@ -246,4 +277,154 @@ fn fingerprint_pins_the_domain_record_order_and_field_boundaries() {
         fingerprint(&[("urdf", "ab", b"c"), ("robot_card", "d", b"e")]),
         expected
     );
+}
+
+const HAND: &str = "tips:\n  arm: {link: tip_link, point: [1, 0, 0], approach: [0, 0, -2]}\ngrippers:\n  gripper: {joint: gripper, open: 0.04, closed: 0.001}\n";
+
+#[test]
+fn tool_declarations_require_a_chain_and_bounded_gripper_setpoints() {
+    // docs/rcp.md:672-677, 710-711.
+    let card = format!("{CARD}{HAND}");
+    let body = load(&card, URDF.as_bytes()).unwrap().body_json();
+    assert_eq!(body["frame"], "base");
+    assert_eq!(
+        body["tips"][0],
+        json!({"group":"arm","link":"tip_link","point":[1.,0.,0.],"approach":[0.,0.,-2.]})
+    );
+    assert_eq!(
+        body["grippers"][0],
+        json!({"group":"gripper","joint":"gripper","open":0.04,"closed":0.001})
+    );
+    for (from, to, field) in [
+        (
+            "embodiment: arm",
+            "embodiment: base",
+            "tips requires an arm Body",
+        ),
+        ("link: tip_link", "link: nowhere", "tips.arm.link"),
+        ("link: tip_link", "link: shoulder_link", "tips.arm.link"),
+        ("arm: {link", "other: {link", "tips.other.group"),
+        ("-2]", "0]", "tips.arm.approach"),
+        ("-2]", ".inf]", "tips.arm.approach"),
+        ("[1, 0, 0]", "[.nan, 0, 0]", "tips.arm.point"),
+        ("[1, 0, 0]", "[1, 0]", "point"),
+        (
+            "{joint: gripper, open: 0.04, closed: 0.001}",
+            "[gripper, 0.04, 0.001]",
+            "grippers.gripper",
+        ),
+        (
+            "{link: tip_link, point: [1, 0, 0], approach: [0, 0, -2]}",
+            "[tip_link, [1,0,0], [0,0,-1]]",
+            "tips.arm",
+        ),
+        ("link: tip_link", "link: tip_link, extra: true", "extra"),
+        ("point: [1", "link: tip_link, point: [1", "link"),
+        ("[gripper]", "[elbow, gripper]", "grippers.gripper.joint"),
+        ("joint: gripper", "joint: elbow", "grippers.gripper.joint"),
+        ("0.04", "0.041", "grippers.gripper.open"),
+        ("0.001", ".nan", "grippers.gripper.closed"),
+    ] {
+        let err = load(&card.replace(from, to), URDF.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.lines().count() == 1 && err.contains(field), "{err}");
+    }
+    for (from, to) in [
+        ("parent link=\"base\"", "parent link=\"tip_link\""),
+        ("<link name=\"jaw\"/>", "<link name=\"base\"/>"),
+        ("0 0 1", "0 0 0"),
+        ("0 0 1", "1 inf 2"),
+        ("0 0 1", "1 0 0 0"),
+        ("child link=\"jaw\"", "child link=\"tip_link\""),
+    ] {
+        assert!(load(&card, URDF.replace(from, to).as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("link"));
+    }
+}
+
+fn obs(names: &[&str], q: &[f64]) -> cerulion_rcp::Observation {
+    let joints: BTreeMap<_, _> = names
+        .iter()
+        .zip(q)
+        .map(|(n, v)| (*n, json!({"position":v,"velocity":0.,"effort":0.})))
+        .collect();
+    serde_json::from_value(json!({"seq":1,"observed_at_ns":1,"joints":joints,"stop":{"generation":0,"latched":false},"motion":"idle","operation":null})).unwrap()
+}
+
+#[test]
+fn measured_tip_includes_fixed_links_and_joints_outside_its_group() {
+    // docs/rcp.md, Robot card: the fixed joint's zero axis is unused.
+    let card = format!("{CARD}{HAND}").replace("tip_link", "jaw");
+    let urdf = URDF.replace(
+        r#"<joint name="tip" type="fixed">"#,
+        r#"<joint name="tip" type="fixed"><axis xyz="0 0 0"/>"#,
+    );
+    let body = load(&card, urdf.as_bytes()).unwrap();
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let pose = body
+        .observed_tips(&obs(
+            &["shoulder", "elbow", "gripper"],
+            &[half_pi, half_pi, 0.04],
+        ))
+        .unwrap();
+    for (field, want) in [("position", [0., 0., -1.04]), ("approach", [0., -1., 0.])] {
+        for (axis, want) in ["x", "y", "z"].iter().zip(want) {
+            assert!((pose["arm"][field][*axis].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
+    assert!(body
+        .observed_tips(&obs(&["shoulder", "elbow"], &[0., 0.]))
+        .is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_tip_matches_the_gripperframe_site() {
+    // docs/rcp.md:769-772.
+    // MuJoCo 4.0.1 mj_kinematics, kitchen.xml: gripperframe xpos and xmat column zero.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(
+        body.is_release_simulation(),
+        "{:?}",
+        body.simulation_refusal()
+    );
+    let names = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow_flex",
+        "wrist_flex",
+        "wrist_roll",
+    ];
+    for (q, p, a) in [
+        (
+            [0.; 5],
+            [0.3913615, -0.000979465, 0.246345177],
+            [1., 0., 0.],
+        ),
+        (
+            [0.3, -0.4, 0.5, 0.6, -0.7],
+            [0.298512467, -0.089230778, 0.126927475],
+            [0.73068165, -0.226026321, -0.644217687],
+        ),
+        (
+            [0.0652, -0.0596, 0.4099, 1.2205, 1.5844],
+            [0.219994898, 0.000003943, 0.03000021],
+            [-0.000003665, 0.000000239, -1.],
+        ),
+    ] {
+        let pose = body.observed_tips(&obs(&names, &q)).unwrap();
+        for (k, want) in [("position", p), ("approach", a)] {
+            for (axis, v) in ["x", "y", "z"].iter().zip(want) {
+                let got = pose["arm"][k][*axis].as_f64().unwrap();
+                assert!((got - v).abs() < 1e-5, "{k}.{axis}: {got} vs {v}");
+            }
+        }
+    }
 }

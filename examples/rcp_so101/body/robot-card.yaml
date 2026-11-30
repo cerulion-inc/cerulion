@@ -12,3 +12,10 @@ groups:
 sensors:
   - { name: front, kind: camera }
   - { name: wrist, kind: camera }
+tips:
+  arm:
+    link: gripper_link
+    point: [0.012, -0.000218, -0.098127]
+    approach: [0, 0, -1]
+grippers:
+  gripper: {joint: gripper, open: 1.0, closed: 0.0}
