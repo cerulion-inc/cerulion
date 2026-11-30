@@ -916,6 +916,8 @@ The search samples a 1 cm grid: from the target up to 8 cm horizontally toward
 the root's z axis without crossing it, and up to 2 cm above or below the
 requested height. It tries the nearest grid points first by straight-line
 distance. Ties prefer the smallest height change, then the higher point.
+A cancelled request stops looking for a replacement before checking another
+candidate. It sends no arm command.
 The first point that passes the same position, approach and joint limits is
 returned. If none passes, or the search stops early, the refusal says which.
 Other positions may still be reachable.

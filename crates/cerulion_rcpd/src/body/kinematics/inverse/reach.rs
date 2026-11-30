@@ -43,9 +43,13 @@ impl BodyView {
         group: &str,
         mut goal: TipGoal,
         obs: &Observation,
+        cancelled: impl Fn() -> bool,
     ) -> Option<Value> {
         goal.approach?;
         for position in nearby(goal.position) {
+            if cancelled() {
+                return None;
+            }
             goal.position = position;
             if self
                 .solve_tip(group, &goal, obs)
