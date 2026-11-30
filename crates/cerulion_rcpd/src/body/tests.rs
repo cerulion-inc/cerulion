@@ -75,6 +75,37 @@ fn registered_depth_needs_a_calibrated_camera_and_a_distinct_topic() {
 }
 
 #[test]
+fn card_maps_require_string_keys_before_typed_deserialization() {
+    // docs/rcp.md, Robot card: numeric keys are refused rather than
+    // shadowing a quoted string of the same name.
+    for (key, entry) in [("groups", "[]"), ("tips", "{}"), ("grippers", "{}")] {
+        let base = if key == "groups" {
+            CARD.replace(
+                "groups:\n  arm: [elbow, shoulder]\n  gripper: [gripper]\n",
+                "",
+            )
+        } else {
+            CARD.to_owned()
+        };
+        let card = format!("{base}\n{key}:\n  \"1\": {entry}\n  1: {entry}\n");
+        let error = load(&card, URDF.as_bytes()).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{key} keys must be strings")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_blank_identity_field_is_not_read_as_an_empty_string() {
+    // docs/rcp.md, Robot card: an unknown revision is declared as the string
+    // "unknown", not as a YAML null.
+    let card = CARD.replace("  hardware_revision: unknown", "  hardware_revision:");
+    let error = load(&card, URDF.as_bytes()).unwrap_err().to_string();
+    assert!(error.contains("expected a string"), "{error}");
+}
+
+#[test]
 fn missing_limits_and_unbounded_angle_are_reported_separately() {
     // docs/rcp.md:651-655, 672-673.
     let xml = URDF
@@ -387,9 +418,13 @@ fn obs(names: &[&str], q: &[f64]) -> cerulion_rcp::Observation {
 
 #[test]
 fn measured_tip_includes_fixed_links_and_joints_outside_its_group() {
-    // docs/rcp.md:772-775.
+    // docs/rcp.md, Robot card: the fixed joint's zero axis is unused.
     let card = format!("{CARD}{HAND}").replace("tip_link", "jaw");
-    let body = load(&card, URDF.as_bytes()).unwrap();
+    let urdf = URDF.replace(
+        r#"<joint name="tip" type="fixed">"#,
+        r#"<joint name="tip" type="fixed"><axis xyz="0 0 0"/>"#,
+    );
+    let body = load(&card, urdf.as_bytes()).unwrap();
     let half_pi = std::f64::consts::FRAC_PI_2;
     let pose = body
         .observed_tips(&obs(

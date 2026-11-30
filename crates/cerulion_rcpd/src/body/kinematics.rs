@@ -248,13 +248,20 @@ fn chain_to_root<'a>(
             }
         };
         let [r, p, y] = vector("origin", "rpy", [0.; 3])?;
+        let fixed = joint.attribute("type") == Some("fixed");
+        let axis = if fixed {
+            // Fixed joints contribute only their origin transform.
+            X
+        } else {
+            unit(vector("axis", "xyz", X)?).ok_or_else(|| fail("link: invalid axis.xyz"))?
+        };
         chain.push(Segment {
             joint: joint
                 .attribute("name")
-                .filter(|_| joint.attribute("type") != Some("fixed"))
+                .filter(|_| !fixed)
                 .map(str::to_owned),
             slide: joint.attribute("type") == Some("prismatic"),
-            axis: unit(vector("axis", "xyz", X)?).ok_or_else(|| fail("link: invalid axis.xyz"))?,
+            axis,
             origin: vector("origin", "xyz", [0.; 3])?,
             rotation: [X, Y, Z].map(|v| rotate(rotate(rotate(v, X, r), Y, p), Z, y)),
         });
