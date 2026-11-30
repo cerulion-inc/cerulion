@@ -67,9 +67,18 @@ class JudgeTest(unittest.TestCase):
             "passed": True, "failed": [], "truth_samples": 5,
             "jar_start": [0.22, -0.002, 0.0], "jar_final": [0.24, -0.25, 0.012], "plate_final": [0.2, -0.25, 0.0],
             "jar_lift_m": 0.06, "jar_plate_offset_m": 0.04, "jar_plate_dz_m": 0.012,
-            "jar_tilt_deg": 0.0, "plate_tilt_deg": 0.0, "rest_drift_m": 0.0,
+            "jar_tilt_deg": 0.0, "plate_tilt_deg": 0.0, "rest_drift_m": 0.0, "rest_rotation_deg": 0.0,
             "final_gripper_rad": 1.0, "mug_moved_m": 0.0,
         })
+
+    def test_a_spinning_upright_jar_with_no_translation_is_not_at_rest(self):
+        frames = _run()
+        frames[-2]["objects"][llm_trial.JAR]["quat"] = (math.sqrt(0.5), 0., 0., math.sqrt(0.5))
+        result = llm_trial.judge(frames, OPEN)
+        self.assertEqual(result["failed"], ["jar_at_rest"])
+        self.assertEqual(result["jar_tilt_deg"], 0.)
+        self.assertEqual(result["rest_drift_m"], 0.)
+        self.assertEqual(result["rest_rotation_deg"], 90.)
 
     def test_same_input_judges_to_equal_dicts(self):
         truth = _run(wobble=0.001)
@@ -493,6 +502,31 @@ class TrialOutcomeTest(unittest.TestCase):
                     })
                     self.assertEqual(llm_trial.verify_resim(*options, skip=True), {"resim_ok": None})
                     self.assertFalse((root / "resim.log").exists())
+
+    def test_replay_must_compare_all_three_recorded_driver_outputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / "resim.json"
+            doc = {"passed": True, "ticks_replayed": 9, "topics_checked": 3, "topics_passed": 3,
+                   "violations": [], "record_health": {"status": "present", "topics": {
+                       "/so101/rcp/observation": {"frames_recorded": 3},
+                       "/so101/rcp/outcome": {"frames_recorded": 2},
+                   }}}
+            report.write_text(json.dumps(doc), encoding="utf-8")
+            partial = llm_trial.read_resim_report(report)
+            self.assertFalse(partial["resim_ok"])
+            self.assertEqual(partial["resim_failed"], ["resim_missing_topics"])
+            topic = "/so101/world/joint_target"
+            doc["record_health"]["topics"][topic] = {"frames_recorded": 9}
+            report.write_text(json.dumps(doc), encoding="utf-8")
+            complete = llm_trial.read_resim_report(report)
+            self.assertTrue(complete["resim_ok"])
+            self.assertIn(topic, complete["resim_verified_topics"])
+
+    def test_unreadable_replay_report_cannot_verify(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(llm_trial.read_resim_report(Path(folder)), {
+                "resim_ok": False, "resim_error": "report_unreadable",
+            })
 
     def test_resume_uses_the_highest_number_even_with_gaps(self):
         with tempfile.TemporaryDirectory() as folder:
