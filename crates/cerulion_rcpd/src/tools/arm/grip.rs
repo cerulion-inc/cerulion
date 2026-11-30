@@ -23,6 +23,29 @@ impl Gripper {
         let stroke = self.open - self.closed;
         stroke != 0.0 && (position - self.closed) * stroke.signum() > stroke.abs() * 0.05
     }
+
+    fn open_at(&self, position: f64) -> bool {
+        let tolerance = 0.05 * (self.open - self.closed).abs();
+        (self.open - tolerance..=self.open + tolerance).contains(&position)
+    }
+
+    fn grip_reading(&self, settled: f64, position: Option<f64>, holding: Option<bool>) -> Value {
+        let change = position.map(|p| (settled - p) / (self.open - self.closed));
+        let boundary = (self.closed - self.open).mul_add(SLIP_FRACTION, settled);
+        let slipping = position.map(|p| {
+            if self.closed < self.open {
+                p < boundary
+            } else {
+                p > boundary
+            }
+        });
+        let mut report = json!({"position":position,"settled_position":settled,
+            "change_fraction":change,"holding":holding,"slipping":slipping});
+        if slipping == Some(true) {
+            report["message"] = SLIP_ADVICE.into();
+        }
+        report
+    }
 }
 
 #[derive(Debug)]
@@ -154,22 +177,11 @@ impl GripSession {
                 .filter(|o| o.seq >= g.seq && o.stop.generation == g.generation)
                 .and_then(|o| o.joints.get(&g.jaw.joint))
                 .map(|s| s.position);
-            let change = position.map(|p| (g.settled - p) / (g.jaw.open - g.jaw.closed));
             let holding = position.map(|p| g.jaw.holding_at(p));
-            let boundary = (g.jaw.closed - g.jaw.open).mul_add(SLIP_FRACTION, g.settled);
-            let slipping = position.map(|p| {
-                if g.jaw.closed < g.jaw.open {
-                    p < boundary
-                } else {
-                    p > boundary
-                }
-            });
-            let mut report = json!({"position":position,"settled_position":g.settled,
-                "change_fraction":change,"holding":holding,"slipping":slipping});
-            if slipping == Some(true) {
-                report["message"] = SLIP_ADVICE.into();
-            }
-            groups.insert(name.clone(), report);
+            groups.insert(
+                name.clone(),
+                g.jaw.grip_reading(g.settled, position, holding),
+            );
             holding != Some(false)
         });
         groups
@@ -258,14 +270,14 @@ impl Call<'_> {
                     .and_then(|o| o.joints.get(&r.jaw.joint))
                     .map(|j| j.position);
                 // An opening jaw cannot use the closing obstruction test.
-                let open = position
-                    .filter(|p| (r.jaw.open - p).abs() <= 0.05 * (r.jaw.open - r.jaw.closed).abs());
-                fields.insert("holding".into(), json!(open.map(|_| false)));
+                let holding = position.filter(|&p| r.jaw.open_at(p)).map(|_| false);
+                fields.insert("holding".into(), json!(holding));
                 fields.insert("gripper_position".into(), json!(position));
                 if let Some(settled) = r.settled {
-                    let change = position.map(|p| (settled - p) / (r.jaw.open - r.jaw.closed));
-                    groups.insert(r.name.into(), json!({"position":position,"settled_position":settled,
-                        "change_fraction":change,"holding":open.map(|_| false),"slipping":open.map(|_| false)}));
+                    groups.insert(
+                        r.name.into(),
+                        r.jaw.grip_reading(settled, position, holding),
+                    );
                 }
             }
             if !groups.is_empty() {

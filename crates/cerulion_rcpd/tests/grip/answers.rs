@@ -104,6 +104,25 @@ impl Hands {
         assert!(!error);
         reply
     }
+
+    async fn release_at(&mut self, name: &str, position: f64) -> Value {
+        let answer = self.start("release", json!({"gripper":name}));
+        let frame = self.rig.driver.next().await;
+        assert_eq!(frame["tool"], "move_joints");
+        match name {
+            "forearm" => self.rotary = position,
+            "gripper" => self.sliding = position,
+            _ => unreachable!("only the two fixture jaws can release"),
+        }
+        self.publish(0, false);
+        self.rig.driver.answer(&json!({"call_id":frame["call_id"],"outcome":"completed",
+            "observation_seq":self.seq,"stop":{"latched":false,"generation":0,"motion":"stopped"}}));
+        let (error, reply) = answer.await.unwrap();
+        assert!(!error, "{reply}");
+        assert_eq!(reply["outcome"], "completed");
+        assert_eq!(reply["gripper_position"], position);
+        reply
+    }
 }
 
 #[tokio::test]
@@ -203,6 +222,48 @@ async fn every_carry_answer_reports_each_grip_and_release_reports_the_open_jaw()
     assert_eq!(reply["gripper_position"], 0.03515625);
     assert_eq!(reply["grip"], json!({"forearm":steady,"gripper":released}));
     assert!(h.observe(0, false).await["grip"].get("gripper").is_none());
+}
+
+#[tokio::test]
+async fn release_opening_tolerance_includes_both_boundaries() {
+    let mut h = Hands::new().await;
+    h.observe(0, false).await;
+    // The 0.03125 m stroke gives a 0.0015625 m tolerance around 0.03515625 m.
+    for (position, holding) in [
+        (0.03359375, json!(false)),
+        (0.03671875, json!(false)),
+        (0.0335, Value::Null),
+        (0.0368, Value::Null),
+    ] {
+        let release = h.release_at("gripper", position).await;
+        assert_eq!(release.get("holding"), Some(&holding), "{release}");
+        assert!(release.get("grip").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_release_still_reports_measured_slip_from_the_grasp_baseline() {
+    let mut h = Hands::new().await;
+    // For a 2 rad stroke closing toward 2, 0.06 rad is exactly 3%.
+    let advice = "Set the object down where it is safe and grasp it again.";
+    for (position, fraction, slipping) in [(1.06, 0.03, false), (1.125, 0.0625, true)] {
+        h.rotary = 1.;
+        h.observe(0, false).await;
+        assert_eq!(h.grasp("forearm").await["holding"], true);
+        let release = h.release_at("forearm", position).await;
+        assert_eq!(release.get("holding"), Some(&Value::Null));
+        let grip = &release["grip"]["forearm"];
+        assert_eq!(grip["position"], position);
+        assert_eq!(grip["settled_position"], 1.);
+        assert!((grip["change_fraction"].as_f64().unwrap() - fraction).abs() < 1e-12);
+        assert_eq!(grip.get("holding"), Some(&Value::Null));
+        assert_eq!(grip["slipping"], slipping, "{grip}");
+        assert_eq!(
+            grip.get("message").and_then(Value::as_str),
+            slipping.then_some(advice)
+        );
+        assert!(h.observe(0, false).await.get("grip").is_none());
+    }
 }
 
 #[tokio::test]

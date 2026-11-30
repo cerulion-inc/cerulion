@@ -23,8 +23,9 @@ never consult simulation truth.
 
 An active grip belongs to the grasping MCP session and caller. Report fresh
 measured closure relative to the settled reading. A release uses feedback at
-or after its completion sequence, newer than the preceding observation. A
-driver stop, daemon e-stop, session end, loss of obstruction or another
+or after its completion sequence, newer than the preceding observation. Use
+the same directional slip rule when a measured release falls short of open.
+A driver stop, daemon e-stop, session end, loss of obstruction or another
 published target for the jaw invalidates the baseline.
 
 ## Tests
