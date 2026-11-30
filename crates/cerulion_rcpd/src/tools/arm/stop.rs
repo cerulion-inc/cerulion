@@ -3,6 +3,9 @@
 use super::*;
 use crate::journal::ArmDispatch;
 
+const CLEAR_OBSERVATION_WAIT: Duration = Duration::from_millis(250);
+const CLEAR_OBSERVATION_POLL: Duration = Duration::from_millis(5);
+
 const SYNC_STOP_REASON: &str = "synchronize the e-stop before clearing";
 
 struct PendingStop {
@@ -164,6 +167,46 @@ impl ToolHost {
         Ok(generation)
     }
 
+    async fn wait_for_latched_generation(
+        &self,
+        call: &Call<'_>,
+        seen: u64,
+        generation: u64,
+        cancel: Option<&Cancel>,
+    ) -> Result<Instant, CallToolResult> {
+        tokio::time::timeout(CLEAR_OBSERVATION_WAIT, async {
+            loop {
+                call.check_cancel(cancel)?;
+                if self.stops.overtake(seen, generation) {
+                    return Err(call.dispatch_failure(JournalError::Overtaken));
+                }
+                let (observation, arrived) = call.fresh_driver_observation()?;
+                if observation.stop.generation > generation {
+                    return Err(call.dispatch_failure(JournalError::Overtaken));
+                }
+                if observation.stop.generation == generation && observation.stop.latched {
+                    return Ok(arrived);
+                }
+                tokio::time::sleep(CLEAR_OBSERVATION_POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            call.check_cancel(cancel)?;
+            if self.stops.overtake(seen, generation) {
+                return Err(call.dispatch_failure(JournalError::Overtaken));
+            }
+            let (latest, _) = call.fresh_driver_observation()?;
+            if latest.stop.generation > generation {
+                return Err(call.dispatch_failure(JournalError::Overtaken));
+            }
+            Err(call.deny(
+                "source_stale",
+                "no fresh observation of the latched stop generation",
+            ))
+        })
+    }
+
     pub(in crate::tools) async fn driver_clear(
         &self,
         reason: String,
@@ -185,10 +228,18 @@ impl ToolHost {
             let scope = call.scope()?;
             let mut generation = observation.stop.generation;
             let refuse_overtaken = || call.dispatch_failure(JournalError::Overtaken);
-            if self.stops.overtake(seen, generation) {
+            let sent = self.stops.stop_generation.load(Ordering::SeqCst);
+            if self.stops.overtake(seen, generation.max(sent)) {
                 return Err(refuse_overtaken());
             }
-            if !observation.stop.latched {
+            if generation < sent {
+                // The outcome and the observations travel on different topics.
+                // A lagging observation cannot tell us that a newer stop won.
+                arrived = self
+                    .wait_for_latched_generation(&call, seen, sent, cancel.as_ref())
+                    .await?;
+                generation = sent;
+            } else if !observation.stop.latched {
                 if !self.estopped() {
                     let receipt = self.record(ESTOP_CLEAR_TOOL, &call.digest, ReceiptOutcome::Ok);
                     return Ok(receipted_read(

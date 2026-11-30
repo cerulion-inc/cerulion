@@ -824,10 +824,18 @@ and is receipted `denied` (`cancelled`); `estop` always publishes. A command tha
 published keeps waiting for its outcome and writes its receipts, cancelled
 or not.
 
-Under RCP 2 all four commands carry a stop generation. `estop_clear` needs
+Under RCP 2 all four commands carry a stop generation. If an `estop`
+names the generation already held by the SO-101 driver, the driver advances
+it so a pending clear cannot release a different stop with the same number.
+A saturated generation cannot be cleared.
+`estop_clear` needs
 a driver observation received less than one second ago; otherwise it returns
 `source_stale` before publishing anything. When both stops are open, it
 publishes nothing.
+If the observation still shows a generation older than the daemon's stop,
+the clear waits up to 250 ms for a fresh observation of that latched stop.
+Without one it returns `source_stale` and publishes no clear. A newer stop
+seen during the wait returns `estop_overtaken`.
 
 If the driver reports an open stop while the daemon's latch is closed, as
 at startup, one `estop_clear` call first sends and receipts an `estop` with

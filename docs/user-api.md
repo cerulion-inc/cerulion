@@ -4256,6 +4256,7 @@ For `cerulion connect` / `login` and the WAN plane. See
 For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental) and [arm driver tools](rcp.md#arm-driver-tools).
 With an RCP 2 arm driver, `state` reports both stops and the clear policy.
 One `estop_clear` call can clear the startup latch when the policy allows it.
+A clear after a stop can [wait for fresh driver state](rcp.md#arm-driver-tools).
 
 RCP 2 [stops unanswered moves](rcp.md#arm-driver-tools) before a stdio or HTTP shutdown completes.
 
