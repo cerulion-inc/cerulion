@@ -112,7 +112,8 @@ impl ToolHost {
                 look::ReadError::Private => ("local_only", "Read depth locally or ask the operator to share the depth topic."),
                 look::ReadError::Lookup(_) => ("source_stale", "Wait for the camera's first calibrated depth frame, then look and locate again."),
             })?;
-        let frame = read.frame;
+        let capture = read.capture;
+        let frame = capture.frame;
         let data = frame.bytes;
         let depth = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -126,8 +127,17 @@ impl ToolHost {
             )
         })??;
         let obs = if body.mount_moves(mount) {
+            let stale = (
+                "source_stale",
+                "Wait for a fresh joint observation with the depth capture's source timestamp, then look and locate again.",
+            );
+            let stamp_ns = capture
+                .source_stamp_ns
+                .filter(|_| capture.arrived.elapsed() < DRIVER_FRESHNESS)
+                .ok_or(stale)?;
             Some(
-                self.driver_observation(crate::caller::remote().is_some())
+                self.journal
+                    .driver_sample_at(stamp_ns, crate::caller::remote().is_some())
                     .map_err(|_| {
                         (
                             "local_only",
@@ -135,11 +145,8 @@ impl ToolHost {
                         )
                     })?
                     .filter(|(_, receipt)| receipt.elapsed() < DRIVER_FRESHNESS)
-                    .ok_or((
-                        "source_stale",
-                        "Wait for a fresh driver observation, then look and locate again.",
-                    ))?
-                    .0,
+                    .and_then(|(text, _)| cerulion_rcp::Observation::parse(&text).ok())
+                    .ok_or(stale)?,
             )
         } else {
             None
