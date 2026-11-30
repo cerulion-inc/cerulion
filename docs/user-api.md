@@ -4257,6 +4257,8 @@ For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#
 With an RCP 2 arm driver, `state` reports both stops and the clear policy.
 One `estop_clear` call can clear the startup latch when the policy allows it.
 
+RCP 2 [stops unanswered moves](rcp.md#arm-driver-tools) before a stdio or HTTP shutdown completes.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_RCP` | Selects which Robot Context Protocol behaviour `cerulion-rcpd` and `cerulion rcp --sim` serve. Unset or `1` selects RCP 1 (the default); `2` selects RCP 2 (experimental and incomplete). Any other value, including the empty string, refuses to start with one stderr line naming the allowed values and the given value, and `cerulion-rcpd` exits with status 2 before opening the manifest, the transport or the receipt lock (`cerulion rcp --sim` prints the same line and exits with status 1). Read once at launch, logged at `info` level (`rcp`) and reported in the MCP `initialize` result under `capabilities.experimental["cerulion.rcp"]`. Under RCP 2 the daemon starts stopped on every start by creating `<receipts>.estop` when absent, `estop_clear` opens only the in-memory latch without deleting the file, and `limits.estop_clear: operator` refuses to start with one stderr line and exit status 2. Remote `cerulion rcp <robot>` and `cerulion rcp bench` ignore it. |
