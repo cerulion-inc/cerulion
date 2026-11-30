@@ -35,6 +35,18 @@ pub(super) struct Actuation {
 }
 
 impl Joint {
+    fn units(&self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self.kind {
+            Kind::Revolute => ("revolute", "rad", "rad/s", "N*m"),
+            Kind::Continuous => ("continuous", "rad", "rad/s", "N*m"),
+            Kind::Prismatic => ("prismatic", "m", "m/s", "N"),
+        }
+    }
+
+    pub(super) fn speed_limit(&self) -> (&'static str, Option<f64>) {
+        (self.units().2, self.speed)
+    }
+
     pub(super) fn contains_position(&self, value: f64) -> bool {
         value.is_finite()
             && (self.kind == Kind::Continuous
@@ -70,11 +82,7 @@ impl Joint {
     }
 
     pub(super) fn json(&self) -> Value {
-        let (kind, unit, speed, effort) = match self.kind {
-            Kind::Revolute => ("revolute", "rad", "rad/s", "N*m"),
-            Kind::Continuous => ("continuous", "rad", "rad/s", "N*m"),
-            Kind::Prismatic => ("prismatic", "m", "m/s", "N"),
-        };
+        let (kind, unit, speed, effort) = self.units();
         let position = if self.kind == Kind::Continuous {
             json!({ "unbounded": true, "unit": unit })
         } else {

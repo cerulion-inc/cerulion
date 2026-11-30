@@ -451,13 +451,16 @@ async fn local_only_journal_refuses_remote_tools_but_delivers_local_calls_and_em
 
 #[tokio::test]
 async fn state_serves_the_declared_tool_point_from_the_observation_while_stopped() {
-    // docs/rcp.md:769-772. A 0.1 m lever rotated 0.25 rad about +z.
+    // docs/rcp.md:772-782. A 0.1 m lever rotated 0.25 rad about +z.
     let card = arm_vectors::CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
         + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [1, 0, 0]}}\n";
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, false, true).await;
     rig.observe(2, true).await;
     let (error, state) = arm_vectors::call(&rig.client, "state", json!({})).await;
     assert!(!error);
+    assert_eq!(state["estopped"], true);
+    assert_eq!(state["stop"]["latched"], true);
+    assert_eq!(state["estop_clear_policy"], "agent");
     let tip = &state["tips"]["arm"];
     for (axis, v) in [("x", 0.968912421711), ("y", 0.247403959255), ("z", 0.)] {
         assert!((tip["position"][axis].as_f64().unwrap() - 0.1 * v).abs() < 1e-12);
@@ -470,6 +473,36 @@ async fn state_serves_the_declared_tool_point_from_the_observation_while_stopped
 fn rotary_tip_card() -> String {
     arm_vectors::CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
         + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [1, 0, 0]}}\n"
+}
+
+#[tokio::test]
+async fn tip_and_gripper_calls_explain_which_stop_needs_attention() {
+    // docs/rcp.md:799-804, 904-906.
+    let card =
+        rotary_tip_card() + "grippers: {gripper: {joint: gripper, open: 0.04, closed: 0.001}}\n";
+    for daemon_latched in [false, true] {
+        let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, daemon_latched).await;
+        rig.observe(0, true).await;
+        for (name, args) in [
+            (
+                "move_tip",
+                json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05}),
+            ),
+            ("grasp", json!({})),
+            ("release", json!({})),
+        ] {
+            let (error, reply) = arm_vectors::call(&rig.client, name, args).await;
+            assert!(error);
+            assert_eq!(reply["error"]["code"], "estopped");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert_eq!(message.contains("estop_clear"), daemon_latched, "{message}");
+            if !daemon_latched {
+                assert!(message.contains("check the driver's stop"), "{message}");
+            }
+            assert_eq!(rig.stages(name), ["denied"]);
+        }
+        assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    }
 }
 
 #[tokio::test]
@@ -501,7 +534,7 @@ async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
 
 #[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
-    // docs/rcp.md:840-859. Rotating a 0.1 m lever by one radian.
+    // docs/rcp.md:864-883. Rotating a 0.1 m lever by one radian.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},"speed":0.05});
@@ -527,7 +560,7 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
 
 #[tokio::test]
 async fn invalid_or_unreachable_cartesian_goals_never_publish() {
-    // docs/rcp.md:840-859. A horizontal rotary arm cannot move up one metre.
+    // docs/rcp.md:864-883. A horizontal rotary arm cannot move up one metre.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({"position":{"x":0.1,"y":0,"z":1},"speed":0.05});
@@ -566,7 +599,7 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
 
 #[tokio::test]
 async fn multiple_tips_require_selection_and_obey_body_admission_before_motion() {
-    // docs/rcp.md:840-859, "Specify tip by group name if more than one is declared".
+    // docs/rcp.md:864-883, "Specify tip by group name if more than one is declared".
     let card = rotary_tip_card().replace(
         "tips: {arm:",
         "tips: {forearm: {link: elbow_link, point: [0,0,0], approach: [0,0,1]}, arm:",
@@ -591,4 +624,112 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     }
     assert_eq!(rig.stages("move_tip"), ["denied", "denied"]);
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn prismatic_gripper_uses_its_own_speed_unit_and_a_settled_measurement() {
+    // docs/rcp.md:887-902. A 0.5 m stroke with 2 m/s maximum defaults to 0.2 m/s.
+    let card = arm_vectors::CARD
+        .replace("[elbow, shoulder]", "[elbow, gripper]")
+        .replace("gripper: [gripper]", "jaw: [shoulder]")
+        + "grippers: {jaw: {joint: shoulder, open: 0.6, closed: 0.1}}\n";
+    let urdf =
+        arm_vectors::URDF.replace("shoulder\" type=\"revolute", "shoulder\" type=\"prismatic");
+    let mut rig = arm_vectors::Rig::start(&card, &urdf, true, false).await;
+    rig.observe(0, false).await;
+    let tools = rig.client.list_all_tools().await.unwrap();
+    for (name, target) in [("release", 0.6), ("grasp", 0.1)] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.as_ref().unwrap().contains("jaw: m/s"));
+        let peer = rig.client.peer().clone();
+        let result = tokio::spawn(async move { arm_vectors::call(&peer, name, json!({})).await });
+        let frame = rig.driver.next().await;
+        assert_eq!(frame["tool"], "move_joints");
+        assert_eq!(
+            frame["args"]["targets"],
+            json!({"shoulder":{"position":target,"speed":0.2}})
+        );
+        assert_eq!(rig.stages(name), ["intent"]);
+        rig.driver.outcome(&frame, "completed", None, false, 0);
+        if name == "grasp" {
+            let mut feedback = rig
+                .manager
+                .create_publisher_simple(
+                    &rig.driver.observation_topic,
+                    MaxSliceLen::const_new(4096),
+                )
+                .unwrap();
+            let mut seq = 12;
+            let mut cadence = tokio::time::interval(Duration::from_millis(20));
+            while !result.is_finished() && seq < 70 {
+                cadence.tick().await;
+                publish_json(
+                    &mut feedback,
+                    &json!({"seq":seq,"observed_at_ns":seq*50_000_000u64,"joints":{"shoulder":{"position":0.2,"velocity":0,"effort":0}},
+                    "motion":"idle","operation":null,"stop":{"latched":false,"generation":0}}),
+                );
+                seq += 1;
+            }
+        }
+        let (error, reply) = result.await.unwrap();
+        assert!(!error);
+        assert_eq!(reply["outcome"], "completed");
+        assert_eq!(reply["gripper"], "jaw");
+        if name == "grasp" {
+            assert_eq!(reply["holding"], true);
+            assert_eq!(reply["gripper_position"], 0.2);
+        }
+        assert_eq!(rig.stages(name), ["intent", "ok"]);
+    }
+}
+
+#[tokio::test]
+async fn gripper_selection_and_speed_refusals_publish_nothing() {
+    // docs/rcp.md:887-902, "Specify gripper if more than one group is declared".
+    let card=arm_vectors::CARD.replace("[elbow, shoulder]","[shoulder]\n  finger: [elbow]")
+        + "grippers: {gripper: {joint: gripper, open: 0.04, closed: 0.001}, finger: {joint: elbow, open: 0, closed: 2}}\n";
+    let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
+    for name in ["grasp", "release"] {
+        for (args, code) in [
+            (json!({}), "invalid_args"),
+            (json!({"gripper":"bad"}), "invalid_args"),
+            (json!({"gripper":"finger","speed":null}), "invalid_args"),
+            (json!({"gripper":"finger","speed":1.001}), "out_of_limits"),
+            (json!({"gripper":"gripper","speed":0}), "out_of_limits"),
+            (json!({"gripper":"finger"}), "source_stale"),
+        ] {
+            let (error, reply) = arm_vectors::call(&rig.client, name, args).await;
+            assert!(error);
+            assert_eq!(reply["error"]["code"], code);
+        }
+        assert!(rig.stages(name).iter().all(|s| s == "denied"));
+    }
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn a_completed_close_without_new_feedback_does_not_claim_a_grip() {
+    // docs/rcp.md:894-902. The outcome is durable even if the gripper cannot be observed settling.
+    let card = arm_vectors::CARD.replace("[elbow, shoulder]", "[elbow]\n  hand: [shoulder]")
+        + "grippers: {hand: {joint: shoulder, open: 1.0, closed: 0.0}}\n";
+    let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
+    rig.observe(0, false).await;
+    let peer = rig.client.peer().clone();
+    let result =
+        tokio::spawn(async move { arm_vectors::call(&peer, "grasp", json!({"speed":0.4})).await });
+    let command = rig.driver.next().await;
+    assert_eq!(
+        command["args"]["targets"]["shoulder"],
+        json!({"position":0.,"speed":0.4})
+    );
+    rig.driver.outcome(&command, "completed", None, false, 0);
+    let (error, reply) = tokio::time::timeout(Duration::from_secs(3), result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!error);
+    assert_eq!(reply["outcome"], "completed");
+    assert_eq!(rig.stages("grasp"), ["intent", "ok"]);
+    assert_eq!(reply.get("holding"), Some(&Value::Null));
+    assert_eq!(reply.get("gripper_position"), Some(&Value::Null));
 }

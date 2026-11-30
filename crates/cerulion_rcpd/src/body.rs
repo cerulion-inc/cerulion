@@ -57,12 +57,12 @@ struct Tip {
     approach: [f64; 3],
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Gripper {
-    joint: String,
-    open: f64,
-    closed: f64,
+pub(crate) struct Gripper {
+    pub(crate) joint: String,
+    pub(crate) open: f64,
+    pub(crate) closed: f64,
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -210,6 +210,21 @@ impl BodyView {
             release::Plan::Real(reason) => Some(reason),
             release::Plan::Simulation => None,
         }
+    }
+
+    pub(crate) fn gripper_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.card.grippers.keys().map(String::as_str)
+    }
+
+    pub(crate) fn gripper(&self, name: &str) -> (&Gripper, &'static str, Option<f64>) {
+        let grip = &self.card.grippers[name];
+        let joint = self
+            .joints
+            .iter()
+            .find(|j| j.name == grip.joint)
+            .expect("validated gripper joint");
+        let (unit, max) = joint.speed_limit();
+        (grip, unit, max)
     }
 
     pub(crate) fn tip_names(&self) -> impl ExactSizeIterator<Item = &str> {

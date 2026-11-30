@@ -896,6 +896,29 @@ position and approach, `position_error_m` and `approach_error_deg` (null if
 orientation was free). These describe the plan. Read `state` after the
 move to see where the hand actually arrived.
 
+### Gripper actions
+
+`grasp` closes a declared gripper towards its `closed` position. `release`
+opens it to `open`. Specify `gripper` if more than one group is declared.
+Optional `speed` is in the joint's Body speed unit (rad/s for a rotary joint,
+m/s for a sliding joint); it defaults to 10% of that joint's URDF speed
+maximum. Both tools use the same checks, driver command and receipts as
+`move_joints`.
+
+After a completed `grasp`, the daemon reads distinct observations for at
+most one second. It needs 0.1 seconds of observed stillness: joint speed at
+most 2% of its stroke per second and position drift at most 0.3% of its
+stroke. `gripper_position` is the settled reading in the joint's units.
+`holding` is true if the joint stopped more than 5% of the open-to-closed
+span short of closed in the opening direction. This suggests contact; use
+`look` to check what is held. False means no such obstruction was measured.
+A preempted grasp does not establish a grip. If stillness cannot be verified
+or a stop or hold intervenes, both readings are null. Inspect `state` and `look` before moving the hand.
+
+For `move_tip`, `grasp` and `release`, clear advice applies only when the
+daemon latch is closed. If it is open and the driver reports a different
+stop state, read `state` and have the operator check the driver.
+
 ### Camera images
 
 An arm Body under RCP 2 adds `look {camera}`. `look {"camera":"front"}`

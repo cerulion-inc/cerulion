@@ -15,7 +15,7 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - Driver `state` shows daemon `estopped` and `estop_clear_policy` beside `stop`. Latched daemon/open driver: clear sends and receipts a sync stop first, keeps engage fence, requires acked generation/fresh state and rechecks cancellation before clear.
 - V2 `look`: one store for bytes, metadata and capture scope. Cameras never block start/moves; retry failed subscribe; drain `DRAIN_BATCH` per camera per pass.
 - Follow [the Jev and test rules](../../docs/internals/rcp-daemon.md).
-- Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves.
+- Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
 
 - Card map keys are strings. A fixed joint's axis does not affect a tip pose.
 - Tip speed budgets include targets at their already observed positions.

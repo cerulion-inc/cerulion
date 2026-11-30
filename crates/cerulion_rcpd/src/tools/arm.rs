@@ -8,12 +8,15 @@ use cerulion_rcp::{
 };
 use serde::Deserialize;
 
+mod gripper;
 mod plan;
 pub(crate) use plan::motion;
 mod stop;
 #[cfg(test)]
 mod tests;
 
+const GRASP: &str = "grasp";
+const RELEASE: &str = "release";
 pub(crate) const MOVE_TIP: &str = "move_tip";
 pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
@@ -174,7 +177,7 @@ impl Call<'_> {
         // Only the daemon latch is cleared by estop_clear; a driver stop that
         // is out of step with an open latch gets no clear advice.
         let guidance = if code == "estopped"
-            && matches!(self.name, MOVE | HOLD | MOVE_TIP)
+            && matches!(self.name, MOVE | HOLD | MOVE_TIP | GRASP | RELEASE)
             && self.host.journal.has_driver()
             && self.host.estopped()
         {
@@ -185,7 +188,7 @@ impl Call<'_> {
             Some(format!(
                 "{message}. Every daemon session starts with the e-stop engaged. {clear}"
             ))
-        } else if self.name == MOVE_TIP {
+        } else if matches!(self.name, MOVE_TIP | GRASP | RELEASE) {
             Some(format!("{message}{}", plan::next_step(code)))
         } else {
             None
@@ -267,7 +270,7 @@ impl Call<'_> {
             .ok_or_else(|| {
                 refusal(
                     "receipt_failed",
-                    if self.name == MOVE_TIP {
+                    if matches!(self.name, MOVE_TIP | GRASP | RELEASE) {
                         "The call was not published. Repair the receipt log before retrying."
                     } else {
                         "the call was not published: its receipt could not be written"
@@ -301,6 +304,16 @@ impl Call<'_> {
         outcome: Result<Outcome, String>,
         extra: JsonObject,
     ) -> (CallToolResult, bool) {
+        let (fields, receipted) = self.terminal_fields(id, outcome, extra);
+        (motion_result(fields), receipted)
+    }
+
+    fn terminal_fields(
+        &self,
+        id: u64,
+        outcome: Result<Outcome, String>,
+        extra: JsonObject,
+    ) -> (JsonObject, bool) {
         let receipt = self.record_terminal(&outcome);
         let receipted = receipt.is_some();
         let outcome = if receipted {
@@ -329,11 +342,12 @@ impl Call<'_> {
             "receipt".into(),
             json!(receipt.map(|r| json!({"seq":r.seq,"hash":r.entry_hash}))),
         );
-        (
-            CallToolResult::success(vec![ContentBlock::text(Value::Object(result).to_string())]),
-            receipted,
-        )
+        (result, receipted)
     }
+}
+
+fn motion_result(fields: JsonObject) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(Value::Object(fields).to_string())])
 }
 
 impl ToolHost {
@@ -394,7 +408,7 @@ impl ToolHost {
                     Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
-                MOVE | MOVE_TIP => self.arm_move(body, &call, args, cancel).await,
+                MOVE | MOVE_TIP | GRASP | RELEASE => self.arm_move(body, &call, args, cancel).await,
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
@@ -430,7 +444,11 @@ impl ToolHost {
                 "the driver stop is engaged or its generation changed",
             ));
         }
-        let (targets, extra) = request.resolve(body, call, &observation)?;
+        let plan::PlannedMove {
+            targets,
+            extra,
+            grasp,
+        } = request.resolve(body, call, &observation)?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;
@@ -450,7 +468,7 @@ impl ToolHost {
             ));
         }
         let _intent = call.intent()?;
-        let mut dispatch = {
+        let (mut dispatch, fence) = {
             // A hold queues inside this lock too, so the fence read here
             // orders this move before or after every hold.
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
@@ -458,10 +476,11 @@ impl ToolHost {
                 drop(_io);
                 call.check_shutdown()?;
             }
+            let fence = self.stops.hold_fence();
             let lane = ArmLane::Move {
                 arrived,
                 stops: self.stops.clone(),
-                fence: self.stops.hold_fence(),
+                fence,
             };
             self.moves().insert(
                 id,
@@ -472,8 +491,11 @@ impl ToolHost {
                     stage: Stage::Queued,
                 },
             );
-            self.journal
-                .submit_arm(id, frame, timeout, lane, scope, cancel)
+            (
+                self.journal
+                    .submit_arm(id, frame, timeout, lane, scope, cancel),
+                fence,
+            )
         };
         let published = dispatch.published().await;
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
@@ -513,11 +535,33 @@ impl ToolHost {
         if !certain {
             self.estop(&stop).await;
         }
-        let (result, receipted) = call.terminal_with(id, answer, extra);
+        let completed = answer
+            .as_ref()
+            .ok()
+            .filter(|a| a.outcome == OutcomeKind::Completed)
+            .map(|a| (a.observation_seq, a.stop.generation));
+        let (mut fields, receipted) = call.terminal_fields(id, answer, extra);
         if certain && !receipted {
             self.estop(&stop).await;
         }
-        Ok(result)
+        if let Some(grip) = grasp {
+            let measured = match completed.filter(|_| receipted) {
+                Some((seq, generation)) => self.settled_grip(&grip, seq, generation, fence).await,
+                None => None,
+            };
+            fields.insert(
+                "holding".into(),
+                json!(measured.map(|(holding, _)| holding)),
+            );
+            fields.insert("gripper_position".into(), json!(measured.map(|(_, p)| p)));
+            if measured.is_none() {
+                fields.insert(
+                    "holding_detail".into(),
+                    "Grip was not confirmed. Read state and look before moving the hand.".into(),
+                );
+            }
+        }
+        Ok(motion_result(fields))
     }
 
     fn moves(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, InFlight>> {
