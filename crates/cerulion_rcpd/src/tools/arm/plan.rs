@@ -29,7 +29,16 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
             "properties":{"x":coord,"y":coord,"z":coord}});
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
-        tools.push((MOVE_TIP,"Move the hand to position {x,y,z} in metres in the root frame from describe_robot. Omit approach to keep the hand pointing as close as possible to its current direction. To change direction, give a unit approach {x,y,z} in that frame. Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. The hand follows a joint-space path, not a straight line. Use clear waypoints above objects. The result gives the planned pose, errors and the planned turn in degrees (approach_change_deg). Read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.".into(),
+        tools.push((MOVE_TIP,concat!(
+            "Move the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
+            "Omit approach to keep the hand's observed direction and roll as closely as possible. ",
+            "To change direction, give a unit approach {x,y,z} in that frame; the planner still tries to keep the roll. ",
+            "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
+            "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
+            "The hand follows a joint-space path that can curve. Use clear waypoints above objects. ",
+            "The result gives the planned pose, errors and changes in degrees (approach_change_deg and roll_change_deg). ",
+            "Read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.",
+        ).into(),
         json!({"type":"object","additionalProperties":false,"required":required,"properties":{"position":vector,"approach":vector,"tip":tip,"speed":{"type":"number","exclusiveMinimum":0,"maximum":MAX_TIP_SPEED}}}),SafetyClass::Reversible));
     }
     if motion(body, GRASP) {

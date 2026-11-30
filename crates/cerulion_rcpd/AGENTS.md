@@ -16,7 +16,8 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - V2 `look`: one store for bytes, metadata and capture scope. Cameras never block start/moves; retry failed subscribe; drain `DRAIN_BATCH` per camera per pass.
 - Follow [the Jev and test rules](../../docs/internals/rcp-daemon.md).
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
-- Without explicit approach, prefer observed direction within position tolerance; only explicit approach adds an angle limit. Report the turn from observation.
+- Tip plan prefers observed orientation (roll for explicit approach), then smallest joint change. Try other seeds only if the observed start fails; report direction and roll changes.
+- Tip ramps charge a small travel allowance for newer observations against the same joint/tip speed limits.
 
 - Card map keys are strings. A fixed joint's axis does not affect a tip pose.
 - Tip speed budgets include targets at their already observed positions.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Tool points and directions fixed to a URDF link.
+//! Tool points and orientations fixed to a URDF link.
 
 pub(crate) mod inverse;
 
@@ -33,6 +33,9 @@ fn cross(a: V, b: V) -> V {
 fn norm(a: V) -> f64 {
     a[0].hypot(a[1]).hypot(a[2])
 }
+fn angle_deg(from: V, to: V) -> f64 {
+    norm(cross(from, to)).atan2(dot(from, to)).to_degrees()
+}
 fn unit(a: V) -> Option<V> {
     let max = a.into_iter().map(f64::abs).fold(0., f64::max);
     if max == 0. || !a.iter().all(|x| x.is_finite()) {
@@ -50,6 +53,65 @@ fn rotate(v: V, axis: V, angle: f64) -> V {
 }
 fn xyz([x, y, z]: V) -> Value {
     json!({ "x":x, "y":y, "z":z })
+}
+
+#[derive(Clone, Copy)]
+struct Orientation {
+    approach: V,
+    across: V,
+}
+
+impl Orientation {
+    fn from_approach(approach: V) -> Self {
+        let approach = unit(approach).expect("validated approach");
+        // A transverse vector fixed to the tip lets us compare twist without
+        // defining a world up or assigning meaning to any one joint.
+        let basis = [X, Y, Z]
+            .into_iter()
+            .min_by(|a, b| dot(approach, *a).abs().total_cmp(&dot(approach, *b).abs()))
+            .expect("three axes");
+        let across = unit(cross(approach, basis)).expect("nonparallel axis");
+        Self { approach, across }
+    }
+
+    fn map(self, f: impl Fn(V) -> V) -> Self {
+        Self {
+            approach: f(self.approach),
+            across: f(self.across),
+        }
+    }
+
+    fn toward(self, approach: V) -> Self {
+        let axis = cross(self.approach, approach);
+        let sine = norm(axis);
+        let across = if sine > 1e-12 {
+            let angle = sine.atan2(dot(self.approach, approach));
+            rotate(self.across, scale(axis, 1. / sine), angle)
+        } else {
+            // A half turn has no unique swing axis; use the transverse vector.
+            self.across
+        };
+        Self { approach, across }
+    }
+
+    fn roll_change_deg(self, to: Self) -> f64 {
+        angle_deg(self.toward(to.approach).across, to.across)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pose {
+    position: V,
+    orientation: Orientation,
+}
+
+impl Pose {
+    fn at_tip(tip: &Tip) -> Self {
+        Self {
+            position: tip.point,
+            orientation: Orientation::from_approach(tip.approach),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,21 +230,19 @@ impl Geometry {
 }
 
 // Walk from the tool towards the root. Prismatic offsets move the point only.
-fn forward(tip: &Tip, chain: &[Segment], q: &[f64]) -> (V, V) {
-    let mut point = tip.point;
-    let mut dir = unit(tip.approach).expect("validated approach");
+fn forward(mut pose: Pose, chain: &[Segment], q: &[f64]) -> Pose {
     for (s, &angle) in chain.iter().zip(q) {
         if s.slide {
-            point = add(point, scale(s.axis, angle));
+            pose.position = add(pose.position, scale(s.axis, angle));
         } else {
-            point = rotate(point, s.axis, angle);
-            dir = rotate(dir, s.axis, angle);
+            pose.position = rotate(pose.position, s.axis, angle);
+            pose.orientation = pose.orientation.map(|v| rotate(v, s.axis, angle));
         }
         let orient = |v: V| std::array::from_fn(|i| (0..3).map(|j| v[j] * s.rotation[j][i]).sum());
-        point = add(orient(point), s.origin);
-        dir = orient(dir);
+        pose.position = add(orient(pose.position), s.origin);
+        pose.orientation = pose.orientation.map(orient);
     }
-    (point, dir)
+    pose
 }
 
 fn coordinates(chain: &[Segment], obs: &Observation) -> Result<Vec<f64>, &'static str> {
@@ -204,12 +264,85 @@ impl BodyView {
         let mut tips = serde_json::Map::new();
         for (name, t) in &self.card.tips {
             let chain = &self.geometry.chains[name];
-            let (p, a) = forward(t, chain, &coordinates(chain, obs)?);
+            let pose = forward(Pose::at_tip(t), chain, &coordinates(chain, obs)?);
+            let p = pose.position;
             if !p.into_iter().all(f64::is_finite) {
                 return Err("Check the URDF dimensions and joint observations; the tip position is not finite.");
             }
-            tips.insert(name.clone(), json!({"position":xyz(p),"approach":xyz(a)}));
+            tips.insert(
+                name.clone(),
+                json!({"position":xyz(p),"approach":xyz(pose.orientation.approach)}),
+            );
         }
         Ok(tips.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roll_is_defined_when_the_approach_reverses() {
+        // docs/rcp.md:881-883. Use x as the half-turn axis, then twist
+        // 45 degrees about -z. Reversing z itself contributes no roll.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let planned = Orientation {
+            approach: [0., 0., -1.],
+            across: [c, -c, 0.],
+        };
+        assert!((observed.roll_change_deg(planned) - 45.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tip_pose_applies_joint_and_fixed_origins_in_the_root_frame() {
+        // docs/rcp.md:772-775. With the pan at 90 degrees, the tip point
+        // goes through [0, 0.2, -0.8], [-0.2, 0, -0.8], [-0.8, -0.2, 0].
+        let xml = r#"<robot name="arm">
+            <link name="base"/><link name="pan_link"/><link name="tip_link"/>
+            <joint name="pan" type="revolute">
+                <parent link="base"/><child link="pan_link"/>
+                <origin xyz="1 2 3" rpy="1.5707963267948966 0 1.5707963267948966"/>
+                <axis xyz="0 0 1"/>
+                <limit lower="-2" upper="2" velocity="1" effort="1"/>
+            </joint>
+            <joint name="mount" type="fixed">
+                <parent link="pan_link"/><child link="tip_link"/>
+                <origin xyz="0 0.2 -0.3" rpy="0 1.5707963267948966 0"/>
+            </joint>
+        </robot>"#;
+        let mut card: RobotCard =
+            serde_yaml::from_str(include_str!("../../tests/fixtures/body-arm-card.yaml")).unwrap();
+        card.groups = BTreeMap::from([("arm".into(), vec!["pan".into()])]);
+        card.tips.insert(
+            "arm".into(),
+            Tip {
+                link: "tip_link".into(),
+                point: [0.5, 0., 0.],
+                approach: [0., 0., -1.],
+            },
+        );
+        let (_, _, geometry) =
+            super::super::urdf::parse(std::path::Path::new("arm.urdf"), xml.as_bytes(), &card)
+                .unwrap();
+        assert_eq!(geometry.frame.as_deref(), Some("base"));
+        let pose = forward(
+            Pose::at_tip(&card.tips["arm"]),
+            &geometry.chains["arm"],
+            &[0., std::f64::consts::FRAC_PI_2],
+        );
+        for (got, want) in [
+            (pose.position, [0.2, 1.8, 3.]),
+            (pose.orientation.approach, [0., 0., -1.]),
+            (pose.orientation.across, [0., 1., 0.]),
+        ] {
+            for (got, want) in got.into_iter().zip(want) {
+                assert!((got - want).abs() < 1e-12);
+            }
+        }
     }
 }
