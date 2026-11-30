@@ -313,6 +313,14 @@ pub enum BagError {
         /// What stopped the upgrade, and the remedy.
         reason: String,
     },
+    /// A schema-hash remap could not be installed on a reader (see
+    /// `BagReader::install_hash_remap`): one is already installed, or the
+    /// reader has already served its frames without it.
+    #[error("schema hash remap: {reason}")]
+    HashRemap {
+        /// Why the remap was refused.
+        reason: String,
+    },
 }
 
 impl From<mcap::McapError> for BagError {

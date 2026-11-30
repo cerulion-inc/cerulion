@@ -229,6 +229,7 @@ fn migrate_with_yes(input: &Path, out: Option<PathBuf>) -> CliResult<MigrateOutc
             out,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -397,6 +398,7 @@ fn a_flow_style_legacy_bag_migrates_and_keeps_its_siblings() {
             out: None,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -438,6 +440,7 @@ fn the_listing_names_every_stripped_key_by_path_and_line() {
             out: None,
             dry_run: true,
             assume_yes: false,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -694,6 +697,7 @@ fn the_date_is_the_only_thing_the_caller_supplies() {
                 out: Some(out.clone()),
                 dry_run: false,
                 assume_yes: true,
+                ..Default::default()
             },
             MigrationStamp::at_epoch_ns(ns),
             false,
@@ -726,6 +730,7 @@ fn dry_run_writes_nothing_and_wins_over_yes() {
             // BOTH set: --dry-run must win.
             dry_run: true,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         true,
@@ -764,6 +769,7 @@ fn an_interactive_yes_writes_and_an_interactive_no_does_not() {
             out: Some(dir.path().join("no.mcap")),
             dry_run: false,
             assume_yes: false,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         true,
@@ -785,6 +791,7 @@ fn an_interactive_yes_writes_and_an_interactive_no_does_not() {
             out: Some(dir.path().join("yes.mcap")),
             dry_run: false,
             assume_yes: false,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         true,
@@ -808,6 +815,7 @@ fn a_non_tty_run_without_yes_refuses_and_names_both_escape_hatches() {
             out: None,
             dry_run: false,
             assume_yes: false,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -845,6 +853,7 @@ fn a_bag_whose_graph_already_parses_is_refused_with_nothing_to_do() {
             out: None,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -880,6 +889,7 @@ fn a_bag_with_no_embedded_graph_is_refused_by_name() {
             out: None,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -912,6 +922,7 @@ fn a_torn_bag_is_refused_and_pointed_at_the_path_that_does_exist() {
             out: None,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -948,6 +959,7 @@ fn real_yaml_damage_is_refused_rather_than_rewritten() {
             out: None,
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -994,6 +1006,7 @@ fn an_output_that_already_exists_is_refused_and_left_alone() {
             out: Some(out.clone()),
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
@@ -1021,6 +1034,7 @@ fn the_input_bag_can_never_be_the_output() {
             out: Some(dir.path().join(".").join("legacy.mcap")),
             dry_run: false,
             assume_yes: true,
+            ..Default::default()
         },
         MigrationStamp::at_epoch_ns(FIXED_STAMP_NS),
         false,
