@@ -8,6 +8,8 @@ use cerulion_rcp::{
 };
 use serde::Deserialize;
 
+mod grip;
+pub(crate) use grip::GripSession;
 mod gripper;
 mod plan;
 pub(crate) use plan::motion;
@@ -164,6 +166,7 @@ pub(super) fn command_frame(call_id: u64, command: Command) -> Result<String, St
 
 struct Call<'a> {
     host: &'a ToolHost,
+    grips: &'a GripSession,
     name: &'a str,
     digest: String,
 }
@@ -200,7 +203,11 @@ impl Call<'_> {
             code,
             guidance.as_deref().unwrap_or(message),
             receipt.as_ref(),
-            extra,
+            if code == "local_only" {
+                extra
+            } else {
+                self.with_current_grip(extra)
+            },
         )
     }
 
@@ -243,7 +250,9 @@ impl Call<'_> {
             "reason": HOLD,
             "receipt": receipt.map(|r| json!({"seq":r.seq,"hash":r.entry_hash})),
         });
-        CallToolResult::success(vec![ContentBlock::text(result.to_string())])
+        CallToolResult::success(vec![ContentBlock::text(
+            self.with_current_grip(result).to_string(),
+        )])
     }
 
     /// Deny the command when its MCP request was cancelled before it was
@@ -269,7 +278,7 @@ impl Call<'_> {
                         "the call was not published: its receipt could not be written"
                     },
                     None,
-                    Value::Null,
+                    self.with_current_grip(Value::Null),
                 )
             })
     }
@@ -365,29 +374,35 @@ impl ToolHost {
     pub(super) async fn arm_call(
         &self,
         body: &Arc<BodyView>,
+        grips: &GripSession,
         name: &str,
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> CallToolResult {
         let call = Call {
             host: self,
+            grips,
             name,
             digest: args_digest(&Value::Object(args.clone())),
         };
         let answer: Result<CallToolResult, CallToolResult> = async {
             match name {
                 STATE if args.is_empty() => {
-                    let observation = self
+                    let (observation, arrived) = self
                         .driver_observation(crate::caller::remote().is_some())
                         .map_err(|reason| call.deny("local_only", &reason))?
                         .ok_or_else(|| {
                             call.deny("source_stale", "no driver observation has arrived")
-                        })?
-                        .0;
+                        })?;
                     let tips = body
                         .observed_tips(&observation)
                         .map_err(|message| call.deny("source_stale", message))?;
                     let mut state = json!(observation);
+                    let groups =
+                        call.grip_at((arrived.elapsed() < FRESH).then_some(&observation), None);
+                    if !groups.is_empty() {
+                        state["grip"] = groups.into();
+                    }
                     if body.tip_names().len() != 0 {
                         state["tips"] = tips;
                     }
@@ -429,6 +444,7 @@ impl ToolHost {
         }
         let (observation, arrived) = call.fresh_driver_observation()?;
         let generation = self.stops.stop_generation.load(Ordering::SeqCst);
+        let engages = self.stops.engages.load(Ordering::SeqCst);
         if observation.stop.latched || observation.stop.generation != generation {
             return Err(call.deny(
                 "estopped",
@@ -438,7 +454,7 @@ impl ToolHost {
         let plan::PlannedMove {
             targets,
             extra,
-            grasp,
+            gripper,
         } = request.resolve(body, call, &observation).await?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
@@ -485,6 +501,14 @@ impl ToolHost {
             )
         };
         let published = dispatch.published().await;
+        let mut released = JsonObject::new();
+        if let Some(name) = gripper.as_deref().filter(|_| published) {
+            if call.name == RELEASE {
+                released = call.grip_at(Some(&observation), Some(name));
+            }
+            // The driver may now be opening or closing. A refused dispatch leaves the old grasp alone.
+            call.grips.forget(name);
+        }
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
             entry.stage = Stage::Dispatched;
         }
@@ -522,6 +546,7 @@ impl ToolHost {
         if !certain {
             self.estop(&stop).await;
         }
+        let outcome_seq = answer.as_ref().map_or(0, |o| o.observation_seq);
         let completed = answer
             .as_ref()
             .ok()
@@ -531,21 +556,36 @@ impl ToolHost {
         if certain && !receipted {
             self.estop(&stop).await;
         }
-        if let Some(grip) = grasp {
-            let measured = match completed.filter(|_| receipted) {
-                Some((seq, generation)) => self.settled_grip(&grip, seq, generation, fence).await,
-                None => None,
+        if let Some(name) = gripper.filter(|_| call.name == GRASP) {
+            let grip = body.gripper(&name).0;
+            let measured = if let Some((seq, generation)) = completed.filter(|_| receipted) {
+                let reading = self.settled_grip(grip, seq, generation, fence).await;
+                if let Some((true, position, seq)) = reading {
+                    call.grips
+                        .start(name, grip, position, seq, generation, engages);
+                }
+                reading
+            } else {
+                None
             };
             fields.insert(
                 "holding".into(),
-                json!(measured.map(|(holding, _)| holding)),
+                json!(measured.map(|(holding, _, _)| holding)),
             );
-            fields.insert("gripper_position".into(), json!(measured.map(|(_, p)| p)));
+            fields.insert(
+                "gripper_position".into(),
+                json!(measured.map(|(_, p, _)| p)),
+            );
             if measured.is_none() {
                 fields.insert(
                     "holding_detail".into(),
                     "Grip was not confirmed. Read state and look before moving the hand.".into(),
                 );
+            }
+        }
+        if call.name != GRASP {
+            if let Some(grip) = call.grip_after(outcome_seq, engages, released).await {
+                fields.insert("grip".into(), grip);
             }
         }
         Ok(motion_result(fields))
@@ -618,6 +658,7 @@ impl ToolHost {
         call: &Call<'_>,
         cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let engages = self.stops.engages.load(Ordering::SeqCst);
         call.check_cancel(cancel.as_ref())?;
         let scope = call.scope()?;
         let id = self.next_call_id();
@@ -647,7 +688,12 @@ impl ToolHost {
             Err(error) if published => Err(error.to_string()),
             Err(error) => return Err(call.dispatch_failure(error)),
         };
-        Ok(call.terminal(id, answer).0)
+        let seq = answer.as_ref().map_or(0, |o| o.observation_seq);
+        let (mut fields, _) = call.terminal_fields(id, answer, JsonObject::new());
+        if let Some(grip) = call.grip_after(seq, engages, JsonObject::new()).await {
+            fields.insert("grip".into(), grip);
+        }
+        Ok(motion_result(fields))
     }
 }
 

@@ -2,7 +2,6 @@
 //! Convert arm requests into limited joint targets from one observation.
 use super::*;
 use crate::body::kinematics::inverse::{PlanError, TipGoal, MAX_TIP_SPEED};
-use crate::body::Gripper;
 
 pub(crate) fn motion(body: &BodyView, name: &str) -> bool {
     matches!(name, MOVE | HOLD)
@@ -109,7 +108,7 @@ fn admit(
 pub(super) struct PlannedMove {
     pub targets: IndexMap<String, JointTarget>,
     pub extra: JsonObject,
-    pub grasp: Option<Gripper>,
+    pub gripper: Option<String>,
 }
 
 pub(super) enum Request {
@@ -145,7 +144,7 @@ impl Request {
             return Ok(Self::Joints(PlannedMove {
                 targets: admit(body, call, t.targets)?,
                 extra: JsonObject::new(),
-                grasp: None,
+                gripper: None,
             }));
         }
         if matches!(call.name, GRASP | RELEASE) {
@@ -173,7 +172,7 @@ impl Request {
             return Ok(Self::Joints(PlannedMove {
                 targets,
                 extra: JsonObject::from_iter([("gripper".into(), json!(name))]),
-                grasp: close.then(|| g.clone()),
+                gripper: Some(name.to_owned()),
             }));
         }
         let t: TipGoal = object.and_then(|a| serde_json::from_value(a).ok())
@@ -205,7 +204,7 @@ impl Request {
                 Ok(PlannedMove {
                     targets: admit(body, call, targets)?,
                     extra: JsonObject::from_iter([("tip".into(), report)]),
-                    grasp: None,
+                    gripper: None,
                 })
             }
         }

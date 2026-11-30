@@ -27,6 +27,7 @@ use crate::body::BODY_URI;
 use crate::caller::CALLER_HEADER;
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
+use crate::tools::arm::GripSession;
 use crate::tools::ToolHost;
 use crate::{Rcp, RcpdError, GRAPH_URI, RCP_CAPABILITY_KEY, SERVER_NAME, STATE_URI_PREFIX};
 
@@ -38,6 +39,7 @@ pub struct RcpServer {
     feed: GraphFeed,
     legacy_subscription: Arc<Mutex<Option<AbortHandle>>>,
     tools: Option<Arc<ToolHost>>,
+    grips: GripSession,
     state: Arc<Vec<StateResource>>,
 }
 
@@ -48,6 +50,7 @@ impl RcpServer {
             feed,
             legacy_subscription: Arc::new(Mutex::new(None)),
             tools: None,
+            grips: GripSession::default(),
             state: Arc::new(Vec::new()),
         }
     }
@@ -58,6 +61,7 @@ impl RcpServer {
         Self {
             feed,
             legacy_subscription: Arc::new(Mutex::new(None)),
+            grips: tools.grips.new_session(),
             tools: Some(tools),
             state: Arc::new(state),
         }
@@ -240,9 +244,12 @@ impl ServerHandler for RcpServer {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
         let token = context.ct.clone();
-        let call = host.call_mcp(request.name.into_owned(), request.arguments, move || {
-            token.is_cancelled()
-        });
+        let call = host.call_mcp(
+            &self.grips,
+            request.name.into_owned(),
+            request.arguments,
+            move || token.is_cancelled(),
+        );
         match remote_caller(&context)? {
             Some(caller) => Ok(crate::caller::scope(caller, call).await.into()),
             None => Ok(call.await.into()),
