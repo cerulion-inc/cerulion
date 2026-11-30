@@ -102,10 +102,13 @@ Rules that must not drift:
   a publisher-opaque field; all refused before any cdylib loads. When both an exit-4 and
   an exit-2 problem exist, exit 4 wins.
 - **Schema-drift preflight (exit 2)**: each produced topic's recorded first-frame schema
-  hash (only when the bag channel's recorded hash recipe matches the current one) is
-  compared against the current workspace's BEFORE any cdylib loads; drift refuses with
-  per-topic recorded/current hashes plus both remediations (re-record, or check out
-  recording-era schemas). Legacy-recipe channels deliberately skip the check.
+  hash (only when the bag channel's recorded hash recipe matches the current one, or is
+  the previous one and `bag_hash_remap::EarlierHashes` maps its hash, in which case the
+  reader serves the mapped hash) is compared against the current workspace's BEFORE any
+  cdylib loads; drift refuses with per-topic recorded/current hashes plus both
+  remediations (re-record, or check out recording-era schemas). Other legacy-recipe
+  channels, and previous-recipe channels no definition reproduces, deliberately skip the
+  check.
 - **Discovered-topic carve-out**: a recorded topic outside the bag's embedded graph that
   is marked `source: discovered` lands in the unmodelled class and is SKIPPED with one
   warn, never a bag↔graph mismatch. A malformed `record_coverage.json` is treated as

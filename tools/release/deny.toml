@@ -58,8 +58,9 @@ version = 2
 yanked = "warn"
 
 # Accepted advisories, each with a reason. Vulnerabilities are ignored
-# here only when the lockfile cannot fix them; RUSTSEC-2026-0041 below is
-# the one such entry, and its comment says when it goes.
+# here only when the lockfile cannot fix them; RUSTSEC-2026-0041 and
+# RUSTSEC-2026-0620 below are the two such entries, and each comment says
+# when it goes.
 ignore = [
     # lz4_flex 0.10.0, RUSTSEC-2026-0041 (block decompression can expose
     # uninitialised memory). zenoh-transport 1.10.1 requires lz4_flex ^0.10
@@ -73,6 +74,23 @@ ignore = [
     # requires lz4_flex >= 0.11.6, or immediately if anything enables
     # `transport_compression`. Ignores this advisory id only.
     { id = "RUSTSEC-2026-0041", reason = "lz4_flex 0.10.0: non-optional dep of zenoh-transport 1.10.1, no patched 0.10 release, transport_compression never enabled so no affected function is compiled in" },
+    # curve25519-dalek 4.1.3 and 5.0.0-rc.0, RUSTSEC-2026-0620 (the AVX-512
+    # backend can compute a wrong scalar multiplication on an attacker-chosen
+    # point). The fix is curve25519-dalek >= 5.1.0, and the lockfile cannot
+    # reach it: ed25519-dalek 2.2.0 requires curve25519-dalek "4" and
+    # pake-cpace 0.1.7 requires "4.1", and no 4.x release is patched; iroh-base
+    # 1.0.2 requires "=5.0.0-rc.0" (ed25519-dalek 3.0.0-rc.0 follows it).
+    # `cargo update -p curve25519-dalek@4.1.3` and `@5.0.0-rc.0` both lock 0
+    # packages. The affected code is not compiled into a stable build: 4.1.3
+    # compiles its AVX-512 backend only under `cfg(nightly)`, which its build
+    # script sets only when rustc is a nightly (src/backend/mod.rs), and
+    # 5.0.0-rc.0 only under `--cfg curve25519_dalek_backend="unstable_avx512"`
+    # on a nightly, which no cerulion build sets. Releases build on stable
+    # (.github/workflows/release.yml and release-artifacts.yml). DROP this
+    # entry when ed25519-dalek, pake-cpace and iroh-base allow
+    # curve25519-dalek >= 5.1.0, and re-check it if any shipped build moves to
+    # a nightly toolchain. Ignores this advisory id only.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 and 5.0.0-rc.0: fix needs >= 5.1.0, which ed25519-dalek 2.2.0, pake-cpace 0.1.7 and iroh-base 1.0.2 do not allow; the AVX-512 backend is compiled only on a nightly toolchain, and releases build on stable" },
     # rustls-pemfile 2.2.0 is UNMAINTAINED-class (RUSTSEC-2025-0134), not a
     # vulnerability: its PEM parsing moved into rustls-pki-types. It reaches us
     # only through zenoh-link-commons 1.10.1, which parses the QUIC/TLS
