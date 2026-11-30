@@ -66,7 +66,7 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
         if has_grippers {
             match name {
                 GRASP => description.push_str(" After holding=true, check grip in state and each carry result. Slipping means the jaw has moved more than 3% of its full stroke toward closed since grasp."),
-                RELEASE => description.push_str(" The grip entry for the opening gripper describes its last reading before release."),
+                RELEASE => description.push_str(" After opening, gripper_position is the measured jaw position and holding is false when the jaw is open; null means unconfirmed."),
                 STATE => description.push_str(" The grip object reports each active gripper. A null slipping or holding value needs a fresh joint reading."),
                 _ => description.push_str(" While carrying, check grip for each active gripper group."),
             }
@@ -527,14 +527,13 @@ impl ToolHost {
             )
         };
         let published = dispatch.published().await;
-        let mut released = JsonObject::new();
-        if published {
-            if let Some(name) = gripper.as_deref().filter(|_| call.name == RELEASE) {
-                released = call.grip_at(Some(&observation), Some(name));
-            }
-            // Any published target can move a jaw, including a direct joint command.
-            call.grips.forget_addressed(&addressed);
-        }
+        let release = gripper.as_deref().filter(|_| call.name == RELEASE);
+        let settled = if published {
+            call.grips
+                .end_addressed(&addressed, release, generation, engages)
+        } else {
+            None
+        };
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
             entry.stage = Stage::Dispatched;
         }
@@ -582,13 +581,13 @@ impl ToolHost {
         if certain && !receipted {
             self.estop(&stop).await;
         }
-        if let Some(name) = gripper.filter(|_| call.name == GRASP) {
-            let grip = body.gripper(&name).0;
+        if let Some(name) = gripper.as_ref().filter(|_| call.name == GRASP) {
+            let grip = body.gripper(name).0;
             let measured = if let Some((seq, generation)) = completed.filter(|_| receipted) {
                 let reading = self.settled_grip(grip, seq, generation, fence).await;
                 if let Some((true, position, seq)) = reading {
                     call.grips
-                        .start(name, grip, position, seq, generation, engages);
+                        .start(name.clone(), grip, position, seq, generation, engages);
                 }
                 reading
             } else {
@@ -610,9 +609,17 @@ impl ToolHost {
             }
         }
         if call.name != GRASP {
-            if let Some(grip) = call.grip_after(outcome_seq, engages, released).await {
-                fields.insert("grip".into(), grip);
-            }
+            let released = release.map(|name| grip::Released {
+                name,
+                jaw: body.gripper(name).0,
+                settled,
+                before: observation.seq,
+                generation,
+                completed: receipted
+                    && completed.is_some_and(|(seq, g)| g == generation && seq > observation.seq),
+            });
+            call.add_grip_after(&mut fields, outcome_seq, engages, released)
+                .await;
         }
         Ok(motion_result(fields))
     }
@@ -721,9 +728,7 @@ impl ToolHost {
         };
         let seq = answer.as_ref().map_or(0, |o| o.observation_seq);
         let (mut fields, _) = call.terminal_fields(id, answer, JsonObject::new());
-        if let Some(grip) = call.grip_after(seq, engages, JsonObject::new()).await {
-            fields.insert("grip".into(), grip);
-        }
+        call.add_grip_after(&mut fields, seq, engages, None).await;
         Ok(motion_result(fields))
     }
 }

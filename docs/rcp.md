@@ -960,8 +960,12 @@ joint has closed by **more than 3%** of its stroke since grasp. At exactly 3% it
 is false. If it is true, set the object down where it is safe and grasp it again.
 This detects jaw movement; an object can also turn without moving the jaws.
 
-A published `release` reports its gripper just before opening and ends that
-grasp. A reading with `holding: false` is reported once and ends tracking.
+A published `release` ends that grasp. Its answer uses the fresh joint reading after opening.
+`gripper_position` gives the reading; `holding` is false at or within 5% of the
+full stroke from open, or null if opening is incomplete or unconfirmed. The
+final `grip` entry uses that reading to report slip from the grasp baseline,
+even if the jaw falls short of open. A reading with `holding: false` is
+reported once and ends tracking.
 A new grasp replaces the old one only with a confirmed hold. A refused command
 that never reaches the driver leaves the grasp alone. An e-stop forgets all
 grasps, including after clearing it. The daemon keeps baselines only in memory
