@@ -4254,6 +4254,8 @@ For `cerulion connect` / `login` and the WAN plane. See
 
 For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental) and [arm driver tools](rcp.md#arm-driver-tools).
 
+RCP 2 [stops unanswered moves](rcp.md#arm-driver-tools) before a stdio or HTTP shutdown completes.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_RCP` | Selects which Robot Context Protocol behaviour `cerulion-rcpd` serves. Unset or `1` selects RCP 1 (the default); `2` selects RCP 2 (experimental and incomplete). Any other value, including the empty string, refuses to start with one stderr line naming the allowed values and the given value, and exits with status 2 before opening the manifest, the transport or the receipt lock. Read once at launch, logged at `info` level (`rcp`) and reported in the MCP `initialize` result under `capabilities.experimental["cerulion.rcp"]`. Under RCP 2 the daemon starts stopped on every start by creating `<receipts>.estop` when absent, `estop_clear` opens only the in-memory latch without deleting the file, and `limits.estop_clear: operator` refuses to start with one stderr line and exit status 2. |

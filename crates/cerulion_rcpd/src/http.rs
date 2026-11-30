@@ -20,8 +20,10 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::net::TcpListener;
 use tower_service::Service;
 
+use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::server::RcpServer;
+use crate::tools::ToolHost;
 use crate::RcpdError;
 
 type HttpResponse = Response<BoxBody<Bytes, Infallible>>;
@@ -76,6 +78,7 @@ pub struct HttpServer {
     listener: TcpListener,
     token: BearerToken,
     mcp: McpService,
+    shutdown_host: Option<Arc<ToolHost>>,
 }
 
 impl HttpServer {
@@ -117,7 +120,30 @@ impl HttpServer {
             listener,
             token,
             mcp,
+            shutdown_host: None,
         })
+    }
+
+    /// Bind a daemon listener. On shutdown, finish pending arm moves
+    /// through the shared tool host before returning.
+    ///
+    /// # Errors
+    ///
+    /// [RcpdError::Bind] when the address cannot be bound.
+    pub async fn bind_with_tools(
+        addr: SocketAddr,
+        token: BearerToken,
+        feed: GraphFeed,
+        host: Arc<ToolHost>,
+        state: Vec<StateResource>,
+    ) -> Result<Self, RcpdError> {
+        let session_host = host.clone();
+        let mut server = Self::bind_serving(addr, token, move || {
+            RcpServer::with_tools(feed.clone(), session_host.clone(), state.clone())
+        })
+        .await?;
+        server.shutdown_host = Some(host);
+        Ok(server)
     }
 
     /// The bound address.
@@ -169,6 +195,9 @@ impl HttpServer {
             });
         }
         self.mcp.config.cancellation_token.cancel();
+        if let Some(host) = self.shutdown_host {
+            host.end_session().await;
+        }
     }
 }
 
