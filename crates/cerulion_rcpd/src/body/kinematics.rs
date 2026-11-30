@@ -3,7 +3,7 @@
 
 pub(crate) mod inverse;
 
-use super::{urdf::tag, BodyView, RobotCard, Tip};
+use super::{calibration::Mount, urdf::tag, BodyView, RobotCard, Tip};
 use cerulion_rcp::Observation;
 use roxmltree::Node;
 use serde_json::{json, Value};
@@ -270,18 +270,30 @@ fn chain_to_root<'a>(
     Ok(chain)
 }
 
-// Walk from the tool towards the root. Prismatic offsets move the point only.
+impl Segment {
+    fn orient(&self, v: V, angle: f64) -> V {
+        let v = if self.slide {
+            v
+        } else {
+            rotate(v, self.axis, angle)
+        };
+        std::array::from_fn(|i| (0..3).map(|j| v[j] * self.rotation[j][i]).sum())
+    }
+
+    fn point_to_parent(&self, p: V, angle: f64) -> V {
+        let p = if self.slide {
+            add(p, scale(self.axis, angle))
+        } else {
+            p
+        };
+        add(self.orient(p, angle), self.origin)
+    }
+}
+
 fn forward(mut pose: Pose, chain: &[Segment], q: &[f64]) -> Pose {
     for (s, &angle) in chain.iter().zip(q) {
-        if s.slide {
-            pose.position = add(pose.position, scale(s.axis, angle));
-        } else {
-            pose.position = rotate(pose.position, s.axis, angle);
-            pose.orientation = pose.orientation.map(|v| rotate(v, s.axis, angle));
-        }
-        let orient = |v: V| std::array::from_fn(|i| (0..3).map(|j| v[j] * s.rotation[j][i]).sum());
-        pose.position = add(orient(pose.position), s.origin);
-        pose.orientation = pose.orientation.map(orient);
+        pose.position = s.point_to_parent(pose.position, angle);
+        pose.orientation = pose.orientation.map(|v| s.orient(v, angle));
     }
     pose
 }
@@ -301,6 +313,59 @@ fn coordinates(chain: &[Segment], obs: &Observation) -> Result<Vec<f64>, &'stati
 }
 
 impl BodyView {
+    pub(crate) fn mount_moves(&self, mount: &Mount) -> bool {
+        self.geometry.chains[&mount.link]
+            .iter()
+            .any(|s| s.joint.is_some())
+    }
+
+    pub(crate) fn camera_point(
+        &self,
+        mount: &Mount,
+        optical: V,
+        obs: Option<&Observation>,
+    ) -> Result<(&str, V), (&'static str, &'static str)> {
+        let [w, x, y, z] = mount.orientation;
+        let u = [x, y, z];
+        let rotated = add(
+            optical,
+            scale(
+                cross(u, add(scale(optical, w), cross(u, optical))),
+                2. / (w * w + dot(u, u)),
+            ),
+        );
+        let mut point = add(mount.position, rotated);
+        for s in &self.geometry.chains[&mount.link] {
+            let q = match &s.joint {
+                Some(joint) => {
+                    let j = obs.and_then(|o| o.joints.get(joint)).ok_or((
+                        "source_stale",
+                        "Wait for a full observation of the camera's joint chain, then retry.",
+                    ))?;
+                    if j.velocity.abs() >= 0.02 {
+                        return Err(("camera_moving", "The camera's joint chain is moving. Let it settle, look again, then retry locate."));
+                    }
+                    j.position
+                }
+                None => 0.,
+            };
+            point = s.point_to_parent(point, q);
+        }
+        if !point.into_iter().all(f64::is_finite) {
+            return Err((
+                "source_stale",
+                "Check the camera calibration and joint readings, then retry locate.",
+            ));
+        }
+        Ok((
+            self.geometry
+                .frame
+                .as_deref()
+                .expect("validated mount root"),
+            point,
+        ))
+    }
+
     pub(crate) fn observed_tips(&self, obs: &Observation) -> Result<Value, &'static str> {
         let mut tips = serde_json::Map::new();
         for (name, t) in &self.card.tips {

@@ -35,7 +35,7 @@ use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::journal::DRIVER_OBSERVATION;
 use crate::tools::arm::{self, STATE};
-use crate::tools::look::LOOK;
+use crate::tools::{locate::LOCATE, look::LOOK};
 use crate::{BodyView, Rcp, RcpdError};
 
 const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
@@ -435,7 +435,8 @@ impl RcpManifest {
         }
         if let Some(arm_body) = body.as_ref().filter(|b| b.is_arm()) {
             if let Some(tool) = manifest.tools.iter().find(|tool| {
-                matches!(tool.name.as_str(), STATE | LOOK) || arm::motion(arm_body, &tool.name)
+                matches!(tool.name.as_str(), STATE | LOOK | LOCATE)
+                    || arm::motion(arm_body, &tool.name)
             }) {
                 return Err(body_error(
                     path,

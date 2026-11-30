@@ -33,7 +33,7 @@
 //! holds every published call, and `cerulion bag play --resim all --verify`
 //! re-injects them and recomputes the answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -62,6 +62,8 @@ pub const MAX_CALL_JSON_BYTES: usize = MAX_CALL_BYTES as usize - 1024;
 const IDLE: Duration = Duration::from_millis(1);
 pub(crate) const DRIVER_OBSERVATION: &str = "\0driver.observation";
 pub(crate) const DRIVER_FRESHNESS: Duration = Duration::from_secs(1);
+// Keep enough recent samples to join a slower camera stream to driver time.
+const DRIVER_HISTORY: usize = 64;
 
 /// Why a journaled call produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -219,14 +221,23 @@ impl ArmDispatch {
     }
 }
 
-/// The newest frame per state resource name.
-type NewestState = Arc<Mutex<BTreeMap<String, Option<StateFrame>>>>;
+/// The newest frame per state resource, plus a bounded driver history.
+type NewestState = Arc<Mutex<BTreeMap<String, VecDeque<StateFrame>>>>;
 
 #[derive(Clone)]
 struct StateFrame {
     text: String,
     remotely_visible: bool,
     arrived: Instant,
+    origin: u128,
+    source_stamp_ns: Option<u64>,
+    source_epoch: Instant,
+}
+
+// Index the raw frame here; the caller validates the matched observation.
+#[derive(serde::Deserialize)]
+struct ObservationStamp {
+    observed_at_ns: u64,
 }
 
 pub(crate) fn captured_state_visible(
@@ -275,7 +286,10 @@ impl Journal {
         let (normal, normal_rx) = mpsc::channel();
         let (urgent, urgent_rx) = mpsc::channel();
         let newest: NewestState = Arc::new(Mutex::new(
-            state.iter().map(|s| (s.name.clone(), None)).collect(),
+            state
+                .iter()
+                .map(|s| (s.name.clone(), VecDeque::new()))
+                .collect(),
         ));
         let state_topics = Arc::new(
             state
@@ -496,11 +510,31 @@ impl Journal {
     /// admitted when it was captured, and the topic admits remote access now
     /// (its lease is held across the read).
     pub(crate) fn remote_sample(&self, name: &str) -> Result<Option<(String, Instant)>, String> {
-        let _lease = match self.state_topics.get(name) {
-            Some(topic) => Some(self.remote_lease(topic)?),
-            None => None,
-        };
+        let _lease = self.state_lease(name)?;
         self.state_sample(name, true)
+    }
+
+    fn state_lease(&self, name: &str) -> Result<Option<RemoteTopicLease>, String> {
+        self.state_topics
+            .get(name)
+            .map(|topic| self.remote_lease(topic))
+            .transpose()
+    }
+
+    pub(crate) fn driver_sample_at(
+        &self,
+        stamp_ns: u64,
+        image_arrived: Instant,
+        remote: bool,
+    ) -> Result<Option<(String, Instant)>, String> {
+        let _lease = if remote {
+            self.state_lease(DRIVER_OBSERVATION)?
+        } else {
+            None
+        };
+        self.select_state(DRIVER_OBSERVATION, remote, |frame| {
+            frame.source_stamp_ns == Some(stamp_ns) && frame.source_epoch <= image_arrived
+        })
     }
 
     /// Remote admission on `topic` now, held while a remote read of it runs.
@@ -515,8 +549,20 @@ impl Journal {
         name: &str,
         remote: bool,
     ) -> Result<Option<(String, Instant)>, String> {
+        self.select_state(name, remote, |_| true)
+    }
+
+    fn select_state(
+        &self,
+        name: &str,
+        remote: bool,
+        matches: impl Fn(&StateFrame) -> bool,
+    ) -> Result<Option<(String, Instant)>, String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.get(name).and_then(Option::as_ref) {
+        match state
+            .get(name)
+            .and_then(|frames| frames.iter().rev().find(|frame| matches(frame)))
+        {
             Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
@@ -529,13 +575,14 @@ impl Journal {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn age_driver_observation_for_test(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let frames = state
             .get_mut(DRIVER_OBSERVATION)
-            .and_then(Option::as_mut)
-            .expect("cached driver observation")
-            .arrived = Instant::now() - DRIVER_FRESHNESS;
+            .expect("configured driver observation");
+        assert!(!frames.is_empty(), "cached driver observation");
+        for frame in frames {
+            frame.arrived = Instant::now() - DRIVER_FRESHNESS;
+        }
     }
 }
 
@@ -880,7 +927,11 @@ impl Ports {
 
     fn refresh_state(&mut self) {
         for (name, topic, subscriber) in &self.state {
-            if let Some(frame) = drain_stamped_strings(subscriber, topic).pop() {
+            let drained = drain_stamped_strings(subscriber, topic);
+            if !drained.is_empty() {
+                let driver = name == DRIVER_OBSERVATION;
+                let keep = if driver { DRIVER_HISTORY } else { 1 };
+                let skip = drained.len().saturating_sub(keep);
                 let arrived = Instant::now();
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
@@ -888,28 +939,43 @@ impl Ports {
                 let local_scope = self
                     .manager
                     .retain_local_topic_scope(topic, cerulion_core::transport::TeardownWait::Never);
-                let remotely_visible =
-                    self.manager
-                        .topic_publisher_nodes(topic)
-                        .is_ok_and(|publishers| {
-                            captured_state_visible(
-                                matches!(&local_scope, Ok(None)),
-                                frame.origin,
-                                &publishers,
-                            )
-                        });
+                let publishers = self.manager.topic_publisher_nodes(topic);
+                let producer_allowed = matches!(&local_scope, Ok(None));
                 drop(local_scope);
-                self.newest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(
-                        name.clone(),
-                        Some(StateFrame {
-                            text: frame.text,
-                            remotely_visible,
-                            arrived,
+                let mut state = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+                let frames = state.get_mut(name).expect("configured state resource");
+                for frame in drained.into_iter().skip(skip) {
+                    let source_stamp_ns = if driver {
+                        serde_json::from_str::<ObservationStamp>(&frame.text)
+                            .ok()
+                            .map(|o| o.observed_at_ns)
+                    } else {
+                        None
+                    };
+                    // Start a new history for a replacement driver or a reset clock.
+                    if !driver
+                        || source_stamp_ns.is_none()
+                        || frames.back().is_some_and(|last| {
+                            last.origin != frame.origin || last.source_stamp_ns > source_stamp_ns
+                        })
+                    {
+                        frames.clear();
+                    }
+                    let source_epoch = frames.back().map_or(arrived, |last| last.source_epoch);
+                    if frames.len() == keep {
+                        frames.pop_front();
+                    }
+                    frames.push_back(StateFrame {
+                        text: frame.text,
+                        remotely_visible: publishers.as_ref().is_ok_and(|publishers| {
+                            captured_state_visible(producer_allowed, frame.origin, publishers)
                         }),
-                    );
+                        arrived,
+                        origin: frame.origin,
+                        source_stamp_ns,
+                        source_epoch,
+                    });
+                }
             }
         }
     }

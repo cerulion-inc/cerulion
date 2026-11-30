@@ -973,6 +973,41 @@ than 249 bytes), but a topic that cannot be subscribed (for example because
 every subscriber slot is taken) leaves that camera empty (`look` returns
 `source_stale`), logs a warning naming it, and is retried while the daemon
 serves everything else. If the camera thread cannot start, every camera
-stays empty. Each camera is read at most eight frames per pass, so a camera
+stays empty. Each colour or depth topic is read at most eight frames per pass, so a camera
 that publishes faster than the daemon reads it holds up neither the other
 cameras nor a stop.
+
+### Locating a point
+
+With an RCP 2 arm, call `look` on a camera showing `depth: true`. Pick the
+pixel at the centre of the object and call, for example,
+`locate {"camera":"front","x":393,"y":232}`. Integer coordinates start at
+the centre of the top-left pixel; x increases right, y down. The returned
+`point: {x,y,z}` is the visible surface in metres in the named Body `frame`.
+Use it with `move_tip`, choosing a clear waypoint and the desired grasp
+height; it is not the object's centre or a collision-free path.
+
+`camera` and `pixel: {x,y}` identify the requested ray. `depth_m` is the
+median of the nonzero optical-axis depths in its 5 by 5 neighbourhood,
+clipped at the image edge (mean of the middle pair for even counts).
+The tool deprojects the requested pixel using the card's pinhole intrinsics,
+then applies the optical mount and the URDF chain. `seq` and
+`observed_at_ns` identify the depth frame, independent of the colour
+sequence. Each call reads the newest depth frame; look again after motion.
+A chain of only fixed links needs no driver observation. For a moving link,
+the depth image and joint observation must carry the same source timestamp
+from a shared clock, and both must have arrived less than one second ago.
+Get a new image after the driver restarts or its source clock resets. The
+matched observation must include every actuated chain joint and show each speed
+below 0.02 rad/s (rotary) or 0.02 m/s (sliding). Other joints may be moving.
+The daemon does not use a newer pose or interpolate a pose for the image.
+
+`locate` writes a read receipt, sends no command and works while e-stopped.
+Unknown or depthless cameras, out-of-range pixels and wrong arguments give
+`invalid_args`. Missing or unreadable depth, or missing, old or unmatched
+joint state, gives `source_stale`; wait for new frames. A depth PNG must be a single
+image of at most 16 MiB decoded. `no_depth` means every sample in the
+window was zero: choose another pixel or view. `camera_moving` means a
+joint on the camera chain was still moving: let it settle, look and retry.
+Remote calls need capture-time and current access to the depth topic and,
+when used, the driver observation; otherwise they return `local_only`.

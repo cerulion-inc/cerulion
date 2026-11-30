@@ -13,6 +13,12 @@ the `Authorization` header.
 Register depth only for a calibrated card camera on a link of the Body's unique
 URDF tree. Pixel indices address centres.
 
+`locate` is a receipted read. Check the captured and current depth scope. For
+an actuated chain, match the image header's source stamp to a fresh, visible
+joint observation and check the chain speeds in that observation. Transport
+timestamps do not identify the source exposure. Decode off the MCP executor;
+never consult simulation truth.
+
 ## Tests
 
 - In-process tests use isolated `init_for_test` shared memory and unique topics.

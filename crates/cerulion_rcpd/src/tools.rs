@@ -61,6 +61,7 @@ use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
 use crate::{BodyView, Rcp, RcpdError};
 
 pub(crate) mod arm;
+pub(crate) mod locate;
 pub(crate) mod look;
 
 /// The built-in emergency stop tool.
@@ -665,6 +666,7 @@ impl ToolHost {
         if let Some(body) = self.arm_body() {
             out.extend(arm::catalog(body, driver));
             out.push(look::tool());
+            out.push(locate::tool());
         }
         out
     }
@@ -729,6 +731,9 @@ impl ToolHost {
         }
         if name == ESTOP_CLEAR_TOOL {
             return self.estop_clear(&args, None).await;
+        }
+        if let Some(body) = self.arm_body().filter(|_| name == locate::LOCATE) {
+            return self.locate(body, args).await;
         }
         if name == look::LOOK && self.arm_body().is_some() {
             return self.look(args);
