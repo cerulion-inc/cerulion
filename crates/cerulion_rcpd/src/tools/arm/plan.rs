@@ -34,7 +34,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
             "Each waypoint must be within 5 degrees of its interpolated direction. Jaw roll may change by at most 10 degrees from the observation. ",
             "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
             "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
-            "The whole path is checked first, with waypoints at most 4 mm and 2 degrees apart. To back away after release, move straight up first. Choose a clear path. ",
+            "The whole path is checked first, with waypoints at most 4 mm and 2 degrees apart. To back away after release, check that both open jaws clear the object, then move straight up first. The solver does not check collisions. ",
             "The result gives the planned pose, errors and changes in degrees (approach_change_deg and roll_change_deg). ",
             "Read state for the measured pose. waypoints_dispatched and waypoints_completed count progress. An unreachable path sends no motion; tip.failed_waypoint locates the failure. ",
             "Use tip.nearest_reachable_position as the next position if it is clear and suitable; keep the same approach or leave it omitted. ",
@@ -59,7 +59,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":{"gripper":names,"speed":speed}});
         for (name,action) in [
             (GRASP,"Close to the declared closed position. On completion, holding=true means the settled joint stopped more than 5% of its stroke short of closed; it suggests contact, not the identity of an object. holding=false means no such obstruction; null means unconfirmed. gripper_position is the measured joint position."),
-            (RELEASE,"Open to the declared open position to let go. To back away from the object, move straight up first."),
+            (RELEASE,"Open to the declared open position to let go. Before moving straight up, check that neither open jaw is under a rim or overhang."),
         ] {
             tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed is in the joint's units ({units}); the default is 10% of its URDF speed maximum."),schema.clone(),SafetyClass::Reversible));
         }

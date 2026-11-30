@@ -916,7 +916,7 @@ before sending the next segment. A hold, e-stop or cancellation stops the remain
 `waypoints_total` is the size of the admitted plan. If the measured hand leaves the path,
 `path_deviation` stops the sequence. Choose a closer goal if it would require more than
 4096 segments. To back away from an object you just released, move straight up first.
-Choose a clear path: the solver does not check collisions.
+Check that both open jaws can clear the object before lifting. A jaw under a rim or overhang can catch it even when the tip moves straight up. The solver does not check collisions.
 
 The result adds `tip`: `group`, `target`, `planned`, `position_error_m`,
 `approach_error_deg` (null when omitted), `approach_change_deg` (turn) and
