@@ -4,6 +4,7 @@
 
 use super::arm_vectors::{call, Rig, CARD, URDF, WAIT};
 use super::oracle::publish_json;
+use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::CerulionPublisher;
 use native_ros2_messages::sensor_msgs::CompressedImage;
 use serde_json::{json, Value};
@@ -59,6 +60,16 @@ async fn until(rig: &Rig, pixel: &Value, wanted: &str) -> Value {
     })
     .await
     .expect("expected depth or refusal")
+}
+
+async fn until_observed(rig: &Rig, seq: u64) {
+    tokio::time::timeout(WAIT, async {
+        while call(&rig.client, "state", json!({})).await.1["seq"] != seq {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -173,6 +184,16 @@ async fn locate_reads_a_registered_pixel_even_while_stopped_without_publishing()
             &json!({"joints":readings,"seq":seq,"observed_at_ns":stamp,"motion":"moving","operation":null,"stop":{"latched":true,"generation":0}}),
         );
     };
+    observe(
+        &mut rig.driver.observations,
+        0,
+        CAPTURE_NS - 1,
+        0.0,
+        0.0,
+        true,
+    );
+    until_observed(&rig, 0).await;
+    send(&mut wrist, fmt, &uniform);
     observe(&mut rig.driver.observations, 1, CAPTURE_NS, 0.0, 0.02, true);
     until(&rig, &wrist_pixel, "camera_moving").await;
     let right_angle = std::f64::consts::FRAC_PI_2;
@@ -185,13 +206,7 @@ async fn locate_reads_a_registered_pixel_even_while_stopped_without_publishing()
         0.0,
         true,
     );
-    tokio::time::timeout(WAIT, async {
-        while call(&rig.client, "state", json!({})).await.1["seq"] != 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    until_observed(&rig, 2).await;
     // A newer settled wrist must not be used to project the old exposure.
     assert_eq!(
         call(&rig.client, "locate", wrist_pixel.clone()).await.1["error"]["code"],
@@ -241,9 +256,23 @@ async fn locate_reads_a_registered_pixel_even_while_stopped_without_publishing()
     drop(private);
     rig.host.journal().age_driver_observation_for_test();
     assert_eq!(
-        call(&rig.client, "locate", wrist_pixel).await.1["error"]["code"],
+        call(&rig.client, "locate", wrist_pixel.clone()).await.1["error"]["code"],
         "source_stale"
     );
+    let mut replacement = rig
+        .manager
+        .create_publisher_simple(&rig.driver.observation_topic, MaxSliceLen::const_new(4096))
+        .unwrap();
+    observe(&mut replacement, 5, last_ns, 0.0, 0.0, true);
+    until_observed(&rig, 5).await;
+    // Reusing a source stamp in a replacement driver cannot revive old images.
+    assert_eq!(
+        call(&rig.client, "locate", wrist_pixel.clone()).await.1["error"]["code"],
+        "source_stale"
+    );
+    send_at(&mut wrist, fmt, &uniform, last_ns);
+    let point = until(&rig, &wrist_pixel, "ok").await;
+    assert_eq!(point["point"], json!({"x":1.0,"y":2.0,"z":4.0}));
     assert!(
         rig.stages("locate").contains(&"ok".into())
             && rig.stages("locate").contains(&"denied".into())

@@ -43,7 +43,6 @@ use cerulion_core::message::ShmMessage;
 use cerulion_core::transport::egress_scope::RemoteTopicLease;
 use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::{CerulionPublisher, CerulionSubscriber, TransportManager};
-use cerulion_rcp::Observation;
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -232,6 +231,13 @@ struct StateFrame {
     arrived: Instant,
     origin: u128,
     source_stamp_ns: Option<u64>,
+    source_epoch: Instant,
+}
+
+// Index the raw frame here; the caller validates the matched observation.
+#[derive(serde::Deserialize)]
+struct ObservationStamp {
+    observed_at_ns: u64,
 }
 
 pub(crate) fn captured_state_visible(
@@ -518,6 +524,7 @@ impl Journal {
     pub(crate) fn driver_sample_at(
         &self,
         stamp_ns: u64,
+        image_arrived: Instant,
         remote: bool,
     ) -> Result<Option<(String, Instant)>, String> {
         let _lease = if remote {
@@ -526,7 +533,7 @@ impl Journal {
             None
         };
         self.select_state(DRIVER_OBSERVATION, remote, |frame| {
-            frame.source_stamp_ns == Some(stamp_ns)
+            frame.source_stamp_ns == Some(stamp_ns) && frame.source_epoch <= image_arrived
         })
     }
 
@@ -923,7 +930,8 @@ impl Ports {
             let drained = drain_stamped_strings(subscriber, topic);
             if !drained.is_empty() {
                 let driver = name == DRIVER_OBSERVATION;
-                let skip = if driver { 0 } else { drained.len() - 1 };
+                let keep = if driver { DRIVER_HISTORY } else { 1 };
+                let skip = drained.len().saturating_sub(keep);
                 let arrived = Instant::now();
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
@@ -938,13 +946,13 @@ impl Ports {
                 let frames = state.get_mut(name).expect("configured state resource");
                 for frame in drained.into_iter().skip(skip) {
                     let source_stamp_ns = if driver {
-                        Observation::parse(&frame.text)
+                        serde_json::from_str::<ObservationStamp>(&frame.text)
                             .ok()
                             .map(|o| o.observed_at_ns)
                     } else {
                         None
                     };
-                    // Do not join captures across driver replacements or a reset clock.
+                    // Start a new history for a replacement driver or a reset clock.
                     if !driver
                         || source_stamp_ns.is_none()
                         || frames.back().is_some_and(|last| {
@@ -953,7 +961,8 @@ impl Ports {
                     {
                         frames.clear();
                     }
-                    if frames.len() == DRIVER_HISTORY {
+                    let source_epoch = frames.back().map_or(arrived, |last| last.source_epoch);
+                    if frames.len() == keep {
                         frames.pop_front();
                     }
                     frames.push_back(StateFrame {
@@ -964,6 +973,7 @@ impl Ports {
                         arrived,
                         origin: frame.origin,
                         source_stamp_ns,
+                        source_epoch,
                     });
                 }
             }

@@ -137,7 +137,7 @@ impl ToolHost {
                 .ok_or(stale)?;
             Some(
                 self.journal
-                    .driver_sample_at(stamp_ns, crate::caller::remote().is_some())
+                    .driver_sample_at(stamp_ns, capture.arrived, crate::caller::remote().is_some())
                     .map_err(|_| {
                         (
                             "local_only",
