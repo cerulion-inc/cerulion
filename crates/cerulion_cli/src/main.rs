@@ -830,10 +830,15 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             use cerulion_cli_engine::bag_migrate;
             use std::io::IsTerminal as _;
 
+            // Workspace-OPTIONAL, as for `bag play`: inside one, its
+            // `schemas/` folder finds the definition of a custom type that a
+            // recording made with the earlier schema hash does not carry.
+            let schemas_dir = discover_workspace().ok().map(|w| w.schemas_dir);
             let opts = bag_migrate::MigrateOptions {
                 out: out_path,
                 dry_run,
                 assume_yes: yes,
+                schemas_dir,
             };
             let is_tty = std::io::stdin().is_terminal();
             let mut confirm =
