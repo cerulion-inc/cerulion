@@ -5311,6 +5311,7 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_rcp (selected: $SELECTED)"
+      # doc-pin: cerulion_rcpd::cerulion_rcpd reads examples
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: cargo test --timings -p cerulion_rcpd

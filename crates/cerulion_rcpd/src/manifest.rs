@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::body::{body_error, DESCRIBE_ROBOT};
+use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::{BodyView, Rcp, RcpdError};
 
@@ -355,9 +355,17 @@ impl RcpManifest {
     ///
     /// As [`Self::load`], or a Body error if the section or a source is invalid.
     pub fn load_full_for(path: &Path, rcp: Rcp) -> Result<LoadedManifest, RcpdError> {
-        let mut manifest = Self::read(path)?;
+        Self::load_with_release_list(path, rcp, release::RELEASE_FIXTURES)
+    }
+
+    pub(crate) fn load_with_release_list(
+        path: &Path,
+        rcp: Rcp,
+        list: &str,
+    ) -> Result<LoadedManifest, RcpdError> {
+        let (text, mut manifest) = Self::read(path)?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
-        let body = resolve_body(path, base, manifest.body.take(), rcp)?;
+        let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
         if body.is_some()
             && manifest
                 .tools
@@ -374,7 +382,12 @@ impl RcpManifest {
         let state = manifest.state.clone();
         let tools = manifest.tools.clone();
         let eyes = manifest.eyes.clone();
-        let identity = manifest.resolve(base)?;
+        let (identity, graph_text) = manifest.resolve(base)?;
+        if let (Some(body), Some(graph), Some(graph_text)) =
+            (&mut body, &manifest.graph, graph_text)
+        {
+            release::confirm(body, path, &text, graph, &graph_text, &identity.nodes, list);
+        }
         Ok(LoadedManifest {
             identity,
             journal,
@@ -396,22 +409,25 @@ impl RcpManifest {
     ///
     /// As [`Self::load`].
     pub fn load_settings(path: &Path) -> Result<ManifestSettings, RcpdError> {
-        let manifest = Self::read(path)?;
-        let eyes = manifest.eyes.clone();
-        let identity = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
-        Ok(ManifestSettings { identity, eyes })
+        let (_, manifest) = Self::read(path)?;
+        let (identity, _) = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
+        Ok(ManifestSettings {
+            identity,
+            eyes: manifest.eyes,
+        })
     }
 
-    /// Read and parse the manifest at `path`.
-    fn read(path: &Path) -> Result<Self, RcpdError> {
+    /// Read the manifest at `path`: its text and the parsed manifest.
+    fn read(path: &Path) -> Result<(String, Self), RcpdError> {
         let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
+        let manifest = Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
             path: path.to_path_buf(),
             reason,
-        })
+        })?;
+        Ok((text, manifest))
     }
 
     /// Refuse a tool or state section the daemon could not serve as written.
@@ -511,15 +527,19 @@ impl RcpManifest {
     }
 
     /// Resolve the graph path against `base_dir` and build the identity.
-    fn resolve(self, base_dir: &Path) -> Result<RobotIdentity, RcpdError> {
-        let Some(graph) = self.graph else {
+    fn resolve(&self, base_dir: &Path) -> Result<(RobotIdentity, Option<String>), RcpdError> {
+        let Some(graph) = &self.graph else {
             let robot = self
                 .robot
+                .clone()
                 .unwrap_or_else(|| cerulion_core::graph::default_prefix(""));
-            return Ok(RobotIdentity {
-                robot,
-                nodes: Vec::new(),
-            });
+            return Ok((
+                RobotIdentity {
+                    robot,
+                    nodes: Vec::new(),
+                },
+                None,
+            ));
         };
         let path = base_dir.join(graph);
         let yaml = std::fs::read_to_string(&path).map_err(|source| RcpdError::GraphRead {
@@ -539,9 +559,12 @@ impl RcpManifest {
                 node_type: node.node_type,
             })
             .collect();
-        Ok(RobotIdentity {
-            robot: self.robot.unwrap_or(config.prefix),
-            nodes,
-        })
+        Ok((
+            RobotIdentity {
+                robot: self.robot.clone().unwrap_or(config.prefix),
+                nodes,
+            },
+            Some(yaml),
+        ))
     }
 }
