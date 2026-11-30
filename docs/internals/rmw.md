@@ -1273,8 +1273,8 @@ with rmw-specific additions:
   connection update a publish runs, so a TRANSIENT_LOCAL publisher delivers history to a new
   subscription during the read (once; the wait loop's history pump still follows). A wedged
   (poisoned) publisher fails the read with `RMW_RET_ERROR`; a refused or failed read never
-  writes the caller's count. It needs the workspace's iceoryx2
-  fork (`Publisher::number_of_connected_subscribers`), and this crate does not build against a
+  writes the caller's count. It needs the workspace's iceoryx2 fork
+  (`Publisher::number_of_connected_subscribers`), and this crate does not build against a
   release without it. Pin: `tests/rmw_matched_count_test.rs`.
 - **Endpoint info by topic.** `rmw_get_{publishers,subscriptions}_info_by_topic` serves
   the process-LOCAL registry (the rviz2 / `ros2 topic info -v` surface); cross-process

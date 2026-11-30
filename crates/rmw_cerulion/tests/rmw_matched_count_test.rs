@@ -254,6 +254,16 @@ unsafe fn matched(publisher: &Publisher) -> usize {
     count
 }
 
+/// What `rmw_subscription_count_matched_publishers` reports for `subscription`.
+unsafe fn matched_publishers(subscription: &Subscription) -> usize {
+    let mut count = usize::MAX;
+    assert_eq!(
+        rmw_subscription_count_matched_publishers(subscription.ptr, &mut count),
+        RMW_RET_OK
+    );
+    count
+}
+
 unsafe fn publish(publisher: &Publisher, message: CPoint) {
     assert_eq!(
         rmw_publish(
@@ -534,8 +544,8 @@ fn every_publisher_on_a_topic_counts_every_subscription() {
     }
 }
 
-/// The two refusals before the count is read, and the wedged-entity arm. A
-/// refusal answers with its code and leaves everything else as it was: the
+/// The three refusals before the count is read (a null publisher, a null out
+/// pointer, a foreign publisher), and the wedged-entity arm. A refusal answers with its code and leaves everything else as it was: the
 /// caller's count is not written, and the live publisher still reads the count
 /// it read before and still counts a subscription that comes after.
 #[test]
@@ -617,7 +627,8 @@ fn the_matched_count_refuses_what_it_cannot_answer() {
 
 /// A test body that fails an assert still frees its endpoints: the guards
 /// destroy them while the panic unwinds, so a later publisher on the same topic
-/// counts no leftover subscription.
+/// counts no leftover subscription and a later subscription counts no leftover
+/// publisher.
 #[test]
 #[serial]
 fn a_failed_assert_still_frees_the_endpoints_it_created() {
@@ -636,6 +647,12 @@ fn a_failed_assert_still_frees_the_endpoints_it_created() {
         let (_, node) = setup_owned_node(&format!("matched_guard_b_{suffix}"));
         let publisher = create_publisher(node.0, ts, &topic, &volatile(8));
         assert_eq!(matched(&publisher), 0);
+        let subscription = create_subscription(node.0, ts, &topic, &volatile(8));
+        assert_eq!(
+            matched_publishers(&subscription),
+            1,
+            "only the new publisher counts"
+        );
     }
 }
 
