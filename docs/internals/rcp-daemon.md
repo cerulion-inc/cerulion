@@ -1,0 +1,36 @@
+# Robot Context Protocol daemon internals
+
+## Jev eye
+
+The eye at `crates/cerulion_rcpd/src/eye/` runs on `rcp-eye` under `eyes.jev`.
+If the eye fails to spawn, the daemon still serves. Drop replay asks first,
+then run `EyeCore::intake` and `admit` before any receipt or network call.
+Receipt each answer as `eye.jev` before publishing it. Send the key only in
+the `Authorization` header.
+
+## Camera depth
+
+Register depth only for a calibrated card camera on a link of the Body's unique
+URDF tree. Pixel indices address centres.
+
+`locate` is a receipted read. Check the captured and current depth scope. For
+an actuated chain, require fresh visible joint readings and check the measured
+chain speeds. Decode off the MCP executor; never consult simulation truth.
+
+## Tests
+
+- In-process tests use isolated `init_for_test` shared memory and unique topics.
+  `binary_smoke_test.rs` and `rcp_switch_test.rs` spawn on the default root.
+  Run the switch binary alone because its stand-in graph uses the global
+  transport manager. It pins `CERULION_RCP`, the RCP 2 latch and the Body.
+- `tools_test.rs` plays `tests/oracle/` over MCP.
+- `eye_*_test.rs` uses a local stand-in with no key or network access.
+  `eye_graph_test.rs` installs a log subscriber; keep one test in that binary.
+
+### SO-101 solver
+
+With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`.
+
+- Lift and sideways vectors bound direction changes to 0.1 degree.
+- Small moves bound wrist travel to 0.15 rad per waypoint (0.25 rad near the
+  wrist flex limit) and tip roll to 0.5 degree.
