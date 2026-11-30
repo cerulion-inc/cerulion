@@ -200,6 +200,13 @@ impl Call<'_> {
 
     /// Deny the command when its MCP request was cancelled before it was
     /// queued.
+    fn check_shutdown(&self) -> Result<(), CallToolResult> {
+        if self.host.shutting_down.load(Ordering::SeqCst) {
+            return Err(self.deny("session_ended", "the daemon is shutting down"));
+        }
+        Ok(())
+    }
+
     fn check_cancel(&self, cancel: Option<&Cancel>) -> Result<(), CallToolResult> {
         match cancel {
             Some(cancel) if cancel.is_cancelled() => {
@@ -356,8 +363,10 @@ impl ToolHost {
             })?;
         body.judge(&targets.targets)
             .map_err(|(code, message)| call.deny(code, message))?;
+        call.check_shutdown()?;
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
+        call.check_shutdown()?;
         if self.estopped() {
             return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
         }
@@ -401,6 +410,10 @@ impl ToolHost {
             // A hold queues inside this lock too, so the fence read here
             // orders this move before or after every hold.
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(_io);
+                call.check_shutdown()?;
+            }
             let lane = ArmLane::Move {
                 arrived,
                 stops: self.stops.clone(),
@@ -476,6 +489,11 @@ impl ToolHost {
     /// driver answers as its session ends can still be stopped and recorded
     /// `unknown`: that edge fails closed.
     pub(crate) async fn end_session(&self) {
+        {
+            // Queue admission and shutdown must agree on which moves to drain.
+            let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shutting_down.store(true, Ordering::SeqCst);
+        }
         let start = Instant::now();
         loop {
             let (queued, answered) = self.moves().values().fold((false, false), |seen, m| {
