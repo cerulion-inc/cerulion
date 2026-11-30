@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use cerud::receipt::ReceiptOutcome;
 use cerulion_core::{message::ShmMessage, wire::MaxSliceLen, TransportManager};
+use cerulion_rcpd::manifest::RcpManifest;
 use cerulion_rcpd::tools::{latch_path, ReceiptLock, ESTOP_CLEAR_TOOL, ESTOP_TOOL};
-use cerulion_rcpd::{RCP_CAPABILITY_KEY, RCP_ENV, SERVER_NAME};
+use cerulion_rcpd::{Rcp, RCP_CAPABILITY_KEY, RCP_ENV, SERVER_NAME};
 use native_ros2_messages::std_msgs::String as RosString;
 use serde_json::{json, Value};
 use serial_test::serial;
@@ -402,4 +403,423 @@ fn rcp2_operator_clear_refuses_to_start() {
     assert_eq!(names, ["arm.step", "arm.peek", "estop"]);
     assert!(err && b["error"]["code"] == json!("estop_clear_disabled"));
     let _ = rcp1.stop();
+}
+
+const BODY_CARD: &str = include_str!("fixtures/body-arm-card.yaml");
+const BODY_URDF: &str = include_str!("fixtures/body-arm.urdf");
+const BODY_STANZA: &str = "body: {card: body/robot-card.yaml, urdf: body/robot.urdf}";
+
+#[test]
+#[serial]
+fn invalid_body_refuses_on_one_stderr_line_before_starting() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("rcp.yaml");
+    let receipts = dir.path().join("state/receipts.jsonl");
+    std::fs::create_dir(dir.path().join("body")).unwrap();
+    std::fs::write(dir.path().join("body/robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(dir.path().join("body/robot.urdf"), "<model/>").unwrap();
+    #[rustfmt::skip]
+    let cases = [
+        ("1", BODY_STANZA, "rcp.yaml", "CERULION_RCP=2"),
+        ("1", "body: null", "rcp.yaml", "CERULION_RCP=2"),
+        ("2", "body: null", "rcp.yaml", "card"),
+        ("2", "body: {card: x}", "rcp.yaml", "missing field `urdf`"),
+        ("2", "body: {card: x, urdf: y, extra: z}", "rcp.yaml", "unknown field `extra`"),
+        ("2", "body: {card: ' ', urdf: y}", "rcp.yaml", "relative"),
+        ("2", "body: {card: body/robot-card.yaml, urdf: absent.urdf}", "absent.urdf", "cannot read"),
+        ("2", "body: {card: /outside, urdf: robot.urdf}", "rcp.yaml", "relative"),
+        ("2", "body: {card: missing.yaml, urdf: robot.urdf}", "missing.yaml", "cannot read"),
+        ("2", "body: {card: body, urdf: robot.urdf}", "body", "regular file"),
+        ("2", BODY_STANZA, "robot.urdf", "expected a robot root element"),
+        ("2", "robot: fallback", "robot.urdf", "expected a robot root element"),
+    ];
+    for (version, yaml, file, reason) in cases {
+        std::fs::write(&manifest, yaml).unwrap();
+        assert_body_startup_refusal(&manifest, &receipts, version, file, reason);
+    }
+    std::fs::write(dir.path().join("body/robot.urdf"), BODY_URDF).unwrap();
+    let tool = TOOLS_YAML.replace("arm.peek", "describe_robot");
+    std::fs::write(&manifest, format!("{BODY_STANZA}\n{tool}")).unwrap();
+    assert_body_startup_refusal(
+        &manifest,
+        &receipts,
+        "2",
+        "rcp.yaml",
+        "`describe_robot` is built in",
+    );
+}
+
+fn assert_body_startup_refusal(
+    manifest: &Path,
+    receipts: &Path,
+    version: &str,
+    file: &str,
+    reason: &str,
+) {
+    let out = run_bin(manifest, receipts, version);
+    let lines = stderr_lines(&out);
+    assert_eq!(out.status.code(), Some(1), "{lines:?}");
+    assert!(out.stdout.is_empty() && !receipts.parent().unwrap().exists());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(file) && lines[0].contains(reason),
+        "{lines:?}"
+    );
+}
+
+#[test]
+#[serial]
+fn either_missing_default_body_file_refuses_before_creating_receipts() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    for (present, bytes, missing) in [
+        ("robot-card.yaml", BODY_CARD, "robot.urdf"),
+        ("robot.urdf", BODY_URDF, "robot-card.yaml"),
+    ] {
+        let (dir, _, manifest, receipts, _) = env("half_body", "");
+        let body = dir.path().join("body");
+        std::fs::create_dir(&body).unwrap();
+        std::fs::write(body.join(present), bytes).unwrap();
+        assert_body_startup_refusal(
+            &manifest,
+            &receipts,
+            "2",
+            missing,
+            "missing default Body file",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_default_body_path_that_cannot_be_checked_refuses_startup() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    let (dir, _, manifest, receipts, _) = env("unreadable_body", "");
+    // A file where the `body` directory belongs: neither default can be checked.
+    std::fs::write(dir.path().join("body"), "").unwrap();
+    assert_body_startup_refusal(
+        &manifest,
+        &receipts,
+        "2",
+        "robot-card.yaml",
+        "cannot check file",
+    );
+}
+
+/// One default Body entry: absent, a regular file, or a symbolic link.
+#[cfg(unix)]
+enum Entry {
+    Absent,
+    File(&'static str),
+    Link(&'static str),
+}
+
+#[cfg(unix)]
+fn place(path: &Path, entry: &Entry) {
+    match entry {
+        Entry::Absent => {}
+        Entry::File(bytes) => std::fs::write(path, bytes).unwrap(),
+        Entry::Link(target) => std::os::unix::fs::symlink(target, path).unwrap(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_dangling_default_body_link_counts_as_present_and_refuses_startup() {
+    // docs/rcp.md: The Body (RCP 2, experimental).
+    use Entry::{Absent, File, Link};
+    #[rustfmt::skip]
+    let cases = [
+        (Link("gone-card.yaml"), Link("gone.urdf"), "robot-card.yaml", "cannot read"),
+        (Link("robot-card.yaml"), File(BODY_URDF), "robot-card.yaml", "cannot read"),
+        (File(BODY_CARD), Link("gone.urdf"), "robot.urdf", "cannot read"),
+        (Link("gone-card.yaml"), Absent, "robot.urdf", "missing default Body file"),
+        (Absent, Link("gone.urdf"), "robot-card.yaml", "missing default Body file"),
+    ];
+    for (card, urdf, file, reason) in cases {
+        let (dir, _, manifest, receipts, _) = env("dangling_body", "");
+        let body = dir.path().join("body");
+        std::fs::create_dir(&body).unwrap();
+        place(&body.join("robot-card.yaml"), &card);
+        place(&body.join("robot.urdf"), &urdf);
+        assert_body_startup_refusal(&manifest, &receipts, "2", file, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn default_body_links_to_regular_files_build_the_body_oracle_twice() {
+    // docs/rcp.md: The Body (RCP 2, experimental) and Body JSON.
+    let (dir, _, manifest, _, _) = env("linked_body", "");
+    let release = dir.path().join("release");
+    let body = dir.path().join("body");
+    std::fs::create_dir(&release).unwrap();
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(release.join("card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(release.join("arm.urdf"), BODY_URDF).unwrap();
+    place(
+        &body.join("robot-card.yaml"),
+        &Entry::Link("../release/card.yaml"),
+    );
+    place(
+        &body.join("robot.urdf"),
+        &Entry::Link("../release/arm.urdf"),
+    );
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+    for _ in 0..2 {
+        let loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
+        assert_eq!(loaded.body.expect("a Body").body_json(), oracle);
+    }
+}
+
+const ONE_SHOT_EYES: &str = "eyes:
+  jev:
+    frame_topic: /rcpd_one_shot/wrist
+    ask_topic: /rcpd_one_shot/ask
+    answer_topic: /rcpd_one_shot/answer
+    question_sets:
+      - name: press
+        state: A wrist camera frame.
+        questions:
+          rim: { type: box, instructions: The rim in `frame`. }
+";
+
+fn one_shot(args: &[&OsStr], rcp_env: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion-rcpd"));
+    cmd.args(args)
+        .env_remove(cerulion_rcpd::eye::JEV_KEY_FILE_ENV)
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null());
+    match rcp_env {
+        Some(v) => cmd.env(RCP_ENV, v),
+        None => cmd.env_remove(RCP_ENV),
+    };
+    cmd.output().unwrap()
+}
+
+#[test]
+#[serial]
+fn jev_and_verify_bag_accept_a_body_manifest_without_reading_the_body() {
+    // docs/rcp.md: The Body (RCP 2, experimental); `jev` and `--verify-bag`
+    // accept the key and never read the Body, whatever CERULION_RCP says.
+    let (dir, _, manifest, receipts, _) =
+        env("one_shot", &format!("{BODY_STANZA}\n{ONE_SHOT_EYES}"));
+    assert!(!dir.path().join("body").exists(), "no Body file to read");
+    let (m, r) = (manifest.as_os_str(), receipts.as_os_str());
+    let switch = receipts.parent().unwrap().join("jev.switch");
+    let bag = dir.path().join("empty.mcap");
+    cerulion_bag::BagWriter::create(&bag, cerulion_bag::BagWriterConfig::default(), &[])
+        .unwrap()
+        .finalize()
+        .unwrap();
+    let digest = cerud::receipt::args_digest(&json!({}));
+    std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
+    cerud::receipt::ReceiptLog::open(&receipts)
+        .unwrap()
+        .record_at("rcp", "arm.peek", &digest, ReceiptOutcome::Ok, 1)
+        .unwrap();
+    let joined = "eye answers joined: 0 of 0 answers have their receipt; 0 asks (0 without an \
+                  answer in the recording), 0 late receipts, 0 requests recomputed from the \
+                  recorded frame";
+    for rcp_env in [None, Some("2")] {
+        let jev = |action: &str| {
+            let out = one_shot(
+                &[
+                    OsStr::new("jev"),
+                    OsStr::new(action),
+                    "--manifest".as_ref(),
+                    m,
+                    "--receipts".as_ref(),
+                    r,
+                ],
+                rcp_env,
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{action} {rcp_env:?}: {stderr}");
+            assert!(stderr.is_empty(), "{action} {rcp_env:?}: {stderr}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let status = jev("status");
+        assert!(status.starts_with("jev: off\n"), "{status}");
+        assert!(
+            status.contains("\ncredential: credential_missing\n"),
+            "{status}"
+        );
+        assert!(jev("off").starts_with("Jev is off;"));
+        assert_eq!(std::fs::read_to_string(&switch).unwrap().trim(), "off");
+        assert!(jev("status").contains("\nswitch: off "));
+        assert!(jev("on").starts_with("Jev is on."));
+        assert_eq!(std::fs::read_to_string(&switch).unwrap().trim(), "on");
+        let out = one_shot(
+            &[
+                "--verify-bag".as_ref(),
+                bag.as_os_str(),
+                "--manifest".as_ref(),
+                m,
+                "--receipts".as_ref(),
+                r,
+            ],
+            rcp_env,
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(0), "{:?}", stderr_lines(&out));
+        assert_eq!(stderr_lines(&out), [joined]);
+    }
+    assert!(!dir.path().join("body").exists());
+
+    // The rest of the manifest is still checked.
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{text}bogus: 1\n")).unwrap();
+    for args in [
+        &[
+            OsStr::new("jev"),
+            "status".as_ref(),
+            "--manifest".as_ref(),
+            m,
+        ][..],
+        &[
+            "--verify-bag".as_ref(),
+            bag.as_os_str(),
+            "--manifest".as_ref(),
+            m,
+            "--receipts".as_ref(),
+            r,
+        ],
+    ] {
+        let out = one_shot(args, Some("2"));
+        assert_eq!(out.status.code(), Some(1));
+        let lines = stderr_lines(&out);
+        assert!(
+            lines.len() == 1 && lines[0].contains("unknown field `bogus`"),
+            "{lines:?}"
+        );
+    }
+
+    // The daemon launch still builds the Body, so the same manifest refuses.
+    std::fs::write(&manifest, text).unwrap();
+    std::fs::remove_dir_all(receipts.parent().unwrap()).unwrap();
+    assert_body_startup_refusal(&manifest, &receipts, "1", "rcp.yaml", "CERULION_RCP=2");
+    assert_body_startup_refusal(&manifest, &receipts, "2", "robot-card.yaml", "cannot read");
+}
+
+#[test]
+#[serial]
+fn mcp_reads_match_the_body_oracle_only_with_rcp2_and_both_sources() {
+    // docs/rcp.md:628-639, 676-685.
+    let (dir, prefix, manifest, _, _) = env("body", "");
+    let base = std::fs::read_to_string(&manifest).unwrap();
+    let graph = Graph::spawn(&prefix);
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    let urdf = body.join("robot.urdf");
+    std::fs::write(body.join("robot-card.yaml"), BODY_CARD).unwrap();
+    std::fs::write(&urdf, BODY_URDF).unwrap();
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/body-arm-expected.json")).unwrap();
+    let (uri, tool) = ("robot://body", "describe_robot");
+    let cases = [
+        ("2", BODY_STANZA, true),
+        ("2", "", true),
+        ("1", "", false),
+        ("2", "", false),
+    ];
+    for (i, (version, stanza, served)) in cases.into_iter().enumerate() {
+        if i == 3 {
+            std::fs::remove_dir_all(&body).unwrap();
+        }
+        std::fs::write(&manifest, format!("{base}{stanza}\n")).unwrap();
+        let receipts = dir.path().join(format!("{i}.jsonl"));
+        let mut daemon = Daemon::spawn(&manifest, &receipts, Some(version));
+        let resources = daemon.req("resources/list", json!({}));
+        let tools = daemon.req("tools/list", json!({}));
+        let resources = resources["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.iter().any(|r| r["uri"] == uri), served);
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        let descriptor = tools.iter().find(|t| t["name"] == tool);
+        assert_eq!(descriptor.is_some(), served);
+        let read = daemon.req("resources/read", json!({"uri":uri}));
+        if let Some(tool_spec) = descriptor {
+            let hints = &tool_spec["annotations"];
+            assert_eq!(hints["readOnlyHint"], true);
+            assert_eq!(hints["destructiveHint"], false);
+            let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+            assert_eq!(tool_spec["inputSchema"], schema);
+            let result = daemon.req("tools/call", json!({"name":tool,"arguments":{}}));
+            let resource = &read["result"]["contents"][0];
+            assert_eq!(resource["mimeType"], "application/json");
+            assert_eq!(
+                result.pointer("/result/content/0/text"),
+                Some(&resource["text"])
+            );
+            let document = resource["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(document).unwrap(), oracle);
+            assert_eq!(result.pointer("/result/_meta/receipt/seq"), Some(&json!(0)));
+            for (name, args, code) in [
+                (tool, json!({"extra":true}), "invalid_args"),
+                ("arm.step", json!({"q":0.0}), "limits_missing"),
+            ] {
+                let (error, response) = daemon.call(name, args);
+                assert!(error);
+                assert_eq!(response["error"]["code"], code);
+            }
+            assert!(!daemon.call("arm.peek", json!({})).0);
+            #[rustfmt::skip]
+            let entries = [(tool, "ok"), (tool, "error:invalid_args"), ("arm.step", "denied"), ("arm.peek", "ok")];
+            assert_eq!(
+                receipt_pairs(&receipts),
+                entries.map(|(v, o)| (v.into(), o.into()))
+            );
+        } else {
+            assert!(read["error"].is_object());
+            let (error, response) = daemon.call(tool, json!({}));
+            assert!(error);
+            assert_eq!(response["error"]["code"], "not_in_manifest");
+        }
+        let _ = daemon.stop();
+    }
+    assert_eq!(graph.tools(), ["arm.peek", "arm.peek"]);
+}
+
+#[test]
+#[serial]
+fn a_mismatched_body_with_incomplete_limits_still_serves_reads_and_denies_custom_motion() {
+    // docs/rcp.md: The Body (RCP 2, experimental) and URDF and limits.
+    let (dir, prefix, manifest, receipts, _) = env("unsafe_body", "");
+    let graph = Graph::spawn(&prefix);
+    let body = dir.path().join("body");
+    std::fs::create_dir(&body).unwrap();
+    std::fs::write(
+        body.join("robot-card.yaml"),
+        BODY_CARD.replace("shoulder", "spare"),
+    )
+    .unwrap();
+    std::fs::write(
+        body.join("robot.urdf"),
+        BODY_URDF.replace(" velocity=\"2\"", ""),
+    )
+    .unwrap();
+
+    let mut daemon = Daemon::spawn(&manifest, &receipts, Some("2"));
+    let (error, body) = daemon.call("describe_robot", json!({}));
+    assert!(!error);
+    assert_eq!(
+        body["differences"],
+        json!([
+            {"kind":"card_joint_not_in_urdf","joint":"spare","group":"arm"},
+            {"kind":"urdf_joint_not_in_card","joint":"shoulder"}
+        ])
+    );
+    assert_eq!(
+        body["limits"],
+        json!({"complete":false,"missing":[{"joint":"shoulder","fields":["velocity"]}]})
+    );
+    let (error, denied) = daemon.call("arm.step", json!({"q":0.0}));
+    assert!(error);
+    assert_eq!(denied["error"]["code"], "limits_missing");
+    assert!(!daemon.call("arm.peek", json!({})).0);
+    assert_eq!(graph.tools(), ["arm.peek"]);
 }

@@ -174,8 +174,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. Nothing else can be called. A call runs these steps in
-order:
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
    receipted `denied`. A name outside the tool name rule (1 to 128
@@ -622,3 +622,65 @@ engaged, every other request gets the same session-lost error, and
 notifications are dropped. Restarting the MCP server in the MCP client opens a
 new session; when the robot ends the session first, `cerulion rcp` exits with
 status 1.
+
+## The Body (RCP 2, experimental)
+
+Start `cerulion-rcpd` with `CERULION_RCP=2` and set
+`body: {card: body/robot-card.yaml, urdf: body/robot.urdf}` in the manifest.
+Both paths are relative to the manifest. Omit `body` to use those paths if both exist (a symbolic link counts as present even when its target is missing).
+If exactly one exists, startup refuses and names the missing file. Under RCP 1 the daemon rejects the key and ignores the default files.
+The `jev` and `--verify-bag` commands do not read `CERULION_RCP`: they accept the key and never read the Body.
+An unreadable or invalid Body stops startup with one line naming the file and reason.
+
+MCP lists the `robot://body` resource and the read-only `describe_robot`
+tool. Read the resource or call the tool with `{}` for identical JSON text,
+even while e-stopped. The tool writes a read receipt, returns it in
+`_meta.receipt`, and never publishes. Extra arguments return `invalid_args`.
+A manifest cannot declare the same tool name with a Body. Read-only manifest
+tools still work; mutating manifest calls are denied with `limits_missing`.
+
+### Robot card v1
+
+The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
+`serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
+from group names to case-sensitive joint names), and `sensors` (a list of
+`{name, kind}` objects). Groups and sensors may be empty. Unknown or repeated
+keys fail the load.
+
+### URDF and limits
+
+Both sources must be regular files, up to 1 MiB each.
+The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes and 128 nested elements.
+DTDs and custom XML entities are refused. Standard XML character escapes work.
+Only the robot's direct `joint` children are declarations. Joint names must
+be nonblank and unique. Fixed joints are omitted; revolute, continuous and
+prismatic joints appear in URDF order. Other types and mimic joints are
+unsupported. A joint can have at most one `limit` element.
+
+Revolute and prismatic joints need both `lower` and `upper`, in that order
+numerically. Zero is a valid position limit. Continuous joints have an
+unbounded angle. All three kinds need `velocity` and `effort` greater than
+zero. A missing attribute or nonpositive velocity or effort makes that
+joint's limits incomplete (`limits_missing` for motion).
+An invalid or non-finite number refuses the URDF and names the joint and
+attribute.
+
+Every group entry must name a non-fixed URDF joint, and every non-fixed
+URDF joint must occur exactly once in the groups. A name, count or
+membership difference prevents motion. You can still read the Body and
+inspect each difference.
+
+### Body JSON
+
+| Field | Meaning |
+|---|---|
+| `schema` | `rcp.body/1`. |
+| `identity`, `embodiment` | As declared by the card. |
+| `signature` | `absent` for card v1. |
+| `confirmation` | `status` is `unconfirmed`; `fingerprint` is a lowercase SHA-256 hex string. A change to either source's path or bytes changes the fingerprint. The versioned record contains each source's role, relative path and exact file bytes, with the card first. |
+| `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
+| `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
+| `sensors[]` | `name` and `kind` from the card, in card order. `available` is false. |
+| `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
+| `differences[]` | Each row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. |
+| `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |

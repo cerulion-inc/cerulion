@@ -26,11 +26,17 @@
 //! Unknown keys are refused, so a typo never silently drops a setting.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::body::{body_error, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
-use crate::RcpdError;
+use crate::{BodyView, Rcp, RcpdError};
+
+const BODY_REQUIRES_RCP2: &str = "`body` requires CERULION_RCP=2";
+const DEFAULT_CARD: &str = "body/robot-card.yaml";
+const DEFAULT_URDF: &str = "body/robot.urdf";
 
 /// The manifest as written.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -57,6 +63,22 @@ pub struct RcpManifest {
     /// Instruments that answer the graph's asks; see [`crate::eye`].
     #[serde(default)]
     pub eyes: EyesConfig,
+    // Retain explicit null so RCP 1 rejects the key before interpreting its value.
+    #[serde(default, deserialize_with = "present_yaml")]
+    body: Option<serde_yaml::Value>,
+}
+
+fn present_yaml<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_yaml::Value>, D::Error> {
+    serde_yaml::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BodyPaths {
+    card: String,
+    urdf: String,
 }
 
 /// The topic pair a tool call travels on.
@@ -203,6 +225,18 @@ pub struct LoadedManifest {
     pub tools: Vec<ToolSpec>,
     /// The `eyes` section.
     pub eyes: EyesConfig,
+    /// The parsed RCP 2 Body, when its sources are configured or found.
+    pub body: Option<Arc<BodyView>>,
+}
+
+/// The manifest as the one-shot commands (`jev`, `--verify-bag`) load it:
+/// [`RcpManifest::load_settings`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestSettings {
+    /// What the graph document serves.
+    pub identity: RobotIdentity,
+    /// The `eyes` section.
+    pub eyes: EyesConfig,
 }
 
 /// A node the manifest's graph declares.
@@ -223,8 +257,60 @@ pub struct RobotIdentity {
     pub nodes: Vec<DeclaredNode>,
 }
 
+fn resolve_body(
+    path: &Path,
+    base: &Path,
+    section: Option<serde_yaml::Value>,
+    rcp: Rcp,
+) -> Result<Option<BodyView>, RcpdError> {
+    if !rcp.is_v2() {
+        return if section.is_some() {
+            Err(body_error(path, BODY_REQUIRES_RCP2))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(section) = section {
+        let paths: BodyPaths = serde_yaml::from_value(section)
+            .map_err(|e| body_error(path, format!("`body` requires card and urdf paths: {e}")))?;
+        if [&paths.card, &paths.urdf]
+            .iter()
+            .any(|s| s.trim().is_empty() || Path::new(s).is_absolute())
+        {
+            return Err(body_error(
+                path,
+                "`body.card` and `body.urdf` must be relative file paths",
+            ));
+        }
+        return BodyView::load(base, &paths.card, &paths.urdf).map(Some);
+    }
+
+    // A link counts as present even when its target is gone, so a broken
+    // link fails the load instead of starting without a Body.
+    let exists = |name| {
+        let source = base.join(name);
+        match std::fs::symlink_metadata(&source) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(body_error(&source, format!("cannot check file: {e}"))),
+        }
+    };
+    match (exists(DEFAULT_CARD)?, exists(DEFAULT_URDF)?) {
+        (true, true) => BodyView::load(base, DEFAULT_CARD, DEFAULT_URDF).map(Some),
+        (false, false) => Ok(None),
+        (card_exists, _) => {
+            let missing = if card_exists {
+                DEFAULT_URDF
+            } else {
+                DEFAULT_CARD
+            };
+            Err(body_error(&base.join(missing), "missing default Body file"))
+        }
+    }
+}
+
 impl RcpManifest {
-    /// Parse manifest text.
+    /// Parse manifest text without resolving version-specific sources.
     ///
     /// # Errors
     ///
@@ -254,26 +340,41 @@ impl RcpManifest {
         Self::load_full(path).map(|loaded| loaded.identity)
     }
 
-    /// [`Self::load`], keeping the journal, state and tool sections.
+    /// [`Self::load`], keeping the journal, state and tool sections, under RCP 1.
     ///
     /// # Errors
     ///
     /// As [`Self::load`].
     pub fn load_full(path: &Path) -> Result<LoadedManifest, RcpdError> {
-        let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let manifest = Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
-            path: path.to_path_buf(),
-            reason,
-        })?;
+        Self::load_full_for(path, Rcp::V1)
+    }
+
+    /// Load the manifest and resolve its declared sources for the selected RCP version.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`], or a Body error if the section or a source is invalid.
+    pub fn load_full_for(path: &Path, rcp: Rcp) -> Result<LoadedManifest, RcpdError> {
+        let mut manifest = Self::read(path)?;
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let body = resolve_body(path, base, manifest.body.take(), rcp)?;
+        if body.is_some()
+            && manifest
+                .tools
+                .iter()
+                .any(|tool| tool.name == DESCRIBE_ROBOT)
+        {
+            return Err(body_error(
+                path,
+                "`describe_robot` is built in and cannot be declared with a Body",
+            ));
+        }
         let journal = manifest.journal.clone();
         let limits = manifest.limits;
         let state = manifest.state.clone();
         let tools = manifest.tools.clone();
         let eyes = manifest.eyes.clone();
-        let identity = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
+        let identity = manifest.resolve(base)?;
         Ok(LoadedManifest {
             identity,
             journal,
@@ -281,6 +382,35 @@ impl RcpManifest {
             state,
             tools,
             eyes,
+            body: body.map(Arc::new),
+        })
+    }
+
+    /// Load the manifest for a one-shot command (`jev`, `--verify-bag`).
+    ///
+    /// These commands never act on the Body and do not read `CERULION_RCP`,
+    /// so an RCP 2-only section is accepted without reading or checking its
+    /// sources. Every other section is checked as [`Self::load`] checks it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn load_settings(path: &Path) -> Result<ManifestSettings, RcpdError> {
+        let manifest = Self::read(path)?;
+        let eyes = manifest.eyes.clone();
+        let identity = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
+        Ok(ManifestSettings { identity, eyes })
+    }
+
+    /// Read and parse the manifest at `path`.
+    fn read(path: &Path) -> Result<Self, RcpdError> {
+        let text = std::fs::read_to_string(path).map_err(|source| RcpdError::ManifestRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text).map_err(|reason| RcpdError::ManifestParse {
+            path: path.to_path_buf(),
+            reason,
         })
     }
 
