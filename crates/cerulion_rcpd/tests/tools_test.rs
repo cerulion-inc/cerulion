@@ -613,12 +613,13 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert!(error);
     assert_eq!(result["error"]["code"], "unreachable");
     let best = &result["tip"];
-    assert!(best.get("nearest_reachable_position").is_none());
+    assert_eq!(best.get("nearest_reachable_position"), Some(&Value::Null));
     assert!((1.0..1.001).contains(&best["position_error_m"].as_f64().unwrap()));
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
     assert!(best["approach_change_deg"].as_f64().unwrap() <= 5.);
     assert!(best["roll_change_deg"].as_f64().unwrap() < 1e-9);
+    rig.observe(0, false).await;
     let sideways =
         json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
     let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
@@ -656,10 +657,11 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
     // tip is 10 cm ahead. Every shorter x on the rail is feasible at z=0.
     // On the diagonal rail x-z=0.10, both (0.10,0) and (0.11,0.01)
     // are 1 cm from (0.11,0); the unchanged height wins.
-    for (axis, x, z, wanted_x) in [
-        ("1 0 0", 1.62, 0.01, 1.60),
-        ("1 0 0", 0., -0.01, 0.),
-        ("1 0 1", 0.11, 0., 0.10),
+    for (axis, x, z, wanted_x, aim) in [
+        ("1 0 0", 1.62, 0.01, 1.60, false),
+        ("1 0 0", 1.62, 0.01, 1.60, true),
+        ("1 0 0", 0., -0.01, 0., true),
+        ("1 0 1", 0.11, 0., 0.10, true),
     ] {
         let rail = arm_vectors::URDF
             .replacen(
@@ -673,8 +675,10 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
                 1,
             );
         let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), &rail, true, false).await;
-        let args =
-            json!({"position":{"x":x,"y":0,"z":z},"speed":0.05,"approach":{"x":3,"y":0,"z":0}});
+        let mut args = json!({"position":{"x":x,"y":0,"z":z},"speed":0.05});
+        if aim {
+            args["approach"] = json!({"x":3,"y":0,"z":0});
+        }
         let mut previous = None;
         for _ in 0..2 {
             rig.observe(0, false).await;
@@ -682,7 +686,11 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
             assert!(error);
             assert_eq!(reply["error"]["code"], "unreachable");
             let tip = &reply["tip"];
-            assert_eq!(tip["target"]["approach"], json!({"x":1.0,"y":0.0,"z":0.0}));
+            let expected = aim.then(|| json!({"x":1.0,"y":0.0,"z":0.0}));
+            assert_eq!(tip["target"]["approach"], json!(expected));
+            let guidance = reply["error"]["message"].as_str().unwrap();
+            assert!(guidance.contains("tip.nearest_reachable_position"));
+            assert!(guidance.contains("move_joints"));
             let p = tip
                 .get("nearest_reachable_position")
                 .expect("a reachable retry");

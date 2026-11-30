@@ -892,18 +892,18 @@ refusal sends no motion. Its `tip.planned` is a diagnostic for the original
 request. The solver prefers poses within the roll and direction bounds;
 if it cannot meet the requested direction, the diagnostic can miss it.
 
-With an explicit approach, the refusal also gives `tip.nearest_reachable_position`:
+The refusal also gives `tip.nearest_reachable_position`:
 a replacement `{x,y,z}` in the same frame, or `null` when no suggestion is available.
 If it suits the task and the path is clear, retry `move_tip` with that position
-and the same approach. For example, place an object a little closer to the
+and the same approach, leaving it omitted if it was omitted. For example, place an object a little closer to the
 base while keeping it upright. The retry checks the current observation again.
 
 The search samples a 1 cm grid: from the target up to 8 cm horizontally toward
 the root's z axis without crossing it, and up to 2 cm above or below the
 requested height. It tries the nearest grid points first by straight-line
 distance. Ties prefer the smallest height change, then the higher point.
-The first point that passes the same position, approach and joint limits is
-returned. If none passes, or the search stops early, the refusal says which.
+From the original observation, the first point that passes the same position,
+direction, jaw roll and joint limits is returned. If none passes, or the search stops early, the refusal says which.
 Other positions may still be reachable.
 
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.

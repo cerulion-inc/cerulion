@@ -44,7 +44,6 @@ impl BodyView {
         mut goal: TipGoal,
         obs: &Observation,
     ) -> Option<Value> {
-        goal.approach?;
         for position in nearby(goal.position) {
             goal.position = position;
             if self

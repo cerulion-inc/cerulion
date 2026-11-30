@@ -58,10 +58,6 @@ const TASK_ROWS: usize = 9;
 type Task = [f64; TASK_ROWS];
 
 impl TipGoal {
-    pub(crate) fn has_approach(&self) -> bool {
-        self.approach.is_some()
-    }
-
     pub(crate) fn valid(&self) -> bool {
         self.speed > 0.
             && self.speed <= MAX_TIP_SPEED
