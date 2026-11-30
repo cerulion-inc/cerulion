@@ -55,8 +55,16 @@ impl GripSession {
         self.0.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn forget(&self, name: &str) {
-        self.active().remove(name);
+    pub(super) fn end(&self, name: &str, generation: u64, engages: u64) -> Option<f64> {
+        self.active()
+            .remove(name)
+            .filter(|g| {
+                g.owner.ptr_eq(&Arc::downgrade(&self.0))
+                    && g.remote == crate::caller::remote()
+                    && g.generation == generation
+                    && g.engages == engages
+            })
+            .map(|g| g.settled)
     }
 
     pub(super) fn start(
@@ -172,38 +180,84 @@ impl Call<'_> {
     }
 
     /// Outcomes and observations arrive on separate subscriptions.
-    pub(super) async fn grip_after(
+    pub(super) async fn add_grip_after(
         &self,
+        fields: &mut JsonObject,
         seq: u64,
         engages: u64,
-        mut released: JsonObject,
-    ) -> Option<Value> {
-        let tracking = self.grips.tracking();
-        if !tracking && released.is_empty() {
-            return None;
+        released: Option<Released<'_>>,
+    ) {
+        if released.is_some() {
+            fields.insert("holding".into(), Value::Null);
+            fields.insert("gripper_position".into(), Value::Null);
+        }
+        if !self.grips.tracking() && released.is_none() {
+            return;
         }
         let until = tokio::time::Instant::now() + FRESH;
         let remote = crate::caller::remote().is_some();
+        let stopped =
+            || self.host.estopped() || self.host.stops.engages.load(Ordering::SeqCst) != engages;
         loop {
-            if self.host.estopped() || self.host.stops.engages.load(Ordering::SeqCst) != engages {
-                return None;
+            if stopped() {
+                return;
             }
-            let sample = self.host.driver_observation(remote).ok()?;
+            let Ok(sample) = self.host.driver_observation(remote) else {
+                return;
+            };
             let obs = sample
                 .as_ref()
-                .filter(|(_, t)| t.elapsed() < FRESH)
+                .filter(|(o, t)| t.elapsed() < FRESH && o.seq >= seq)
                 .map(|(o, _)| o);
-            if tracking && obs.is_none_or(|o| o.seq < seq) && tokio::time::Instant::now() < until {
+            if (obs.is_none()
+                || released
+                    .as_ref()
+                    .is_some_and(|r| r.completed && obs.is_some_and(|o| o.seq <= r.before)))
+                && tokio::time::Instant::now() < until
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             }
-            released.extend(self.grip_at(obs.filter(|o| o.seq >= seq), None));
-            return (!released.is_empty()
-                && !self.host.estopped()
-                && self.host.stops.engages.load(Ordering::SeqCst) == engages)
-                .then(|| released.into());
+            let mut groups = self.grip_at(obs, None);
+            if stopped() {
+                return;
+            }
+            if let Some(r) = released {
+                let position = obs
+                    .filter(|o| {
+                        r.completed
+                            && o.seq > r.before
+                            && !o.stop.latched
+                            && o.stop.generation == r.generation
+                    })
+                    .and_then(|o| o.joints.get(&r.jaw.joint))
+                    .map(|j| j.position);
+                // An opening jaw cannot use the closing obstruction test.
+                let open = position
+                    .filter(|p| (r.jaw.open - p).abs() <= 0.05 * (r.jaw.open - r.jaw.closed).abs());
+                fields.insert("holding".into(), json!(open.map(|_| false)));
+                fields.insert("gripper_position".into(), json!(position));
+                if let Some(settled) = r.settled {
+                    let change = position.map(|p| (settled - p) / (r.jaw.open - r.jaw.closed));
+                    groups.insert(r.name.into(), json!({"position":position,"settled_position":settled,
+                        "change_fraction":change,"holding":open.map(|_| false),"slipping":open.map(|_| false)}));
+                }
+            }
+            if !groups.is_empty() {
+                fields.insert("grip".into(), groups.into());
+            }
+            return;
         }
     }
+}
+
+pub(super) struct Released<'a> {
+    pub name: &'a str,
+    pub jaw: &'a Gripper,
+    pub settled: Option<f64>,
+    pub before: u64,
+    pub generation: u64,
+    pub completed: bool,
 }
 
 #[cfg(test)]
