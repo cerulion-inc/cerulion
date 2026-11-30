@@ -93,6 +93,7 @@ impl Drop for EnvGuard {
 /// `{topic}/event`). Holding the node/services/ports alive keeps the
 /// topic discoverable by `topic list` for the whole test.
 struct RawTopicWriter {
+    topic: String,
     // Order-independent liveness holders; the publisher is the port we send on.
     _node: iceoryx2::node::Node<RawService>,
     data_service:
@@ -151,6 +152,7 @@ impl RawTopicWriter {
         };
 
         Self {
+            topic: topic.to_string(),
             _node: node,
             data_service,
             publisher,
@@ -159,11 +161,32 @@ impl RawTopicWriter {
         }
     }
 
-    /// Publish one wire frame into `{topic}/data`. Rings the `SentSample`
-    /// event ONLY if this writer was built notifying. The adversarial
-    /// fixture never notifies, forcing the observer's timeout-drain path.
-    fn publish(&self, frame: &[u8]) {
-        self.publish_on(&self.publisher, frame);
+    /// Publish one wire frame into `{topic}/data` and return how many
+    /// subscribers the send reached. Rings the `SentSample` event ONLY if this
+    /// writer was built notifying. The adversarial fixture never notifies,
+    /// forcing the observer's timeout-drain path.
+    fn publish(&self, frame: &[u8]) -> usize {
+        self.publish_on(&self.publisher, frame)
+    }
+
+    /// [`Self::publish`] for a frame the reader under test must take: a send
+    /// that reaches nobody fails the test at the send, naming the topic,
+    /// instead of leaving the test to wait out its deadline. Call it only after
+    /// [`Self::await_connected`] returned `true`; the count of recipients proves
+    /// delivery to that reader while it is the only subscriber on the topic.
+    fn publish_to_reader(&self, frame: &[u8]) {
+        let reached = self.publish(frame);
+        assert!(
+            reached >= 1,
+            "a send reached no subscriber on {} although one was connected",
+            self.topic
+        );
+    }
+
+    /// Wait until this writer's publisher is connected to at least `n`
+    /// subscribers, the count a send goes by; see [`await_connected`].
+    fn await_connected(&self, n: usize, within: Duration, abort: impl Fn() -> bool) -> bool {
+        await_connected(&self.publisher, n, within, abort)
     }
 
     /// A second publisher port on this writer's `{topic}/data` service, with
@@ -182,7 +205,7 @@ impl RawTopicWriter {
         &self,
         publisher: &iceoryx2::port::publisher::Publisher<RawService, [u8], ()>,
         frame: &[u8],
-    ) {
+    ) -> usize {
         let mut sample = publisher
             .loan_slice_uninit(frame.len())
             .expect("raw publisher loan");
@@ -192,12 +215,13 @@ impl RawTopicWriter {
         }
         // SAFETY: bytes [0, frame.len()) were all initialized above.
         let sample = unsafe { sample.assume_init() };
-        sample.send().expect("raw publisher send");
+        let reached = sample.send().expect("raw publisher send");
         if let Some(notifier) = &self.notifier {
             notifier
                 .notify_with_custom_event_id(PubSubEvent::SentSample.into())
                 .expect("raw notify SentSample");
         }
+        reached
     }
 
     /// Ring `{topic}/event` with NO sample behind it: the early-return
@@ -211,19 +235,33 @@ impl RawTopicWriter {
     }
 }
 
-/// Block until at least `n` subscribers are attached to `topic` (iceoryx2's
-/// own count, across every port on the host), so a frame sent next reaches
-/// the reader under test. Panics after five seconds.
-fn await_subscribers(topic: &str, n: usize) {
-    let manager = cerulion_core::TransportManager::get_or_init().expect("transport");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while manager.topic_subscriber_count(topic) < n {
-        assert!(
-            Instant::now() < deadline,
-            "{n} subscriber(s) never attached to {topic}"
-        );
-        std::thread::sleep(Duration::from_millis(2));
+/// Wait up to `within` until `publisher` is connected to at least `n`
+/// subscribers: the count a send goes by, which a send from this publisher
+/// reaches. iceoryx2's topic-wide count is not that count. A subscriber claims
+/// its slot in the service first and the publisher can send to it a moment
+/// later, so a frame sent right after the topic-wide count turns nonzero can
+/// reach nobody, and nothing sends it again. Reading the publisher's own count
+/// runs the connection update a send runs, so the next send reaches the
+/// subscriber counted. Returns `false`, without sleeping or retrying a send,
+/// when `abort()` turns true or `within` passes first.
+fn await_connected(
+    publisher: &iceoryx2::port::publisher::Publisher<RawService, [u8], ()>,
+    n: usize,
+    within: Duration,
+    abort: impl Fn() -> bool,
+) -> bool {
+    let deadline = Instant::now() + within;
+    while publisher
+        .number_of_connected_subscribers()
+        .expect("raw publisher connection update")
+        < n
+    {
+        if abort() || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
     }
+    true
 }
 
 /// A second reader on `topic`, opened before the reader under test, that
@@ -248,18 +286,80 @@ fn delivered_to(witness: &cerulion_core::CerulionSubscriber) -> usize {
     frames
 }
 
-/// Run `topic type --local` on a thread, then call `act` once its subscriber
-/// is attached.
-fn type_while(topic: &str, act: impl FnOnce()) -> Result<String, String> {
-    let handle = {
-        let topic = topic.to_string();
-        std::thread::spawn(move || {
+/// A reader thread that stops and is joined when this drops, so an assert or a
+/// send that panics before the test reaches its own join does not leave the
+/// reader running into the next test. The stop flag is made here and handed to
+/// the body, so the flag the guard clears is the one the body reads. A
+/// `topic bw` or `topic echo` run stops on it. A `topic type` probe and a typed
+/// listing have no loop to stop and ignore it: a drop waits until they end on
+/// their own, which is `LOCAL_FRAME_WAIT` (one second) for each topic after the
+/// topic is opened, plus the time that open takes.
+struct ReaderThread<T> {
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> ReaderThread<T> {
+    fn spawn(
+        body: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
+    ) -> Self {
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let for_body = std::sync::Arc::clone(&running);
+        Self {
+            running,
+            handle: Some(std::thread::spawn(move || body(for_body))),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Stop the reader, wait for it and return what it produced.
+    fn finish(mut self) -> T {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.handle
+            .take()
+            .expect("reader handle")
+            .join()
+            .expect("reader thread")
+    }
+}
+
+impl<T> Drop for ReaderThread<T> {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Run `topic type --local` on a thread, then call `act` once `writer` is
+/// connected to its subscriber, so a frame `act` sends reaches the probe. A
+/// probe that ends before it connects returns its own result and `act` does not
+/// run.
+fn type_while(writer: &RawTopicWriter, act: impl FnOnce()) -> Result<String, String> {
+    let probe = {
+        let topic = writer.topic.clone();
+        ReaderThread::spawn(move |_| {
             topic_type_with_scope(&topic, None, TopicScope::Local).map_err(|e| e.to_string())
         })
     };
-    await_subscribers(topic, 1);
-    act();
-    handle.join().expect("type thread")
+    if writer.await_connected(1, Duration::from_secs(5), || probe.is_finished()) {
+        act();
+    } else {
+        assert!(
+            probe.is_finished(),
+            "the topic type probe never connected to {}",
+            writer.topic
+        );
+    }
+    probe.finish()
 }
 
 #[test]
@@ -268,8 +368,8 @@ fn topic_type_names_a_builtin_from_one_frame() {
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("type_known");
     let writer = RawTopicWriter::new(&topic, true);
-    let ty = type_while(&topic, || {
-        writer.publish(&build_string_frame(0, 1_000, "x"))
+    let ty = type_while(&writer, || {
+        writer.publish_to_reader(&build_string_frame(0, 1_000, "x"))
     });
     assert_eq!(ty.as_deref(), Ok("std_msgs/String"));
 }
@@ -279,8 +379,8 @@ fn topic_type_names_a_builtin_from_one_frame() {
 fn topic_type_of_a_topic_that_sends_nothing_names_the_topic_and_the_wait() {
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("type_silent");
-    let _writer = RawTopicWriter::new(&topic, true);
-    let err = type_while(&topic, || {}).unwrap_err();
+    let writer = RawTopicWriter::new(&topic, true);
+    let err = type_while(&writer, || {}).unwrap_err();
     assert_eq!(
         err,
         format!(
@@ -297,8 +397,8 @@ fn topic_type_of_a_hash_no_type_names_shows_the_hash() {
     let topic = unique_topic("type_unnamed");
     let writer = RawTopicWriter::new(&topic, true);
     let bogus = 0x0123_4567_89AB_CDEFu64;
-    let err = type_while(&topic, || {
-        writer.publish(&build_frame_with_hash(bogus, 0, 1))
+    let err = type_while(&writer, || {
+        writer.publish_to_reader(&build_frame_with_hash(bogus, 0, 1))
     })
     .unwrap_err();
     assert_eq!(
@@ -317,7 +417,7 @@ fn topic_type_waits_past_an_event_that_carried_no_sample() {
     let topic = unique_topic("type_early");
     let writer = RawTopicWriter::new(&topic, true);
     let paced_before = observer_pacing_engaged_count();
-    let ty = type_while(&topic, || {
+    let ty = type_while(&writer, || {
         // Ring events with no sample until the probe has taken a run of
         // early, empty returns and kept waiting: its pacing floor engages
         // only after that run, so the count moving is the handshake. Only
@@ -331,7 +431,7 @@ fn topic_type_waits_past_an_event_that_carried_no_sample() {
             writer.ring_without_a_sample();
             std::thread::sleep(Duration::from_millis(1));
         }
-        writer.publish(&build_string_frame(0, 1_000, "late"));
+        writer.publish_to_reader(&build_string_frame(0, 1_000, "late"));
     });
     assert_eq!(ty.as_deref(), Ok("std_msgs/String"));
 }
@@ -345,7 +445,7 @@ fn type_listed(topic: &str, local_only: bool, publish: impl Fn()) -> TopicType {
     let witness = delivery_witness(topic);
     let handle = {
         let topic = topic.to_string();
-        std::thread::spawn(move || {
+        ReaderThread::spawn(move |_| {
             let walker = local_walker_from_workspace(None);
             type_local_topics(
                 &[TopicInfo { name: topic }],
@@ -360,7 +460,7 @@ fn type_listed(topic: &str, local_only: bool, publish: impl Fn()) -> TopicType {
         publish();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut typed = handle.join().expect("listing thread");
+    let mut typed = handle.finish();
     assert!(delivered_to(&witness) > 0, "no frame was delivered");
     assert_eq!(typed.topics.len(), 1);
     assert!(typed.unread.is_empty(), "read failed: {:?}", typed.unread);
@@ -375,7 +475,7 @@ fn the_typed_listing_types_a_genuine_local_topic() {
         let topic = unique_topic("listed_local");
         let writer = RawTopicWriter::new(&topic, true);
         let ty = type_listed(&topic, local_only, || {
-            writer.publish(&build_string_frame(0, 1_000, "x"))
+            writer.publish(&build_string_frame(0, 1_000, "x"));
         });
         assert_eq!(
             ty,
@@ -442,7 +542,7 @@ fn the_typed_listing_names_a_topic_it_cannot_open() {
 
     leases.pop();
     let ty = type_listed(&topic, true, || {
-        writer.publish(&build_string_frame(0, 1_000, "x"))
+        writer.publish(&build_string_frame(0, 1_000, "x"));
     });
     assert_eq!(ty, TopicType::Named("std_msgs/String".to_string()));
 }
@@ -465,7 +565,7 @@ fn the_typed_listing_types_every_topic_across_batches() {
         .chain(std::iter::once(&silent))
         .map(|name| TopicInfo { name: name.clone() })
         .collect();
-    let handle = std::thread::spawn(move || {
+    let handle = ReaderThread::spawn(move |_| {
         let walker = local_walker_from_workspace(None);
         type_local_topics(&listing, &walker, false, InternalTopics::Read).expect("typed listing")
     });
@@ -475,7 +575,7 @@ fn the_typed_listing_types_every_topic_across_batches() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let listing = handle.join().expect("listing thread");
+    let listing = handle.finish();
     assert!(
         listing.unread.is_empty(),
         "read failed: {:?}",
@@ -534,17 +634,13 @@ fn the_typed_listing_names_a_topic_that_sends_nothing() {
 #[serial]
 fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_slow");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = Arc::clone(&running);
-        std::thread::spawn(move || {
+        ReaderThread::spawn(move |running| {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -558,20 +654,22 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
             String::from_utf8(out).expect("utf-8 report")
         })
     };
-    await_subscribers(&topic, 1);
+    assert!(
+        writer.await_connected(1, Duration::from_secs(5), || handle.is_finished()),
+        "the bw reader never connected to {topic}"
+    );
     // Two 300 byte payloads (an 8 byte string header and 292 bytes) sent
     // 2.5 s apart, so at least one whole one-second report between them is
     // silent. Their wire stamps are 10 s apart, NOT 2.5 s: the rate must come
     // from the stamps (Replay = Live), so a figure taken from arrival times
     // (120 B/s) is a different number from the right one.
     let text = "b".repeat(292);
-    writer.publish(&build_string_frame(0, 0, &text));
+    writer.publish_to_reader(&build_string_frame(0, 0, &text));
     std::thread::sleep(Duration::from_millis(2_500));
-    writer.publish(&build_string_frame(1, 10_000_000_000, &text));
+    writer.publish_to_reader(&build_string_frame(1, 10_000_000_000, &text));
     // Let the next report, which sees the second frame, print.
     std::thread::sleep(Duration::from_millis(1_200));
-    running.store(false, Ordering::Relaxed);
-    let report = handle.join().expect("bw thread");
+    let report = handle.finish();
     assert!(
         report.contains("no messages received: attached to"),
         "a silent second prints its notice:\n{report}"
@@ -599,18 +697,14 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
 #[serial]
 fn bw_sums_publishers_whose_clocks_disagree() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_two_clocks");
     let writer = RawTopicWriter::new(&topic, true);
     let second = writer.second_publisher();
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = Arc::clone(&running);
-        std::thread::spawn(move || {
+        ReaderThread::spawn(move |running| {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -624,7 +718,11 @@ fn bw_sums_publishers_whose_clocks_disagree() {
             String::from_utf8(out).expect("utf-8 report")
         })
     };
-    await_subscribers(&topic, 1);
+    assert!(
+        writer.await_connected(1, Duration::from_secs(5), || handle.is_finished())
+            && await_connected(&second, 1, Duration::from_secs(5), || handle.is_finished()),
+        "the bw reader never connected both publishers of {topic}"
+    );
     // An 8 byte string header and 92 bytes: a 100 byte payload.
     let text = "c".repeat(92);
     const SIM_NS: u64 = 5_000_000_000;
@@ -635,12 +733,390 @@ fn bw_sums_publishers_whose_clocks_disagree() {
         writer.publish_on(&second, &build_string_frame(i, WALL_NS + step, &text));
         std::thread::sleep(Duration::from_millis(100));
     }
-    running.store(false, Ordering::Relaxed);
-    let report = handle.join().expect("bw thread");
+    let report = handle.finish();
     assert!(
         report
             .lines()
             .any(|l| l == "bandwidth: 2.00 KB/s, mean: 100 B, min: 100 B, max: 100 B, window: 10"),
         "each publisher is measured on its own clock and the rates add:\n{report}"
     );
+}
+
+/// A reader on its own raw node, the way a reader in another process attaches
+/// to a writer's service.
+struct RawReader {
+    node: iceoryx2::node::Node<RawService>,
+}
+
+/// A subscriber of one topic's data service, with the service it holds open.
+struct Attached {
+    _service: iceoryx2::service::port_factory::publish_subscribe::PortFactory<RawService, [u8], ()>,
+    subscriber: iceoryx2::port::subscriber::Subscriber<RawService, [u8], ()>,
+}
+
+impl Attached {
+    /// The first frame this subscriber holds, if any.
+    fn take(&self) -> Option<Vec<u8>> {
+        self.subscriber
+            .receive()
+            .expect("raw receive")
+            .map(|sample| sample.payload().to_vec())
+    }
+}
+
+impl RawReader {
+    fn new() -> Self {
+        Self {
+            node: iceoryx2::node::NodeBuilder::new()
+                .create::<RawService>()
+                .expect("reader node"),
+        }
+    }
+
+    /// Attach a subscriber to `{topic}/data` now.
+    fn attach(&self, topic: &str) -> Attached {
+        let name: iceoryx2::service::service_name::ServiceName = format!("{topic}/data")
+            .as_str()
+            .try_into()
+            .expect("data name");
+        let service = self
+            .node
+            .service_builder(&name)
+            .publish_subscribe::<[u8]>()
+            .open()
+            .expect("open the data service");
+        let subscriber = service
+            .subscriber_builder()
+            .create()
+            .expect("raw subscriber");
+        Attached {
+            _service: service,
+            subscriber,
+        }
+    }
+}
+
+/// The frame round `round` sends, built by hand from the round number so no
+/// run is compared with another.
+fn round_frame(round: u32) -> Vec<u8> {
+    build_string_frame(round, 1_000 + u64::from(round), &format!("round-{round}"))
+}
+
+/// Peer threads that keep two cores busy until dropped, or for one minute at
+/// most, so the reader's thread competes for a core as it does on a loaded
+/// host. Two threads, a flag and a time limit: nothing here outlives the test.
+/// A thread that reaches the limit sets `expired`, so a run that outlasted its
+/// load is reported instead of passing as an idle run.
+struct Load {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Load {
+    fn two_cores() -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..2)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                let expired = std::sync::Arc::clone(&expired);
+                std::thread::spawn(move || {
+                    let limit = Instant::now() + Duration::from_secs(60);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if Instant::now() >= limit {
+                            expired.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        Self {
+            stop,
+            expired,
+            threads,
+        }
+    }
+
+    /// Whether a load thread gave up at its time limit.
+    fn expired(&self) -> bool {
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// What [`contended_rounds`] saw.
+struct Rounds {
+    /// What each round's reader received: `None` for a frame that never arrived.
+    received: Vec<Option<Vec<u8>>>,
+    /// How many subscribers each round's send reached.
+    recipients: Vec<usize>,
+    /// Rounds after which the service still counted a subscriber although the
+    /// reader had dropped it. iceoryx2 leaves one registered now and then under
+    /// this load, and a registration that outlives its subscriber would count
+    /// for the next round's wait, so the next round gets a new service. Unrelated
+    /// to which count the sender waits on.
+    leaked_registrations: u32,
+    /// The load stopped at its time limit before the last round, so the run
+    /// was partly idle and proves nothing about a loaded host.
+    load_expired: bool,
+}
+
+/// The shape of every send in this binary that waits on a count: a writer and
+/// its publisher already exist, a reader attaches on another thread while the
+/// sender waits on a count, and the sender sends one frame. Each round builds a
+/// NEW publisher port on the writer's service, because a fresh publisher is the
+/// shape that opens the window widest. The reader takes the frame once the
+/// sender reports its send, then detaches.
+fn contended_rounds(
+    rounds: u32,
+    loaded: bool,
+    ready: impl Fn(&RawTopicWriter, &iceoryx2::port::publisher::Publisher<RawService, [u8], ()>) -> bool,
+) -> Rounds {
+    use iceoryx2::service::port_factory::PortFactory as _;
+    use std::sync::mpsc::channel;
+    let load = loaded.then(Load::two_cores);
+    let (attach_tx, attach_rx) = channel::<String>();
+    let (sent_tx, sent_rx) = channel::<()>();
+    let (result_tx, result_rx) = channel::<Option<Vec<u8>>>();
+    let mut out = Rounds {
+        received: Vec::new(),
+        recipients: Vec::new(),
+        leaked_registrations: 0,
+        load_expired: false,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let reader = RawReader::new();
+            while let Ok(topic) = attach_rx.recv() {
+                let attached = reader.attach(&topic);
+                // A sender that never reports ends the round at the bound.
+                let bound = Instant::now() + Duration::from_secs(10);
+                let mut reported = false;
+                let frame = loop {
+                    if let Some(frame) = attached.take() {
+                        break Some(frame);
+                    }
+                    if sent_rx.try_recv().is_ok() {
+                        // The send returned before it was reported, so a frame
+                        // sent to this subscriber is already queued.
+                        reported = true;
+                        break attached.take();
+                    }
+                    if Instant::now() >= bound {
+                        break None;
+                    }
+                    std::thread::yield_now();
+                };
+                // One report per round: take it, so the next round does not
+                // read this round's report as its own.
+                if !reported {
+                    let _ = sent_rx.recv_timeout(Duration::from_secs(10));
+                }
+                drop(attached);
+                if result_tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut writer = RawTopicWriter::new(&unique_topic("connected_round"), false);
+        for round in 0..rounds {
+            let publisher = writer.second_publisher();
+            attach_tx.send(writer.topic.clone()).expect("reader thread");
+            let waited = Instant::now() + Duration::from_secs(10);
+            while !ready(&writer, &publisher) {
+                assert!(
+                    Instant::now() < waited,
+                    "round {round}: the reader never attached"
+                );
+                std::thread::yield_now();
+            }
+            out.recipients
+                .push(writer.publish_on(&publisher, &round_frame(round)));
+            sent_tx.send(()).expect("reader thread");
+            out.received.push(result_rx.recv().expect("reader result"));
+            drop(publisher);
+            if writer.data_service.dynamic_config().number_of_subscribers() != 0 {
+                out.leaked_registrations += 1;
+                writer = RawTopicWriter::new(&unique_topic("connected_round"), false);
+            }
+        }
+        drop(attach_tx);
+    });
+    out.load_expired = load.as_ref().is_some_and(Load::expired);
+    out
+}
+
+/// The wait this binary's sends use: the writer's publisher is connected to a
+/// subscriber.
+fn connected(
+    _writer: &RawTopicWriter,
+    publisher: &iceoryx2::port::publisher::Publisher<RawService, [u8], ()>,
+) -> bool {
+    await_connected(publisher, 1, Duration::ZERO, || false)
+}
+
+/// A send right after the connected wait reaches the reader it counted, in
+/// every round of a loaded run: no send reaches nobody. Against the topic-wide
+/// count this loses sends: the same loop with the service's
+/// `number_of_subscribers()` as the wait sends into the gap before the
+/// publisher can reach the reader, and that send reaches nobody. A send that
+/// reaches two is a registration left by an earlier reader, which the wait
+/// cannot tell from a reader and this test does not measure.
+#[test]
+#[serial]
+fn a_send_after_the_connected_wait_reaches_the_reader_it_counted_under_load() {
+    let _net = EnvGuard::set("CERULION_NETWORK", "off");
+    let run = contended_rounds(3000, true, connected);
+    let to_nobody: Vec<usize> = run
+        .recipients
+        .iter()
+        .enumerate()
+        .filter(|&(_, &reached)| reached == 0)
+        .map(|(round, _)| round)
+        .collect();
+    assert!(
+        !run.load_expired,
+        "the load stopped at its time limit before the last round"
+    );
+    assert!(
+        to_nobody.is_empty(),
+        "rounds whose send reached nobody: {to_nobody:?}"
+    );
+}
+
+/// Every reader holds the frame written for its round, and two runs of the
+/// same rounds give the same frames, each equal to the values written here by
+/// hand, and every send reaches a subscriber.
+#[test]
+#[serial]
+fn the_connected_wait_delivers_the_same_frames_on_every_run() {
+    let _net = EnvGuard::set("CERULION_NETWORK", "off");
+    let expected: Vec<Option<Vec<u8>>> = (0..20).map(|r| Some(round_frame(r))).collect();
+    for run in 0..2 {
+        let rounds = contended_rounds(20, false, connected);
+        assert_eq!(rounds.received, expected, "run {run}");
+        assert!(
+            rounds.recipients.iter().all(|&reached| reached >= 1),
+            "run {run}: {:?}",
+            rounds.recipients
+        );
+    }
+}
+
+/// The count follows subscribers coming and going, and a publisher reads it
+/// without sending: 0, 1, 2, 1, 0 for none, one, two, one dropped, both dropped.
+#[test]
+#[serial]
+fn a_writer_counts_the_subscribers_it_is_connected_to() {
+    let _net = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic("connected_count");
+    let writer = RawTopicWriter::new(&topic, false);
+    let connected_count = |writer: &RawTopicWriter| {
+        writer
+            .publisher
+            .number_of_connected_subscribers()
+            .expect("count")
+    };
+    assert_eq!(connected_count(&writer), 0);
+    let reader = RawReader::new();
+    let first = reader.attach(&topic);
+    assert_eq!(connected_count(&writer), 1);
+    let second = reader.attach(&topic);
+    assert_eq!(connected_count(&writer), 2);
+    drop(first);
+    assert_eq!(connected_count(&writer), 1);
+    drop(second);
+    assert_eq!(connected_count(&writer), 0);
+}
+
+/// The wait gives up instead of hanging, and says so, when no subscriber comes,
+/// when the abort turns true first, and a count already reached returns at once
+/// even with the abort set. A wait only reads a count. The two waits that give
+/// up with a reader attached (a wait for two while one is connected, by
+/// deadline and by abort) leave that reader no frame; the two before it run with
+/// nobody attached, so nothing is checked for them. The same reader then holds
+/// the frame a later send puts there, so its empty check is one that can see a
+/// frame.
+#[test]
+#[serial]
+fn the_connected_wait_ends_at_its_deadline_and_on_abort() {
+    let _net = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic("connected_wait_ends");
+    let writer = RawTopicWriter::new(&topic, false);
+    let started = Instant::now();
+    assert!(!writer.await_connected(1, Duration::from_millis(30), || false));
+    assert!(
+        started.elapsed() >= Duration::from_millis(30),
+        "the wait gave up before its deadline"
+    );
+    let aborted_at = Instant::now();
+    assert!(!writer.await_connected(1, Duration::from_secs(30), || true));
+    assert!(
+        aborted_at.elapsed() < Duration::from_secs(30),
+        "the abort did not end the wait"
+    );
+    let reader = RawReader::new();
+    let witness = reader.attach(&topic);
+    assert!(writer.await_connected(1, Duration::from_secs(5), || true));
+    assert!(
+        !writer.await_connected(2, Duration::from_millis(10), || false),
+        "one subscriber does not satisfy a wait for two"
+    );
+    assert!(
+        !writer.await_connected(2, Duration::from_secs(30), || true),
+        "the abort did not end a wait for two"
+    );
+    assert_eq!(
+        witness.take(),
+        None,
+        "a wait that gave up put a frame on the topic"
+    );
+    let frame = build_string_frame(0, 1_000, "x");
+    writer.publish_to_reader(&frame);
+    assert_eq!(
+        witness.take(),
+        Some(frame),
+        "the witness does not see a frame that was sent"
+    );
+}
+
+/// A send that reaches nobody fails at the send and names the topic exactly.
+/// With a reader connected the same send passes and the reader holds that
+/// frame. It does not check what the failed send left behind: the service keeps
+/// no history, so a reader that attaches later could not see a frame whatever
+/// the send did.
+#[test]
+#[serial]
+fn a_send_to_a_writer_with_no_subscriber_fails_at_the_send() {
+    let _net = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic("connected_nobody");
+    let writer = RawTopicWriter::new(&topic, false);
+    let frame = build_string_frame(0, 1_000, "x");
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        writer.publish_to_reader(&frame);
+    }))
+    .expect_err("a send that reached nobody must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .expect("a formatted failure message");
+    assert_eq!(
+        message,
+        &format!("a send reached no subscriber on {topic} although one was connected")
+    );
+    let reader = RawReader::new();
+    let connected = reader.attach(&topic);
+    assert!(writer.await_connected(1, Duration::from_secs(5), || false));
+    writer.publish_to_reader(&frame);
+    assert_eq!(connected.take(), Some(frame));
 }

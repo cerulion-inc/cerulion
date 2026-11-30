@@ -118,6 +118,7 @@ impl Drop for EnvGuard {
 /// `{topic}/event`). Holding the node/services/ports alive keeps the
 /// topic discoverable by `topic list` for the whole test.
 struct RawTopicWriter {
+    topic: String,
     // Order-independent liveness holders; the publisher is the port we send on.
     _node: iceoryx2::node::Node<RawService>,
     _data_service:
@@ -177,6 +178,7 @@ impl RawTopicWriter {
         };
 
         Self {
+            topic: topic.to_string(),
             _node: node,
             _data_service: data_service,
             publisher,
@@ -185,10 +187,11 @@ impl RawTopicWriter {
         }
     }
 
-    /// Publish one wire frame into `{topic}/data`. Rings the `SentSample`
-    /// event ONLY if this writer was built notifying — the adversarial
-    /// fixture never notifies, forcing the observer's timeout-drain path.
-    fn publish(&self, frame: &[u8]) {
+    /// Publish one wire frame into `{topic}/data` and return how many
+    /// subscribers the send reached. Rings the `SentSample` event ONLY if this
+    /// writer was built notifying; the adversarial fixture never notifies,
+    /// forcing the observer's timeout-drain path.
+    fn publish(&self, frame: &[u8]) -> usize {
         let mut sample = self
             .publisher
             .loan_slice_uninit(frame.len())
@@ -199,12 +202,102 @@ impl RawTopicWriter {
         }
         // SAFETY: bytes [0, frame.len()) were all initialized above.
         let sample = unsafe { sample.assume_init() };
-        sample.send().expect("raw publisher send");
+        let reached = sample.send().expect("raw publisher send");
 
         if let Some(notifier) = &self.notifier {
             notifier
                 .notify_with_custom_event_id(PubSubEvent::SentSample.into())
                 .expect("raw notify SentSample");
+        }
+        reached
+    }
+
+    /// [`Self::publish`] for a frame the observer under test must take: a send
+    /// that reaches nobody fails the test at the send, naming the topic,
+    /// instead of leaving the test to wait out its deadline. Call it only after
+    /// [`Self::await_connected`] returned `true`; the count of recipients proves
+    /// delivery to that observer while it is the only subscriber on the topic.
+    fn publish_to_reader(&self, frame: &[u8]) {
+        let reached = self.publish(frame);
+        assert!(
+            reached >= 1,
+            "a send reached no subscriber on {} although one was connected",
+            self.topic
+        );
+    }
+
+    /// Wait until this writer's publisher is connected to at least `n`
+    /// subscribers, then return `true`: the count a send goes by, which a send
+    /// from this publisher reaches. iceoryx2's topic-wide count is not that
+    /// count. A subscriber claims its slot in the service first and the
+    /// publisher can send to it a moment later, so a frame sent right after the
+    /// topic-wide count turns nonzero can reach nobody, and nothing sends it
+    /// again. Reading the publisher's own count runs the connection update a
+    /// send runs, so the next send reaches the subscriber counted. Returns
+    /// `false`, without sleeping or retrying a send, when `abort()` turns true
+    /// or `deadline` passes first.
+    fn await_connected(
+        &self,
+        n: usize,
+        deadline: std::time::Instant,
+        abort: impl Fn() -> bool,
+    ) -> bool {
+        while self
+            .publisher
+            .number_of_connected_subscribers()
+            .expect("raw publisher connection update")
+            < n
+        {
+            if abort() || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+}
+
+/// An observer thread that is stopped and joined when this drops, so an assert
+/// or a send that panics before the test reaches its own join does not leave
+/// the observer running into the next test. The stop flag is made here and
+/// handed to the body, so the flag the guard clears is the one the body reads.
+struct ObserverThread<T> {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> ObserverThread<T> {
+    /// Run `body` on a thread with the flag the observer stops on. A body that
+    /// has no loop to stop (`topic info`) ignores it and ends on its own.
+    fn spawn(body: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let for_body = Arc::clone(&running);
+        Self {
+            running,
+            handle: Some(std::thread::spawn(move || body(for_body))),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Stop the observer, wait for it and return what it produced.
+    fn finish(mut self) -> T {
+        self.running.store(false, Ordering::Relaxed);
+        self.handle
+            .take()
+            .expect("observer handle")
+            .join()
+            .expect("observer thread")
+    }
+}
+
+impl<T> Drop for ObserverThread<T> {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -317,11 +410,8 @@ fn thread_cpu_time() -> Duration {
 
 /// Spawn `topic_hz` like [`spawn_hz`], additionally reporting how much CPU the
 /// OBSERVER THREAD itself burned (the diagnostic).
-fn spawn_hz_timed(
-    topic: String,
-    running: Arc<AtomicBool>,
-) -> JoinHandle<(ObserverOutcome, Duration)> {
-    std::thread::spawn(move || {
+fn spawn_hz_timed(topic: String) -> ObserverThread<(ObserverOutcome, Duration)> {
+    ObserverThread::spawn(move |running| {
         let mut buf: Vec<u8> = Vec::new();
         let cpu_before = thread_cpu_time();
         let res = topic_hz(&topic, None, running, &mut buf);
@@ -334,10 +424,10 @@ fn spawn_hz_timed(
 /// output sink before `running` was cleared.
 type ObserverOutcome = (cerulion_cli_engine::error::CliResult<()>, String);
 
-/// Spawn `topic_echo` on its own thread, returning a handle that yields
-/// its `Result` + everything it wrote once `running` is cleared.
-fn spawn_echo(topic: String, running: Arc<AtomicBool>) -> JoinHandle<ObserverOutcome> {
-    std::thread::spawn(move || {
+/// Spawn `topic_echo` on its own thread, returning a guard whose `finish`
+/// clears its stop flag and yields its `Result` + everything it wrote.
+fn spawn_echo(topic: String) -> ObserverThread<ObserverOutcome> {
+    ObserverThread::spawn(move |running| {
         let mut buf: Vec<u8> = Vec::new();
         let res = topic_echo(
             &topic,
@@ -351,8 +441,8 @@ fn spawn_echo(topic: String, running: Arc<AtomicBool>) -> JoinHandle<ObserverOut
 }
 
 /// Spawn `topic_hz` on its own thread (same contract as [`spawn_echo`]).
-fn spawn_hz(topic: String, running: Arc<AtomicBool>) -> JoinHandle<ObserverOutcome> {
-    std::thread::spawn(move || {
+fn spawn_hz(topic: String) -> ObserverThread<ObserverOutcome> {
+    ObserverThread::spawn(move |running| {
         let mut buf: Vec<u8> = Vec::new();
         let res = topic_hz(&topic, None, running, &mut buf);
         (res, String::from_utf8_lossy(&buf).into_owned())
@@ -372,8 +462,7 @@ fn echo_displays_all_distinct_notified_frames_exactly_once() {
     // Create the topic BEFORE the observer so `require_topic_exists` passes.
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_echo(topic.clone(), running.clone());
+    let handle = spawn_echo(topic.clone());
 
     // Let the subscriber attach, then publish N DISTINCT payloads as a
     // BURST (back-to-back, one notify each): several frames are queued by
@@ -390,8 +479,7 @@ fn echo_displays_all_distinct_notified_frames_exactly_once() {
     }
     std::thread::sleep(Duration::from_millis(500));
 
-    running.store(false, Ordering::Relaxed);
-    let (res, out) = handle.join().expect("echo thread");
+    let (res, out) = handle.finish();
     res.expect("topic_echo must return Ok on a live topic");
 
     // Hand oracle: EVERY distinct payload appears EXACTLY once.
@@ -440,15 +528,13 @@ fn echo_silent_topic_prints_nothing_and_exits_clean_and_promptly() {
     // Topic exists (data service) but nothing is ever published.
     let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_echo(topic.clone(), running.clone());
+    let handle = spawn_echo(topic.clone());
 
     // Span > 1 heartbeat so a spurious wakeup would have surfaced output.
     std::thread::sleep(Duration::from_millis(1500));
-    running.store(false, Ordering::Relaxed);
     let stop_at = std::time::Instant::now();
 
-    let (res, out) = handle.join().expect("echo thread");
+    let (res, out) = handle.finish();
     let exit_latency = stop_at.elapsed();
     res.expect("topic_echo must return Ok on a silent topic");
     assert!(
@@ -481,8 +567,7 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
         "fixture must NOT hold a notifier — the adversarial case rings no event"
     );
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_echo(topic.clone(), running.clone());
+    let handle = spawn_echo(topic.clone());
 
     // Publish N DISTINCT payloads steadily WITHOUT notifying, across a
     // window spanning several ~1s heartbeats; the observer must
@@ -503,8 +588,7 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
     // A full heartbeat after the last publish so the final timeout drain runs.
     std::thread::sleep(Duration::from_millis(1200));
 
-    running.store(false, Ordering::Relaxed);
-    let (res, out) = handle.join().expect("echo thread");
+    let (res, out) = handle.finish();
     res.expect("topic_echo must return Ok");
 
     // Hand oracle: EVERY distinct payload displayed EXACTLY once even though
@@ -537,14 +621,12 @@ fn hz_reports_tick_on_silent_topic() {
     let topic = unique_topic("hz_silent");
     let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_hz(topic.clone(), running.clone());
+    let handle = spawn_hz(topic.clone());
 
     // ~2.4s spans two report deadlines (~1s, ~2s).
     std::thread::sleep(Duration::from_millis(2400));
-    running.store(false, Ordering::Relaxed);
 
-    let (res, out) = handle.join().expect("hz thread");
+    let (res, out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");
 
     let ticks = out.matches("no messages received").count();
@@ -575,8 +657,7 @@ fn hz_rate_line_matches_hand_computed_values_and_single_sample_branch() {
     let topic = unique_topic("hz_rate");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_hz(topic.clone(), running.clone());
+    let handle = spawn_hz(topic.clone());
 
     // Phase A: after attach, burst all 5 frames (one notify each) well
     // inside the FIRST 1s report window. hz wakes on the notify and pushes
@@ -600,8 +681,7 @@ fn hz_rate_line_matches_hand_computed_values_and_single_sample_branch() {
     writer.publish(&build_string_frame(5, 2_000_000_000, "hz-single"));
     std::thread::sleep(Duration::from_millis(1300));
 
-    running.store(false, Ordering::Relaxed);
-    let (res, out) = handle.join().expect("hz thread");
+    let (res, out) = handle.finish();
     res.expect("topic_hz must return Ok");
 
     // Hand-computed oracle line (see the header derivation).
@@ -654,8 +734,7 @@ fn echo_gap_marker_accounts_for_queue_overflow_loss() {
         let topic = unique_topic("echo_gap");
         let writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-        let running = Arc::new(AtomicBool::new(true));
-        let handle = spawn_echo(topic.clone(), running.clone());
+        let handle = spawn_echo(topic.clone());
 
         // Step 1 (baseline): one frame, then a full heartbeat so a timeout
         // drain displays it — the gap accounting needs seq 0 as the anchor
@@ -676,8 +755,7 @@ fn echo_gap_marker_accounts_for_queue_overflow_loss() {
         // A full heartbeat so the post-burst timeout drain runs.
         std::thread::sleep(Duration::from_millis(1600));
 
-        running.store(false, Ordering::Relaxed);
-        let (res, out) = handle.join().expect("echo thread");
+        let (res, out) = handle.finish();
         res.expect("topic_echo must return Ok");
 
         // The anchor + the newest frame must have displayed. Absence is the
@@ -751,14 +829,13 @@ fn topic_info_names_known_builtin_schema() {
     // subscriber has attached.
     let handle = {
         let topic = topic.clone();
-        std::thread::spawn(move || topic_info(&topic, None))
+        ObserverThread::spawn(move |_| topic_info(&topic, None))
     };
     std::thread::sleep(Duration::from_millis(500));
     writer.publish(&build_string_frame(0, 1_000, "info-known"));
 
     let info = handle
-        .join()
-        .expect("info thread")
+        .finish()
         .expect("topic_info must return Ok on a live topic");
     assert!(
         info.contains(&format!(
@@ -781,7 +858,7 @@ fn topic_info_reports_unknown_hash_with_hint() {
 
     let handle = {
         let topic = topic.clone();
-        std::thread::spawn(move || topic_info(&topic, None))
+        ObserverThread::spawn(move |_| topic_info(&topic, None))
     };
     std::thread::sleep(Duration::from_millis(500));
     // A frame carrying a bogus schema hash no walker knows.
@@ -789,8 +866,7 @@ fn topic_info_reports_unknown_hash_with_hint() {
     writer.publish(&build_frame_with_hash(bogus, 0, 2_000));
 
     let info = handle
-        .join()
-        .expect("info thread")
+        .finish()
         .expect("topic_info must return Ok on a live topic");
     assert!(
         info.contains(&format!("Schema hash: 0x{bogus:016x}")),
@@ -864,12 +940,10 @@ fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
     let topic = unique_topic("hz_silence_named");
     let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
 
-    let running = Arc::new(AtomicBool::new(true));
-    let handle = spawn_hz(topic.clone(), running.clone());
+    let handle = spawn_hz(topic.clone());
     std::thread::sleep(Duration::from_millis(2400));
-    running.store(false, Ordering::Relaxed);
 
-    let (res, out) = handle.join().expect("hz thread");
+    let (res, out) = handle.finish();
     res.expect("topic_hz must return Ok on a silent topic");
 
     // The existing cadence contract is untouched…
@@ -906,11 +980,10 @@ fn hz_under_a_progress_free_event_flood_still_reports_and_still_times_frames() {
     let topic = unique_topic("hz_flood");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let running = Arc::new(AtomicBool::new(true));
     let flood = NotifyFlood::start(&topic);
     let paced_before = cerulion_cli_engine::topic_cmd::observer_pacing_engaged_count();
     let wall_start = std::time::Instant::now();
-    let handle = spawn_hz_timed(topic.clone(), running.clone());
+    let handle = spawn_hz_timed(topic.clone());
 
     // Publish a REAL ~20 Hz stream through the flood: hand-stamped wire
     // timestamps 50ms apart, so a reported rate is computed from known input.
@@ -920,9 +993,8 @@ fn hz_under_a_progress_free_event_flood_still_reports_and_still_times_frames() {
         ts_ns += 50_000_000;
         std::thread::sleep(Duration::from_millis(50));
     }
-    running.store(false, Ordering::Relaxed);
 
-    let ((res, out), cpu) = handle.join().expect("hz thread");
+    let ((res, out), cpu) = handle.finish();
     let wall = wall_start.elapsed();
     let rung = flood.stop();
     res.expect("topic_hz must return Ok under an event flood");
@@ -994,9 +1066,8 @@ fn a_flowing_topic_is_never_paced() {
     let topic = unique_topic("hz_flowing");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let running = Arc::new(AtomicBool::new(true));
     let paced_before = cerulion_cli_engine::topic_cmd::observer_pacing_engaged_count();
-    let handle = spawn_hz(topic.clone(), running.clone());
+    let handle = spawn_hz(topic.clone());
 
     // A steady ~50 Hz stream with hand-stamped wire timestamps 20 ms apart.
     let mut ts_ns: u64 = 1_000_000_000;
@@ -1005,9 +1076,8 @@ fn a_flowing_topic_is_never_paced() {
         ts_ns += 20_000_000;
         std::thread::sleep(Duration::from_millis(20));
     }
-    running.store(false, Ordering::Relaxed);
 
-    let (res, out) = handle.join().expect("hz thread");
+    let (res, out) = handle.finish();
     let paced = cerulion_cli_engine::topic_cmd::observer_pacing_engaged_count() - paced_before;
     res.expect("topic_hz must return Ok on a flowing topic");
 
@@ -1033,19 +1103,17 @@ fn echo_under_a_progress_free_event_flood_shows_no_phantom_frames_but_still_show
     let topic = unique_topic("echo_flood");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    let running = Arc::new(AtomicBool::new(true));
     let flood = NotifyFlood::start(&topic);
     let paced_before = cerulion_cli_engine::topic_cmd::observer_pacing_engaged_count();
-    let handle = spawn_echo(topic.clone(), running.clone());
+    let handle = spawn_echo(topic.clone());
 
     // Let the flood run alone first — nothing may be displayed for it.
     std::thread::sleep(Duration::from_millis(600));
 
     writer.publish(&build_string_frame(0, 1_000, "real"));
     std::thread::sleep(Duration::from_millis(600));
-    running.store(false, Ordering::Relaxed);
 
-    let (res, out) = handle.join().expect("echo thread");
+    let (res, out) = handle.finish();
     let rung = flood.stop();
     res.expect("topic_echo must return Ok under an event flood");
 
@@ -1087,7 +1155,6 @@ fn echo_under_a_progress_free_event_flood_shows_no_phantom_frames_but_still_show
 #[serial]
 fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     use cerulion_cli_engine::topic_cmd::{topic_echo_with_scope, TopicScope};
-    use iceoryx2::service::port_factory::PortFactory as _;
     struct StopOnFrame {
         output: Vec<u8>,
         running: Arc<AtomicBool>,
@@ -1125,11 +1192,9 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     let _binary = EnvGuard::set("CERULION_NETD_BIN", binary.to_str().unwrap());
     let topic = unique_topic("explicit_local_unknown");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = running.clone();
-        std::thread::spawn(move || {
+        ObserverThread::spawn(move |running| {
             let mut output = StopOnFrame {
                 output: Vec::new(),
                 running: running.clone(),
@@ -1139,32 +1204,27 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
             (result, String::from_utf8(output.output).unwrap())
         })
     };
-    // Synchronize against the real SHM port count rather than a timer guess.
+    // Synchronize against the count a send goes by, not a timer guess and not
+    // the topic-wide count, which turns nonzero before the writer can send to
+    // the observer. An observer that ends first returns its own result below.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while writer
-        ._data_service
-        .dynamic_config()
-        .number_of_subscribers()
-        == 0
-        && !handle.is_finished()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::yield_now();
-    }
+    let connected = writer.await_connected(1, deadline, || handle.is_finished());
     let mut frame = vec![0u8; WireHeader::SIZE + 4];
     let mut header = WireHeader::new(0x0123_4567_89AB_CDEF, 7, 2_000);
     header.total_size = frame.len() as u32;
     header.write_to_buf(&mut frame[..WireHeader::SIZE]);
     frame[WireHeader::SIZE..].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
-    writer.publish(&frame);
+    if connected {
+        writer.publish_to_reader(&frame);
+    }
     // Stop synchronously at the output boundary after a frame arrives. A bounded
     // watchdog makes a missed frame fail without leaving an observer thread alive.
     while !handle.is_finished() && std::time::Instant::now() < deadline {
         std::thread::yield_now();
     }
-    running.store(false, Ordering::Relaxed);
-    let (result, output) = handle.join().unwrap();
+    let (result, output) = handle.finish();
     result.unwrap();
+    assert!(connected, "no subscriber connected to {topic}: {output}");
     assert!(output.contains("0x0123456789abcdef"), "{output}");
     assert!(output.contains("seq=7"), "{output}");
     assert!(output.contains("payload: 11 22 33 44"), "{output}");
@@ -1330,7 +1390,6 @@ fn observe_source_replacement(
 ) {
     use cerulion_cli_engine::topic_cmd::topic_echo_with_scope;
     use cerulion_core::wire::MaxSliceLen;
-    use iceoryx2::service::port_factory::PortFactory as _;
     struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
     impl std::io::Write for Frames {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1347,27 +1406,17 @@ fn observe_source_replacement(
     let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
     let topic = unique_topic("explicit_local_takeover");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = {
         let topic = topic.clone();
-        let running = running.clone();
-        std::thread::spawn(move || {
+        ObserverThread::spawn(move |running| {
             topic_echo_with_scope(&topic, None, running, &mut Frames(sender), 128, scope)
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while writer
-        ._data_service
-        .dynamic_config()
-        .number_of_subscribers()
-        == 0
-        && !handle.is_finished()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::yield_now();
+    if writer.await_connected(1, deadline, || handle.is_finished()) {
+        writer.publish_to_reader(&build_string_frame(0, 1_000, "local-before"));
     }
-    writer.publish(&build_string_frame(0, 1_000, "local-before"));
     let mut output = String::new();
     while !output.contains("local-before") && std::time::Instant::now() < deadline {
         if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
@@ -1393,8 +1442,7 @@ fn observe_source_replacement(
             }
         }
     }
-    running.store(false, Ordering::Relaxed);
-    handle.join().unwrap().unwrap();
+    handle.finish().unwrap();
     assert!(
         attached,
         "local positive control never reached the observer: {output}"
