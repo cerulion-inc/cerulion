@@ -9,6 +9,15 @@ use std::sync::Weak;
 const SLIP_FRACTION: f64 = 0.03;
 const SLIP_ADVICE: &str = "Set the object down where it is safe and grasp it again.";
 
+pub(super) fn addressed_grippers<'a>(
+    body: &'a BodyView,
+    targets: &IndexMap<String, JointTarget>,
+) -> Vec<&'a str> {
+    body.gripper_names()
+        .filter(|name| targets.contains_key(&body.gripper(name).0.joint))
+        .collect()
+}
+
 impl Gripper {
     pub(super) fn holding_at(&self, position: f64) -> bool {
         let stroke = self.open - self.closed;
@@ -55,16 +64,32 @@ impl GripSession {
         self.0.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn end(&self, name: &str, generation: u64, engages: u64) -> Option<f64> {
-        self.active()
-            .remove(name)
-            .filter(|g| {
-                g.owner.ptr_eq(&Arc::downgrade(&self.0))
-                    && g.remote == crate::caller::remote()
-                    && g.generation == generation
-                    && g.engages == engages
-            })
-            .map(|g| g.settled)
+    pub(super) fn end_addressed(
+        &self,
+        names: &[&str],
+        release: Option<&str>,
+        generation: u64,
+        engages: u64,
+    ) -> Option<f64> {
+        if names.is_empty() {
+            return None;
+        }
+        let mut active = self.active();
+        let mut settled = None;
+        for &name in names {
+            let ended = active.remove(name);
+            if release == Some(name) {
+                settled = ended
+                    .filter(|g| {
+                        g.owner.ptr_eq(&Arc::downgrade(&self.0))
+                            && g.remote == crate::caller::remote()
+                            && g.generation == generation
+                            && g.engages == engages
+                    })
+                    .map(|g| g.settled);
+            }
+        }
+        settled
     }
 
     pub(super) fn start(
