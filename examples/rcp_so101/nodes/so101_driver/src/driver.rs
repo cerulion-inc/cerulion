@@ -10,6 +10,10 @@ use cerulion_rcp::{
 
 use crate::motion::{JointSample, Setpoints, Trajectory};
 
+// The world worker exposes cameras on these simulation ticks. Publish the
+// joint sample from the same tick so the daemon can pair it with depth.
+const CAMERA_PERIOD_NS: u64 = 200_000_000;
+
 #[derive(Debug, Default, CerulionState)]
 enum State {
     #[default]
@@ -222,7 +226,10 @@ impl Driver {
             None
         };
         self.record_measurement(sample);
-        let observe = first || terminal.is_some() || self.sample_phase == 0;
+        let observe = first
+            || terminal.is_some()
+            || self.sample_phase == 0
+            || stamp.is_multiple_of(CAMERA_PERIOD_NS);
         let observation = observe.then(|| self.observe()).flatten();
         let outcomes = terminal
             .into_iter()

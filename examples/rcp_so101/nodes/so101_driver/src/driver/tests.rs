@@ -81,6 +81,26 @@ fn refusal(d: &mut Driver, input: Input, reason: &str) -> Outcome {
 }
 
 #[test]
+fn a_camera_tick_publishes_the_joint_sample_even_off_the_driver_phase() {
+    for start in [0, 10] {
+        let mut d = Driver::default();
+        for ms in [start, 190] {
+            d.test_frame(sample(ms, HOME, [0.0; 3]));
+        }
+        let observed = d
+            .test_frame(sample(200, [0.125, 1.0, 0.5], [0.0; 3]))
+            .observation
+            .unwrap();
+        assert_eq!(observed.observed_at_ns, 200_000_000);
+        assert_eq!(observed.joints["pan"].position, 0.125);
+        assert!(d
+            .test_frame(sample(210, HOME, [0.0; 3]))
+            .observation
+            .is_none());
+    }
+}
+
+#[test]
 fn measured_stamps_ramp_two_joints_and_hold_the_third() {
     let mut d = Driver::default();
     d.test_frame(sample(0, HOME, [0.0; 3]));
