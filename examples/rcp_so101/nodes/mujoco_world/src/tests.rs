@@ -25,7 +25,7 @@ fn framed(kind: u8, body: &[u8]) -> Vec<u8> {
 
 /// A hello naming joints `a` and `bc`.
 fn hello() -> Vec<u8> {
-    framed(b'H', &[1, 0, 2, 1, b'a', 2, b'b', b'c'])
+    framed(b'H', &[2, 0, 2, 1, b'a', 2, b'b', b'c'])
 }
 
 /// A joint state at `t` with `a` = (0.5, -1.0, 2.0) and `bc` = (2.0, 0.5, -1.0).
@@ -34,8 +34,15 @@ fn joints(t: [u8; 8]) -> Vec<u8> {
     framed(b'J', &s.concat())
 }
 
-fn image(t: [u8; 8], camera: u8, tail: u8) -> Vec<u8> {
-    framed(b'I', &[&t[..], &[camera], &PNG_SIG, &[tail]].concat())
+fn png(tail: u8) -> Vec<u8> {
+    [&PNG_SIG[..], &[tail]].concat()
+}
+
+fn image(t: [u8; 8], camera: u8, rgb: u8, depth: u8) -> Vec<u8> {
+    framed(
+        b'I',
+        &[&t[..], &[camera, 9, 0, 0, 0], &png(rgb), &png(depth)].concat(),
+    )
 }
 
 /// A JointState `name` field.
@@ -54,11 +61,11 @@ fn a_scan_reads_the_hello_then_keeps_the_newest_frame_of_each_kind() {
     let mut buf = [
         hello(),
         joints(T_10MS),
-        image(T_10MS, 0, 1),
-        image(T_20MS, 1, 2),
+        image(T_10MS, 0, 1, 0x11),
+        image(T_20MS, 1, 2, 0x22),
     ]
     .concat();
-    buf.extend([truth, joints(T_20MS), image(T_20MS, 0, 3)].concat());
+    buf.extend([truth, joints(T_20MS), image(T_20MS, 0, 3, 0x33)].concat());
     let held = buf.len();
     buf.extend(&joints(T_10MS)[..7]); // a frame still arriving
     let mut stream = Stream::default();
@@ -78,9 +85,12 @@ fn a_scan_reads_the_hello_then_keeps_the_newest_frame_of_each_kind() {
         [0.5, -1.0, 2.0]
     );
     assert_eq!(proto::joint_sample(&buf[samples], 1), [2.0, 0.5, -1.0]);
-    let png = |slot: usize| scan.images[slot].clone().map(|(t, r)| (t, buf[r].to_vec()));
-    assert_eq!(png(0), Some((20_000_000, [&PNG_SIG[..], &[3]].concat())));
-    assert_eq!(png(1), Some((20_000_000, [&PNG_SIG[..], &[2]].concat())));
+    for (slot, rgb, depth) in [(0, 3, 0x33), (1, 2, 0x22)] {
+        let pair = scan.images[slot].as_ref().unwrap();
+        assert_eq!(pair.sim_time_ns, 20_000_000);
+        assert_eq!(&buf[pair.rgb.clone()], png(rgb).as_slice());
+        assert_eq!(&buf[pair.depth.clone()], png(depth).as_slice());
+    }
     assert_eq!(&buf[scan.truth.clone().unwrap()], br#"{"sim_time_ns":0}"#);
     // Determinism: a second stream fed the same bytes finds the same frames.
     assert_eq!(Stream::default().scan(&buf).unwrap(), scan);
@@ -103,14 +113,14 @@ fn every_broken_frame_is_refused() {
         (vec![0, 0, 0, 0], E::FrameLen(0)),
         (vec![1, 0, 0x80, 0], E::FrameLen(MAX_FRAME_LEN + 1)),
         (after_hello(b'X', &[]), E::UnknownKind(b'X')),
-        (framed(b'H', &[2, 0, 0]), E::BadVersion(2)),
-        (framed(b'H', &[1, 0]), E::BadLength('H')),
-        (framed(b'H', &[1, 0, 1, 2, b'a']), E::BadLength('H')), // name past the frame
-        (framed(b'H', &[1, 0, 0, 9]), E::BadLength('H')),       // trailing byte
-        (framed(b'H', &[1, 0, 33]), E::BadLength('H')),         // too many joints
-        (framed(b'H', &[1, 0, 1, 0]), E::BadName),
-        (framed(b'H', &[1, 0, 1, 1, 0xff]), E::BadName),
-        (framed(b'H', &[1, 0, 2, 1, b'a', 1, b'a']), E::BadName),
+        (framed(b'H', &[1, 0, 0]), E::BadVersion(1)),
+        (framed(b'H', &[2, 0]), E::BadLength('H')),
+        (framed(b'H', &[2, 0, 1, 2, b'a']), E::BadLength('H')), // name past the frame
+        (framed(b'H', &[2, 0, 0, 9]), E::BadLength('H')),       // trailing byte
+        (framed(b'H', &[2, 0, 33]), E::BadLength('H')),         // too many joints
+        (framed(b'H', &[2, 0, 1, 0]), E::BadName),
+        (framed(b'H', &[2, 0, 1, 1, 0xff]), E::BadName),
+        (framed(b'H', &[2, 0, 2, 1, b'a', 1, b'a']), E::BadName),
         (
             after_hello(b'J', &[&t[..], &[1], &[0; 48]].concat()),
             E::BadLength('J'),
@@ -120,9 +130,23 @@ fn every_broken_frame_is_refused() {
             E::BadLength('J'),
         ),
         (after_hello(b'I', &t), E::BadLength('I')),
-        ([hello(), image(t, 2, 0)].concat(), E::UnknownCamera(2)),
         (
-            after_hello(b'I', &[&t[..], &[0], b"GIF89a"].concat()),
+            after_hello(b'I', &[&t[..], &[0, 9, 0, 0, 0], &PNG_SIG].concat()),
+            E::BadLength('I'),
+        ),
+        ([hello(), image(t, 2, 0, 0)].concat(), E::UnknownCamera(2)),
+        (
+            after_hello(
+                b'I',
+                &[&t[..], &[0, 6, 0, 0, 0], b"GIF89a", &PNG_SIG].concat(),
+            ),
+            E::NotPng,
+        ),
+        (
+            after_hello(
+                b'I',
+                &[&t[..], &[0, 8, 0, 0, 0], &PNG_SIG, b"GIF89a"].concat(),
+            ),
             E::NotPng,
         ),
         (after_hello(b'T', &[0xc3]), E::NotUtf8),
@@ -370,7 +394,14 @@ fn header(sec: i32, nanosec: u32, frame_id: &str) -> Vec<u8> {
     .concat()
 }
 
-const OUTPUTS: [&str; 4] = ["joint_state", "front", "wrist", "truth"];
+const OUTPUTS: [&str; 6] = [
+    "joint_state",
+    "front",
+    "wrist",
+    "front_depth",
+    "wrist_depth",
+    "truth",
+];
 
 /// A node entry whose worker is the test thread: the link `external_source()`
 /// would make, on one end of a socket pair. One subscriber per output, in
@@ -378,7 +409,7 @@ const OUTPUTS: [&str; 4] = ["joint_state", "front", "wrist", "truth"];
 struct Rig {
     entry: MujocoWorldEntry,
     worker: UnixStream,
-    outputs: [CerulionSubscriber; 4],
+    outputs: [CerulionSubscriber; OUTPUTS.len()],
     shutdown: ShutdownSignal,
     _transport: TestTransport,
 }
@@ -422,22 +453,31 @@ impl Rig {
     }
 }
 
+fn camera(sub: &mut CerulionSubscriber) -> Option<(Vec<u8>, String, Vec<u8>)> {
+    sub.try_view::<CompressedImage, _>(|v| {
+        let format = v.format().unwrap().to_owned();
+        (v.header_bytes().to_vec(), format, v.data().to_vec())
+    })
+    .unwrap()
+}
+
 #[test]
-fn each_output_delivers_the_newest_worker_frame_of_its_kind() {
+fn each_output_delivers_the_newest_frame_and_camera_pairs_keep_their_stamp() {
     let mut rig = rig();
     let truth = br#"{"sim_time_ns":1500000000,"objects":{"mug":{"pos":[0.1,0.2,0.3],"quat":[1.0,0.0,0.0,0.0]}}}"#;
     let frames = [
         hello(),
         joints(T_1_49S), // superseded by the newer joint state below
-        image(T_1_2S, 1, 7),
-        image(T_1_4S, 0, 9),
+        image(T_1_2S, 1, 7, 0x77),
+        image(T_1_2S, 0, 8, 0x88), // both images superseded by the next pair
+        image(T_1_4S, 0, 9, 0x99),
         framed(b'T', truth),
         joints(T_1_5S),
     ];
     rig.worker.write_all(&frames.concat()).unwrap();
     rig.entry.tick().unwrap();
 
-    let [joint_state, front, wrist, truth_out] = &mut rig.outputs;
+    let [joint_state, front, wrist, front_depth, wrist_depth, truth_out] = &mut rig.outputs;
     let got = joint_state
         .try_view::<JointState, _>(|v| {
             let values = (v.position(), v.velocity(), v.effort());
@@ -454,14 +494,6 @@ fn each_output_delivers_the_newest_worker_frame_of_its_kind() {
             expected_values
         ))
     );
-    let camera = |sub: &mut CerulionSubscriber| {
-        sub.try_view::<CompressedImage, _>(|v| {
-            let format = v.format().unwrap().to_owned();
-            (v.header_bytes().to_vec(), format, v.data().to_vec())
-        })
-        .unwrap()
-    };
-    let png = |tail: u8| [&PNG_SIG[..], &[tail]].concat();
     assert_eq!(
         camera(front),
         Some((header(1, 400_000_000, "front"), "png".to_owned(), png(9)))
@@ -469,6 +501,22 @@ fn each_output_delivers_the_newest_worker_frame_of_its_kind() {
     assert_eq!(
         camera(wrist),
         Some((header(1, 200_000_000, "wrist"), "png".to_owned(), png(7)))
+    );
+    assert_eq!(
+        camera(front_depth),
+        Some((
+            header(1, 400_000_000, "front"),
+            "16UC1; png compressed".to_owned(),
+            png(0x99)
+        ))
+    );
+    assert_eq!(
+        camera(wrist_depth),
+        Some((
+            header(1, 200_000_000, "wrist"),
+            "16UC1; png compressed".to_owned(),
+            png(0x77)
+        ))
     );
     let got = truth_out
         .try_view::<RosString, _>(|v| v.data().unwrap().as_bytes().to_vec())
@@ -480,12 +528,63 @@ fn each_output_delivers_the_newest_worker_frame_of_its_kind() {
 }
 
 #[test]
+fn an_incomplete_camera_pair_delivers_neither_image_until_the_rest_arrives() {
+    let mut rig = rig();
+    let pair = image(T_1_2S, 0, 7, 0x77);
+    let split = pair.len() - 1;
+    rig.worker
+        .write_all(&[&hello()[..], &pair[..split]].concat())
+        .unwrap();
+    rig.entry.tick().unwrap();
+    assert!(!rig.any_delivered());
+    rig.worker.write_all(&pair[split..]).unwrap();
+    rig.entry.tick().unwrap();
+    assert_eq!(
+        camera(&mut rig.outputs[1]),
+        Some((header(1, 200_000_000, "front"), "png".to_owned(), png(7)))
+    );
+    assert_eq!(
+        camera(&mut rig.outputs[3]),
+        Some((
+            header(1, 200_000_000, "front"),
+            "16UC1; png compressed".to_owned(),
+            png(0x77)
+        ))
+    );
+    assert!(!rig.any_delivered());
+}
+
+#[test]
+fn a_depth_payload_above_its_loan_budget_delivers_neither_image() {
+    let mut rig = rig();
+    let pair = framed(
+        b'I',
+        &[&T_1_2S[..], &[0, 9, 0, 0, 0], &png(7), &PNG_SIG, &[0; 4096]].concat(),
+    );
+    rig.worker.write_all(&[hello(), pair].concat()).unwrap();
+    assert!(rig.entry.tick().is_err());
+    assert!(!rig.any_delivered());
+    assert!(!rig.shutdown.is_requested());
+    rig.worker.write_all(&image(T_1_4S, 0, 9, 0x99)).unwrap();
+    rig.entry.tick().unwrap();
+    assert!(camera(&mut rig.outputs[1]).is_some());
+    assert!(camera(&mut rig.outputs[3]).is_some());
+}
+
+#[test]
 fn a_worker_that_ends_stops_the_run_and_only_a_bye_is_not_an_error() {
     // (the worker's last bytes, the tick fails fatally)
     let cases = [
         (framed(b'B', &[]), false),
         (vec![], true),           // end of input without a bye
         (vec![0, 0, 0, 0], true), // a frame that breaks the protocol
+        (
+            framed(
+                b'I',
+                &[&T_1_2S[..], &[0, 9, 0, 0, 0], &png(7), b"GIF89a"].concat(),
+            ),
+            true,
+        ),
     ];
     for (last, fatal) in cases {
         let mut rig = rig();
@@ -520,7 +619,7 @@ fn a_node_without_a_worker_publishes_nothing_and_starts_nothing() {
     .unwrap();
     std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let transport = TestTransport::with_buffer_size(4);
-    let outputs = ["joint_state", "front", "wrist", "truth"];
+    let outputs = OUTPUTS;
     let publisher =
         |o: &str| AnyPublisher::Ipc(transport.publisher(o, MaxSliceLen::const_new(4096), 0));
     let publishers = outputs
@@ -582,17 +681,21 @@ fn the_graph_scene_and_lock_agree_with_the_node() {
                 .map(|i| format!("{} {}", i.name, i.source)),
         )
         .collect();
-    let cameras = CAMERAS.map(|c| format!("{c} sensor_msgs/CompressedImage /so101/cameras/{c}"));
     assert_eq!(
         ports,
         [
             "joint_state sensor_msgs/JointState /so101/world/joint_state",
-            &cameras[0],
-            &cameras[1],
+            "front sensor_msgs/CompressedImage /so101/cameras/front",
+            "wrist sensor_msgs/CompressedImage /so101/cameras/wrist",
+            "front_depth sensor_msgs/CompressedImage /so101/cameras/front/depth",
+            "wrist_depth sensor_msgs/CompressedImage /so101/cameras/wrist/depth",
             "truth std_msgs/String /world/truth",
             "joint_target /so101/world/joint_target",
         ]
     );
+    for output in &node.outputs[1..5] {
+        assert_eq!(output.max_slice_len, Some(4_194_304), "{}", output.name);
+    }
     let params: Vec<_> = ["scene", "urdf", "front_camera", "wrist_camera"]
         .map(|k| format!("{:?}", node.params[k]))
         .into();

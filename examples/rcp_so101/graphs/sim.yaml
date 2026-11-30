@@ -27,6 +27,14 @@ nodes:
         schema: sensor_msgs/CompressedImage
         topic: /so101/cameras/wrist
         max_slice_len: 4194304
+      - name: front_depth
+        schema: sensor_msgs/CompressedImage
+        topic: /so101/cameras/front/depth
+        max_slice_len: 4194304
+      - name: wrist_depth
+        schema: sensor_msgs/CompressedImage
+        topic: /so101/cameras/wrist/depth
+        max_slice_len: 4194304
       - name: truth
         schema: std_msgs/String
         topic: /world/truth
