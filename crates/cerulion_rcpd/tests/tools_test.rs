@@ -466,3 +466,129 @@ async fn state_serves_the_declared_tool_point_from_the_observation_while_stopped
     assert_eq!(rig.stages("state").last().unwrap(), "ok");
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
+
+fn rotary_tip_card() -> String {
+    arm_vectors::CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
+        + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [1, 0, 0]}}\n"
+}
+
+#[tokio::test]
+async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
+    // docs/rcp.md, Cartesian tip motion. A 0.10 m lever at 0.05 m/s
+    // must ramp at no more than 0.50 rad/s, even if the driver starts
+    // from 0.26 rad rather than the 0.25 rad the planner observed.
+    for _ in 0..2 {
+        let mut rig =
+            arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
+        rig.observe(0, false).await;
+        let args =
+            json!({"position":{"x":0.0968912421710645,"y":0.0247403959254523,"z":0.},"speed":0.05});
+        let (reply, ()) = tokio::join!(arm_vectors::call(&rig.client, "move_tip", args), async {
+            let frame = rig.driver.next().await;
+            let joint = &frame["args"]["targets"]["shoulder"];
+            assert_eq!(frame["tool"], "move_joints");
+            assert!((joint["position"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+            let rate = joint["speed"].as_f64().unwrap();
+            assert!(rate > 0. && rate <= 0.5 + 1e-12, "{rate}");
+            assert!((0.26 - 0.25) / rate >= 0.02 - 1e-12);
+            rig.driver.outcome(&frame, "completed", None, false, 0);
+        });
+        assert!(!reply.0);
+        assert_eq!(reply.1["outcome"], "completed");
+        assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+    }
+}
+
+#[tokio::test]
+async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
+    // docs/rcp.md:840-859. Rotating a 0.1 m lever by one radian.
+    let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
+    rig.observe(0, false).await;
+    let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},"speed":0.05});
+    let peer = rig.client.peer().clone();
+    let task = tokio::spawn(async move { arm_vectors::call(&peer, "move_tip", args).await });
+    let command = rig.driver.next().await;
+    assert_eq!(command["tool"], "move_joints");
+    assert_eq!(command["args"]["stop_generation"], 0);
+    assert_eq!(command["args"]["targets"].as_object().unwrap().len(), 1);
+    let joint = &command["args"]["targets"]["shoulder"];
+    assert!((joint["position"].as_f64().unwrap() - 1.).abs() < 0.001);
+    assert!((joint["speed"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(rig.stages("move_tip"), ["intent"]);
+    rig.driver.outcome(&command, "completed", None, false, 0);
+    let (error, result) = task.await.unwrap();
+    assert!(!error);
+    assert_eq!(result["operation_id"], command["call_id"]);
+    assert_eq!(result["outcome"], "completed");
+    assert_eq!(result["tip"]["group"], "arm");
+    assert!(result["tip"]["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+}
+
+#[tokio::test]
+async fn invalid_or_unreachable_cartesian_goals_never_publish() {
+    // docs/rcp.md:840-859. A horizontal rotary arm cannot move up one metre.
+    let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
+    rig.observe(0, false).await;
+    let args = json!({"position":{"x":0.1,"y":0,"z":1},"speed":0.05});
+    for (key, value) in [
+        ("speed", json!(0.)),
+        ("speed", json!(0.251)),
+        ("speed", Value::Null),
+        ("tip", json!("missing")),
+        ("position", json!([0, 0, 0])),
+        ("approach", json!({"x":0,"y":0,"z":0})),
+        ("extra", true.into()),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        let (error, result) = arm_vectors::call(&rig.client, "move_tip", bad).await;
+        assert!(error);
+        assert_eq!(result["error"]["code"], "invalid_args");
+    }
+    let (error, result) = arm_vectors::call(&rig.client, "move_tip", args).await;
+    assert!(error);
+    assert_eq!(result["error"]["code"], "unreachable");
+    let best = &result["tip"];
+    assert!((best["position_error_m"].as_f64().unwrap() - 1.).abs() < 0.0001);
+    assert_eq!(best["planned"]["position"]["z"], 0.);
+    assert!(best["approach_error_deg"].is_null());
+    let sideways =
+        json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
+    let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
+    assert!(error);
+    assert_eq!(result["error"]["code"], "unreachable");
+    assert!(result["tip"]["position_error_m"].as_f64().unwrap() < 0.0001);
+    assert_eq!(result["tip"]["approach_error_deg"], 90.);
+    assert!(rig.stages("move_tip").iter().all(|s| s == "denied"));
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}
+
+#[tokio::test]
+async fn multiple_tips_require_selection_and_obey_body_admission_before_motion() {
+    // docs/rcp.md:840-859, "Specify tip by group name if more than one is declared".
+    let card = rotary_tip_card().replace(
+        "tips: {arm:",
+        "tips: {forearm: {link: elbow_link, point: [0,0,0], approach: [0,0,1]}, arm:",
+    );
+    let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, false, false).await;
+    let mut args = json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.1});
+    let tools = rig.client.list_all_tools().await.unwrap();
+    let schema = tools
+        .iter()
+        .find(|t| t.name == "move_tip")
+        .unwrap()
+        .input_schema
+        .as_ref();
+    assert_eq!(schema["required"], json!(["position", "speed", "tip"]));
+    for (tip, code) in [(None, "invalid_args"), (Some("arm"), "body_unconfirmed")] {
+        if let Some(tip) = tip {
+            args["tip"] = tip.into();
+        }
+        let (error, reply) = arm_vectors::call(&rig.client, "move_tip", args.clone()).await;
+        assert!(error);
+        assert_eq!(reply["error"]["code"], code);
+    }
+    assert_eq!(rig.stages("move_tip"), ["denied", "denied"]);
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+}

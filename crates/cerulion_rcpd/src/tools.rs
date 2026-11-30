@@ -683,8 +683,7 @@ impl ToolHost {
         let driver = self.rcp.is_v2() && self.journal.has_driver();
         let urgent_stop = name == ESTOP_TOOL && driver;
         let driver_clear = name == ESTOP_CLEAR_TOOL && driver;
-        let arm_motion =
-            matches!(name.as_str(), arm::MOVE | arm::HOLD) && self.arm_body().is_some();
+        let arm_motion = self.arm_body().is_some_and(|b| arm::motion(b, &name));
         if !urgent_stop && !driver_clear && !arm_motion {
             return self.call(&name, args).await;
         }
@@ -736,7 +735,7 @@ impl ToolHost {
         }
         if let Some(body) = self
             .arm_body()
-            .filter(|_| matches!(name, arm::MOVE | arm::HOLD | arm::STATE))
+            .filter(|b| name == arm::STATE || arm::motion(b, name))
         {
             return self.arm_call(body, name, args, None).await;
         }

@@ -34,7 +34,7 @@ use serde::Deserialize;
 use crate::body::{body_error, release, DESCRIBE_ROBOT};
 use crate::eye::config::EyesConfig;
 use crate::journal::DRIVER_OBSERVATION;
-use crate::tools::arm::{HOLD, MOVE, STATE};
+use crate::tools::arm::{self, STATE};
 use crate::tools::look::LOOK;
 use crate::{BodyView, Rcp, RcpdError};
 
@@ -430,12 +430,10 @@ impl RcpManifest {
                 "`describe_robot` is built in and cannot be declared with a Body",
             ));
         }
-        if body.as_ref().is_some_and(BodyView::is_arm) {
-            if let Some(tool) = manifest
-                .tools
-                .iter()
-                .find(|tool| matches!(tool.name.as_str(), STATE | MOVE | HOLD | LOOK))
-            {
+        if let Some(arm_body) = body.as_ref().filter(|b| b.is_arm()) {
+            if let Some(tool) = manifest.tools.iter().find(|tool| {
+                matches!(tool.name.as_str(), STATE | LOOK) || arm::motion(arm_body, &tool.name)
+            }) {
                 return Err(body_error(
                     path,
                     format!(

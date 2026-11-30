@@ -428,3 +428,58 @@ fn so101_tip_matches_the_gripperframe_site() {
         }
     }
 }
+
+#[test]
+fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
+    // docs/rcp.md:840-859. A unit lever yawed by 0.5 and pitched by 0.4 rad.
+    use super::kinematics::inverse::TipGoal;
+    let body = load(&format!("{CARD}{HAND}"), URDF.as_bytes()).unwrap();
+    let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
+    let target = json!({"position":{"x":0.808307066774,"y":0.441580163137,"z":-0.389418342309},
+        "approach":{"x":-0.341746746490,"y":-0.186697098504,"z":-0.921060994003},"speed":0.25});
+    for oriented in [true, false] {
+        let mut input = target.clone();
+        if !oriented {
+            input.as_object_mut().unwrap().remove("approach");
+        }
+        let goal: TipGoal = serde_json::from_value(input).unwrap();
+        let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
+        let (q, report) = solve();
+        assert!((q["shoulder"].position - 0.5).abs() < 0.001);
+        assert!((q["elbow"].position - 0.4).abs() < 0.001);
+        let t = q["shoulder"].position / q["shoulder"].speed;
+        assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
+        assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
+        assert!(t >= 0.5 / 0.25);
+        assert!(report["position_error_m"].as_f64().unwrap() < 0.001);
+        assert_eq!(report["approach_error_deg"].is_number(), oriented);
+        assert_eq!((q, report), solve());
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
+    // docs/rcp.md:840-859. The target is an independently measured MuJoCo site.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let carry = obs(
+        &[
+            "shoulder_pan",
+            "shoulder_lift",
+            "elbow_flex",
+            "wrist_flex",
+            "wrist_roll",
+        ],
+        &[1.0602, 0.4615, -0.679, 1.65806, 1.5844],
+    );
+    let goal=serde_json::from_value(json!({"position":{"x":0.17,"y":-0.21,"z":0.045},"approach":{"x":0,"y":0,"z":-1},"speed":0.065})).unwrap();
+    let (targets, report) = body.solve_tip("arm", &goal, &carry).ok().unwrap();
+    body.judge(&targets).unwrap();
+    assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
+    assert!(report["approach_error_deg"].as_f64().unwrap() <= 5.);
+    assert_eq!(targets.len(), 5);
+}

@@ -235,6 +235,16 @@ impl BodyView {
         }
     }
 
+    pub(crate) fn motion_ready(&self) -> Result<(), (&'static str, &'static str)> {
+        if !self.differences.is_empty() {
+            return Err(("body_mismatch", "the Robot card and URDF disagree"));
+        }
+        if !self.is_release_simulation() {
+            return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn judge(
         &self,
         targets: &cerulion_rcp::IndexMap<String, cerulion_rcp::JointTarget>,
@@ -249,12 +259,7 @@ impl BodyView {
                     .ok_or(("unknown_joint", "a target is not an actuated Body joint"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !self.differences.is_empty() {
-            return Err(("body_mismatch", "the Robot card and URDF disagree"));
-        }
-        if !self.is_release_simulation() {
-            return Err(("body_unconfirmed", "the Body is not confirmed for motion"));
-        }
+        self.motion_ready()?;
         let complete = joints
             .into_iter()
             .map(|(joint, target)| {

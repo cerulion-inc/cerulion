@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Tool points and directions fixed to a URDF link.
 
+pub(crate) mod inverse;
+
 use super::{urdf::tag, BodyView, RobotCard, Tip};
 use cerulion_rcp::Observation;
 use roxmltree::Node;

@@ -8,10 +8,13 @@ use cerulion_rcp::{
 };
 use serde::Deserialize;
 
+mod plan;
+pub(crate) use plan::motion;
 mod stop;
 #[cfg(test)]
 mod tests;
 
+pub(crate) const MOVE_TIP: &str = "move_tip";
 pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
 pub(crate) const STATE: &str = "state";
@@ -52,6 +55,7 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
         ),
     ]
     .into_iter()
+    .chain(plan::catalog(body))
     .map(|(name, description, schema, class)| {
         Tool::new(
             name,
@@ -66,6 +70,7 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
 /// answered.
 pub(super) struct InFlight {
     caller: String,
+    tool: String,
     digest: String,
     stage: Stage,
 }
@@ -162,19 +167,29 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
+        self.deny_with(code, message, Value::Null)
+    }
+
+    fn deny_with(&self, code: &str, message: &str, extra: Value) -> CallToolResult {
         // Only the daemon latch is cleared by estop_clear; a driver stop that
         // is out of step with an open latch gets no clear advice.
-        let guidance = (code == "estopped"
-            && matches!(self.name, MOVE | HOLD)
+        let guidance = if code == "estopped"
+            && matches!(self.name, MOVE | HOLD | MOVE_TIP)
             && self.host.journal.has_driver()
-            && self.host.estopped())
-        .then(|| {
+            && self.host.estopped()
+        {
             let clear = match self.host.estop_clear {
                 EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
                 EstopClear::Operator => "Only the operator can clear it on this robot.",
             };
-            format!("{message}. Every daemon session starts with the e-stop engaged. {clear}")
-        });
+            Some(format!(
+                "{message}. Every daemon session starts with the e-stop engaged. {clear}"
+            ))
+        } else if self.name == MOVE_TIP {
+            Some(format!("{message}{}", plan::next_step(code)))
+        } else {
+            None
+        };
         let receipt = self
             .host
             .record(self.name, &self.digest, ReceiptOutcome::Denied);
@@ -182,7 +197,7 @@ impl Call<'_> {
             code,
             guidance.as_deref().unwrap_or(message),
             receipt.as_ref(),
-            Value::Null,
+            extra,
         )
     }
 
@@ -228,8 +243,6 @@ impl Call<'_> {
         CallToolResult::success(vec![ContentBlock::text(result.to_string())])
     }
 
-    /// Deny the command when its MCP request was cancelled before it was
-    /// queued.
     fn check_shutdown(&self) -> Result<(), CallToolResult> {
         if self.host.shutting_down.load(Ordering::SeqCst) {
             return Err(self.deny("session_ended", "the daemon is shutting down"));
@@ -237,6 +250,8 @@ impl Call<'_> {
         Ok(())
     }
 
+    /// Deny the command when its MCP request was cancelled before it was
+    /// queued.
     fn check_cancel(&self, cancel: Option<&Cancel>) -> Result<(), CallToolResult> {
         match cancel {
             Some(cancel) if cancel.is_cancelled() => {
@@ -252,7 +267,11 @@ impl Call<'_> {
             .ok_or_else(|| {
                 refusal(
                     "receipt_failed",
-                    "the call was not published: its receipt could not be written",
+                    if self.name == MOVE_TIP {
+                        "The call was not published. Repair the receipt log before retrying."
+                    } else {
+                        "the call was not published: its receipt could not be written"
+                    },
                     None,
                     Value::Null,
                 )
@@ -375,7 +394,7 @@ impl ToolHost {
                     Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
-                MOVE => self.arm_move(body, &call, args, cancel).await,
+                MOVE | MOVE_TIP => self.arm_move(body, &call, args, cancel).await,
                 _ => Err(call.deny("invalid_args", "the tool takes no arguments")),
             }
         }
@@ -390,26 +409,7 @@ impl ToolHost {
         args: JsonObject,
         cancel: Option<Cancel>,
     ) -> Result<CallToolResult, CallToolResult> {
-        // serde reads a struct from an array of its fields as well as from an
-        // object; every joint target must be an object.
-        let args = Value::Object(args);
-        let targets: Targets = Some(args)
-            .filter(|args| !holds_array(args))
-            .and_then(|args| serde_json::from_value(args).ok())
-            .filter(|t: &Targets| {
-                !t.targets.is_empty()
-                    && t.targets
-                        .values()
-                        .all(|t| t.position.is_finite() && t.speed.is_finite())
-            })
-            .ok_or_else(|| {
-                call.deny(
-                    "invalid_args",
-                    "supply at least one joint target with a finite position and speed",
-                )
-            })?;
-        body.judge(&targets.targets)
-            .map_err(|(code, message)| call.deny(code, message))?;
+        let request = plan::Request::parse(body, call, args)?;
         call.check_shutdown()?;
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
@@ -430,14 +430,15 @@ impl ToolHost {
                 "the driver stop is engaged or its generation changed",
             ));
         }
-        let timeout = move_deadline(&targets.targets, &observation)
+        let (targets, extra) = request.resolve(body, call, &observation)?;
+        let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;
         let id = self.next_call_id();
         let frame = command_frame(
             id,
             Command::MoveJoints {
-                targets: targets.targets,
+                targets,
                 stop_generation: generation,
             },
         )
@@ -466,6 +467,7 @@ impl ToolHost {
                 id,
                 InFlight {
                     caller: crate::caller::current(),
+                    tool: call.name.to_owned(),
                     digest: call.digest.clone(),
                     stage: Stage::Queued,
                 },
@@ -511,7 +513,7 @@ impl ToolHost {
         if !certain {
             self.estop(&stop).await;
         }
-        let (result, receipted) = call.terminal(id, answer);
+        let (result, receipted) = call.terminal_with(id, answer, extra);
         if certain && !receipted {
             self.estop(&stop).await;
         }
@@ -578,7 +580,7 @@ impl ToolHost {
         for move_call in claimed {
             self.receipts.record(
                 &move_call.caller,
-                MOVE,
+                &move_call.tool,
                 &move_call.digest,
                 ReceiptOutcome::Error("unknown".into()),
             );

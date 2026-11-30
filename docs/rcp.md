@@ -872,6 +872,30 @@ synchronization, overtakes the clear (`estop_overtaken`). If the newer stop
 arrives before the clear is published, no clear is sent. The latch file stays
 on disk.
 
+### Cartesian tip motion
+
+When the arm card declares a tip, `move_tip` moves that group's joints.
+Pass `position: {x, y, z}` in metres in the Body's root frame, and `speed`
+in m/s, greater than zero and at most 0.25. Optional `approach: {x, y, z}`
+is the unit direction the tool should point in that frame; omit it to leave
+orientation free. Specify `tip` by group name if more than one is declared.
+For example, a downward approach is `{"x":0,"y":0,"z":-1}`.
+
+The solver tries the observed joints first, then fixed seeds, within the
+joint limits. It accepts at most 0.005 m position error and 5 degrees
+approach error. An `unreachable` refusal sends no motion and reports the
+closest pose found; try a nearer point or relax the approach. A successful
+plan passes the same motion checks as `move_joints` and reaches the driver
+as joint targets. Joints ramp together, respecting their speed limits and
+the requested tip speed. Even a target at its observed position shares
+that budget: the driver may start from a newer measurement. The hand follows
+a joint-space path, not a straight line. Choose clear intermediate waypoints; the solver does not check collisions.
+
+The motion result adds `tip`: its `group`, requested `target`, `planned`
+position and approach, `position_error_m` and `approach_error_deg` (null if
+orientation was free). These describe the plan. Read `state` after the
+move to see where the hand actually arrived.
+
 ### Camera images
 
 An arm Body under RCP 2 adds `look {camera}`. `look {"camera":"front"}`
