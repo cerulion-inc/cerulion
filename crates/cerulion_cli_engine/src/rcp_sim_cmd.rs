@@ -785,7 +785,7 @@ mod tests {
              case \"$m\" in\n\
              trap) trap \"printf '%s\\n' '$r' >> '$d/stop'; exit 0\" INT; printf '%s:%s:%s\\n' \"$r\" \"$CERULION_RCP\" \"$(pwd -P)\" >> \"$d/start\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
              trap_exit) trap \"exit $a\" INT; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
-             slow_stop) trap \"sleep 0.15; exit 0\" INT; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
+             slow_stop) trap \"sleep $a; exit 0\" INT; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
              stub) trap '' INT; [ \"$a\" = gc ] && { sleep 10 & printf '%s\\n' \"$!\" > \"$d/gc.t\" && mv \"$d/gc.t\" \"$d/gc.pid\"; }; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; pub_ready; while true; do sleep 0.05; done ;;\n\
              wait) pub_ready; w=\"$d/graph.pid\"; [ \"$r\" = graph ] && w=\"$d/rcpd.pid\"; i=0; while [ ! -s \"$w\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done; printf '%s:%s:%s\\n' \"$r\" \"$CERULION_RCP\" \"$(pwd -P)\" >> \"$d/start\"; eval \"$a\" ;;\n\
              delayed) trap 'exit 0' INT; mkdir -p \"$rr/sim-$$\"; printf '{\"supervisor_pid\":%s,\"graph_name\":\"sim\"}\\n' \"$$\" > \"$rr/sim-$$/run.json\"; printf '%s\\n' \"$$\" > \"$d/$r.t\" && mv \"$d/$r.t\" \"$d/$r.pid\"; sleep 0.15; printf 'graph_ready\\n' >> \"$d/order\"; pub_ready; while true; do sleep 0.05; done ;;\n\
@@ -881,15 +881,21 @@ mod tests {
         }
 
         // Injected teardown deadline: slow graph finishes cleanly within budget, killed when over.
-        for (tag, grace, want_ok) in [
-            ("slow_stop_ok", Duration::from_millis(1500), true),
-            ("slow_stop_killed", Duration::from_millis(40), false),
+        // The killed graph would take 30 s, so a late deadline check still finds it running.
+        for (tag, mode, grace, want_ok) in [
+            ("slow_stop_ok", "slow_stop:0.15", patient, true),
+            (
+                "slow_stop_killed",
+                "slow_stop:30",
+                Duration::from_millis(40),
+                false,
+            ),
         ] {
             let (d, rr) = (dir.path().join(tag), dir.path().join(format!("{tag}_runs")));
             fs::create_dir_all(&d).unwrap();
             let p = SimWorkspacePlan {
                 graph_name: "sim".into(),
-                graph: mk("graph", "slow_stop", &d, &rr),
+                graph: mk("graph", mode, &d, &rr),
                 rcpd: mk("rcpd", "wait:exit 0", &d, &rr),
             };
             let res = supervise(
