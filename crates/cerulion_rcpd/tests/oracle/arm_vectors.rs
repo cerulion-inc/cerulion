@@ -1342,30 +1342,36 @@ async fn acknowledge_stop_without_observation(rig: &mut Rig) {
 }
 
 #[tokio::test]
-async fn clear_five_ms_after_stop_waits_for_the_latched_generation() {
+async fn clear_waits_for_the_latched_generation_after_the_stop_acknowledgement() {
     // docs/rcp.md, Arm driver tools: a clear waits for lagging stop state.
     for _ in 0..2 {
         let mut rig = latched_rig(0).await;
         acknowledge_stop_without_observation(&mut rig).await;
         // The outcome has arrived, but the newest observation still shows 0.
-        let clear = call(&rig.client, "estop_clear", json!({}));
+        let host = rig.host.clone();
+        let clear = host.call("estop_clear", None);
         tokio::pin!(clear);
-        assert!(tokio::time::timeout(Duration::from_millis(5), &mut clear)
-            .await
-            .is_err());
+        // Drive the wait once, then make the observation visible before
+        // polling it again. Transport scheduling must not pick the winner.
+        tokio::select! {
+            biased;
+            reply = &mut clear => panic!("clear completed before its observation: {reply:?}"),
+            () = std::future::ready(()) => {}
+        }
         rig.driver.drain();
         assert!(rig.driver.seen.is_empty());
         assert!(rig.stages("estop_clear").is_empty());
 
-        rig.driver.observe(1, true);
+        rig.observe(1, true).await;
         let (reply, ()) = tokio::join!(clear, async {
             let command = rig.driver.next().await;
             assert_eq!(command["tool"], "estop_clear");
             assert_eq!(command["args"]["stop_generation"], 1);
             rig.driver.outcome(&command, "completed", None, false, 1);
         });
-        assert!(!reply.0);
-        assert_eq!(reply.1["stop"]["generation"], 1);
+        assert_ne!(reply.is_error, Some(true));
+        let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(body["stop"]["generation"], 1);
         assert!(!rig.latch.load(Ordering::SeqCst));
         assert_eq!(rig.stages("estop_clear"), ["intent", "ok"]);
     }
