@@ -338,6 +338,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_rcp"
+version = "2.1.0"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "cexpr"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2967,6 +2977,17 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "so101_driver"
+version = "0.1.0"
+dependencies = [
+ "cerulion_core",
+ "cerulion_rcp",
+ "native_ros2_messages",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "socket2"
