@@ -9,6 +9,15 @@ use std::sync::Weak;
 const SLIP_FRACTION: f64 = 0.03;
 const SLIP_ADVICE: &str = "Set the object down where it is safe and grasp it again.";
 
+pub(super) fn addressed_grippers<'a>(
+    body: &'a BodyView,
+    targets: &IndexMap<String, JointTarget>,
+) -> Vec<&'a str> {
+    body.gripper_names()
+        .filter(|name| targets.contains_key(&body.gripper(name).0.joint))
+        .collect()
+}
+
 impl Gripper {
     pub(super) fn holding_at(&self, position: f64) -> bool {
         let stroke = self.open - self.closed;
@@ -55,8 +64,13 @@ impl GripSession {
         self.0.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn forget(&self, name: &str) {
-        self.active().remove(name);
+    pub(super) fn forget_addressed(&self, names: &[&str]) {
+        if !names.is_empty() {
+            let mut active = self.active();
+            for &name in names {
+                active.remove(name);
+            }
+        }
     }
 
     pub(super) fn start(

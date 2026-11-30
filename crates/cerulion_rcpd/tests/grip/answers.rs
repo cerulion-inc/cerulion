@@ -129,6 +129,8 @@ async fn every_carry_answer_reports_each_grip_and_release_uses_its_pre_open_read
     for group in ["forearm", "gripper"] {
         assert_eq!(h.grasp(group).await["holding"], true);
     }
+    // Drain the last grasp feedback before aging the cached observation.
+    h.observe(0, false).await;
     h.rig.host.journal().age_driver_observation_for_test();
     for (name, args) in [
         ("state", json!({})),
@@ -188,6 +190,53 @@ async fn every_carry_answer_reports_each_grip_and_release_uses_its_pre_open_read
     assert!(!error);
     assert_eq!(reply["grip"], json!({"forearm":steady,"gripper":released}));
     assert!(h.observe(0, false).await["grip"].get("gripper").is_none());
+}
+
+#[tokio::test]
+async fn direct_jaw_targets_end_only_the_addressed_grasp_across_sessions() {
+    let mut h = Hands::new().await;
+    h.observe(0, false).await;
+    for group in ["forearm", "gripper"] {
+        assert_eq!(h.grasp(group).await["holding"], true);
+    }
+    let jaw = |position| json!({"targets":{"elbow":{"position":position,"speed":0.5}}});
+    let (error, refused) = call(&h.rig.client, "move_joints", jaw(3.)).await;
+    assert!(error);
+    assert_eq!(refused["error"]["code"], "out_of_limits");
+    assert_eq!(refused["grip"]["forearm"]["holding"], true);
+    assert!(h.rig.driver.quiet_for(Duration::from_millis(30)).await);
+
+    let feed = GraphSource::new(
+        h.rig.manager.clone(),
+        cerulion_rcpd::manifest::RobotIdentity {
+            robot: "arm".into(),
+            nodes: vec![],
+        },
+    )
+    .feed();
+    let server = RcpServer::with_tools(feed, h.rig.host.clone(), vec![]);
+    let (client, peer) = tokio::io::duplex(65536);
+    let session = tokio::spawn(server.serve_session(peer));
+    let client = ().serve(client).await.unwrap();
+    // The second caller opens and then re-closes before the owner reads state.
+    for position in [0., 1.] {
+        let peer = client.peer().clone();
+        let args = jaw(position);
+        let reply = tokio::spawn(async move { call(&peer, "move_joints", args).await });
+        let frame = h.rig.driver.next().await;
+        assert_eq!(frame["args"]["targets"]["elbow"]["position"], position);
+        h.rotary = position;
+        h.publish(0, false);
+        h.rig.driver.outcome(&frame, "completed", None, false, 0);
+        let (error, reply) = reply.await.unwrap();
+        assert!(!error && reply["outcome"] == "completed");
+        assert!(reply.get("grip").is_none());
+    }
+    let state = h.observe(0, false).await;
+    assert!(state["grip"].get("forearm").is_none());
+    assert_eq!(state["grip"]["gripper"]["holding"], true);
+    client.cancel().await.unwrap();
+    session.await.unwrap().unwrap();
 }
 
 #[tokio::test]
