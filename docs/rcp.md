@@ -921,10 +921,8 @@ distance. Ties prefer the smallest height change, then the higher point.
 It returns the first point that meets the position, direction, jaw roll and
 joint limits at the replacement endpoint from the original observation. A retry checks the whole straight path. If none passes, or the search
 stops early, the refusal says which. Other positions may still be reachable.
-A cancelled request stops the planning or retry search before checking another
-waypoint and sends no arm command.
-A cancelled request stops looking for a replacement before checking another
-candidate. It sends no arm command.
+Cancellation during planning stops the search before another waypoint or
+retry candidate is checked. The daemon sends no arm command in this case.
 
 Each segment uses the same driver command, receipts and deadline as `move_joints`.
 The joint ramps use a common time budget set by the requested tip speed and joint
