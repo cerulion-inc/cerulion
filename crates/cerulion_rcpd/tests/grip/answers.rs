@@ -104,6 +104,27 @@ impl Hands {
 async fn every_carry_answer_reports_each_grip_and_release_uses_its_pre_open_reading() {
     // docs/rcp.md:936-956. Positive change means closure for both directions.
     let mut h = Hands::new().await;
+    let tools = h.rig.client.list_all_tools().await.unwrap();
+    for name in [
+        "state",
+        "move_tip",
+        "move_joints",
+        "hold",
+        "grasp",
+        "release",
+    ] {
+        let description = tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(description.contains("grip"));
+        assert!(description.contains(
+            "If slipping is true, set the object down where it is safe and grasp it again."
+        ));
+    }
     assert!(h.observe(0, false).await.get("grip").is_none());
     for group in ["forearm", "gripper"] {
         assert_eq!(h.grasp(group).await["holding"], true);

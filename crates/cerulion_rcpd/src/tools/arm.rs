@@ -44,6 +44,7 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
     if body.tip_names().len() != 0 {
         state.push_str(" Each measured tip has a position (x, y, z metres) and an approach direction in the root frame named by describe_robot.");
     }
+    let has_grippers = body.gripper_names().len() != 0;
     [
         (STATE, state, empty.clone(), SafetyClass::Read),
         (
@@ -61,7 +62,16 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
     ]
     .into_iter()
     .chain(plan::catalog(body))
-    .map(|(name, description, schema, class)| {
+    .map(move |(name, mut description, schema, class)| {
+        if has_grippers {
+            match name {
+                GRASP => description.push_str(" After holding=true, check grip in state and each carry result. Slipping means the jaw has moved more than 3% of its full stroke toward closed since grasp."),
+                RELEASE => description.push_str(" The grip entry for the opening gripper describes its last reading before release."),
+                STATE => description.push_str(" The grip object reports each active gripper. A null slipping or holding value needs a fresh joint reading."),
+                _ => description.push_str(" While carrying, check grip for each active gripper group."),
+            }
+            description.push_str(" If slipping is true, set the object down where it is safe and grasp it again.");
+        }
         Tool::new(
             name,
             description,
