@@ -311,44 +311,32 @@ fn synchronized(
     best: &[f64],
     speed: f64,
 ) -> Targets {
-    let delta = |a: &Axis<'_>| (best[a.index] - start[a.index]).abs();
-    let moving = axes.iter().any(|a| delta(a) != 0.);
-    // The driver can start from a newer sample. Give moving plans a small
-    // travel allowance on each axis so tiny corrections do not creep.
-    let budget = |a: &Axis<'_>| {
-        if moving {
-            delta(a).max(a.max_speed * RAMP_TRAVEL_RESERVE_S)
-        } else {
-            0.
-        }
+    // The driver can start from a newer measurement. Every target,
+    // including a nominally still axis, uses some of the same speed budget.
+    let span = |axis: &Axis<'_>| {
+        (best[axis.index] - start[axis.index])
+            .abs()
+            .max(axis.max_speed * RAMP_TRAVEL_RESERVE_S)
     };
-    // Include the allowance in the tip speed bound. A rotating joint sweeps
-    // its angle times the downstream lever length; translations add directly.
-    let mut targets = axes.iter().peekable();
-    let mut reach = norm(tip.point);
-    let mut travel = 0.;
-    for (i, s) in chain.iter().enumerate() {
-        if let Some(axis) = targets.next_if(|a| a.index == i) {
-            let span = budget(axis);
-            travel += if s.slide { span } else { reach * span };
+    let mut commanded = axes.iter().peekable();
+    let (mut reach, mut travel) = (norm(tip.point), 0.);
+    for (i, segment) in chain.iter().enumerate() {
+        if let Some(axis) = commanded.next_if(|axis| axis.index == i) {
+            let scale = if segment.slide { 1. } else { reach };
+            travel += scale * span(axis);
         }
-        if s.slide {
+        if segment.slide {
             reach += best[i].abs().max(start[i].abs());
         }
-        reach += norm(s.origin);
+        reach += norm(segment.origin);
     }
     let duration = axes
         .iter()
-        .fold(travel / speed, |t, a| t.max(budget(a) / a.max_speed));
+        .fold(travel / speed, |t, a| t.max(span(a) / a.max_speed));
     axes.into_iter()
         .map(|a| {
             let position = best[a.index];
-            let span = budget(&a);
-            let speed = if span == 0. {
-                a.max_speed
-            } else {
-                (span / duration).min(a.max_speed)
-            };
+            let speed = (span(&a) / duration).min(a.max_speed);
             (a.name.to_owned(), JointTarget { position, speed })
         })
         .collect()
@@ -481,8 +469,7 @@ mod tests {
         assert!(actual_shoulder_travel < deadline);
 
         let stationary = synchronized(&tip, &chain, axes(), &start, &start, 0.05);
-        assert!(stationary
-            .values()
-            .all(|q| q.position == 0. && q.speed == 10.));
+        assert!(stationary.values().all(|q| q.position == 0. && q.speed > 0.));
+        assert!(stationary["wrist"].speed + 2. * stationary["shoulder"].speed <= 0.05 + 1e-12);
     }
 }

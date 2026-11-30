@@ -666,6 +666,10 @@ A manifest with a `driver` section cannot declare `tools` (see
 
 ### Robot card v1
 
+Group, tip and gripper map keys must be strings. Quote numeric names in YAML.
+A fixed joint contributes its origin transform to a tip pose; its axis is
+unused.
+
 The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
 `serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
 from group names to case-sensitive joint names), and `sensors` (a list of
@@ -815,7 +819,8 @@ and a terminal `receipt`. `estop` also returns `estopped: true` (the
 daemon's latch is closed) and `graph_acknowledged` (whether the driver
 acknowledged a latched stop of its generation), which the ops plane reads.
 
-When the stdio MCP session ends while a move is queued or dispatched and
+When the stdio MCP session ends or the HTTP daemon receives Ctrl-C,
+the daemon refuses new moves and clears. If a move is queued or dispatched and
 unanswered, the daemon engages the e-stop before it exits: it publishes
 `estop`, waits at most one second for the driver to acknowledge it, then
 records the move `error:unknown`. It first gives a queued move up to 100 ms
@@ -837,10 +842,18 @@ and is receipted `denied` (`cancelled`); `estop` always publishes. A command tha
 published keeps waiting for its outcome and writes its receipts, cancelled
 or not.
 
-Under RCP 2 all four commands carry a stop generation. `estop_clear` needs
+Under RCP 2 all four commands carry a stop generation. If an `estop`
+names the generation already held by the SO-101 driver, the driver advances
+it so a pending clear cannot release a different stop with the same number.
+A saturated generation cannot be cleared.
+`estop_clear` needs
 a driver observation received less than one second ago; otherwise it returns
 `source_stale` before publishing anything. When both stops are open, it
 publishes nothing.
+If the observation still shows a generation older than the daemon's stop,
+the clear waits up to 250 ms for a fresh observation of that latched stop.
+Without one it returns `source_stale` and publishes no clear. A newer stop
+seen during the wait returns `estop_overtaken`.
 
 If the driver reports an open stop while the daemon's latch is closed, as
 at startup, one `estop_clear` call first sends and receipts an `estop` with
@@ -875,7 +888,7 @@ the joints as little as possible. The hand can turn to reach the position or
 stay put if already within tolerance. An `unreachable` refusal sends no motion
 and reports the closest pose found; try a nearer point or relax the approach.
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
-Small corrections leave room for newer joint readings. The joint-space path can curve. Choose clear waypoints; the solver does not check collisions.
+A target at its observed position still shares the speed budget because the driver\nmay start from a newer measurement. The joint-space path can curve. Choose clear\nwaypoints; the solver does not check collisions.
 
 The result adds `tip`: `group`, `target`, `planned`, `position_error_m`,
 `approach_error_deg` (null when omitted), `approach_change_deg` (turn) and
