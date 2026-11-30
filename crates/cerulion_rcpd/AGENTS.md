@@ -11,15 +11,16 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - Looked-up calls receipt to `cerud`. Reversible/irreversible: sync `intent` before send, refuse while latched. `limits.irreversible: refuse` fails load; `allow` adds `destructiveHint`, `(safety class: irreversible)` suffix and `safety_class` result.
 - The journal shares the e-stop `AtomicBool`. `<receipts>.estop` present (even unreadable) starts latched. V2 creates it after `ReceiptLock::acquire`, never deletes it.
 - Stop closes before await, skips `call_lock`; in `latch_io` re-closes, writes file + `intent`, queues urgent. Clear reads `engages` before `call_lock`; in `latch_io` (std mutex; no await/log), a new engage refuses `estop_overtaken`; else write `intent`, delete file (V1; `clear_failed` stays latched), open latch. Gate the clear frame so a racing stop stays last.
-- Journal rechecks latch then drops gated requests whose caller left; stop/reads always publish. V2 uses typed frames; `driver` excludes `tools` and manifest mutations refuse before journal. Moves lock after Body check; urgent hold/stop skip lock; stop keeps `estopped`. Dispatch checks age, `Cancel` (except stop; rmcp runs cancelled handlers), `Stops` (clear engages, move hold fence). Waiter survives request; `end_session` stops unanswered stdio moves. V2 clear opens on durable ack.
+- Journal rechecks latch then drops gated requests whose caller left; stop/reads always publish. V2 uses typed frames; `driver` excludes `tools` and manifest mutations refuse before journal. Moves lock after Body check; urgent hold/stop skip lock; stop keeps `estopped`. Dispatch checks age, `Cancel` (except stop; rmcp runs cancelled handlers), `Stops` (clear engages, move hold fence). Moves outlive the request; timeout or stdio/HTTP shutdown stops unanswered moves. V2 clear waits for lagging stop state; opens on durable ack.
 - Driver `state` shows daemon `estopped` and `estop_clear_policy` beside `stop`. Latched daemon/open driver: clear sends and receipts a sync stop first, keeps engage fence, requires acked generation/fresh state and rechecks cancellation before clear.
 - V2 `look`: one store for bytes, metadata and capture scope. Cameras never block start/moves; retry failed subscribe; drain `DRAIN_BATCH` per camera per pass.
 - Follow [the depth, Jev and test rules](../../docs/internals/rcp-daemon.md).
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
 - Tip plan prefers observed orientation (roll for explicit approach), then smallest joint change. Try other seeds only if the observed start fails; report direction and roll changes.
-- Tip ramps charge a small travel allowance for newer observations against the same joint/tip speed limits.
+- Tip ramps budget newer samples, including still axes, within joint and tip speed limits.
 - Normalize finite nonzero explicit approach at input; plan and unreachable diagnostic report it in `tip.target.approach`.
 - Refused explicit tip goals may suggest nearby positions from the same observation. Use normal solver/admission off the MCP executor; only a new caller request can move the arm.
+- Card map keys are strings. A fixed joint's axis does not affect a tip pose.
 
 ## Testing
 

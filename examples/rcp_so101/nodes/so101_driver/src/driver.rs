@@ -72,7 +72,11 @@ impl Driver {
             Command::Estop {
                 stop_generation, ..
             } => (
-                stop_generation.unwrap_or_else(|| self.next_generation()),
+                // A synchronization stop must not acknowledge the generation
+                // already taken by an independent driver fault.
+                stop_generation
+                    .filter(|requested| *requested != self.generation)
+                    .unwrap_or_else(|| self.next_generation()),
                 true,
                 "estop",
             ),
@@ -80,7 +84,11 @@ impl Driver {
                 stop_generation, ..
             } => {
                 // A retained clear may have crossed a stop that was lost in this batch.
-                if fenced || !self.latched() || stop_generation != self.generation {
+                if fenced
+                    || !self.latched()
+                    || stop_generation != self.generation
+                    || self.generation == u64::MAX
+                {
                     return self.rejected(call_id, "estop_overtaken");
                 }
                 self.state = self.held_state();

@@ -4,7 +4,18 @@ Run from the workspace root:
     python3 -B -I -m unittest discover -s tools -p "test_llm_trial.py" -v
 """
 
-import argparse, json, math, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import argparse
+import asyncio
+import fcntl
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -383,78 +394,165 @@ class AgentArgvTest(unittest.TestCase):
         args_line = next(o for o in overrides if o.startswith("mcp_servers.robot.args="))
         self.assertEqual(json.loads(args_line.split("=", 1)[1]), self.SERVER[1:])
 
+    def test_no_model_override_leaves_the_client_default(self):
+        for agent, flag in (("claude", "--model"), ("codex", "-m")):
+            args = llm_trial.parse_args(["--agent", agent, "--out", str(self.tmp)])
+            argv, _ = llm_trial.agent_argv(args, self.tmp, self.SERVER, self.ENV)
+            self.assertNotIn(flag, argv)
+
+    def test_the_resolved_daemon_and_simulator_settings_reach_both_mcp_clients(self):
+        settings = {"DISPLAY": ":2", "WAYLAND_DISPLAY": "wayland-1", "MUJOCO_GL": "egl",
+                    "MUJOCO_WORLD_PYTHON": "/opt/sim/bin/python"}
+        resolved = Path("/opt/cerulion/bin/cerulion-rcpd")
+        expected = {**settings, "CERULION_RCP": "2", "CERULION_RCPD_BIN": str(resolved)}
+        with mock.patch.dict(os.environ, {**settings, "CERULION_RCPD_BIN": "relative"}, clear=True):
+            env = llm_trial.launcher_env("oracle", resolved)
+        self.assertEqual(env, expected)
+        llm_trial.agent_argv(self._args("claude"), self.tmp, self.SERVER, env)
+        cfg = json.loads((self.tmp / "mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["mcpServers"]["robot"]["env"], expected)
+        argv, _ = llm_trial.agent_argv(self._args("codex"), self.tmp, self.SERVER, env)
+        config = next(arg for arg in argv if arg.startswith("mcp_servers.robot.env="))
+        self.assertEqual(tomllib.loads(config)["mcp_servers"]["robot"]["env"], expected)
+
     def test_unknown_agent_raises_value_error(self):
         with self.assertRaises(ValueError):
             llm_trial.agent_argv(self._args("gemini"), self.tmp, self.SERVER, self.ENV)
 
 
 class SimLockTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="llm-trial-lock-"))
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.lock = self.tmp / "sim.lock"
-        patcher = mock.patch.object(llm_trial, "SIM_LOCK", self.lock)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    def test_kernel_lock_is_exclusive_and_reused_after_exception(self):
+        with tempfile.TemporaryDirectory() as folder:
+            lock = Path(folder) / "sim.lock"
+            with mock.patch.object(llm_trial, "SIM_LOCK", lock):
+                with self.assertRaises(KeyboardInterrupt), llm_trial.simulation_lock():
+                    inode = lock.stat().st_ino
+                    with lock.open("a") as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    raise KeyboardInterrupt
+                with llm_trial.simulation_lock():
+                    self.assertEqual(lock.stat().st_ino, inode)
 
-    def _own(self, pid_text):
-        self.lock.mkdir()
-        (self.lock / "owner").write_text(pid_text, encoding="utf-8")
 
-    @staticmethod
-    def _dead_pid():
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        return proc.pid
+class OracleClearTest(unittest.TestCase):
+    def test_clear_is_sent_only_after_the_acked_generation_is_observed_latched(self):
+        calls = []
+        frames = iter([
+            {"joints": dict.fromkeys(llm_trial.pp.JOINTS), "stop": {"latched": False, "generation": 4}},
+            {"stop": {"latched": True, "generation": 4}},
+            {"stop": {"latched": False, "generation": 5}},
+            {"stop": {"latched": True, "generation": 5}},
+            {"stop": {"latched": False, "generation": 5}},
+        ])
 
-    def test_free_lock_is_taken_by_this_process(self):
-        llm_trial.acquire_sim_lock(poll_s=0.01)
-        self.assertEqual((self.lock / "owner").read_text(encoding="utf-8").strip(), str(os.getpid()))
+        class Script:
+            async def wait_tool(self, tool, args, ready, timeout):
+                for frame in frames:
+                    calls.append((tool, frame["stop"]))
+                    if ready(frame):
+                        return frame, {}
+                raise AssertionError("tool accepted no observation")
 
-    def test_lock_with_a_dead_owner_is_taken_over(self):
-        self._own(f"{self._dead_pid()}\n")
-        llm_trial.acquire_sim_lock(poll_s=0.01)
-        self.assertEqual((self.lock / "owner").read_text(encoding="utf-8").strip(), str(os.getpid()))
+            async def call_tool(self, tool, args):
+                calls.append(tool)
+                return {"outcome": "completed", "stop": {"latched": tool == "estop", "generation": 5}}, {}
 
-    def test_lock_with_a_garbage_owner_file_is_taken_over(self):
-        self._own("not a pid")
-        llm_trial.acquire_sim_lock(poll_s=0.01)
-        self.assertEqual((self.lock / "owner").read_text(encoding="utf-8").strip(), str(os.getpid()))
+        asyncio.run(llm_trial.clear_for_oracle(Script()))
+        self.assertEqual(calls, [
+            ("state", {"latched": False, "generation": 4}), "estop",
+            ("state", {"latched": True, "generation": 4}),
+            ("state", {"latched": False, "generation": 5}),
+            ("state", {"latched": True, "generation": 5}), "estop_clear",
+            ("state", {"latched": False, "generation": 5}),
+        ])
 
-    def test_lock_without_an_owner_file_is_taken_over(self):
-        self.lock.mkdir()
-        llm_trial.acquire_sim_lock(poll_s=0.01)
-        self.assertEqual((self.lock / "owner").read_text(encoding="utf-8").strip(), str(os.getpid()))
 
-    def test_lock_with_a_live_owner_blocks_until_it_is_removed(self):
-        self._own(f"{os.getppid()}\n")
-        done = threading.Event()
-        worker = threading.Thread(target=lambda: (llm_trial.acquire_sim_lock(poll_s=0.01), done.set()), daemon=True)
-        worker.start()
-        time.sleep(0.2)
-        self.assertFalse(done.is_set())
-        shutil.rmtree(self.lock)
-        worker.join(5)
-        self.assertTrue(done.is_set())
+class TrialOutcomeTest(unittest.TestCase):
+    def test_an_invalid_trial_does_not_move_the_pass_rate_or_interval(self):
+        invalid = llm_trial.trial_verdict(0, True, True, True)
+        self.assertEqual(invalid, {"status": "invalid", "passed": False, "invalid_reason": "no_robot_tool_calls"})
+        got = llm_trial.trial_counts([
+            invalid, llm_trial.trial_verdict(1, True, True, True), llm_trial.trial_verdict(1, True, True, False),
+        ])
+        self.assertEqual(got, {"trials": 3, "valid_trials": 2, "invalid_trials": 1, "passes": 1,
+                               "pass_rate": 0.5, "wilson95": (0.095, 0.905)})
+        self.assertEqual(llm_trial.trial_counts([invalid]), {
+            "trials": 1, "valid_trials": 0, "invalid_trials": 1, "passes": 0,
+            "pass_rate": None, "wilson95": None,
+        })
 
-    def test_release_removes_a_lock_owned_by_this_process(self):
-        llm_trial.acquire_sim_lock(poll_s=0.01)
-        llm_trial.release_sim_lock()
-        self.assertFalse(self.lock.exists())
+    def test_missing_recording_fails_unless_replay_was_explicitly_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for bag in (None, root / "unfinalized.mcap"):
+                with self.subTest(bag=bag):
+                    options = (Path(sys.executable), bag, root, root, {})
+                    self.assertEqual(llm_trial.verify_resim(*options, skip=False), {
+                        "resim_ok": False, "resim_error": "recording_missing",
+                    })
+                    self.assertEqual(llm_trial.verify_resim(*options, skip=True), {"resim_ok": None})
+                    self.assertFalse((root / "resim.log").exists())
 
-    def test_release_leaves_a_lock_owned_by_another_live_process(self):
-        self._own(f"{os.getppid()}\n")
-        llm_trial.release_sim_lock()
-        self.assertEqual((self.lock / "owner").read_text(encoding="utf-8").strip(), str(os.getppid()))
+    def test_resume_uses_the_highest_number_even_with_gaps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("trial-01", "trial-03", "trial-notes"):
+                (root / name).mkdir()
+            self.assertEqual(llm_trial.next_trial_index(root), 4)
 
-    def test_release_without_a_lock_does_nothing(self):
-        llm_trial.release_sim_lock()
-        self.assertFalse(self.lock.exists())
+    def test_only_robot_calls_make_a_client_trial_valid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "agent.jsonl"
+            self.assertEqual(llm_trial.summarize_agent_log("codex", log)["tool_call_total"], 0)
+            for agent, rows, total in [
+                ("codex", [
+                    {"type": "item.completed", "item": {"id": "u", "type": "mcp_tool_call", "server": "other", "tool": "state"}},
+                ], 0),
+                ("codex", [
+                    {"type": "item.started", "item": {"id": "a", "type": "mcp_tool_call", "server": "robot", "tool": "state"}},
+                    {"type": "item.completed", "item": {"id": "a", "type": "mcp_tool_call", "server": "robot", "tool": "state"}},
+                ], 1),
+                ("claude", [
+                    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}},
+                ], 0),
+                ("oracle", [
+                    {"event": "request", "method": "initialize"},
+                    {"event": "request", "method": "tools/call", "params": {"name": "state"}},
+                ], 1),
+            ]:
+                with self.subTest(agent=agent, total=total):
+                    log.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                    self.assertEqual(llm_trial.summarize_agent_log(agent, log)["tool_call_total"], total)
 
-    def test_release_leaves_a_lock_with_a_garbage_owner_file(self):
-        self._own("zzz")
-        llm_trial.release_sim_lock()
-        self.assertTrue(self.lock.exists())
+
+class AgentCleanupTest(unittest.TestCase):
+    def test_interrupt_reaps_the_owned_process_and_removes_its_scratch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            trial = Path(folder)
+            proc_ref = []
+            scratch = []
+            spawn = subprocess.Popen
+
+            def start(*args, **kwargs):
+                if "cwd" in kwargs:
+                    scratch.append(Path(kwargs["cwd"]))
+                return spawn(*args, **kwargs)
+
+            def interrupted(proc, tracked, deadline):
+                proc_ref.append(proc)
+                raise KeyboardInterrupt
+
+            with (mock.patch.object(llm_trial, "_wait_for_agent", side_effect=interrupted),
+                  mock.patch.object(llm_trial.subprocess, "Popen", wraps=start)):
+                with self.assertRaises(KeyboardInterrupt):
+                    llm_trial._run_agent([sys.executable, "-c", "import signal; signal.pause()"],
+                                         os.environ.copy(), trial, trial / "launcher.log", trial, 0)
+            self.assertIsNotNone(proc_ref[0].poll())
+            self.assertEqual(len(scratch), 1)
+            self.assertFalse(scratch[0].exists())
+            self.assertTrue((trial / "agent.jsonl").is_file())
+            self.assertTrue((trial / "agent.stderr.log").is_file())
 
 
 if __name__ == "__main__":
