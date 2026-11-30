@@ -510,6 +510,33 @@ fn so101_tip_matches_the_gripperframe_site() {
 }
 
 #[test]
+fn cancelling_straight_preflight_never_returns_a_partial_path() {
+    let card = CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
+        + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [0, 0, 1]}}\n";
+    let mut body = load(&card, URDF.as_bytes()).unwrap();
+    body.confirm_for_test();
+    let observed = obs(&["shoulder"], &[0.25]);
+    // This 0.09 rad turn of a 0.1 m lever needs three steps at up to 4 mm each.
+    let goal = serde_json::from_value(json!({
+        "position":{"x":0.09427546655,"y":0.03334870921,"z":0.}, "speed":0.05
+    }))
+    .unwrap();
+    let full_path = body.straight_tip("arm", &goal, &observed, || false);
+    assert_eq!(full_path.ok().map(|(path, _)| path.len()), Some(3));
+
+    let checks = std::cell::Cell::new(0);
+    let result = body.straight_tip("arm", &goal, &observed, || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 2
+    });
+    assert!(matches!(
+        result,
+        Err(kinematics::inverse::PlanError::Refuse("cancelled", _))
+    ));
+    assert_eq!(checks.get(), 2);
+}
+
+#[test]
 fn a_step_across_the_roll_limit_can_fit_inside_both_tolerances() {
     let card = CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
         + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [0, 0, 1]}}\n";
@@ -1033,4 +1060,54 @@ fn a_fixed_camera_chain_needs_no_observation_and_applies_both_rotations() {
     for (a, b) in p.into_iter().zip([0., 0., 1.]) {
         assert!((a - b).abs() < 1e-12);
     }
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_straight_lift_tracks_each_height_within_one_millimetre() {
+    // docs/rcp.md:878-890,909-915. The MuJoCo gripperframe starts at
+    // [0.219994898, 0.000003943, 0.03000021], directed down. A 39 mm lift
+    // has ten equal 3.9 mm intervals and no transverse travel.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let names = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow_flex",
+        "wrist_flex",
+        "wrist_roll",
+    ];
+    let goal = serde_json::from_value(
+        json!({"position":{"x":0.219994898,"y":0.000003943,"z":0.06900021},"speed":0.065}),
+    )
+    .unwrap();
+    let run = || {
+        let mut reading = obs(&names, &[0.0652, -0.0596, 0.4099, 1.2205, 1.5844]);
+        let (path, report) = body
+            .straight_tip("arm", &goal, &reading, || false)
+            .ok()
+            .unwrap();
+        assert_eq!(path.len(), 10);
+        let mut frames = Vec::new();
+        for (i, step) in path.iter().enumerate() {
+            let q = step.targets_from(&reading).ok().unwrap();
+            body.judge(&q).unwrap();
+            reading = obs(&names, &names.map(|n| q[n].position));
+            let p = body.observed_tips(&reading).unwrap();
+            let [x, y, z] = ["x", "y", "z"].map(|k| p["arm"]["position"][k].as_f64().unwrap());
+            assert!(
+                (x - 0.219994898)
+                    .hypot(y - 0.000003943)
+                    .hypot(z - 0.03000021 - 0.0039 * (i + 1) as f64)
+                    < 0.001
+            );
+            assert!(p["arm"]["approach"]["z"].as_f64().unwrap() < -0.9999);
+            frames.push(q);
+        }
+        serde_json::to_vec(&(frames, report)).unwrap()
+    };
+    assert_eq!(run(), run());
 }

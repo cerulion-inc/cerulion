@@ -888,7 +888,7 @@ on disk.
 
 ### Cartesian tip motion
 
-When the arm card declares a tip, `move_tip` moves that group's joints.
+When the arm card declares a tip, `move_tip` follows a straight line from the observed tip position to the target.
 Pass `position: {x, y, z}` in metres in the Body's root frame and `speed`
 in m/s, greater than zero and at most 0.25. Omit `approach` to translate the
 hand while keeping its observed direction and jaw roll. To aim the hand,
@@ -897,13 +897,16 @@ pass any finite nonzero `approach: {x, y, z}` in that frame. For example,
 `tip.target.approach`. A zero or non-finite vector gives `invalid_args`.
 Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when more than one is declared.
 
-The solver tries other starting poses only if the observed-start search fails.
-It accepts a plan only within 0.005 m of the position, within 5 degrees of
-the requested or observed direction, and within 10 degrees of the observed
-jaw roll, measured directly from the observed hand. Among fits it prefers smaller angular errors, then less joint travel.
-A hand already within tolerance can stay put. An `unreachable` refusal sends
-no motion. Its `tip.planned` favors poses within the roll and direction bounds;
-this diagnostic can miss the requested direction if the solver cannot meet it.
+The tip advances in waypoints at most 4 mm apart. The approach turns along the
+shortest arc from the observed to the requested direction, at most 2 degrees
+per waypoint; an unchanged direction is held. Each joint solution starts from
+the preceding waypoint. Every waypoint must fit the position within 5 mm,
+the interpolated direction within 5 degrees, and the jaw roll within 10 degrees
+of the originally observed hand.
+The daemon checks the entire path before sending any motion. An `unreachable` refusal
+names the first failed waypoint in `tip.failed_waypoint` (one-based index, total,
+position and approach). `tip.planned` is the endpoint diagnostic; it can miss the direction.
+If planning stops before it finishes, `planning_failed` sends no motion.
 
 The refusal also gives `tip.nearest_reachable_position`:
 a replacement `{x,y,z}` in the same frame, or `null` when no suggestion is available.
@@ -916,15 +919,25 @@ the root's z axis without crossing it, and up to 8 cm above or below the
 requested height. It tries the nearest grid points first by straight-line
 distance. Ties prefer the smallest height change, then the higher point.
 It returns the first point that meets the position, direction, jaw roll and
-joint limits from the original observation. If none passes, or the search
+joint limits at the replacement endpoint from the original observation. A retry checks the whole straight path. If none passes, or the search
 stops early, the refusal says which. Other positions may still be reachable.
-A cancelled request stops looking for a replacement before checking another
-candidate. It sends no arm command.
+Cancellation during planning stops the search before another waypoint or
+retry candidate is checked. The daemon sends no arm command in this case.
 
-The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
-A target at its observed position still shares the speed budget because the driver
-may start from a newer measurement. The joint-space path can curve. Choose clear
-waypoints; the solver does not check collisions.
+Each segment uses the same driver command, receipts and deadline as `move_joints`.
+The joint ramps use a common time budget set by the requested tip speed and joint
+limits. A target at its observed position shares that budget because the driver
+may start from a newer measurement. After each driver completion, including the
+last, the daemon needs a fresh whole-chain reading at or after the outcome's
+observation sequence. The measured tip must meet the position, direction and
+jaw roll bounds for the waypoint. Missing feedback gives `source_stale` and an
+off-path reading gives `path_deviation`. A hold, e-stop or cancellation stops
+the remaining segments. A driver completion receipt records the command result.
+`waypoints_dispatched` counts commands sent; `waypoints_completed` counts
+waypoints confirmed by the measured tip. `waypoints_total` is the size of the
+admitted plan. Choose a closer goal if it would require more than
+4096 segments. To back away from an object you just released, move straight up first.
+Check that both open jaws can clear the object before lifting. A jaw under a rim or overhang can catch it even when the tip moves straight up. The solver does not check collisions.
 
 The result adds `tip`: `group`, `target`, `planned`, `position_error_m`,
 `approach_error_deg` (null when omitted), `approach_change_deg` (turn) and

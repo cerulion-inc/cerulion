@@ -71,7 +71,13 @@ impl Hands {
                 name
             }
         );
-        self.rig.driver.outcome(&frame, "completed", None, false, 0);
+        if name == "move_tip" {
+            self.publish(0, false);
+            self.rig.driver.answer(&json!({"call_id":frame["call_id"],"outcome":"completed",
+                "observation_seq":self.seq,"stop":{"latched":false,"generation":0,"motion":"stopped"}}));
+        } else {
+            self.rig.driver.outcome(&frame, "completed", None, false, 0);
+        }
         let (error, reply) = answer.await.unwrap();
         assert!(!error);
         assert_eq!(reply["outcome"], "completed");
@@ -121,7 +127,7 @@ impl Hands {
 
 #[tokio::test]
 async fn every_carry_answer_reports_each_grip_and_release_reports_the_open_jaw() {
-    // docs/rcp.md:936-956. Positive change means closure for both directions.
+    // docs/rcp.md:944-963. Positive change means closure for both directions.
     let mut h = Hands::new().await;
     let tools = h.rig.client.list_all_tools().await.unwrap();
     for name in [
@@ -363,7 +369,7 @@ async fn a_motion_waits_for_its_outcome_observation_before_reporting_a_stable_gr
 
 #[tokio::test]
 async fn a_second_session_cannot_read_the_first_grasp_and_its_release_ends_that_grasp() {
-    // docs/rcp.md:950-952. The baseline is private; both clients operate the same jaw.
+    // docs/rcp.md:954-964. The baseline is private; both clients operate the same jaw.
     let mut h = Hands::new().await;
     h.observe(0, false).await;
     assert_eq!(h.grasp("forearm").await["holding"], true);

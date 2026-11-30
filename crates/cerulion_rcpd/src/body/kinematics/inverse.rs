@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bounded damped least squares with position, approach and roll objectives.
 
+mod path;
+pub(crate) use path::TipSegment;
 mod reach;
 
 use super::*;
@@ -152,6 +154,7 @@ fn position_error(target: V, planned: V) -> f64 {
 #[derive(PartialEq, PartialOrd)]
 enum Rank {
     Fits {
+        tracking_error: f64,
         rotation: f64,
         joint_change: f64,
         distance: f64,
@@ -192,6 +195,7 @@ struct Search<'a> {
     start: &'a [f64],
     observed: Orientation,
     target: Pose,
+    follow_line: bool,
 }
 
 impl Search<'_> {
@@ -238,6 +242,11 @@ impl Search<'_> {
         if distance <= POSITION_TOLERANCE && aim <= ANGLE_TOLERANCE && roll <= MAX_ROLL_CHANGE_DEG {
             let rotation = aim.hypot(roll);
             Rank::Fits {
+                tracking_error: if self.follow_line && distance > SEARCH_EPSILON {
+                    distance
+                } else {
+                    0.
+                },
                 rotation: if rotation <= HOLD_RESOLUTION_DEG {
                     0.
                 } else {
@@ -292,6 +301,7 @@ impl Search<'_> {
             let optimal = matches!(
                 rank,
                 Rank::Fits {
+                    tracking_error: 0.,
                     rotation: 0.,
                     joint_change: 0.,
                     ..
@@ -358,7 +368,13 @@ impl Search<'_> {
         let r = RELAXED_WEIGHT;
         for weights in [[w, w], [w, r], [r, r], [0., 0.]] {
             self.iterate(q.clone(), weights, &mut best);
-            if best.rank.fits() {
+            if matches!(
+                best.rank,
+                Rank::Fits {
+                    tracking_error: 0.,
+                    ..
+                }
+            ) {
                 break;
             }
         }
@@ -383,7 +399,7 @@ impl Search<'_> {
 fn synchronized(
     tip: &Tip,
     chain: &[Segment],
-    axes: Vec<Axis<'_>>,
+    axes: &[Axis<'_>],
     start: &[f64],
     best: &[f64],
     speed: f64,
@@ -410,22 +426,24 @@ fn synchronized(
     let duration = axes
         .iter()
         .fold(travel / speed, |t, a| t.max(span(a) / a.max_speed));
-    axes.into_iter()
+    axes.iter()
         .map(|a| {
             let position = best[a.index];
-            let speed = (span(&a) / duration).min(a.max_speed);
+            let speed = (span(a) / duration).min(a.max_speed);
             (a.name.to_owned(), JointTarget { position, speed })
         })
         .collect()
 }
 
+struct TipChain<'a> {
+    tip: &'a Tip,
+    chain: &'a [Segment],
+    axes: Vec<Axis<'a>>,
+    start: Vec<f64>,
+}
+
 impl BodyView {
-    pub(crate) fn solve_tip(
-        &self,
-        group: &str,
-        goal: &TipGoal,
-        obs: &Observation,
-    ) -> Result<(Targets, Value), PlanError> {
+    fn tip_chain<'a>(&'a self, group: &str, obs: &Observation) -> Result<TipChain<'a>, PlanError> {
         let tip = &self.card.tips[group];
         let chain = &self.geometry.chains[&tip.link];
         let start = coordinates(chain, obs).map_err(|e| PlanError::Refuse("source_stale", e))?;
@@ -458,6 +476,26 @@ impl BodyView {
                 max_speed: limits.speed,
             });
         }
+        Ok(TipChain {
+            tip,
+            chain,
+            axes,
+            start,
+        })
+    }
+
+    pub(crate) fn solve_tip(
+        &self,
+        group: &str,
+        goal: &TipGoal,
+        obs: &Observation,
+    ) -> Result<(Targets, Value), PlanError> {
+        let TipChain {
+            tip,
+            chain,
+            axes,
+            start,
+        } = self.tip_chain(group, obs)?;
         let pos = goal.position.vector();
         let approach = goal.approach.map(|a| a.0);
         let local_tip = Pose::at_tip(tip);
@@ -468,6 +506,7 @@ impl BodyView {
             axes: &axes,
             start: &start,
             observed,
+            follow_line: false,
             target: Pose {
                 position: pos,
                 orientation: approach.map_or(observed, |a| observed.toward(a)),
@@ -475,26 +514,38 @@ impl BodyView {
         }
         .solve();
         let planned = forward(local_tip, chain, &best.joints);
-        let p = planned.position;
-        let d = planned.orientation.approach;
-        let distance = position_error(pos, p);
-        let angle = approach.map(|v| angle_deg(d, v));
-        if !distance.is_finite() {
-            return Err(PlanError::Refuse(
-                "out_of_limits",
-                "Use a position whose distance can be represented in metres.",
-            ));
-        }
-        let report = json!({"group":group,"target":{"position":xyz(pos),"approach":approach.map(xyz)},
-            "planned":{"position":xyz(p),"approach":xyz(d)},"position_error_m":distance,"approach_error_deg":angle,
-            "approach_change_deg":angle_deg(observed.approach,d),
-            "roll_change_deg":observed.roll_change_deg(planned.orientation)});
+        let report = pose_report(group, pos, approach, observed, planned)?;
         if !best.rank.fits() {
             return Err(PlanError::Unreachable(report));
         }
-        let targets = synchronized(tip, chain, axes, &start, &best.joints, goal.speed);
+        let targets = synchronized(tip, chain, &axes, &start, &best.joints, goal.speed);
         Ok((targets, report))
     }
+}
+
+fn pose_report(
+    group: &str,
+    pos: V,
+    approach: Option<V>,
+    observed: Orientation,
+    planned: Pose,
+) -> Result<Value, PlanError> {
+    let p = planned.position;
+    let d = planned.orientation.approach;
+    let distance = position_error(pos, p);
+    let angle = approach.map(|v| angle_deg(d, v));
+    if !distance.is_finite() {
+        return Err(PlanError::Refuse(
+            "out_of_limits",
+            "Use a position whose distance can be represented in metres.",
+        ));
+    }
+    Ok(
+        json!({"group":group,"target":{"position":xyz(pos),"approach":approach.map(xyz)},
+            "planned":{"position":xyz(p),"approach":xyz(d)},"position_error_m":distance,"approach_error_deg":angle,
+            "approach_change_deg":angle_deg(observed.approach,d),
+            "roll_change_deg":observed.roll_change_deg(planned.orientation)}),
+    )
 }
 
 #[cfg(test)]
@@ -540,6 +591,7 @@ mod tests {
             axes: &[],
             start: &[],
             observed,
+            follow_line: false,
             target,
         };
         let at = |orientation| {
@@ -597,6 +649,7 @@ mod tests {
             start: &[],
             observed,
             target: placement(through_request),
+            follow_line: false,
         };
         for _ in 0..2 {
             let kept = search.rank(placement(direct), &[]);
@@ -631,7 +684,7 @@ mod tests {
             point: X,
             approach: Z,
         };
-        let axes = || {
+        let axes = || -> Vec<_> {
             ["wrist", "shoulder"]
                 .into_iter()
                 .enumerate()
@@ -646,7 +699,7 @@ mod tests {
         };
         let start = [0., 0.];
         let target = [0.16, 0.0003];
-        let targets = synchronized(&tip, &chain, axes(), &start, &target, 0.05);
+        let targets = synchronized(&tip, &chain, &axes(), &start, &target, 0.05);
         let wrist = targets["wrist"];
         let shoulder = targets["shoulder"];
         assert_eq!([wrist.position, shoulder.position], target);
@@ -657,7 +710,7 @@ mod tests {
         let actual_shoulder_travel = 0.0033 / shoulder.speed;
         assert!(actual_shoulder_travel < deadline);
 
-        let stationary = synchronized(&tip, &chain, axes(), &start, &start, 0.05);
+        let stationary = synchronized(&tip, &chain, &axes(), &start, &start, 0.05);
         assert!(stationary
             .values()
             .all(|q| q.position == 0. && q.speed > 0.));

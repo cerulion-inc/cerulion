@@ -18,6 +18,8 @@ mod look_vectors;
 #[path = "oracle/move_vectors.rs"]
 mod move_vectors;
 mod oracle;
+#[path = "tip/path.rs"]
+mod tip_path;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -509,6 +511,41 @@ async fn tip_and_gripper_calls_explain_which_stop_needs_attention() {
     }
 }
 
+async fn finish_tip_arc(rig: &mut arm_vectors::Rig, angles: &[f64]) -> (u64, f64) {
+    let mut feedback = rig
+        .manager
+        .create_publisher_simple(&rig.driver.observation_topic, MaxSliceLen::const_new(4096))
+        .unwrap();
+    let mut last = (0, 0.);
+    for (i, &q) in angles.iter().enumerate() {
+        let command = rig.driver.next().await;
+        assert_eq!(command["tool"], "move_joints");
+        assert_eq!(command["args"]["stop_generation"], 0);
+        let targets = command["args"]["targets"].as_object().unwrap();
+        assert_eq!(targets.len(), 1);
+        let joint = &targets["shoulder"];
+        let radians = joint["position"].as_f64().unwrap();
+        assert!((radians - q).abs() < 0.001, "{q}: {joint}");
+        assert!(
+            (joint["speed"].as_f64().unwrap() - 0.5).abs() < 0.005,
+            "{joint}"
+        );
+        let seq = 70 + i;
+        publish_json(
+            &mut feedback,
+            &json!({"seq":seq,"observed_at_ns":seq*50_000_000,
+            "joints":{"shoulder":{"position":q,"velocity":0.,"effort":0.}},
+            "motion":"idle","operation":null,"stop":{"latched":false,"generation":0}}),
+        );
+        rig.driver.answer(
+            &json!({"call_id":command["call_id"],"observation_seq":seq,"outcome":"completed",
+            "stop":{"latched":false,"generation":0,"motion":"stopped"}}),
+        );
+        last = (command["call_id"].as_u64().unwrap(), radians);
+    }
+    last
+}
+
 #[tokio::test]
 async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
     // docs/rcp.md, Cartesian tip motion. A 0.10 m lever at 0.05 m/s
@@ -528,7 +565,10 @@ async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
             let rate = joint["speed"].as_f64().unwrap();
             assert!(rate > 0. && rate <= 0.5 + 1e-12, "{rate}");
             assert!((0.26 - 0.25) / rate >= 0.02 - 1e-12);
-            rig.driver.outcome(&frame, "completed", None, false, 0);
+            let seq = rig.driver.observe(0, false);
+            rig.driver
+                .answer(&json!({"call_id":frame["call_id"],"outcome":"completed",
+                "observation_seq":seq,"stop":{"latched":false,"generation":0,"motion":"stopped"}}));
         });
         assert!(!reply.0);
         assert_eq!(reply.1["outcome"], "completed");
@@ -537,38 +577,35 @@ async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
 }
 
 #[tokio::test]
-async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
-    // docs/rcp.md:878-889. An explicit approach lets the 0.1 m lever
-    // swing from 0.25 to about 1 radian without twisting.
+async fn move_tip_sends_only_admitted_joint_targets_and_receipts_each_segment() {
+    // docs/rcp.md, Cartesian tip motion. On a 0.1 m lever, a 0.09 rad swing
+    // takes three 0.03 rad increments and 0.05 m/s needs 0.5 rad/s.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
-    let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
-        "approach":{"x":0.5403023059,"y":0.8414709848,"z":0.},"speed":0.05});
+    let args = json!({"position":{"x":0.09427546655,"y":0.03334870921,"z":0.},
+        "approach":{"x":0.9427546655,"y":0.3334870921,"z":0.},"speed":0.05});
     let peer = rig.client.peer().clone();
     let task = tokio::spawn(async move { arm_vectors::call(&peer, "move_tip", args).await });
-    let command = rig.driver.next().await;
-    assert_eq!(command["tool"], "move_joints");
-    assert_eq!(command["args"]["stop_generation"], 0);
-    assert_eq!(command["args"]["targets"].as_object().unwrap().len(), 1);
-    let joint = &command["args"]["targets"]["shoulder"];
-    let radians = joint["position"].as_f64().unwrap();
-    assert!((radians - 1.).abs() < 0.051);
-    assert!((joint["speed"].as_f64().unwrap() - 0.5).abs() < 1e-9);
-    assert_eq!(rig.stages("move_tip"), ["intent"]);
-    rig.driver.outcome(&command, "completed", None, false, 0);
+    let (id, radians) = finish_tip_arc(&mut rig, &[0.28, 0.31, 0.34]).await;
     let (error, result) = task.await.unwrap();
-    assert!(!error);
-    assert_eq!(result["operation_id"], command["call_id"]);
+    assert!(!error, "{result}");
+    assert_eq!(result["operation_id"], id);
     assert_eq!(result["outcome"], "completed");
+    assert_eq!(result["waypoints_dispatched"], 3);
+    assert_eq!(result["waypoints_completed"], 3);
+    assert_eq!(result["waypoints_total"], 3);
     let tip = &result["tip"];
     assert_eq!(tip["group"], "arm");
-    assert!(tip["position_error_m"].as_f64().unwrap() <= 0.005);
-    assert!(tip["approach_error_deg"].as_f64().unwrap() <= 5.);
-    let turn = tip["approach_change_deg"].as_f64().unwrap();
-    assert!(turn > 40.);
-    assert!((turn - (radians - 0.25).to_degrees()).abs() < 1e-9);
+    assert!(tip["position_error_m"].as_f64().unwrap() < 0.0001);
+    assert!(tip["approach_error_deg"].as_f64().unwrap() < 0.1);
+    assert!(
+        (tip["approach_change_deg"].as_f64().unwrap() - (radians - 0.25).to_degrees()).abs() < 1e-9
+    );
     assert!(tip["roll_change_deg"].as_f64().unwrap() < 1e-9);
-    assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+    assert_eq!(
+        rig.stages("move_tip"),
+        ["intent", "ok", "intent", "ok", "intent", "ok"]
+    );
 }
 
 #[tokio::test]
@@ -585,13 +622,7 @@ async fn move_tip_reports_small_admitted_twist_and_refuses_a_larger_twist() {
     });
     let peer = rig.client.peer().clone();
     let task = tokio::spawn(async move { arm_vectors::call(&peer, "move_tip", args).await });
-    let command = rig.driver.next().await;
-    assert_eq!(command["tool"], "move_joints");
-    let radians = command["args"]["targets"]["shoulder"]["position"]
-        .as_f64()
-        .unwrap();
-    assert!((radians - 0.39).abs() < 0.051);
-    rig.driver.outcome(&command, "completed", None, false, 0);
+    let (_, radians) = finish_tip_arc(&mut rig, &[0.285, 0.32, 0.355, 0.39]).await;
     let (error, result) = task.await.unwrap();
     assert!(!error);
     assert_eq!(result["outcome"], "completed");
@@ -613,7 +644,10 @@ async fn move_tip_reports_small_admitted_twist_and_refuses_a_larger_twist() {
         .as_str()
         .unwrap()
         .contains("move_joints"));
-    assert_eq!(rig.stages("move_tip"), ["intent", "ok", "denied"]);
+    assert_eq!(
+        rig.stages("move_tip"),
+        ["intent", "ok", "intent", "ok", "intent", "ok", "intent", "ok", "denied"]
+    );
     assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
 
@@ -750,6 +784,10 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let tools = rig.client.list_all_tools().await.unwrap();
     let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
     let description = tool.description.as_deref().unwrap();
+    assert!(description.contains("straight line"));
+    assert!(description.contains("straight up first"));
+    assert!(description.contains("tip.failed_waypoint"));
+    assert!(description.contains("waypoints_completed"));
     assert!(description.contains("5 degrees"));
     assert!(description.contains("10 degrees"));
     assert!(description.contains("finite nonzero approach"));
