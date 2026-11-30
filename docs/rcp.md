@@ -54,7 +54,14 @@ Under `CERULION_RCP=2`, `cerulion rcp --sim --workspace <dir>` starts a simulate
 ```bash
 CERULION_RCP=2 cerulion rcp --sim --workspace examples/rcp_so101
 CERULION_RCP=2 CERULION_RCP_TOKEN=... cerulion rcp --sim --workspace examples/rcp_so101 --http 127.0.0.1:8765
+CERULION_RCP=2 CERULION_LIBERO_CELL=pro_object_swap_t00_i00 cerulion rcp --sim --workspace examples/rcp_libero_pro
 ```
+
+`examples/rcp_libero_pro` serves the pinned LIBERO-PRO Franka Panda benchmark
+cells in default RGB-only mode (`rcp.yaml`, excluding `/world/truth`), and
+includes an optional release-listed wrist RGB-D manifest (`rcp-depth.yaml`,
+paired with `CERULION_LIBERO_DEPTH=1` when running the graph directly). See
+`examples/rcp_libero_pro/README.md` for asset setup and verification commands.
 
 `CERULION_RCP` is read once at launch: unset or `1` selects RCP 1 (the default), `2` selects RCP 2, and any other value (empty included) refuses with one line naming the allowed values. Under RCP 1, `cerulion rcp --sim` keeps starting the harness and `--workspace` refuses with one line naming `CERULION_RCP=2`. Under RCP 2, `cerulion rcp --sim` without `--workspace` refuses instead of starting the RCP 1 harness.
 

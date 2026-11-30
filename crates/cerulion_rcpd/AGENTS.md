@@ -26,4 +26,4 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 ## Testing
 
 - `cargo test -p cerulion_rcpd`; run `rcp_switch_test` alone with `-- --test-threads=1`.
-- Bless a changed digest with `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace`.
+- Bless a changed digest with `UPDATE_RELEASE_FIXTURES=1 cargo test -p cerulion_rcpd --lib so101_release_list_matches_workspace` or `libero_pro_release_list_matches_workspace`.
