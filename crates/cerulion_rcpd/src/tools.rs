@@ -611,6 +611,7 @@ impl ToolHost {
     /// `tools/list`: the manifest's tools, then `estop`, then `estop_clear`
     /// under `limits.estop_clear: agent`, then `describe_robot` if a Body is served.
     pub fn list(&self) -> Vec<Tool> {
+        let driver = self.rcp.is_v2() && self.journal.has_driver();
         let mut out: Vec<Tool> = self.tools.iter().map(manifest_tool).collect();
         let estop = estop_schema().as_object().cloned().unwrap_or_default();
         out.push(
@@ -636,8 +637,13 @@ impl ToolHost {
             out.push(
                 Tool::new(
                     ESTOP_CLEAR_TOOL,
-                    "Clear the e-stop latch so motion calls run again. Waits behind a call in \
-                     flight; the graph is told with its own journaled frame.",
+                    if driver {
+                        "Every daemon session starts with the e-stop engaged. This robot lets the \
+                         agent clear it when the workspace is safe. Waits behind a call in flight."
+                    } else {
+                        "Clear the e-stop latch so motion calls run again. Waits behind a call in \
+                         flight; the graph is told with its own journaled frame."
+                    },
                     Arc::new(estop_schema().as_object().cloned().unwrap_or_default()),
                 )
                 .annotate(builtin_annotations().destructive(true)),
@@ -655,7 +661,7 @@ impl ToolHost {
             );
         }
         if let Some(body) = self.arm_body() {
-            out.extend(arm::catalog(body));
+            out.extend(arm::catalog(body, driver));
             out.push(look::tool());
         }
         out

@@ -230,6 +230,9 @@ are handled one at a time, in the order they arrive.
 
 ## E-stop
 
+With an RCP 2 arm driver, see [Arm driver tools](#arm-driver-tools) for
+the startup latch, stop generations and acknowledgement rules.
+
 `estop` takes an optional `reason` (cut to 200 characters). It closes the
 latch before anything else, without waiting for a call in flight; publishes
 its own frame, `{"call_id": N, "tool": "estop", "args": {"reason": ...}}`,
@@ -773,7 +776,10 @@ A missing chain joint returns `source_stale`; wait for a full observation.
 
 An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
 reads the newest driver observation as JSON, even while stopped, or returns
-`source_stale` if none has arrived. A remote caller reads an observation
+`source_stale` if none has arrived. Alongside the driver's `stop`, it reports
+the daemon's `estopped` flag (true while its latch is closed) and the manifest's
+`estop_clear_policy` (`agent` or `operator`). The tool description names both
+fields. A remote caller reads an observation
 only when its producer admitted remote access when it was captured and its
 topic admits remote access now; otherwise the call returns `local_only`,
 receipted `denied`. Reads do not publish commands. `state` and `hold` take
@@ -790,6 +796,12 @@ Each joint target is an object of exactly two finite numbers, `position` and
 are inclusive and speed must be positive and at most the URDF maximum.
 Each refusal is receipted `denied` and publishes no command. A move needs
 every targeted joint in an observation received less than one second ago.
+An `estopped` refusal of `move_joints` or `hold` while the daemon's latch is closed explains that the daemon starts
+every session with the latch closed and says who can clear it; a refusal for an out-of-step driver stop does not. When the policy
+is `agent`, the refusal and the `estop_clear` description tell the agent it can
+clear the stop when the workspace is safe. The description also explains the
+startup latch. An `operator` policy permits only the operator to clear the stop;
+the RCP 2 binary refuses this policy until it can serve an operator clear.
 
 A move writes an intent receipt before publishing. Its deadline is the
 greatest absolute target distance divided by its requested speed, plus three
@@ -825,14 +837,26 @@ and is receipted `denied` (`cancelled`); `estop` always publishes. A command tha
 published keeps waiting for its outcome and writes its receipts, cancelled
 or not.
 
-Under RCP 2 all four commands carry a stop generation. With a driver, call
-`estop` if its stop is open while the daemon's is closed, such as at startup.
-`estop_clear` needs a driver observation received less than one second ago;
-otherwise it returns `source_stale` and publishes nothing. It uses the
-observed stop generation and opens the daemon's latch only after the driver
-acknowledges that generation and the terminal receipt is durable. A newer
-stop wins, even one that engages while the clear waits to be published: that
-clear returns `estop_overtaken` and publishes nothing. The latch file stays
+Under RCP 2 all four commands carry a stop generation. `estop_clear` needs
+a driver observation received less than one second ago; otherwise it returns
+`source_stale` before publishing anything. When both stops are open, it
+publishes nothing.
+
+If the driver reports an open stop while the daemon's latch is closed, as
+at startup, one `estop_clear` call first sends and receipts an `estop` with
+the reason `synchronize the e-stop before clearing`. It waits up to 2 s for
+the driver to acknowledge that generation as latched. A missing or invalid
+acknowledgement returns `estop_sync_failed`; a failed stop receipt returns
+`receipt_failed`. After acknowledgement the clear still needs a fresh driver
+observation. If it expired, the clear returns `source_stale`. A cancellation
+after the synchronization stop was sent leaves that stop in effect, with
+its normal receipts, and publishes no clear.
+
+The clear uses the observed or synchronized stop generation and opens the
+daemon's latch only after the driver acknowledges that generation as open
+and the terminal receipt is durable. A newer stop, including one during
+synchronization, overtakes the clear (`estop_overtaken`). If the newer stop
+arrives before the clear is published, no clear is sent. The latch file stays
 on disk.
 
 ### Cartesian tip motion

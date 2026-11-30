@@ -20,6 +20,8 @@ Robot Context Protocol MCP daemon (stdio, bearer-token streamable HTTP) serving
 - On stdio, stdout carries only MCP; logs go to stderr.
 - RCP 2 arm tools: typed driver frames (`driver` refuses `tools`); moves hold `call_lock` after the Body check; urgent `hold`/`estop` skip it; `estop` keeps `estopped`. At dispatch the journal re-checks latch, observation age, `Cancel` (not `estop`; rmcp runs cancelled handlers) and `Stops` (a clear's engages, a move's hold fence). A move's waiter outlives its request; `end_session` stops one unanswered at stdio end. Clears open on a durable ack.
 - Arm tip poses use the URDF root and measured joints along the entire chain; a group selects which joints may move. A planned tip move uses the same joint limits, move lane and receipts as a joint command.
+- Driver `state` reports the daemon's `estopped` flag and manifest `estop_clear_policy` alongside the driver's `stop`.
+- When the driver reports an open stop and the daemon is latched, a clear sends and receipts a synchronization stop first. It keeps the original engage fence, requires an acknowledged generation and fresh state, and still checks cancellation before publishing the clear.
 - RCP 2 `look` reads one camera store (bytes, metadata, capture scope). No camera blocks motion or start (a failed subscribe retries); a pass drains `DRAIN_BATCH` each.
 - Jev eye (`src/eye/`) runs on `rcp-eye` under `eyes.jev`; a failed spawn leaves the daemon serving. Replay asks drop first, then `EyeCore::intake`/`admit` before receipt/network; answers receipt `eye.jev` before publishing. The key goes only in `Authorization`.
 

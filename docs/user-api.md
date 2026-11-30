@@ -4254,6 +4254,8 @@ For `cerulion connect` / `login` and the WAN plane. See
 ### Robot Context Protocol
 
 For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#the-body-rcp-2-experimental) and [arm driver tools](rcp.md#arm-driver-tools). An arm card can declare tip geometry and gripper positions; `state` reports measured tip poses in the Body frame. Use [Cartesian tip motion](rcp.md#cartesian-tip-motion) to move a declared tip.
+With an RCP 2 arm driver, `state` reports both stops and the clear policy.
+One `estop_clear` call can clear the startup latch when the policy allows it.
 
 | Variable | Meaning |
 |---|---|

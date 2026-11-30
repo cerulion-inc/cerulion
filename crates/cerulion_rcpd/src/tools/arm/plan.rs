@@ -18,7 +18,7 @@ fn selection(
     json!({"type":"string","enum":names.map(|n|n.as_ref().to_owned()).collect::<Vec<_>>()})
 }
 
-pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, &'static str, Value, SafetyClass)> {
+pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, SafetyClass)> {
     let mut tools = vec![];
     if motion(body, MOVE_TIP) {
         let coord = json!({"type":"number"});
@@ -26,7 +26,7 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, &'static str, Value
             "properties":{"x":coord,"y":coord,"z":coord}});
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
-        tools.push((MOVE_TIP,"Move the hand to position {x,y,z} in metres in the root frame from describe_robot. Optional approach {x,y,z} is the unit direction the tool points in that frame; omit to allow any direction. Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. The hand follows a joint-space path, not a straight line. Use clear waypoints above objects. The result gives the planned pose and errors; read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.",
+        tools.push((MOVE_TIP,"Move the hand to position {x,y,z} in metres in the root frame from describe_robot. Optional approach {x,y,z} is the unit direction the tool points in that frame; omit to allow any direction. Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. The hand follows a joint-space path, not a straight line. Use clear waypoints above objects. The result gives the planned pose and errors; read state for the measured pose. An unreachable goal sends no motion and returns the closest pose found.".into(),
         json!({"type":"object","additionalProperties":false,"required":required,"properties":{"position":vector,"approach":vector,"tip":tip,"speed":{"type":"number","exclusiveMinimum":0,"maximum":MAX_TIP_SPEED}}}),SafetyClass::Reversible));
     }
     tools
@@ -51,7 +51,7 @@ pub(super) fn next_step(code: &str) -> &'static str {
         "source_stale" => " Wait for fresh joints in state, then retry.",
         "local_only" => " Use the local MCP connection.",
         "out_of_limits" => " Choose a target and speed within the Body limits.",
-        "estopped" => " Read state and use estop_clear when it is safe to move.",
+        "estopped" => " Read state and have the operator check the driver's stop before retrying.",
         "publish_failed" | "journal_stopped" => {
             " Restore the driver connection, read state and retry."
         }
