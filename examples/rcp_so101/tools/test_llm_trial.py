@@ -365,6 +365,7 @@ class AgentArgvTest(unittest.TestCase):
         pairs = list(zip(argv, argv[1:]))
         self.assertIn(("-c", "features.shell_tool=false"), pairs)
         self.assertIn(("-c", "features.unified_exec=false"), pairs)
+        self.assertIn(("-c", 'mcp_servers.robot.default_tools_approval_mode="approve"'), pairs)
         self.assertEqual(argv[argv.index("-s") + 1], "read-only")
         self.assertEqual(env, self.ENV)
 
