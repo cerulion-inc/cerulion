@@ -448,7 +448,9 @@ impl ToolHost {
             targets,
             extra,
             grasp,
-        } = request.resolve(body, call, &observation).await?;
+        } = request
+            .resolve(body, call, &observation, cancel.as_ref())
+            .await?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
         let scope = call.scope()?;

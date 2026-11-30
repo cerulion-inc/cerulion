@@ -417,6 +417,24 @@ fn obs(names: &[&str], q: &[f64]) -> cerulion_rcp::Observation {
 }
 
 #[test]
+fn a_cancelled_nearby_search_checks_no_further_waypoints() {
+    let card = format!("{CARD}{HAND}").replace("tip_link", "jaw");
+    let body = load(&card, URDF.as_bytes()).unwrap();
+    let observed = obs(&["shoulder", "elbow", "gripper"], &[0.0, 0.0, 0.02]);
+    let goal = serde_json::from_value(json!({
+        "position":{"x":10,"y":0,"z":10}, "approach":{"x":0,"y":0,"z":-1}, "speed":0.05
+    }))
+    .unwrap();
+    let checks = std::cell::Cell::new(0);
+    let suggestion = body.nearest_reachable_position("arm", goal, &observed, || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 2
+    });
+    assert!(suggestion.is_none());
+    assert_eq!(checks.get(), 2);
+}
+
+#[test]
 fn measured_tip_includes_fixed_links_and_joints_outside_its_group() {
     // docs/rcp.md, Robot card: the fixed joint's zero axis is unused.
     let card = format!("{CARD}{HAND}").replace("tip_link", "jaw");
@@ -834,7 +852,7 @@ fn so101_suggests_a_reachable_plate_position_without_tilting_the_hand() {
         Err(kinematics::inverse::PlanError::Unreachable(_))
     ));
     let suggestion = body
-        .nearest_reachable_position("arm", at(centre), &carry)
+        .nearest_reachable_position("arm", at(centre), &carry, || false)
         .unwrap();
     let [x, y, z] = ["x", "y", "z"].map(|k| suggestion[k].as_f64().unwrap());
     assert!((x * centre[1] - y * centre[0]).abs() < 1e-12);
@@ -894,7 +912,7 @@ fn so101_high_plate_carry_refuses_and_suggests_a_steady_retry() {
             panic!("high carry must be refused");
         };
         let retry = body
-            .nearest_reachable_position("arm", at(target), &start)
+            .nearest_reachable_position("arm", at(target), &start, || false)
             .unwrap_or_else(|| panic!("no suggestion for {report}"));
         let [x, y, z] = ["x", "y", "z"].map(|k| retry[k].as_f64().unwrap());
         let distance = (x - 0.205).hypot(y + 0.255).hypot(z - 0.15);

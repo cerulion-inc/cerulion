@@ -918,6 +918,8 @@ distance. Ties prefer the smallest height change, then the higher point.
 It returns the first point that meets the position, direction, jaw roll and
 joint limits from the original observation. If none passes, or the search
 stops early, the refusal says which. Other positions may still be reachable.
+A cancelled request stops looking for a replacement before checking another
+candidate. It sends no arm command.
 
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
 A target at its observed position still shares the speed budget because the driver
