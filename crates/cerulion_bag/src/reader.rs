@@ -462,9 +462,13 @@ pub const LEGACY_UPGRADE_CAP_BYTES: usize = 2 << 30;
 /// [`LegacySlot::Unchanged`]: the walk serves it from the map as recorded.
 ///
 /// The same copy serves a channel recorded with the earlier schema hash once a
-/// [`HashRemap`] is installed ([`BagReader::install_hash_remap`]): its frames
-/// are copied into the arena with the hash rewritten, a version 1 channel's
-/// in the same step as the header upgrade.
+/// [`HashRemap`] is installed ([`BagReader::install_hash_remap`]) and holds a
+/// DIFFERENT current hash for it: its frames are copied into the arena with
+/// the hash rewritten, a version 1 channel's in the same step as the header
+/// upgrade. A channel the remap keeps at the same hash needs no rewrite: with
+/// the current header its frames stay in the map, each checked once in place
+/// (`kept`) and counted against nothing; a version 1 one is checked as its
+/// header is upgraded.
 #[derive(Default)]
 struct LegacyFrames {
     /// The user channels served from the arena: the version 1 channels and
@@ -475,6 +479,10 @@ struct LegacyFrames {
     /// Per remapped channel, the `(recorded, current)` hash its frames are
     /// rewritten between.
     remaps: BTreeMap<u16, (u64, u64)>,
+    /// Per version 2 header channel whose hash the remap keeps, the hash its
+    /// frames are checked against in place: no copy, no arena bytes, not in
+    /// `channels`.
+    kept: BTreeMap<u16, u64>,
     /// `(mapped offset, slot)` for every user frame of those channels, in
     /// mapped-offset order (the walk's file order).
     index: Vec<(usize, LegacySlot)>,
@@ -536,9 +544,13 @@ fn unsupported(topic: &str, version: u16) -> BagError {
     }
 }
 
-/// The `(recorded, current)` hash a channel's frames are rewritten between, if
-/// `remap` holds a different current hash for a user channel recorded with the
-/// earlier schema hash recipe.
+/// The `(recorded, current)` hash a channel's frames are checked and rewritten
+/// between, if `remap` holds a current hash for a user channel recorded with
+/// the earlier schema hash recipe. A type that kept its hash has
+/// `recorded == current`: its frames are still checked, so a frame carrying
+/// another hash is counted rather than served as if it were the channel's. The
+/// caller copies only a changed hash (or a version 1 channel) into the arena;
+/// it checks a kept one in place on the mapped bytes.
 fn remap_of(
     remap: Option<&HashRemap>,
     topic: &str,
@@ -548,9 +560,7 @@ fn remap_of(
     if topic.starts_with(RESERVED_PREFIX) || d.hash_recipe != PREVIOUS_HASH_RECIPE {
         return None;
     }
-    remap?
-        .changed(d.schema_hash)
-        .map(|cur| (d.schema_hash, cur))
+    remap?.get(d.schema_hash).map(|cur| (d.schema_hash, cur))
 }
 
 /// The source of [`BagReader::reader_id`]: a plain counter, so two live readers
@@ -991,17 +1001,22 @@ impl BagReader {
     /// the map, built on first use and held for the reader's lifetime: the
     /// upgraded frames of a version 1 bag, and the frames of a channel the
     /// installed [`HashRemap`] rewrites. One raw walk sizes the copy exactly
-    /// (refused above [`LEGACY_UPGRADE_CAP_BYTES`]), a second fills it. A bag
-    /// with no such channel (or whose channel table cannot be read; the walk
-    /// that needs the copy fails on its own then) gets an empty table and pays
-    /// nothing more.
+    /// (refused above [`LEGACY_UPGRADE_CAP_BYTES`]), a second fills it; a
+    /// third, after the copy is built, checks the frames of the channels whose
+    /// hash the remap keeps in place on the map. A bag with no rewritten and
+    /// no kept channel (or whose channel table cannot be read; the walk that
+    /// needs the copy fails on its own then) gets an empty table and pays
+    /// nothing more. A bag with only kept channels copies nothing but still
+    /// pays the one checking walk.
     // hot-path-alloc-ok-fn: once per reader, a version 1 or earlier-hash recording only.
     fn legacy_frames(&self) -> BagResult<&LegacyFrames> {
         if let Some(built) = self.legacy.get() {
             return Ok(built);
         }
         let mut built = LegacyFrames::default();
-        // Whether `cerulion bag migrate` takes every version 1 channel.
+        // Whether `cerulion bag migrate` takes every version 1 channel: one of
+        // the current recipe, or of the previous one with a hash the installed
+        // remap holds.
         let mut migrate_takes_all = true;
         if let Ok(chans) = self.channels() {
             for c in &chans {
@@ -1012,13 +1027,26 @@ impl BagReader {
                         built.channels.insert(c.id);
                         migrate_takes_all &= c.descriptor.is_none_or(|d| {
                             d.hash_recipe == cerulion_core::trace::bag::HASH_RECIPE
+                                || (d.hash_recipe == PREVIOUS_HASH_RECIPE
+                                    && self
+                                        .hash_remap
+                                        .get()
+                                        .is_some_and(|r| r.get(d.schema_hash).is_some()))
                         });
                     }
                     ChannelHeader::Unsupported(v) => return Err(unsupported(&c.topic, v)),
                 }
-                if let Some(r) = remap_of(self.hash_remap.get(), &c.topic, c.descriptor.as_ref()) {
-                    built.remaps.insert(c.id, r);
-                    built.channels.insert(c.id);
+                if let Some((recorded, current)) =
+                    remap_of(self.hash_remap.get(), &c.topic, c.descriptor.as_ref())
+                {
+                    if recorded != current || built.v1.contains(&c.id) {
+                        built.remaps.insert(c.id, (recorded, current));
+                        built.channels.insert(c.id);
+                    } else {
+                        // Nothing to rewrite and no header to upgrade: served
+                        // from the map, checked in place below.
+                        built.kept.insert(c.id, recorded);
+                    }
                 }
             }
         }
@@ -1104,6 +1132,27 @@ impl BagReader {
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
         }
+        // The channels whose hash the remap keeps: their frames stay in the
+        // map, so each is checked in place, after the copy is built, so a
+        // build that returns an error above has counted none of them and a
+        // retry counts each frame once.
+        if !built.kept.is_empty() {
+            let mut walk = self.raw_user_frames()?;
+            while let Some((channel_id, span)) = walk.next_user_frame()? {
+                let Some(&hash) = built.kept.get(&channel_id) else {
+                    continue;
+                };
+                // The first 8 bytes only: the hash is checked and, being kept,
+                // rewritten to itself on a stack copy of them.
+                let n = span.len.min(8);
+                let mut head = [0u8; 8];
+                head[..n].copy_from_slice(&self.bytes()[span.offset..span.offset + n]);
+                match remap_frame_schema_hash(&mut head[..n], hash, hash) {
+                    Ok(()) => self.note_hash_remap_hit(walk.topic(channel_id)),
+                    Err(miss) => self.note_hash_remap_miss(walk.topic(channel_id), &miss),
+                }
+            }
+        }
         Ok(self.legacy.get_or_init(|| built))
     }
 
@@ -1112,15 +1161,21 @@ impl BagReader {
     /// the first 8 bytes of each frame are rewritten, on both the frame walks
     /// ([`user_frames`](Self::user_frames), [`frame`](Self::frame)) and the
     /// message streams ([`messages`](Self::messages)). A channel the table
-    /// holds no different hash for, a channel recorded with the current
-    /// recipe and every reserved channel are served as recorded. A frame that
-    /// does not carry its channel's recorded hash is served as recorded and
-    /// counted ([`hash_remap_miss_count`](Self::hash_remap_miss_count)).
+    /// holds no hash for, a channel recorded with the current recipe and every
+    /// reserved channel are served as recorded. A channel whose hash the table
+    /// keeps is served as recorded too, but each of its frames is checked. A
+    /// frame that does not carry its channel's recorded hash is served as
+    /// recorded and counted
+    /// ([`hash_remap_miss_count`](Self::hash_remap_miss_count)).
     ///
-    /// The frame walks serve a rewritten channel from the in-memory copy a
-    /// version 1 bag already uses: its frames take memory for the reader's
-    /// lifetime and are refused above [`LEGACY_UPGRADE_CAP_BYTES`]. A caller
-    /// that holds one frame at a time should rewrite it with
+    /// The frame walks serve a channel whose hash CHANGES from the in-memory
+    /// copy a version 1 bag already uses: its frames take memory for the
+    /// reader's lifetime and are refused above [`LEGACY_UPGRADE_CAP_BYTES`]. A
+    /// channel whose hash the table keeps has no byte to rewrite: with the
+    /// current 40-byte header its frames stay in the map and are checked in
+    /// place, once per reader, taking no memory and no share of that limit (a
+    /// 32-byte header channel is copied for its header, kept hash or not). A
+    /// caller that holds one frame at a time should rewrite it with
     /// [`remap_frame_schema_hash`] on its own copy instead and install
     /// nothing.
     ///

@@ -3867,14 +3867,18 @@ pub fn render_scan(
         ));
         let cap = cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
         // `bag migrate` refuses a channel recorded with another hash recipe
-        // than this build's, so it is named only where it would take the bag.
+        // than this build's unless it is the previous one and a definition
+        // reproduces its hash, so it is named only where it would take the bag.
         let migrate_takes_it = scan
             .channels
             .iter()
             .filter(|c| scan.legacy_wire_header_topics.contains(&c.topic))
             .all(|c| {
-                c.hash_recipe
-                    .is_none_or(|r| r == cerulion_core::trace::bag::HASH_RECIPE)
+                c.hash_recipe.is_none_or(|r| {
+                    r == cerulion_core::trace::bag::HASH_RECIPE
+                        || (r == cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE
+                            && c.current_hash.is_some())
+                })
             });
         match (scan.legacy_upgrade_bytes > cap, migrate_takes_it) {
             (true, true) => out.push_str(&format!(
