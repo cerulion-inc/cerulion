@@ -47,7 +47,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cerud::receipt::{args_digest, Receipt, ReceiptLog, ReceiptOutcome};
 use cerud::CerudError;
@@ -55,9 +55,11 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool, To
 use serde_json::{json, Value};
 
 use crate::body::DESCRIBE_ROBOT;
-use crate::journal::{Journal, JournalError, MAX_CALL_JSON_BYTES};
+use crate::journal::{Cancel, Journal, JournalError, Stops, MAX_CALL_JSON_BYTES};
 use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
 use crate::{BodyView, Rcp, RcpdError};
+
+pub(crate) mod arm;
 
 /// The built-in emergency stop tool.
 pub const ESTOP_TOOL: &str = "estop";
@@ -350,9 +352,9 @@ pub struct ToolHost {
     body: Option<Arc<BodyView>>,
     /// Held while the latch and its file change together.
     latch_io: Mutex<()>,
-    /// How many times `estop` has been called; a clear refuses when it moved
-    /// between the clear's request and the clear taking effect.
-    engages: AtomicU64,
+    /// The stop counters; a clear refuses when `engages` moved between the
+    /// clear's request and the clear taking effect.
+    stops: Arc<Stops>,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -374,6 +376,21 @@ impl std::fmt::Debug for ToolHost {
 
 fn receipt_json(receipt: &Receipt) -> Value {
     json!({ "seq": receipt.seq, "hash": receipt.entry_hash, "prev": receipt.prev_hash })
+}
+
+fn with_receipt(mut result: CallToolResult, receipt: Option<&Receipt>) -> CallToolResult {
+    result.meta = Some(MetaObject(JsonObject::from_iter([(
+        "receipt".into(),
+        json!(receipt.map(receipt_json)),
+    )])));
+    result
+}
+
+fn receipted_read(value: Value, receipt: Option<&Receipt>) -> CallToolResult {
+    with_receipt(
+        CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+        receipt,
+    )
 }
 
 fn refusal(code: &str, message: &str, receipt: Option<&Receipt>, extra: Value) -> CallToolResult {
@@ -400,6 +417,9 @@ fn journal_class(error: &JournalError) -> &'static str {
         JournalError::Timeout { .. } => "timeout",
         JournalError::Publish { .. } => "publish_failed",
         JournalError::Estopped => "estopped",
+        JournalError::SourceStale => "source_stale",
+        JournalError::Cancelled => "cancelled",
+        JournalError::Overtaken => "estop_overtaken",
         JournalError::Stopped => "journal_stopped",
     }
 }
@@ -497,7 +517,7 @@ impl ToolHost {
             rcp: Rcp::V1,
             body: None,
             latch_io: Mutex::new(()),
-            engages: AtomicU64::new(0),
+            stops: Arc::default(),
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
@@ -538,6 +558,10 @@ impl ToolHost {
     /// The shared Body, exposed only under RCP 2.
     pub fn body(&self) -> Option<&BodyView> {
         self.body.as_deref().filter(|_| self.rcp.is_v2())
+    }
+
+    fn arm_body(&self) -> Option<&BodyView> {
+        self.body().filter(|body| body.is_arm())
     }
 
     /// The handle for state reads.
@@ -613,7 +637,56 @@ impl ToolHost {
                 .annotate(safety_annotations(SafetyClass::Read).idempotent(true)),
             );
         }
+        if self.arm_body().is_some() {
+            out.extend(arm::catalog());
+        }
         out
+    }
+
+    /// `tools/call` from MCP. An arm command, a driver `estop_clear` or a
+    /// driver `estop` runs on its own task. `client_cancelled` (read before
+    /// the command is queued and again when the journal takes it) and a
+    /// dropped request cancel an arm command or a clear only while it is not
+    /// yet dispatched; a driver `estop` never reads them and always publishes.
+    pub(crate) async fn call_mcp(
+        self: &Arc<Self>,
+        name: String,
+        args: Option<JsonObject>,
+        client_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> CallToolResult {
+        let driver = self.rcp.is_v2() && self.journal.has_driver();
+        let urgent_stop = name == ESTOP_TOOL && driver;
+        let driver_clear = name == ESTOP_CLEAR_TOOL && driver;
+        let arm_motion = name == arm::HOLD && self.arm_body().is_some();
+        if !urgent_stop && !driver_clear && !arm_motion {
+            return self.call(&name, args).await;
+        }
+        if urgent_stop {
+            self.begin_estop();
+        }
+        let cancel_on_drop = arm::CancelOnDrop::new(client_cancelled);
+        let cancel = cancel_on_drop.cancel();
+        let host = self.clone();
+        let caller = crate::caller::remote();
+        let worker = async move {
+            let call = async {
+                let args = args.unwrap_or_default();
+                if urgent_stop {
+                    host.estop_after_engage(&args).await
+                } else if driver_clear {
+                    host.estop_clear(&args, Some(cancel)).await
+                } else {
+                    host.arm_call(&name, args, Some(cancel)).await
+                }
+            };
+            match caller {
+                Some(caller) => crate::caller::scope(caller, call).await,
+                None => call.await,
+            }
+        };
+        tokio::spawn(worker).await.unwrap_or_else(|error| {
+            refusal("journal_stopped", &error.to_string(), None, Value::Null)
+        })
     }
 
     /// `tools/call`.
@@ -623,7 +696,10 @@ impl ToolHost {
             return self.estop(&args).await;
         }
         if name == ESTOP_CLEAR_TOOL {
-            return self.estop_clear(&args).await;
+            return self.estop_clear(&args, None).await;
+        }
+        if self.arm_body().is_some() && matches!(name, arm::HOLD | arm::STATE) {
+            return self.arm_call(name, args, None).await;
         }
         let args_value = Value::Object(args.clone());
         let digest = args_digest(&args_value);
@@ -639,13 +715,7 @@ impl ToolHost {
                 );
             }
             let receipt = self.record(name, &digest, ReceiptOutcome::Ok);
-            let mut result =
-                CallToolResult::success(vec![ContentBlock::text(body.body_json().to_string())]);
-            result.meta = Some(MetaObject(JsonObject::from_iter([(
-                "receipt".into(),
-                json!(receipt.as_ref().map(receipt_json)),
-            )])));
-            return result;
+            return receipted_read(body.body_json(), receipt.as_ref());
         }
         let Some(spec) = self.tools.iter().find(|t| t.name == name) else {
             let verb = if valid_tool_name(name) {
@@ -670,10 +740,6 @@ impl ToolHost {
             );
         };
         let class = json!({ "safety_class": spec.safety_class.as_str() });
-        if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
-            let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
-            return refusal("invalid_args", &reason, receipt.as_ref(), class);
-        }
         if self.body().is_some() && spec.safety_class.is_mutating() {
             let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
             return refusal(
@@ -682,6 +748,10 @@ impl ToolHost {
                 receipt.as_ref(),
                 class,
             );
+        }
+        if let Err(reason) = crate::schema::validate(&spec.input_schema, &args) {
+            let receipt = self.record(name, &digest, ReceiptOutcome::Error("invalid_args".into()));
+            return refusal("invalid_args", &reason, receipt.as_ref(), class);
         }
         let remote_scope = if crate::caller::remote().is_some() {
             match self.journal.remote_scope() {
@@ -783,16 +853,38 @@ impl ToolHost {
         }
     }
 
-    async fn estop(&self, args: &JsonObject) -> CallToolResult {
+    fn begin_estop(&self) {
         // Count the engage, then close the latch, before anything that can
         // fail or wait.
-        self.engages.fetch_add(1, Ordering::SeqCst);
+        self.stops.engages.fetch_add(1, Ordering::SeqCst);
         self.latch.store(true, Ordering::SeqCst);
+    }
+
+    async fn estop(&self, args: &JsonObject) -> CallToolResult {
+        self.begin_estop();
+        self.estop_after_engage(args).await
+    }
+
+    async fn estop_after_engage(&self, args: &JsonObject) -> CallToolResult {
         let reason = reason_arg(args);
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_estop(reason).await;
+        }
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::Estop {
+                    reason: reason.clone(),
+                    stop_generation: Some(self.stops.engages.load(Ordering::SeqCst)),
+                },
+            )
+            .expect("an e-stop reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_TOOL, &clean)
+        };
         // `engage_latch` returns with the frame queued and `latch_io`
         // released; its failed writes are logged after that.
         let (intent, answer) = self
@@ -878,7 +970,7 @@ impl ToolHost {
             self.receipts
                 .try_record(&caller, ESTOP_CLEAR_TOOL, digest, outcome)
         };
-        if self.engages.load(Ordering::SeqCst) != seen {
+        if self.stops.engages.load(Ordering::SeqCst) != seen {
             let overtaken = record(ReceiptOutcome::Error(String::from("estop_overtaken")));
             return Opened::refused(overtaken, |receipt| {
                 refusal(
@@ -937,7 +1029,9 @@ impl ToolHost {
         self.journal.call(call_id, frame, ESTOP_TIMEOUT, true).await
     }
 
-    async fn estop_clear(&self, args: &JsonObject) -> CallToolResult {
+    /// `estop_clear`; a driver clear whose MCP request reports `cancel` before
+    /// it is published is never published.
+    async fn estop_clear(&self, args: &JsonObject, cancel: Option<Cancel>) -> CallToolResult {
         let digest = args_digest(&Value::Object(args.clone()));
         if self.estop_clear == EstopClear::Operator {
             let receipt = self.record(ESTOP_CLEAR_TOOL, &digest, ReceiptOutcome::Denied);
@@ -964,10 +1058,13 @@ impl ToolHost {
             return refusal("invalid_args", &reason, receipt.as_ref(), Value::Null);
         }
         let reason = reason_arg(args);
+        if self.rcp.is_v2() && self.journal.has_driver() {
+            return self.driver_clear(reason, digest, cancel).await;
+        }
         let clean = json!({ "reason": reason });
         // Read before waiting behind a call in flight: an estop engaged while
         // this clear waits is not cleared by it.
-        let seen = self.engages.load(Ordering::SeqCst);
+        let seen = self.stops.engages.load(Ordering::SeqCst);
         let _serial = self.call_lock.lock().await;
         // `open_latch` returns with `latch_io` released; a receipt it could
         // not write is logged after that.
@@ -991,7 +1088,18 @@ impl ToolHost {
         }
         tracing::warn!(reason = %reason, "e-stop cleared");
         let call_id = self.next_call_id();
-        let frame = Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean);
+        let frame = if self.rcp.is_v2() {
+            arm::command_frame(
+                call_id,
+                cerulion_rcp::Command::EstopClear {
+                    reason,
+                    stop_generation: seen,
+                },
+            )
+            .expect("a clear reason and generation can be serialized")
+        } else {
+            Journal::frame(call_id, ESTOP_CLEAR_TOOL, &clean)
+        };
         let answer = self.journal_clear(call_id, frame).await;
         let (result, graph_error) = match answer {
             Ok(result) => {
@@ -1126,14 +1234,165 @@ mod tests {
         handle
     }
 
+    /// An RCP 2 host over the arm Body fixture with a driver whose
+    /// observation stream is private to `tag`, its latch open, with its
+    /// transport and command topic.
+    fn arm_host(tag: &str, dir: &Path) -> (Arc<ToolHost>, Arc<TransportManager>, String) {
+        let tag = format!("rcpd_arm_unit_{tag}_{}", std::process::id());
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (from, to) in [
+            ("body-arm-card.yaml", "card.yaml"),
+            ("body-arm.urdf", "arm.urdf"),
+        ] {
+            std::fs::copy(fixtures.join(from), dir.join(to)).expect("fixture");
+        }
+        let body = crate::BodyView::load(dir, "card.yaml", "arm.urdf").expect("arm Body");
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/commands"),
+            results_topic: format!("/{tag}/outcomes"),
+        };
+        let commands = config.calls_topic.clone();
+        let observation = crate::manifest::StateResource {
+            name: crate::journal::DRIVER_OBSERVATION.into(),
+            topic: format!("/{tag}/observations"),
+        };
+        let latch = Arc::new(AtomicBool::new(false));
+        let receipts = dir.join("log.jsonl");
+        let lock = ReceiptLock::acquire(&receipts).expect("lock");
+        let journal =
+            Journal::spawn(mgr.clone(), config, vec![observation], latch.clone()).expect("journal");
+        let host = ToolHost::open(Vec::new(), journal, latch.clone(), &receipts, lock)
+            .expect("host")
+            .with_rcp(crate::Rcp::V2)
+            .with_body(Some(Arc::new(body)));
+        latch.store(false, Ordering::SeqCst);
+        (Arc::new(host), mgr, commands)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_arm_command_whose_request_is_already_cancelled_is_receipted_denied_unpublished() {
+        // docs/rcp.md, Arm driver tools: a `hold` or `estop_clear` whose MCP
+        // request is cancelled before it is published is never published and
+        // is receipted `denied`; `estop` always publishes. The request reads
+        // cancelled before the handler starts, and no watcher task runs first.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("cancelled", dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = tap(mgr, commands, stop.clone());
+        let cancelled = serde_json::json!({
+            "code": "cancelled",
+            "message": "the request was cancelled before its command was published",
+        });
+        let hold = host.call_mcp("hold".into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        host.latch.store(true, Ordering::SeqCst);
+        let clear = host.call_mcp(ESTOP_CLEAR_TOOL.into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        assert!(host.estopped(), "a cancelled clear leaves the latch closed");
+        let estop = host.call_mcp(ESTOP_TOOL.into(), None, || true).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&estop.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["estopped"], true);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(tap.join().expect("tap"), [ESTOP_TOOL]);
+        let stages: Vec<String> = cerud::receipt::read_all(&dir.path().join("log.jsonl"))
+            .expect("receipts")
+            .iter()
+            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+            .collect();
+        assert_eq!(
+            stages[..2],
+            ["hold:Denied", "estop_clear:Denied"],
+            "{stages:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_arm_command_cancelled_after_it_was_queued_is_receipted_denied_unpublished() {
+        // docs/rcp.md, Arm driver tools: a `hold` or `estop_clear` whose MCP
+        // request is cancelled before it is published is never published and
+        // is receipted `denied`. The request reads open when the host checks
+        // it and cancelled when the journal takes the command.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (host, mgr, commands) = arm_host("queued_cancel", dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let tap = tap(mgr.clone(), commands.clone(), stop.clone());
+        let open_once = || {
+            let reads = std::sync::atomic::AtomicU32::new(0);
+            move || reads.fetch_add(1, Ordering::SeqCst) >= 1
+        };
+        let cancelled = serde_json::json!({
+            "code": "cancelled",
+            "message": "the request was cancelled before its command was published",
+        });
+        let hold = host.call_mcp("hold".into(), None, open_once()).await;
+        let body: serde_json::Value =
+            serde_json::from_str(&hold.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        // A clear is queued only on a fresh, latched driver observation.
+        let observations = commands.replace("/commands", "/observations");
+        let mut publisher = mgr
+            .create_publisher_simple(
+                &observations,
+                cerulion_core::wire::MaxSliceLen::const_new(4096),
+            )
+            .expect("observation publisher");
+        let observation = r#"{"seq":1,"observed_at_ns":1,"motion":"stopped","operation":null,
+            "stop":{"latched":true,"generation":1},
+            "joints":{"shoulder":{"position":0.25,"velocity":0,"effort":0}}}"#;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !matches!(host.driver_observation(false), Ok(Some(_))) {
+                let mut proxy = publisher.loan_proxy::<RosString>().expect("loan");
+                proxy.set_data(observation).expect("set");
+                drop(proxy);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the journal saw the observation");
+        host.latch.store(true, Ordering::SeqCst);
+        let clear = host
+            .call_mcp(ESTOP_CLEAR_TOOL.into(), None, open_once())
+            .await;
+        let body: serde_json::Value =
+            serde_json::from_str(&clear.content[0].as_text().expect("text").text).expect("JSON");
+        assert_eq!(body["error"], cancelled);
+        assert!(host.estopped());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.store(true, Ordering::Relaxed);
+        assert!(tap.join().expect("tap").is_empty(), "nothing was published");
+        let stages: Vec<String> = cerud::receipt::read_all(&dir.path().join("log.jsonl"))
+            .expect("receipts")
+            .iter()
+            .map(|r| format!("{}:{:?}", r.verb, r.outcome))
+            .collect();
+        // The clear wrote its intent before it was queued.
+        assert_eq!(
+            stages,
+            ["hold:Denied", "estop_clear:Intent", "estop_clear:Denied"]
+        );
+    }
+
     #[test]
     fn a_clear_refuses_when_an_estop_was_called_after_it_was_requested() {
         let dir = tempfile::tempdir().expect("tempdir");
         let receipts = dir.path().join("log.jsonl");
         let (host, latch) = host("overtaken", &receipts);
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         // The estop's lock-free half lands while the clear waits.
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         std::fs::write(latch_path(&receipts), "stop\n").expect("latch file");
         let opened = host.open_latch("d", seen);
@@ -1160,8 +1419,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let receipts = dir.path().join("log.jsonl");
         let (host, latch) = host("overtaken_unwritten", &receipts);
-        let seen = host.engages.load(Ordering::SeqCst);
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         host.receipt_sink().fail_next_sync_for_test();
         let opened = host.open_latch("d", seen);
@@ -1188,12 +1447,12 @@ mod tests {
         let tap = tap(mgr, calls, stop.clone());
         // `estop` runs its lock-free close and its locked half, then pauses
         // before awaiting the graph.
-        host.engages.fetch_add(1, Ordering::SeqCst);
+        host.stops.engages.fetch_add(1, Ordering::SeqCst);
         latch.store(true, Ordering::SeqCst);
         let frame = Journal::frame(1, ESTOP_TOOL, &serde_json::json!({}));
         let estop_answer = host.engage_latch("stop", "d", 1, frame).answer;
         // A clear requested after that estop opens the latch and publishes.
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let (_, was) = host.open_latch("d", seen).result.expect("clear");
         assert!(was);
         let frame = Journal::frame(2, ESTOP_CLEAR_TOOL, &serde_json::json!({}));
@@ -1222,7 +1481,7 @@ mod tests {
         let (host, latch) = host("reclose", &receipts);
         // `estop` has done its lock-free close; a clear takes the lock first.
         latch.store(true, Ordering::SeqCst);
-        let seen = host.engages.load(Ordering::SeqCst);
+        let seen = host.stops.engages.load(Ordering::SeqCst);
         let (_, was) = host.open_latch("d", seen).result.expect("clear");
         assert!(was);
         assert!(!host.estopped());
@@ -1286,7 +1545,7 @@ mod tests {
         super::ensure_latch_file(&r).unwrap();
         let h = host("rcp2_keep", &r).0.with_rcp(crate::Rcp::V2);
         assert!(h.rcp() == crate::Rcp::V2 && h.estopped());
-        let seen = h.engages.load(Ordering::SeqCst);
+        let seen = h.stops.engages.load(Ordering::SeqCst);
         let (_, was) = h.open_latch("d", seen).result.expect("clear");
         assert!(was && !h.estopped() && latch_path(&r).exists());
     }

@@ -5297,4 +5297,31 @@ mod tests {
             Err("rcpd's estop answer does not say estopped: not\u{fffd}json".to_string())
         );
     }
+
+    #[test]
+    fn an_rcp2_driver_estop_answer_confirms_the_latch_whatever_the_driver_said() {
+        // docs/rcp.md, One e-stop for the ops and rcp planes: the `estop`
+        // reaches rcpd once rcpd answers that its latch closed. Under RCP 2
+        // with a driver, rcpd's result is the driver's typed outcome beside
+        // `estopped` and `graph_acknowledged`.
+        let answered = |body: &str| json!({ "content": [{ "type": "text", "text": body }] });
+        let acknowledged = r#"{"outcome":"completed","observation_seq":11,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},
+            "estopped":true,"graph_acknowledged":true,"operation_id":4294967297,
+            "receipt":{"seq":3,"hash":"5f3c"}}"#;
+        let silent = r#"{"outcome":"unknown","may_have_executed":true,
+            "reason":"no answer on /so101/rcp/outcome within 2000 ms",
+            "estopped":true,"graph_acknowledged":false,"operation_id":4294967298,
+            "receipt":{"seq":5,"hash":"9a01"}}"#;
+        for _ in 0..2 {
+            assert_eq!(estop_outcome(&answered(acknowledged)), Ok(true));
+            assert_eq!(estop_outcome(&answered(silent)), Ok(false));
+        }
+        // The typed outcome alone does not say the latch closed.
+        let typed_only = r#"{"outcome":"completed","observation_seq":11,
+            "stop":{"latched":true,"generation":1,"motion":"stopped"},"operation_id":1}"#;
+        assert!(estop_outcome(&answered(typed_only))
+            .unwrap_err()
+            .starts_with("rcpd's estop answer does not say estopped: "));
+    }
 }

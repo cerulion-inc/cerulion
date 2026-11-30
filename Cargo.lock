@@ -1695,6 +1695,7 @@ dependencies = [
  "cerud",
  "cerulion_bag",
  "cerulion_core",
+ "cerulion_rcp",
  "cerulion_rcpd",
  "clap",
  "http-body-util",

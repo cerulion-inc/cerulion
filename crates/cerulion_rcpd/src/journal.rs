@@ -21,19 +21,25 @@
 //! pending. A latch-gated call (every mutating tool) is published only while
 //! the shared e-stop latch is clear; the check runs immediately before the
 //! publish. A latch-gated call whose caller stopped waiting is never
-//! published.
+//! published. Under RCP 2 the driver's `hold`, `estop` and `estop_clear`
+//! also ride the urgent queue, so none waits behind a slow call. An arm
+//! command other than a stop is answered [`JournalError::Cancelled`] and not
+//! published once its caller is gone or its MCP request is cancelled, read
+//! when the journal takes it; a clear that a newer stop overtook is answered
+//! [`JournalError::Overtaken`] and not published.
 //!
 //! Because the calls topic is an input the graph consumes, a `--record` bag
 //! holds every published call, and `cerulion bag play --resim all --verify`
 //! re-injects them and recomputes the answers.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::message::ShmMessage;
+use cerulion_core::transport::egress_scope::RemoteTopicLease;
 use cerulion_core::wire::MaxSliceLen;
 use cerulion_core::{CerulionPublisher, CerulionSubscriber, TransportManager};
 use native_ros2_messages::std_msgs::String as RosString;
@@ -53,6 +59,8 @@ pub const MAX_CALL_JSON_BYTES: usize = MAX_CALL_BYTES as usize - 1024;
 
 /// How long the loop sleeps when nothing is queued or pending.
 const IDLE: Duration = Duration::from_millis(1);
+pub(crate) const DRIVER_OBSERVATION: &str = "\0driver.observation";
+pub(crate) const DRIVER_FRESHNESS: Duration = Duration::from_secs(1);
 
 /// Why a journaled call produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -77,6 +85,17 @@ pub enum JournalError {
     /// The e-stop latch closed before the call was published; it was not.
     #[error("the e-stop engaged before the call was published")]
     Estopped,
+    /// The observation expired before dispatch; the call was not published.
+    #[error("no driver observation received in the last second")]
+    SourceStale,
+    /// The MCP request was cancelled before dispatch; the call was not
+    /// published.
+    #[error("the request was cancelled before its command was published")]
+    Cancelled,
+    /// A newer stop engaged before the clear was dispatched; it was not
+    /// published.
+    #[error("a newer stop is pending")]
+    Overtaken,
     /// The journal thread is gone.
     #[error("the journal thread stopped")]
     Stopped,
@@ -91,6 +110,81 @@ struct CallRequest {
     bypass_latch: bool,
     remote_scope: Vec<cerulion_core::transport::egress_scope::RemoteTopicLease>,
     reply: oneshot::Sender<Result<Value, JournalError>>,
+    arm: Option<ArmAdmission>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ArmLane {
+    Hold,
+    Stop,
+    /// A clear of the stop `generation` an observation that `arrived` showed,
+    /// requested when `stops.engages` read `seen`.
+    Clear {
+        arrived: Instant,
+        stops: Arc<Stops>,
+        seen: u64,
+        generation: u64,
+    },
+}
+
+/// The daemon's stop counters, shared with the journal so a queued clear is
+/// checked against them again when the journal takes it.
+#[derive(Debug, Default)]
+pub(crate) struct Stops {
+    /// How many times `estop` has been called.
+    pub(crate) engages: AtomicU64,
+    /// How many driver `estop` frames have been queued.
+    pub(crate) driver_stops_queued: AtomicU64,
+    /// The newest stop generation sent to or acknowledged by the driver.
+    pub(crate) stop_generation: AtomicU64,
+}
+
+impl Stops {
+    /// Whether a stop overtook a clear of `generation` requested when
+    /// `engages` read `seen`: an `estop` called or queued since, or a newer
+    /// generation sent.
+    pub(crate) fn overtake(&self, seen: u64, generation: u64) -> bool {
+        self.engages.load(Ordering::SeqCst) != seen
+            || self.driver_stops_queued.load(Ordering::SeqCst) != seen
+            || generation < self.stop_generation.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether the MCP request behind an arm command was cancelled or dropped.
+/// The journal reads it when it takes the command from its queue, so no
+/// watcher task has to run first.
+#[derive(Clone)]
+pub(crate) struct Cancel(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Cancel {
+    pub(crate) fn new(cancelled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(cancelled))
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.0)()
+    }
+}
+
+struct ArmAdmission {
+    lane: ArmLane,
+    cancel: Option<Cancel>,
+    published: oneshot::Sender<()>,
+}
+
+pub(crate) struct ArmDispatch {
+    published: oneshot::Receiver<()>,
+    answer: oneshot::Receiver<Result<Value, JournalError>>,
+}
+
+impl ArmDispatch {
+    pub(crate) async fn published(&mut self) -> bool {
+        (&mut self.published).await.is_ok()
+    }
+
+    pub(crate) async fn answer(self) -> Result<Value, JournalError> {
+        self.answer.await.map_err(|_| JournalError::Stopped)?
+    }
 }
 
 /// The newest frame per state resource name.
@@ -100,6 +194,7 @@ type NewestState = Arc<Mutex<BTreeMap<String, Option<StateFrame>>>>;
 struct StateFrame {
     text: String,
     remotely_visible: bool,
+    arrived: Instant,
 }
 
 fn captured_state_visible(
@@ -119,6 +214,8 @@ pub struct Journal {
     normal: mpsc::Sender<CallRequest>,
     urgent: mpsc::Sender<CallRequest>,
     state: NewestState,
+    /// The topic of each state name, for a remote read's lease.
+    state_topics: Arc<BTreeMap<String, String>>,
     manager: Arc<TransportManager>,
     config: JournalConfig,
 }
@@ -148,6 +245,12 @@ impl Journal {
         let newest: NewestState = Arc::new(Mutex::new(
             state.iter().map(|s| (s.name.clone(), None)).collect(),
         ));
+        let state_topics = Arc::new(
+            state
+                .iter()
+                .map(|s| (s.name.clone(), s.topic.clone()))
+                .collect(),
+        );
         let thread_newest = Arc::clone(&newest);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let scope_manager = Arc::clone(&manager);
@@ -173,6 +276,7 @@ impl Journal {
                 normal,
                 urgent,
                 state: newest,
+                state_topics,
                 manager: scope_manager,
                 config: scope_config,
             }),
@@ -269,11 +373,48 @@ impl Journal {
             bypass_latch: true,
             remote_scope: Vec::new(),
             reply,
+            arm: None,
         });
         async move {
             queued.map_err(|_| JournalError::Stopped)?;
             answer.await.map_err(|_| JournalError::Stopped)?
         }
+    }
+
+    pub(crate) fn submit_arm(
+        &self,
+        call_id: u64,
+        frame: String,
+        timeout: Duration,
+        lane: ArmLane,
+        remote_scope: Vec<RemoteTopicLease>,
+        cancel: Option<Cancel>,
+    ) -> ArmDispatch {
+        let queue = &self.urgent;
+        let (reply, answer) = oneshot::channel();
+        let (sent, published) = oneshot::channel();
+        let bypass_latch = matches!(lane, ArmLane::Stop | ArmLane::Clear { .. });
+        let _ = queue.send(CallRequest {
+            call_id,
+            frame,
+            timeout,
+            bypass_latch,
+            remote_scope,
+            reply,
+            arm: Some(ArmAdmission {
+                lane,
+                cancel,
+                published: sent,
+            }),
+        });
+        ArmDispatch { published, answer }
+    }
+
+    pub(crate) fn has_driver(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(DRIVER_OBSERVATION)
     }
 
     async fn submit(
@@ -293,6 +434,7 @@ impl Journal {
                 bypass_latch,
                 remote_scope,
                 reply,
+                arm: None,
             })
             .map_err(|_| JournalError::Stopped)?;
         answer.await.map_err(|_| JournalError::Stopped)?
@@ -301,24 +443,46 @@ impl Journal {
     /// The newest frame seen on the state topic named `name`; `None` when the
     /// name is unknown or nothing has arrived yet.
     pub fn state(&self, name: &str) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .cloned()
+        self.state_sample(name, false)
+            .ok()
             .flatten()
-            .map(|frame| frame.text)
+            .map(|(text, _)| text)
     }
 
     /// Serve only state captured from an admitted live producer, even after it exits.
     pub fn remote_state(&self, name: &str) -> Result<Option<String>, String> {
+        self.state_sample(name, true)
+            .map(|sample| sample.map(|(text, _)| text))
+    }
+
+    /// The newest frame on the state topic `name` and when it arrived, for a
+    /// remote caller that holds no lease of its own: the frame's producer was
+    /// admitted when it was captured, and the topic admits remote access now
+    /// (its lease is held across the read).
+    pub(crate) fn remote_sample(&self, name: &str) -> Result<Option<(String, Instant)>, String> {
+        let _lease = match self.state_topics.get(name) {
+            Some(topic) => Some(
+                self.manager
+                    .acquire_remote_topic_lease(topic)
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        self.state_sample(name, true)
+    }
+
+    pub(crate) fn state_sample(
+        &self,
+        name: &str,
+        remote: bool,
+    ) -> Result<Option<(String, Instant)>, String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.get(name).and_then(Option::as_ref) {
-            Some(frame) if !frame.remotely_visible => {
+            Some(frame) if remote && !frame.remotely_visible => {
                 self.manager.record_remote_access_refusal();
                 Err("cached state belongs to an excluded or unavailable producer".into())
             }
-            frame => Ok(frame.map(|frame| frame.text.clone())),
+            frame => Ok(frame.map(|frame| (frame.text.clone(), frame.arrived))),
         }
     }
 }
@@ -369,6 +533,42 @@ fn gate(bypass_latch: bool, latch: &AtomicBool, reply_closed: impl FnOnce() -> b
         Gate::Drop
     } else {
         Gate::Publish
+    }
+}
+
+/// What happens at dispatch to an arm command that passed [`gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmGate {
+    /// Publish the frame.
+    Publish,
+    /// Answer [`JournalError::Cancelled`]; nothing is published.
+    Cancelled,
+    /// Answer [`JournalError::Overtaken`]; nothing is published.
+    Overtaken,
+    /// Answer [`JournalError::SourceStale`]; nothing is published.
+    Stale,
+}
+
+/// A stop always publishes. Any other arm command is refused once its caller
+/// is gone or its request is cancelled; a clear is refused when a newer stop
+/// overtook it, or when its observation arrived [`DRIVER_FRESHNESS`] or longer
+/// before `now`.
+fn arm_gate(lane: &ArmLane, caller_gone: bool, now: Instant) -> ArmGate {
+    match lane {
+        ArmLane::Stop => ArmGate::Publish,
+        _ if caller_gone => ArmGate::Cancelled,
+        ArmLane::Clear {
+            stops,
+            seen,
+            generation,
+            ..
+        } if stops.overtake(*seen, *generation) => ArmGate::Overtaken,
+        ArmLane::Clear { arrived, .. }
+            if now.saturating_duration_since(*arrived) >= DRIVER_FRESHNESS =>
+        {
+            ArmGate::Stale
+        }
+        _ => ArmGate::Publish,
     }
 }
 
@@ -532,6 +732,20 @@ impl Ports {
             }
             Gate::Drop => return,
         }
+        if let Some(arm) = &request.arm {
+            let caller_gone =
+                request.reply.is_closed() || arm.cancel.as_ref().is_some_and(Cancel::is_cancelled);
+            let refused = match arm_gate(&arm.lane, caller_gone, Instant::now()) {
+                ArmGate::Publish => None,
+                ArmGate::Cancelled => Some(JournalError::Cancelled),
+                ArmGate::Overtaken => Some(JournalError::Overtaken),
+                ArmGate::Stale => Some(JournalError::SourceStale),
+            };
+            if let Some(error) = refused {
+                let _ = request.reply.send(Err(error));
+                return;
+            }
+        }
         let topic = self.calls_topic.clone();
         let fail = |reason: String| JournalError::Publish { topic, reason };
         let published = match self.calls.loan_proxy::<RosString>() {
@@ -543,6 +757,9 @@ impl Ports {
         };
         match published {
             Ok(()) => {
+                if let Some(arm) = request.arm {
+                    let _ = arm.published.send(());
+                }
                 self.pending.insert(
                     request.call_id,
                     Pending {
@@ -607,6 +824,7 @@ impl Ports {
     fn refresh_state(&mut self) {
         for (name, topic, subscriber) in &self.state {
             if let Some(frame) = drain_stamped_strings(subscriber, topic).pop() {
+                let arrived = Instant::now();
                 // Private frames and queued frames from a retired publisher must
                 // never become public when the producer's exclusion disappears.
                 // The refresh loop never waits for a marker being torn down.
@@ -632,6 +850,7 @@ impl Ports {
                         Some(StateFrame {
                             text: frame.text,
                             remotely_visible,
+                            arrived,
                         }),
                     );
             }
@@ -643,7 +862,179 @@ impl Ports {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
-    use super::{decode_string, gate, Gate};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use cerulion_core::message::ShmMessage;
+    use cerulion_core::{TransportConfig, TransportManager};
+    use native_ros2_messages::std_msgs::String as RosString;
+
+    use super::{
+        arm_gate, decode_string, gate, ArmGate, ArmLane, Cancel, Gate, Journal, JournalError,
+        Stops, DRIVER_FRESHNESS,
+    };
+    use crate::manifest::JournalConfig;
+
+    /// A clear of generation 1 requested when no estop had been called.
+    fn clear(arrived: Instant, stops: &Arc<Stops>) -> ArmLane {
+        ArmLane::Clear {
+            arrived,
+            stops: stops.clone(),
+            seen: 0,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn an_arm_command_is_refused_without_its_caller_and_on_an_aged_observation() {
+        // docs/rcp.md, Arm driver tools: a clear needs an observation received
+        // less than one second ago, a command cancelled before it is published
+        // is never published, and a refusal publishes no command.
+        let now = Instant::now();
+        let young = now - (DRIVER_FRESHNESS - Duration::from_millis(1));
+        let aged = now - DRIVER_FRESHNESS;
+        let stops = Arc::new(Stops::default());
+        for (lane, caller_gone, expected) in [
+            (ArmLane::Stop, true, ArmGate::Publish),
+            (ArmLane::Stop, false, ArmGate::Publish),
+            (ArmLane::Hold, false, ArmGate::Publish),
+            (ArmLane::Hold, true, ArmGate::Cancelled),
+            (clear(now, &stops), false, ArmGate::Publish),
+            (clear(young, &stops), false, ArmGate::Publish),
+            (clear(aged, &stops), false, ArmGate::Stale),
+            (clear(aged, &stops), true, ArmGate::Cancelled),
+            (clear(now, &stops), true, ArmGate::Cancelled),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(arm_gate(&lane, caller_gone, now), expected, "{lane:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_is_overtaken_by_any_stop_newer_than_its_snapshot() {
+        // docs/rcp.md, Arm driver tools: "A newer stop wins", even one that
+        // engages while the clear waits to be published.
+        let now = Instant::now();
+        let aged = now - DRIVER_FRESHNESS;
+        for (engages, queued, generation, expected) in [
+            (0, 0, 0, ArmGate::Publish),
+            (0, 0, 1, ArmGate::Publish),
+            // An estop called since the snapshot, before its frame is queued.
+            (1, 0, 1, ArmGate::Overtaken),
+            // Its frame queued too.
+            (1, 1, 1, ArmGate::Overtaken),
+            // A frame queued with no engage counted against the snapshot.
+            (0, 1, 1, ArmGate::Overtaken),
+            // A newer generation sent.
+            (0, 0, 2, ArmGate::Overtaken),
+        ] {
+            let stops = Arc::new(Stops::default());
+            stops.engages.store(engages, Ordering::SeqCst);
+            stops.driver_stops_queued.store(queued, Ordering::SeqCst);
+            stops.stop_generation.store(generation, Ordering::SeqCst);
+            for _ in 0..2 {
+                assert_eq!(arm_gate(&clear(now, &stops), false, now), expected);
+            }
+            // An overtaken clear is refused whatever the observation's age.
+            if expected == ArmGate::Overtaken {
+                assert_eq!(arm_gate(&clear(aged, &stops), false, now), expected);
+            }
+        }
+    }
+
+    /// A journal on topics private to `tag`, with no graph answering, its
+    /// transport and its calls topic.
+    fn journal(tag: &str) -> (Journal, Arc<TransportManager>, String) {
+        let tag = format!("rcpd_journal_unit_{tag}_{}", std::process::id());
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let config = JournalConfig {
+            calls_topic: format!("/{tag}/calls"),
+            results_topic: format!("/{tag}/results"),
+        };
+        let calls = config.calls_topic.clone();
+        let latch = Arc::new(AtomicBool::new(false));
+        let journal = Journal::spawn(mgr.clone(), config, Vec::new(), latch).expect("journal");
+        (journal, mgr, calls)
+    }
+
+    /// The `tool` of each frame queued on `calls` after `settle`.
+    fn published(calls: &cerulion_core::CerulionSubscriber, settle: Duration) -> Vec<String> {
+        std::thread::sleep(settle);
+        let mut tools = Vec::new();
+        calls
+            .try_receive(|m| {
+                let reader = RosString::build_reader(m.payload());
+                let frame: serde_json::Value =
+                    serde_json::from_str(reader.data().unwrap()).unwrap();
+                tools.push(frame["tool"].as_str().unwrap().to_owned());
+            })
+            .unwrap();
+        tools
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_cancelled_before_dispatch_is_never_published_but_a_stop_is() {
+        // docs/rcp.md, Arm driver tools: a `hold` or `estop_clear` whose MCP
+        // request is cancelled before it is published is never published;
+        // `estop` always publishes. The request reads cancelled before the
+        // journal takes it, and no task runs in between.
+        let (journal, mgr, topic) = journal("cancelled");
+        let calls = mgr.create_subscriber(&topic).expect("tap");
+        let cancelled = || Some(Cancel::new(|| true));
+        let stops = Arc::new(Stops::default());
+        let frame = |tool: &str| format!(r#"{{"call_id":1,"tool":"{tool}","args":{{}}}}"#);
+        let timeout = Duration::from_millis(200);
+        for (tool, lane) in [
+            ("hold", ArmLane::Hold),
+            ("estop_clear", clear(Instant::now(), &stops)),
+        ] {
+            let mut dispatch =
+                journal.submit_arm(1, frame(tool), timeout, lane, Vec::new(), cancelled());
+            assert!(!dispatch.published().await, "{tool}");
+            assert_eq!(dispatch.answer().await, Err(JournalError::Cancelled));
+        }
+        let mut stop = journal.submit_arm(
+            2,
+            frame("estop"),
+            timeout,
+            ArmLane::Stop,
+            Vec::new(),
+            cancelled(),
+        );
+        assert!(stop.published().await);
+        assert!(matches!(
+            stop.answer().await,
+            Err(JournalError::Timeout { .. })
+        ));
+        assert_eq!(published(&calls, Duration::from_millis(50)), ["estop"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clear_overtaken_after_it_was_queued_is_never_published() {
+        // docs/rcp.md, Arm driver tools: a clear that a newer stop overtook
+        // before it was published returns `estop_overtaken` and publishes
+        // nothing. The estop lands after the clear read its snapshot.
+        let (journal, mgr, topic) = journal("overtaken");
+        let calls = mgr.create_subscriber(&topic).expect("tap");
+        let stops = Arc::new(Stops::default());
+        let lane = clear(Instant::now(), &stops);
+        stops.engages.fetch_add(1, Ordering::SeqCst);
+        let frame = String::from(r#"{"call_id":1,"tool":"estop_clear","args":{}}"#);
+        let mut dispatch =
+            journal.submit_arm(1, frame, Duration::from_millis(200), lane, Vec::new(), None);
+        assert!(!dispatch.published().await);
+        assert_eq!(dispatch.answer().await, Err(JournalError::Overtaken));
+        assert!(published(&calls, Duration::from_millis(50)).is_empty());
+    }
 
     #[test]
     fn cached_state_visibility_never_promotes_a_private_or_retired_origin() {

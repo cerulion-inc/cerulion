@@ -127,6 +127,17 @@ impl BodyView {
         }
     }
 
+    pub(crate) fn is_arm(&self) -> bool {
+        self.card.embodiment == "arm"
+    }
+
+    /// Confirm a hand-written Body fixture as a release-listed simulation.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn confirm_for_test(&mut self) {
+        self.plan = release::Plan::Simulation;
+    }
+
     /// The `rcp.body/1` document sent by both MCP reads.
     pub fn body_json(&self) -> Value {
         let missing: Vec<_> = self
