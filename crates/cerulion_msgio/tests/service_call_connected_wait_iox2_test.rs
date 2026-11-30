@@ -157,6 +157,12 @@ impl Server {
                 }
             })
         };
+        // Owned before the wait, so a panic in it still stops and joins the thread.
+        let server = Self {
+            requests,
+            stop,
+            thread: Some(thread),
+        };
         let began = Instant::now();
         while !ready.load(Ordering::SeqCst) && !low_priority {
             assert!(
@@ -165,22 +171,32 @@ impl Server {
             );
             std::thread::yield_now();
         }
-        Self {
-            requests,
-            stop,
-            thread: Some(thread),
-        }
+        server
     }
 
     /// Stop the server and return the requests it took.
     fn finish(mut self) -> Vec<String> {
-        self.stop.store(true, Ordering::SeqCst);
-        self.thread
-            .take()
-            .expect("thread")
-            .join()
-            .expect("server thread");
+        self.stop_and_join();
         self.requests.lock().unwrap().clone()
+    }
+
+    /// Stops the worker and waits for it, which frees the server's ports. Safe to
+    /// call twice: the second call finds no thread. A worker that panicked is
+    /// reported unless this thread is already unwinding.
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let joined = thread.join();
+            if !std::thread::panicking() {
+                joined.expect("server thread");
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop_and_join();
     }
 }
 
