@@ -536,10 +536,12 @@ async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
 
 #[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
-    // docs/rcp.md:864-883. A 0.1 m lever must rotate from 0.25 to about 1 radian.
+    // docs/rcp.md:878-889. An explicit approach lets the 0.1 m lever
+    // swing from 0.25 to about 1 radian without twisting.
     let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
-    let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},"speed":0.05});
+    let args = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
+        "approach":{"x":0.5403023059,"y":0.8414709848,"z":0.},"speed":0.05});
     let peer = rig.client.peer().clone();
     let task = tokio::spawn(async move { arm_vectors::call(&peer, "move_tip", args).await });
     let command = rig.driver.next().await;
@@ -559,8 +561,7 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
     let tip = &result["tip"];
     assert_eq!(tip["group"], "arm");
     assert!(tip["position_error_m"].as_f64().unwrap() <= 0.005);
-    assert!(tip["target"]["approach"].is_null());
-    assert!(tip["approach_error_deg"].is_null());
+    assert!(tip["approach_error_deg"].as_f64().unwrap() <= 5.);
     let turn = tip["approach_change_deg"].as_f64().unwrap();
     assert!(turn > 40.);
     assert!((turn - (radians - 0.25).to_degrees()).abs() < 1e-9);
@@ -569,14 +570,14 @@ async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_t
 }
 
 #[tokio::test]
-async fn move_tip_reports_twist_when_the_motion_requires_roll() {
-    // docs/rcp.md:871-883. A 0.1 m lever must rotate from 0.25 to near 1 radian
-    // about z to reach the target. A scaled input along z still means +z.
+async fn move_tip_reports_small_admitted_twist_and_refuses_a_larger_twist() {
+    // docs/rcp.md:878-891. A 0.1 m lever can turn from 0.25 to 0.39 rad
+    // about z within 10 degrees. Reaching 1 rad would need over 40 degrees.
     let card = rotary_tip_card().replace("approach: [1, 0, 0]", "approach: [0, 0, 1]");
     let mut rig = arm_vectors::Rig::start(&card, arm_vectors::URDF, true, false).await;
     rig.observe(0, false).await;
     let args = json!({
-        "position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
+        "position":{"x":0.09249090599,"y":0.03801884151,"z":0.},
         "approach":{"x":0,"y":0,"z":4},
         "speed":0.05,
     });
@@ -587,7 +588,7 @@ async fn move_tip_reports_twist_when_the_motion_requires_roll() {
     let radians = command["args"]["targets"]["shoulder"]["position"]
         .as_f64()
         .unwrap();
-    assert!((radians - 1.).abs() < 0.051);
+    assert!((radians - 0.39).abs() < 0.051);
     rig.driver.outcome(&command, "completed", None, false, 0);
     let (error, result) = task.await.unwrap();
     assert!(!error);
@@ -599,7 +600,19 @@ async fn move_tip_reports_twist_when_the_motion_requires_roll() {
     assert_eq!(tip["approach_change_deg"].as_f64(), Some(0.));
     let twist = tip["roll_change_deg"].as_f64().unwrap();
     assert!((twist - (radians - 0.25).to_degrees()).abs() < 1e-9);
-    assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+    assert!(twist <= 10.);
+    rig.observe(0, false).await;
+    let far = json!({"position":{"x":0.05403023059,"y":0.08414709848,"z":0.},
+        "approach":{"x":0,"y":0,"z":4},"speed":0.05});
+    let (error, reply) = arm_vectors::call(&rig.client, "move_tip", far).await;
+    assert!(error);
+    assert_eq!(reply["error"]["code"], "unreachable");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("move_joints"));
+    assert_eq!(rig.stages("move_tip"), ["intent", "ok", "denied"]);
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
 }
 
 #[tokio::test]
@@ -627,12 +640,13 @@ async fn invalid_or_unreachable_cartesian_goals_never_publish() {
     assert!(error);
     assert_eq!(result["error"]["code"], "unreachable");
     let best = &result["tip"];
-    assert!(best.get("nearest_reachable_position").is_none());
-    assert!((best["position_error_m"].as_f64().unwrap() - 1.).abs() < 0.0001);
+    assert_eq!(best.get("nearest_reachable_position"), Some(&Value::Null));
+    assert!((1.0..1.001).contains(&best["position_error_m"].as_f64().unwrap()));
     assert_eq!(best["planned"]["position"]["z"], 0.);
     assert!(best["approach_error_deg"].is_null());
-    assert!((best["approach_change_deg"].as_f64().unwrap() - 14.3239).abs() < 0.05);
+    assert!(best["approach_change_deg"].as_f64().unwrap() <= 5.);
     assert!(best["roll_change_deg"].as_f64().unwrap() < 1e-9);
+    rig.observe(0, false).await;
     let sideways =
         json!({"position":{"x":0.1,"y":0,"z":0},"speed":0.05,"approach":{"x":0,"y":0,"z":1}});
     let (error, result) = arm_vectors::call(&rig.client, "move_tip", sideways).await;
@@ -670,10 +684,11 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
     // tip is 10 cm ahead. Every shorter x on the rail is feasible at z=0.
     // On the diagonal rail x-z=0.10, both (0.10,0) and (0.11,0.01)
     // are 1 cm from (0.11,0); the unchanged height wins.
-    for (axis, x, z, wanted_x) in [
-        ("1 0 0", 1.62, 0.01, 1.60),
-        ("1 0 0", 0., -0.01, 0.),
-        ("1 0 1", 0.11, 0., 0.10),
+    for (axis, x, z, wanted_x, aim) in [
+        ("1 0 0", 1.62, 0.01, 1.60, false),
+        ("1 0 0", 1.62, 0.01, 1.60, true),
+        ("1 0 0", 0., -0.01, 0., true),
+        ("1 0 1", 0.11, 0., 0.10, true),
     ] {
         let rail = arm_vectors::URDF
             .replacen(
@@ -687,8 +702,10 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
                 1,
             );
         let mut rig = arm_vectors::Rig::start(&rotary_tip_card(), &rail, true, false).await;
-        let args =
-            json!({"position":{"x":x,"y":0,"z":z},"speed":0.05,"approach":{"x":3,"y":0,"z":0}});
+        let mut args = json!({"position":{"x":x,"y":0,"z":z},"speed":0.05});
+        if aim {
+            args["approach"] = json!({"x":3,"y":0,"z":0});
+        }
         let mut previous = None;
         for _ in 0..2 {
             rig.observe(0, false).await;
@@ -696,7 +713,11 @@ async fn unreachable_tip_suggests_the_nearest_position_without_moving() {
             assert!(error);
             assert_eq!(reply["error"]["code"], "unreachable");
             let tip = &reply["tip"];
-            assert_eq!(tip["target"]["approach"], json!({"x":1.0,"y":0.0,"z":0.0}));
+            let expected = aim.then(|| json!({"x":1.0,"y":0.0,"z":0.0}));
+            assert_eq!(tip["target"]["approach"], json!(expected));
+            let guidance = reply["error"]["message"].as_str().unwrap();
+            assert!(guidance.contains("tip.nearest_reachable_position"));
+            assert!(guidance.contains("move_joints"));
             let p = tip
                 .get("nearest_reachable_position")
                 .expect("a reachable retry");
@@ -727,7 +748,8 @@ async fn multiple_tips_require_selection_and_obey_body_admission_before_motion()
     let tools = rig.client.list_all_tools().await.unwrap();
     let tool = tools.iter().find(|t| t.name == "move_tip").unwrap();
     let description = tool.description.as_deref().unwrap();
-    assert!(description.contains("observed direction and roll"));
+    assert!(description.contains("5 degrees"));
+    assert!(description.contains("10 degrees"));
     assert!(description.contains("finite nonzero approach"));
     assert!(description.contains("tip.target.approach"));
     assert!(description.contains("tip.nearest_reachable_position"));

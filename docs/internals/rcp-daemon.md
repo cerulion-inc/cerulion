@@ -31,6 +31,10 @@ never consult simulation truth.
 
 ### SO-101 solver
 
+When the target direction matches the observed one, fit the whole observed
+orientation. For a requested turn, fit twist after aligning the directions.
+Rank either result by roll measured directly from the observed hand.
+
 With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`.
 
 - Lift and sideways vectors bound direction changes to 0.1 degree.
@@ -39,3 +43,6 @@ With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignor
 - For the straight-down plate, bound the suggested offset by a known gripper
   site 4 cm inward and 2 cm lower. The retry must meet ordinary position and
   approach tolerances.
+- For high carries, test omitted approach from a downward grasp and explicit
+  down from an inclined lift. A gripper site 8 cm inward and 8 cm lower bounds
+  retry distance; the retry must also meet the jaw roll limit.

@@ -46,6 +46,7 @@ pub(crate) struct TipGoal {
 pub(crate) const MAX_TIP_SPEED: f64 = 0.25;
 const POSITION_TOLERANCE: f64 = 0.005;
 const ANGLE_TOLERANCE: f64 = 5.;
+const MAX_ROLL_CHANGE_DEG: f64 = 10.;
 const ANGLE_WEIGHT: f64 = 0.1;
 const RELAXED_WEIGHT: f64 = ANGLE_WEIGHT / 4.;
 const SEARCH_EPSILON: f64 = 0.00002;
@@ -57,10 +58,6 @@ const TASK_ROWS: usize = 9;
 type Task = [f64; TASK_ROWS];
 
 impl TipGoal {
-    pub(crate) fn has_approach(&self) -> bool {
-        self.approach.is_some()
-    }
-
     pub(crate) fn valid(&self) -> bool {
         self.speed > 0.
             && self.speed <= MAX_TIP_SPEED
@@ -160,6 +157,8 @@ enum Rank {
         distance: f64,
     },
     Misses {
+        exceeds_roll: bool,
+        misses_approach: bool,
         closest: f64,
     },
 }
@@ -167,6 +166,17 @@ enum Rank {
 impl Rank {
     fn fits(&self) -> bool {
         matches!(self, Self::Fits { .. })
+    }
+
+    fn angular_misses(&self) -> [bool; 2] {
+        match *self {
+            Self::Fits { .. } => [false; 2],
+            Self::Misses {
+                exceeds_roll,
+                misses_approach,
+                ..
+            } => [exceeds_roll, misses_approach],
+        }
     }
 }
 
@@ -182,20 +192,51 @@ struct Search<'a> {
     start: &'a [f64],
     observed: Orientation,
     target: Pose,
-    require_approach: bool,
 }
 
 impl Search<'_> {
+    fn refine_crossings(
+        &self,
+        from: &[f64],
+        to: &[f64],
+        before: [bool; 2],
+        after: [bool; 2],
+        best: &mut Solution,
+    ) {
+        for bound in 0..2 {
+            let side = before[bound];
+            if side == after[bound] {
+                continue;
+            }
+            let mut q = from.to_vec();
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                for ((q, &start), &end) in q.iter_mut().zip(from).zip(to) {
+                    *q = start + mid * (end - start);
+                }
+                let rank = self.rank(forward(self.tip, self.chain, &q), &q);
+                if rank.angular_misses()[bound] == side {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+                if rank < best.rank {
+                    best.rank = rank;
+                    best.joints.clone_from(&q);
+                }
+            }
+        }
+    }
+
     fn rank(&self, pose: Pose, q: &[f64]) -> Rank {
         let distance = position_error(self.target.position, pose.position);
         let aim = angle_deg(self.target.orientation.approach, pose.orientation.approach);
-        if distance <= POSITION_TOLERANCE && (!self.require_approach || aim <= ANGLE_TOLERANCE) {
-            let roll = self.observed.roll_change_deg(pose.orientation);
-            let rotation = if self.require_approach {
-                roll
-            } else {
-                aim.hypot(roll)
-            };
+        // Measure twist from the observation directly to the candidate. Going
+        // via the requested approach can add a twist when the candidate misses it.
+        let roll = self.observed.roll_change_deg(pose.orientation);
+        if distance <= POSITION_TOLERANCE && aim <= ANGLE_TOLERANCE && roll <= MAX_ROLL_CHANGE_DEG {
+            let rotation = aim.hypot(roll);
             Rank::Fits {
                 rotation: if rotation <= HOLD_RESOLUTION_DEG {
                     0.
@@ -209,7 +250,9 @@ impl Search<'_> {
             }
         } else {
             Rank::Misses {
-                closest: if self.require_approach {
+                exceeds_roll: roll > MAX_ROLL_CHANGE_DEG,
+                misses_approach: aim > ANGLE_TOLERANCE,
+                closest: if aim > ANGLE_TOLERANCE {
                     distance.hypot(aim * ANGLE_SCORE_SCALE)
                 } else {
                     distance
@@ -224,18 +267,28 @@ impl Search<'_> {
         [approach_weight, roll_weight]: [f64; 2],
         best: &mut Solution,
     ) {
+        let turning = self.target.orientation.approach != self.observed.approach;
         let task = |pose: Pose| -> Task {
             let [x, y, z] = pose.position;
             let [ax, ay, az] = scale(pose.orientation.approach, approach_weight);
-            let axes_aligned = self.observed.toward(pose.orientation.approach);
-            let twist = add(pose.orientation.across, scale(axes_aligned.across, -1.));
-            let [rx, ry, rz] = scale(twist, roll_weight);
+            let across = if turning {
+                let aligned = self.observed.toward(pose.orientation.approach);
+                add(pose.orientation.across, scale(aligned.across, -1.))
+            } else {
+                // Keeping the full observed orientation also guides the fit
+                // along joint limits, where aim and twist alone can drift.
+                pose.orientation.across
+            };
+            let [rx, ry, rz] = scale(across, roll_weight);
             [x, y, z, ax, ay, az, rx, ry, rz]
         };
         let wanted = task(self.target);
+        let mut previous_joints = q.clone();
+        let mut previous_misses = None;
         for _ in 0..96 {
             let pose = forward(self.tip, self.chain, &q);
             let rank = self.rank(pose, &q);
+            let misses = rank.angular_misses();
             let optimal = matches!(
                 rank,
                 Rank::Fits {
@@ -247,6 +300,15 @@ impl Search<'_> {
             if rank < best.rank {
                 best.rank = rank;
                 best.joints.clone_from(&q);
+            }
+            // An iteration can jump from a positional miss to an angular
+            // miss. Rank samples near any crossed angular limit before giving up.
+            if !best.rank.fits() {
+                if let Some(before) = previous_misses {
+                    self.refine_crossings(&previous_joints, &q, before, misses, best);
+                }
+                previous_joints.clone_from(&q);
+                previous_misses = Some(misses);
             }
             let value = task(pose);
             let residual = std::array::from_fn(|k| wanted[k] - value[k]);
@@ -290,16 +352,11 @@ impl Search<'_> {
             rank: self.rank(forward(self.tip, self.chain, &q), &q),
             joints: q.clone(),
         };
-        // Soften orientation only if necessary so a roll preference cannot
-        // make a reachable position (and any required approach) unreachable.
+        // Vary the search weights to explore the angular tolerance. Only
+        // rank admits a pose, with the same bounds for every weight and seed.
         let w = ANGLE_WEIGHT;
         let r = RELAXED_WEIGHT;
-        let weights: &[[f64; 2]] = if self.require_approach {
-            &[[w, w], [w, r], [w, 0.]]
-        } else {
-            &[[w, w], [r, r], [w, 0.], [0., 0.]]
-        };
-        for &weights in weights {
+        for weights in [[w, w], [w, r], [r, r], [0., 0.]] {
             self.iterate(q.clone(), weights, &mut best);
             if best.rank.fits() {
                 break;
@@ -415,7 +472,6 @@ impl BodyView {
                 position: pos,
                 orientation: approach.map_or(observed, |a| observed.toward(a)),
             },
-            require_approach: approach.is_some(),
         }
         .solve();
         let planned = forward(local_tip, chain, &best.joints);
@@ -466,6 +522,53 @@ mod tests {
     }
 
     #[test]
+    fn near_a_reversal_admission_uses_the_twist_from_the_observed_hand() {
+        // docs/rcp.md:888-890,912-915. The half turn from +z to -z
+        // keeps x fixed. Pitching that target by 2 degrees keeps its twist
+        // from the target zero, yet its twist from the observed hand is 180.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let target = Pose {
+            position: [0.; 3],
+            orientation: observed.toward(scale(Z, -1.)),
+        };
+        let search = Search {
+            tip: target,
+            chain: &[],
+            axes: &[],
+            start: &[],
+            observed,
+            target,
+        };
+        let at = |orientation| {
+            search
+                .rank(
+                    Pose {
+                        orientation,
+                        ..target
+                    },
+                    &[],
+                )
+                .fits()
+        };
+        let pitched = target.orientation.map(|v| rotate(v, Y, 2_f64.to_radians()));
+        assert!(!at(pitched));
+        for (angle, fits) in [
+            (9.99_f64, true),
+            (10.01, false),
+            (-9.99, true),
+            (-10.01, false),
+        ] {
+            assert_eq!(
+                at(target.orientation.map(|v| rotate(v, Z, angle.to_radians()))),
+                fits
+            );
+        }
+    }
+
+    #[test]
     fn ranking_and_reporting_measure_the_same_roll_near_a_reversal() {
         // docs/rcp.md, Cartesian tip motion: compare direct observed-to-plan
         // twist. Turning +Z about +Y by 179 degrees also carries +X along
@@ -494,7 +597,6 @@ mod tests {
             start: &[],
             observed,
             target: placement(through_request),
-            require_approach: true,
         };
         for _ in 0..2 {
             let kept = search.rank(placement(direct), &[]);
@@ -505,8 +607,8 @@ mod tests {
                 }),
                 &[],
             );
-            assert!(matches!(kept, Rank::Fits { rotation: 0., .. }));
-            assert!(flipped.fits() && kept < flipped);
+            assert!(kept.fits());
+            assert!(!flipped.fits());
             assert!(observed.roll_change_deg(direct) < 1e-9);
         }
     }

@@ -510,12 +510,39 @@ fn so101_tip_matches_the_gripperframe_site() {
 }
 
 #[test]
+fn a_step_across_the_roll_limit_can_fit_inside_both_tolerances() {
+    let card = CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
+        + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [0, 0, 1]}}\n";
+    let body = load(&card, URDF.as_bytes()).unwrap();
+    let observed = obs(&["shoulder"], &[0.25]);
+    // A 0.1 m lever at 0.42 rad is 4.00 mm from this point and changes roll
+    // by 9.74 degrees. Both weighted attempts can step past this narrow band.
+    let (x, y) = (0.08960525, 0.04439481);
+    let goal = serde_json::from_value(json!({
+        "position":{"x":x,"y":y,"z":0.0}, "approach":{"x":0,"y":0,"z":1}, "speed":0.05
+    }))
+    .unwrap();
+    let (targets, report) = body
+        .solve_tip("arm", &goal, &observed)
+        .ok()
+        .expect("a feasible joint target");
+    assert_eq!(targets.len(), 1);
+    let target = &targets["shoulder"];
+    let angle = target.position;
+    assert!((-1.25..=1.5).contains(&angle));
+    assert!(target.speed > 0.0 && target.speed <= 2.0);
+    assert!((0.1 * angle.cos() - x).hypot(0.1 * angle.sin() - y) <= 0.005);
+    assert!((angle - 0.25).abs().to_degrees() <= 10.0);
+    assert_eq!(report["approach_error_deg"].as_f64(), Some(0.0));
+}
+
+#[test]
 fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
-    // docs/rcp.md:864-883. A unit lever yawed by 0.5 and pitched by 0.4 rad.
+    // docs/rcp.md:878-891. A unit lever yawed by 0.5 and pitched by 0.4 rad.
     // A 5 mm position tolerance permits about 0.006 rad on either joint.
     use super::kinematics::inverse::TipGoal;
     let body = load(&format!("{CARD}{HAND}"), URDF.as_bytes()).unwrap();
-    let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
+    let observation = obs(&["shoulder", "elbow"], &[0.4, 0.]);
     let target = json!({"position":{"x":0.808307066774,"y":0.441580163137,"z":-0.389418342309},
         "approach":{"x":-0.341746746490,"y":-0.186697098504,"z":-0.921060994003},"speed":0.25});
     let goal: TipGoal = serde_json::from_value(target).unwrap();
@@ -523,14 +550,14 @@ fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     let (q, report) = solve();
     assert!((q["shoulder"].position - 0.5).abs() < 0.006, "{report}");
     assert!((q["elbow"].position - 0.4).abs() < 0.006, "{report}");
-    let t = q["shoulder"].position / q["shoulder"].speed;
+    let t = (q["shoulder"].position - 0.4) / q["shoulder"].speed;
     assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
     assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
-    assert!(t >= 0.5 / 0.25);
+    assert!(t >= 0.49 / 0.25);
     assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
     assert!(report["approach_error_deg"].as_f64().unwrap() < 0.35);
     assert!((report["approach_change_deg"].as_f64().unwrap() - 22.9183).abs() < 0.35);
-    assert!((report["roll_change_deg"].as_f64().unwrap() - 28.6479).abs() < 0.35);
+    assert!((report["roll_change_deg"].as_f64().unwrap() - 5.7296).abs() < 0.35);
     assert_eq!((q, report), solve());
 }
 
@@ -592,11 +619,57 @@ fn explicit_approach_turns_the_hand_without_twisting_its_roll() {
 }
 
 #[test]
+fn a_tip_offset_cannot_buy_reach_by_turning_the_hand() {
+    // docs/rcp.md:878-893. A 2 cm offset rotated 90 degrees about x
+    // ends at y=-0.02, z=0. At 10 degrees it travels less than 4 mm.
+    let body = offset_roll_body("arm: [roll]\n  other: [slide, turn]");
+    let observation = obs(&["slide", "turn", "roll"], &[0., 0., 0.]);
+    for aim in [None, Some(json!({"x":1,"y":0,"z":0}))] {
+        let mut args = json!({"position":{"x":0.12,"y":-0.02,"z":0.},"speed":0.05});
+        if let Some(aim) = aim {
+            args["approach"] = aim;
+        }
+        let goal = serde_json::from_value(args).unwrap();
+        assert!(matches!(
+            body.solve_tip("arm", &goal, &observation),
+            Err(kinematics::inverse::PlanError::Unreachable(_))
+        ));
+    }
+}
+
+#[test]
+fn tip_planning_refuses_missing_observations_limits_and_unrepresentable_distances() {
+    // docs/rcp.md:804-812,909-910. A missing link observation or speed
+    // cannot yield a joint plan. The diagonal of two maximum f64 coordinates
+    // is longer than a representable distance even though each is finite.
+    let card = format!("{CARD}{HAND}");
+    let body = load(&card, URDF.as_bytes()).unwrap();
+    let incomplete = load(
+        &card,
+        URDF.replace("velocity=\"2\"", "velocity=\"0\"").as_bytes(),
+    )
+    .unwrap();
+    let full = obs(&["shoulder", "elbow"], &[0., 0.]);
+    let partial = obs(&["elbow"], &[0.]);
+    for (body, start, value, code) in [
+        (&body, &partial, 0., "source_stale"),
+        (&incomplete, &full, 0., "limits_missing"),
+        (&body, &full, f64::MAX, "out_of_limits"),
+    ] {
+        let goal =
+            serde_json::from_value(json!({"position":{"x":value,"y":value,"z":0.},"speed":0.05}))
+                .unwrap();
+        assert!(
+            matches!(body.solve_tip("arm", &goal, start), Err(kinematics::inverse::PlanError::Refuse(c, _)) if c == code)
+        );
+    }
+}
+
+#[test]
 fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
-    // docs/rcp.md:871-876. For two unit links in the xy plane, [0, 0.8]
-    // and [0.8, -0.8] both reach [1 + cos(0.8), sin(0.8), 0].
-    // From [-0.1, 0.3] the far branch twists only 0.2 rad, versus about
-    // 0.6 rad on the observed branch. The far branch still must not win.
+    // docs/rcp.md:887-891. For two unit links, [0, 0.32] and [0.32, -0.32]
+    // both reach [1 + cos(0.32), sin(0.32), 0]. From [-0.1, 0.25] both
+    // fit the roll bound: 0.17 rad on the local branch and 0.15 on the other.
     let urdf = URDF
         .replace("0 1 0", "0 0 1")
         .replace("lower=\"0\" upper=\"2.5\"", "lower=\"-2.5\" upper=\"2.5\"")
@@ -607,9 +680,9 @@ fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
     let card = format!("{CARD}{HAND}").replace("[0, 0, -2]", "[0, 0, 1]");
     let body = load(&card, urdf.as_bytes()).unwrap();
     let names = ["shoulder", "elbow"];
-    let observation = obs(&names, &[-0.1, 0.3]);
-    let [x, y, z] = [1.696706709347, 0.717356090900, 0.];
-    let alternative = body.observed_tips(&obs(&names, &[0.8, -0.8])).unwrap();
+    let observation = obs(&names, &[-0.1, 0.25]);
+    let [x, y, z] = [1.949235418082, 0.314566560616, 0.];
+    let alternative = body.observed_tips(&obs(&names, &[0.32, -0.32])).unwrap();
     for (axis, want) in [("x", x), ("y", y), ("z", z)] {
         assert!((alternative["arm"]["position"][axis].as_f64().unwrap() - want).abs() < 1e-10);
     }
@@ -618,9 +691,9 @@ fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
     let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
     let (targets, report) = solve();
     assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
-    assert!(targets["shoulder"].position.abs() < 0.015);
-    assert!((targets["elbow"].position - 0.8).abs() < 0.015);
-    assert!(report["roll_change_deg"].as_f64().unwrap() > 30.);
+    assert!(targets["shoulder"].position.abs() < 0.04);
+    assert!((targets["elbow"].position - 0.32).abs() < 0.07);
+    assert!(report["roll_change_deg"].as_f64().unwrap() <= 10.);
     assert_eq!(
         serde_json::to_vec(&(targets, report)).unwrap(),
         serde_json::to_vec(&solve()).unwrap()
@@ -750,7 +823,7 @@ fn so101_lift_and_sideways_move_keep_the_observed_downward_approach() {
 #[test]
 #[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
 fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
-    // docs/rcp.md:864-883. The target is an independently measured MuJoCo site.
+    // docs/rcp.md:887-891. The target is an independently measured MuJoCo site.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
     let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
         .unwrap()
@@ -771,6 +844,7 @@ fn so101_can_plan_a_downward_place_from_an_observed_carry_pose() {
     body.judge(&targets).unwrap();
     assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
     assert!(report["approach_error_deg"].as_f64().unwrap() <= 5.);
+    assert!(report["roll_change_deg"].as_f64().unwrap() <= 10.);
     assert_eq!(targets.len(), 5);
 }
 
@@ -819,6 +893,80 @@ fn so101_suggests_a_reachable_plate_position_without_tilting_the_hand() {
     body.judge(&targets).unwrap();
     assert!(plan["position_error_m"].as_f64().unwrap() <= 0.005);
     assert!(plan["approach_error_deg"].as_f64().unwrap() <= 5.);
+    assert!(plan["roll_change_deg"].as_f64().unwrap() <= 10.);
+}
+
+#[test]
+#[ignore = "requires the pinned SO-101 files from tools/fetch_assets.py"]
+fn so101_high_plate_carry_refuses_and_suggests_a_steady_retry() {
+    // docs/rcp.md:878-907. The MJCF gripperframe starts at [0.2200, 0.0,
+    // 0.0300] facing down, or at [0.2002, -0.0018, 0.1496] facing
+    // [0.4482, -0.0381, -0.8931]. A point 8 cm inward and 8 cm lower fits
+    // at [1.05930, 0.41158, -0.52717, 1.65806, 2.57869] from the grasp,
+    // or [1.05694, 0.41634, -0.53455, 1.65806, 2.63255] from the lift.
+    // The two MJCF sites miss that grid point by 4.52 and 4.94 mm.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_so101");
+    let body = crate::manifest::RcpManifest::load_full_for(&path.join("rcp.yaml"), crate::Rcp::V2)
+        .unwrap()
+        .body
+        .unwrap();
+    let names = [
+        "shoulder_pan",
+        "shoulder_lift",
+        "elbow_flex",
+        "wrist_flex",
+        "wrist_roll",
+    ];
+    for (joints, aim) in [
+        ([0.0652, -0.0596, 0.4099, 1.2205, 1.5844], None),
+        (
+            [0.08479, -0.733, 0.20118, 1.63603, 1.66019],
+            Some(json!({"x":0,"y":0,"z":-1})),
+        ),
+    ] {
+        let start = obs(&names, &joints);
+        let at = |position: Value| {
+            let mut args = json!({"position":position,"speed":0.08});
+            if let Some(a) = &aim {
+                args["approach"] = a.clone();
+            }
+            serde_json::from_value(args).unwrap()
+        };
+        let target = json!({"x":0.205,"y":-0.255,"z":0.15});
+        let Err(kinematics::inverse::PlanError::Unreachable(report)) =
+            body.solve_tip("arm", &at(target.clone()), &start)
+        else {
+            panic!("high carry must be refused");
+        };
+        let retry = body
+            .nearest_reachable_position("arm", at(target), &start, || false)
+            .unwrap_or_else(|| panic!("no suggestion for {report}"));
+        let [x, y, z] = ["x", "y", "z"].map(|k| retry[k].as_f64().unwrap());
+        let distance = (x - 0.205).hypot(y + 0.255).hypot(z - 0.15);
+        assert!(
+            distance > 0. && distance <= 0.08_f64.hypot(0.08) + 1e-12,
+            "{retry}"
+        );
+        let solve = || {
+            body.solve_tip("arm", &at(retry.clone()), &start)
+                .ok()
+                .unwrap()
+        };
+        let (targets, pose) = solve();
+        body.judge(&targets).unwrap();
+        assert!(pose["position_error_m"].as_f64().unwrap() <= 0.005);
+        assert!(pose["roll_change_deg"].as_f64().unwrap() <= 10.);
+        if aim.is_some() {
+            assert!(pose["approach_error_deg"].as_f64().unwrap() <= 5.);
+        } else {
+            assert!(pose["approach_error_deg"].is_null());
+            assert!(pose["approach_change_deg"].as_f64().unwrap() <= 5.);
+        }
+        assert_eq!(
+            serde_json::to_vec(&(targets, pose)).unwrap(),
+            serde_json::to_vec(&solve()).unwrap()
+        );
+    }
 }
 
 #[test]

@@ -30,15 +30,15 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
         tools.push((MOVE_TIP,concat!(
-            "Move the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
-            "Omit approach to keep the hand's observed direction and roll as closely as possible. ",
-            "To change direction, give any finite nonzero approach {x,y,z} in that frame. The planner normalizes it, reports it in tip.target.approach and tries to keep the roll. ",
+            "Translate the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
+            "Omit approach to keep the observed direction. To aim the hand, give any finite nonzero approach {x,y,z}; tip.target.approach reports its unit direction. ",
+            "The planned direction must be within 5 degrees of the observed or requested direction. Jaw roll may change by at most 10 degrees from the observation. ",
             "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
             "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
             "The hand follows a joint-space path that can curve. Use clear waypoints above objects. ",
             "The result gives the planned pose, errors and changes in degrees (approach_change_deg and roll_change_deg). ",
-            "Read state for the measured pose. An unreachable goal sends no motion. With an explicit approach, ",
-            "use tip.nearest_reachable_position as the next position with the same approach if the waypoint is clear and suitable. ",
+            "Read state for the measured pose. An unreachable goal sends no motion. ",
+            "Use tip.nearest_reachable_position as the next position if it is clear and suitable; keep the same approach or leave it omitted. ",
             "If it is null, read the refusal for the next step. The diagnostic planned pose may miss the requested direction.",
         ).into(),
         json!({"type":"object","additionalProperties":false,"required":required,"properties":{"position":vector,"approach":vector,"tip":tip,"speed":{"type":"number","exclusiveMinimum":0,"maximum":MAX_TIP_SPEED}}}),SafetyClass::Reversible));
@@ -227,32 +227,54 @@ async fn unreachable_reply(
     if let Err(reply) = call.check_cancel(cancel) {
         return reply;
     }
-    let message = if !goal.has_approach() {
-        "No motion sent. Choose a closer point, then retry."
-    } else {
-        let body = Arc::clone(body);
-        let observation = obs.clone();
-        let cancelled = cancel.cloned();
-        // Keep the bounded search off the executor that handles stop and hold.
-        let search = tokio::task::spawn_blocking(move || {
-            body.nearest_reachable_position(&group, goal, &observation, || {
-                cancelled.as_ref().is_some_and(Cancel::is_cancelled)
-            })
+    let body = Arc::clone(body);
+    let observation = obs.clone();
+    let cancelled = cancel.cloned();
+    // Keep the bounded search off the executor that handles stop and hold.
+    let search = tokio::task::spawn_blocking(move || {
+        body.nearest_reachable_position(&group, goal, &observation, || {
+            cancelled.as_ref().is_some_and(Cancel::is_cancelled)
         })
-        .await;
-        if let Err(reply) = call.check_cancel(cancel) {
-            return reply;
+    })
+    .await;
+    if let Err(reply) = call.check_cancel(cancel) {
+        return reply;
+    }
+    let (position, guidance) = retry_advice(search);
+    report["nearest_reachable_position"] = position;
+    call.deny_with(
+        "unreachable",
+        &format!(
+            "No motion sent. {guidance} To turn the jaws, use move_joints on the arm's roll joint, if it has one."
+        ),
+        json!({"tip":report}),
+    )
+}
+
+fn retry_advice(search: Result<Option<Value>, tokio::task::JoinError>) -> (Value, &'static str) {
+    match search {
+        Ok(Some(p)) => (p, "If the waypoint is clear and suitable, retry move_tip with tip.nearest_reachable_position as position. Keep the same approach or leave it omitted."),
+        Ok(None) => (Value::Null, "The search found no nearby position within the direction and jaw roll limits. Choose another clear waypoint."),
+        Err(error) => {
+            tracing::error!(%error, "Nearby tip position search stopped");
+            (Value::Null, "The nearby position search stopped before it finished. Read state and retry.")
         }
-        let (position, guidance) = match search {
-            Ok(Some(p)) => (p, "No motion sent. If the waypoint is clear and suitable, retry move_tip with tip.nearest_reachable_position as position and the same approach."),
-            Ok(None) => (Value::Null, "No motion sent. The search found no nearby position for that approach. Choose another clear waypoint."),
-            Err(error) => {
-                tracing::error!(%error, "Nearby tip position search stopped");
-                (Value::Null, "No motion sent. The nearby position search stopped before it finished. Read state and retry.")
-            }
-        };
-        report["nearest_reachable_position"] = position;
-        guidance
-    };
-    call.deny_with("unreachable", message, json!({"tip":report}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_search_reports_no_position_and_asks_for_a_fresh_state() {
+        // docs/rcp.md:901-907. An interrupted search cannot establish that
+        // no point on the grid would fit.
+        let search = tokio::spawn(std::future::pending());
+        search.abort();
+        let (position, advice) = retry_advice(search.await);
+        assert!(position.is_null());
+        assert!(advice.contains("stopped before it finished"));
+        assert!(advice.contains("Read state and retry"));
+    }
 }
