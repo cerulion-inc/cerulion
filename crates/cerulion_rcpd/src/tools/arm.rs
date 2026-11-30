@@ -477,6 +477,7 @@ impl ToolHost {
         } = request.resolve(body, call, &observation).await?;
         let timeout = move_deadline(&targets, &observation)
             .map_err(|(code, message)| call.deny(code, message))?;
+        let addressed = grip::addressed_grippers(body, &targets);
         let scope = call.scope()?;
         let id = self.next_call_id();
         let frame = command_frame(
@@ -525,12 +526,12 @@ impl ToolHost {
         };
         let published = dispatch.published().await;
         let mut released = JsonObject::new();
-        if let Some(name) = gripper.as_deref().filter(|_| published) {
-            if call.name == RELEASE {
+        if published {
+            if let Some(name) = gripper.as_deref().filter(|_| call.name == RELEASE) {
                 released = call.grip_at(Some(&observation), Some(name));
             }
-            // The driver may now be opening or closing. A refused dispatch leaves the old grasp alone.
-            call.grips.forget(name);
+            // Any published target can move a jaw, including a direct joint command.
+            call.grips.forget_addressed(&addressed);
         }
         if let Some(entry) = self.moves().get_mut(&id).filter(|_| published) {
             entry.stage = Stage::Dispatched;

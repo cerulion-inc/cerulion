@@ -964,7 +964,8 @@ A new grasp replaces the old one only with a confirmed hold. A refused command
 that never reaches the driver leaves the grasp alone. An e-stop forgets all
 grasps, including after clearing it. The daemon keeps baselines only in memory
 for the MCP session and caller that grasped; ending the session forgets them.
-A different session opening or grasping the same gripper also ends the old grasp.
+A published target for a jaw joint ends that grasp, even when another
+session sends it through `move_joints`. Other jaws keep their baselines.
 Motion replies wait up to one second for the observation named in the outcome.
 If a fresh joint reading is missing, `position`, `change_fraction`, `holding` and
 `slipping` are null. Read `state` again before moving. Private observations
