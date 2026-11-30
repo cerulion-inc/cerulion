@@ -14,7 +14,8 @@ use cerulion_core::{
 };
 use cerulion_rcp::CommandFrame;
 use cerulion_rcpd::{
-    journal::Journal, manifest::RcpManifest, observer::GraphSource, server::RcpServer,
+    camera::CameraHost, journal::Journal, manifest::RcpManifest, observer::GraphSource,
+    server::RcpServer,
 };
 use cerulion_rcpd::{
     tools::{ensure_latch_file, latch_path, ReceiptLock, ReceiptSink, ToolHost},
@@ -129,21 +130,61 @@ pub(crate) struct Rig {
     pub(crate) sink: ReceiptSink,
     pub(crate) host: Arc<ToolHost>,
     pub(crate) manager: Arc<TransportManager>,
+    pub(crate) cameras: CameraHost,
+    /// The `front` camera's publisher, when the rig maps cameras.
+    pub(crate) front: Option<CerulionPublisher>,
     /// The MCP session as `cerulion-rcpd` serves stdio; it ends when the
     /// client closes.
     pub(crate) session: tokio::task::JoinHandle<Result<(), cerulion_rcpd::RcpdError>>,
+    /// The `spare` camera's publisher and the subscribers that hold every
+    /// one of its slots, when the rig starts with that topic full.
+    _full_spare: Option<(CerulionPublisher, Vec<CerulionSubscriber>)>,
     _dir: tempfile::TempDir,
 }
 
 impl Rig {
     pub(crate) async fn start(card: &str, urdf: &str, confirmed: bool, latched: bool) -> Self {
+        Self::start_with_cameras(card, urdf, confirmed, latched, false).await
+    }
+
+    /// [`Self::start`], mapping `front` (in the card) and `spare` (not in it)
+    /// to camera topics when `with_cameras` is set.
+    pub(crate) async fn start_with_cameras(
+        card: &str,
+        urdf: &str,
+        confirmed: bool,
+        latched: bool,
+        with_cameras: bool,
+    ) -> Self {
+        Self::start_rig(card, urdf, confirmed, latched, with_cameras, false).await
+    }
+
+    /// [`Self::start_with_cameras`] with cameras, whose `spare` topic has no
+    /// free subscriber slot when the daemon starts.
+    pub(crate) async fn start_with_full_spare(card: &str, urdf: &str) -> Self {
+        Self::start_rig(card, urdf, false, false, true, true).await
+    }
+
+    async fn start_rig(
+        card: &str,
+        urdf: &str,
+        confirmed: bool,
+        latched: bool,
+        with_cameras: bool,
+        full_spare: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("body")).unwrap();
         std::fs::write(dir.path().join("body/robot-card.yaml"), card).unwrap();
         std::fs::write(dir.path().join("body/robot.urdf"), urdf).unwrap();
         let tag = unique("arm_vectors");
         let manifest = dir.path().join("rcp.yaml");
-        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n")).unwrap();
+        let cameras = if with_cameras {
+            format!("  cameras: {{front: /{tag}/front, spare: /{tag}/spare}}\n")
+        } else {
+            String::new()
+        };
+        std::fs::write(&manifest, format!("robot: arm\ndriver:\n  command_topic: /{tag}/commands\n  outcome_topic: /{tag}/outcomes\n  observation_topic: /{tag}/observations\n{cameras}")).unwrap();
         let mut loaded = RcpManifest::load_full_for(&manifest, Rcp::V2).unwrap();
         if confirmed {
             Arc::get_mut(loaded.body.as_mut().unwrap())
@@ -162,7 +203,7 @@ impl Rig {
             latch.clone(),
         )
         .unwrap();
-        let publisher = |topic| {
+        let publisher = |topic: &str| {
             mgr.create_publisher_simple(topic, MaxSliceLen::const_new(4096))
                 .unwrap()
         };
@@ -174,10 +215,27 @@ impl Rig {
             seen: VecDeque::new(),
             seq: 11,
         };
+        let front = with_cameras.then(|| publisher(&format!("/{tag}/front")));
+        let full_spare = full_spare.then(|| {
+            let topic = format!("/{tag}/spare");
+            let spare = publisher(&topic);
+            let held: Vec<_> = (0..1024)
+                .map_while(|_| mgr.create_subscriber(&topic).ok())
+                .collect();
+            assert!(
+                mgr.create_subscriber(&topic).is_err(),
+                "every slot is taken"
+            );
+            (spare, held)
+        });
+        let cameras =
+            CameraHost::spawn(mgr.clone(), loaded.driver.as_ref().unwrap().cameras.clone())
+                .unwrap();
         let host = ToolHost::open(loaded.tools, journal, latch.clone(), &receipts, lock)
             .unwrap()
             .with_rcp(Rcp::V2)
-            .with_body(loaded.body);
+            .with_body(loaded.body)
+            .with_camera_feed(cameras.feed());
         let sink = host.receipt_sink();
         let host = Arc::new(host);
         latch.store(latched, Ordering::SeqCst);
@@ -194,7 +252,10 @@ impl Rig {
             sink,
             host,
             manager: mgr,
+            cameras,
+            front,
             session,
+            _full_spare: full_spare,
             _dir: dir,
         }
     }
@@ -346,6 +407,7 @@ fn the_driver_section_refuses_every_invalid_form() {
         (read_tool("state"), builtin("state")),
         (read_tool("move_joints"), builtin("move_joints")),
         (read_tool("hold"), builtin("hold")),
+        (read_tool("look"), builtin("look")),
     ] {
         rows.push((manifest, CARD, Rcp::V2, expected));
     }
@@ -475,7 +537,8 @@ fn host_for(dir: &Path, card: &str, manifest: &str, rcp: Rcp) -> ToolHost {
 #[tokio::test]
 async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
     // docs/rcp.md, Arm driver tools: "An arm Body adds `state {}`,
-    // `move_joints {targets}` and `hold {}`."
+    // `move_joints {targets}` and `hold {}`." Camera images: "An arm Body
+    // under RCP 2 adds `look {camera}`."
     let rig = Rig::start(CARD, URDF, false, false).await;
     let tools = rig.client.list_all_tools().await.unwrap();
     let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
@@ -487,7 +550,8 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             "describe_robot",
             "state",
             "move_joints",
-            "hold"
+            "hold",
+            "look"
         ]
     );
     for name in ["state", "hold"] {
@@ -500,6 +564,16 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
         assert_eq!(annotations.read_only_hint, Some(name == "state"));
         assert_eq!(annotations.destructive_hint, Some(false));
     }
+    let look = tools.iter().find(|t| t.name == "look").unwrap();
+    assert_eq!(
+        Value::Object((*look.input_schema).clone()),
+        json!({"type":"object","additionalProperties":false,"required":["camera"],
+            "properties":{"camera":{"type":"string"}}})
+    );
+    assert_eq!(
+        look.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
     let quadruped = CARD.replace("embodiment: arm", "embodiment: quadruped");
     for (card, rcp, listed) in [
         (
@@ -517,7 +591,7 @@ async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
             .map(|t| t.name.into_owned())
             .collect();
         assert_eq!(names, listed);
-        for name in ["state", "hold", "move_joints"] {
+        for name in ["state", "hold", "move_joints", "look"] {
             let reply = host.call(name, None).await;
             let body: Value =
                 serde_json::from_str(&reply.content[0].as_text().unwrap().text).unwrap();

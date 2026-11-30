@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use cerulion_rcpd::camera::CameraHost;
 use cerulion_rcpd::eye::config::EyesConfig;
 use cerulion_rcpd::eye::host::{EyeHost, EyeSettings};
 use cerulion_rcpd::eye::verify::{verify_bag, EyeTopics};
@@ -406,11 +407,21 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
         loaded.journal_state(),
         latch.clone(),
     )?;
+    let cameras = loaded
+        .driver
+        .as_ref()
+        .map(|driver| CameraHost::spawn(manager.clone(), driver.cameras.clone()))
+        .transpose()?;
     let host = Arc::new(
         ToolHost::open(loaded.tools, journal, latch, &receipts, lock)?
             .with_estop_clear(loaded.limits.estop_clear)
             .with_rcp(rcp)
-            .with_body(loaded.body),
+            .with_body(loaded.body)
+            .with_camera_feed(
+                cameras
+                    .as_ref()
+                    .map_or_else(Default::default, CameraHost::feed),
+            ),
     );
     tracing::info!(
         receipts = %receipts.display(),

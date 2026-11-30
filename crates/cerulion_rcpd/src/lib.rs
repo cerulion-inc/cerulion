@@ -20,6 +20,8 @@
 //!   System One request per look, receipts, replay and `--verify-bag`.
 //! - [`caller`]: the remote caller a tool call is receipted and journaled under.
 //! - [`rcp`]: the `CERULION_RCP` version switch read once at launch.
+//! - [`camera`]: newest-frame camera store and MCP image content builder for
+//!   `sensor_msgs/CompressedImage` topics.
 //! - [`server`]: the MCP handler.
 //! - [`http`]: the bearer-token streamable HTTP transport.
 //!
@@ -31,6 +33,7 @@
 pub mod audit;
 mod body;
 pub mod caller;
+pub mod camera;
 pub mod error;
 pub mod eye;
 pub mod graph;

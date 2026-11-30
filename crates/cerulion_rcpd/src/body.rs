@@ -23,10 +23,14 @@ const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 pub struct BodyView {
     card: RobotCard,
     joints: Vec<urdf::Joint>,
+    /// Card and URDF disagreements; any one blocks motion.
     differences: Vec<Value>,
+    /// `driver.cameras` names the card does not list; listed, never blocking.
+    unmapped_cameras: Vec<String>,
     plan: release::Plan,
     fingerprint: String,
     sources: [Source; 2],
+    available_cameras: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -104,6 +108,7 @@ impl BodyView {
             card,
             joints,
             differences,
+            unmapped_cameras: Vec::new(),
             plan: release::Plan::Real("graph_missing"),
             fingerprint: fingerprint(&records),
             sources: records.map(|(role, path, bytes)| Source {
@@ -111,6 +116,7 @@ impl BodyView {
                 path: path.to_owned(),
                 sha256: cerud::hash::sha256_hex(bytes),
             }),
+            available_cameras: BTreeSet::new(),
         })
     }
 
@@ -129,6 +135,21 @@ impl BodyView {
 
     pub(crate) fn is_arm(&self) -> bool {
         self.card.embodiment == "arm"
+    }
+
+    pub(crate) fn reconcile_cameras(&mut self, cameras: &BTreeMap<String, String>) {
+        for name in cameras.keys() {
+            if self
+                .card
+                .sensors
+                .iter()
+                .any(|sensor| sensor.kind == "camera" && sensor.name == *name)
+            {
+                self.available_cameras.insert(name.clone());
+            } else {
+                self.unmapped_cameras.push(name.clone());
+            }
+        }
     }
 
     pub(crate) fn judge(
@@ -217,7 +238,8 @@ impl BodyView {
             .card
             .sensors
             .iter()
-            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind, "available": false }))
+            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind,
+                "available": sensor.kind == "camera" && self.available_cameras.contains(&sensor.name) }))
             .collect();
         json!({
             "schema": "rcp.body/1",
@@ -229,7 +251,9 @@ impl BodyView {
             "limits": { "complete": missing.is_empty(), "missing": missing },
             "sensors": sensors,
             "sources": self.sources,
-            "differences": self.differences,
+            "differences": self.differences.iter().cloned().chain(self.unmapped_cameras.iter()
+                .map(|camera| json!({"kind":"camera_not_in_card","camera":camera})))
+                .collect::<Vec<_>>(),
             "unavailable": self.card.identity.unavailable().collect::<Vec<_>>(),
         })
     }

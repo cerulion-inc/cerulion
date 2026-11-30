@@ -9,6 +9,8 @@
 
 #[path = "oracle/arm_vectors.rs"]
 mod arm_vectors;
+#[path = "oracle/look_vectors.rs"]
+mod look_vectors;
 #[path = "oracle/move_vectors.rs"]
 mod move_vectors;
 mod oracle;

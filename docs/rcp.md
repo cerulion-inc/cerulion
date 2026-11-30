@@ -682,9 +682,9 @@ inspect each difference.
 | `confirmation` | `status` is `confirmed_by_release` for a release-listed simulation and `unconfirmed` otherwise. The lowercase SHA-256 `fingerprint` covers the roles, paths and bytes of both Body sources, with the card first. |
 | `joints[]` | `name`, `group` (`null` when there is no unique membership), `kind`, `position`, `speed`, `effort`. Position has `lower`, `upper`, `unit`, or `unbounded: true` and `unit` for a continuous joint. Speed and effort each have `max` and `unit`. Missing bounds or maxima are `null`. Revolute and continuous units are `rad`, `rad/s`, `N*m`; prismatic units are `m`, `m/s`, `N`. |
 | `limits` | `complete` is true when no joint has missing limit fields. `missing` lists `{joint, fields}` in URDF order, using the original URDF attribute names. Check `differences` separately. |
-| `sensors[]` | `name` and `kind` from the card, in card order. `available` is false. |
+| `sensors[]` | `name` and `kind` from the card, in card order. A camera is `available` when `driver.cameras` maps its name to a topic. |
 | `sources[]` | `role` (`robot_card` or `urdf`), `path` relative to the manifest, and `sha256` of the exact source bytes. |
-| `differences[]` | Each row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. |
+| `differences[]` | A joint row has a `joint` and a `kind`: `card_joint_not_in_urdf` or `fixed_joint_in_card` with `group`; `urdf_joint_not_in_card`; or `multiple_group_memberships` with `groups`. Any joint row makes motion refuse with `body_mismatch`. A camera row has `kind` `camera_not_in_card` and a `camera` (a `driver.cameras` name the card does not list), has no `joint`, and does not block motion. Joint rows come first. |
 | `unavailable` | Paths of identity fields with the literal value `unknown`, such as `identity.serial`. |
 
 ### Release-listed simulations
@@ -801,3 +801,40 @@ acknowledges that generation and the terminal receipt is durable. A newer
 stop wins, even one that engages while the clear waits to be published: that
 clear returns `estop_overtaken` and publishes nothing. The latch file stays
 on disk.
+
+### Camera images
+
+An arm Body under RCP 2 adds `look {camera}`. `look {"camera":"front"}`
+reads the newest frame from the named `driver.cameras` topic, even while
+e-stopped. It writes a read receipt and sends no command. An unknown camera
+or bad arguments returns `invalid_args`. A configured camera that has sent
+no valid frame returns `source_stale`.
+
+The first MCP content block is JSON text with `camera`, `seq`,
+`observed_at_ns`, `mime_type`, `width`, `height` and `sha256`. The second is
+an MCP image carrying the unchanged encoded bytes (`image/png` for the
+SO-101 cameras). A frame is kept only when it is PNG or baseline or
+progressive JPEG (SOF0 or SOF2) of at most 4 MiB, its header is valid, and
+its bytes match its `format`: `png`, `jpeg`, `jpg`, `image/png`,
+`image/jpeg`, or `<pixel format>; <png|jpeg|jpg> compressed [<pixel format>]`.
+Any other frame is dropped and the last valid one stays. `look` returns that
+last valid frame at any age; read `observed_at_ns` to judge how old it is.
+
+A `driver.cameras` entry that the Robot card does not name appears in the
+Body's `differences` as `camera_not_in_card`; it does not block motion. A
+frame keeps the producer scope seen when it was captured: a remote caller
+asking for a frame captured from an excluded or unavailable producer gets
+`local_only`, and the call is receipted `denied`. A remote caller also needs
+the camera's topic to admit remote access now: a frame captured in scope is
+refused `local_only` while its topic is excluded or claimed by a local-only
+producer.
+
+A camera never stops the daemon from starting. An invalid `driver.cameras`
+entry refuses (an empty name, or a topic that is not absolute or is longer
+than 249 bytes), but a topic that cannot be subscribed (for example because
+every subscriber slot is taken) leaves that camera empty (`look` returns
+`source_stale`), logs a warning naming it, and is retried while the daemon
+serves everything else. If the camera thread cannot start, every camera
+stays empty. Each camera is read at most eight frames per pass, so a camera
+that publishes faster than the daemon reads it holds up neither the other
+cameras nor a stop.
