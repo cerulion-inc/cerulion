@@ -918,6 +918,8 @@ distance. Ties prefer the smallest height change, then the higher point.
 It returns the first point that meets the position, direction, jaw roll and
 joint limits from the original observation. If none passes, or the search
 stops early, the refusal says which. Other positions may still be reachable.
+A cancelled request stops looking for a replacement before checking another
+candidate. It sends no arm command.
 
 The plan uses the same checks and targets as `move_joints` and starts joint ramps together within joint and tip speed limits.
 A target at its observed position still shares the speed budget because the driver
@@ -1037,15 +1039,16 @@ then applies the optical mount and the URDF chain. `seq` and
 `observed_at_ns` identify the depth frame, independent of the colour
 sequence. Each call reads the newest depth frame; look again after motion.
 A chain of only fixed links needs no driver observation. For a moving link,
-the daemon must have received the newest observation less than one second
-ago. It must include every actuated chain joint and show each speed below
-0.02 rad/s (rotary) or 0.02 m/s (sliding). Other joints may be moving. The daemon does not interpolate a joint pose at
-the time of the depth frame.
+the depth image and joint observation must carry the same source timestamp
+from a shared clock, and both must have arrived less than one second ago.
+The observation must include every actuated chain joint and show each speed
+below 0.02 rad/s (rotary) or 0.02 m/s (sliding). Other joints may be moving.
+The daemon does not use a newer pose or interpolate a pose for the image.
 
 `locate` writes a read receipt, sends no command and works while e-stopped.
 Unknown or depthless cameras, out-of-range pixels and wrong arguments give
-`invalid_args`. Missing or unreadable depth, or missing or old joint state,
-gives `source_stale`; wait for new frames. A depth PNG must be a single
+`invalid_args`. Missing or unreadable depth, or missing, old or unmatched
+joint state, gives `source_stale`; wait for new frames. A depth PNG must be a single
 image of at most 16 MiB decoded. `no_depth` means every sample in the
 window was zero: choose another pixel or view. `camera_moving` means a
 joint on the camera chain was still moving: let it settle, look and retry.

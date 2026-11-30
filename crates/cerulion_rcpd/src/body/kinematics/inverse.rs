@@ -167,6 +167,17 @@ impl Rank {
     fn fits(&self) -> bool {
         matches!(self, Self::Fits { .. })
     }
+
+    fn angular_misses(&self) -> [bool; 2] {
+        match *self {
+            Self::Fits { .. } => [false; 2],
+            Self::Misses {
+                exceeds_roll,
+                misses_approach,
+                ..
+            } => [exceeds_roll, misses_approach],
+        }
+    }
 }
 
 struct Solution {
@@ -184,6 +195,40 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    fn refine_crossings(
+        &self,
+        from: &[f64],
+        to: &[f64],
+        before: [bool; 2],
+        after: [bool; 2],
+        best: &mut Solution,
+    ) {
+        for bound in 0..2 {
+            let side = before[bound];
+            if side == after[bound] {
+                continue;
+            }
+            let mut q = from.to_vec();
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                for ((q, &start), &end) in q.iter_mut().zip(from).zip(to) {
+                    *q = start + mid * (end - start);
+                }
+                let rank = self.rank(forward(self.tip, self.chain, &q), &q);
+                if rank.angular_misses()[bound] == side {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+                if rank < best.rank {
+                    best.rank = rank;
+                    best.joints.clone_from(&q);
+                }
+            }
+        }
+    }
+
     fn rank(&self, pose: Pose, q: &[f64]) -> Rank {
         let distance = position_error(self.target.position, pose.position);
         let aim = angle_deg(self.target.orientation.approach, pose.orientation.approach);
@@ -238,9 +283,12 @@ impl Search<'_> {
             [x, y, z, ax, ay, az, rx, ry, rz]
         };
         let wanted = task(self.target);
+        let mut previous_joints = q.clone();
+        let mut previous_misses = None;
         for _ in 0..96 {
             let pose = forward(self.tip, self.chain, &q);
             let rank = self.rank(pose, &q);
+            let misses = rank.angular_misses();
             let optimal = matches!(
                 rank,
                 Rank::Fits {
@@ -252,6 +300,15 @@ impl Search<'_> {
             if rank < best.rank {
                 best.rank = rank;
                 best.joints.clone_from(&q);
+            }
+            // An iteration can jump from a positional miss to an angular
+            // miss. Rank samples near any crossed angular limit before giving up.
+            if !best.rank.fits() {
+                if let Some(before) = previous_misses {
+                    self.refine_crossings(&previous_joints, &q, before, misses, best);
+                }
+                previous_joints.clone_from(&q);
+                previous_misses = Some(misses);
             }
             let value = task(pose);
             let residual = std::array::from_fn(|k| wanted[k] - value[k]);
