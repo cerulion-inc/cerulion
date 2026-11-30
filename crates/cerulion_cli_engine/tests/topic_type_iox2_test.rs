@@ -286,27 +286,78 @@ fn delivered_to(witness: &cerulion_core::CerulionSubscriber) -> usize {
     frames
 }
 
+/// A reader thread that stops and is joined when this drops, so an assert or a
+/// send that panics before the test reaches its own join does not leave the
+/// reader running into the next test. `running` is the flag a `topic bw` or
+/// `topic echo` run stops on; a `topic type` probe has none and ends at its own
+/// one second wait, so a drop waits at most that long.
+struct ReaderThread<T> {
+    running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    handle: Option<std::thread::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> ReaderThread<T> {
+    fn spawn(
+        running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        Self {
+            running,
+            handle: Some(std::thread::spawn(body)),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Stop the reader, wait for it and return what it produced.
+    fn finish(mut self) -> T {
+        if let Some(running) = &self.running {
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.handle
+            .take()
+            .expect("reader handle")
+            .join()
+            .expect("reader thread")
+    }
+}
+
+impl<T> Drop for ReaderThread<T> {
+    fn drop(&mut self) {
+        if let Some(running) = &self.running {
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Run `topic type --local` on a thread, then call `act` once `writer` is
 /// connected to its subscriber, so a frame `act` sends reaches the probe. A
 /// probe that ends before it connects returns its own result and `act` does not
 /// run.
 fn type_while(writer: &RawTopicWriter, act: impl FnOnce()) -> Result<String, String> {
-    let handle = {
+    let probe = {
         let topic = writer.topic.clone();
-        std::thread::spawn(move || {
+        ReaderThread::spawn(None, move || {
             topic_type_with_scope(&topic, None, TopicScope::Local).map_err(|e| e.to_string())
         })
     };
-    if writer.await_connected(1, Duration::from_secs(5), || handle.is_finished()) {
+    if writer.await_connected(1, Duration::from_secs(5), || probe.is_finished()) {
         act();
     } else {
         assert!(
-            handle.is_finished(),
+            probe.is_finished(),
             "the topic type probe never connected to {}",
             writer.topic
         );
     }
-    handle.join().expect("type thread")
+    probe.finish()
 }
 
 #[test]
@@ -581,17 +632,16 @@ fn the_typed_listing_names_a_topic_that_sends_nothing() {
 #[serial]
 fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_slow");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = Arc::clone(&running);
-        std::thread::spawn(move || {
+        let running = Arc::new(AtomicBool::new(true));
+        ReaderThread::spawn(Some(Arc::clone(&running)), move || {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -620,8 +670,7 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     writer.publish_to_reader(&build_string_frame(1, 10_000_000_000, &text));
     // Let the next report, which sees the second frame, print.
     std::thread::sleep(Duration::from_millis(1_200));
-    running.store(false, Ordering::Relaxed);
-    let report = handle.join().expect("bw thread");
+    let report = handle.finish();
     assert!(
         report.contains("no messages received: attached to"),
         "a silent second prints its notice:\n{report}"
@@ -649,18 +698,17 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
 #[serial]
 fn bw_sums_publishers_whose_clocks_disagree() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_two_clocks");
     let writer = RawTopicWriter::new(&topic, true);
     let second = writer.second_publisher();
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = Arc::clone(&running);
-        std::thread::spawn(move || {
+        let running = Arc::new(AtomicBool::new(true));
+        ReaderThread::spawn(Some(Arc::clone(&running)), move || {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -689,8 +737,7 @@ fn bw_sums_publishers_whose_clocks_disagree() {
         writer.publish_on(&second, &build_string_frame(i, WALL_NS + step, &text));
         std::thread::sleep(Duration::from_millis(100));
     }
-    running.store(false, Ordering::Relaxed);
-    let report = handle.join().expect("bw thread");
+    let report = handle.finish();
     assert!(
         report
             .lines()
@@ -999,7 +1046,9 @@ fn a_writer_counts_the_subscribers_it_is_connected_to() {
 
 /// The wait gives up instead of hanging, and says so, when no subscriber comes,
 /// when the abort turns true first, and a count already reached returns at once
-/// even with the abort set.
+/// even with the abort set. A wait only reads a count: a reader attached for the
+/// whole run holds no frame after any of them, and holds the frame a later send
+/// puts there, so the empty check is one that can see a frame.
 #[test]
 #[serial]
 fn the_connected_wait_ends_at_its_deadline_and_on_abort() {
@@ -1019,21 +1068,55 @@ fn the_connected_wait_ends_at_its_deadline_and_on_abort() {
         "the abort did not end the wait"
     );
     let reader = RawReader::new();
-    let _attached = reader.attach(&topic);
+    let witness = reader.attach(&topic);
     assert!(writer.await_connected(1, Duration::from_secs(5), || true));
     assert!(
         !writer.await_connected(2, Duration::from_millis(10), || false),
         "one subscriber does not satisfy a wait for two"
     );
+    assert!(
+        !writer.await_connected(2, Duration::from_secs(30), || true),
+        "the abort did not end a wait for two"
+    );
+    assert_eq!(
+        witness.take(),
+        None,
+        "a wait that gave up put a frame on the topic"
+    );
+    let frame = build_string_frame(0, 1_000, "x");
+    writer.publish_to_reader(&frame);
+    assert_eq!(
+        witness.take(),
+        Some(frame),
+        "the witness does not see a frame that was sent"
+    );
 }
 
-/// A send that reaches nobody fails at the send and names the topic.
+/// A send that reaches nobody fails at the send and names the topic, and leaves
+/// no frame behind for a reader that attaches later. With a reader connected,
+/// the same send passes and the reader holds the frame.
 #[test]
 #[serial]
-#[should_panic(expected = "a send reached no subscriber on /connected_nobody/")]
 fn a_send_to_a_writer_with_no_subscriber_fails_at_the_send() {
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("connected_nobody");
     let writer = RawTopicWriter::new(&topic, false);
-    writer.publish_to_reader(&build_string_frame(0, 1_000, "x"));
+    let frame = build_string_frame(0, 1_000, "x");
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        writer.publish_to_reader(&frame);
+    }))
+    .expect_err("a send that reached nobody must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .expect("a formatted failure message");
+    assert_eq!(
+        message,
+        &format!("a send reached no subscriber on {topic} although one was connected")
+    );
+    let reader = RawReader::new();
+    let late = reader.attach(&topic);
+    assert!(writer.await_connected(1, Duration::from_secs(5), || false));
+    assert_eq!(late.take(), None, "the failed send left a frame behind");
+    writer.publish_to_reader(&frame);
+    assert_eq!(late.take(), Some(frame));
 }

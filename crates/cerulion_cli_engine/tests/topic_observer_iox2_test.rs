@@ -257,6 +257,47 @@ impl RawTopicWriter {
     }
 }
 
+/// An observer thread that is stopped and joined when this drops, so an assert
+/// or a send that panics before the test reaches its own join does not leave
+/// the observer running into the next test.
+struct ObserverThread<T> {
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> ObserverThread<T> {
+    /// Run `body` on a thread; `running` is the flag the observer stops on.
+    fn spawn(running: Arc<AtomicBool>, body: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self {
+            running,
+            handle: Some(std::thread::spawn(body)),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Stop the observer, wait for it and return what it produced.
+    fn finish(mut self) -> T {
+        self.running.store(false, Ordering::Relaxed);
+        self.handle
+            .take()
+            .expect("observer handle")
+            .join()
+            .expect("observer thread")
+    }
+}
+
+impl<T> Drop for ObserverThread<T> {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Run `f` while a background thread rings `{topic}/event` as fast as
 /// it can, publishing NOTHING — the progress-free event churn that would
 /// otherwise pin a core. The flood stops when the returned guard drops.
@@ -1172,11 +1213,10 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     let _binary = EnvGuard::set("CERULION_NETD_BIN", binary.to_str().unwrap());
     let topic = unique_topic("explicit_local_unknown");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let topic = topic.clone();
-        let running = running.clone();
-        std::thread::spawn(move || {
+        let running = Arc::new(AtomicBool::new(true));
+        ObserverThread::spawn(running.clone(), move || {
             let mut output = StopOnFrame {
                 output: Vec::new(),
                 running: running.clone(),
@@ -1204,8 +1244,7 @@ fn explicit_local_echo_reads_unknown_schema_without_remote_fallback() {
     while !handle.is_finished() && std::time::Instant::now() < deadline {
         std::thread::yield_now();
     }
-    running.store(false, Ordering::Relaxed);
-    let (result, output) = handle.join().unwrap();
+    let (result, output) = handle.finish();
     result.unwrap();
     assert!(connected, "no subscriber connected to {topic}: {output}");
     assert!(output.contains("0x0123456789abcdef"), "{output}");
@@ -1389,12 +1428,11 @@ fn observe_source_replacement(
     let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
     let topic = unique_topic("explicit_local_takeover");
     let writer = RawTopicWriter::new(&topic, true);
-    let running = Arc::new(AtomicBool::new(true));
     let (sender, receiver) = std::sync::mpsc::channel();
     let handle = {
         let topic = topic.clone();
-        let running = running.clone();
-        std::thread::spawn(move || {
+        let running = Arc::new(AtomicBool::new(true));
+        ObserverThread::spawn(running.clone(), move || {
             topic_echo_with_scope(&topic, None, running, &mut Frames(sender), 128, scope)
         })
     };
@@ -1427,8 +1465,7 @@ fn observe_source_replacement(
             }
         }
     }
-    running.store(false, Ordering::Relaxed);
-    handle.join().unwrap().unwrap();
+    handle.finish().unwrap();
     assert!(
         attached,
         "local positive control never reached the observer: {output}"
