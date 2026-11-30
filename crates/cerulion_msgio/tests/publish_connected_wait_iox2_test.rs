@@ -16,7 +16,7 @@
 //! Every payload is written by hand: `std_msgs/Int64` is one 8-byte
 //! little-endian integer after the wire header.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cerulion_core::codegen::FrameWalker;
@@ -204,6 +204,9 @@ fn a_fresh_publisher_loses_no_frame_to_a_subscriber_that_attaches_while_it_waits
         let done = AtomicBool::new(false);
         let (report, seen) = std::thread::scope(|s| {
             let mut subscriber_thread = None;
+            // Ends the subscriber thread's poll when this closure ends, a panic in
+            // the publish included.
+            let done_guard = SetOnDrop(&done);
             let report = publish_one(
                 &topic,
                 &format!("data: {value}"),
@@ -233,7 +236,7 @@ fn a_fresh_publisher_loses_no_frame_to_a_subscriber_that_attaches_while_it_waits
                 },
                 || hold_open_until(&got),
             );
-            done.store(true, Ordering::Release);
+            drop(done_guard);
             let seen = subscriber_thread
                 .map(|thread| thread.join().expect("subscriber thread"))
                 .unwrap_or_default();
@@ -455,94 +458,157 @@ fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
     );
 }
 
+/// Sets its flag when dropped, so a panic in the code it guards still stops the
+/// thread that polls the flag.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Runs `act` with a subscriber on `topic` that a thread of its own drains for
+/// as long as `act` runs, and returns what `act` returned with every frame the
+/// subscriber took. A frame leaves its subscriber's queue when the publisher that
+/// sent it drops, so a check made after `act` returns would find an empty queue
+/// whether or not a frame was sent: only a drain that runs during `act` sees one.
+fn watched<T>(topic: &str, act: impl FnOnce() -> T) -> (T, Seen) {
+    let transport = TransportManager::get_or_init().expect("transport");
+    let ready = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            let subscriber = transport.create_subscriber(topic).expect("subscriber");
+            ready.store(true, Ordering::Release);
+            let mut seen = Seen::new();
+            while !stop.load(Ordering::Acquire) {
+                seen.extend(take_all(&subscriber));
+                std::thread::sleep(Duration::from_millis(1)); // ALLOW: drains a subscriber for the frames a refused publish must not send
+            }
+            seen.extend(take_all(&subscriber));
+            seen
+        });
+        let guard = SetOnDrop(&stop);
+        let until = Instant::now() + ROUND_BOUND;
+        while !ready.load(Ordering::Acquire) {
+            assert!(
+                !watcher.is_finished() && Instant::now() < until,
+                "the watching subscriber never came up"
+            );
+            std::thread::sleep(Duration::from_millis(1)); // ALLOW: waits for the watching subscriber to exist
+        }
+        let out = act();
+        drop(guard);
+        (out, watcher.join().expect("watcher thread"))
+    })
+}
+
 /// A publish with a cleared `running`, or a gate that never runs the send, is an
-/// error that names the topic.
+/// error that names the topic. The publisher opened and no frame went out: the
+/// subscriber that was there the whole time took nothing.
 #[test]
 #[serial]
 fn a_publish_stopped_before_its_first_frame_is_an_error_naming_the_topic() {
     let walker = walker();
-    let transport = TransportManager::get_or_init().expect("transport");
     let topic = unique("stopped");
-    let _subscriber = transport.create_subscriber(&topic).expect("subscriber");
     let want = format!("interrupted before any frame was published on '{topic}'");
+    let opened = AtomicUsize::new(0);
 
-    let stopped = AtomicBool::new(false);
-    let err = publish_message(
-        &request(&topic, "data: 1", 1, Duration::from_secs(5)),
-        &walker,
-        TYPE,
-        &stopped,
-        |_hash| (),
-    )
-    .unwrap_err();
-    assert_eq!((err.exit_code(), err.to_string()), (1, want.clone()));
+    let ((first, second), seen) = watched(&topic, || {
+        let stopped = AtomicBool::new(false);
+        let first = publish_message(
+            &request(&topic, "data: 1", 1, Duration::from_secs(5)),
+            &walker,
+            TYPE,
+            &stopped,
+            |_hash| {
+                opened.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap_err();
 
-    let running = AtomicBool::new(true);
-    let err = publish_message_gated(
-        &request(&topic, "data: 1", 1, Duration::from_secs(5)),
-        &walker,
-        TYPE,
-        &running,
-        |_hash| (),
-        |_send| {},
-    )
-    .unwrap_err();
-    assert_eq!((err.exit_code(), err.to_string()), (1, want));
+        let running = AtomicBool::new(true);
+        let second = publish_message_gated(
+            &request(&topic, "data: 1", 1, Duration::from_secs(5)),
+            &walker,
+            TYPE,
+            &running,
+            |_hash| {
+                opened.fetch_add(1, Ordering::Relaxed);
+            },
+            |_send| {},
+        )
+        .unwrap_err();
+        (first, second)
+    });
+    assert_eq!((first.exit_code(), first.to_string()), (1, want.clone()));
+    assert_eq!((second.exit_code(), second.to_string()), (1, want));
+    // Each call opened its publisher, then stopped before a frame.
+    assert_eq!(opened.load(Ordering::Relaxed), 2);
+    assert_eq!(seen, Seen::new());
 }
 
 /// A message that cannot be encoded fails before the publisher opens: no wait,
-/// no frame, the exit class of the error.
+/// no publisher, no frame, the exit class of the error.
 #[test]
 #[serial]
 fn an_unknown_type_a_bad_value_and_zero_times_fail_before_anything_is_sent() {
     let walker = walker();
-    let transport = TransportManager::get_or_init().expect("transport");
     let topic = unique("refused");
-    let _subscriber = transport.create_subscriber(&topic).expect("subscriber");
     let running = AtomicBool::new(true);
     let wait = Duration::from_secs(5);
+    let opened = AtomicUsize::new(0);
+    let on_open = |_hash: u64| {
+        opened.fetch_add(1, Ordering::Relaxed);
+    };
     let began = Instant::now();
 
-    let unknown = publish_message(
-        &request(&topic, "data: 1", 1, wait),
-        &walker,
-        "std_msgs/NoSuchType",
-        &running,
-        |_hash| (),
-    )
-    .unwrap_err();
+    let ((unknown, bad, zero), seen) = watched(&topic, || {
+        let unknown = publish_message(
+            &request(&topic, "data: 1", 1, wait),
+            &walker,
+            "std_msgs/NoSuchType",
+            &running,
+            on_open,
+        )
+        .unwrap_err();
+        let bad = publish_message(
+            &request(&topic, r#"data: "fast""#, 1, wait),
+            &walker,
+            TYPE,
+            &running,
+            on_open,
+        )
+        .unwrap_err();
+        let zero = publish_message(
+            &request(&topic, "data: 1", 0, wait),
+            &walker,
+            TYPE,
+            &running,
+            on_open,
+        )
+        .unwrap_err();
+        (unknown, bad, zero)
+    });
+
     assert_eq!(unknown.exit_code(), EXIT_USAGE);
     assert!(
         unknown.to_string().contains("std_msgs/NoSuchType"),
         "{unknown}"
     );
-
-    let bad = publish_message(
-        &request(&topic, r#"data: "fast""#, 1, wait),
-        &walker,
-        TYPE,
-        &running,
-        |_hash| (),
-    )
-    .unwrap_err();
     assert_eq!(bad.exit_code(), EXIT_ENCODE);
-
-    let zero = publish_message(
-        &request(&topic, "data: 1", 0, wait),
-        &walker,
-        TYPE,
-        &running,
-        |_hash| (),
-    )
-    .unwrap_err();
     assert_eq!(zero.exit_code(), EXIT_USAGE);
     assert!(
         zero.to_string().contains("--times must be at least 1"),
         "{zero}"
     );
-
     assert!(
         began.elapsed() < Duration::from_secs(2),
         "an error waited for a subscriber"
     );
+    // No publisher was opened for any of the three, and the subscriber that was
+    // there the whole time took no frame.
+    assert_eq!(opened.load(Ordering::Relaxed), 0);
+    assert_eq!(seen, Seen::new());
 }
