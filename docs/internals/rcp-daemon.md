@@ -8,6 +8,11 @@ then run `EyeCore::intake` and `admit` before any receipt or network call.
 Receipt each answer as `eye.jev` before publishing it. Send the key only in
 the `Authorization` header.
 
+## Camera depth
+
+Register depth only for a calibrated card camera on a link of the Body's unique
+URDF tree. Pixel indices address centres.
+
 ## Tests
 
 - In-process tests use isolated `init_for_test` shared memory and unique topics.

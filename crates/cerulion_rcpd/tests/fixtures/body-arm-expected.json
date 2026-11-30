@@ -13,7 +13,7 @@
     {"name": "gripper", "group": "gripper", "kind": "prismatic", "position": {"lower": 0.001, "upper": 0.04, "unit": "m"}, "speed": {"max": 0.05, "unit": "m/s"}, "effort": {"max": 8.0, "unit": "N"}}
   ],
   "limits": {"complete": true, "missing": []},
-  "sensors": [{"name": "front", "kind": "camera", "available": false}, {"name": "wrist", "kind": "camera", "available": false}],
+  "sensors": [{"name": "front", "kind": "camera", "available": false, "depth": false, "intrinsics": null, "mount": null}, {"name": "wrist", "kind": "camera", "available": false, "depth": false, "intrinsics": null, "mount": null}],
   "sources": [
     {"role": "robot_card", "path": "body/robot-card.yaml", "sha256": "5ed5a5ba57d9c4f476d610d46d4407a751b7d3a2b7cb12926c59d7183730e175"},
     {"role": "urdf", "path": "body/robot.urdf", "sha256": "7e3989dc330db1e66c05a709ecdd3eb96299fc0f83f6b663a236ddf6e5980ec2"}

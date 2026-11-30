@@ -410,7 +410,8 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let cameras = loaded
         .driver
         .as_ref()
-        .map(|driver| CameraHost::spawn(manager.clone(), driver.cameras.clone()))
+        .zip(loaded.body.as_deref())
+        .map(|(driver, body)| CameraHost::for_driver(manager.clone(), driver, body))
         .transpose()?;
     let host = Arc::new(
         ToolHost::open(loaded.tools, journal, latch, &receipts, lock)?

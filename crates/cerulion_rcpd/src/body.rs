@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! One immutable Body built from the Robot card and URDF.
 
+pub(crate) mod calibration;
 pub(crate) mod kinematics;
 pub(crate) mod release;
 mod urdf;
@@ -33,6 +34,7 @@ pub struct BodyView {
     fingerprint: String,
     sources: [Source; 2],
     available_cameras: BTreeSet<String>,
+    depth_cameras: BTreeSet<String>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -94,6 +96,8 @@ impl Identity {
 struct Sensor {
     name: String,
     kind: String,
+    intrinsics: Option<calibration::Intrinsics>,
+    mount: Option<calibration::Mount>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -111,6 +115,18 @@ impl BodyView {
         // instead of overwriting a group's membership.
         let yaml_error = |err: serde_yaml::Error| body_error(&card_file, err.to_string());
         let yaml: serde_yaml::Value = serde_yaml::from_slice(&card_bytes).map_err(yaml_error)?;
+        if let Some(sensors) = yaml["sensors"].as_sequence() {
+            for sensor in sensors {
+                for field in ["intrinsics", "mount"] {
+                    if sensor.get(field).is_some_and(|v| !v.is_mapping()) {
+                        return Err(body_error(
+                            &card_file,
+                            format!("sensors.{field} must be a map"),
+                        ));
+                    }
+                }
+            }
+        }
         for key in ["groups", "tips", "grippers"] {
             if let Some(groups) = yaml[key].as_mapping() {
                 for (group, entry) in groups {
@@ -135,6 +151,11 @@ impl BodyView {
                 .unwrap_or(strict);
             yaml_error(error)
         })?;
+        for sensor in &card.sensors {
+            sensor.validate().map_err(|reason| {
+                body_error(&card_file, format!("sensor {:?}: {reason}", sensor.name))
+            })?;
+        }
         if card.schema != "rcp.card/1" {
             return Err(body_error(
                 &card_file,
@@ -196,6 +217,7 @@ impl BodyView {
                 sha256: cerud::hash::sha256_hex(bytes),
             }),
             available_cameras: BTreeSet::new(),
+            depth_cameras: BTreeSet::new(),
         })
     }
 
@@ -235,7 +257,35 @@ impl BodyView {
         self.card.embodiment == "arm"
     }
 
-    pub(crate) fn reconcile_cameras(&mut self, cameras: &BTreeMap<String, String>) {
+    pub(crate) fn camera_calibration(
+        &self,
+        name: &str,
+    ) -> Option<(calibration::Intrinsics, &calibration::Mount)> {
+        if !self.depth_cameras.contains(name) {
+            return None;
+        }
+        let sensor = self.card.sensors.iter().find(|s| s.name == name)?;
+        Some((sensor.intrinsics?, sensor.mount.as_ref()?))
+    }
+
+    pub(crate) fn reconcile_cameras(
+        &mut self,
+        cameras: &BTreeMap<String, String>,
+        depth: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        for name in depth.keys() {
+            let mut sensors = self.card.sensors.iter().filter(|s| &s.name == name);
+            if !sensors
+                .next()
+                .is_some_and(|s| s.kind == "camera" && s.intrinsics.is_some() && s.mount.is_some())
+                || sensors.next().is_some()
+            {
+                return Err(format!(
+                    "driver.depth camera {name:?} needs one card camera with intrinsics and mount"
+                ));
+            }
+            self.depth_cameras.insert(name.clone());
+        }
         for name in cameras.keys() {
             if self
                 .card
@@ -248,6 +298,7 @@ impl BodyView {
                 self.unmapped_cameras.push(name.clone());
             }
         }
+        Ok(())
     }
 
     pub(crate) fn motion_ready(&self) -> Result<(), (&'static str, &'static str)> {
@@ -341,8 +392,16 @@ impl BodyView {
             .card
             .sensors
             .iter()
-            .map(|sensor| json!({ "name": sensor.name, "kind": sensor.kind,
-                "available": sensor.kind == "camera" && self.available_cameras.contains(&sensor.name) }))
+            .map(|sensor| {
+                let mut entry = json!({"name":sensor.name, "kind":sensor.kind,
+                    "available":self.available_cameras.contains(&sensor.name) && sensor.kind == "camera"});
+                if sensor.kind == "camera" {
+                    entry["intrinsics"] = json!(sensor.intrinsics);
+                    entry["mount"] = json!(sensor.mount);
+                    entry["depth"] = json!(self.depth_cameras.contains(&sensor.name));
+                }
+                entry
+            })
             .collect();
         let mut doc = json!({
             "schema": "rcp.body/1",

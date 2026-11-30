@@ -10,5 +10,8 @@ driver:
   cameras:
     front: /so101/cameras/front
     wrist: /so101/cameras/wrist
+  depth:
+    front: /so101/cameras/front/depth
+    wrist: /so101/cameras/wrist/depth
 limits:
   estop_clear: agent

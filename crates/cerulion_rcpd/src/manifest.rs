@@ -101,6 +101,9 @@ pub struct DriverConfig {
     /// Experimental map from camera names to compressed image topics.
     #[serde(default)]
     pub cameras: BTreeMap<String, String>,
+    /// Registered optical-axis depth topics, keyed by the corresponding colour camera.
+    #[serde(default)]
+    pub depth: BTreeMap<String, String>,
 }
 
 /// The topic pair a tool call travels on.
@@ -455,7 +458,8 @@ impl RcpManifest {
             release::confirm(body, path, &text, graph, &graph_text, &identity.nodes, list);
         }
         if let (Some(body), Some(driver)) = (&mut body, &driver) {
-            body.reconcile_cameras(&driver.cameras);
+            body.reconcile_cameras(&driver.cameras, &driver.depth)
+                .map_err(invalid)?;
         }
         Ok(LoadedManifest {
             identity,
@@ -499,6 +503,7 @@ impl RcpManifest {
         ]
         .into_iter()
         .chain(driver.cameras.values())
+        .chain(driver.depth.values())
         {
             if !topic.starts_with('/') || topic.len() == 1 || !seen.insert(topic) {
                 return Err(format!(
@@ -512,6 +517,22 @@ impl RcpManifest {
             .any(|name| !crate::tools::valid_tool_name(name))
         {
             return Err("driver camera names must use the same characters as tool names".into());
+        }
+        if let Some(name) = driver
+            .depth
+            .keys()
+            .find(|n| !driver.cameras.contains_key(*n))
+        {
+            return Err(format!(
+                "driver.depth camera {name:?} must also be named in driver.cameras"
+            ));
+        }
+        if driver
+            .depth
+            .values()
+            .any(|t| t.len() > crate::camera::MAX_TOPIC_BYTES)
+        {
+            return Err("driver.depth topics must be at most 249 bytes".into());
         }
         self.journal = JournalConfig {
             calls_topic: driver.command_topic.clone(),

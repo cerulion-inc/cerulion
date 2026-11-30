@@ -13,6 +13,68 @@ fn load(card: &str, urdf: &[u8]) -> Result<BodyView, RcpdError> {
 }
 
 #[test]
+fn registered_depth_needs_a_calibrated_camera_and_a_distinct_topic() {
+    // docs/rcp.md, Robot card v1 and Arm driver tools.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rcp.yaml");
+    let config = "body: {card: card.yaml, urdf: arm.urdf}\ndriver:\n  command_topic: /cmd\n  outcome_topic: /done\n  observation_topic: /obs\n  cameras: {front: /rgb}\n  depth: {front: /distance}\n";
+    let fields = "intrinsics: {width: 4, height: 3, fx: 3, fy: 4, cx: 1.5, cy: 1}, mount: {link: base, position: [0, 0, 1], orientation: [1, 0, 0, 0]}";
+    let card = CARD.replace(
+        "front, kind: camera",
+        &format!("front, kind: camera, {fields}"),
+    );
+    std::fs::write(dir.path().join("arm.urdf"), URDF).unwrap();
+    let read = |yaml: &str, card: &str| {
+        std::fs::write(&path, yaml).unwrap();
+        std::fs::write(dir.path().join("card.yaml"), card).unwrap();
+        crate::manifest::RcpManifest::load_full_for(&path, crate::Rcp::V2)
+    };
+    for _ in 0..2 {
+        let doc = read(config, &card).unwrap().body.unwrap().body_json();
+        assert_eq!(
+            doc["sensors"][0],
+            json!({"name":"front","kind":"camera","available":true,"depth":true,
+            "intrinsics":{"width":4,"height":3,"fx":3.0,"fy":4.0,"cx":1.5,"cy":1.0},
+            "mount":{"link":"base","position":[0.0,0.0,1.0],"orientation":[1.0,0.0,0.0,0.0]}})
+        );
+    }
+    for (from, to, reason) in [
+        ("width: 4", "width: 0", "intrinsics"),
+        ("fx: 3", "fx: -1", "intrinsics"),
+        ("cy: 1", "cy: .nan", "intrinsics"),
+        ("link: base", "link: absent", "URDF"),
+        ("[0, 0, 1]", "[0, .inf, 1]", "mount.position"),
+        ("[1, 0, 0, 0]", "[0, 0, 0, 0]", "mount.orientation"),
+        ("kind: camera", "kind: lidar", "only a camera"),
+        ("name: wrist", "name: front", "one card camera"),
+        ("fx: 3", "unknown: 3", "unknown field"),
+        (fields, "intrinsics: [4,3,3,4,1.5,1]", "must be a map"),
+        (
+            fields,
+            "mount: {link: base, position: [0,0,0], orientation: [1,0,0,0]}",
+            "intrinsics and mount",
+        ),
+    ] {
+        let err = read(config, &card.replace(from, to))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason) && err.lines().count() == 1, "{err}");
+    }
+    for (from, to, reason) in [
+        ("/distance", "/obs", "used once"),
+        ("/distance", "/rgb", "used once"),
+        ("/distance", "relative", "absolute"),
+        ("depth: {front:", "depth: {absent:", "driver.cameras"),
+        ("/distance", &format!("/{}", "d".repeat(249)), "249"),
+    ] {
+        let err = read(&config.replace(from, to), &card)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason) && err.lines().count() == 1, "{err}");
+    }
+}
+
+#[test]
 fn card_maps_require_string_keys_before_typed_deserialization() {
     // docs/rcp.md, Robot card: numeric keys are refused rather than
     // shadowing a quoted string of the same name.

@@ -10,8 +10,20 @@ groups:
   arm: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll]
   gripper: [gripper]
 sensors:
-  - { name: front, kind: camera }
-  - { name: wrist, kind: camera }
+  - name: front
+    kind: camera
+    intrinsics: {width: 640, height: 480, fx: 514.681660922294, fy: 514.681660922294, cx: 319.5, cy: 239.5}
+    mount:
+      link: base_link
+      position: [0.75, -0.65, 0.55]
+      orientation: [0.453288649535, -0.790470333187, -0.357344812571, 0.204916415845]
+  - name: wrist
+    kind: camera
+    intrinsics: {width: 640, height: 480, fx: 407.439148638261, fy: 407.439148638261, cx: 319.5, cy: 239.5}
+    mount:
+      link: gripper_link
+      position: [-0.00296, 0.05436, -0.05310]
+      orientation: [0.285791896828, 0.958279654057, 0.004546998359, 0.001555999438]
 tips:
   arm:
     link: gripper_link

@@ -139,18 +139,26 @@ impl Geometry {
             .filter(|&n| tag(n, "link"))
             .filter_map(|n| n.attribute("name"))
             .collect();
-        if !card.tips.is_empty()
-            && (links.iter().any(|l| l.trim().is_empty())
-                || links.len() != robot.children().filter(|&n| tag(n, "link")).count())
-        {
-            return Err("tips.link requires distinct, named URDF links".into());
+        let geometry_field = if !card.tips.is_empty() {
+            Some("tips.link")
+        } else if card.sensors.iter().any(|s| s.mount.is_some()) {
+            Some("mount.link")
+        } else {
+            None
+        };
+        if let Some(field) = geometry_field.filter(|_| {
+            links.iter().any(|l| l.trim().is_empty())
+                || links.len() != robot.children().filter(|&n| tag(n, "link")).count()
+        }) {
+            return Err(format!("{field} requires distinct, named URDF links"));
         }
         let mut parents = BTreeMap::new();
         for joint in robot.children().filter(|&n| tag(n, "joint")) {
             if let Some(child) = attr(joint, "child", "link") {
-                if parents.insert(child, joint).is_some() && !card.tips.is_empty() {
-                    return Err(format!("tips.link: {child} has two parent joints"));
+                if let Some(field) = geometry_field.filter(|_| parents.contains_key(child)) {
+                    return Err(format!("{field}: {child} has two parent joints"));
                 }
+                parents.insert(child, joint);
             }
         }
         let mut roots = links.iter().filter(|l| !parents.contains_key(**l));
@@ -159,6 +167,7 @@ impl Geometry {
             .filter(|_| roots.next().is_none())
             .map(|s| (*s).to_owned());
         let mut chains = BTreeMap::new();
+        let mut requested = Vec::new();
         for (group, tip) in &card.tips {
             let fail = |field: &str| format!("tips.{group}.{field}");
             if unit(tip.approach).is_none() {
@@ -172,61 +181,93 @@ impl Geometry {
                 .get(group)
                 .filter(|names| !names.is_empty())
                 .ok_or_else(|| fail("group must name moving joints"))?;
-            let mut chain = Vec::new();
-            let mut link = tip.link.as_str();
-            let mut seen = BTreeSet::new();
-            loop {
-                if !links.contains(link) || !seen.insert(link) {
-                    return Err(fail("link must belong to the URDF tree"));
-                }
-                if Some(link) == frame.as_deref() {
-                    break;
-                }
-                let joint = *parents
-                    .get(link)
-                    .ok_or_else(|| fail("link must descend from a unique URDF root"))?;
-                let vector = |elem, key, default| -> Result<V, String> {
-                    let Some(raw) = attr(joint, elem, key) else {
-                        return Ok(default);
-                    };
-                    let mut it = raw
-                        .split_whitespace()
-                        .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()));
-                    match (it.next(), it.next(), it.next(), it.next()) {
-                        (Some(Some(x)), Some(Some(y)), Some(Some(z)), None) => Ok([x, y, z]),
-                        _ => Err(fail(&format!("link: invalid {elem}.{key}"))),
-                    }
-                };
-                let [r, p, y] = vector("origin", "rpy", [0.; 3])?;
-                let fixed = joint.attribute("type") == Some("fixed");
-                let axis = if fixed {
-                    // Fixed joints contribute only their origin transform.
-                    X
-                } else {
-                    unit(vector("axis", "xyz", X)?).ok_or_else(|| fail("link: invalid axis.xyz"))?
-                };
-                chain.push(Segment {
-                    joint: joint
-                        .attribute("name")
-                        .filter(|_| !fixed)
-                        .map(str::to_owned),
-                    slide: joint.attribute("type") == Some("prismatic"),
-                    axis,
-                    origin: vector("origin", "xyz", [0.; 3])?,
-                    rotation: [X, Y, Z].map(|v| rotate(rotate(rotate(v, X, r), Y, p), Z, y)),
-                });
-                link = attr(joint, "parent", "link").ok_or_else(|| fail("link: missing parent"))?;
+            requested.push((
+                format!("tips.{group}"),
+                tip.link.as_str(),
+                members.as_slice(),
+            ));
+        }
+        for sensor in &card.sensors {
+            if let Some(m) = &sensor.mount {
+                requested.push((format!("sensors.{}.mount", sensor.name), &m.link, &[]));
             }
+        }
+        for (field, name, members) in requested {
+            let fail = |reason: &str| format!("{field}.{reason}");
+            let chain = match chains.entry(name.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(chain_to_root(
+                    name,
+                    &fail,
+                    frame.as_deref(),
+                    &links,
+                    &parents,
+                )?),
+            };
             if !members
                 .iter()
                 .all(|m| chain.iter().any(|s| s.joint.as_ref() == Some(m)))
             {
                 return Err(fail("link must descend from every joint of the group"));
             }
-            chains.insert(group.clone(), chain);
         }
         Ok(Self { frame, chains })
     }
+}
+
+fn chain_to_root<'a>(
+    name: &'a str,
+    fail: &impl Fn(&str) -> String,
+    frame: Option<&str>,
+    links: &BTreeSet<&str>,
+    parents: &BTreeMap<&str, Node<'a, '_>>,
+) -> Result<Vec<Segment>, String> {
+    let mut chain = Vec::new();
+    let mut link = name;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !links.contains(link) || !seen.insert(link) {
+            return Err(fail("link must belong to the URDF tree"));
+        }
+        if Some(link) == frame {
+            break;
+        }
+        let joint = *parents
+            .get(link)
+            .ok_or_else(|| fail("link must descend from a unique URDF root"))?;
+        let vector = |elem, key, default| -> Result<V, String> {
+            let Some(raw) = attr(joint, elem, key) else {
+                return Ok(default);
+            };
+            let mut it = raw
+                .split_whitespace()
+                .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()));
+            match (it.next(), it.next(), it.next(), it.next()) {
+                (Some(Some(x)), Some(Some(y)), Some(Some(z)), None) => Ok([x, y, z]),
+                _ => Err(fail(&format!("link: invalid {elem}.{key}"))),
+            }
+        };
+        let [r, p, y] = vector("origin", "rpy", [0.; 3])?;
+        let fixed = joint.attribute("type") == Some("fixed");
+        let axis = if fixed {
+            // Fixed joints contribute only their origin transform.
+            X
+        } else {
+            unit(vector("axis", "xyz", X)?).ok_or_else(|| fail("link: invalid axis.xyz"))?
+        };
+        chain.push(Segment {
+            joint: joint
+                .attribute("name")
+                .filter(|_| !fixed)
+                .map(str::to_owned),
+            slide: joint.attribute("type") == Some("prismatic"),
+            axis,
+            origin: vector("origin", "xyz", [0.; 3])?,
+            rotation: [X, Y, Z].map(|v| rotate(rotate(rotate(v, X, r), Y, p), Z, y)),
+        });
+        link = attr(joint, "parent", "link").ok_or_else(|| fail("link: missing parent"))?;
+    }
+    Ok(chain)
 }
 
 // Walk from the tool towards the root. Prismatic offsets move the point only.
@@ -263,7 +304,7 @@ impl BodyView {
     pub(crate) fn observed_tips(&self, obs: &Observation) -> Result<Value, &'static str> {
         let mut tips = serde_json::Map::new();
         for (name, t) in &self.card.tips {
-            let chain = &self.geometry.chains[name];
+            let chain = &self.geometry.chains[&t.link];
             let pose = forward(Pose::at_tip(t), chain, &coordinates(chain, obs)?);
             let p = pose.position;
             if !p.into_iter().all(f64::is_finite) {
@@ -332,7 +373,7 @@ mod tests {
         assert_eq!(geometry.frame.as_deref(), Some("base"));
         let pose = forward(
             Pose::at_tip(&card.tips["arm"]),
-            &geometry.chains["arm"],
+            &geometry.chains["tip_link"],
             &[0., std::f64::consts::FRAC_PI_2],
         );
         for (got, want) in [
