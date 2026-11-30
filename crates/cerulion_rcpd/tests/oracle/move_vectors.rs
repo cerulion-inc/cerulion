@@ -456,9 +456,9 @@ async fn a_move_cancelled_before_dispatch_is_never_published() {
 
 #[tokio::test]
 async fn a_session_that_ends_during_a_move_engages_the_stop_and_records_it_unknown() {
-    // docs/rcp.md, Arm driver tools: "When the stdio MCP session ends while a
-    // move is queued or dispatched and unanswered, the daemon engages the
-    // e-stop before it exits: it publishes `estop`, waits at most one second
+    // docs/rcp.md, Arm driver tools: when stdio ends while a move is queued
+    // or dispatched and unanswered, the daemon engages the e-stop before
+    // it exits: it publishes `estop`, waits at most one second
     // for the driver to acknowledge it, then records the move
     // `error:unknown`."
     let mut rig = Rig::start(CARD, URDF, true, false).await;
@@ -508,6 +508,115 @@ async fn a_session_that_ends_during_a_move_engages_the_stop_and_records_it_unkno
         ["intent", "error:unknown"]
     );
     assert!(driver.quiet_for(Duration::from_millis(200)).await);
+}
+
+#[tokio::test]
+async fn http_shutdown_stops_an_unanswered_move_and_refuses_new_motion() {
+    // docs/rcp.md, Arm driver tools: HTTP shutdown stops unanswered moves,
+    // records them unknown and refuses new moves.
+    use cerulion_rcpd::http::{BearerToken, HttpServer};
+    use cerulion_rcpd::manifest::RobotIdentity;
+    use cerulion_rcpd::observer::GraphSource;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::{Request, StatusCode};
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+
+    let mut rig = Rig::start(CARD, URDF, true, false).await;
+    let feed = GraphSource::new(
+        rig.manager.clone(),
+        RobotIdentity {
+            robot: "arm".into(),
+            nodes: vec![],
+        },
+    )
+    .feed();
+    let server = HttpServer::bind_with_tools(
+        "127.0.0.1:0".parse().unwrap(),
+        BearerToken::from_env_value(Some("http-shutdown-fixture".into())).unwrap(),
+        feed,
+        rig.host.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve(async {
+        let _ = stop_rx.await;
+    }));
+    let http = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let post = |message: Value, session: Option<&str>| {
+        let mut builder = Request::post(format!("http://{addr}/mcp"))
+            .header("authorization", "Bearer http-shutdown-fixture")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(session) = session {
+            builder = builder.header("mcp-session-id", session);
+        }
+        http.request(
+            builder
+                .body(Full::new(Bytes::from(message.to_string())))
+                .unwrap(),
+        )
+    };
+    let initialized = post(
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"test","version":"1"}
+            }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(initialized.status(), StatusCode::OK);
+    let session = initialized.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    initialized.into_body().collect().await.unwrap();
+    assert_eq!(
+        post(
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            Some(&session)
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::ACCEPTED
+    );
+
+    rig.observe(0, false).await;
+    let request = post(
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"move_joints","arguments":target("shoulder", 1.25, 0.1)
+            }
+        }),
+        Some(&session),
+    );
+    let pending = tokio::spawn(request);
+    assert_eq!(rig.driver.next().await["tool"], "move_joints");
+
+    stop_tx.send(()).unwrap();
+    let stop = rig.driver.next().await;
+    assert_eq!(stop["tool"], "estop");
+    assert_eq!(stop["args"]["stop_generation"], 1);
+    rig.driver.outcome(&stop, "completed", None, true, 1);
+    serving.await.unwrap();
+    assert_eq!(
+        stages(&rig.receipts, "move_joints"),
+        ["intent", "error:unknown"]
+    );
+    assert_eq!(stages(&rig.receipts, "estop"), ["intent", "ok"]);
+    let (is_error, refused) = call(&rig.client, "move_joints", target("shoulder", 1.0, 0.5)).await;
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "session_ended");
+    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
+    pending.abort();
+    let _ = pending.await;
 }
 
 #[tokio::test]

@@ -111,19 +111,30 @@ impl BodyView {
         // instead of overwriting a group's membership.
         let yaml_error = |err: serde_yaml::Error| body_error(&card_file, err.to_string());
         let yaml: serde_yaml::Value = serde_yaml::from_slice(&card_bytes).map_err(yaml_error)?;
-        for key in ["tips", "grippers"] {
+        for key in ["groups", "tips", "grippers"] {
             if let Some(groups) = yaml[key].as_mapping() {
                 for (group, entry) in groups {
-                    if !entry.is_mapping() {
+                    // The typed YAML reader coerces scalar keys to strings.
+                    let group = group.as_str().ok_or_else(|| {
+                        body_error(&card_file, format!("{key} keys must be strings"))
+                    })?;
+                    if key != "groups" && !entry.is_mapping() {
                         return Err(body_error(
                             &card_file,
-                            format!("{key}.{} must be a map", group.as_str().unwrap_or("?")),
+                            format!("{key}.{group} must be a map"),
                         ));
                     }
                 }
             }
         }
-        let card: RobotCard = serde_yaml::from_slice(&card_bytes).map_err(yaml_error)?;
+        let card: RobotCard = serde_yaml::from_value(yaml).map_err(|strict| {
+            // The source reader can identify the field and line on error.
+            // Only the strict value reader is allowed to accept a card.
+            let error = serde_yaml::from_slice::<RobotCard>(&card_bytes)
+                .err()
+                .unwrap_or(strict);
+            yaml_error(error)
+        })?;
         if card.schema != "rcp.card/1" {
             return Err(body_error(
                 &card_file,

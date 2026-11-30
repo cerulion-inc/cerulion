@@ -1295,27 +1295,90 @@ async fn a_cancelled_startup_clear_finishes_only_its_dispatched_stop() {
     assert!(rig.latch.load(Ordering::SeqCst));
 }
 
+async fn acknowledge_stop_without_observation(rig: &mut Rig) {
+    rig.observe(0, false).await;
+    let (stopped, ()) = tokio::join!(call(&rig.client, "estop", json!({})), async {
+        let stop = rig.driver.next().await;
+        assert_eq!(stop["tool"], "estop");
+        assert_eq!(stop["args"]["stop_generation"], 1);
+        rig.driver.outcome(&stop, "completed", None, true, 1);
+    });
+    assert_eq!(stopped.1["stop"]["generation"], 1);
+}
+
+#[tokio::test]
+async fn clear_five_ms_after_stop_waits_for_the_latched_generation() {
+    // docs/rcp.md, Arm driver tools: a clear waits for lagging stop state.
+    for _ in 0..2 {
+        let mut rig = latched_rig(0).await;
+        acknowledge_stop_without_observation(&mut rig).await;
+        // The outcome has arrived, but the newest observation still shows 0.
+        let clear = call(&rig.client, "estop_clear", json!({}));
+        tokio::pin!(clear);
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut clear)
+            .await
+            .is_err());
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+        assert!(rig.stages("estop_clear").is_empty());
+
+        rig.driver.observe(1, true);
+        let (reply, ()) = tokio::join!(clear, async {
+            let command = rig.driver.next().await;
+            assert_eq!(command["tool"], "estop_clear");
+            assert_eq!(command["args"]["stop_generation"], 1);
+            rig.driver.outcome(&command, "completed", None, false, 1);
+        });
+        assert!(!reply.0);
+        assert_eq!(reply.1["stop"]["generation"], 1);
+        assert!(!rig.latch.load(Ordering::SeqCst));
+        assert_eq!(rig.stages("estop_clear"), ["intent", "ok"]);
+    }
+}
+
+#[tokio::test]
+async fn clear_never_publishes_if_stop_feedback_stays_behind_or_jumps_past() {
+    // docs/rcp.md, Arm driver tools: a missing fresh generation is stale;
+    // a newer stop during the wait overtakes the clear.
+    for (fresh, code) in [(None, "source_stale"), (Some(2), "estop_overtaken")] {
+        let mut rig = latched_rig(0).await;
+        acknowledge_stop_without_observation(&mut rig).await;
+        let clear = rig.host.call("estop_clear", None);
+        tokio::pin!(clear);
+        // Poll into the wait before changing the snapshot. This local call
+        // does not run on a spawned MCP task while the test updates state.
+        tokio::select! {
+            biased;
+            reply = &mut clear => panic!("clear completed before its observation: {reply:?}"),
+            () = std::future::ready(()) => {}
+        }
+        if let Some(generation) = fresh {
+            let seq = rig.driver.observe(generation, true);
+            tokio::time::timeout(WAIT, async {
+                while call(&rig.client, "state", json!({})).await.1["seq"] != seq {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let result = tokio::time::timeout(WAIT, clear).await.unwrap();
+        let reply: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        assert!(rig.latch.load(Ordering::SeqCst));
+        rig.driver.drain();
+        assert!(rig.driver.seen.is_empty());
+        assert_eq!(rig.stages("estop_clear"), ["denied"]);
+    }
+}
+
 #[tokio::test]
 async fn estop_clear_is_overtaken_by_a_newer_stop() {
     // docs/rcp.md, Arm driver tools: "A newer stop wins, and the latch file
     // stays on disk."
     let overtaken = json!({"code":"estop_overtaken","message":"a newer stop is pending"});
-    // Before dispatch: the daemon sent generation 1, the driver still shows 0.
-    let mut rig = latched_rig(0).await;
-    let ((), ()) = tokio::join!(
-        async {
-            call(&rig.client, "estop", json!({})).await;
-        },
-        async {
-            let frame = rig.driver.next().await;
-            rig.driver.outcome(&frame, "completed", None, true, 1);
-        }
-    );
-    rig.observe(0, true).await;
-    let (_, reply) = call(&rig.client, "estop_clear", json!({})).await;
-    assert_eq!(reply["error"], overtaken);
-    assert!(rig.driver.quiet_for(Duration::from_millis(100)).await);
-    assert_eq!(rig.stages("estop_clear"), ["denied"]);
     // During dispatch: an estop lands after the clear frame and before its
     // acknowledgement.
     let mut rig = latched_rig(1).await;
