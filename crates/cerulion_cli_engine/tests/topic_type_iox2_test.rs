@@ -288,22 +288,26 @@ fn delivered_to(witness: &cerulion_core::CerulionSubscriber) -> usize {
 
 /// A reader thread that stops and is joined when this drops, so an assert or a
 /// send that panics before the test reaches its own join does not leave the
-/// reader running into the next test. `running` is the flag a `topic bw` or
-/// `topic echo` run stops on; a `topic type` probe has none and ends at its own
-/// one second wait, so a drop waits at most that long.
+/// reader running into the next test. The stop flag is made here and handed to
+/// the body, so the flag the guard clears is the one the body reads. A
+/// `topic bw` or `topic echo` run stops on it. A `topic type` probe and a typed
+/// listing have no loop to stop and ignore it: a drop waits until they end on
+/// their own, which is `LOCAL_FRAME_WAIT` (one second) for each topic after the
+/// topic is opened, plus the time that open takes.
 struct ReaderThread<T> {
-    running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<T>>,
 }
 
 impl<T: Send + 'static> ReaderThread<T> {
     fn spawn(
-        running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        body: impl FnOnce() -> T + Send + 'static,
+        body: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
     ) -> Self {
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let for_body = std::sync::Arc::clone(&running);
         Self {
             running,
-            handle: Some(std::thread::spawn(body)),
+            handle: Some(std::thread::spawn(move || body(for_body))),
         }
     }
 
@@ -315,9 +319,8 @@ impl<T: Send + 'static> ReaderThread<T> {
 
     /// Stop the reader, wait for it and return what it produced.
     fn finish(mut self) -> T {
-        if let Some(running) = &self.running {
-            running.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.handle
             .take()
             .expect("reader handle")
@@ -328,9 +331,8 @@ impl<T: Send + 'static> ReaderThread<T> {
 
 impl<T> Drop for ReaderThread<T> {
     fn drop(&mut self) {
-        if let Some(running) = &self.running {
-            running.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -344,7 +346,7 @@ impl<T> Drop for ReaderThread<T> {
 fn type_while(writer: &RawTopicWriter, act: impl FnOnce()) -> Result<String, String> {
     let probe = {
         let topic = writer.topic.clone();
-        ReaderThread::spawn(None, move || {
+        ReaderThread::spawn(move |_| {
             topic_type_with_scope(&topic, None, TopicScope::Local).map_err(|e| e.to_string())
         })
     };
@@ -443,7 +445,7 @@ fn type_listed(topic: &str, local_only: bool, publish: impl Fn()) -> TopicType {
     let witness = delivery_witness(topic);
     let handle = {
         let topic = topic.to_string();
-        std::thread::spawn(move || {
+        ReaderThread::spawn(move |_| {
             let walker = local_walker_from_workspace(None);
             type_local_topics(
                 &[TopicInfo { name: topic }],
@@ -458,7 +460,7 @@ fn type_listed(topic: &str, local_only: bool, publish: impl Fn()) -> TopicType {
         publish();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut typed = handle.join().expect("listing thread");
+    let mut typed = handle.finish();
     assert!(delivered_to(&witness) > 0, "no frame was delivered");
     assert_eq!(typed.topics.len(), 1);
     assert!(typed.unread.is_empty(), "read failed: {:?}", typed.unread);
@@ -563,7 +565,7 @@ fn the_typed_listing_types_every_topic_across_batches() {
         .chain(std::iter::once(&silent))
         .map(|name| TopicInfo { name: name.clone() })
         .collect();
-    let handle = std::thread::spawn(move || {
+    let handle = ReaderThread::spawn(move |_| {
         let walker = local_walker_from_workspace(None);
         type_local_topics(&listing, &walker, false, InternalTopics::Read).expect("typed listing")
     });
@@ -573,7 +575,7 @@ fn the_typed_listing_types_every_topic_across_batches() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let listing = handle.join().expect("listing thread");
+    let listing = handle.finish();
     assert!(
         listing.unread.is_empty(),
         "read failed: {:?}",
@@ -632,16 +634,13 @@ fn the_typed_listing_names_a_topic_that_sends_nothing() {
 #[serial]
 fn bw_measures_a_publisher_slower_than_one_report_a_second() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_slow");
     let writer = RawTopicWriter::new(&topic, true);
     let handle = {
         let topic = topic.clone();
-        let running = Arc::new(AtomicBool::new(true));
-        ReaderThread::spawn(Some(Arc::clone(&running)), move || {
+        ReaderThread::spawn(move |running| {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -698,8 +697,6 @@ fn bw_measures_a_publisher_slower_than_one_report_a_second() {
 #[serial]
 fn bw_sums_publishers_whose_clocks_disagree() {
     use std::num::NonZeroUsize;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
 
     let _net = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("bw_two_clocks");
@@ -707,8 +704,7 @@ fn bw_sums_publishers_whose_clocks_disagree() {
     let second = writer.second_publisher();
     let handle = {
         let topic = topic.clone();
-        let running = Arc::new(AtomicBool::new(true));
-        ReaderThread::spawn(Some(Arc::clone(&running)), move || {
+        ReaderThread::spawn(move |running| {
             let mut out: Vec<u8> = Vec::new();
             topic_bw_with_scope(
                 &topic,
@@ -1046,9 +1042,12 @@ fn a_writer_counts_the_subscribers_it_is_connected_to() {
 
 /// The wait gives up instead of hanging, and says so, when no subscriber comes,
 /// when the abort turns true first, and a count already reached returns at once
-/// even with the abort set. A wait only reads a count: a reader attached for the
-/// whole run holds no frame after any of them, and holds the frame a later send
-/// puts there, so the empty check is one that can see a frame.
+/// even with the abort set. A wait only reads a count. The two waits that give
+/// up with a reader attached (a wait for two while one is connected, by
+/// deadline and by abort) leave that reader no frame; the two before it run with
+/// nobody attached, so nothing is checked for them. The same reader then holds
+/// the frame a later send puts there, so its empty check is one that can see a
+/// frame.
 #[test]
 #[serial]
 fn the_connected_wait_ends_at_its_deadline_and_on_abort() {
@@ -1092,9 +1091,11 @@ fn the_connected_wait_ends_at_its_deadline_and_on_abort() {
     );
 }
 
-/// A send that reaches nobody fails at the send and names the topic, and leaves
-/// no frame behind for a reader that attaches later. With a reader connected,
-/// the same send passes and the reader holds the frame.
+/// A send that reaches nobody fails at the send and names the topic exactly.
+/// With a reader connected the same send passes and the reader holds that
+/// frame. It does not check what the failed send left behind: the service keeps
+/// no history, so a reader that attaches later could not see a frame whatever
+/// the send did.
 #[test]
 #[serial]
 fn a_send_to_a_writer_with_no_subscriber_fails_at_the_send() {
@@ -1114,9 +1115,8 @@ fn a_send_to_a_writer_with_no_subscriber_fails_at_the_send() {
         &format!("a send reached no subscriber on {topic} although one was connected")
     );
     let reader = RawReader::new();
-    let late = reader.attach(&topic);
+    let connected = reader.attach(&topic);
     assert!(writer.await_connected(1, Duration::from_secs(5), || false));
-    assert_eq!(late.take(), None, "the failed send left a frame behind");
     writer.publish_to_reader(&frame);
-    assert_eq!(late.take(), Some(frame));
+    assert_eq!(connected.take(), Some(frame));
 }
