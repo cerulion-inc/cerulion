@@ -508,6 +508,33 @@ async fn tip_and_gripper_calls_explain_which_stop_needs_attention() {
 }
 
 #[tokio::test]
+async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
+    // docs/rcp.md, Cartesian tip motion. A 0.10 m lever at 0.05 m/s
+    // must ramp at no more than 0.50 rad/s, even if the driver starts
+    // from 0.26 rad rather than the 0.25 rad the planner observed.
+    for _ in 0..2 {
+        let mut rig =
+            arm_vectors::Rig::start(&rotary_tip_card(), arm_vectors::URDF, true, false).await;
+        rig.observe(0, false).await;
+        let args =
+            json!({"position":{"x":0.0968912421710645,"y":0.0247403959254523,"z":0.},"speed":0.05});
+        let (reply, ()) = tokio::join!(arm_vectors::call(&rig.client, "move_tip", args), async {
+            let frame = rig.driver.next().await;
+            let joint = &frame["args"]["targets"]["shoulder"];
+            assert_eq!(frame["tool"], "move_joints");
+            assert!((joint["position"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+            let rate = joint["speed"].as_f64().unwrap();
+            assert!(rate > 0. && rate <= 0.5 + 1e-12, "{rate}");
+            assert!((0.26 - 0.25) / rate >= 0.02 - 1e-12);
+            rig.driver.outcome(&frame, "completed", None, false, 0);
+        });
+        assert!(!reply.0);
+        assert_eq!(reply.1["outcome"], "completed");
+        assert_eq!(rig.stages("move_tip"), ["intent", "ok"]);
+    }
+}
+
+#[tokio::test]
 async fn move_tip_sends_only_admitted_joint_targets_and_receipts_the_requested_tool() {
     // docs/rcp.md:878-889. An explicit approach lets the 0.1 m lever
     // swing from 0.25 to about 1 radian without twisting.

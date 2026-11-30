@@ -202,6 +202,38 @@ fn stops_without_feedback_have_no_targets_and_hold_keeps_the_latch() {
 }
 
 #[test]
+fn a_fault_that_claims_the_sync_stop_generation_cannot_be_cleared_by_that_generation() {
+    // docs/rcp.md, Arm driver tools: an e-stop has a new generation even
+    // if a driver fault already took the requested number.
+    for _ in 0..2 {
+        let mut d = Driver::default();
+        d.test_frame(sample(0, HOME, [0.0; 3]));
+        let fault = d.fault("input_dropped", None);
+        let observed = fault.observation.unwrap();
+        assert!(observed.stop.latched);
+        assert_eq!(observed.stop.generation, 1);
+        let sync = d.test_frame(estop(Some(1)));
+        assert_eq!(
+            stop_tuple(&sync.outcomes[0]),
+            (true, 2, StopMotion::Stopped)
+        );
+        let refused = refusal(&mut d, clear(1), "estop_overtaken");
+        assert_eq!(stop_tuple(&refused), (true, 2, StopMotion::Stopped));
+        assert_eq!(pose(&d), HOME);
+    }
+}
+
+#[test]
+fn a_saturated_stop_generation_stays_latched() {
+    let mut d = Driver::default();
+    d.test_frame(sample(0, HOME, [0.0; 3]));
+    d.test_frame(estop(Some(u64::MAX)));
+    let refused = refusal(&mut d, clear(u64::MAX), "estop_overtaken");
+    assert!(refused.stop.latched);
+    assert_eq!(pose(&d), HOME);
+}
+
+#[test]
 fn refused_moves_and_old_measurements_do_not_write_setpoints() {
     let mut d = Driver::default();
     d.test_frame(sample(0, HOME, [0.0; 3]));

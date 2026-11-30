@@ -225,7 +225,9 @@ impl Search<'_> {
         let task = |pose: Pose| -> Task {
             let [x, y, z] = pose.position;
             let [ax, ay, az] = scale(pose.orientation.approach, approach_weight);
-            let [rx, ry, rz] = scale(pose.orientation.across, roll_weight);
+            let axes_aligned = self.observed.toward(pose.orientation.approach);
+            let twist = add(pose.orientation.across, scale(axes_aligned.across, -1.));
+            let [rx, ry, rz] = scale(twist, roll_weight);
             [x, y, z, ax, ay, az, rx, ry, rz]
         };
         let wanted = task(self.target);
@@ -322,44 +324,32 @@ fn synchronized(
     best: &[f64],
     speed: f64,
 ) -> Targets {
-    let delta = |a: &Axis<'_>| (best[a.index] - start[a.index]).abs();
-    let moving = axes.iter().any(|a| delta(a) != 0.);
-    // The driver can start from a newer sample. Give moving plans a small
-    // travel allowance on each axis so tiny corrections do not creep.
-    let budget = |a: &Axis<'_>| {
-        if moving {
-            delta(a).max(a.max_speed * RAMP_TRAVEL_RESERVE_S)
-        } else {
-            0.
-        }
+    // The driver can start from a newer measurement. Every target,
+    // including a nominally still axis, uses some of the same speed budget.
+    let span = |axis: &Axis<'_>| {
+        (best[axis.index] - start[axis.index])
+            .abs()
+            .max(axis.max_speed * RAMP_TRAVEL_RESERVE_S)
     };
-    // Include the allowance in the tip speed bound. A rotating joint sweeps
-    // its angle times the downstream lever length; translations add directly.
-    let mut targets = axes.iter().peekable();
-    let mut reach = norm(tip.point);
-    let mut travel = 0.;
-    for (i, s) in chain.iter().enumerate() {
-        if let Some(axis) = targets.next_if(|a| a.index == i) {
-            let span = budget(axis);
-            travel += if s.slide { span } else { reach * span };
+    let mut commanded = axes.iter().peekable();
+    let (mut reach, mut travel) = (norm(tip.point), 0.);
+    for (i, segment) in chain.iter().enumerate() {
+        if let Some(axis) = commanded.next_if(|axis| axis.index == i) {
+            let scale = if segment.slide { 1. } else { reach };
+            travel += scale * span(axis);
         }
-        if s.slide {
+        if segment.slide {
             reach += best[i].abs().max(start[i].abs());
         }
-        reach += norm(s.origin);
+        reach += norm(segment.origin);
     }
     let duration = axes
         .iter()
-        .fold(travel / speed, |t, a| t.max(budget(a) / a.max_speed));
+        .fold(travel / speed, |t, a| t.max(span(a) / a.max_speed));
     axes.into_iter()
         .map(|a| {
             let position = best[a.index];
-            let span = budget(&a);
-            let speed = if span == 0. {
-                a.max_speed
-            } else {
-                (span / duration).min(a.max_speed)
-            };
+            let speed = (span(&a) / duration).min(a.max_speed);
             (a.name.to_owned(), JointTarget { position, speed })
         })
         .collect()
@@ -515,6 +505,51 @@ mod tests {
     }
 
     #[test]
+    fn ranking_and_reporting_measure_the_same_roll_near_a_reversal() {
+        // docs/rcp.md, Cartesian tip motion: compare direct observed-to-plan
+        // twist. Turning +Z about +Y by 179 degrees also carries +X along
+        // the same right-handed rotation, with no twist.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let (sine, cosine) = 1_f64.to_radians().sin_cos();
+        let direct = Orientation {
+            approach: [sine, 0., -cosine],
+            across: [-cosine, 0., -sine],
+        };
+        let through_request = Orientation {
+            approach: [0., sine, -cosine],
+            across: X,
+        };
+        let placement = |orientation| Pose {
+            position: [0.; 3],
+            orientation,
+        };
+        let search = Search {
+            tip: placement(observed),
+            chain: &[],
+            axes: &[],
+            start: &[],
+            observed,
+            target: placement(through_request),
+        };
+        for _ in 0..2 {
+            let kept = search.rank(placement(direct), &[]);
+            let flipped = search.rank(
+                placement(Orientation {
+                    across: scale(direct.across, -1.),
+                    ..direct
+                }),
+                &[],
+            );
+            assert!(kept.fits());
+            assert!(!flipped.fits());
+            assert!(observed.roll_change_deg(direct) < 1e-9);
+        }
+    }
+
+    #[test]
     fn a_newer_driver_sample_does_not_stall_a_small_tip_correction() {
         // docs/rcp.md:807-812, 877-878. Two unit levers give the shoulder twice
         // the tip speed contribution of the wrist. The driver sees 3 milliradians
@@ -561,6 +596,7 @@ mod tests {
         let stationary = synchronized(&tip, &chain, axes(), &start, &start, 0.05);
         assert!(stationary
             .values()
-            .all(|q| q.position == 0. && q.speed == 10.));
+            .all(|q| q.position == 0. && q.speed > 0.));
+        assert!(stationary["wrist"].speed + 2. * stationary["shoulder"].speed <= 0.05 + 1e-12);
     }
 }
