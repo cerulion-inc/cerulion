@@ -28,6 +28,19 @@ the same directional slip rule when a measured release falls short of open.
 A driver stop, daemon e-stop, session end, loss of obstruction or another
 published target for the jaw invalidates the baseline.
 
+## Release fixture confirmation
+
+`body/release.rs` fingerprints the selected `rcp.yaml` or `rcp-depth.yaml`
+by its own path and bytes. Each variant needs a separate digest in
+`body/release_fixtures.txt`. Confirmation compares the hashed manifest, graph
+and card with the bytes the daemon already loaded.
+
+An `assets.lock` names its URDF with a top-level `urdf` path under `assets/`.
+It must select exactly one SHA-256 pin from `sources[].files`, using the source's
+`dest` as its prefix. The pinned URDF digest must match the loaded Body URDF.
+After a fixture matches the release list, the daemon checks the fetched bytes
+and applies size and entry limits to pinned files only.
+
 ## Tests
 
 - In-process tests use isolated `init_for_test` shared memory and unique topics.

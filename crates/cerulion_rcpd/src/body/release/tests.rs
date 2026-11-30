@@ -6,9 +6,13 @@ const GRAPH: &str = "graphs/sim.yaml";
 const ROBOT: &str = r#"<robot name="arm"/>"#;
 const URDF_ASSET: &str = "assets/so_arm100/Simulation/SO101/so101_new_calib.urdf";
 const PIN: &str = "d16cc6f0dcfa316016f58c136e97481eab0244486a4b2cb0b666ca985d563fb7";
+const DEPTH_TEXT: &str = "robot: arm\ngraph: graphs/sim.yaml\n# RGB-D\n";
 // Independently derived with Python hashlib and struct.pack from these file bytes.
-const DIGEST: &str = "30191488ea0dc76ae9202082a0c82767254fc013bd18d4788bfac5602e9aaa2a";
+const DIGEST: &str = "fc7b8531e887fb4cfc794352f227157d9b6601209b0bdaba9aebde6e6ce71fdf";
+const DEPTH_DIGEST: &str = "0872eaea92c5a839ffff5f5e2df36c76fa97b09729833d5178aad9308050931e";
+const PANDA_DIGEST: &str = "20aa06a5e07e86643fcbac3c5c43331b21c6b3b10d42187c5cdec39582869680";
 const FILES: &[(&str, &str)] = &[
+    (WORKSPACE, "[workspace]\nmembers = [\"nodes/*\"]\n"),
     (MANIFEST, "robot: arm\ngraph: graphs/sim.yaml\n"),
     (GRAPH, "prefix: arm\nnodes:\n  - {id: arm, type: arm}\n"),
     (CARD, "schema: rcp.card/1\nidentity: {make: Example, model: Arm, serial: unknown, hardware_revision: unknown, firmware: unknown}\nembodiment: arm\ngroups: {}\nsensors: []\n"),
@@ -35,12 +39,13 @@ fn node(name: &str) -> DeclaredNode {
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let lock = format!(
-        r#"{{"sources":[{{"dest":"so_arm100","files":{{"Simulation/SO101/so101_new_calib.urdf":"{PIN}"}}}}]}}"#
+        r#"{{"urdf":"so_arm100/Simulation/SO101/so101_new_calib.urdf","sources":[{{"dest":"so_arm100","files":{{"Simulation/SO101/so101_new_calib.urdf":"{PIN}"}}}}]}}"#
     );
     for (path, contents) in FILES.iter().copied() {
         put(dir.path(), path, contents);
     }
     put(dir.path(), ASSETS, &format!("{lock}\n"));
+    put(dir.path(), DEPTH_MANIFEST, DEPTH_TEXT);
     put(dir.path(), URDF, ROBOT);
     put(dir.path(), URDF_ASSET, ROBOT);
     dir
@@ -81,33 +86,111 @@ fn only_a_listed_workspace_with_matching_sources_confirms_the_body() {
 }
 
 #[test]
+fn one_release_list_confirms_simulations_with_different_urdf_pins() {
+    // docs/rcp.md: Release-listed simulations.
+    const DEST: &str = "vendor/franka";
+    const FILE: &str = "description/panda_hand.urdf";
+    const PANDA: &str = r#"<robot name="panda"/>"#;
+    const PANDA_PIN: &str = "c1c09b8514de9e389279c833ea2ef4382348f1558dc5cf045251ebbb9b6e60d3";
+    let arm = fixture();
+    let panda = fixture();
+    let list = format!("arm {DIGEST}\npanda {PANDA_DIGEST}\n");
+    let lock = format!(
+        "{{\"urdf\":\"{DEST}/{FILE}\",\"sources\":[{{\"dest\":\"{DEST}\",\"files\":{{\"{FILE}\":\"{PANDA_PIN}\"}}}}]}}\n"
+    );
+    put(panda.path(), ASSETS, &lock);
+    put(panda.path(), URDF, PANDA);
+    put(panda.path(), &format!("assets/{DEST}/{FILE}"), PANDA);
+    fs::remove_file(panda.path().join(URDF_ASSET)).unwrap();
+    assert_plan(&load(arm.path(), MANIFEST, &list), None);
+    assert_plan(&load(panda.path(), MANIFEST, &list), None);
+    assert_plan(
+        &load(panda.path(), MANIFEST, &format!("arm {DIGEST}")),
+        Some("fixture_not_listed"),
+    );
+}
+
+#[test]
+fn the_depth_manifest_needs_its_own_release_entry() {
+    // docs/rcp.md: Release-listed simulations.
+    let dir = fixture();
+    let base = dir.path();
+    let depth = format!("arm-depth {DEPTH_DIGEST}\n");
+    let rgb = format!("arm {DIGEST}\n");
+    for _ in 0..2 {
+        assert_plan(&load(base, DEPTH_MANIFEST, &depth), None);
+    }
+    assert_plan(
+        &load(base, DEPTH_MANIFEST, &rgb),
+        Some("fixture_not_listed"),
+    );
+    assert_plan(&load(base, MANIFEST, &depth), Some("fixture_not_listed"));
+    let list = format!("{rgb}{depth}");
+    assert_plan(&load(base, MANIFEST, &list), None);
+    assert_plan(&load(base, DEPTH_MANIFEST, &list), None);
+    let workspace = fs::read_to_string(base.join(WORKSPACE)).unwrap();
+    put(base, WORKSPACE, &format!("{workspace} "));
+    assert_plan(&load(base, MANIFEST, &list), Some("fixture_not_listed"));
+    assert_plan(
+        &load(base, DEPTH_MANIFEST, &list),
+        Some("fixture_not_listed"),
+    );
+    put(base, WORKSPACE, &workspace);
+    fs::remove_file(base.join(MANIFEST)).unwrap();
+    assert_plan(&load(base, DEPTH_MANIFEST, &list), None);
+    put(base, "other.yaml", DEPTH_TEXT);
+    assert_plan(&load(base, "other.yaml", &list), Some("manifest_name"));
+    #[cfg(unix)]
+    {
+        put(base, "elsewhere/depth.yaml", DEPTH_TEXT);
+        fs::remove_file(base.join(DEPTH_MANIFEST)).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere/depth.yaml"), base.join(DEPTH_MANIFEST))
+            .unwrap();
+        assert_plan(
+            &load(base, DEPTH_MANIFEST, &list),
+            Some("fixture_entry_unavailable"),
+        );
+    }
+}
+
+#[test]
 fn confirmation_binds_the_bytes_already_parsed() {
     // docs/rcp.md: Release-listed simulations. Another listed digest cannot
     // confirm a workspace whose manifest, graph or card was replaced after load.
     for (file, digest, reason) in [
         (
             MANIFEST,
-            "188843b7c8512157a071f8471549c27fb82f530f6180f7d8afbb0e5adbb76eb1",
+            "594e64d18ecbb0aa5f534099e23c4aa5253049bf12042ab9bd8d45f041d0ecd9",
+            "manifest_changed",
+        ),
+        (
+            DEPTH_MANIFEST,
+            "98b9999c6dc517582ff1d8d0dbcba8406e75114bd5e1c84bc17086867ad6c914",
             "manifest_changed",
         ),
         (
             GRAPH,
-            "8f03b76688bcad1924f5a599aa7e2ae74a4dafcb04aec1069ff63fad9aa23e26",
+            "3f9e63c854e52d49edfa45b53bc577ef4585d3cd8172206b0c8e61e4bfaff867",
             "graph_changed",
         ),
         (
             CARD,
-            "b019821a29100f91f5caf995ed84bc5ef6c242bc65a9a5d139b954edf111057c",
+            "86cb63ee0626877a90e44368665c03e5212dedafe59bc4c6eb2fbeb3f34626a8",
             "robot_card_changed",
         ),
         (URDF, DIGEST, "urdf_unavailable"),
     ] {
         let dir = fixture();
         let base = dir.path();
-        let manifest = base.join(MANIFEST);
+        let manifest_name = if file == DEPTH_MANIFEST {
+            DEPTH_MANIFEST
+        } else {
+            MANIFEST
+        };
+        let manifest = base.join(manifest_name);
         let text = fs::read_to_string(&manifest).unwrap();
         let graph = fs::read_to_string(base.join(GRAPH)).unwrap();
-        let mut body = load(base, MANIFEST, "");
+        let mut body = load(base, manifest_name, "");
         if file == URDF {
             fs::remove_file(base.join(file)).unwrap();
         } else {
@@ -115,7 +198,9 @@ fn confirmation_binds_the_bytes_already_parsed() {
             put(base, file, &format!("{original} "));
         }
         assert_eq!(
-            fingerprint(base, GRAPH, &[node("arm")]).unwrap().digest,
+            fingerprint(base, manifest_name, GRAPH, &[node("arm")])
+                .unwrap()
+                .digest,
             digest
         );
         confirm(
@@ -183,25 +268,25 @@ fn changing_any_hashed_file_unlists_the_workspace() {
     let dir = fixture();
     let base = dir.path();
     let list = format!("arm {DIGEST}");
-    let read = || fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    let read = || fingerprint(base, MANIFEST, GRAPH, &[node("arm")]).unwrap();
     assert_eq!(read().digest, DIGEST);
     for path in FILES.iter().map(|(path, _)| *path).chain([ASSETS]) {
         let contents = fs::read_to_string(base.join(path)).unwrap();
         put(base, path, &format!("{contents} "));
         assert_eq!(
-            read().classify(&list, PIN),
-            Plan::Real("fixture_not_listed"),
+            load(base, MANIFEST, &list).simulation_refusal(),
+            Some("fixture_not_listed"),
             "changed {path}"
         );
         put(base, path, &contents);
     }
     assert!(matches!(
-        fingerprint(base, GRAPH, &[node("arm"), node("new")]),
+        fingerprint(base, MANIFEST, GRAPH, &[node("arm"), node("new")]),
         Err("node_manifest_unavailable")
     ));
     put(base, "nodes/new/Cargo.toml", "[package]\nname = \"new\"\n");
     assert_eq!(
-        fingerprint(base, GRAPH, &[node("arm"), node("new")])
+        fingerprint(base, MANIFEST, GRAPH, &[node("arm"), node("new")])
             .unwrap()
             .classify(&list, PIN),
         Plan::Real("fixture_not_listed")
@@ -217,7 +302,7 @@ fn static_fixture_limits_refuse_oversize_records_and_too_many_entries() {
         .set_len((MAX_BYTES + 1) as u64)
         .unwrap();
     assert!(matches!(
-        fingerprint(oversized.path(), GRAPH, &[node("arm")]),
+        fingerprint(oversized.path(), MANIFEST, GRAPH, &[node("arm")]),
         Err("fixture_size_limit")
     ));
 
@@ -228,7 +313,7 @@ fn static_fixture_limits_refuse_oversize_records_and_too_many_entries() {
         fs::write(too_many.path().join(format!("nodes/arm/src/{i}")), "").unwrap();
     }
     assert!(matches!(
-        fingerprint(too_many.path(), GRAPH, &[node("arm")]),
+        fingerprint(too_many.path(), MANIFEST, GRAPH, &[node("arm")]),
         Err("fixture_entry_limit")
     ));
 }
@@ -241,20 +326,20 @@ fn the_fixture_walk_rejects_escaping_and_non_regular_entries() {
     let base = dir.path();
     let nodes = [node("arm")];
     assert!(matches!(
-        fingerprint(base, "graphs/../graphs/sim.yaml", &nodes),
+        fingerprint(base, MANIFEST, "graphs/../graphs/sim.yaml", &nodes),
         Err("fixture_entry_unavailable")
     ));
     // A link named like the skipped build folder is still refused.
     let alias = base.join("nodes/arm/target");
     std::os::unix::fs::symlink(".", &alias).unwrap();
     assert!(matches!(
-        fingerprint(base, GRAPH, &nodes),
+        fingerprint(base, MANIFEST, GRAPH, &nodes),
         Err("fixture_entry_unavailable")
     ));
     fs::remove_file(alias).unwrap();
     let _socket = std::os::unix::net::UnixListener::bind(base.join("scene/socket")).unwrap();
     assert!(matches!(
-        fingerprint(base, GRAPH, &nodes),
+        fingerprint(base, MANIFEST, GRAPH, &nodes),
         Err("fixture_entry_type")
     ));
 }
@@ -262,37 +347,88 @@ fn the_fixture_walk_rejects_escaping_and_non_regular_entries() {
 #[test]
 fn assets_lock_requires_one_valid_pin_for_the_fetched_urdf() {
     // docs/rcp.md: Release-listed simulations.
+    const DEST: &str = "so_arm100";
     const FILE: &str = "Simulation/SO101/so101_new_calib.urdf";
     let source = |dest, fields| format!(r#"{{"dest":"{dest}","files":{{{fields}}}}}"#);
     let pin = |digest: &str| format!(r#""{FILE}":"{digest}""#);
-    let matching = source("so_arm100", pin(&PIN.to_ascii_uppercase()));
+    let matching = source(DEST, pin(&PIN.to_ascii_uppercase()));
     let decoy = source("other", pin(PIN));
-    let lock = |sources| format!(r#"{{"sources":[{sources}]}}"#);
+    let lock = |sources| format!(r#"{{"urdf":"{DEST}/{FILE}","sources":[{sources}]}}"#);
+    let dir = fixture();
+    let base = dir.path();
     for (name, text) in [
         ("syntax", "{".to_owned()),
-        ("missing sources", "{}".to_owned()),
+        ("missing urdf", format!(r#"{{"sources":[{matching}]}}"#)),
+        ("missing sources", format!(r#"{{"urdf":"{DEST}/{FILE}"}}"#)),
+        ("array lock", format!(r#"["{DEST}/{FILE}",[{matching}]]"#)),
+        (
+            "duplicate urdf key",
+            format!(r#"{{"urdf":"{DEST}/{FILE}","urdf":"{DEST}/{FILE}","sources":[{matching}]}}"#),
+        ),
+        (
+            "duplicate dest key",
+            lock(format!(
+                r#"{{"dest":"{DEST}","dest":"{DEST}","files":{{{}}}}}"#,
+                pin(PIN)
+            )),
+        ),
+        (
+            "array source",
+            lock(format!(r#"["{DEST}",{{{}}}]"#, pin(PIN))),
+        ),
+        (
+            "split duplicate urdf",
+            format!(
+                r#"{{"urdf":"a/b/c.urdf","sources":[{{"dest":"a","files":{{"b/c.urdf":"{PIN}"}}}},{{"dest":"a/b","files":{{"c.urdf":"{PIN}"}}}}]}}"#
+            ),
+        ),
         (
             "wrong files shape",
-            r#"{"sources":[{"dest":"so_arm100","files":[]}]}"#.to_owned(),
+            lock(format!(r#"{{"dest":"{DEST}","files":[]}}"#)),
         ),
         ("missing source", lock(decoy.clone())),
         ("duplicate source", lock(format!("{matching},{matching}"))),
-        ("missing pin", lock(source("so_arm100", String::new()))),
+        ("missing pin", lock(source(DEST, String::new()))),
         (
             "duplicate pin",
-            lock(source("so_arm100", format!("{0},{0}", pin(PIN)))),
+            lock(source(DEST, format!("{0},{0}", pin(PIN)))),
         ),
-        ("short pin", lock(source("so_arm100", pin("ab")))),
-        (
-            "non-hex pin",
-            lock(source("so_arm100", pin(&"g".repeat(64)))),
-        ),
+        ("short pin", lock(source(DEST, pin("ab")))),
+        ("non-hex pin", lock(source(DEST, pin(&"g".repeat(64))))),
     ] {
-        assert_eq!(pinned_urdf(text.as_bytes()), None, "{name}");
+        put(base, ASSETS, &text);
+        assert_eq!(
+            load(base, MANIFEST, "").simulation_refusal(),
+            Some("assets_lock_urdf_pin"),
+            "{name}"
+        );
     }
+    for urdf in [
+        "../body/robot.urdf",
+        "so_arm100/unpinned.urdf",
+        "",
+        "/so_arm100/robot.urdf",
+        "so_arm100/robot.urdf/",
+        "so_arm100//robot.urdf",
+        "so_arm100/./robot.urdf",
+        r"so_arm100\robot.urdf",
+    ] {
+        let value = serde_json::json!({"urdf": urdf, "sources": [
+            {"dest": DEST, "files": {(FILE): PIN}}
+        ]});
+        put(base, ASSETS, &value.to_string());
+        assert_eq!(
+            load(base, MANIFEST, "").simulation_refusal(),
+            Some("assets_lock_urdf_pin"),
+            "{urdf:?}"
+        );
+    }
+    put(base, ASSETS, &lock(format!("{decoy},{matching}")));
     assert_eq!(
-        pinned_urdf(lock(format!("{decoy},{matching}")).as_bytes()).as_deref(),
-        Some(PIN)
+        fingerprint(base, MANIFEST, GRAPH, &[node("arm")])
+            .unwrap()
+            .urdf_pin,
+        PIN
     );
 }
 
@@ -303,14 +439,14 @@ const MESH: &str = "assets/mujoco_menagerie/robotstudio_so101/assets/base.stl";
 const MODEL_BYTES: &str = "<mujoco model=\"so101\"/>\n";
 const MESH_BYTES: &str = "solid base\nendsolid base\n";
 const ASSET_LOCK: &str = concat!(
-    r#"{"sources":[{"dest":"mujoco_menagerie","files":{"#,
+    r#"{"urdf":"so_arm100/Simulation/SO101/so101_new_calib.urdf","sources":[{"dest":"mujoco_menagerie","files":{"#,
     r#""robotstudio_so101/so101.xml":"8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3a","#,
     r#""robotstudio_so101/assets/base.stl":"17cdb4bc1bfec74845b5652821699965997ab8100f9061da4db0f70ceacea7fa"}},"#,
     r#"{"dest":"so_arm100","files":{"#,
     r#""Simulation/SO101/so101_new_calib.urdf":"d16cc6f0dcfa316016f58c136e97481eab0244486a4b2cb0b666ca985d563fb7"}}]}"#,
     "\n"
 );
-const ASSET_DIGEST: &str = "2a63c3258889d9bca1024bc1271fbf15acd2ac146f50d5c30b11217662e8c489";
+const ASSET_DIGEST: &str = "b58d18d465d468ec2e3e553190e8ccfc106ed23143db281617d99162e3d4dfff";
 
 fn asset_fixture() -> tempfile::TempDir {
     let dir = fixture();
@@ -329,12 +465,13 @@ fn a_listed_fixture_confirms_only_while_every_pinned_asset_holds_its_pin() {
     for _ in 0..2 {
         assert_plan(&load(base, MANIFEST, &list), None);
     }
-    // A file the lock does not pin is not checked.
-    put(
-        base,
-        "assets/mujoco_menagerie/robotstudio_so101/notes.txt",
-        "x",
-    );
+    // An unpinned file does not count against the pinned asset size limit.
+    const CACHE: &str = "assets/unpinned_cache/large.bin";
+    put(base, CACHE, "");
+    File::create(base.join(CACHE))
+        .unwrap()
+        .set_len(MAX_ASSET_BYTES + 1)
+        .unwrap();
     assert_plan(&load(base, MANIFEST, &list), None);
     // An unlisted workspace reports that first.
     put(base, MESH, "edited");
@@ -359,7 +496,7 @@ fn a_listed_fixture_confirms_only_while_every_pinned_asset_holds_its_pin() {
         put(base, path, &format!("{bytes} "));
         assert_plan(&load(base, MANIFEST, &list), Some("asset_changed"));
         // The same length, other bytes.
-        put(base, path, &bytes.replace('o', "0"));
+        put(base, path, &bytes.replacen('o', "0", 1));
         assert_plan(&load(base, MANIFEST, &list), Some("asset_changed"));
         fs::remove_file(base.join(path)).unwrap();
         assert_plan(&load(base, MANIFEST, &list), Some("asset_unavailable"));
@@ -399,7 +536,7 @@ fn the_asset_check_refuses_too_many_pins_and_oversize_files() {
     // docs/rcp.md: Release-listed simulations.
     let dir = asset_fixture();
     let base = dir.path();
-    let mut fixture = fingerprint(base, GRAPH, &[node("arm")]).unwrap();
+    let mut fixture = fingerprint(base, MANIFEST, GRAPH, &[node("arm")]).unwrap();
     assert_eq!(fixture.digest, ASSET_DIGEST);
     assert_eq!(
         fixture.assets.keys().collect::<Vec<_>>(),
@@ -420,15 +557,66 @@ fn the_asset_check_refuses_too_many_pins_and_oversize_files() {
 }
 
 #[test]
-fn every_pin_in_the_lock_must_be_a_string() {
+fn every_pinned_asset_requires_a_relative_path_and_a_sha256_pin() {
     // docs/rcp.md: Release-listed simulations.
     let dir = asset_fixture();
     let pin = r#""8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3a""#;
-    put(dir.path(), ASSETS, &ASSET_LOCK.replace(pin, "5"));
-    assert!(matches!(
-        fingerprint(dir.path(), GRAPH, &[node("arm")]),
-        Err("assets_lock_pins")
-    ));
+    for (from, to) in [
+        (pin, "5"),
+        (
+            pin,
+            r#""8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3g""#,
+        ),
+        ("mujoco_menagerie", "../mujoco_menagerie"),
+        ("mujoco_menagerie", "mujoco_menagerie/"),
+        (
+            "robotstudio_so101/so101.xml",
+            "/robotstudio_so101/so101.xml",
+        ),
+        (
+            "robotstudio_so101/so101.xml",
+            "robotstudio_so101//so101.xml",
+        ),
+        (
+            "robotstudio_so101/so101.xml",
+            "robotstudio_so101/./so101.xml",
+        ),
+        (
+            "robotstudio_so101/so101.xml",
+            r"robotstudio_so101\\so101.xml",
+        ),
+    ] {
+        put(dir.path(), ASSETS, &ASSET_LOCK.replace(from, to));
+        assert_eq!(
+            load(dir.path(), MANIFEST, "").simulation_refusal(),
+            Some("assets_lock_pins"),
+            "{to}"
+        );
+    }
+    // Repeated non-URDF pins (same key or split across dest/path) are refused too.
+    for (name, extra) in [
+        (
+            "repeated non-urdf key",
+            ASSET_LOCK.replace(
+                r#""robotstudio_so101/so101.xml":"8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3a","#,
+                r#""robotstudio_so101/so101.xml":"8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3a","robotstudio_so101/so101.xml":"17cdb4bc1bfec74845b5652821699965997ab8100f9061da4db0f70ceacea7fa","#,
+            ),
+        ),
+        (
+            "split duplicate non-urdf path",
+            ASSET_LOCK.replace(
+                r#"{"dest":"so_arm100""#,
+                r#"{"dest":"mujoco_menagerie/robotstudio_so101","files":{"so101.xml":"8c6c29ee6414c458fe07d06fd6565a30c0a8caf23f97895c9eded0215c409e3a"}},{"dest":"so_arm100""#,
+            ),
+        ),
+    ] {
+        put(dir.path(), ASSETS, &extra);
+        assert_eq!(
+            load(dir.path(), MANIFEST, "").simulation_refusal(),
+            Some("assets_lock_pins"),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -470,19 +658,36 @@ fn so101_release_list_matches_workspace() {
         .into_iter()
         .map(|n| node(&n.node_type))
         .collect();
-    let fixture = fingerprint(&base, graph, &nodes).expect("read SO-101 fixture inputs");
+    let fixture = fingerprint(&base, MANIFEST, graph, &nodes).expect("read SO-101 fixture inputs");
     // assets.lock pins 20 menagerie files and 15 SO-ARM100 files.
     assert_eq!(fixture.assets.len(), 35);
     assert!(fixture
         .assets
         .keys()
         .all(|path| path.starts_with("assets/")));
-    let expected = format!("rcp_so101 {}\n", fixture.digest);
+    let entries: Vec<_> = RELEASE_FIXTURES
+        .lines()
+        .filter_map(|line| line.strip_prefix("rcp_so101 "))
+        .collect();
+    let [current] = entries.as_slice() else {
+        panic!("the release list must contain exactly one rcp_so101 entry");
+    };
     if std::env::var("UPDATE_RELEASE_FIXTURES").as_deref() == Ok("1") {
-        fs::write(crate_dir.join("src/body/release_fixtures.txt"), expected).unwrap();
+        let expected = format!("rcp_so101 {}\n", fixture.digest);
+        let updated: String = RELEASE_FIXTURES
+            .split_inclusive('\n')
+            .map(|line| {
+                if line.starts_with("rcp_so101 ") {
+                    expected.as_str()
+                } else {
+                    line
+                }
+            })
+            .collect();
+        fs::write(crate_dir.join("src/body/release_fixtures.txt"), updated).unwrap();
     } else {
         assert_eq!(
-            RELEASE_FIXTURES, expected,
+            *current, fixture.digest,
             "run the test with UPDATE_RELEASE_FIXTURES=1 to update the release list"
         );
     }

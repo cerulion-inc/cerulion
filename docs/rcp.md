@@ -742,12 +742,19 @@ inspect each difference.
 
 Under RCP 2, the daemon logs `plan=simulation` only when the workspace
 matches a release-listed fixture and the loaded `body/robot.urdf` digest
-matches the fetched URDF pin in `assets.lock`. Otherwise it logs `plan=real` and
-the Body stays `unconfirmed`. The info log gives a `reason` for that choice.
+matches the fetched URDF pin in `assets.lock`. The lock's top-level `urdf`
+names that pin as `<dest>/<path>` relative to `assets/`. Each component must
+be nonempty and cannot be `.`, `..` or contain a backslash. The path must
+identify a file with a valid SHA-256 pin in the lock. Otherwise the daemon
+logs `plan=real` and the Body stays `unconfirmed`. The info log gives a
+`reason` for that choice.
 
-The fixture digest covers `rcp.yaml`, its graph YAML, `body/robot-card.yaml`,
+The fixture digest covers the workspace `Cargo.toml`, the selected manifest
+(`rcp.yaml` or `rcp-depth.yaml`), its graph YAML, `body/robot-card.yaml`,
 `assets.lock`, the graph's `nodes/<type>/` directories, `scene/`,
-`sim/pyproject.toml` and `sim/uv.lock`. It skips each node crate's own
+`sim/pyproject.toml` and `sim/uv.lock`. A workspace that offers both an RGB
+default and an RGB-D variant needs a release entry for each. Other manifest
+names are ineligible. The digest skips each node crate's own
 `target` build directory (directly under `nodes/<type>/`) and regular files
 named `.DS_Store`. It hashes the remaining relative file paths and exact
 bytes in sorted path order. Changing any of those files, adding an unlisted
@@ -771,7 +778,7 @@ keeps the Body unconfirmed with `reason` `asset_unavailable`, and an edited one
 with `asset_changed`. A lock that pins more than 4096 files, or more than
 256 MiB in total, is refused the same way (`asset_entry_limit`,
 `asset_size_limit`). Files under `assets/` that the lock does not pin are not
-checked.
+checked and do not count toward these limits.
 
 ### Arm driver tools
 

@@ -1,4 +1,5 @@
 {
+  "urdf": "so_arm100/Simulation/SO101/so101_new_calib.urdf",
   "sources": [
     {
       "name": "mujoco_menagerie",
