@@ -408,7 +408,8 @@ message class, or a schema name with `schemas=`.
 A bag recorded before schema hash recipe 4 carries the earlier hash for every
 type that holds a variable-size nested field or a nested array (such as
 `sensor_msgs/Image`, through its `std_msgs/Header`), so `view()` with the
-current class raises `SchemaMismatch` for those records.
+current class raises `SchemaMismatch` for those records. `cerulion bag migrate`
+writes such a bag with the current hashes, and `view()` then accepts it.
 A record whose embedded wire header is shorter than 40 bytes, or whose
 `total_size` disagrees with the record length, raises `BagError`. An
 unknown topic filter raises `ValueError`.
