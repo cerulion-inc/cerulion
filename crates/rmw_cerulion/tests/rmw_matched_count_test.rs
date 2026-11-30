@@ -38,7 +38,9 @@
 
 use serial_test::serial;
 use std::ffi::CString;
+use std::mem::ManuallyDrop;
 use std::os::raw::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -133,6 +135,63 @@ unsafe fn setup_node(name: &str) -> (*mut ffi::rmw_context_t, *mut ffi::rmw_node
     (context, node)
 }
 
+/// Asserts an `rmw_destroy_*` result, except while a failed assert is already
+/// unwinding: a second panic there would abort the whole test binary.
+fn assert_destroyed(what: &str, ret: ffi::rmw_ret_t) {
+    if !std::thread::panicking() {
+        assert_eq!(ret, RMW_RET_OK, "{what} did not destroy cleanly");
+    }
+}
+
+/// A node that destroys itself on drop. A test that fails an assert halfway
+/// still frees the node's iceoryx2 ports before the next test in the binary
+/// opens its own; a call written at the end of the body would never run.
+struct Node(*mut ffi::rmw_node_t);
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `rmw_create_node` and is destroyed once.
+        assert_destroyed("node", unsafe { rmw_destroy_node(self.0) });
+    }
+}
+
+/// A publisher that destroys itself on drop. Declare it after its [`Node`], so
+/// it drops first.
+struct Publisher {
+    node: *mut ffi::rmw_node_t,
+    ptr: *mut ffi::rmw_publisher_t,
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        // SAFETY: both came from the rmw create calls and are destroyed once.
+        assert_destroyed("publisher", unsafe {
+            rmw_destroy_publisher(self.node, self.ptr)
+        });
+    }
+}
+
+/// A subscription that destroys itself on drop. Declare it after its [`Node`].
+struct Subscription {
+    node: *mut ffi::rmw_node_t,
+    ptr: *mut ffi::rmw_subscription_t,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // SAFETY: both came from the rmw create calls and are destroyed once.
+        assert_destroyed("subscription", unsafe {
+            rmw_destroy_subscription(self.node, self.ptr)
+        });
+    }
+}
+
+/// [`setup_node`], with the node owned by a guard.
+unsafe fn setup_owned_node(name: &str) -> (*mut ffi::rmw_context_t, Node) {
+    let (context, node) = setup_node(name);
+    (context, Node(node))
+}
+
 fn qos(durability: u32, depth: usize) -> ffi::rmw_qos_profile_t {
     ffi::rmw_qos_profile_t {
         history: ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST,
@@ -160,11 +219,14 @@ unsafe fn create_publisher(
     ts: *const ffi::rosidl_message_type_support_t,
     topic: &CString,
     profile: &ffi::rmw_qos_profile_t,
-) -> *mut ffi::rmw_publisher_t {
+) -> Publisher {
     let options: ffi::rmw_publisher_options_t = std::mem::zeroed();
     let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), profile, &options);
     assert!(!publisher.is_null(), "publisher creation failed");
-    publisher
+    Publisher {
+        node,
+        ptr: publisher,
+    }
 }
 
 unsafe fn create_subscription(
@@ -172,27 +234,30 @@ unsafe fn create_subscription(
     ts: *const ffi::rosidl_message_type_support_t,
     topic: &CString,
     profile: &ffi::rmw_qos_profile_t,
-) -> *mut ffi::rmw_subscription_t {
+) -> Subscription {
     let options: ffi::rmw_subscription_options_t = std::mem::zeroed();
     let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), profile, &options);
     assert!(!subscription.is_null(), "subscription creation failed");
-    subscription
+    Subscription {
+        node,
+        ptr: subscription,
+    }
 }
 
 /// What `rmw_publisher_count_matched_subscriptions` reports for `publisher`.
-unsafe fn matched(publisher: *const ffi::rmw_publisher_t) -> usize {
+unsafe fn matched(publisher: &Publisher) -> usize {
     let mut count = usize::MAX;
     assert_eq!(
-        rmw_publisher_count_matched_subscriptions(publisher, &mut count),
+        rmw_publisher_count_matched_subscriptions(publisher.ptr, &mut count),
         RMW_RET_OK
     );
     count
 }
 
-unsafe fn publish(publisher: *const ffi::rmw_publisher_t, message: CPoint) {
+unsafe fn publish(publisher: &Publisher, message: CPoint) {
     assert_eq!(
         rmw_publish(
-            publisher,
+            publisher.ptr,
             &message as *const _ as *const c_void,
             std::ptr::null_mut()
         ),
@@ -201,12 +266,12 @@ unsafe fn publish(publisher: *const ffi::rmw_publisher_t, message: CPoint) {
 }
 
 /// One take from `subscription`: the message, or `None` when nothing was there.
-unsafe fn take(subscription: *const ffi::rmw_subscription_t) -> Option<CPoint> {
+unsafe fn take(subscription: &Subscription) -> Option<CPoint> {
     let mut out = CPoint::default();
     let mut taken = false;
     assert_eq!(
         rmw_take(
-            subscription,
+            subscription.ptr,
             &mut out as *mut _ as *mut c_void,
             &mut taken,
             std::ptr::null_mut()
@@ -288,7 +353,7 @@ unsafe fn fresh_publisher_shape(
                 let mut sent_seen = None;
                 let mut got = None;
                 while got.is_none() && Instant::now() < deadline {
-                    got = take(subscription);
+                    got = take(&subscription);
                     if got.is_none() && sent.load(Ordering::Acquire) {
                         let seen = *sent_seen.get_or_insert_with(Instant::now);
                         if seen.elapsed() > Duration::from_millis(100) {
@@ -297,21 +362,17 @@ unsafe fn fresh_publisher_shape(
                     }
                     std::thread::yield_now();
                 }
-                assert_eq!(
-                    rmw_destroy_subscription(node_addr as *mut _, subscription),
-                    RMW_RET_OK
-                );
                 got
             });
             let deadline = Instant::now() + ROUND_BOUND;
-            while matched(publisher) == 0 {
+            while matched(&publisher) == 0 {
                 assert!(
                     Instant::now() < deadline,
                     "round {round}: the count did not turn nonzero within {ROUND_BOUND:?}"
                 );
                 std::thread::yield_now();
             }
-            publish(publisher, round_message(round));
+            publish(&publisher, round_message(round));
             sent.store(true, Ordering::Release);
             subscriber_thread.join().expect("subscriber thread")
         });
@@ -319,7 +380,6 @@ unsafe fn fresh_publisher_shape(
         if received != Some(round_message(round)) {
             tally.never_received += 1;
         }
-        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
     }
     tally
 }
@@ -332,8 +392,8 @@ fn a_fresh_publisher_that_waits_on_the_count_and_publishes_once_loses_no_message
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Mc{suffix}")) as usize;
-        let (_, node) = setup_node(&format!("matched_load_{suffix}"));
-        let node_addr = node as usize;
+        let (_, node) = setup_owned_node(&format!("matched_load_{suffix}"));
+        let node_addr = node.0 as usize;
         let tallies: Vec<Tally> = std::thread::scope(|s| {
             let workers: Vec<_> = (0..WORKERS)
                 .map(|w| {
@@ -356,7 +416,6 @@ fn a_fresh_publisher_that_waits_on_the_count_and_publishes_once_loses_no_message
             vec![&expected; WORKERS as usize],
             "one tally per worker"
         );
-        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
 
@@ -375,20 +434,20 @@ struct Script {
 unsafe fn scripted_counts() -> Script {
     let suffix = unique_suffix();
     let ts = point_ts(&format!("Ms{suffix}"));
-    let (_, node) = setup_node(&format!("matched_script_{suffix}"));
+    let (_, node) = setup_owned_node(&format!("matched_script_{suffix}"));
     let topic = CString::new(format!("/rmw_matched_count/script/{suffix}")).expect("topic");
-    let publisher = create_publisher(node, ts, &topic, &volatile(8));
-    let mut subscriptions: Vec<*mut ffi::rmw_subscription_t> = Vec::new();
+    let publisher = create_publisher(node.0, ts, &topic, &volatile(8));
+    let mut subscriptions: Vec<Subscription> = Vec::new();
     let mut script = Script {
         counts: Vec::new(),
         reached: Vec::new(),
     };
-    let mut observe = |subscriptions: &[*mut ffi::rmw_subscription_t], step: u64| {
-        script.counts.push(matched(publisher));
+    let mut observe = |subscriptions: &[Subscription], step: u64| {
+        script.counts.push(matched(&publisher));
         let message = round_message(step);
-        publish(publisher, message);
+        publish(&publisher, message);
         let mut reached = 0;
-        for &subscription in subscriptions {
+        for subscription in subscriptions {
             if let Some(taken) = take(subscription) {
                 assert_eq!(
                     taken, message,
@@ -400,18 +459,14 @@ unsafe fn scripted_counts() -> Script {
         script.reached.push(reached);
     };
     observe(&subscriptions, 1);
-    subscriptions.push(create_subscription(node, ts, &topic, &volatile(8)));
+    subscriptions.push(create_subscription(node.0, ts, &topic, &volatile(8)));
     observe(&subscriptions, 2);
-    subscriptions.push(create_subscription(node, ts, &topic, &volatile(8)));
+    subscriptions.push(create_subscription(node.0, ts, &topic, &volatile(8)));
     observe(&subscriptions, 3);
-    let second = subscriptions.pop().expect("second");
-    assert_eq!(rmw_destroy_subscription(node, second), RMW_RET_OK);
+    drop(subscriptions.pop().expect("second"));
     observe(&subscriptions, 4);
-    let first = subscriptions.pop().expect("first");
-    assert_eq!(rmw_destroy_subscription(node, first), RMW_RET_OK);
+    drop(subscriptions.pop().expect("first"));
     observe(&subscriptions, 5);
-    assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     script
 }
 
@@ -443,21 +498,18 @@ fn a_publisher_created_after_its_subscription_counts_it_at_once() {
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Ma{suffix}"));
-        let (_, node) = setup_node(&format!("matched_after_{suffix}"));
+        let (_, node) = setup_owned_node(&format!("matched_after_{suffix}"));
         let topic = CString::new(format!("/rmw_matched_count/after/{suffix}")).expect("topic");
-        let subscription = create_subscription(node, ts, &topic, &volatile(8));
-        let publisher = create_publisher(node, ts, &topic, &volatile(8));
-        assert_eq!(matched(publisher), 1);
+        let subscription = create_subscription(node.0, ts, &topic, &volatile(8));
+        let publisher = create_publisher(node.0, ts, &topic, &volatile(8));
+        assert_eq!(matched(&publisher), 1);
         let message = CPoint {
             x: 7.0,
             y: -1.0,
             z: 0.5,
         };
-        publish(publisher, message);
-        assert_eq!(take(subscription), Some(message));
-        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-        assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
-        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        publish(&publisher, message);
+        assert_eq!(take(&subscription), Some(message));
     }
 }
 
@@ -469,42 +521,42 @@ fn every_publisher_on_a_topic_counts_every_subscription() {
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Mp{suffix}"));
-        let (_, node) = setup_node(&format!("matched_pubs_{suffix}"));
+        let (_, node) = setup_owned_node(&format!("matched_pubs_{suffix}"));
         let topic = CString::new(format!("/rmw_matched_count/pubs/{suffix}")).expect("topic");
-        let early = create_publisher(node, ts, &topic, &volatile(8));
-        let first = create_subscription(node, ts, &topic, &volatile(8));
-        let late = create_publisher(node, ts, &topic, &volatile(8));
-        let second = create_subscription(node, ts, &topic, &volatile(8));
-        assert_eq!((matched(early), matched(late)), (2, 2));
-        for subscription in [first, second] {
-            assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
-        }
-        assert_eq!((matched(early), matched(late)), (0, 0));
-        for publisher in [early, late] {
-            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-        }
-        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        let early = create_publisher(node.0, ts, &topic, &volatile(8));
+        let first = create_subscription(node.0, ts, &topic, &volatile(8));
+        let late = create_publisher(node.0, ts, &topic, &volatile(8));
+        let second = create_subscription(node.0, ts, &topic, &volatile(8));
+        assert_eq!((matched(&early), matched(&late)), (2, 2));
+        drop(first);
+        drop(second);
+        assert_eq!((matched(&early), matched(&late)), (0, 0));
     }
 }
 
-/// The two refusals before the count is read, and the wedged-entity arm.
+/// The two refusals before the count is read, and the wedged-entity arm. A
+/// refusal answers with its code and leaves everything else as it was: the
+/// caller's count is not written, and the live publisher still reads the count
+/// it read before and still counts a subscription that comes after.
 #[test]
 #[serial]
 fn the_matched_count_refuses_what_it_cannot_answer() {
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Mr{suffix}"));
-        let (_, node) = setup_node(&format!("matched_refuse_{suffix}"));
+        let (_, node) = setup_owned_node(&format!("matched_refuse_{suffix}"));
         let topic = CString::new(format!("/rmw_matched_count/refuse/{suffix}")).expect("topic");
-        let publisher = create_publisher(node, ts, &topic, &volatile(8));
+        let publisher = create_publisher(node.0, ts, &topic, &volatile(8));
+        assert_eq!(matched(&publisher), 0);
         let mut count = usize::MAX;
 
         assert_eq!(
             rmw_publisher_count_matched_subscriptions(std::ptr::null(), &mut count),
             ffi::RMW_RET_INVALID_ARGUMENT
         );
+        assert_eq!(count, usize::MAX, "a null publisher leaves the count alone");
         assert_eq!(
-            rmw_publisher_count_matched_subscriptions(publisher, std::ptr::null_mut()),
+            rmw_publisher_count_matched_subscriptions(publisher.ptr, std::ptr::null_mut()),
             ffi::RMW_RET_INVALID_ARGUMENT
         );
         let foreign = rmw_publisher_allocate();
@@ -514,17 +566,27 @@ fn the_matched_count_refuses_what_it_cannot_answer() {
             ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION
         );
         rmw_publisher_free(foreign);
-        assert_eq!(count, usize::MAX, "a refused read leaves the count alone");
+        assert_eq!(
+            count,
+            usize::MAX,
+            "a foreign publisher leaves the count alone"
+        );
 
         // A panic that held the publisher's lock wedges the entity: the count
-        // fails like every other call on it, and never reports a number read
-        // from torn state. The wedged publisher leaks by design, so this arm
-        // owns its node.
+        // fails like every other call on it, never reports a number read from
+        // torn state, and does not write the caller's count. The wedged
+        // publisher and its node leak by design (their state is torn), so
+        // neither has a guard.
         let (_, wedged_node) = setup_node(&format!("matched_wedged_{suffix}"));
         let wedged_topic =
             CString::new(format!("/rmw_matched_count/wedged/{suffix}")).expect("topic");
-        let wedged = create_publisher(wedged_node, ts, &wedged_topic, &volatile(8));
-        let data = &*((*wedged).data as *const PublisherData);
+        let wedged = ManuallyDrop::new(create_publisher(
+            wedged_node,
+            ts,
+            &wedged_topic,
+            &volatile(8),
+        ));
+        let data = &*((*wedged.ptr).data as *const PublisherData);
         let panicked = std::thread::scope(|s| {
             s.spawn(|| {
                 let _held = data.inner.lock().expect("lock");
@@ -534,12 +596,46 @@ fn the_matched_count_refuses_what_it_cannot_answer() {
         });
         assert!(panicked.is_err());
         assert_eq!(
-            rmw_publisher_count_matched_subscriptions(wedged, &mut count),
+            rmw_publisher_count_matched_subscriptions(wedged.ptr, &mut count),
             ffi::RMW_RET_ERROR
         );
+        assert_eq!(
+            count,
+            usize::MAX,
+            "a wedged publisher leaves the count alone"
+        );
 
-        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        // None of the refusals touched the live publisher: it still counts
+        // nothing, and the first subscription after them is counted and reached.
+        assert_eq!(matched(&publisher), 0);
+        let subscription = create_subscription(node.0, ts, &topic, &volatile(8));
+        assert_eq!(matched(&publisher), 1);
+        publish(&publisher, round_message(0));
+        assert_eq!(take(&subscription), Some(round_message(0)));
+    }
+}
+
+/// A test body that fails an assert still frees its endpoints: the guards
+/// destroy them while the panic unwinds, so a later publisher on the same topic
+/// counts no leftover subscription.
+#[test]
+#[serial]
+fn a_failed_assert_still_frees_the_endpoints_it_created() {
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = point_ts(&format!("Mg{suffix}"));
+        let topic = CString::new(format!("/rmw_matched_count/guard/{suffix}")).expect("topic");
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            let (_, node) = setup_owned_node(&format!("matched_guard_a_{suffix}"));
+            let _publisher = create_publisher(node.0, ts, &topic, &volatile(8));
+            let _subscription = create_subscription(node.0, ts, &topic, &volatile(8));
+            panic!("a test body failing an assert with endpoints open");
+        }));
+        assert!(failed.is_err());
+
+        let (_, node) = setup_owned_node(&format!("matched_guard_b_{suffix}"));
+        let publisher = create_publisher(node.0, ts, &topic, &volatile(8));
+        assert_eq!(matched(&publisher), 0);
     }
 }
 
@@ -553,7 +649,7 @@ const DRAIN_TAIL: Duration = Duration::from_millis(250);
 /// does.
 unsafe fn drain(
     context: *mut ffi::rmw_context_t,
-    subscription: *mut ffi::rmw_subscription_t,
+    subscription: &Subscription,
     want: usize,
 ) -> Vec<f64> {
     let ws = rmw_create_wait_set(context, 8);
@@ -562,7 +658,7 @@ unsafe fn drain(
     let ceiling = Instant::now() + ROUND_BOUND;
     let mut tail_end = None;
     loop {
-        let mut sub_ptrs = [(*subscription).data];
+        let mut sub_ptrs = [(*subscription.ptr).data];
         let mut subs = ffi::rmw_subscriptions_t {
             subscriber_count: 1,
             subscribers: sub_ptrs.as_mut_ptr(),
@@ -605,31 +701,27 @@ fn reading_the_count_of_a_transient_local_publisher_delivers_its_history_once() 
     unsafe {
         let suffix = unique_suffix();
         let ts = point_ts(&format!("Mt{suffix}"));
-        let (context, node) = setup_node(&format!("matched_history_{suffix}"));
+        let (context, node) = setup_owned_node(&format!("matched_history_{suffix}"));
         let topic = CString::new(format!("/rmw_matched_count/history/{suffix}")).expect("topic");
-        let publisher = create_publisher(node, ts, &topic, &transient_local(3));
+        let publisher = create_publisher(node.0, ts, &topic, &transient_local(3));
         for x in [10.0, 20.0, 30.0] {
-            publish(publisher, CPoint { x, y: 0.0, z: 0.0 });
+            publish(&publisher, CPoint { x, y: 0.0, z: 0.0 });
         }
-        let late = create_subscription(node, ts, &topic, &transient_local(3));
+        let late = create_subscription(node.0, ts, &topic, &transient_local(3));
 
-        assert_eq!(matched(publisher), 1);
-        assert_eq!(matched(publisher), 1, "a second read changes nothing");
+        assert_eq!(matched(&publisher), 1);
+        assert_eq!(matched(&publisher), 1, "a second read changes nothing");
 
-        let retained = drain(context, late, 3);
+        let retained = drain(context, &late, 3);
         assert_eq!(retained, [10.0, 20.0, 30.0]);
         publish(
-            publisher,
+            &publisher,
             CPoint {
                 x: 40.0,
                 y: 0.0,
                 z: 0.0,
             },
         );
-        assert_eq!(drain(context, late, 1), [40.0]);
-
-        assert_eq!(rmw_destroy_subscription(node, late), RMW_RET_OK);
-        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
-        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        assert_eq!(drain(context, &late, 1), [40.0]);
     }
 }

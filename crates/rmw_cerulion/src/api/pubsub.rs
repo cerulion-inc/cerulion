@@ -2565,7 +2565,9 @@ pub unsafe extern "C" fn rmw_publisher_count_matched_subscriptions(
                 )
             },
         );
-        *subscription_count = count as usize;
+        if ret == RMW_RET_OK {
+            *subscription_count = count as usize;
+        }
         ret
     })
 }
