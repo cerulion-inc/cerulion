@@ -222,12 +222,19 @@ impl Search<'_> {
         [approach_weight, roll_weight]: [f64; 2],
         best: &mut Solution,
     ) {
+        let turning = self.target.orientation.approach != self.observed.approach;
         let task = |pose: Pose| -> Task {
             let [x, y, z] = pose.position;
             let [ax, ay, az] = scale(pose.orientation.approach, approach_weight);
-            let axes_aligned = self.observed.toward(pose.orientation.approach);
-            let twist = add(pose.orientation.across, scale(axes_aligned.across, -1.));
-            let [rx, ry, rz] = scale(twist, roll_weight);
+            let across = if turning {
+                let aligned = self.observed.toward(pose.orientation.approach);
+                add(pose.orientation.across, scale(aligned.across, -1.))
+            } else {
+                // Keeping the full observed orientation also guides the fit
+                // along joint limits, where aim and twist alone can drift.
+                pose.orientation.across
+            };
+            let [rx, ry, rz] = scale(across, roll_weight);
             [x, y, z, ax, ay, az, rx, ry, rz]
         };
         let wanted = task(self.target);
