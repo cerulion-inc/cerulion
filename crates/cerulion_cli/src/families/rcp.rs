@@ -6,8 +6,9 @@
 //! A verb family (see [`super`]): parsing and dispatch. The refusal and the
 //! helper plan live in `cerulion_cli_engine::rcp_cmd`; the session itself runs
 //! in the spawned `cerulion-connectd rcp`. `--sim` finds the harness and plans
-//! its launcher in `cerulion_cli_engine::harness_cmd`, and `cerulion rcp bench`
-//! is a nested verb (`super::nested::rcp_bench`).
+//! its launcher in `cerulion_cli_engine::harness_cmd` (or `rcp_sim_cmd` with
+//! `--workspace` under `CERULION_RCP=2`), and `cerulion rcp bench` is a nested
+//! verb (`super::nested::rcp_bench`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use clap::{ArgMatches, Args, Command, FromArgMatches, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
 
-use cerulion_cli_engine::{connect_cmd, harness_cmd, rcp_cmd};
+use cerulion_cli_engine::{connect_cmd, harness_cmd, rcp_cmd, rcp_sim_cmd};
 
 use super::VerbFamily;
 use crate::cli::VerbLogClass;
@@ -50,6 +51,12 @@ enum RcpCmd {
     /// simulated robot on this machine instead: over stdio, or over streamable
     /// HTTP at `--http ADDR` (path `/mcp`). The first run installs the
     /// simulator and the benchmark scenes once, with its progress on STDERR.
+    /// Under `CERULION_RCP=2` (experimental), `cerulion rcp --sim --workspace
+    /// DIR` supervises the workspace's graph (`cerulion graph run <graph>
+    /// --record`, routed to STDERR) and serves MCP from `cerulion-rcpd
+    /// --manifest DIR/rcp.yaml` (stdio, or `--http ADDR` with
+    /// `CERULION_RCP_TOKEN`). Build `cerulion-rcpd` with `cargo build -p
+    /// cerulion_rcpd`, or set `CERULION_RCPD_BIN`.
     /// `cerulion rcp bench` reruns a benchmark task with and without the
     /// harness against your own model. Neither `--sim` nor `bench` reaches a
     /// robot or requires a Cerulion account sign-in.
@@ -57,7 +64,7 @@ enum RcpCmd {
     Rcp(RcpCliArgs),
 }
 
-#[derive(Args)]
+#[derive(Debug, Args)]
 struct RcpCliArgs {
     /// The robot: a 64-char-hex endpoint id, OR a name pinned in
     /// `~/.cerulion/robots.toml`. Omit when using `--eid`.
@@ -90,6 +97,10 @@ struct RcpCliArgs {
     /// the benchmark scenes once.
     #[arg(long, conflicts_with_all = ["robot", "eid", "addrs", "key_file", "relay_url", "relay_disabled", "network"])]
     sim: bool,
+    /// With `--sim` under `CERULION_RCP=2` (experimental): launch a simulated
+    /// robot workspace containing `rcp.yaml` with `cerulion-rcpd`.
+    #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath, requires = "sim", conflicts_with = "task")]
+    workspace: Option<PathBuf>,
     /// With `--sim`: serve streamable HTTP at ADDR (path `/mcp`) instead of
     /// stdio, for example `127.0.0.1:8765`.
     #[arg(long, value_name = "ADDR", requires = "sim")]
@@ -155,10 +166,31 @@ impl VerbFamily for Rcp {
     fn run(&self, matches: &ArgMatches) -> ExitCode {
         let cli = RcpCliArgs::from_arg_matches(matches).unwrap_or_else(|e| e.exit());
         if cli.sim {
-            return run_harness(&harness_cmd::HarnessVerb::Sim {
-                http: cli.http,
-                task: cli.task,
-            });
+            let disp = rcp_cmd::rcp_from_env()
+                .and_then(|r| rcp_sim_cmd::decide_sim_dispatch(r, cli.workspace.as_deref()));
+            return match disp {
+                Ok(rcp_sim_cmd::SimDispatch::HarnessV1) => {
+                    run_harness(&harness_cmd::HarnessVerb::Sim {
+                        http: cli.http,
+                        task: cli.task,
+                    })
+                }
+                Ok(rcp_sim_cmd::SimDispatch::WorkspaceV2(ws)) => {
+                    let plan = match rcp_sim_cmd::prepare_sim_workspace(&ws, cli.http.as_deref()) {
+                        Ok(p) => p,
+                        Err(e) => return super::exit_code_of(Err(e)),
+                    };
+                    let running = crate::setup_ctrlc_handler().unwrap_or_else(|e| {
+                        eprintln!("warning: could not install a signal handler: {e}");
+                        Arc::new(AtomicBool::new(true))
+                    });
+                    match rcp_sim_cmd::supervise_sim_workspace(&plan, running) {
+                        Ok(code) => ExitCode::from(code as u8),
+                        Err(e) => super::exit_code_of(Err(e)),
+                    }
+                }
+                Err(e) => super::exit_code_of(Err(e)),
+            };
         }
         let args = rcp_cmd::RcpArgs {
             robot: cli.robot,
@@ -227,4 +259,34 @@ fn harness_plan(
         )
     })?;
     harness_cmd::plan(verb, &harness, &harness_cmd::copy_home(&config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_workspace_cli_flags_and_offline_gates() {
+        let parse = |s: &str| {
+            let m = crate::families::cli_command().try_get_matches_from(s.split_whitespace())?;
+            RcpCliArgs::from_arg_matches(m.subcommand().unwrap().1)
+        };
+        let a = parse("cerulion rcp --sim --workspace ws").unwrap();
+        assert!(a.sim && a.workspace == Some("ws".into()) && a.http.is_none());
+        let b = parse("cerulion rcp --sim --workspace ws --http 127.0.0.1:8765").unwrap();
+        assert_eq!(b.http.as_deref(), Some("127.0.0.1:8765"));
+        for bad in [
+            "cerulion rcp --workspace ws",
+            "cerulion rcp --sim --workspace ws --task t",
+            "cerulion rcp --sim --workspace ws go2",
+            "cerulion rcp --sim --workspace ws --network off",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let m = crate::families::cli_command()
+            .try_get_matches_from(["cerulion", "rcp", "--sim", "--workspace", "ws"])
+            .unwrap();
+        assert!(!crate::families::needs_identity(&m));
+        assert!(crate::families::network_refusal(&m, &SwitchEnv::network(Some("off"))).is_none());
+    }
 }

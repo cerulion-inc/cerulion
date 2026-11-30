@@ -60,6 +60,7 @@ pub struct ChildName {
 }
 
 /// The `cerulion-connectd` binary name (+ the platform exe suffix).
+#[cfg(test)]
 fn connectd_bin_name() -> String {
     format!("cerulion-connectd{}", std::env::consts::EXE_SUFFIX)
 }
@@ -514,6 +515,25 @@ pub fn build_connectd_argv(eid: &str, robot_name: Option<&str>, args: &ConnectAr
     v
 }
 
+/// Descriptor for a sibling helper binary resolved via env override or beside `cerulion`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiblingBin {
+    pub stem: &'static str,
+    pub env_var: &'static str,
+    pub missing_override_suffix: &'static str,
+    pub not_found_suffix: &'static str,
+}
+
+const CONNECTD_BIN: SiblingBin = SiblingBin {
+    stem: "cerulion-connectd",
+    env_var: "CERULION_CONNECTD_BIN",
+    missing_override_suffix: "",
+    not_found_suffix: ". The release packages place it beside `cerulion`; it is NOT part of a \
+        `cargo install` or of the default source build (it links iroh). From a checkout of the \
+        Cerulion source tree build it with:\n    cargo build -p cerulion_connectd\nor set \
+        CERULION_CONNECTD_BIN to its path.",
+};
+
 /// Resolve the `cerulion-connectd` binary from an explicit override or the
 /// directories holding the running `cerulion` exe. PURE (inputs injected).
 ///
@@ -545,19 +565,32 @@ pub fn resolve_connectd_bin_from_dirs(
     resolved_dir: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> CliResult<PathBuf> {
+    resolve_sibling_bin_from_dirs(&CONNECTD_BIN, env_override, exe_dir, resolved_dir, exists)
+}
+
+pub(crate) fn resolve_sibling_bin_from_dirs(
+    bin: &SiblingBin,
+    env_override: Option<PathBuf>,
+    exe_dir: &Path,
+    resolved_dir: Option<&Path>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> CliResult<PathBuf> {
     if let Some(p) = env_override {
         return if exists(&p) {
             Ok(p)
         } else {
             Err(CliError::Validation(format!(
-                "CERULION_CONNECTD_BIN points to '{}', which does not exist",
-                p.display()
+                "{} points to '{}', which does not exist{}",
+                bin.env_var,
+                p.display(),
+                bin.missing_override_suffix
             )))
         };
     }
     let mut tried: Vec<PathBuf> = Vec::new();
+    let bin_name = format!("{}{}", bin.stem, std::env::consts::EXE_SUFFIX);
     for dir in [Some(exe_dir), resolved_dir].into_iter().flatten() {
-        let candidate = dir.join(connectd_bin_name());
+        let candidate = dir.join(&bin_name);
         if tried.contains(&candidate) {
             continue;
         }
@@ -573,31 +606,30 @@ pub fn resolve_connectd_bin_from_dirs(
         .collect::<Vec<_>>()
         .join(" ");
     Err(CliError::Validation(format!(
-        "`cerulion-connectd` was not found next to the `cerulion` binary (looked at {looked}). \
-         The release packages place it beside `cerulion`; it is NOT part of a `cargo install` \
-         or of the default source build (it links iroh). From a checkout of the Cerulion \
-         source tree build it with:\n    \
-         cargo build -p cerulion_connectd\nor set CERULION_CONNECTD_BIN to its path."
+        "`{}` was not found next to the `cerulion` binary (looked at {looked}){}",
+        bin.stem, bin.not_found_suffix
     )))
 }
 
 /// Production binary resolution: [`resolve_connectd_bin_from_dirs`] over
 /// `CERULION_CONNECTD_BIN` + `std::env::current_exe()` + its canonicalised form.
 pub fn resolve_connectd_bin() -> CliResult<PathBuf> {
-    let env_override = std::env::var_os("CERULION_CONNECTD_BIN").map(PathBuf::from);
-    let exe = std::env::current_exe()?;
+    resolve_sibling_bin_for_exe(&CONNECTD_BIN, &std::env::current_exe()?)
+}
+
+pub(crate) fn resolve_sibling_bin_for_exe(bin: &SiblingBin, exe: &Path) -> CliResult<PathBuf> {
+    let env_override = std::env::var_os(bin.env_var).map(PathBuf::from);
     let exe_dir = exe.parent().ok_or_else(|| {
-        CliError::Validation(
-            "could not determine the directory of the running `cerulion` binary to locate \
-             `cerulion-connectd`; set CERULION_CONNECTD_BIN"
-                .to_string(),
-        )
+        CliError::Validation(format!(
+            "could not determine the directory of the running `cerulion` binary to locate `{}`; set {}",
+            bin.stem, bin.env_var
+        ))
     })?;
     // The second sibling rung's input. `.ok()` because a canonicalize failure is the
     // ABSENCE of a rung, never a reason to stop looking.
-    let resolved = std::fs::canonicalize(&exe).ok();
+    let resolved = std::fs::canonicalize(exe).ok();
     let resolved_dir = resolved.as_deref().and_then(Path::parent);
-    resolve_connectd_bin_from_dirs(env_override, exe_dir, resolved_dir, &|p| p.exists())
+    resolve_sibling_bin_from_dirs(bin, env_override, exe_dir, resolved_dir, &|p| p.is_file())
 }
 
 /// The notice `cerulion connect` prints when the kill switch keeps it off the
@@ -716,7 +748,7 @@ pub fn spawn_child_and_wait(
             // not get it) — forward + reap so nothing is orphaned. A missing final
             // status (the wait errored) maps to a nonzero (1), NEVER a synthesized
             // 0 — the child's fate is unknown, which is not a clean success.
-            let status = forward_shutdown_to_child(&mut child, label);
+            let status = forward_shutdown_to_child(&mut child, label, false);
             return Ok(status.map(exit_code_of).unwrap_or(1));
         }
         std::thread::sleep(CONNECT_POLL_INTERVAL);
@@ -732,7 +764,7 @@ pub fn spawn_child_and_wait(
 /// because `pair_cmd::finalize_pairing` pins `robots.toml` ONLY on a genuine 0.
 /// (A child with its own graceful signal handler exits 0 on its own — that is a
 /// real code, not this path.)
-fn exit_code_of(status: ExitStatus) -> i32 {
+pub(crate) fn exit_code_of(status: ExitStatus) -> i32 {
     // `ExitStatus` is `Copy`, so the fallback closure re-uses it freely.
     status.code().unwrap_or_else(|| signal_exit_code(status))
 }
@@ -757,7 +789,11 @@ fn signal_exit_code(_status: ExitStatus) -> i32 {
 /// the child's [`ChildName::shutdown_grace`] window, then a SIGKILL backstop.
 /// Non-Unix: `kill` (there is no `libc::kill`).
 #[cfg(unix)]
-fn forward_shutdown_to_child(child: &mut Child, label: &ChildName) -> Option<ExitStatus> {
+pub(crate) fn forward_shutdown_to_child(
+    child: &mut Child,
+    label: &ChildName,
+    kill_group: bool,
+) -> Option<ExitStatus> {
     let name = label.name;
     let pid = child.id();
     // SAFETY: FFI `kill` of OUR OWN un-reaped child pid with SIGINT. The child is
@@ -786,14 +822,21 @@ fn forward_shutdown_to_child(child: &mut Child, label: &ChildName) -> Option<Exi
             Err(_) => break,
         }
     }
-    // Grace expired (or the poll errored): SIGKILL + reap.
+    // Grace expired (or the poll errored): SIGKILL (+ group when requested) + reap.
+    if kill_group {
+        crate::node_cmd::kill_process_group(pid);
+    }
     let _ = child.kill();
     child.wait().ok()
 }
 
 /// Non-Unix: no `libc::kill` — SIGKILL + reap is the only teardown.
 #[cfg(not(unix))]
-fn forward_shutdown_to_child(child: &mut Child, _label: &ChildName) -> Option<ExitStatus> {
+pub(crate) fn forward_shutdown_to_child(
+    child: &mut Child,
+    _label: &ChildName,
+    _kill_group: bool,
+) -> Option<ExitStatus> {
     let _ = child.kill();
     child.wait().ok()
 }
@@ -1556,6 +1599,22 @@ mod tests {
             "err names the build command: {e}"
         );
         assert!(e.to_string().contains("iroh"), "err explains why: {e}");
+
+        // Shared ladder row for `cerulion-rcpd`.
+        let r = &crate::rcp_sim_cmd::RCPD_BIN;
+        let sib = exe_dir.join(format!("{}{}", r.stem, std::env::consts::EXE_SUFFIX));
+        let res =
+            |ov, f: &dyn Fn(&Path) -> bool| resolve_sibling_bin_from_dirs(r, ov, exe_dir, None, f);
+        assert_eq!(res(None, &|p| p == sib).unwrap(), sib);
+        for ov in [Some(over), None] {
+            let e = res(ov, &none_exists).unwrap_err().to_string();
+            assert!(
+                e.contains(r.env_var)
+                    && e.contains("cargo build -p cerulion_rcpd")
+                    && !e.contains('\n'),
+                "{e}"
+            );
+        }
     }
 
     /// A symlinked `cerulion` finds connectd beside its REAL self.

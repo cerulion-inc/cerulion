@@ -10,13 +10,47 @@
 //! are the MCP stream. Under the network kill-switch it is refused before any
 //! of that ([`network_refusal`]).
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use crate::connect_cmd::{
     default_connect_key_file, load_robots, resolve_connectd_bin, resolve_eid_with, ConnectPlan,
 };
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::graph_cmd::{network_env_kill_from, NetworkEnvKill};
+
+/// Environment variable selecting the local RCP protocol generation (`1` or `2`).
+pub const RCP_ENV: &str = "CERULION_RCP";
+
+/// Local RCP protocol generation read once at launch from [`RCP_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rcp {
+    /// RCP 1 (default when [`RCP_ENV`] is unset or `1`).
+    V1,
+    /// RCP 2 (experimental opt-in under `CERULION_RCP=2`).
+    V2,
+}
+
+/// Parse [`RCP_ENV`] into [`Rcp`] (`None`/`"1"` -> `V1`, `"2"` -> `V2`). PURE.
+pub fn parse_rcp_env(value: Option<&OsStr>) -> CliResult<Rcp> {
+    let Some(v) = value else {
+        return Ok(Rcp::V1);
+    };
+    match v.to_str() {
+        Some("1") => Ok(Rcp::V1),
+        Some("2") => Ok(Rcp::V2),
+        // The same refusal text as `cerulion-rcpd`, so one variable reads one way.
+        _ => Err(CliError::Validation(format!(
+            "invalid {RCP_ENV} value {:?}: allowed values are 1, 2 (or unset for 1)",
+            v.to_string_lossy()
+        ))),
+    }
+}
+
+/// Read [`RCP_ENV`] once from the environment into [`Rcp`].
+pub fn rcp_from_env() -> CliResult<Rcp> {
+    parse_rcp_env(std::env::var_os(RCP_ENV).as_deref())
+}
 
 /// The exit code of a `cerulion rcp` the kill-switch refuses: the usage
 /// class, the code `--robot` on `topic pub` exits with under the switch.
@@ -198,5 +232,44 @@ mod tests {
             build_rcp_argv("cd", &RcpArgs::default()),
             ["rcp", "--eid", "cd"]
         );
+    }
+
+    #[test]
+    fn parse_rcp_env_accepts_unset_1_2_and_refuses_others_on_one_line() {
+        for (raw, want) in [(None, Rcp::V1), (Some("1"), Rcp::V1), (Some("2"), Rcp::V2)] {
+            let v = raw.map(OsStr::new);
+            assert_eq!(parse_rcp_env(v).unwrap(), want);
+            assert_eq!(parse_rcp_env(v).unwrap(), want);
+        }
+        let bad = [
+            ("", ""),
+            (" ", " "),
+            (" 2 ", " 2 "),
+            ("0", "0"),
+            ("3", "3"),
+            ("v2", "v2"),
+            ("2\nx", "2\\nx"),
+        ];
+        for (raw, esc) in bad {
+            let e = parse_rcp_env(Some(OsStr::new(raw)))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                format!("invalid CERULION_RCP value \"{esc}\": allowed values are 1, 2 (or unset for 1)")
+            );
+            assert!(!e.contains('\n'));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let e = parse_rcp_env(Some(OsStr::from_bytes(b"\xff")))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                e,
+                "invalid CERULION_RCP value \"\u{fffd}\": allowed values are 1, 2 (or unset for 1)"
+            );
+        }
     }
 }
