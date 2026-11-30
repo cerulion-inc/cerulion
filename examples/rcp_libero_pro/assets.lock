@@ -1,0 +1,37 @@
+{
+  "urdf": "moveit_resources/panda_description/urdf/panda.urdf",
+  "sources": [
+    {
+      "name": "moveit_resources",
+      "repository": "https://github.com/moveit/moveit_resources",
+      "commit": "e1657c128ea61621777a041e3783c9c7c93db4ca",
+      "license": "BSD",
+      "url": "https://raw.githubusercontent.com/moveit/moveit_resources/e1657c128ea61621777a041e3783c9c7c93db4ca/{path}",
+      "dest": "moveit_resources",
+      "files": {
+        "panda_description/meshes/collision/finger.stl": "2d07a740392f3b9b0816f65d64fff9927d3d57c897870fc4b6ff9c56fff3a0c8",
+        "panda_description/meshes/collision/hand.stl": "94493e94f30fe940f2c8ca2f155c3bbe67bbff406d3edf5e261670d2f0f6e2ed",
+        "panda_description/meshes/collision/link0.stl": "dfc6d94330de8ddb005b311bfdba9f3b8e1aa7c256b71592ee7ff32cb9a9a5aa",
+        "panda_description/meshes/collision/link1.stl": "e41a39a94108fcf56aacff603fc91ec80541f4c1af17b51a0de5617f5566e6d2",
+        "panda_description/meshes/collision/link2.stl": "370f7605a0fae3529db169ded50f52f171024aa792d4d773bc84197301f6a039",
+        "panda_description/meshes/collision/link3.stl": "0a8d638b9349c6c0eefc4e888636ac4838c4b27170f18a51699321118af709c1",
+        "panda_description/meshes/collision/link4.stl": "0180ebb5772ec9840cb049750cffb29a9ddc90311752a16ea34757782ef9e48d",
+        "panda_description/meshes/collision/link5.stl": "dd17e688c7870e722283525879643d53a74c0024d328b0e14b034b54c8b6c31a",
+        "panda_description/meshes/collision/link6.stl": "20b768e99a0e0440b5754dcca108016434e57937cc356acd9c352ccd3cb27f77",
+        "panda_description/meshes/collision/link7.stl": "92ac6afcf7574c034d3170d8a68e95ac9048ab9d0dd5bbd8311b86e551b9ab1c",
+        "panda_description/meshes/visual/finger.dae": "e7a447a9943ed4b0385b228de49409b71fe603ebff7c12bcbc0ea6e16206ff62",
+        "panda_description/meshes/visual/hand.dae": "01259e1c53b158db0e304b5da131a9fd1f5205f273d5e2300aec839375e671de",
+        "panda_description/meshes/visual/link0.dae": "8520232d4fc2cff0a5d4e360c9bf1be10b3be6bb4327cfb26356e1051b5d2e10",
+        "panda_description/meshes/visual/link1.dae": "07c4a0a53d77d9a459e347355db0c3fe4c64c64fb7448ecdd398620da49c1df1",
+        "panda_description/meshes/visual/link2.dae": "18180c0fc3c4cc9aeec7d4f8f266a3c7e8c9b00c562fb5008cab3ff875a07427",
+        "panda_description/meshes/visual/link3.dae": "314601331761991c75109837ad06fa1291e42e29add1f589c438b6fa81500a2d",
+        "panda_description/meshes/visual/link4.dae": "df5dc2ea4fe209b7cc11324d8f6d194c081e4e94ac57d325eec1c1f623a70bf7",
+        "panda_description/meshes/visual/link5.dae": "9007e8599469877eeccfa2bbe730c453105bef311f513f037471aaaa9e718635",
+        "panda_description/meshes/visual/link6.dae": "b5030713277545b6e1c839fc4f6c50d53c29645d89df69ea3d5b4602dda2913f",
+        "panda_description/meshes/visual/link7.dae": "71740e23b6bb12cc5a535905b516fe27ec401616704c7869c1d607255f778b67",
+        "panda_description/package.xml": "2e214c4ab2ac6b89877b3e6a54902f4c5ba0a9a97e6f4e5db0fc0d62f3c79b21",
+        "panda_description/urdf/panda.urdf": "cd4d2b212152560863fbc0b343f0011d6acd925b0343eb6f1b6fa9ae2666e2ff"
+      }
+    }
+  ]
+}

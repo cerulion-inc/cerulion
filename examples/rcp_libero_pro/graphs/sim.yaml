@@ -1,0 +1,55 @@
+args:
+  depth: false
+prefix: libero
+nodes:
+  - id: libero_world
+    type: libero_world
+    inputs:
+      - name: joint_target
+        source: /libero/world/joint_target
+    outputs:
+      - name: joint_state
+        schema: sensor_msgs/JointState
+        topic: /libero/world/joint_state
+      - name: agentview
+        schema: sensor_msgs/CompressedImage
+        topic: /libero/cameras/agentview
+        max_slice_len: 4194304
+      - name: wrist
+        schema: sensor_msgs/CompressedImage
+        topic: /libero/cameras/wrist
+        max_slice_len: 4194304
+      - name: agentview_depth
+        schema: sensor_msgs/CompressedImage
+        topic: /libero/cameras/agentview/depth
+        max_slice_len: 4194304
+      - name: wrist_depth
+        schema: sensor_msgs/CompressedImage
+        topic: /libero/cameras/wrist/depth
+        max_slice_len: 4194304
+      - name: truth
+        schema: std_msgs/String
+        topic: /world/truth
+    params:
+      cells: scene/cells.json
+      sha256: scene/LIBERO-PRO-data.sha256
+      urdf: body/robot.urdf
+      depth: ${depth}
+
+  - id: panda_driver
+    type: panda_driver
+    inputs:
+      - name: command
+        source: /libero/rcp/command
+      - name: joint_state
+        source: /libero/world/joint_state
+    outputs:
+      - name: outcome
+        schema: std_msgs/String
+        topic: /libero/rcp/outcome
+      - name: observation
+        schema: std_msgs/String
+        topic: /libero/rcp/observation
+      - name: joint_target
+        schema: sensor_msgs/JointState
+        topic: /libero/world/joint_target

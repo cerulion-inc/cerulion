@@ -1,0 +1,13 @@
+.cerulion/
+recordings/
+runs/
+target/
+# Fetched by tools/fetch_assets.py, never committed.
+assets/
+body/robot.urdf
+body/assets/
+body/meshes/
+# Made by `uv sync --project sim`.
+sim/.venv/
+**/__pycache__/
+*.pyc

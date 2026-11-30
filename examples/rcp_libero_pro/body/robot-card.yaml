@@ -1,0 +1,31 @@
+schema: rcp.card/1
+identity:
+  make: Franka Emika
+  model: Panda
+  serial: unknown
+  hardware_revision: unknown
+  firmware: unknown
+embodiment: arm
+groups:
+  arm: [panda_joint1, panda_joint2, panda_joint3, panda_joint4, panda_joint5, panda_joint6, panda_joint7]
+  gripper: [panda_finger_joint1, panda_finger_joint2]
+sensors:
+  - name: agentview
+    kind: camera
+  - name: wrist
+    kind: camera
+    intrinsics: {width: 256, height: 256, fx: 166.81284772367434, fy: 166.81284772367434, cx: 127.5, cy: 127.5}
+    mount:
+      link: panda_hand
+      position: [0.05, -0.000025, -0.0005]
+      orientation: [0.707280929, 0.0, 0.0, 0.706932591]
+tips:
+  arm:
+    link: panda_hand
+    point: [0.0, 0.0, 0.0965]
+    approach: [0, 0, 1]
+grippers:
+  gripper:
+    joints:
+      - {joint: panda_finger_joint1, open: 0.04, closed: 0.0}
+      - {joint: panda_finger_joint2, open: 0.04, closed: 0.0}
