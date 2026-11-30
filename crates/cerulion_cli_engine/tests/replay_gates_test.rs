@@ -2990,6 +2990,111 @@ fn legacy_recipe_channel_skips_drift_preflight_and_reaches_engine() {
     assert_eq!(err.exit_code(), 3);
 }
 
+// ── A recording made with the earlier schema hash ──────────────────
+//
+// A channel recorded with the schema hash before hash recipe 4 is served with
+// the current hash of its type, so the drift preflight compares it like any
+// other. The hashes are literals: the recorded ones are wire captures under
+// the earlier recipe, the current ones the values a stock ROS 2 publisher puts
+// on the wire now (`native_ros2_messages` pins both).
+
+const IMAGE_EARLIER_HASH: u64 = 0xbd08_dafc_eccf_a89e;
+const IMU_EARLIER_HASH: u64 = 0xa993_49e4_f040_ba93;
+const IMU_CURRENT_HASH: u64 = 0x9601_8018_53cd_9e4a;
+
+/// Stamp the produced topic's channel as the earlier release wrote it: hash
+/// recipe 3 and `hash` in the descriptor (the helper above leaves the
+/// descriptor hash 0). Same byte patch as [`downgrade_channel_recipe`].
+fn stamp_channel_earlier(path: &Path, wire_fixed_size: u32, hash: u64) -> usize {
+    let needle = SchemaDescriptor::new(0, wire_fixed_size).encode();
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut patched = 0usize;
+    let mut i = 0usize;
+    while i + DESCRIPTOR_LEN <= bytes.len() {
+        if bytes[i..i + DESCRIPTOR_LEN] == needle[..] {
+            bytes[i + 2..i + 6].copy_from_slice(&3u32.to_le_bytes());
+            bytes[i + 6..i + 14].copy_from_slice(&hash.to_le_bytes());
+            patched += 1;
+            i += DESCRIPTOR_LEN;
+        } else {
+            i += 1;
+        }
+    }
+    std::fs::write(path, &bytes).unwrap();
+    patched
+}
+
+/// The earlier recording of a type that the graph declares: served with the
+/// current hash, it matches, so the replay reaches the engine.
+#[test]
+fn an_earlier_recipe_channel_of_the_graphs_type_clears_the_drift_preflight() {
+    let (_dir, path) = tmp_bag("earlier_matching.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, IMAGE_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMAGE_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad (reached the engine), got {other:?}"),
+    }
+}
+
+/// The earlier recording of ANOTHER type than the graph declares is a real
+/// drift, and the refusal names the hash the frames are SERVED with: the
+/// current hash of the recorded type, not the one on disk.
+#[test]
+fn an_earlier_recipe_channel_of_another_type_is_drift_named_by_its_served_hash() {
+    let (_dir, path) = tmp_bag("earlier_other_type.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Imu", 8, IMU_EARLIER_HASH)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, IMU_EARLIER_HASH) >= 1);
+
+    match gate(&path) {
+        ReplayError::SchemaDrift { drifts } => {
+            assert_eq!(drifts.len(), 1, "{drifts:?}");
+            assert_eq!(drifts[0].topic, topic);
+            assert_eq!(drifts[0].recorded_hash, IMU_CURRENT_HASH);
+            assert_eq!(drifts[0].current_hash, current_hash(&graph, topic));
+        }
+        other => panic!("expected SchemaDrift, got {other:?}"),
+    }
+}
+
+/// An earlier hash no definition reproduces is not guessed at: the preflight
+/// skips the topic as it skips any recipe it cannot compare, and the replay
+/// reaches the engine.
+#[test]
+fn an_earlier_recipe_hash_nothing_reproduces_is_not_compared() {
+    let (_dir, path) = tmp_bag("earlier_unmatched.mcap");
+    let graph = image_graph_yaml();
+    let topic = "/replaytest/cam/image";
+    let unknown = 0x0123_4567_89ab_cdef;
+    write_produced_topic_bag(
+        &path,
+        &graph,
+        &["cam"],
+        &[(topic, "sensor_msgs/Image", 8, unknown)],
+    );
+    assert!(stamp_channel_earlier(&path, 8, unknown) >= 1);
+
+    match gate(&path) {
+        ReplayError::NodeLoad { node_type, .. } => assert_eq!(node_type, "camera"),
+        other => panic!("expected NodeLoad, got {other:?}"),
+    }
+}
+
 // ── Tolerance (exit 4) PREEMPTS schema drift (exit 2) ──────────────
 //
 // The ordering documented at the `detect_schema_drift` call site: the
