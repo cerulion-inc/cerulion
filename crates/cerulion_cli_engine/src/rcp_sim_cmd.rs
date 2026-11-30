@@ -800,7 +800,15 @@ mod tests {
             env: vec![(RCP_ENV, OsString::from("2"))],
             graph_stdio: r == "graph",
         };
-        let (g, ready_t) = (Duration::from_millis(150), Duration::from_secs(5));
+        // A clean stop gets a long budget, so a slow runner cannot turn it into a
+        // kill. A child that ignores SIGINT keeps the short one: its kill is the
+        // outcome under test.
+        let (g, patient, ready_t) = (
+            Duration::from_millis(150),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let stop_budget = |mode: &str| if mode.starts_with("stub") { g } else { patient };
         let cases = [
             ("rcpd_0", "trap", "wait:exit 0", false, Ok(0)),
             ("rcpd_42", "trap", "wait:exit 42", false, Ok(42)),
@@ -834,7 +842,15 @@ mod tests {
                     r2.store(false, Ordering::SeqCst);
                 })
             });
-            let res = supervise(&p, r, &rr, ready_t, g, g, |_| {});
+            let res = supervise(
+                &p,
+                r,
+                &rr,
+                ready_t,
+                stop_budget(gm),
+                stop_budget(rm),
+                |_| {},
+            );
             if let Some(h) = trig {
                 h.join().unwrap();
             }
@@ -924,8 +940,8 @@ mod tests {
                 Arc::new(AtomicBool::new(true)),
                 &rr,
                 ready_t,
-                g,
-                g,
+                patient,
+                patient,
                 |_| {},
             );
             assert_eq!(res.unwrap(), 0);
