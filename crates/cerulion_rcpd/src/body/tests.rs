@@ -510,6 +510,30 @@ fn so101_tip_matches_the_gripperframe_site() {
 }
 
 #[test]
+fn a_step_across_the_roll_limit_can_fit_inside_both_tolerances() {
+    let card = CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
+        + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [0, 0, 1]}}\n";
+    let body = load(&card, URDF.as_bytes()).unwrap();
+    let observed = obs(&["shoulder"], &[0.25]);
+    // A 0.1 m lever at 0.42 rad is 4.00 mm from this point and changes roll
+    // by 9.74 degrees. Both weighted attempts can step past this narrow band.
+    let (x, y) = (0.08960525, 0.04439481);
+    let goal = serde_json::from_value(json!({
+        "position":{"x":x,"y":y,"z":0.0}, "approach":{"x":0,"y":0,"z":1}, "speed":0.05
+    }))
+    .unwrap();
+    let (targets, report) = body
+        .solve_tip("arm", &goal, &observed)
+        .ok()
+        .expect("a feasible joint target");
+    body.judge(&targets).unwrap();
+    let angle = targets["shoulder"].position;
+    assert!((0.1 * angle.cos() - x).hypot(0.1 * angle.sin() - y) <= 0.005);
+    assert!((angle - 0.25).abs().to_degrees() <= 10.0);
+    assert_eq!(report["approach_error_deg"].as_f64(), Some(0.0));
+}
+
+#[test]
 fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     // docs/rcp.md:878-891. A unit lever yawed by 0.5 and pitched by 0.4 rad.
     // A 5 mm position tolerance permits about 0.006 rad on either joint.
