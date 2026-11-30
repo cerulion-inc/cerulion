@@ -130,6 +130,18 @@ impl Steps {
             Self::Tip { group, path } => path[i].dispatch_targets(body, group, obs),
         }
     }
+
+    pub fn check_arrival(
+        &self,
+        i: usize,
+        body: &BodyView,
+        obs: &Observation,
+    ) -> Result<(), (&'static str, &'static str)> {
+        match self {
+            Self::Joints(_) => Ok(()),
+            Self::Tip { group, path } => path[i].check_arrival(body, group, obs),
+        }
+    }
 }
 pub(super) struct PlannedMove {
     pub steps: Steps,
@@ -216,21 +228,29 @@ impl Request {
         body: &Arc<BodyView>,
         call: &Call<'_>,
         obs: &Observation,
+        cancel: Option<&Cancel>,
     ) -> Result<PlannedMove, CallToolResult> {
         match self {
             Self::Joints(t) => Ok(t),
             Self::Tip(group, t) => {
                 let planning_body = Arc::clone(body);
                 let start = obs.clone();
+                let cancelled = cancel.cloned();
                 let worker = tokio::task::spawn_blocking(move || {
-                    (planning_body.straight_tip(&group, &t, &start), group, t)
+                    let path = planning_body.straight_tip(&group, &t, &start, || {
+                        cancelled.as_ref().is_some_and(Cancel::is_cancelled)
+                    });
+                    (path, group, t)
                 });
                 let (path, group, t) = planned(worker.await).map_err(|(c, m)| call.deny(c, m))?;
+                call.check_cancel(cancel)?;
                 let (segments, report) = match path {
                     Ok(plan) => plan,
                     Err(PlanError::Refuse(code, message)) => return Err(call.deny(code, message)),
                     Err(PlanError::Unreachable(report)) => {
-                        return Err(unreachable_reply(body, call, group, t, obs, report).await);
+                        return Err(
+                            unreachable_reply(body, call, group, t, obs, report, cancel).await
+                        );
                     }
                 };
                 Ok(PlannedMove {
@@ -265,14 +285,24 @@ async fn unreachable_reply(
     goal: TipGoal,
     obs: &Observation,
     mut report: Value,
+    cancel: Option<&Cancel>,
 ) -> CallToolResult {
+    if let Err(reply) = call.check_cancel(cancel) {
+        return reply;
+    }
     let body = Arc::clone(body);
     let observation = obs.clone();
+    let cancelled = cancel.cloned();
     // Keep the bounded search off the executor that handles stop and hold.
     let search = tokio::task::spawn_blocking(move || {
-        body.nearest_reachable_position(&group, goal, &observation)
+        body.nearest_reachable_position(&group, goal, &observation, || {
+            cancelled.as_ref().is_some_and(Cancel::is_cancelled)
+        })
     })
     .await;
+    if let Err(reply) = call.check_cancel(cancel) {
+        return reply;
+    }
     let (position, guidance) = retry_advice(search);
     report["nearest_reachable_position"] = position;
     let failed = &report["failed_waypoint"];

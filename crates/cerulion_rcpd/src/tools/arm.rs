@@ -193,7 +193,6 @@ struct MoveSegment<'a> {
     observation: &'a Observation,
     arrived: Instant,
     gripper: Option<&'a str>,
-    last: bool,
 }
 
 struct Call<'a> {
@@ -553,7 +552,9 @@ impl ToolHost {
             steps,
             extra,
             gripper,
-        } = request.resolve(body, call, &observation).await?;
+        } = request
+            .resolve(body, call, &observation, cancel.as_ref())
+            .await?;
         let count = steps.len();
         if let Some(progress) = call.progress.as_mut() {
             progress.total = count;
@@ -566,13 +567,12 @@ impl ToolHost {
             cancel,
         };
         let mut current = (observation, arrived);
-        let mut after = None;
+        if let Some(fence) = path_fence {
+            current = call
+                .path_observation(None, fence, generation, lane.cancel.as_ref())
+                .await?;
+        }
         for i in 0..count {
-            if let Some(fence) = path_fence {
-                current = call
-                    .path_observation(after, fence, generation, lane.cancel.as_ref())
-                    .await?;
-            }
             let targets = steps
                 .targets(i, body, &current.0)
                 .map_err(|(c, m)| call.deny(c, m))?;
@@ -582,14 +582,32 @@ impl ToolHost {
                 observation: &current.0,
                 arrived: current.1,
                 gripper: gripper.as_deref(),
-                last,
             };
             let (mut fields, seq) = self.dispatch_move(call, &lane, segment).await?;
+            if let (Some(fence), Some(seq)) = (path_fence, seq) {
+                current = call
+                    .path_observation(
+                        Some((seq, current.0.seq)),
+                        fence,
+                        generation,
+                        lane.cancel.as_ref(),
+                    )
+                    .await?;
+                steps
+                    .check_arrival(i, body, &current.0)
+                    .map_err(|(c, m)| call.deny(c, m))?;
+                call.progress.as_mut().expect("tip path progress").completed += 1;
+                if last {
+                    call.add_grip_after(&mut fields, seq, engages, None).await;
+                }
+            }
             if last || seq.is_none() {
                 fields.extend(extra);
-                return Ok(motion_result(fields));
+                let result = call.progress_fields(Value::Object(fields));
+                return Ok(CallToolResult::success(vec![ContentBlock::text(
+                    result.to_string(),
+                )]));
             }
-            after = seq.map(|seq| (seq, current.0.seq));
         }
         unreachable!("a move contains at least one target")
     }
@@ -605,7 +623,6 @@ impl ToolHost {
             observation,
             arrived,
             gripper,
-            last,
         } = segment;
         let (body, generation, engages) = (lane.body, lane.generation, lane.engages);
         let timeout = move_deadline(&targets, observation)
@@ -708,6 +725,11 @@ impl ToolHost {
             self.estop(&stop).await;
         }
         let outcome_seq = answer.as_ref().map_or(0, |o| o.observation_seq);
+        let path_stop_changed = lane.path_fence.is_some()
+            && answer.as_ref().is_ok_and(|o| {
+                o.outcome == OutcomeKind::Completed
+                    && (o.stop.latched || o.stop.generation != generation)
+            });
         let completed = answer
             .as_ref()
             .ok()
@@ -716,6 +738,12 @@ impl ToolHost {
         let (mut fields, receipted) = call.terminal_fields(id, answer, JsonObject::new());
         if certain && !receipted {
             self.estop(&stop).await;
+        }
+        if path_stop_changed && receipted {
+            return Err(call.deny(
+                "estopped",
+                "the driver stop is engaged or its generation changed",
+            ));
         }
         if let Some(name) = gripper.filter(|_| call.name == GRASP) {
             let grip = body.gripper(name).0;
@@ -745,13 +773,7 @@ impl ToolHost {
             }
         }
         let complete_seq = completed.filter(|_| receipted).map(|(seq, _)| seq);
-        if let Some(p) = call.progress.as_mut() {
-            p.completed += usize::from(complete_seq.is_some());
-            fields.insert("waypoints_dispatched".into(), p.dispatched.into());
-            fields.insert("waypoints_completed".into(), p.completed.into());
-            fields.insert("waypoints_total".into(), p.total.into());
-        }
-        if call.name != GRASP && (last || complete_seq.is_none()) {
+        if call.name != GRASP && (lane.path_fence.is_none() || complete_seq.is_none()) {
             let released = gripper
                 .filter(|_| call.name == RELEASE)
                 .map(|name| grip::Released {

@@ -36,8 +36,8 @@ async fn a_reachable_endpoint_across_an_unreachable_chord_sends_no_motion() {
     assert!(rig.driver.quiet_for(Duration::from_millis(60)).await);
 }
 
-// Withhold observation 70 until the first terminal receipt. This puts the
-// interruption after a confirmed segment and before the next dispatch.
+// Withhold observation 70 until the first terminal receipt. The driver
+// finished the command, but the daemon has not confirmed its waypoint.
 async fn finish_first(rig: &mut Rig) {
     let first = rig.driver.next().await;
     assert_eq!(first["tool"], "move_joints");
@@ -92,7 +92,7 @@ async fn a_hold_or_estop_between_segments_stops_the_rest_of_the_path() {
             assert_eq!(r["reason"], "hold");
         }
         assert_eq!(r["waypoints_dispatched"], 1);
-        assert_eq!(r["waypoints_completed"], 1);
+        assert_eq!(r["waypoints_completed"], 0);
         assert_eq!(r["waypoints_total"], 3);
         assert!(rig.driver.quiet_for(Duration::from_millis(65)).await);
     }
@@ -149,11 +149,56 @@ async fn missing_or_off_path_waypoint_feedback_never_starts_another_segment() {
         let (error, r) = motion.await.unwrap();
         assert!(error);
         assert_eq!(r["error"]["code"], code, "{r}");
-        assert_eq!(r["waypoints_completed"], 1);
+        assert_eq!(r["waypoints_completed"], 0);
         assert_eq!(r["waypoints_dispatched"], 1);
         assert_eq!(r["waypoints_total"], 3);
         assert_eq!(rig.stages("move_tip"), ["intent", "ok", "denied"]);
         assert!(rig.driver.quiet_for(Duration::from_millis(65)).await);
+    }
+}
+
+#[tokio::test]
+async fn a_final_driver_completion_needs_fresh_feedback_at_the_endpoint() {
+    // For the last 0.34 rad waypoint on a 0.1 m arm, 0.28 rad is about
+    // 6 mm short. A driver completion alone proves neither pose nor travel.
+    for (reading, code) in [(Some(0.28), "path_deviation"), (None, "source_stale")] {
+        let mut rig = Rig::start(&rotary_tip_card(), URDF, true, false).await;
+        rig.observe(0, false).await;
+        let client = rig.client.peer().clone();
+        let motion = tokio::spawn(async move { call(&client, "move_tip", short_arc()).await });
+        finish_tip_arc(&mut rig, &[0.28, 0.31]).await;
+        let last = rig.driver.next().await;
+        assert!(
+            (last["args"]["targets"]["shoulder"]["position"]
+                .as_f64()
+                .unwrap()
+                - 0.34)
+                .abs()
+                < 0.001
+        );
+        rig.driver.answer(
+            &json!({"call_id":last["call_id"],"outcome":"completed","observation_seq":72,
+            "stop":{"latched":false,"generation":0,"motion":"stopped"}}),
+        );
+        if let Some(position) = reading {
+            publish_json(
+                &mut rig.driver.observations,
+                &json!({"seq":72,"observed_at_ns":3_600_000_000u64,
+                "joints":{"shoulder":{"position":position,"velocity":0.,"effort":0.}},
+                "motion":"idle","operation":null,"stop":{"latched":false,"generation":0}}),
+            );
+        }
+        let (error, result) = motion.await.unwrap();
+        assert!(error, "{result}");
+        assert_eq!(result["error"]["code"], code);
+        assert_eq!(result["waypoints_dispatched"], 3);
+        assert_eq!(result["waypoints_completed"], 2);
+        assert_eq!(result["waypoints_total"], 3);
+        assert_eq!(
+            rig.stages("move_tip"),
+            ["intent", "ok", "intent", "ok", "intent", "ok", "denied"]
+        );
+        assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
     }
 }
 

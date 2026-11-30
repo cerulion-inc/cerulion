@@ -71,7 +71,13 @@ impl Hands {
                 name
             }
         );
-        self.rig.driver.outcome(&frame, "completed", None, false, 0);
+        if name == "move_tip" {
+            self.publish(0, false);
+            self.rig.driver.answer(&json!({"call_id":frame["call_id"],"outcome":"completed",
+                "observation_seq":self.seq,"stop":{"latched":false,"generation":0,"motion":"stopped"}}));
+        } else {
+            self.rig.driver.outcome(&frame, "completed", None, false, 0);
+        }
         let (error, reply) = answer.await.unwrap();
         assert!(!error);
         assert_eq!(reply["outcome"], "completed");

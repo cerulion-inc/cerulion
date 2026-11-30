@@ -1014,7 +1014,10 @@ fn so101_straight_lift_tracks_each_height_within_one_millimetre() {
     .unwrap();
     let run = || {
         let mut reading = obs(&names, &[0.0652, -0.0596, 0.4099, 1.2205, 1.5844]);
-        let (path, report) = body.straight_tip("arm", &goal, &reading).ok().unwrap();
+        let (path, report) = body
+            .straight_tip("arm", &goal, &reading, || false)
+            .ok()
+            .unwrap();
         assert_eq!(path.len(), 10);
         let mut frames = Vec::new();
         for (i, step) in path.iter().enumerate() {

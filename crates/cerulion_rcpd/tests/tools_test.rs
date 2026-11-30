@@ -565,7 +565,10 @@ async fn a_nominally_stationary_tip_command_bounds_a_newer_driver_sample() {
             let rate = joint["speed"].as_f64().unwrap();
             assert!(rate > 0. && rate <= 0.5 + 1e-12, "{rate}");
             assert!((0.26 - 0.25) / rate >= 0.02 - 1e-12);
-            rig.driver.outcome(&frame, "completed", None, false, 0);
+            let seq = rig.driver.observe(0, false);
+            rig.driver
+                .answer(&json!({"call_id":frame["call_id"],"outcome":"completed",
+                "observation_seq":seq,"stop":{"latched":false,"generation":0,"motion":"stopped"}}));
         });
         assert!(!reply.0);
         assert_eq!(reply.1["outcome"], "completed");

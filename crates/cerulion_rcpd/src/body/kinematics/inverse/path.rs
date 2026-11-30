@@ -129,6 +129,27 @@ impl TipSegment {
     ) -> Result<Targets, (&'static str, &'static str)> {
         self.timed(0., |n| observation.joints.get(n).map(|j| j.position))
     }
+
+    pub(crate) fn check_arrival(
+        &self,
+        body: &BodyView,
+        group: &str,
+        obs: &Observation,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let tip = &body.card.tips[group];
+        let chain = &body.geometry.chains[&tip.link];
+        let q = coordinates(chain, obs).map_err(|m| ("source_stale", m))?;
+        let measured = forward(Pose::at_tip(tip), chain, &q);
+        if self
+            .line
+            .contains(measured, self.index as f64 / self.line.count as f64)
+        {
+            Ok(())
+        } else {
+            Err(("path_deviation", "The measured hand did not reach the planned waypoint. Read state before moving again."))
+        }
+    }
+
     pub(crate) fn dispatch_targets(
         &self,
         body: &BodyView,
@@ -176,6 +197,7 @@ impl BodyView {
         group: &str,
         goal: &TipGoal,
         obs: &Observation,
+        cancelled: impl Fn() -> bool,
     ) -> Result<(Vec<TipSegment>, Value), PlanError> {
         let TipChain {
             tip,
@@ -190,6 +212,12 @@ impl BodyView {
         let mut segments = Vec::with_capacity(line.count);
         let mut planned = initial;
         for i in 1..=line.count {
+            if cancelled() {
+                return Err(PlanError::Refuse(
+                    "cancelled",
+                    "No motion sent. Straight path planning was cancelled.",
+                ));
+            }
             let target = line.at(i as f64 / line.count as f64);
             let search = Search {
                 tip: local,

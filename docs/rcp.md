@@ -925,12 +925,15 @@ stops early, the refusal says which. Other positions may still be reachable.
 Each segment uses the same driver command, receipts and deadline as `move_joints`.
 The joint ramps use a common time budget set by the requested tip speed and joint
 limits. A target at its observed position shares that budget because the driver
-may start from a newer measurement. The daemon waits for the preceding outcome
-and fresh joint readings before sending the next segment. A hold, e-stop or
-cancellation stops the remaining segments.
-`waypoints_dispatched` counts commands sent; `waypoints_completed` counts confirmed completions.
-`waypoints_total` is the size of the admitted plan. If the measured hand leaves the path,
-`path_deviation` stops the sequence. Choose a closer goal if it would require more than
+may start from a newer measurement. After each driver completion, including the
+last, the daemon needs a fresh whole-chain reading at or after the outcome's
+observation sequence. The measured tip must meet the position, direction and
+jaw roll bounds for the waypoint. Missing feedback gives `source_stale` and an
+off-path reading gives `path_deviation`. A hold, e-stop or cancellation stops
+the remaining segments. A driver completion receipt records the command result.
+`waypoints_dispatched` counts commands sent; `waypoints_completed` counts
+waypoints confirmed by the measured tip. `waypoints_total` is the size of the
+admitted plan. Choose a closer goal if it would require more than
 4096 segments. To back away from an object you just released, move straight up first.
 Check that both open jaws can clear the object before lifting. A jaw under a rim or overhang can catch it even when the tip moves straight up. The solver does not check collisions.
 
