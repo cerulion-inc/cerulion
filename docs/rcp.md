@@ -1055,7 +1055,8 @@ sequence. Each call reads the newest depth frame; look again after motion.
 A chain of only fixed links needs no driver observation. For a moving link,
 the depth image and joint observation must carry the same source timestamp
 from a shared clock, and both must have arrived less than one second ago.
-The observation must include every actuated chain joint and show each speed
+Get a new image after the driver restarts or its source clock resets. The
+matched observation must include every actuated chain joint and show each speed
 below 0.02 rad/s (rotary) or 0.02 m/s (sliding). Other joints may be moving.
 The daemon does not use a newer pose or interpolate a pose for the image.
 
