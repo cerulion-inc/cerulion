@@ -3558,8 +3558,9 @@ pub struct IngressInjector {
     /// First-of-regime warn latch (flood-suppression), shared with the
     /// rate-conscious rejection/re-inject-failure loggers.
     warn: IngressWarnLatch,
-    /// The topic's data service, which [`Self::subscriber_count`] reads;
-    /// held only by an injector from
+    /// The topic's data service. [`Self::subscriber_count`] reads its count
+    /// against an iceoryx2 without the publisher's connected count, and
+    /// otherwise only checks that it is held; held only by an injector from
     /// [`TransportManager::create_ingress_injector_with`].
     data_service: Option<super::DataServiceFactory>,
     // Identity and remote admission both outlive the injection publisher.
@@ -3609,23 +3610,47 @@ impl IngressInjector {
         self
     }
 
-    /// This injector holding `data_service`, the topic's data service, for
-    /// [`Self::subscriber_count`].
+    /// This injector holding `data_service`, the topic's data service, which
+    /// marks it as one [`Self::subscriber_count`] answers for.
     pub(crate) fn with_data_service(mut self, data_service: super::DataServiceFactory) -> Self {
         self.data_service = Some(data_service);
         self
     }
 
-    /// How many subscribers the topic's data service has attached now, from
-    /// every process on this host: the dynamic config's subscriber count, one
-    /// shared-memory read. `None` for an injector that holds no data service
-    /// (every constructor but
+    /// How many subscribers a frame re-injected now reaches, from every process
+    /// on this host: those the topic's data service has attached AND the
+    /// injection publisher is connected to. `None` for an injector that holds
+    /// no data service (every constructor but
     /// [`TransportManager::create_ingress_injector_with`]).
+    ///
+    /// A subscriber is attached a moment before the publisher can send to it,
+    /// so a caller that waits on the data service's own count and re-injects
+    /// once can reach nobody. This reads the count a send goes by
+    /// ([`CerulionPublisher::connected_subscribers`]), so a caller that waits on
+    /// it reaches the subscriber it counted; a subscriber whose queue is full is
+    /// still counted. A subscriber whose connection cannot be established is
+    /// left out of the count (iceoryx2 logs the warning). Against an iceoryx2
+    /// without that count it reads the data service's count, one shared-memory
+    /// read.
     pub fn subscriber_count(&self) -> Option<usize> {
-        use iceoryx2::service::port_factory::PortFactory as _;
-        self.data_service
-            .as_ref()
-            .map(|service| service.dynamic_config().number_of_subscribers())
+        #[cfg(iceoryx2_connected_subscribers)]
+        {
+            self.data_service.as_ref()?;
+            // A poisoned lock is a publisher that panicked in a re-inject, which
+            // reports `ReinjectFailed` itself: it reaches nobody.
+            Some(
+                self.publisher
+                    .lock()
+                    .map_or(0, |p| p.reachable_subscribers()),
+            )
+        }
+        #[cfg(not(iceoryx2_connected_subscribers))]
+        {
+            use iceoryx2::service::port_factory::PortFactory as _;
+            self.data_service
+                .as_ref()
+                .map(|service| service.dynamic_config().number_of_subscribers())
+        }
     }
 
     /// The canonical topic this injector re-injects into.

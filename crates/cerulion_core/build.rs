@@ -85,4 +85,16 @@ fn main() {
     if env::var_os("DEP_ICEORYX2_PUBLISHER_HISTORY").is_some() {
         println!("cargo:rustc-cfg=iceoryx2_publisher_history");
     }
+
+    // The fork also sets `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS`: a publisher can
+    // count the subscribers it is connected to
+    // (`Publisher::number_of_connected_subscribers`), the count a send goes by.
+    // The released iceoryx2 sets nothing, and there a wait on a subscriber
+    // count reads the topic-wide count and can precede the connection. See
+    // `CerulionPublisher::connected_subscribers`.
+    println!("cargo:rustc-check-cfg=cfg(iceoryx2_connected_subscribers)");
+    println!("cargo:rerun-if-env-changed=DEP_ICEORYX2_CONNECTED_SUBSCRIBERS");
+    if env::var_os("DEP_ICEORYX2_CONNECTED_SUBSCRIBERS").is_some() {
+        println!("cargo:rustc-cfg=iceoryx2_connected_subscribers");
+    }
 }
