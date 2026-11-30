@@ -364,6 +364,7 @@ pub struct ToolHost {
     /// an entry writes its terminal receipt: the move's own task, or
     /// [`ToolHost::end_session`].
     moves: Mutex<std::collections::BTreeMap<u64, arm::InFlight>>,
+    shutting_down: AtomicBool,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -531,6 +532,7 @@ impl ToolHost {
             latch_io: Mutex::new(()),
             stops: Arc::default(),
             moves: Mutex::default(),
+            shutting_down: AtomicBool::new(false),
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
