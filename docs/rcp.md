@@ -933,6 +933,28 @@ span short of closed in the opening direction. This suggests contact; use
 A preempted grasp does not establish a grip. If stillness cannot be verified
 or a stop or hold intervenes, both readings are null. Inspect `state` and `look` before moving the hand.
 
+After `grasp` reports `holding: true`, check `grip` in each `state`, `move_tip`,
+`move_joints`, `hold` and `release` answer. It is keyed by active gripper group.
+`position` is the latest joint reading and `settled_position` is the reading at
+grasp, both in the joint's units. `change_fraction` is the distance from the
+settled position towards closed divided by the full stroke; opening is negative.
+`holding` uses the same more-than-5% gap as grasp. `slipping` is true when the
+joint has closed by **more than 3%** of its stroke since grasp. At exactly 3% it
+is false. If it is true, set the object down where it is safe and grasp it again.
+This detects jaw movement; an object can also turn without moving the jaws.
+
+A published `release` reports its gripper just before opening and ends that
+grasp. A reading with `holding: false` is reported once and ends tracking.
+A new grasp replaces the old one only with a confirmed hold. A refused command
+that never reaches the driver leaves the grasp alone. An e-stop forgets all
+grasps, including after clearing it. The daemon keeps baselines only in memory
+for the MCP session and caller that grasped; ending the session forgets them.
+A different session opening or grasping the same gripper also ends the old grasp.
+Motion replies wait up to one second for the observation named in the outcome.
+If a fresh joint reading is missing, `position`, `change_fraction`, `holding` and
+`slipping` are null. Read `state` again before moving. Private observations
+are never included in a remote reply. With no active grasp, `grip` is absent.
+
 For `move_tip`, `grasp` and `release`, clear advice applies only when the
 daemon latch is closed. If it is open and the driver reports a different
 stop state, read `state` and have the operator check the driver.
