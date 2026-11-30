@@ -18,6 +18,8 @@ mod look_vectors;
 #[path = "oracle/move_vectors.rs"]
 mod move_vectors;
 mod oracle;
+#[path = "tip/path.rs"]
+mod tip_path;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
