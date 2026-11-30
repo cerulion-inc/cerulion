@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Gripper setpoints and grip assessment from distinct, settled observations.
 use super::*;
-use crate::body::Gripper;
+use crate::body::{Finger, Gripper};
 
 pub(super) const DEFAULT_SPEED_FRACTION: f64 = 0.1;
 const SETTLE_NS: u64 = 100_000_000;
@@ -16,7 +16,7 @@ pub(super) struct Args {
 
 #[derive(Default)]
 struct Settling {
-    anchor: Option<(u64, f64)>,
+    anchor: Option<(u64, Vec<f64>)>,
     last_seq: Option<u64>,
 }
 impl Settling {
@@ -26,33 +26,44 @@ impl Settling {
         observation: &Observation,
         seq: u64,
         generation: u64,
-    ) -> Option<(bool, f64)> {
+    ) -> Option<Vec<f64>> {
         if observation.seq < seq || self.last_seq.is_some_and(|last| observation.seq <= last) {
             return None;
         }
         self.last_seq = Some(observation.seq);
-        let span = (g.open - g.closed).abs();
-        let sample = observation.joints.get(&g.joint);
-        if observation.stop.latched
+        let blocked = observation.stop.latched
             || observation.stop.generation != generation
             || observation.operation.is_some()
             || !matches!(
                 observation.motion,
                 cerulion_rcp::MotionState::Idle | cerulion_rcp::MotionState::Holding
-            )
-            || sample.is_none_or(|s| s.velocity.abs() > span * 0.02)
-        {
+            );
+        let sample = |f: &Finger| {
+            let joint = observation.joints.get(&f.joint)?;
+            (joint.velocity.abs() <= (f.open - f.closed).abs() * 0.02).then_some(joint.position)
+        };
+        let positions: Option<Vec<_>> = if blocked {
+            None
+        } else {
+            g.joints().iter().map(sample).collect()
+        };
+        let Some(positions) = positions else {
             self.anchor = None;
             return None;
-        }
-        let position = sample?.position;
+        };
         let stamp = observation.observed_at_ns;
-        let (t, p) = *self.anchor.get_or_insert((stamp, position));
-        if stamp < t || (position - p).abs() > span * 0.003 {
-            self.anchor = Some((stamp, position));
-            return None;
+        if let Some((t, anchor)) = &self.anchor {
+            if stamp >= *t
+                && g.joints()
+                    .iter()
+                    .zip(positions.iter().zip(anchor))
+                    .all(|(f, (p, a))| (p - a).abs() <= (f.open - f.closed).abs() * 0.003)
+            {
+                return (stamp - t >= SETTLE_NS).then_some(positions);
+            }
         }
-        (stamp - t >= SETTLE_NS).then(|| (g.holding_at(position), position))
+        self.anchor = Some((stamp, positions));
+        None
     }
 }
 impl ToolHost {
@@ -62,7 +73,7 @@ impl ToolHost {
         seq: u64,
         generation: u64,
         fence: u64,
-    ) -> Option<(bool, f64, u64)> {
+    ) -> Option<(Vec<f64>, u64)> {
         let mut settling = Settling::default();
         let until = tokio::time::Instant::now() + SETTLE_DEADLINE;
         loop {
@@ -77,9 +88,9 @@ impl ToolHost {
                 .ok()?
             {
                 if arrived.elapsed() < FRESH {
-                    if let Some((holding, position)) = settling.read(g, &obs, seq, generation) {
+                    if let Some(positions) = settling.read(g, &obs, seq, generation) {
                         return (!self.estopped() && self.stops.hold_fence() == fence)
-                            .then_some((holding, position, obs.seq));
+                            .then_some((positions, obs.seq));
                     }
                 }
             }
@@ -105,11 +116,11 @@ mod tests {
             (0.001, 0.04, 0.030, true),
             (0.001, 0.04, 0.039, false),
         ] {
-            let grip = Gripper {
+            let grip = Gripper::Single(Finger {
                 joint: "jaw".into(),
                 open,
                 closed,
-            };
+            });
             let mut s = Settling::default();
             let mut read = |seq, stamp, p, v| s.read(&grip, &observation(seq, stamp, p, v), 10, 3);
             assert_eq!(read(9, 0, position, 0.), None);
@@ -120,10 +131,36 @@ mod tests {
             assert_eq!(read(13, 200_000_000, position + 0.01, 0.), None);
             assert_eq!(read(14, 250_000_000, position, 0.), None);
             assert_eq!(read(15, 349_999_999, position, 0.), None);
-            assert_eq!(
-                read(16, 350_000_000, position, 0.),
-                Some((holding, position))
-            );
+            assert_eq!(read(16, 350_000_000, position, 0.), Some(vec![position]));
+            assert_eq!(grip.holding_at(&[position]), holding);
         }
+    }
+
+    #[test]
+    fn both_fingers_must_stay_still_for_a_full_window() {
+        let jaw = grip::test_jaw(&[("jaw", 0.04, 0.), ("mirror", -0.04, 0.)]);
+        let mut s = Settling::default();
+        let mut read = |ms, p, v, present| {
+            let mut o = observation(ms, ms * 1_000_000, 0.02, 0.);
+            if present {
+                let mut sample = o.joints["jaw"];
+                sample.position = p;
+                sample.velocity = v;
+                o.joints.insert("mirror".into(), sample);
+            }
+            s.read(&jaw, &o, 1, 3)
+        };
+        for (ms, p, v, present) in [
+            (1, -0.02, 0., true),
+            (101, -0.02, 0.00081, true),
+            (102, -0.02, 0., true),
+            (202, -0.01987, 0., true),
+            (302, -0.01987, 0., false),
+            (303, -0.01987, 0., true),
+            (402, -0.01987, 0., true),
+        ] {
+            assert_eq!(read(ms, p, v, present), None, "at {ms} ms");
+        }
+        assert_eq!(read(403, -0.01987, 0., true), Some(vec![0.02, -0.01987]));
     }
 }

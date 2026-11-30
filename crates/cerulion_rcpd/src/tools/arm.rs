@@ -65,8 +65,8 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
     .map(move |(name, mut description, schema, class)| {
         if has_grippers {
             match name {
-                GRASP => description.push_str(" After holding=true, check grip in state and each carry result. Slipping means the jaw has moved more than 3% of its full stroke toward closed since grasp."),
-                RELEASE => description.push_str(" After opening, gripper_position is the measured jaw position and holding is false when the jaw is open; null means unconfirmed."),
+                GRASP => description.push_str(" After holding=true, check grip in state and each carry result. Slipping means a finger has closed by more than 3% of its stroke since grasp."),
+                RELEASE => description.push_str(" After opening, holding is false when all fingers are open; null means unconfirmed."),
                 STATE => description.push_str(" The grip object reports each active gripper. A null slipping or holding value needs a fresh joint reading."),
                 _ => description.push_str(" While carrying, check grip for each active gripper group."),
             }
@@ -752,24 +752,21 @@ impl ToolHost {
         if let Some(name) = gripper.filter(|_| call.name == GRASP) {
             let grip = body.gripper(name).0;
             let measured = if let Some((seq, generation)) = completed.filter(|_| receipted) {
-                let reading = self.settled_grip(grip, seq, generation, fence).await;
-                if let Some((true, position, seq)) = reading {
-                    call.grips
-                        .start(name.to_owned(), grip, position, seq, generation, engages);
-                }
-                reading
+                self.settled_grip(grip, seq, generation, fence)
+                    .await
+                    .map(|(positions, seq)| (positions, seq, generation))
             } else {
                 None
             };
-            fields.insert(
-                "holding".into(),
-                json!(measured.map(|(holding, _, _)| holding)),
-            );
-            fields.insert(
-                "gripper_position".into(),
-                json!(measured.map(|(_, p, _)| p)),
-            );
-            if measured.is_none() {
+            if let Some((positions, seq, generation)) = measured {
+                let holding = grip.holding_at(&positions);
+                if holding {
+                    call.grips
+                        .start(name.to_owned(), grip, &positions, seq, generation, engages);
+                }
+                grip.add_action_reading(&mut fields, Some(&positions), Some(holding));
+            } else {
+                grip.add_action_reading(&mut fields, None, None);
                 fields.insert(
                     "holding_detail".into(),
                     "Grip was not confirmed. Read state and look before moving the hand.".into(),

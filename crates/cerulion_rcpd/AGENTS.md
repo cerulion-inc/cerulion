@@ -16,6 +16,7 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - V2 `look`: one store for bytes, metadata and capture scope. Cameras never block start/moves; retry failed subscribe; drain `DRAIN_BATCH` per camera per pass.
 - Follow [the depth, grip, Jev and test rules](../../docs/internals/rcp-daemon.md).
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
+- Coupled grippers preserve card group order and require matching speed units. The weakest velocity limit caps all targets; missing feedback from any finger leaves the reading unconfirmed. URDF mimic followers are allowed only with a direct leader in the same coupled gripper and matching endpoints.
 - Tip path: within 5 mm, 5 deg of interpolated approach and 10 deg roll from observed hand. Seed each straight waypoint from its predecessor; other seeds are for diagnostics. Report the admission twist.
 - Time straight segments from fresh joints, budgeting even still axes. Keep one fence until the last command.
 - Normalize finite nonzero explicit approach at input; plan and unreachable diagnostic report it in `tip.target.approach`.
