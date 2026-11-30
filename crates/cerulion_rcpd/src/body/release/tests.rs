@@ -692,3 +692,202 @@ fn so101_release_list_matches_workspace() {
         );
     }
 }
+
+#[test]
+fn libero_pro_manifest_drives_the_driver_command_and_outcome_topics() {
+    // docs/rcp.md: Release-listed simulations. Neither manifest exposes `/world/truth`.
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_libero_pro");
+    let (calls, results, obs) = (
+        "/libero/rcp/command",
+        "/libero/rcp/outcome",
+        "/libero/rcp/observation",
+    );
+    for (name, has_depth) in [(MANIFEST, false), (DEPTH_MANIFEST, true)] {
+        let raw = fs::read_to_string(base.join(name)).unwrap();
+        assert!(!raw.contains("/world/truth"), "{name} must exclude truth");
+        let manifest: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        assert_eq!(manifest["driver"]["command_topic"].as_str(), Some(calls));
+        assert_eq!(manifest["driver"]["outcome_topic"].as_str(), Some(results));
+        assert_eq!(manifest["driver"]["observation_topic"].as_str(), Some(obs));
+        assert!(manifest.get("journal").is_none());
+        if has_depth {
+            assert_eq!(
+                manifest["driver"]["depth"]["wrist"].as_str(),
+                Some("/libero/cameras/wrist/depth")
+            );
+            assert_eq!(manifest["driver"]["depth"].as_mapping().unwrap().len(), 1);
+        } else {
+            assert!(manifest["driver"].get("depth").is_none());
+        }
+    }
+    let config =
+        cerulion_core::graph::parse_graph(&fs::read_to_string(base.join(GRAPH)).unwrap()).unwrap();
+    let driver = config
+        .nodes
+        .iter()
+        .find(|n| n.id == "panda_driver")
+        .unwrap();
+    let input = driver.inputs.iter().find(|i| i.name == "command").unwrap();
+    let output = driver.outputs.iter().find(|o| o.name == "outcome").unwrap();
+    assert_eq!(input.source, calls);
+    assert_eq!(output.topic.as_deref(), Some(results));
+}
+
+#[test]
+fn libero_pro_release_list_matches_workspace() {
+    // docs/rcp.md: Release-listed simulations.
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let base = crate_dir.join("../../examples/rcp_libero_pro");
+    let mut updated = RELEASE_FIXTURES.to_owned();
+    let update = std::env::var("UPDATE_RELEASE_FIXTURES").as_deref() == Ok("1");
+    for (entry_name, manifest_name) in [
+        ("rcp_libero_pro", MANIFEST),
+        ("rcp_libero_pro_depth", DEPTH_MANIFEST),
+    ] {
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_slice(&fs::read(base.join(manifest_name)).unwrap()).unwrap();
+        let graph = manifest["graph"].as_str().unwrap();
+        let config =
+            cerulion_core::graph::parse_graph(&fs::read_to_string(base.join(graph)).unwrap())
+                .unwrap();
+        let nodes: Vec<_> = config
+            .nodes
+            .into_iter()
+            .map(|n| node(&n.node_type))
+            .collect();
+        let fixture = fingerprint(&base, manifest_name, graph, &nodes)
+            .expect("read LIBERO-PRO fixture inputs");
+        // Repeat to pin determinism.
+        assert_eq!(
+            fixture.digest,
+            fingerprint(&base, manifest_name, graph, &nodes)
+                .unwrap()
+                .digest
+        );
+        // assets.lock pins 22 upstream files (package.xml, panda.urdf, 20 meshes).
+        assert_eq!(fixture.assets.len(), 22);
+        assert!(fixture
+            .assets
+            .keys()
+            .all(|path| path.starts_with("assets/")));
+        let prefix = format!("{entry_name} ");
+        let entries: Vec<_> = RELEASE_FIXTURES
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .collect();
+        let [current] = entries.as_slice() else {
+            panic!("the release list must contain exactly one {entry_name} entry");
+        };
+        if update {
+            let expected = format!("{entry_name} {}\n", fixture.digest);
+            updated = updated
+                .split_inclusive('\n')
+                .map(|line| {
+                    if line.starts_with(&prefix) {
+                        expected.as_str()
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+        } else {
+            assert_eq!(
+                *current, fixture.digest,
+                "run the test with UPDATE_RELEASE_FIXTURES=1 to update the release list for {entry_name}"
+            );
+        }
+    }
+    if update {
+        fs::write(crate_dir.join("src/body/release_fixtures.txt"), updated).unwrap();
+    }
+}
+
+#[test]
+fn libero_pro_tampering_any_hashed_input_unlists_the_workspace() {
+    // Copy the hashed LIBERO-PRO workspace files into a tempdir and verify a
+    // 1-byte tamper of any hashed file flips classification to fixture_not_listed.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/rcp_libero_pro");
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path();
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "target" || name == "__pycache__" || name == ".venv" {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = to.join(&name);
+            if src_path.is_dir() {
+                copy_tree(&src_path, &dst_path);
+            } else {
+                fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+    }
+    for rel in [
+        WORKSPACE,
+        MANIFEST,
+        DEPTH_MANIFEST,
+        GRAPH,
+        CARD,
+        ASSETS,
+        "sim/pyproject.toml",
+        "sim/uv.lock",
+    ] {
+        let out = dst.join(rel);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::copy(src.join(rel), out).unwrap();
+    }
+    copy_tree(&src.join("scene"), &dst.join("scene"));
+    copy_tree(
+        &src.join("nodes/libero_world"),
+        &dst.join("nodes/libero_world"),
+    );
+    copy_tree(
+        &src.join("nodes/panda_driver"),
+        &dst.join("nodes/panda_driver"),
+    );
+
+    let nodes = [node("libero_world"), node("panda_driver")];
+    let baseline = fingerprint(dst, MANIFEST, GRAPH, &nodes).unwrap();
+    let list = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/body/release_fixtures.txt"),
+    )
+    .unwrap();
+    assert_eq!(
+        baseline.classify(&list, &baseline.urdf_pin),
+        Plan::Simulation
+    );
+    let depth_base = fingerprint(dst, DEPTH_MANIFEST, GRAPH, &nodes).unwrap();
+    assert_eq!(
+        depth_base.classify(&list, &depth_base.urdf_pin),
+        Plan::Simulation
+    );
+
+    for (manifest_name, tampered) in [
+        (MANIFEST, WORKSPACE),
+        (MANIFEST, MANIFEST),
+        (MANIFEST, CARD),
+        (MANIFEST, ASSETS),
+        (MANIFEST, "scene/LIBERO-PRO-data.sha256"),
+        (MANIFEST, "nodes/libero_world/worker/world.py"),
+        (MANIFEST, "nodes/panda_driver/src/driver.rs"),
+        (DEPTH_MANIFEST, WORKSPACE),
+        (DEPTH_MANIFEST, DEPTH_MANIFEST),
+    ] {
+        let target = dst.join(tampered);
+        let original = fs::read(&target).unwrap();
+        let mut edited = original.clone();
+        edited.push(b' ');
+        fs::write(&target, &edited).unwrap();
+        let fp = fingerprint(dst, manifest_name, GRAPH, &nodes).unwrap();
+        assert_eq!(
+            fp.classify(&list, &fp.urdf_pin),
+            Plan::Real("fixture_not_listed"),
+            "tampering {tampered} must unlist {manifest_name}"
+        );
+        fs::write(&target, &original).unwrap();
+    }
+}

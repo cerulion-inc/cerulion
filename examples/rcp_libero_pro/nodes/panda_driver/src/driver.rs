@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The command and measurement state machine.
+
+// The prelude does not export the derive used to capture this driver state.
+use cerulion_core::state::CerulionState;
+use cerulion_rcp::{
+    Command, CommandFrame, IndexMap, JointResult, JointTarget, MotionState, Observation,
+    ObservedStop, Outcome, OutcomeKind, StopMotion, StopStatus,
+};
+
+use crate::motion::{JointSample, Setpoints, Trajectory, JOINT_NAMES};
+
+// The world worker exposes cameras on these simulation ticks. Publish the
+// joint sample from the same tick so the daemon can pair it with depth.
+const CAMERA_PERIOD_NS: u64 = 200_000_000;
+
+#[derive(Debug, Default, CerulionState)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep all nine ramps inline to avoid allocating a trajectory on admission"
+)]
+enum State {
+    #[default]
+    Idle,
+    Holding,
+    Moving(u64, Trajectory),
+    Latched,
+}
+
+#[derive(Debug, Default, CerulionState)]
+pub(crate) struct Driver {
+    state: State,
+    setpoints: Setpoints,
+    generation: u64,
+    latest: Option<JointSample>,
+    observation_seq: u64,
+    unobserved_feedback: bool,
+    sample_phase: u8,
+}
+
+pub(crate) enum Input {
+    Command(CommandFrame),
+    JointState(JointSample),
+    JointStateUnreadable,
+    CommandUnreadable(Option<u64>),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Outputs {
+    pub(crate) target_stamp: Option<u64>,
+    pub(crate) observation: Option<Observation>,
+    pub(crate) outcomes: Vec<Outcome>,
+}
+
+impl Driver {
+    pub(crate) fn on_frame(&mut self, input: Input, fenced: bool, fresh: bool) -> Outputs {
+        match input {
+            Input::Command(frame) => self.command(frame, fenced, fresh),
+            Input::JointState(sample) => self.on_measurement(sample),
+            Input::JointStateUnreadable => self.fault("joint_state_unreadable", None),
+            Input::CommandUnreadable(id) => self.fault("command_unreadable", id),
+        }
+    }
+
+    fn command(&mut self, frame: CommandFrame, fenced: bool, fresh: bool) -> Outputs {
+        let CommandFrame { call_id, command } = frame;
+        let (generation, latch, reason) = match command {
+            Command::MoveJoints {
+                targets,
+                stop_generation,
+            } => {
+                return self
+                    .start_move(call_id, stop_generation, targets)
+                    .unwrap_or_else(|reason| self.rejected(call_id, reason))
+            }
+            Command::Hold { stop_generation } => (stop_generation, false, "hold"),
+            Command::Estop {
+                stop_generation, ..
+            } => (
+                // A synchronization stop must not acknowledge the generation
+                // already taken by an independent driver fault.
+                stop_generation
+                    .filter(|requested| *requested != self.generation)
+                    .unwrap_or_else(|| self.next_generation()),
+                true,
+                "estop",
+            ),
+            Command::EstopClear {
+                stop_generation, ..
+            } => {
+                // A retained clear may have crossed a stop that was lost in this batch.
+                if fenced
+                    || !self.latched()
+                    || stop_generation != self.generation
+                    || self.generation == u64::MAX
+                {
+                    return self.rejected(call_id, "estop_overtaken");
+                }
+                if !fresh {
+                    return self.rejected(call_id, "source_stale");
+                }
+                // The daemon opens its latch only on an ack of the exact
+                // generation it asked to clear. Future stops advance it.
+                self.state = self.held_state();
+                return Outputs {
+                    observation: self.observe(),
+                    outcomes: vec![self.outcome(call_id, OutcomeKind::Completed, None)],
+                    ..Outputs::default()
+                };
+            }
+        };
+        self.generation = self.generation.max(generation);
+        self.stop(latch, reason, Some((call_id, OutcomeKind::Completed)))
+    }
+
+    pub(crate) fn fault(&mut self, reason: &str, id: Option<u64>) -> Outputs {
+        self.generation = self.next_generation();
+        self.stop(true, reason, id.map(|id| (id, OutcomeKind::Rejected)))
+    }
+
+    fn stop(&mut self, latch: bool, reason: &str, ack: Option<(u64, OutcomeKind)>) -> Outputs {
+        let interrupted = self.operation();
+        self.state = if latch || self.latched() {
+            State::Latched
+        } else {
+            self.held_state()
+        };
+        if let Some(sample) = &self.latest {
+            self.setpoints = sample.measured_positions();
+        }
+        let observation = self.observe();
+        let preempted =
+            interrupted.map(|id| self.outcome(id, OutcomeKind::Preempted, Some(reason)));
+        let acknowledgement = ack.map(|(id, kind)| {
+            let reason = (kind == OutcomeKind::Rejected).then_some(reason);
+            self.outcome(id, kind, reason)
+        });
+        Outputs {
+            target_stamp: self.stamp(),
+            observation,
+            outcomes: preempted.into_iter().chain(acknowledgement).collect(),
+        }
+    }
+
+    fn start_move(
+        &mut self,
+        id: u64,
+        generation: u64,
+        targets: IndexMap<String, JointTarget>,
+    ) -> Result<Outputs, &'static str> {
+        if self.latched() {
+            return Err("estopped");
+        }
+        if generation < self.generation {
+            return Err("stale_generation");
+        }
+        if self.operation().is_some() {
+            return Err("operation_in_progress");
+        }
+        let sample = self.latest.as_ref().ok_or("source_stale")?;
+        let trajectory = Trajectory::plan(sample, targets)?;
+        for (index, _) in trajectory.targets() {
+            self.setpoints[index] = sample.joints[index].position;
+        }
+        self.state = State::Moving(id, trajectory);
+        Ok(Outputs {
+            target_stamp: self.stamp(),
+            observation: self.observe(),
+            ..Outputs::default()
+        })
+    }
+
+    pub(crate) fn retain_measurement(&mut self, sample: JointSample) -> bool {
+        if self.is_new_measurement(&sample) {
+            self.record_measurement(sample);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_new_measurement(&self, sample: &JointSample) -> bool {
+        self.stamp().is_none_or(|last| sample.stamp_ns > last)
+    }
+
+    fn record_measurement(&mut self, sample: JointSample) {
+        self.latest = Some(sample);
+        self.unobserved_feedback = true;
+        self.sample_phase = (self.sample_phase + 1) % 4;
+    }
+
+    fn on_measurement(&mut self, sample: JointSample) -> Outputs {
+        if !self.is_new_measurement(&sample) {
+            return Outputs::default();
+        }
+        let stamp = sample.stamp_ns;
+        let first = self.latest.is_none();
+        let moving = self.operation().is_some();
+        let mut terminal = None;
+        if let State::Moving(id, trajectory) = &mut self.state {
+            if trajectory.advance(&sample, &mut self.setpoints) {
+                let joints = trajectory
+                    .targets()
+                    .map(|(index, target)| {
+                        let result = JointResult {
+                            target,
+                            final_position: sample.joints[index].position,
+                        };
+                        (JOINT_NAMES[index].to_owned(), result)
+                    })
+                    .collect();
+                terminal = Some((*id, joints));
+                self.state = State::Idle;
+            }
+        } else if first {
+            self.setpoints = sample.measured_positions();
+        }
+        self.record_measurement(sample);
+        let observe = first
+            || terminal.is_some()
+            || self.sample_phase == 0
+            || stamp.is_multiple_of(CAMERA_PERIOD_NS);
+        let observation = observe.then(|| self.observe()).flatten();
+        let outcomes = terminal
+            .into_iter()
+            .map(|(id, joints)| Outcome {
+                joints: Some(joints),
+                ..self.outcome(id, OutcomeKind::Completed, None)
+            })
+            .collect();
+        Outputs {
+            target_stamp: (first || moving).then_some(stamp),
+            observation,
+            outcomes,
+        }
+    }
+
+    fn observe(&mut self) -> Option<Observation> {
+        let sample = self.latest.as_ref()?;
+        self.unobserved_feedback = false;
+        self.sample_phase = 0;
+        self.observation_seq += 1;
+        Some(Observation {
+            seq: self.observation_seq,
+            observed_at_ns: sample.stamp_ns,
+            joints: sample
+                .joints
+                .iter()
+                .zip(JOINT_NAMES)
+                .map(|(&joint, name)| (name.to_owned(), joint))
+                .collect(),
+            stop: ObservedStop {
+                latched: self.latched(),
+                generation: self.generation,
+            },
+            motion: match self.state {
+                State::Idle => MotionState::Idle,
+                State::Holding => MotionState::Holding,
+                State::Moving(..) => MotionState::Moving,
+                State::Latched => MotionState::Stopped,
+            },
+            operation: self.operation(),
+        })
+    }
+
+    fn rejected(&mut self, id: u64, reason: &str) -> Outputs {
+        let observe = self.unobserved_feedback;
+        Outputs {
+            observation: observe.then(|| self.observe()).flatten(),
+            outcomes: vec![self.outcome(id, OutcomeKind::Rejected, Some(reason))],
+            ..Outputs::default()
+        }
+    }
+
+    fn outcome(&self, call_id: u64, outcome: OutcomeKind, reason: Option<&str>) -> Outcome {
+        let quiet = self.latest.as_ref().is_some_and(JointSample::is_quiet);
+        let motion = match self.operation() {
+            Some(_) => StopMotion::Moving,
+            None if quiet => StopMotion::Stopped,
+            None => StopMotion::Stopping,
+        };
+        Outcome {
+            call_id,
+            outcome,
+            reason: reason.map(str::to_owned),
+            observation_seq: self.observation_seq,
+            joints: None,
+            stop: StopStatus {
+                latched: self.latched(),
+                generation: self.generation,
+                motion,
+            },
+        }
+    }
+
+    fn held_state(&self) -> State {
+        if self.latest.is_some() {
+            State::Holding
+        } else {
+            State::Idle
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generation.saturating_add(1)
+    }
+
+    fn latched(&self) -> bool {
+        matches!(self.state, State::Latched)
+    }
+
+    fn operation(&self) -> Option<u64> {
+        match self.state {
+            State::Moving(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn stamp(&self) -> Option<u64> {
+        self.latest.as_ref().map(|sample| sample.stamp_ns)
+    }
+
+    pub(crate) fn setpoints(&self) -> &Setpoints {
+        &self.setpoints
+    }
+}
