@@ -181,13 +181,12 @@ pub fn publish_message_gated<G>(
     )?;
     let _held = on_open(header.schema_hash);
 
-    let deadline = Instant::now() + req.wait_subscribers;
-    while injector.subscriber_count().unwrap_or(0) == 0
-        && Instant::now() < deadline
-        && running.load(Ordering::Relaxed)
-    {
-        std::thread::sleep(SUBSCRIBER_POLL); // ALLOW: a one-shot wait for a first subscriber, bounded by --wait-subscribers
-    }
+    wait_for_first_subscriber(
+        || injector.subscriber_count().unwrap_or(0),
+        Instant::now() + req.wait_subscribers,
+        running,
+        || std::thread::sleep(SUBSCRIBER_POLL), // ALLOW: a one-shot wait for a first subscriber, bounded by --wait-subscribers
+    );
 
     let mut frames = 0u64;
     let mut subscribers = 0usize;
@@ -271,9 +270,97 @@ fn sleep_until(at: Instant, running: &AtomicBool) -> bool {
     }
 }
 
+/// Reads `count` until it is nonzero, `deadline` passes or `running` clears,
+/// calling `pause` between reads. The count is read once before any pause, so
+/// an already-connected subscriber costs no wait.
+fn wait_for_first_subscriber(
+    mut count: impl FnMut() -> usize,
+    deadline: Instant,
+    running: &AtomicBool,
+    mut pause: impl FnMut(),
+) {
+    while count() == 0 && Instant::now() < deadline && running.load(Ordering::Relaxed) {
+        pause();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    #[test]
+    fn the_wait_ends_on_the_first_nonzero_count_with_a_pause_per_zero() {
+        let script = [0usize, 0, 3, 9];
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        let running = AtomicBool::new(true);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                script[reads - 1]
+            },
+            far(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (3, 2));
+    }
+
+    #[test]
+    fn a_subscriber_already_connected_ends_the_wait_without_a_pause() {
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        let running = AtomicBool::new(true);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                1
+            },
+            far(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (1, 0));
+    }
+
+    #[test]
+    fn a_count_stuck_at_zero_stops_once_running_clears() {
+        let running = AtomicBool::new(true);
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                0
+            },
+            far(),
+            &running,
+            || {
+                pauses += 1;
+                if pauses == 3 {
+                    running.store(false, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!((reads, pauses), (4, 3));
+    }
+
+    #[test]
+    fn a_count_stuck_at_zero_reads_once_and_stops_at_a_passed_deadline() {
+        let running = AtomicBool::new(true);
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                0
+            },
+            Instant::now(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (1, 0));
+    }
 
     #[test]
     fn one_frame_has_no_period_and_repeats_default_to_one_hz() {

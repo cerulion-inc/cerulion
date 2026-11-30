@@ -407,24 +407,52 @@ fn every_subscriber_on_the_topic_is_counted_and_reached() {
 
 /// With no subscriber in the wait the frame is still published and the report
 /// says nobody received it; the wait is the one the caller asked for.
+///
+/// The iceoryx2 service registry is host-wide, so a process of another session
+/// that attaches to a topic it did not create would be a subscriber this test
+/// never made. A round in which the topic reads a subscriber while the publisher
+/// is open is not this scenario and is retried on a fresh topic; the round
+/// that stands asserts the full report.
 #[test]
 #[serial]
 fn no_subscriber_in_the_wait_publishes_anyway_after_the_wait() {
+    const ATTEMPTS: usize = 10;
     let walker = walker();
-    let topic = unique("nobody");
+    let transport = TransportManager::get_or_init().expect("transport");
     let wait = Duration::from_millis(300);
-    let began = Instant::now();
-    let report = publish_one(&topic, "data: 1", wait, &walker, || {}, || {}).expect("pub");
-    let took = began.elapsed();
-    assert_eq!(
-        report.line(),
-        format!("published: topic={topic} type=std_msgs/Int64 frames=1 subscribers=0")
+    for _ in 0..ATTEMPTS {
+        let topic = unique("nobody");
+        let mut stranger = 0;
+        let began = Instant::now();
+        let report = publish_one(
+            &topic,
+            "data: 1",
+            wait,
+            &walker,
+            || {},
+            || {
+                stranger = transport.topic_subscriber_count(&topic);
+            },
+        )
+        .expect("pub");
+        let took = began.elapsed();
+        if stranger != 0 {
+            continue;
+        }
+        assert_eq!(
+            report.line(),
+            format!("published: topic={topic} type=std_msgs/Int64 frames=1 subscribers=0")
+        );
+        assert!(
+            took >= wait,
+            "returned after {took:?}, before the {wait:?} wait"
+        );
+        assert!(took < wait + Duration::from_secs(3), "took {took:?}");
+        return;
+    }
+    panic!(
+        "a subscriber this test did not create attached to every one of {ATTEMPTS} fresh topics"
     );
-    assert!(
-        took >= wait,
-        "returned after {took:?}, before the {wait:?} wait"
-    );
-    assert!(took < wait + Duration::from_secs(3), "took {took:?}");
 }
 
 /// A publish with a cleared `running`, or a gate that never runs the send, is an

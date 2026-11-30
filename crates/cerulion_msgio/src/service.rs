@@ -231,8 +231,8 @@ pub fn resolve_store_service_types(
 /// full (a request topic created without safe overflow) and skips that
 /// server. A request that reaches none of the servers the client was
 /// connected to before and after the send is [`VerbError::Unavailable`]
-/// naming the full request queue; one that reaches some of them waits for its response, and an error
-/// after that says how many servers it skipped.
+/// naming the full request queue; one that reaches some of them waits for its
+/// response, and an error after that says how many servers it skipped.
 pub fn service_call(
     req: &CallRequest<'_>,
     types: &ServiceTypes,
