@@ -18,6 +18,7 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves.
 
 - Card map keys are strings. A fixed joint's axis does not affect a tip pose.
+- Tip speed budgets include targets at their already observed positions.
 
 ## Testing
 

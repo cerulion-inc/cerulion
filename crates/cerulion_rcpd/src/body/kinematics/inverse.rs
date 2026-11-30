@@ -31,6 +31,7 @@ pub(crate) const MAX_TIP_SPEED: f64 = 0.25;
 const POSITION_TOLERANCE: f64 = 0.005;
 const ANGLE_TOLERANCE: f64 = 5.;
 const ANGLE_WEIGHT: f64 = 0.1;
+const RAMP_TRAVEL_RESERVE_S: f64 = 0.001;
 type Task = [f64; 6];
 
 impl TipGoal {
@@ -132,30 +133,32 @@ fn synchronized(
     best: &[f64],
     speed: f64,
 ) -> Targets {
-    // Bound speed along the joint path: a rotating joint sweeps at most
-    // its angle times the total downstream lever length. Translations add directly.
-    let mut reach = norm(tip.point);
-    let mut travel = 0.;
-    for (i, s) in chain.iter().enumerate() {
-        let delta = (best[i] - start[i]).abs();
-        travel += if s.slide { delta } else { reach * delta };
-        if s.slide {
+    // The driver can start from a newer measurement. Every target,
+    // including a nominally still axis, uses some of the same speed budget.
+    let span = |axis: &Axis<'_>| {
+        (best[axis.index] - start[axis.index])
+            .abs()
+            .max(axis.max_speed * RAMP_TRAVEL_RESERVE_S)
+    };
+    let mut commanded = axes.iter().peekable();
+    let (mut reach, mut travel) = (norm(tip.point), 0.);
+    for (i, segment) in chain.iter().enumerate() {
+        if let Some(axis) = commanded.next_if(|axis| axis.index == i) {
+            let scale = if segment.slide { 1. } else { reach };
+            travel += scale * span(axis);
+        }
+        if segment.slide {
             reach += best[i].abs().max(start[i].abs());
         }
-        reach += norm(s.origin);
+        reach += norm(segment.origin);
     }
-    let duration = axes.iter().fold(travel / speed, |t, a| {
-        t.max((best[a.index] - start[a.index]).abs() / a.max_speed)
-    });
+    let duration = axes
+        .iter()
+        .fold(travel / speed, |t, a| t.max(span(a) / a.max_speed));
     axes.into_iter()
         .map(|a| {
             let position = best[a.index];
-            let delta = (position - start[a.index]).abs();
-            let speed = if delta == 0. {
-                a.max_speed
-            } else {
-                (delta / duration).min(a.max_speed)
-            };
+            let speed = (span(&a) / duration).min(a.max_speed);
             (a.name.to_owned(), JointTarget { position, speed })
         })
         .collect()

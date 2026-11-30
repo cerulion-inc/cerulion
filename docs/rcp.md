@@ -887,8 +887,9 @@ approach error. An `unreachable` refusal sends no motion and reports the
 closest pose found; try a nearer point or relax the approach. A successful
 plan passes the same motion checks as `move_joints` and reaches the driver
 as joint targets. Joints ramp together, respecting their speed limits and
-the requested tip speed. The hand follows a joint-space path, not a straight
-line. Choose clear intermediate waypoints; the solver does not check collisions.
+the requested tip speed. Even a target at its observed position shares
+that budget: the driver may start from a newer measurement. The hand follows
+a joint-space path, not a straight line. Choose clear intermediate waypoints; the solver does not check collisions.
 
 The motion result adds `tip`: its `group`, requested `target`, `planned`
 position and approach, `position_error_m` and `approach_error_deg` (null if
