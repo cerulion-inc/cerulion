@@ -4257,6 +4257,9 @@ For the [`cerulion-rcpd` MCP server](rcp.md), including [the RCP 2 Body](rcp.md#
 With an RCP 2 arm driver, `state` reports both stops and the clear policy.
 After a confirmed grasp, check the [grip reading](rcp.md#gripper-actions) in `state`, `move_tip`, `move_joints`, `hold` and `release`. After opening, `release` reports the measured jaw position and whether it reached open. If `slipping` is true, set the object down where it is safe and grasp it again.
 One `estop_clear` call can clear the startup latch when the policy allows it.
+A clear after a stop can [wait for fresh driver state](rcp.md#arm-driver-tools).
+
+RCP 2 [stops unanswered moves](rcp.md#arm-driver-tools) before a stdio or HTTP shutdown completes.
 
 | Variable | Meaning |
 |---|---|

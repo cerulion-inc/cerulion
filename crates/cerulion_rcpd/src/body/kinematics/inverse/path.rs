@@ -59,32 +59,28 @@ impl Line {
     }
 }
 
-/// Upper bound on tip speed per unit of joint-ramp progress. The midpoint
-/// velocity preserves cancellation between joints. Its variation over either
-/// half of the ramp is at most half the acceleration bound.
-fn ramp_travel(tip: &Tip, chain: &[Segment], start: &[f64], end: &[f64]) -> f64 {
-    let mut point = tip.point;
-    let mut velocity = [0.; 3];
-    let mut reach = norm(point);
-    let (mut speed_bound, mut acceleration_bound) = (0., 0.);
-    for ((s, &a), &b) in chain.iter().zip(start).zip(end) {
-        let delta = b - a;
-        let midpoint = a + 0.5 * delta;
-        if s.slide {
-            velocity = add(velocity, scale(s.axis, delta));
-            speed_bound += delta.abs();
-            reach += a.abs().max(b.abs());
-        } else {
-            // Twice the cross term and the centripetal term of R(q) p(q).
-            acceleration_bound += 2. * delta.abs() * speed_bound + delta * delta * reach;
-            speed_bound += delta.abs() * reach;
-            velocity = add(velocity, scale(cross(s.axis, point), delta));
+fn command_span(from: f64, target: &JointTarget) -> f64 {
+    (target.position - from)
+        .abs()
+        .max(target.speed * RAMP_TRAVEL_RESERVE_S)
+}
+
+/// Budget every commanded axis. A newer driver sample can make their ramps
+/// finish at different times, so opposing velocities need not cancel.
+fn command_travel(tip: &Tip, chain: &[Segment], start: &[f64], limits: &Targets) -> f64 {
+    let (mut reach, mut travel) = (norm(tip.point), 0.);
+    for (segment, &from) in chain.iter().zip(start) {
+        let target = segment.joint.as_ref().and_then(|name| limits.get(name));
+        if let Some(target) = target {
+            let lever = if segment.slide { 1. } else { reach };
+            travel += lever * command_span(from, target);
         }
-        velocity = s.orient(velocity, midpoint);
-        point = s.point_to_parent(point, midpoint);
-        reach += norm(s.origin);
+        if segment.slide {
+            reach += from.abs().max(target.map_or(from, |t| t.position).abs());
+        }
+        reach += norm(segment.origin);
     }
-    speed_bound.min(norm(velocity) + 0.5 * acceleration_bound)
+    travel
 }
 
 /// Positions are fixed by preflight. Re-time the ramps from the newest
@@ -110,9 +106,9 @@ impl TipSegment {
                 "source_stale",
                 "Wait for a full joint observation before continuing.",
             ))?;
-            let delta = (target.position - start).abs();
-            duration = duration.max(delta / target.speed);
-            target.speed = delta;
+            let span = command_span(start, target);
+            duration = duration.max(span / target.speed);
+            target.speed = span;
         }
         if Duration::try_from_secs_f64(duration + 3.).is_err() {
             return Err((
@@ -122,11 +118,7 @@ impl TipSegment {
         }
         for (name, t) in &mut targets {
             let max = self.limits[name].speed;
-            t.speed = if t.speed == 0. {
-                max
-            } else {
-                (t.speed / duration).min(max)
-            };
+            t.speed = (t.speed / duration).min(max);
         }
         Ok(targets)
     }
@@ -171,7 +163,8 @@ impl TipSegment {
                 "The measured hand is off the planned path. Read state before moving again.",
             ));
         }
-        self.timed(ramp_travel(tip, chain, &q, &end) / self.speed, |n| {
+        let distance = command_travel(tip, chain, &q, &self.limits);
+        self.timed(distance / self.speed, |n| {
             obs.joints.get(n).map(|j| j.position)
         })
     }
@@ -232,12 +225,8 @@ impl BodyView {
                     )
                 })
                 .collect();
-            let distance = (norm(line.delta) / line.count as f64).max(ramp_travel(
-                tip,
-                chain,
-                &previous,
-                &best.joints,
-            ));
+            let distance = (norm(line.delta) / line.count as f64)
+                .max(command_travel(tip, chain, &previous, &limits));
             let seconds = distance / goal.speed;
             let segment = TipSegment {
                 limits,
@@ -401,8 +390,8 @@ mod tests {
 
     #[test]
     fn a_joint_arc_cannot_exceed_the_tip_speed_even_when_its_chord_is_shorter() {
-        // docs/rcp.md:910-913. A half turn of a 0.1 m lever sweeps pi/10
-        // metres; using its 0.2 m chord to time the ramp would overspeed.
+        // docs/rcp.md, Cartesian tip motion. A half turn of a 0.1 m
+        // lever sweeps pi/10 metres, longer than its 0.2 m chord.
         let chain = [Segment {
             joint: Some("pan".into()),
             slide: false,
@@ -415,20 +404,50 @@ mod tests {
             approach: Z,
             link: "tip".into(),
         };
-        let travel = ramp_travel(&tip, &chain, &[0.], &[std::f64::consts::PI]);
+        let target = |position| JointTarget {
+            position,
+            speed: 2.,
+        };
+        let limits = Targets::from_iter([("pan".into(), target(std::f64::consts::PI))]);
+        let travel = command_travel(&tip, &chain, &[0.], &limits);
         assert!((travel - std::f64::consts::PI / 10.).abs() < 1e-12);
-        // Equal and opposite slides have zero tip velocity for the whole ramp.
-        let slide = || Segment {
-            joint: None,
+    }
+
+    #[test]
+    fn opposing_axes_share_the_budget_even_if_the_planned_velocities_cancel() {
+        // docs/rcp.md, Cartesian tip motion. At 0.05 m/s, two slides
+        // each travelling 0.1 m in opposite directions need 4 seconds
+        // of shared time to bound their combined speed.
+        let tip = Tip {
+            point: [0.; 3],
+            approach: Z,
+            link: "tip".into(),
+        };
+        let slide = |name: &str| Segment {
+            joint: Some(name.into()),
             slide: true,
             axis: X,
             origin: [0.; 3],
             rotation: [X, Y, Z],
         };
-        assert_eq!(
-            ramp_travel(&tip, &[slide(), slide()], &[0., 0.], &[0.1, -0.1]),
-            0.
-        );
+        let limits = Targets::from_iter([
+            (
+                "first".into(),
+                JointTarget {
+                    position: 0.1,
+                    speed: 2.,
+                },
+            ),
+            (
+                "second".into(),
+                JointTarget {
+                    position: -0.1,
+                    speed: 2.,
+                },
+            ),
+        ]);
+        let travel = command_travel(&tip, &[slide("first"), slide("second")], &[0.; 2], &limits);
+        assert!((travel / 0.05 - 4.).abs() < 1e-12);
     }
 
     #[test]

@@ -36,6 +36,10 @@ loss of obstruction or another published gripper action invalidates the baseline
 
 ### SO-101 solver
 
+When the target direction matches the observed one, fit the whole observed
+orientation. For a requested turn, fit twist after aligning the directions.
+Rank either result by roll measured directly from the observed hand.
+
 With the pinned assets, run `cargo test -p cerulion_rcpd --lib so101_ -- --ignored`.
 
 - Lift and sideways vectors bound direction changes to 0.1 degree.

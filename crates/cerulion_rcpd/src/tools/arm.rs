@@ -340,6 +340,13 @@ impl Call<'_> {
         )])
     }
 
+    fn check_shutdown(&self) -> Result<(), CallToolResult> {
+        if self.host.shutting_down.load(Ordering::SeqCst) {
+            return Err(self.deny("session_ended", "the daemon is shutting down"));
+        }
+        Ok(())
+    }
+
     /// Deny the command when its MCP request was cancelled before it was
     /// queued.
     fn check_cancel(&self, cancel: Option<&Cancel>) -> Result<(), CallToolResult> {
@@ -521,8 +528,10 @@ impl ToolHost {
     ) -> Result<CallToolResult, CallToolResult> {
         let path_fence = (call.name == MOVE_TIP).then(|| self.stops.hold_fence());
         let request = plan::Request::parse(body, call, args)?;
+        call.check_shutdown()?;
         let _serial = self.call_lock.lock().await;
         call.check_cancel(cancel.as_ref())?;
+        call.check_shutdown()?;
         if self.estopped() {
             let message = if self.journal.has_driver() {
                 "the e-stop is engaged"
@@ -622,6 +631,10 @@ impl ToolHost {
             // Single commands take their fence at this queue boundary. A path
             // keeps its original fence so a hold cannot restart it halfway.
             let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(_io);
+                call.check_shutdown()?;
+            }
             let fence = lane.path_fence.unwrap_or_else(|| self.stops.hold_fence());
             let command_lane = ArmLane::Move {
                 arrived,
@@ -771,6 +784,11 @@ impl ToolHost {
     /// driver answers as its session ends can still be stopped and recorded
     /// `unknown`: that edge fails closed.
     pub(crate) async fn end_session(&self) {
+        {
+            // Queue admission and shutdown must agree on which moves to drain.
+            let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+            self.shutting_down.store(true, Ordering::SeqCst);
+        }
         let start = Instant::now();
         loop {
             let (queued, answered) = self.moves().values().fold((false, false), |seen, m| {

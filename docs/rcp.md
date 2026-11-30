@@ -666,6 +666,10 @@ A manifest with a `driver` section cannot declare `tools` (see
 
 ### Robot card v1
 
+Group, tip and gripper map keys must be strings. Quote numeric names in YAML.
+A fixed joint contributes its origin transform to a tip pose; its axis is
+unused.
+
 The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
 `serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
 from group names to case-sensitive joint names), and `sensors` (a list of
@@ -829,7 +833,8 @@ and a terminal `receipt`. `estop` also returns `estopped: true` (the
 daemon's latch is closed) and `graph_acknowledged` (whether the driver
 acknowledged a latched stop of its generation), which the ops plane reads.
 
-When the stdio MCP session ends while a move is queued or dispatched and
+When the stdio MCP session ends or the HTTP daemon receives Ctrl-C,
+the daemon refuses new moves and clears. If a move is queued or dispatched and
 unanswered, the daemon engages the e-stop before it exits: it publishes
 `estop`, waits at most one second for the driver to acknowledge it, then
 records the move `error:unknown`. It first gives a queued move up to 100 ms
@@ -851,10 +856,18 @@ and is receipted `denied` (`cancelled`); `estop` always publishes. A command tha
 published keeps waiting for its outcome and writes its receipts, cancelled
 or not.
 
-Under RCP 2 all four commands carry a stop generation. `estop_clear` needs
+Under RCP 2 all four commands carry a stop generation. If an `estop`
+names the generation already held by the SO-101 driver, the driver advances
+it so a pending clear cannot release a different stop with the same number.
+A saturated generation cannot be cleared.
+`estop_clear` needs
 a driver observation received less than one second ago; otherwise it returns
 `source_stale` before publishing anything. When both stops are open, it
 publishes nothing.
+If the observation still shows a generation older than the daemon's stop,
+the clear waits up to 250 ms for a fresh observation of that latched stop.
+Without one it returns `source_stale` and publishes no clear. A newer stop
+seen during the wait returns `estop_overtaken`.
 
 If the driver reports an open stop while the daemon's latch is closed, as
 at startup, one `estop_clear` call first sends and receipts an `estop` with
@@ -888,7 +901,8 @@ The tip advances in waypoints at most 4 mm apart. The approach turns along the
 shortest arc from the observed to the requested direction, at most 2 degrees
 per waypoint; an unchanged direction is held. Each joint solution starts from
 the preceding waypoint. Every waypoint must fit the position within 5 mm,
-the interpolated direction within 5 degrees, and the original jaw roll within 10 degrees.
+the interpolated direction within 5 degrees, and the jaw roll within 10 degrees
+of the originally observed hand.
 The daemon checks the entire path before sending any motion. An `unreachable` refusal
 names the first failed waypoint in `tip.failed_waypoint` (one-based index, total,
 position and approach). `tip.planned` is the endpoint diagnostic; it can miss the direction.
@@ -909,9 +923,11 @@ joint limits at the replacement endpoint from the original observation. A retry 
 stops early, the refusal says which. Other positions may still be reachable.
 
 Each segment uses the same driver command, receipts and deadline as `move_joints`.
-The joint ramps share an arrival time set by the straight-line speed and the slowest
-URDF joint limit. The daemon waits for the preceding outcome and fresh joint readings
-before sending the next segment. A hold, e-stop or cancellation stops the remaining segments.
+The joint ramps use a common time budget set by the requested tip speed and joint
+limits. A target at its observed position shares that budget because the driver
+may start from a newer measurement. The daemon waits for the preceding outcome
+and fresh joint readings before sending the next segment. A hold, e-stop or
+cancellation stops the remaining segments.
 `waypoints_dispatched` counts commands sent; `waypoints_completed` counts confirmed completions.
 `waypoints_total` is the size of the admitted plan. If the measured hand leaves the path,
 `path_deviation` stops the sequence. Choose a closer goal if it would require more than
