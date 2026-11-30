@@ -61,13 +61,14 @@ def judge(truth: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]
     if any(name not in start or name not in final for name in (JAR, PLATE)):
         return {"passed": False, "failed": ["truth_objects"], "truth_samples": len(truth)}
     end_ns = truth[-1]["sim_time_ns"]
-    window = [s["objects"][JAR]["pos"] for s in truth if s["sim_time_ns"] >= end_ns - REST_WINDOW_NS]
+    window = [s["objects"][JAR] for s in truth if s["sim_time_ns"] >= end_ns - REST_WINDOW_NS]
     jar0, jar, plate = start[JAR]["pos"], final[JAR]["pos"], final[PLATE]["pos"]
     lift = max(s["objects"][JAR]["pos"][2] for s in truth) - jar0[2]
     offset = math.hypot(jar[0] - plate[0], jar[1] - plate[1])
     dz = jar[2] - plate[2]
     tilt, plate_tilt = _tilt_deg(final[JAR]["quat"]), _tilt_deg(final[PLATE]["quat"])
-    drift = max(math.dist(p, window[0]) for p in window)
+    drift = max(math.dist(p["pos"], window[0]["pos"]) for p in window)
+    rotation_drift = max(pp.quaternion_angle_deg(window[0]["quat"], p["quat"]) for p in window)
     window_ns = end_ns - next(s["sim_time_ns"] for s in truth if s["sim_time_ns"] >= end_ns - REST_WINDOW_NS)
     gripper = None
     if observations and isinstance((observations[-1].get("joints") or {}).get("gripper"), dict):
@@ -77,7 +78,8 @@ def judge(truth: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]
         "jar_over_plate": offset <= MAX_PLATE_OFFSET_M,
         "jar_on_plate_height": JAR_ON_PLATE_DZ_M[0] <= dz <= JAR_ON_PLATE_DZ_M[1],
         "jar_upright": tilt <= MAX_JAR_TILT_DEG,
-        "jar_at_rest": window_ns >= REST_WINDOW_NS * 0.8 and drift <= MAX_REST_DRIFT_M,
+        "jar_at_rest": (window_ns >= REST_WINDOW_NS * 0.8 and drift <= MAX_REST_DRIFT_M
+                        and rotation_drift <= pp.MAX_REST_ROT_DRIFT_DEG),
         "gripper_open": pp._is_finite(gripper) and gripper >= MIN_OPEN_GRIPPER_RAD,
         "plate_upright": plate_tilt <= MAX_PLATE_TILT_DEG,
     }
@@ -97,6 +99,7 @@ def judge(truth: Sequence[dict[str, Any]], observations: Sequence[dict[str, Any]
         "jar_tilt_deg": round(tilt, 2),
         "plate_tilt_deg": round(plate_tilt, 2),
         "rest_drift_m": round(drift, 5),
+        "rest_rotation_deg": round(rotation_drift, 4),
         "final_gripper_rad": gripper,
         "mug_moved_m": mug,
     }
@@ -428,12 +431,16 @@ def verify_resim(cli: Path, bag: Path | None, workspace: Path, trial_dir: Path,
     (trial_dir / "resim.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode != 0 or not report.is_file():
         return {"resim_ok": False}
+    return read_resim_report(report)
+
+
+def read_resim_report(report: Path) -> dict[str, Any]:
     try:
-        doc = json.loads(report.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        verification = pp.verify_resim_report(json.loads(report.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
         return {"resim_ok": False, "resim_error": "report_unreadable"}
-    return {"resim_ok": doc.get("passed") is True and not doc.get("violations") and not doc.get("node_failures"),
-            "resim_topics_matched": doc.get("topics_passed")}
+    return {"resim_ok": verification["passed"], "resim_topics_matched": verification["topics_passed"],
+            "resim_failed": verification["failed"], "resim_verified_topics": verification["verified_topics"]}
 
 
 def trial_verdict(tool_calls: int, task_ok: bool, receipts_ok: bool, resim_ok: bool | None) -> dict[str, Any]:

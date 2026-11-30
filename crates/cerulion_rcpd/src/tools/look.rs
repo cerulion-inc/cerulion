@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::camera::{frame_to_mcp_content, Band, CameraLookupError, Frame};
+use crate::camera::{frame_to_mcp_content, Band, CameraLookupError, CapturedFrame};
 
 pub(crate) const LOOK: &str = "look";
 
 pub(super) struct CameraRead {
-    pub(super) frame: Frame,
+    pub(super) capture: CapturedFrame,
     _scope: Option<cerulion_core::transport::egress_scope::RemoteTopicLease>,
 }
 
@@ -44,7 +44,7 @@ impl ToolHost {
             Ok(read) => {
                 let receipt = self.record(LOOK, &digest, ReceiptOutcome::Ok);
                 with_receipt(
-                    CallToolResult::success(frame_to_mcp_content(&read.frame)),
+                    CallToolResult::success(frame_to_mcp_content(&read.capture.frame)),
                     receipt.as_ref(),
                 )
             }
@@ -72,15 +72,15 @@ impl ToolHost {
         } else {
             None
         };
-        let (frame, visible) = self
+        let capture = self
             .camera_feed
-            .lookup_with_visibility(camera, band)
+            .capture(camera, band)
             .map_err(ReadError::Lookup)?;
-        if remote && !visible {
+        if remote && !capture.remotely_visible {
             return Err(ReadError::Private);
         }
         Ok(CameraRead {
-            frame,
+            capture,
             _scope: scope,
         })
     }
