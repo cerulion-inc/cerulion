@@ -22,7 +22,7 @@ struct Targets {
     targets: IndexMap<String, JointTarget>,
 }
 
-pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
+pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Tool> {
     let empty = json!({"type":"object","additionalProperties":false});
     let targets = json!({"type":"object","additionalProperties":false,"required":["targets"],
         "properties":{"targets":{"type":"object","minProperties":1,"additionalProperties":false,
@@ -30,7 +30,11 @@ pub(super) fn catalog(body: &BodyView) -> impl Iterator<Item = Tool> {
     [
         (
             STATE,
-            "Read the newest driver observation.",
+            if driver {
+                "Read the newest driver observation, the daemon's estopped flag, and estop_clear_policy."
+            } else {
+                "Read the newest driver observation."
+            },
             empty.clone(),
             SafetyClass::Read,
         ),
@@ -158,10 +162,28 @@ struct Call<'a> {
 
 impl Call<'_> {
     fn deny(&self, code: &str, message: &str) -> CallToolResult {
+        // Only the daemon latch is cleared by estop_clear; a driver stop that
+        // is out of step with an open latch gets no clear advice.
+        let guidance = (code == "estopped"
+            && matches!(self.name, MOVE | HOLD)
+            && self.host.journal.has_driver()
+            && self.host.estopped())
+        .then(|| {
+            let clear = match self.host.estop_clear {
+                EstopClear::Agent => "This robot lets the agent clear it. Call estop_clear when the workspace is safe.",
+                EstopClear::Operator => "Only the operator can clear it on this robot.",
+            };
+            format!("{message}. Every daemon session starts with the e-stop engaged. {clear}")
+        });
         let receipt = self
             .host
             .record(self.name, &self.digest, ReceiptOutcome::Denied);
-        refusal(code, message, receipt.as_ref(), Value::Null)
+        refusal(
+            code,
+            guidance.as_deref().unwrap_or(message),
+            receipt.as_ref(),
+            Value::Null,
+        )
     }
 
     fn scope(
@@ -176,7 +198,15 @@ impl Call<'_> {
             .map_err(|error| self.deny("local_only", &error.to_string()))
     }
 
-    /// Deny a command the journal answered without publishing it.
+    fn fresh_driver_observation(&self) -> Result<(Observation, Instant), CallToolResult> {
+        self.host
+            .driver_observation(crate::caller::remote().is_some())
+            .map_err(|reason| self.deny("local_only", &reason))?
+            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
+            .ok_or_else(|| self.dispatch_failure(JournalError::SourceStale))
+    }
+
+    /// Deny an arm command with the same error used by the journal gate.
     fn dispatch_failure(&self, error: JournalError) -> CallToolResult {
         self.deny(journal_class(&error), &error.to_string())
     }
@@ -233,14 +263,8 @@ impl Call<'_> {
         self.terminal_with(id, outcome, JsonObject::new())
     }
 
-    /// [`Self::terminal`] with `extra` fields added to the result.
-    fn terminal_with(
-        &self,
-        id: u64,
-        outcome: Result<Outcome, String>,
-        extra: JsonObject,
-    ) -> (CallToolResult, bool) {
-        let stage = match &outcome {
+    fn record_terminal(&self, outcome: &Result<Outcome, String>) -> Option<Receipt> {
+        let stage = match outcome {
             Ok(frame) if frame.outcome == OutcomeKind::Completed => ReceiptOutcome::Ok,
             // The receipt stage is the outcome's wire name.
             Ok(frame) => {
@@ -248,7 +272,17 @@ impl Call<'_> {
             }
             Err(_) => ReceiptOutcome::Error("unknown".into()),
         };
-        let receipt = self.host.record(self.name, &self.digest, stage);
+        self.host.record(self.name, &self.digest, stage)
+    }
+
+    /// [`Self::terminal`] with `extra` fields added to the result.
+    fn terminal_with(
+        &self,
+        id: u64,
+        outcome: Result<Outcome, String>,
+        extra: JsonObject,
+    ) -> (CallToolResult, bool) {
+        let receipt = self.record_terminal(&outcome);
         let receipted = receipt.is_some();
         let outcome = if receipted {
             outcome
@@ -324,8 +358,15 @@ impl ToolHost {
                             call.deny("source_stale", "no driver observation has arrived")
                         })?
                         .0;
+                    let mut state = json!(observation);
+                    state["estopped"] = self.estopped().into();
+                    state["estop_clear_policy"] = match self.estop_clear {
+                        EstopClear::Agent => "agent",
+                        EstopClear::Operator => "operator",
+                    }
+                    .into();
                     let receipt = self.record(STATE, &call.digest, ReceiptOutcome::Ok);
-                    Ok(receipted_read(json!(observation), receipt.as_ref()))
+                    Ok(receipted_read(state, receipt.as_ref()))
                 }
                 HOLD if args.is_empty() => self.arm_hold(&call, cancel).await,
                 MOVE => self.arm_move(body, &call, args, cancel).await,
@@ -368,18 +409,14 @@ impl ToolHost {
         call.check_cancel(cancel.as_ref())?;
         call.check_shutdown()?;
         if self.estopped() {
-            return Err(call.deny("estopped", "the e-stop is engaged; call estop_clear"));
+            let message = if self.journal.has_driver() {
+                "the e-stop is engaged"
+            } else {
+                "the e-stop is engaged; call estop_clear"
+            };
+            return Err(call.deny("estopped", message));
         }
-        let (observation, arrived) = self
-            .driver_observation(crate::caller::remote().is_some())
-            .map_err(|reason| call.deny("local_only", &reason))?
-            .filter(|(_, arrived)| arrived.elapsed() < FRESH)
-            .ok_or_else(|| {
-                call.deny(
-                    "source_stale",
-                    "no driver observation received in the last second",
-                )
-            })?;
+        let (observation, arrived) = call.fresh_driver_observation()?;
         let generation = self.stops.stop_generation.load(Ordering::SeqCst);
         if observation.stop.latched || observation.stop.generation != generation {
             return Err(call.deny(

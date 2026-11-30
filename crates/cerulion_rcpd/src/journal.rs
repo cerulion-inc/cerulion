@@ -148,7 +148,8 @@ pub(crate) struct Stops {
     holds: AtomicU64,
     /// How many times `estop` has been called.
     pub(crate) engages: AtomicU64,
-    /// How many driver `estop` frames have been queued.
+    /// How many driver `estop` calls that engaged the daemon latch have queued
+    /// their frames.
     pub(crate) driver_stops_queued: AtomicU64,
     /// The newest stop generation sent to or acknowledged by the driver.
     pub(crate) stop_generation: AtomicU64,
@@ -522,6 +523,19 @@ impl Journal {
             }
             frame => Ok(frame.map(|frame| (frame.text.clone(), frame.arrived))),
         }
+    }
+
+    /// Age the cached driver observation to exercise the freshness gate.
+    #[cfg(feature = "test-helpers")]
+    #[doc(hidden)]
+    pub fn age_driver_observation_for_test(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(DRIVER_OBSERVATION)
+            .and_then(Option::as_mut)
+            .expect("cached driver observation")
+            .arrived = Instant::now() - DRIVER_FRESHNESS;
     }
 }
 
