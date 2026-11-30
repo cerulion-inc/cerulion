@@ -105,8 +105,8 @@ async fn the_body_marks_mapped_cameras_and_an_unmapped_one_does_not_block_motion
     assert_eq!(
         body["sensors"],
         json!([
-            {"name":"front","kind":"camera","available":true},
-            {"name":"wrist","kind":"camera","available":false},
+            {"name":"front","kind":"camera","available":true,"depth":false,"intrinsics":null,"mount":null},
+            {"name":"wrist","kind":"camera","available":false,"depth":false,"intrinsics":null,"mount":null},
         ])
     );
     assert_eq!(
