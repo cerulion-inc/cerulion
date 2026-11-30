@@ -7,6 +7,10 @@
        file's folder, so the scene names the Menagerie mesh folder itself. -->
   <compiler meshdir="../assets/mujoco_menagerie/robotstudio_so101/assets"/>
 
+  <!-- Held objects must not creep under steady squeeze. MuJoCo's no-slip
+       solver removes drift from soft friction. -->
+  <option noslip_iterations="1"/>
+
   <visual>
     <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
     <global azimuth="150" elevation="-25" offwidth="1280" offheight="960"/>

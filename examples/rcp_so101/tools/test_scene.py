@@ -63,6 +63,15 @@ class SceneLoad(unittest.TestCase):
                          ["mug", "plate", "spice_jar"])
         self.assertGreaterEqual(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "home"), 0)
 
+    def test_no_slip_keeps_the_included_models_solver_options(self):
+        opt = mujoco.MjModel.from_xml_path(str(SCENE)).opt
+        self.assertEqual(opt.noslip_iterations, 1)
+        self.assertEqual(opt.integrator, mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
+        self.assertEqual(opt.cone, mujoco.mjtCone.mjCONE_ELLIPTIC)
+        self.assertEqual(opt.iterations, 10)
+        self.assertEqual(opt.impratio, 10.0)
+        self.assertEqual(opt.timestep, 0.005)
+
     def test_the_installed_urdf_loads_with_every_pinned_mesh_beside_it(self):
         m = mujoco.MjModel.from_xml_path(str(WORKSPACE / "body/robot.urdf"))
         self.assertEqual([m.joint(j).name for j in range(m.njnt)], JOINTS)

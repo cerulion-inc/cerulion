@@ -24,7 +24,9 @@ MuJoCo worker (Python, its own process): physics, viewer, cameras
 
 - **The scene** (`scene/kitchen.xml`) includes the MuJoCo Menagerie SO-101
   model unchanged and adds a table, a spice jar, a mug, a plate and the fixed
-  `front` camera. The `wrist` output is the model's `wrist_cam`.
+  `front` camera. The `wrist` output is the model's `wrist_cam`. The scene
+  enables MuJoCo's no-slip solver to prevent drift from soft friction while
+  the jaws hold an object under steady squeeze.
 - **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
   `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`.
 - **Depth.** Each `/depth` message has format `16UC1; png compressed` and
