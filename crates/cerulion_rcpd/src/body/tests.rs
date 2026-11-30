@@ -526,8 +526,11 @@ fn a_step_across_the_roll_limit_can_fit_inside_both_tolerances() {
         .solve_tip("arm", &goal, &observed)
         .ok()
         .expect("a feasible joint target");
-    body.judge(&targets).unwrap();
-    let angle = targets["shoulder"].position;
+    assert_eq!(targets.len(), 1);
+    let target = &targets["shoulder"];
+    let angle = target.position;
+    assert!((-1.25..=1.5).contains(&angle));
+    assert!(target.speed > 0.0 && target.speed <= 2.0);
     assert!((0.1 * angle.cos() - x).hypot(0.1 * angle.sin() - y) <= 0.005);
     assert!((angle - 0.25).abs().to_degrees() <= 10.0);
     assert_eq!(report["approach_error_deg"].as_f64(), Some(0.0));
