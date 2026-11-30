@@ -176,6 +176,15 @@ pub struct ChannelScan {
     /// (a foreign MCAP), which makes the channel unplayable — there is nothing
     /// to validate frames against.
     pub schema_hash: Option<u64>,
+    /// The hash recipe the channel's descriptor states; `None` without a
+    /// descriptor.
+    pub hash_recipe: Option<u32>,
+    /// The hash `bag play` publishes this channel's frames with, when the
+    /// channel was recorded with the earlier hash recipe and a definition
+    /// reproduces its hash (see [`apply_earlier_hashes`]); `None` otherwise,
+    /// and the recorded [`schema_hash`](Self::schema_hash) is published. It
+    /// can equal the recorded hash, for a type that kept its hash.
+    pub current_hash: Option<u64>,
     /// Frames counted on this channel.
     pub frames: u64,
     /// The largest frame (full wire frame: 40-byte header + payload) in bytes.
@@ -212,6 +221,14 @@ pub struct BagScan {
     /// version 1 user frames, each 8 bytes longer); 0 for a current bag.
     /// Above [`cerulion_bag::LEGACY_UPGRADE_CAP_BYTES`] the walk refuses.
     pub legacy_upgrade_bytes: u64,
+    /// User topics recorded with the earlier hash recipe whose hash a definition
+    /// reproduces and whose current hash is another one: `bag play` publishes
+    /// their frames with the current hash. Filled by [`apply_earlier_hashes`].
+    pub earlier_hash_topics: Vec<String>,
+    /// User topics recorded with the earlier hash recipe whose hash no
+    /// definition reproduces: published as recorded. Filled by
+    /// [`apply_earlier_hashes`].
+    pub earlier_hash_unmatched: Vec<String>,
     /// The longest span WITHIN any single channel, in ns — never a subtraction
     /// across channels, whose stamps share no number line.
     pub span_ns: Option<u64>,
@@ -799,7 +816,10 @@ pub fn resolve_schema(
     let Some(hash) = channel.schema_hash else {
         return SchemaReading::NoDescriptor;
     };
-    if let Some(name) = walker.schema_name_for_hash(hash) {
+    // The walker knows the current hash of each type, the bag's own bindings
+    // the hash it recorded: a channel recorded with the earlier hash recipe is
+    // looked up by each in its own terms.
+    if let Some(name) = walker.schema_name_for_hash(channel.current_hash.unwrap_or(hash)) {
         return SchemaReading::Local {
             name: name.to_string(),
         };
@@ -1086,6 +1106,8 @@ pub fn scan_bag(reader: &BagReader, path: &Path) -> CliResult<BagScan> {
         legacy_wire_header_topics,
         legacy_passthrough_frames,
         legacy_upgrade_bytes,
+        earlier_hash_topics: Vec::new(),
+        earlier_hash_unmatched: Vec::new(),
         span_ns,
         completeness: completeness_text,
         finalized,
@@ -1116,10 +1138,48 @@ fn new_channel_scan(topic: &str, meta: Option<&BagChannel>) -> ChannelScan {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ATTACH_SCHEMA_NAME.to_string()),
         schema_hash: meta.and_then(|m| m.descriptor).map(|d| d.schema_hash),
+        hash_recipe: meta.and_then(|m| m.descriptor).map(|d| d.hash_recipe),
+        current_hash: None,
         frames: 0,
         max_frame_len: 0,
         first_log_time: None,
         last_log_time: None,
+    }
+}
+
+/// Settle the hash each channel of `scan` is published with. A channel recorded
+/// with the earlier hash recipe takes the current hash of the definition that
+/// reproduces its recorded hash ([`crate::bag_hash_remap::EarlierHashes`]); a
+/// hash no definition reproduces stays as recorded and is listed in
+/// [`BagScan::earlier_hash_unmatched`]. `bag play` then rewrites each frame of
+/// a channel whose [`ChannelScan::current_hash`] is not its recorded hash. A
+/// bag whose channel table cannot be read (it is not finalized) has nothing to
+/// settle.
+pub fn apply_earlier_hashes(
+    scan: &mut BagScan,
+    reader: &BagReader,
+    catalog: Option<&cerulion_bag::BagSchemaCatalog>,
+    schemas_dir: Option<&Path>,
+) {
+    let channels = reader.channels().unwrap_or_default();
+    let earlier =
+        crate::bag_hash_remap::EarlierHashes::for_channels(&channels, catalog, schemas_dir);
+    for c in &mut scan.channels {
+        let (Some(recipe), Some(recorded)) = (c.hash_recipe, c.schema_hash) else {
+            continue;
+        };
+        if recipe != cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE || recorded == 0 {
+            continue;
+        }
+        match earlier.effective_hash(recipe, recorded) {
+            Some(current) => {
+                c.current_hash = Some(current);
+                if current != recorded {
+                    scan.earlier_hash_topics.push(c.topic.clone());
+                }
+            }
+            None => scan.earlier_hash_unmatched.push(c.topic.clone()),
+        }
     }
 }
 
@@ -1151,6 +1211,7 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // The bag's own schema provenance, so a vendor type this machine
     // never compiled still reports its real name and its decodability.
     let catalog = reader.schema_catalog();
+    apply_earlier_hashes(&mut scan, &reader, catalog.as_ref(), schemas_dir);
     // The coverage manifest. `bag info` is where it is READ — the
     // manifest is written into every finalized bag, and a durable artifact that
     // no shipped command ever surfaces is a claim nobody can check.
@@ -3805,19 +3866,42 @@ pub fn render_scan(
             scan.legacy_wire_header_topics.join(", ")
         ));
         let cap = cerulion_bag::LEGACY_UPGRADE_CAP_BYTES as u64;
-        if scan.legacy_upgrade_bytes > cap {
-            out.push_str(&format!(
+        // `bag migrate` refuses a channel recorded with another hash recipe
+        // than this build's unless it is the previous one and a definition
+        // reproduces its hash, so it is named only where it would take the bag.
+        let migrate_takes_it = scan
+            .channels
+            .iter()
+            .filter(|c| scan.legacy_wire_header_topics.contains(&c.topic))
+            .all(|c| {
+                c.hash_recipe.is_none_or(|r| {
+                    r == cerulion_core::trace::bag::HASH_RECIPE
+                        || (r == cerulion_core::trace::bag::PREVIOUS_HASH_RECIPE
+                            && c.current_hash.is_some())
+                })
+            });
+        match (scan.legacy_upgrade_bytes > cap, migrate_takes_it) {
+            (true, true) => out.push_str(&format!(
                 "note: playing it would hold {} bytes of upgraded frames in memory, past the \
                  {cap}-byte limit, so `bag play` refuses it; write a current copy with \
                  `cerulion bag migrate <BAG>` and play that.\n",
                 scan.legacy_upgrade_bytes
-            ));
-        } else {
-            out.push_str(&format!(
+            )),
+            (true, false) => out.push_str(&format!(
+                "note: playing it would hold {} bytes of upgraded frames in memory, past the \
+                 {cap}-byte limit, so `bag play` refuses it; play it with the release that \
+                 recorded it.\n",
+                scan.legacy_upgrade_bytes
+            )),
+            (false, true) => out.push_str(&format!(
                 "note: playing it holds {} bytes of upgraded frames in memory; `cerulion bag \
                  migrate <BAG>` writes a current copy that needs none.\n",
                 scan.legacy_upgrade_bytes
-            ));
+            )),
+            (false, false) => out.push_str(&format!(
+                "note: playing it holds {} bytes of upgraded frames in memory.\n",
+                scan.legacy_upgrade_bytes
+            )),
         }
     }
     if scan.legacy_passthrough_frames > 0 {
@@ -3825,6 +3909,27 @@ pub fn render_scan(
             "note: {} frame(s) recorded with the 32-byte header cannot be upgraded (shorter than \
              the header, or declaring a size past their end), so they are served unchanged.\n",
             scan.legacy_passthrough_frames
+        ));
+    }
+    if !scan.earlier_hash_topics.is_empty() {
+        out.push_str(&format!(
+            "note: {} topic(s) were recorded with the schema hash of a release before hash \
+             recipe 4, which a node built with this release computes differently ({}). `bag \
+             play` publishes their frames with the current hash of each type, so such a node \
+             receives them; the recording is not changed.\n",
+            scan.earlier_hash_topics.len(),
+            scan.earlier_hash_topics.join(", ")
+        ));
+    }
+    if !scan.earlier_hash_unmatched.is_empty() {
+        out.push_str(&format!(
+            "note: {} topic(s) were recorded with the schema hash of a release before hash \
+             recipe 4, and no single definition in the recording or on this machine reproduces it \
+             ({}). `bag play` publishes their frames as recorded, and a node built with this \
+             release refuses them. Add the type to this workspace's `schemas/` folder, or play \
+             the recording with the release that made it.\n",
+            scan.earlier_hash_unmatched.len(),
+            scan.earlier_hash_unmatched.join(", ")
         ));
     }
     out.push('\n');
@@ -4006,6 +4111,19 @@ fn open_bag(path: &Path) -> CliResult<BagReader> {
 struct PlayRoute {
     topic: String,
     injector: IngressInjector,
+    /// `(recorded, current)` when the channel was recorded with the earlier
+    /// hash recipe and its frames are published with another hash.
+    rewrite: Option<(u64, u64)>,
+    /// The copy of a frame the hash is rewritten in, reserved before the
+    /// first frame at the channel's largest. Empty without `rewrite`.
+    scratch: Vec<u8>,
+    /// Frames of a rewritten channel that did not carry the recorded hash.
+    /// They are refused here and never published, so a stray frame that
+    /// already carries the current hash cannot pass for a rewritten one.
+    unrewritten: u64,
+    /// Flood suppression for those frames: a loud first, counted repeats and
+    /// one recovery line.
+    unrewritten_latch: cerulion_core::transport::failure_regime_latch::FailureRegimeLatch,
 }
 
 /// Play `path` onto local iceoryx2 SHM, wall-paced.
@@ -4073,8 +4191,7 @@ pub fn bag_play_with_manager(
 ) -> CliResult<PlaySummary> {
     let rate = validate_rate(opts.rate)?;
     let reader = open_bag(path)?;
-    let scan = scan_bag(&reader, path)?;
-    let selected = select_channels(&scan, &opts.topics)?;
+    let mut scan = scan_bag(&reader, path)?;
 
     let walker = crate::topic_cmd::local_walker_from_workspace(opts.schemas_dir.as_deref());
     // The bag's own schema provenance. It changes what the banner can
@@ -4082,6 +4199,15 @@ pub fn bag_play_with_manager(
     // though this machine never compiled it) and, below, it is what `bag play`
     // hands to a running viewer.
     let catalog = reader.schema_catalog();
+    // A recording made with the earlier hash recipe is published with the
+    // current hash of each type: settle which, before the banner says so.
+    apply_earlier_hashes(
+        &mut scan,
+        &reader,
+        catalog.as_ref(),
+        opts.schemas_dir.as_deref(),
+    );
+    let selected = select_channels(&scan, &opts.topics)?;
     write!(
         banner,
         "{}",
@@ -4479,7 +4605,66 @@ pub fn bag_play_with_manager(
             // into the loaned SHM slot. Outcomes are counted by the injector
             // (and its own flood latch keeps a failure regime from flooding).
             played_channels.insert(channel_id);
-            let _ = routes[route_idx].injector.reinject_raw(frame);
+            let route = &mut routes[route_idx];
+            match route.rewrite {
+                // A channel recorded with the earlier hash recipe: the hash
+                // is rewritten in a copy that was reserved before the loop.
+                // A frame that does not carry the recorded hash is refused and
+                // counted as rejected: published as it is, a frame that
+                // already carries the current hash would pass.
+                Some((recorded, current)) => {
+                    route.scratch.clear();
+                    route.scratch.extend_from_slice(frame);
+                    match cerulion_bag::remap_frame_schema_hash(
+                        &mut route.scratch,
+                        recorded,
+                        current,
+                    ) {
+                        Ok(()) => {
+                            if let Some(refused) = route.unrewritten_latch.on_success() {
+                                tracing::info!(
+                                    topic = %route.topic,
+                                    suppressed = refused,
+                                    "frames on this topic carry the recorded schema hash again"
+                                );
+                            }
+                            let _ = route.injector.reinject_raw(&route.scratch);
+                        }
+                        Err(miss) => {
+                            route.unrewritten += 1;
+                            use cerulion_core::transport::failure_regime_latch::RegimeDecision;
+                            match route.unrewritten_latch.on_failure() {
+                                RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    suppressed,
+                                    "a frame does not carry its channel's recorded schema hash"
+                                ),
+                                RegimeDecision::Loud => tracing::warn!(
+                                    topic = %route.topic,
+                                    error = %miss,
+                                    "a frame does not carry its channel's recorded schema hash, \
+                                     so it is not published; later ones on this topic are \
+                                     counted only"
+                                ),
+                                RegimeDecision::StillFailing { total, suppressed } => {
+                                    tracing::warn!(
+                                        topic = %route.topic,
+                                        error = %miss,
+                                        total_failures = total,
+                                        suppressed,
+                                        "frames on this topic still do not carry their \
+                                         channel's recorded schema hash and are not published"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let _ = route.injector.reinject_raw(frame);
+                }
+            }
         }
         passes += 1;
         if !opts.repeat {
@@ -4494,7 +4679,7 @@ pub fn bag_play_with_manager(
             TopicPlayback {
                 topic: r.topic.clone(),
                 injected: s.frames,
-                rejected: s.schema_mismatch_drops + s.decode_errors,
+                rejected: s.schema_mismatch_drops + s.decode_errors + r.unrewritten,
                 failed: s.reinject_failure_drops,
             }
         })
@@ -4784,7 +4969,7 @@ fn open_route(
     if c.frames == 0 {
         return Ok(None);
     }
-    let Some(schema_hash) = c.schema_hash else {
+    let Some(recorded_hash) = c.schema_hash else {
         return Err(
             "the channel carries no Cerulion schema descriptor, so its frames cannot be \
              validated against a schema hash (is this a bag Cerulion wrote?)"
@@ -4816,12 +5001,21 @@ fn open_route(
         .and_then(MaxSliceLen::try_new)
         .ok_or_else(|| format!("the largest recorded frame ({slot} bytes) exceeds u32"))?;
 
+    // The injector admits the hash a node built with this release computes;
+    // for a channel recorded with the earlier hash recipe that is not the
+    // recorded one, and each frame is rewritten to it.
+    let schema_hash = c.current_hash.unwrap_or(recorded_hash);
+    let rewrite = (schema_hash != recorded_hash).then_some((recorded_hash, schema_hash));
     manager
         .create_ingress_injector(&c.topic, schema_hash, max_slice_len)
         .map(|injector| {
             Some(PlayRoute {
                 topic: c.topic.clone(),
                 injector,
+                rewrite,
+                scratch: Vec::with_capacity(if rewrite.is_some() { slot } else { 0 }),
+                unrewritten: 0,
+                unrewritten_latch: Default::default(),
             })
         })
         .map_err(|e| e.to_string())
@@ -9078,6 +9272,8 @@ mod tests {
                     topic: (*t).to_string(),
                     schema_name: "geometry_msgs/Vector3".to_string(),
                     schema_hash: Some(builtin_hash()),
+                    hash_recipe: Some(cerulion_core::trace::bag::HASH_RECIPE),
+                    current_hash: None,
                     frames: *n,
                     max_frame_len: 64,
                     first_log_time: Some(0),
@@ -9090,6 +9286,8 @@ mod tests {
             legacy_wire_header_topics: Vec::new(),
             legacy_passthrough_frames: 0,
             legacy_upgrade_bytes: 0,
+            earlier_hash_topics: Vec::new(),
+            earlier_hash_unmatched: Vec::new(),
             span_ns: Some(1),
             completeness: "finalized".to_string(),
             finalized: true,
