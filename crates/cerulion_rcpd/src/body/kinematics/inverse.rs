@@ -46,6 +46,7 @@ pub(crate) struct TipGoal {
 pub(crate) const MAX_TIP_SPEED: f64 = 0.25;
 const POSITION_TOLERANCE: f64 = 0.005;
 const ANGLE_TOLERANCE: f64 = 5.;
+const MAX_ROLL_CHANGE_DEG: f64 = 10.;
 const ANGLE_WEIGHT: f64 = 0.1;
 const RELAXED_WEIGHT: f64 = ANGLE_WEIGHT / 4.;
 const SEARCH_EPSILON: f64 = 0.00002;
@@ -160,6 +161,8 @@ enum Rank {
         distance: f64,
     },
     Misses {
+        exceeds_roll: bool,
+        misses_approach: bool,
         closest: f64,
     },
 }
@@ -180,21 +183,19 @@ struct Search<'a> {
     chain: &'a [Segment],
     axes: &'a [Axis<'a>],
     start: &'a [f64],
+    observed: Orientation,
     target: Pose,
-    require_approach: bool,
 }
 
 impl Search<'_> {
     fn rank(&self, pose: Pose, q: &[f64]) -> Rank {
         let distance = position_error(self.target.position, pose.position);
         let aim = angle_deg(self.target.orientation.approach, pose.orientation.approach);
-        if distance <= POSITION_TOLERANCE && (!self.require_approach || aim <= ANGLE_TOLERANCE) {
-            let roll = self.target.orientation.roll_change_deg(pose.orientation);
-            let rotation = if self.require_approach {
-                roll
-            } else {
-                aim.hypot(roll)
-            };
+        // Measure twist from the observation directly to the candidate. Going
+        // via the requested approach can add a twist when the candidate misses it.
+        let roll = self.observed.roll_change_deg(pose.orientation);
+        if distance <= POSITION_TOLERANCE && aim <= ANGLE_TOLERANCE && roll <= MAX_ROLL_CHANGE_DEG {
+            let rotation = aim.hypot(roll);
             Rank::Fits {
                 rotation: if rotation <= HOLD_RESOLUTION_DEG {
                     0.
@@ -208,7 +209,9 @@ impl Search<'_> {
             }
         } else {
             Rank::Misses {
-                closest: if self.require_approach {
+                exceeds_roll: roll > MAX_ROLL_CHANGE_DEG,
+                misses_approach: aim > ANGLE_TOLERANCE,
+                closest: if aim > ANGLE_TOLERANCE {
                     distance.hypot(aim * ANGLE_SCORE_SCALE)
                 } else {
                     distance
@@ -287,16 +290,11 @@ impl Search<'_> {
             rank: self.rank(forward(self.tip, self.chain, &q), &q),
             joints: q.clone(),
         };
-        // Soften orientation only if necessary so a roll preference cannot
-        // make a reachable position (and any required approach) unreachable.
+        // Vary the search weights to explore the angular tolerance. Only
+        // rank admits a pose, with the same bounds for every weight and seed.
         let w = ANGLE_WEIGHT;
         let r = RELAXED_WEIGHT;
-        let weights: &[[f64; 2]] = if self.require_approach {
-            &[[w, w], [w, r], [w, 0.]]
-        } else {
-            &[[w, w], [r, r], [w, 0.], [0., 0.]]
-        };
-        for &weights in weights {
+        for weights in [[w, w], [w, r], [r, r], [0., 0.]] {
             self.iterate(q.clone(), weights, &mut best);
             if best.rank.fits() {
                 break;
@@ -419,11 +417,11 @@ impl BodyView {
             chain,
             axes: &axes,
             start: &start,
+            observed,
             target: Pose {
                 position: pos,
                 orientation: approach.map_or(observed, |a| observed.toward(a)),
             },
-            require_approach: approach.is_some(),
         }
         .solve();
         let planned = forward(local_tip, chain, &best.joints);

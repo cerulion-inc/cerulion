@@ -458,11 +458,11 @@ fn so101_tip_matches_the_gripperframe_site() {
 
 #[test]
 fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
-    // docs/rcp.md:864-883. A unit lever yawed by 0.5 and pitched by 0.4 rad.
+    // docs/rcp.md:878-891. A unit lever yawed by 0.5 and pitched by 0.4 rad.
     // A 5 mm position tolerance permits about 0.006 rad on either joint.
     use super::kinematics::inverse::TipGoal;
     let body = load(&format!("{CARD}{HAND}"), URDF.as_bytes()).unwrap();
-    let observation = obs(&["shoulder", "elbow"], &[0., 0.]);
+    let observation = obs(&["shoulder", "elbow"], &[0.4, 0.]);
     let target = json!({"position":{"x":0.808307066774,"y":0.441580163137,"z":-0.389418342309},
         "approach":{"x":-0.341746746490,"y":-0.186697098504,"z":-0.921060994003},"speed":0.25});
     let goal: TipGoal = serde_json::from_value(target).unwrap();
@@ -470,14 +470,14 @@ fn inverse_solution_reaches_a_known_pose_with_synchronized_limited_joints() {
     let (q, report) = solve();
     assert!((q["shoulder"].position - 0.5).abs() < 0.006, "{report}");
     assert!((q["elbow"].position - 0.4).abs() < 0.006, "{report}");
-    let t = q["shoulder"].position / q["shoulder"].speed;
+    let t = (q["shoulder"].position - 0.4) / q["shoulder"].speed;
     assert!((q["elbow"].position / q["elbow"].speed - t).abs() < 1e-12);
     assert!(q["elbow"].speed <= 1. && q["shoulder"].speed <= 2.);
-    assert!(t >= 0.5 / 0.25);
+    assert!(t >= 0.49 / 0.25);
     assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
     assert!(report["approach_error_deg"].as_f64().unwrap() < 0.35);
     assert!((report["approach_change_deg"].as_f64().unwrap() - 22.9183).abs() < 0.35);
-    assert!((report["roll_change_deg"].as_f64().unwrap() - 28.6479).abs() < 0.35);
+    assert!((report["roll_change_deg"].as_f64().unwrap() - 5.7296).abs() < 0.35);
     assert_eq!((q, report), solve());
 }
 
@@ -539,11 +539,29 @@ fn explicit_approach_turns_the_hand_without_twisting_its_roll() {
 }
 
 #[test]
+fn a_tip_offset_cannot_buy_reach_by_turning_the_hand() {
+    // docs/rcp.md:878-893. A 2 cm offset rotated 90 degrees about x
+    // ends at y=-0.02, z=0. At 10 degrees it travels less than 4 mm.
+    let body = offset_roll_body("arm: [roll]\n  other: [slide, turn]");
+    let observation = obs(&["slide", "turn", "roll"], &[0., 0., 0.]);
+    for aim in [None, Some(json!({"x":1,"y":0,"z":0}))] {
+        let mut args = json!({"position":{"x":0.12,"y":-0.02,"z":0.},"speed":0.05});
+        if let Some(aim) = aim {
+            args["approach"] = aim;
+        }
+        let goal = serde_json::from_value(args).unwrap();
+        assert!(matches!(
+            body.solve_tip("arm", &goal, &observation),
+            Err(kinematics::inverse::PlanError::Unreachable(_))
+        ));
+    }
+}
+
+#[test]
 fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
-    // docs/rcp.md:871-876. For two unit links in the xy plane, [0, 0.8]
-    // and [0.8, -0.8] both reach [1 + cos(0.8), sin(0.8), 0].
-    // From [-0.1, 0.3] the far branch twists only 0.2 rad, versus about
-    // 0.6 rad on the observed branch. The far branch still must not win.
+    // docs/rcp.md:887-891. For two unit links, [0, 0.32] and [0.32, -0.32]
+    // both reach [1 + cos(0.32), sin(0.32), 0]. From [-0.1, 0.25] both
+    // fit the roll bound: 0.17 rad on the local branch and 0.15 on the other.
     let urdf = URDF
         .replace("0 1 0", "0 0 1")
         .replace("lower=\"0\" upper=\"2.5\"", "lower=\"-2.5\" upper=\"2.5\"")
@@ -554,9 +572,9 @@ fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
     let card = format!("{CARD}{HAND}").replace("[0, 0, -2]", "[0, 0, 1]");
     let body = load(&card, urdf.as_bytes()).unwrap();
     let names = ["shoulder", "elbow"];
-    let observation = obs(&names, &[-0.1, 0.3]);
-    let [x, y, z] = [1.696706709347, 0.717356090900, 0.];
-    let alternative = body.observed_tips(&obs(&names, &[0.8, -0.8])).unwrap();
+    let observation = obs(&names, &[-0.1, 0.25]);
+    let [x, y, z] = [1.949235418082, 0.314566560616, 0.];
+    let alternative = body.observed_tips(&obs(&names, &[0.32, -0.32])).unwrap();
     for (axis, want) in [("x", x), ("y", y), ("z", z)] {
         assert!((alternative["arm"]["position"][axis].as_f64().unwrap() - want).abs() < 1e-10);
     }
@@ -565,9 +583,9 @@ fn observed_start_stays_on_its_joint_branch_when_another_branch_fits() {
     let solve = || body.solve_tip("arm", &goal, &observation).ok().unwrap();
     let (targets, report) = solve();
     assert!(report["position_error_m"].as_f64().unwrap() <= 0.005);
-    assert!(targets["shoulder"].position.abs() < 0.015);
-    assert!((targets["elbow"].position - 0.8).abs() < 0.015);
-    assert!(report["roll_change_deg"].as_f64().unwrap() > 30.);
+    assert!(targets["shoulder"].position.abs() < 0.04);
+    assert!((targets["elbow"].position - 0.32).abs() < 0.07);
+    assert!(report["roll_change_deg"].as_f64().unwrap() <= 10.);
     assert_eq!(
         serde_json::to_vec(&(targets, report)).unwrap(),
         serde_json::to_vec(&solve()).unwrap()

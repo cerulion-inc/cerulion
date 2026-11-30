@@ -877,20 +877,20 @@ on disk.
 
 When the arm card declares a tip, `move_tip` moves that group's joints.
 Pass `position: {x, y, z}` in metres in the Body's root frame and `speed`
-in m/s, greater than zero and at most 0.25. Omit `approach` to keep the
-observed direction and roll as closely as possible. To turn while preferring the
-same roll, pass any finite nonzero `approach: {x, y, z}` in that frame. For example,
+in m/s, greater than zero and at most 0.25. Omit `approach` to translate the
+hand while keeping its observed direction and jaw roll. To aim the hand,
+pass any finite nonzero `approach: {x, y, z}` in that frame. For example,
 `{"x":0,"y":0,"z":-2}` points down. The result gives the unit direction in
 `tip.target.approach`. A zero or non-finite vector gives `invalid_args`.
 Use `move_joints` on a roll joint to turn the jaws. Specify `tip` by group when more than one is declared.
 
 The solver tries other starting poses only if the observed-start search fails.
-It allows 0.005 m of position error and 5 degrees for an explicit approach.
-It prefers to retain orientation (roll for an explicit approach), then move
-the joints as little as possible. The hand can turn to reach the position or
-stay put if already within tolerance. An `unreachable` refusal sends no motion.
-Its `tip.planned` is the closest pose the solver found for the original
-request and may miss the requested direction.
+It accepts a plan only within 0.005 m of the position, within 5 degrees of
+the requested or observed direction, and within 10 degrees of the observed
+jaw roll. A hand already within tolerance can stay put. An `unreachable`
+refusal sends no motion. Its `tip.planned` is a diagnostic for the original
+request. The solver prefers poses within the roll and direction bounds;
+if it cannot meet the requested direction, the diagnostic can miss it.
 
 With an explicit approach, the refusal also gives `tip.nearest_reachable_position`:
 a replacement `{x,y,z}` in the same frame, or `null` when no suggestion is available.

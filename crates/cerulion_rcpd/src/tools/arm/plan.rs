@@ -30,9 +30,9 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         let mut required = vec!["position".into(), "speed".into()];
         let tip = selection(body.tip_names(), "tip", &mut required);
         tools.push((MOVE_TIP,concat!(
-            "Move the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
-            "Omit approach to keep the hand's observed direction and roll as closely as possible. ",
-            "To change direction, give any finite nonzero approach {x,y,z} in that frame. The planner normalizes it, reports it in tip.target.approach and tries to keep the roll. ",
+            "Translate the hand to position {x,y,z} in metres in the root frame from describe_robot. ",
+            "Omit approach to keep the observed direction. To aim the hand, give any finite nonzero approach {x,y,z}; tip.target.approach reports its unit direction. ",
+            "The planned direction must be within 5 degrees of the observed or requested direction. Jaw roll may change by at most 10 degrees from the observation. ",
             "To turn the jaws, use move_joints on the arm's roll joint, if it has one. ",
             "Speed is the maximum tip speed in m/s (0 < speed <= 0.25). Select tip by group if several exist. ",
             "The hand follows a joint-space path that can curve. Use clear waypoints above objects. ",
@@ -241,5 +241,11 @@ async fn unreachable_reply(
         report["nearest_reachable_position"] = position;
         guidance
     };
-    call.deny_with("unreachable", message, json!({"tip":report}))
+    call.deny_with(
+        "unreachable",
+        &format!(
+            "{message} To turn the jaws, use move_joints on the arm's roll joint, if it has one."
+        ),
+        json!({"tip":report}),
+    )
 }
