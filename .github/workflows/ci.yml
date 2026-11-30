@@ -2454,6 +2454,7 @@ jobs:
         run: |
           cd examples/rcp_so101
           python3 -B -I -m unittest discover -s tools -v
+          python3 -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 
       - name: Collect the cargo timing reports
         if: always()

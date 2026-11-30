@@ -3,9 +3,9 @@
 Experimental: not in any release; build from source. Measured on macOS
 (Apple silicon) only.
 
-One SO-101 arm on a kitchen table, for MuJoCo 4.0.1. This workspace holds the
-scene, the pinned upstream model files it needs and the Python environment
-that runs it.
+One SO-101 arm on a kitchen table, simulated by MuJoCo 4.0.1. This workspace
+holds the scene, the pinned upstream model files it needs, the Python
+environment and the MuJoCo worker that runs it.
 
 - **The scene** (`scene/kitchen.xml`) includes the MuJoCo Menagerie SO-101
   model unchanged and adds a table, a spice jar, a mug, a plate and the fixed
@@ -14,6 +14,20 @@ that runs it.
 - **Joint names** are the URDF's: `shoulder_pan`, `shoulder_lift`,
   `elbow_flex`, `wrist_flex`, `wrist_roll`, `gripper`. The scene's actuated
   joints are exactly the URDF's moving joints.
+- **The worker** (`nodes/mujoco_world/worker/world.py`) steps the physics at
+  the model timestep (5 ms), paced to the wall clock, with the viewer window
+  open unless `--headless`. Over one socket on its stdin and stdout it sends
+  the joint state every 10 ms, every free object's pose as JSON every 100 ms
+  and a PNG of both cameras every 200 ms of simulation time from time 0,
+  rendered on its own thread so the physics never waits for a render. It
+  applies each setpoint it reads to that joint's position actuator.
+  `nodes/mujoco_world/worker/wire.py` holds the byte protocol.
+- **Headless** (`--headless`), the worker still renders both cameras
+  offscreen, through the OpenGL backend MuJoCo reads from `MUJOCO_GL`. A
+  `MUJOCO_GL` you set is kept. Otherwise macOS uses MuJoCo's default (CGL),
+  Linux with a display uses MuJoCo's default (GLFW), and Linux with no display
+  (`DISPLAY` and `WAYLAND_DISPLAY` unset) uses `egl`, which needs an EGL driver
+  for your GPU. A headless run on Linux is not tested.
 
 ## Set it up
 
@@ -45,16 +59,21 @@ Each source's license is one of the files `tools/fetch_assets.py` fetches.
 | `pyopengl` | PyPI, pinned in `sim/uv.lock` | BSD |
 | `websockets` | PyPI, pinned in `sim/uv.lock` | BSD-3-Clause |
 
-The scene file is this repository's.
+The scene file and the worker are this repository's.
 
 ## Tests
 
 ```bash
 sim/.venv/bin/python -B -I -m unittest discover -s tools -v
+sim/.venv/bin/python -B -I -m unittest discover -s nodes/mujoco_world/worker -v
 ```
 
-They check the asset fetcher against a local folder, and that the scene
-includes only files `assets.lock` pins. With the environment's interpreter
-and the fetched assets they also load the scene and check its joints, both
-cameras and the three objects, and load `body/robot.urdf` with all its meshes;
-with `python3` those tests are skipped.
+They check the asset fetcher against a local folder, that the scene includes
+only files `assets.lock` pins, the worker's frames and PNG encoder against
+hand-written bytes, and its headless OpenGL backend choice. With the
+environment's interpreter and the fetched assets they also load the scene and
+check its joints, both cameras and the three objects, load `body/robot.urdf`
+with all its meshes, and run the worker headless for two seconds of
+simulation time: the joint, truth and camera frames keep their cadence from
+time 0 and a setpoint moves its joint. With `python3` those three tests are
+skipped.
