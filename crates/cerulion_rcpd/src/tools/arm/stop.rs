@@ -92,9 +92,11 @@ impl ToolHost {
             digest,
         };
         let answer: Result<CallToolResult, CallToolResult> = async {
+            call.check_shutdown()?;
             let seen = self.stops.engages.load(Ordering::SeqCst);
             let _serial = self.call_lock.lock().await;
             call.check_cancel(cancel.as_ref())?;
+            call.check_shutdown()?;
             let (observation, arrived) = self
                 .driver_observation(crate::caller::remote().is_some())
                 .map_err(|reason| call.deny("local_only", &reason))?
@@ -137,7 +139,7 @@ impl ToolHost {
             let _intent = call.intent()?;
             let dispatch = {
                 let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
-                (!overtaken()).then(|| {
+                (!self.shutting_down.load(Ordering::SeqCst) && !overtaken()).then(|| {
                     self.latch.store(true, Ordering::SeqCst);
                     // The journal checks the same snapshot again when it takes
                     // the clear, so a stop queued behind it wins.
@@ -151,7 +153,8 @@ impl ToolHost {
                         .submit_arm(id, frame, ESTOP_TIMEOUT, lane, scope, cancel)
                 })
             };
-            let mut dispatch = dispatch.ok_or_else(refuse_overtaken)?;
+            let mut dispatch = dispatch
+                .ok_or_else(|| call.check_shutdown().err().unwrap_or_else(refuse_overtaken))?;
             let published = dispatch.published().await;
             let answer = match dispatch.answer().await {
                 Ok(value) => Outcome::parse(&value.to_string()).map_err(|error| error.to_string()),
