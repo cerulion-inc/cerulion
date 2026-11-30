@@ -883,7 +883,8 @@ the same roll. Use `move_joints` on a roll joint to turn the jaws. Specify `tip`
 
 The solver tries other starting poses only if the observed-start search fails.
 It allows 0.005 m of position error and 5 degrees for an explicit approach.
-It prefers to retain orientation (roll for an explicit approach), then move
+It prefers to retain orientation (roll for an explicit approach), comparing
+twist directly from the observed hand to each candidate. It then prefers to move
 the joints as little as possible. The hand can turn to reach the position or
 stay put if already within tolerance. An `unreachable` refusal sends no motion
 and reports the closest pose found; try a nearer point or relax the approach.

@@ -163,6 +163,7 @@ struct Search<'a> {
     chain: &'a [Segment],
     axes: &'a [Axis<'a>],
     start: &'a [f64],
+    observed: Orientation,
     target: Pose,
     require_approach: bool,
 }
@@ -172,7 +173,7 @@ impl Search<'_> {
         let distance = position_error(self.target.position, pose.position);
         let aim = angle_deg(self.target.orientation.approach, pose.orientation.approach);
         if distance <= POSITION_TOLERANCE && (!self.require_approach || aim <= ANGLE_TOLERANCE) {
-            let roll = self.target.orientation.roll_change_deg(pose.orientation);
+            let roll = self.observed.roll_change_deg(pose.orientation);
             let rotation = if self.require_approach {
                 roll
             } else {
@@ -209,7 +210,9 @@ impl Search<'_> {
         let task = |pose: Pose| -> Task {
             let [x, y, z] = pose.position;
             let [ax, ay, az] = scale(pose.orientation.approach, approach_weight);
-            let [rx, ry, rz] = scale(pose.orientation.across, roll_weight);
+            let axes_aligned = self.observed.toward(pose.orientation.approach);
+            let twist = add(pose.orientation.across, scale(axes_aligned.across, -1.));
+            let [rx, ry, rz] = scale(twist, roll_weight);
             [x, y, z, ax, ay, az, rx, ry, rz]
         };
         let wanted = task(self.target);
@@ -390,6 +393,7 @@ impl BodyView {
             chain,
             axes: &axes,
             start: &start,
+            observed,
             target: Pose {
                 position: pos,
                 orientation: approach.map_or(observed, |a| observed.toward(a)),
@@ -423,6 +427,52 @@ impl BodyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_and_reporting_measure_the_same_roll_near_a_reversal() {
+        // docs/rcp.md, Cartesian tip motion: compare direct observed-to-plan
+        // twist. Turning +Z about +Y by 179 degrees also carries +X along
+        // the same right-handed rotation, with no twist.
+        let observed = Orientation {
+            approach: Z,
+            across: X,
+        };
+        let (sine, cosine) = 1_f64.to_radians().sin_cos();
+        let direct = Orientation {
+            approach: [sine, 0., -cosine],
+            across: [-cosine, 0., -sine],
+        };
+        let through_request = Orientation {
+            approach: [0., sine, -cosine],
+            across: X,
+        };
+        let placement = |orientation| Pose {
+            position: [0.; 3],
+            orientation,
+        };
+        let search = Search {
+            tip: placement(observed),
+            chain: &[],
+            axes: &[],
+            start: &[],
+            observed,
+            target: placement(through_request),
+            require_approach: true,
+        };
+        for _ in 0..2 {
+            let kept = search.rank(placement(direct), &[]);
+            let flipped = search.rank(
+                placement(Orientation {
+                    across: scale(direct.across, -1.),
+                    ..direct
+                }),
+                &[],
+            );
+            assert!(matches!(kept, Rank::Fits { rotation: 0., .. }));
+            assert!(flipped.fits() && kept < flipped);
+            assert!(observed.roll_change_deg(direct) < 1e-9);
+        }
+    }
 
     #[test]
     fn a_newer_driver_sample_does_not_stall_a_small_tip_correction() {
@@ -469,7 +519,9 @@ mod tests {
         assert!(actual_shoulder_travel < deadline);
 
         let stationary = synchronized(&tip, &chain, axes(), &start, &start, 0.05);
-        assert!(stationary.values().all(|q| q.position == 0. && q.speed > 0.));
+        assert!(stationary
+            .values()
+            .all(|q| q.position == 0. && q.speed > 0.));
         assert!(stationary["wrist"].speed + 2. * stationary["shoulder"].speed <= 0.05 + 1e-12);
     }
 }
