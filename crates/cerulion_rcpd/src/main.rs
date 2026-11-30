@@ -14,13 +14,13 @@ use cerulion_rcpd::eye::verify::{verify_bag, EyeTopics};
 use cerulion_rcpd::eye::{switch, JEV_KEY_FILE_ENV};
 use cerulion_rcpd::http::{BearerToken, HttpServer};
 use cerulion_rcpd::journal::Journal;
+use cerulion_rcpd::manifest::StateResource;
 use cerulion_rcpd::manifest::{EstopClear, RcpManifest};
-use cerulion_rcpd::observer::GraphSource;
+use cerulion_rcpd::observer::{GraphFeed, GraphSource};
 use cerulion_rcpd::server::RcpServer;
 use cerulion_rcpd::tools::{ensure_latch_file, ReceiptLock, ToolHost};
 use cerulion_rcpd::{Rcp, RcpdError, DEFAULT_HTTP_ADDR, TOKEN_ENV};
 use clap::Parser;
-use rmcp::ServiceExt;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -438,34 +438,26 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
     let source = GraphSource::new(manager, loaded.identity);
     let feed = source.feed();
     let _observer = source.spawn()?;
-    let state = loaded.state;
-    let make_server = move || RcpServer::with_tools(feed.clone(), host.clone(), state.clone());
     match (args.http, token) {
-        (Some(addr), Some(token)) => serve_http(addr, token, make_server).await,
-        _ => serve_stdio(make_server()).await,
+        (Some(addr), Some(token)) => serve_http(addr, token, feed, host, loaded.state).await,
+        _ => serve_stdio(RcpServer::with_tools(feed, host, loaded.state)).await,
     }
 }
 
 async fn serve_stdio(server: RcpServer) -> Result<(), RcpdError> {
     tracing::info!("serving MCP on stdio");
-    let session = server
-        .serve(rmcp::transport::stdio())
-        .await
-        .map_err(|e| RcpdError::Session {
-            reason: e.to_string(),
-        })?;
-    session.waiting().await.map_err(|e| RcpdError::Session {
-        reason: e.to_string(),
-    })?;
-    Ok(())
+    // The daemon exits when this session ends, so it fails closed first.
+    server.serve_session(rmcp::transport::stdio()).await
 }
 
 async fn serve_http(
     addr: SocketAddr,
     token: BearerToken,
-    make_server: impl Fn() -> RcpServer + Send + Sync + 'static,
+    feed: GraphFeed,
+    host: Arc<ToolHost>,
+    state: Vec<StateResource>,
 ) -> Result<(), RcpdError> {
-    let server = HttpServer::bind_serving(addr, token, make_server).await?;
+    let server = HttpServer::bind_with_tools(addr, token, feed, host, state).await?;
     let bound = server
         .local_addr()
         .map_err(|source| RcpdError::Bind { addr, source })?;

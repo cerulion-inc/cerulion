@@ -9,6 +9,8 @@
 
 #[path = "oracle/arm_vectors.rs"]
 mod arm_vectors;
+#[path = "oracle/move_vectors.rs"]
+mod move_vectors;
 mod oracle;
 
 use std::collections::BTreeMap;

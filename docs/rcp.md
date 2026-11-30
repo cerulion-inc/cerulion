@@ -737,31 +737,62 @@ an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
 because no limit check could apply to its commands. RCP 1 rejects `driver`.
 
-An arm Body adds `state {}` and `hold {}`. `state` reads the newest driver
-observation as JSON, even while stopped, or returns `source_stale` if none
-has arrived. A remote caller reads an observation only when its producer
-admitted remote access when it was captured and its topic admits remote
-access now; otherwise the call returns `local_only`, receipted `denied`.
-Reads do not publish commands. `state` and `hold` take no arguments: any
-argument, an array included, returns `invalid_args` and publishes nothing.
-`estop` never refuses its arguments: a `reason` that is not a string is
-sent as an empty one. An answered command returns `operation_id`,
-`outcome`, optional `reason`, `observation_seq`, `stop` and a terminal
-`receipt`. `estop` also returns `estopped: true` (the daemon's latch is
-closed) and `graph_acknowledged` (whether the driver acknowledged a latched
-stop of its generation), which the ops plane reads.
+An arm Body adds `state {}`, `move_joints {targets}` and `hold {}`. `state`
+reads the newest driver observation as JSON, even while stopped, or returns
+`source_stale` if none has arrived. A remote caller reads an observation
+only when its producer admitted remote access when it was captured and its
+topic admits remote access now; otherwise the call returns `local_only`,
+receipted `denied`. Reads do not publish commands. `state` and `hold` take
+no arguments: any argument, an array included, returns `invalid_args` and
+publishes nothing. `estop` never refuses its arguments: a `reason` that is
+not a string is sent as an empty one.
 
-`hold` and `estop` never wait behind another call. `hold` is refused while
-latched. Because both only reduce motion, they publish first and write their
-intent receipt right after. A receipt that cannot be written is logged as an
-error, and the published command stands. An acknowledged stop's `motion` can
-be `stopping`; read `state` to see how the joints settle. A `hold` or
-`estop_clear` whose MCP request is cancelled or dropped before it is
-published is never published and is receipted `denied` (`cancelled`);
-`estop` always publishes. A command that was published keeps waiting for
-its outcome and writes its receipts, cancelled or not.
+`move_joints` takes a nonempty `targets` object keyed by actuated joint name.
+Each joint target is an object of exactly two finite numbers, `position` and
+`speed` in the Body's units; an array in any argument returns
+`invalid_args`. The first failed check returns `invalid_args`,
+`unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
+`out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
+are inclusive and speed must be positive and at most the URDF maximum.
+Each refusal is receipted `denied` and publishes no command. A move needs
+every targeted joint in an observation received less than one second ago.
 
-Under RCP 2 `hold`, `estop` and `estop_clear` carry a stop generation. With a driver, call
+A move writes an intent receipt before publishing. Its deadline is the
+greatest absolute target distance divided by its requested speed, plus three
+seconds. If the driver does not answer, answers `unknown`, or its answer
+cannot be receipted, the result is `unknown` with `may_have_executed: true`,
+and the daemon engages the e-stop. After dispatch, the deadline and receipt
+still apply if the MCP client cancels its request; a move cancelled before
+dispatch is not published. An answered command returns `operation_id`,
+`outcome`, optional `reason`, `observation_seq`, optional `joints`, `stop`
+and a terminal `receipt`. `estop` also returns `estopped: true` (the
+daemon's latch is closed) and `graph_acknowledged` (whether the driver
+acknowledged a latched stop of its generation), which the ops plane reads.
+
+When the stdio MCP session ends or the HTTP daemon receives Ctrl-C,
+the daemon refuses new moves and clears. If a move is queued or dispatched and
+unanswered, the daemon engages the e-stop before it exits: it publishes
+`estop`, waits at most one second for the driver to acknowledge it, then
+records the move `error:unknown`. It first gives a queued move up to 100 ms
+to be published or dropped, so that move can still reach the driver just
+before the stop. A session that ends with no move in flight publishes
+nothing.
+
+`hold` and `estop` can reach the driver while a move waits for an outcome.
+A `hold` fences every move queued before it: that move is not published and
+returns `preempted` with reason `hold`, receipted `error:preempted`. A move
+queued after the hold is published after it. `hold` is refused while
+latched. Because both only reduce motion, they
+publish first and write their intent receipt right after. A receipt that
+cannot be written is logged as an error, and the published command stands.
+An acknowledged stop's `motion` can be `stopping`; read `state` to see how
+the joints settle. A `move_joints`, `hold` or `estop_clear` whose MCP
+request is cancelled or dropped before it is published is never published
+and is receipted `denied` (`cancelled`); `estop` always publishes. A command that was
+published keeps waiting for its outcome and writes its receipts, cancelled
+or not.
+
+Under RCP 2 all four commands carry a stop generation. With a driver, call
 `estop` if its stop is open while the daemon's is closed, such as at startup.
 `estop_clear` needs a driver observation received less than one second ago;
 otherwise it returns `source_stale` and publishes nothing. It uses the

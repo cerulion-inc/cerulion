@@ -129,6 +129,9 @@ pub(crate) struct Rig {
     pub(crate) sink: ReceiptSink,
     pub(crate) host: Arc<ToolHost>,
     pub(crate) manager: Arc<TransportManager>,
+    /// The MCP session as `cerulion-rcpd` serves stdio; it ends when the
+    /// client closes.
+    pub(crate) session: tokio::task::JoinHandle<Result<(), cerulion_rcpd::RcpdError>>,
     _dir: tempfile::TempDir,
 }
 
@@ -181,7 +184,7 @@ impl Rig {
         let feed = GraphSource::new(mgr.clone(), loaded.identity).feed();
         let server = RcpServer::with_tools(feed, host.clone(), loaded.state);
         let (client, peer) = tokio::io::duplex(65536);
-        tokio::spawn(async move { server.serve(peer).await.unwrap().waiting().await });
+        let session = tokio::spawn(server.serve_session(peer));
         let client = ().serve(client).await.unwrap();
         Self {
             client,
@@ -191,6 +194,7 @@ impl Rig {
             sink,
             host,
             manager: mgr,
+            session,
             _dir: dir,
         }
     }
@@ -340,6 +344,7 @@ fn the_driver_section_refuses_every_invalid_form() {
         (with("tools: []\n"), tools),
         // Without a driver an arm Body still reserves its tool names.
         (read_tool("state"), builtin("state")),
+        (read_tool("move_joints"), builtin("move_joints")),
         (read_tool("hold"), builtin("hold")),
     ] {
         rows.push((manifest, CARD, Rcp::V2, expected));
@@ -469,14 +474,21 @@ fn host_for(dir: &Path, card: &str, manifest: &str, rcp: Rcp) -> ToolHost {
 
 #[tokio::test]
 async fn arm_tools_exist_only_for_an_arm_body_under_rcp_2() {
-    // docs/rcp.md, Arm driver tools: "An arm Body adds `state {}` and
-    // `hold {}`."
+    // docs/rcp.md, Arm driver tools: "An arm Body adds `state {}`,
+    // `move_joints {targets}` and `hold {}`."
     let rig = Rig::start(CARD, URDF, false, false).await;
     let tools = rig.client.list_all_tools().await.unwrap();
     let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         names,
-        ["estop", "estop_clear", "describe_robot", "state", "hold"]
+        [
+            "estop",
+            "estop_clear",
+            "describe_robot",
+            "state",
+            "move_joints",
+            "hold"
+        ]
     );
     for name in ["state", "hold"] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
@@ -636,8 +648,8 @@ async fn hold_reports_a_driver_rejection_and_is_refused_while_latched() {
 
 #[tokio::test]
 async fn estop_trusts_only_a_latched_acknowledgement_of_its_generation() {
-    // docs/rcp.md, Arm driver tools: `hold`, `estop` and `estop_clear` carry
-    // a stop generation; the latch stays closed whatever the driver answers.
+    // docs/rcp.md, Arm driver tools: all four commands carry a stop
+    // generation; the latch stays closed whatever the driver answers.
     let untrusted = "the driver did not acknowledge a latched stop";
     for (answer, observed, trusted) in [
         (Some(("completed", true, 1)), None, true),
@@ -997,9 +1009,9 @@ async fn estop_clear_without_an_answer_stays_latched() {
 
 #[tokio::test]
 async fn a_clear_cancelled_while_it_waits_for_the_call_lock_is_never_published() {
-    // docs/rcp.md, Arm driver tools: "A `hold` or `estop_clear` whose MCP
-    // request is cancelled or dropped before it is published is never
-    // published and is receipted `denied`."
+    // docs/rcp.md, Arm driver tools: "A `move_joints`, `hold` or
+    // `estop_clear` whose MCP request is cancelled or dropped before it is
+    // published is never published and is receipted `denied`."
     let mut rig = latched_rig(1).await;
     let (first, ()) = tokio::join!(call(&rig.client, "estop_clear", json!({})), async {
         let frame = rig.driver.next().await;
