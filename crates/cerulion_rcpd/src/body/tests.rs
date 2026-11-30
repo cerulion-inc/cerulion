@@ -513,12 +513,17 @@ fn so101_tip_matches_the_gripperframe_site() {
 fn cancelling_straight_preflight_never_returns_a_partial_path() {
     let card = CARD.replace("[elbow, shoulder]", "[shoulder]\n  forearm: [elbow]")
         + "tips: {arm: {link: shoulder_link, point: [0.1, 0, 0], approach: [0, 0, 1]}}\n";
-    let body = load(&card, URDF.as_bytes()).unwrap();
+    let mut body = load(&card, URDF.as_bytes()).unwrap();
+    body.confirm_for_test();
     let observed = obs(&["shoulder"], &[0.25]);
+    // This 0.09 rad turn of a 0.1 m lever needs three steps at up to 4 mm each.
     let goal = serde_json::from_value(json!({
         "position":{"x":0.09427546655,"y":0.03334870921,"z":0.}, "speed":0.05
     }))
     .unwrap();
+    let full_path = body.straight_tip("arm", &goal, &observed, || false);
+    assert_eq!(full_path.ok().map(|(path, _)| path.len()), Some(3));
+
     let checks = std::cell::Cell::new(0);
     let result = body.straight_tip("arm", &goal, &observed, || {
         checks.set(checks.get() + 1);
