@@ -666,6 +666,10 @@ A manifest with a `driver` section cannot declare `tools` (see
 
 ### Robot card v1
 
+Group, tip and gripper map keys must be strings. Quote numeric names in YAML.
+A fixed joint contributes its origin transform to a tip pose; its axis is
+unused.
+
 The YAML card requires `schema: rcp.card/1`, `identity` (`make`, `model`,
 `serial`, `hardware_revision`, `firmware`), `embodiment`, `groups` (a map
 from group names to case-sensitive joint names), and `sensors` (a list of
