@@ -118,4 +118,5 @@ From `examples/rcp_libero_pro`:
 python3 -I -B -m unittest discover -s tools -v
 sim/.venv/bin/python -I -B -m unittest discover -s nodes/libero_world/worker -v
 cargo test --manifest-path Cargo.toml -p libero_world -p panda_driver
+python3 -I -B tools/verify_e2e.py
 ```
