@@ -30,6 +30,9 @@ SERVER = "robot"
 CELL_ID_RE = re.compile(r"(pro_(?:goal|spatial|object|10)_(?:swap|task)_t[0-9]{2})_i([0-9]{2})")
 KEEP_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM")
 SIM_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "MUJOCO_GL", "LIBERO_WORLD_PYTHON", "CERULION_LIBERO_CELL", "CERULION_LIBERO_BX")
+# Supervised graph shutdown allows 20s to drain plus 30s for recorder finalization; keep 10s headroom.
+SHUTDOWN_BUDGET_S = 60.0
+POST_FLUSH_GRACE_S = 5.0
 
 
 def cell_language(cell_id: str) -> str:
@@ -77,9 +80,8 @@ def agent_argv(args: argparse.Namespace, prompt: str, trial_dir: Path, server: l
     if args.agent == "claude":
         max_turns = 30 if args.max_turns is None else args.max_turns
         cfg = {"mcpServers": {SERVER: {"type": "stdio", "command": server[0], "args": server[1:], "env": server_env}}}
-        (trial_dir / "mcp.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        config_dir = trial_dir / "claude-config"
-        config_dir.mkdir(exist_ok=True)
+        e2e.write_text_safe(trial_dir / "mcp.json", json.dumps(cfg, indent=2) + "\n")
+        config_dir = e2e.ensure_private_subdir(trial_dir, "claude-config")
         argv = [
             "claude", "-p", prompt, "--tools", "", "--strict-mcp-config",
             "--mcp-config", str(trial_dir / "mcp.json"), "--allowedTools", f"mcp__{SERVER}",
@@ -192,6 +194,34 @@ def _stop_agent(proc: subprocess.Popen[Any], tracked: dict[int, str]) -> None:
             proc.wait()
 
 
+def _wait_for_supervised_shutdown(
+    tracked: dict[int, str],
+    stderr_log: Path,
+    *,
+    budget_s: float = SHUTDOWN_BUDGET_S,
+    post_flush_grace_s: float = POST_FLUSH_GRACE_S,
+    poll_s: float = 0.25,
+) -> bool:
+    """Wait up to the full supervised graph/recorder shutdown budget before sweeping."""
+    deadline = time.monotonic() + budget_s
+    flushed_at: float | None = None
+    while True:
+        snap = _ps_table()
+        _track_tree(-1, tracked, snap)
+        living = [pid for pid, start in tracked.items() if snap.get(pid, (None, None))[1] == start]
+        if not living:
+            return True
+        now = time.monotonic()
+        if flushed_at is None and stderr_log.is_file() and not stderr_log.is_symlink():
+            if "recording written to " in stderr_log.read_text(encoding="utf-8", errors="replace"):
+                flushed_at = now
+        effective_deadline = deadline if flushed_at is None else min(deadline, flushed_at + post_flush_grace_s)
+        remaining = effective_deadline - now
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_s, remaining))
+
+
 def _kill_tracked(tracked: dict[int, str], *, pause_s: float = 2.0) -> list[int]:
     """Terminate tracked descendants still alive with their original `lstart`."""
     killed: list[int] = []
@@ -230,19 +260,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cell", default=e2e.DEFAULT_CELL)
     parser.add_argument("--max-turns", type=int, default=None, help="turn budget (supported with --agent claude; default 30)")
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--out-dir", default="/tmp/rcp-libero-pro-llm-trial")
+    parser.add_argument("--out-dir", default=None, help="private output directory (default: fresh temp dir)")
     parser.add_argument("--cerulion", default=None)
     parser.add_argument("--rcpd", default=None)
     args = parser.parse_args(argv)
 
     cli = e2e.resolve_bin("cerulion", args.cerulion)
     rcpd = e2e.resolve_bin("cerulion-rcpd", args.rcpd)
-    trial_dir = Path(args.out_dir).resolve()
-    trial_dir.mkdir(parents=True, exist_ok=True)
+    trial_dir = e2e.prepare_out_dir(args.out_dir, "rcp-libero-pro-llm-trial-")
 
     instruction = cell_language(args.cell)
     stderr_log = trial_dir / "sim_stderr.log"
-    stderr_log.write_bytes(b"")
+    e2e.write_bytes_safe(stderr_log, b"")
     truth_log = trial_dir / "truth.jsonl"
     agent_log = trial_dir / "agent.jsonl"
     agent_stderr_log = trial_dir / "agent_stderr.log"
@@ -261,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         # Isolate the agent in a dedicated empty working directory outside trial_dir
         # so live truth.jsonl, sim_stderr.log, and mcp.json are never in its cwd.
         with tempfile.TemporaryDirectory(prefix="rcp-libero-agent-") as empty_cwd:
-            with agent_log.open("wb") as out, agent_stderr_log.open("wb") as err:
+            with e2e.open_no_follow(agent_log, "wb") as out, e2e.open_no_follow(agent_stderr_log, "wb") as err:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=empty_cwd,
@@ -279,13 +308,9 @@ def main(argv: list[str] | None = None) -> int:
                     _stop_agent(proc, tracked)
                 agent_rc = -1 if proc.returncode is None else int(proc.returncode)
     finally:
-        # Let the supervised simulation graph finalize and flush its .mcap bag
-        # before sweeping any lingering tracked descendants across process groups.
-        flush_deadline = time.monotonic() + 15.0
-        while time.monotonic() < flush_deadline:
-            if stderr_log.is_file() and "recording written to " in stderr_log.read_text(encoding="utf-8", errors="replace"):
-                break
-            time.sleep(0.25)
+        # Wait within the full supervised graph/recorder shutdown budget so slow
+        # recordings finalize cleanly before sweeping any hung descendants.
+        _wait_for_supervised_shutdown(tracked, stderr_log)
         _kill_tracked(tracked)
         truth_sub.stop()
 
@@ -301,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         replay_error = str(exc)
 
     summary = {
+        "out_dir": str(trial_dir),
         "cell": args.cell,
         "instruction": instruction,
         "agent": args.agent,
@@ -316,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         "replay_error": replay_error,
         "agent_stderr_tail": agent_stderr[-1000:],
     }
-    (trial_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    e2e.write_text_safe(trial_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if trial_passed(summary) else 1
 

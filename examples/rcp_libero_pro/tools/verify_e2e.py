@@ -32,6 +32,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -40,7 +41,11 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, IO
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 WORKSPACE = Path(__file__).resolve().parent.parent
 REPO_ROOT = WORKSPACE.parent.parent
@@ -60,6 +65,125 @@ TRUTH_SENTINELS = ("/world/truth", "start_state_sha256", "control_step", '"goals
 
 def _is_uint(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _verify_private_dir_fd(fd: int, path: Path) -> None:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"output path is not a directory: {path}")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise RuntimeError(f"refusing output directory not owned by current user: {path}")
+    if st.st_mode & 0o022:
+        raise RuntimeError(f"refusing group- or world-writable output directory: {path}")
+
+
+def prepare_out_dir(raw: str | None, prefix: str) -> Path:
+    """Return a private output directory owned by the caller with no unsafe symlinks."""
+    if raw is None:
+        return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    parts = candidate.parts
+    if not parts or ".." in parts:
+        raise RuntimeError(f"refusing unsafe output directory path: {raw!r}")
+    cur = Path(parts[0])
+    for idx, part in enumerate(parts[1:], start=1):
+        nxt = cur / part
+        is_leaf = idx == len(parts) - 1
+        try:
+            st = os.lstat(nxt)
+        except FileNotFoundError:
+            # Missing component: create remaining directories privately (0o700).
+            if not is_leaf:
+                cur_st = os.lstat(cur)
+                if stat.S_ISLNK(cur_st.st_mode):
+                    raise RuntimeError(f"refusing symbolic link in output directory path: {cur}")
+            os.mkdir(nxt, 0o700)
+            cur = nxt
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if is_leaf:
+                raise RuntimeError(f"refusing symbolic link output directory: {nxt}")
+            parent_st = os.lstat(cur)
+            # Only allow OS root-owned aliases inside non-world-writable parents (e.g. /tmp -> /private/tmp).
+            if st.st_uid != 0 or (parent_st.st_mode & 0o002) != 0:
+                raise RuntimeError(f"refusing symbolic link in output directory path: {nxt}")
+            cur = nxt.resolve(strict=True)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"output path component is not a directory: {nxt}")
+        cur = nxt
+    fd = os.open(cur, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        _verify_private_dir_fd(fd, cur)
+    finally:
+        os.close(fd)
+    return cur
+
+
+def ensure_private_subdir(parent: Path, name: str) -> Path:
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise RuntimeError(f"invalid subdirectory name: {name!r}")
+    sub = parent / name
+    try:
+        os.mkdir(sub, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(sub, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        _verify_private_dir_fd(fd, sub)
+    finally:
+        os.close(fd)
+    return sub
+
+
+def open_no_follow(path: Path, mode: str = "wb", perms: int = 0o600) -> IO[Any]:
+    """Open a regular output file without following symlinks."""
+    if mode in ("w", "wb"):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC
+    elif mode in ("a", "ab"):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_CLOEXEC
+    else:
+        raise ValueError(f"unsupported mode: {mode!r}")
+    try:
+        fd = os.open(path, flags, perms)
+    except OSError as exc:
+        raise RuntimeError(f"refusing symbolic link or unsafe output file: {path}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"refusing non-regular output file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    kwargs: dict[str, Any] = {"encoding": "utf-8"} if "b" not in mode else {}
+    return os.fdopen(fd, mode, **kwargs)
+
+
+def write_bytes_safe(path: Path, data: bytes) -> None:
+    with open_no_follow(path, "wb") as handle:
+        handle.write(data)
+
+
+def write_text_safe(path: Path, text: str) -> None:
+    with open_no_follow(path, "w") as handle:
+        handle.write(text)
+
+
+def copy_file_safe(src: Path, dst: Path) -> None:
+    fd = os.open(src, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"refusing non-regular source file: {src}")
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    write_bytes_safe(dst, data)
 
 
 def resolve_bin(name: str, explicit: str | None) -> Path:
@@ -162,7 +286,7 @@ class TruthSubscriber(threading.Thread):
         self.proc: subprocess.Popen[str] | None = None
 
     def run(self) -> None:
-        with self.sink.open("w", encoding="utf-8") as out:
+        with open_no_follow(self.sink, "w") as out:
             while not self.stop_event.is_set():
                 proc = subprocess.Popen(
                     [str(self.cli), "topic", "echo", "/world/truth", "--local"],
@@ -219,7 +343,7 @@ class McpClient:
 
     def __init__(self, proc: asyncio.subprocess.Process, transcript: Path) -> None:
         self.proc = proc
-        self.transcript = transcript.open("w", encoding="utf-8")
+        self.transcript = open_no_follow(transcript, "w")
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader_error: BaseException | None = None
@@ -337,7 +461,7 @@ def save_look_image(result: dict[str, Any], out_path: Path) -> tuple[int, int]:
         raise RuntimeError(f"look result had no image block: {result}")
     raw = base64.b64decode(img_block["data"])
     dims = png_dimensions(raw)
-    out_path.write_bytes(raw)
+    write_bytes_safe(out_path, raw)
     return dims
 
 
@@ -398,8 +522,7 @@ async def _stop_proc(proc: asyncio.subprocess.Process) -> None:
 async def run_rgb_e2e(cli: Path, rcpd: Path, out_dir: Path, cell: str) -> dict[str, Any]:
     if not _SOUP_CELL_RE.fullmatch(cell):
         raise ValueError(f"verify_e2e scripted pick-and-place supports pro_object_swap_t00_iNN cells; got {cell!r}")
-    frames_dir = out_dir / "frames"
-    frames_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = ensure_private_subdir(out_dir, "frames")
     stderr_log = out_dir / "rgb_sim_stderr.log"
     truth_log = out_dir / "rgb_truth.jsonl"
     transcript = out_dir / "rgb_mcp_transcript.jsonl"
@@ -422,7 +545,7 @@ async def run_rgb_e2e(cli: Path, rcpd: Path, out_dir: Path, cell: str) -> dict[s
     try:
         truth_sub = TruthSubscriber(cli, WORKSPACE, truth_log)
         truth_sub.start()
-        stderr_handle = stderr_log.open("wb")
+        stderr_handle = open_no_follow(stderr_log, "wb")
         proc = await asyncio.create_subprocess_exec(
             str(cli), "rcp", "--sim", "--workspace", str(WORKSPACE),
             stdin=asyncio.subprocess.PIPE,
@@ -491,8 +614,8 @@ async def run_rgb_e2e(cli: Path, rcpd: Path, out_dir: Path, cell: str) -> dict[s
             raise RuntimeError(f"expected initial /world/truth with success=false, got {t0}")
 
         await capture_frame("start")
-        shutil.copyfile(frames_dir / "000_agentview_start.png", out_dir / "start_agentview.png")
-        shutil.copyfile(frames_dir / "000_wrist_start.png", out_dir / "start_wrist.png")
+        copy_file_safe(frames_dir / "000_agentview_start.png", out_dir / "start_agentview.png")
+        copy_file_safe(frames_dir / "000_wrist_start.png", out_dir / "start_wrist.png")
 
         await clear_estop(mcp)
 
@@ -538,8 +661,8 @@ async def run_rgb_e2e(cli: Path, rcpd: Path, out_dir: Path, cell: str) -> dict[s
         await capture_frame("released")
 
         await move_tip("retreat", [basket[0], basket[1], 0.28], 0.22)
-        shutil.copyfile(frames_dir / f"{frame_idx - 1:03d}_agentview_retreat.png", out_dir / "end_agentview.png")
-        shutil.copyfile(frames_dir / f"{frame_idx - 1:03d}_wrist_retreat.png", out_dir / "end_wrist.png")
+        copy_file_safe(frames_dir / f"{frame_idx - 1:03d}_agentview_retreat.png", out_dir / "end_agentview.png")
+        copy_file_safe(frames_dir / f"{frame_idx - 1:03d}_wrist_retreat.png", out_dir / "end_wrist.png")
 
         # Wait up to 3s for settling and verify unmodified env.check_success() == True.
         success_seen = False
@@ -703,6 +826,8 @@ def verify_receipts_and_resim(
     if rec_res.returncode != 0:
         raise RuntimeError(f"--verify-receipts failed (rc={rec_res.returncode}): {rec_res.stderr}\n{rec_res.stdout}")
 
+    if report_path.is_symlink():
+        raise RuntimeError(f"refusing symbolic link report path: {report_path}")
     if report_path.exists():
         report_path.unlink()
     resim_res = subprocess.run(
@@ -738,8 +863,8 @@ async def run_depth_e2e(cli: Path, rcpd: Path, out_dir: Path, cell: str) -> dict
     rcpd_proc: asyncio.subprocess.Process | None = None
     mcp: McpClient | None = None
     try:
-        g_err = graph_log.open("wb")
-        r_err = rcpd_log.open("wb")
+        g_err = open_no_follow(graph_log, "wb")
+        r_err = open_no_follow(rcpd_log, "wb")
         graph_proc = await asyncio.create_subprocess_exec(
             str(cli), "graph", "run", "sim", "--network", "off",
             cwd=WORKSPACE, stdin=asyncio.subprocess.DEVNULL, stdout=g_err, stderr=g_err, env=env_graph,
@@ -914,13 +1039,15 @@ def stitch_video(frames_dir: Path, out_mp4: Path) -> str | None:
     agent_frames = sorted(frames_dir.glob("*_agentview_*.png"))
     if not agent_frames:
         return None
+    if out_mp4.is_symlink():
+        raise RuntimeError(f"refusing symbolic link video path: {out_mp4}")
     list_file = frames_dir / "concat.txt"
     lines = []
     for p in agent_frames:
         lines.append(f"file '{p.name}'\n")
         lines.append("duration 1.5\n")
     lines.append(f"file '{agent_frames[-1].name}'\n")
-    list_file.write_text("".join(lines), encoding="utf-8")
+    write_text_safe(list_file, "".join(lines))
     res = subprocess.run(
         [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
          "-vf", "scale=512:512:flags=neighbor,fps=10", "-pix_fmt", "yuv420p", str(out_mp4)],
@@ -932,8 +1059,7 @@ def stitch_video(frames_dir: Path, out_mp4: Path) -> str | None:
 async def async_main(args: argparse.Namespace) -> int:
     cli = resolve_bin("cerulion", args.cerulion)
     rcpd = resolve_bin("cerulion-rcpd", args.rcpd)
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = prepare_out_dir(args.out_dir, "rcp-libero-pro-e2e-")
 
     rgb = await run_rgb_e2e(cli, rcpd, out_dir, args.cell)
     replay = verify_receipts_and_resim(cli, rcpd, Path(rgb["stderr_log"]), out_dir / "resim_report.json")
@@ -943,13 +1069,14 @@ async def async_main(args: argparse.Namespace) -> int:
 
     summary = {
         "passed": True,
+        "out_dir": str(out_dir),
         "rgb_e2e": rgb,
         "receipts_and_resim": replay,
         "depth_e2e": depth,
         "negative_tamper": tamper,
         "video": video,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    write_text_safe(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -957,7 +1084,7 @@ async def async_main(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cell", default=DEFAULT_CELL, help="pinned pro_object_swap_t00_iNN cell ID")
-    parser.add_argument("--out-dir", default="/tmp/rcp-libero-pro-e2e", help="output directory for evidence")
+    parser.add_argument("--out-dir", default=None, help="private output directory (default: fresh temp dir)")
     parser.add_argument("--cerulion", default=None, help="path to cerulion CLI binary")
     parser.add_argument("--rcpd", default=None, help="path to cerulion-rcpd binary")
     args = parser.parse_args(argv)

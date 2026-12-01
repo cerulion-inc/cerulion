@@ -193,6 +193,100 @@ class LlmTrialHelperTests(unittest.TestCase):
         self.assertEqual(killed, [101, 103])
         self.assertEqual({pid for pid, _ in sent}, {101, 103})
 
+    def test_prepare_out_dir_and_safe_writes_refuse_symlinks_and_unsafe_dirs(self):
+        import shutil
+        import stat
+
+        fresh = verify_e2e.prepare_out_dir(None, "rcp-libero-test-")
+        try:
+            st = os.lstat(fresh)
+            self.assertTrue(stat.S_ISDIR(st.st_mode))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        finally:
+            shutil.rmtree(fresh)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "real"
+            real.mkdir(mode=0o700)
+            victim = base / "victim.txt"
+            victim.write_bytes(b"keep-me\n")
+
+            # Leaf symlink as --out-dir is refused.
+            link_dir = base / "link_dir"
+            link_dir.symlink_to(real)
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                verify_e2e.prepare_out_dir(str(link_dir), "unused-")
+
+            # Intermediate non-root symlink inside path is refused.
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                verify_e2e.prepare_out_dir(str(link_dir / "nested"), "unused-")
+
+            # World-writable existing --out-dir is refused.
+            shared = base / "shared"
+            shared.mkdir()
+            os.chmod(shared, 0o777)
+            with self.assertRaisesRegex(RuntimeError, "group- or world-writable"):
+                verify_e2e.prepare_out_dir(str(shared), "unused-")
+
+            # Planted symlink inside an otherwise valid output dir cannot overwrite/truncate target.
+            planted = real / "sim_stderr.log"
+            planted.symlink_to(victim)
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                verify_e2e.write_bytes_safe(planted, b"")
+            with self.assertRaisesRegex(RuntimeError, "symbolic link"):
+                verify_e2e.open_no_follow(planted, "wb")
+            self.assertEqual(victim.read_bytes(), b"keep-me\n")
+
+            # Planted symlinked subdir (e.g. frames or claude-config) is refused.
+            (real / "frames").symlink_to(base)
+            with self.assertRaises(OSError):
+                verify_e2e.ensure_private_subdir(real, "frames")
+
+    def test_wait_for_supervised_shutdown_respects_full_budget_and_exits_early_when_done(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sim_stderr.log"
+            log.write_text("", encoding="utf-8")
+            start = "Mon Nov 30 16:00:01 2026"
+            tracked = {101: start}
+
+            # 1. Exits immediately once tracked descendants are gone.
+            with patch.object(llm_trial, "_ps_table", return_value={}):
+                self.assertTrue(llm_trial._wait_for_supervised_shutdown(dict(tracked), log, budget_s=60.0))
+
+            # 2. Slow recording (25s > old 15s cap) stays within 60s budget until launcher exits.
+            clock = [0.0]
+            sleeps: list[float] = []
+
+            def fake_mono():
+                return clock[0]
+
+            def fake_sleep(dt):
+                sleeps.append(dt)
+                clock[0] += dt
+                if clock[0] >= 25.0:
+                    log.write_text("recording written to /tmp/a.mcap\n", encoding="utf-8")
+
+            def fake_ps():
+                return {} if clock[0] >= 26.0 else {101: (1, start)}
+
+            with patch.object(llm_trial.time, "monotonic", side_effect=fake_mono), \
+                    patch.object(llm_trial.time, "sleep", side_effect=fake_sleep), \
+                    patch.object(llm_trial, "_ps_table", side_effect=fake_ps):
+                done = llm_trial._wait_for_supervised_shutdown(dict(tracked), log, budget_s=60.0, post_flush_grace_s=5.0, poll_s=1.0)
+            self.assertTrue(done)
+            self.assertGreaterEqual(clock[0], 26.0)
+            self.assertLess(clock[0], 35.0)
+
+            # 3. Stuck process after recording flush stops after post-flush grace (not full 60s).
+            clock[0] = 0.0
+            with patch.object(llm_trial.time, "monotonic", side_effect=fake_mono), \
+                    patch.object(llm_trial.time, "sleep", side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)), \
+                    patch.object(llm_trial, "_ps_table", return_value={101: (1, start)}):
+                done = llm_trial._wait_for_supervised_shutdown(dict(tracked), log, budget_s=60.0, post_flush_grace_s=5.0, poll_s=1.0)
+            self.assertFalse(done)
+            self.assertAlmostEqual(clock[0], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
