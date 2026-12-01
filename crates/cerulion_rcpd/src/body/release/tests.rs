@@ -764,8 +764,8 @@ fn libero_pro_release_list_matches_workspace() {
                 .unwrap()
                 .digest
         );
-        // assets.lock pins 22 upstream files (package.xml, panda.urdf, 20 meshes).
-        assert_eq!(fixture.assets.len(), 22);
+        // assets.lock pins 21 upstream files (LICENSE, panda.urdf, 19 meshes).
+        assert_eq!(fixture.assets.len(), 21);
         assert!(fixture
             .assets
             .keys()
