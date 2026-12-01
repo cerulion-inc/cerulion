@@ -1,0 +1,36 @@
+{
+  "urdf": "example_robot_data/robots/panda_description/urdf/panda.urdf",
+  "sources": [
+    {
+      "name": "example_robot_data",
+      "repository": "https://github.com/Gepetto/example-robot-data",
+      "commit": "6249cab1cdffa4fadb9a53dda964a50d79c5eaaf",
+      "license": "BSD-3-Clause",
+      "url": "https://raw.githubusercontent.com/Gepetto/example-robot-data/6249cab1cdffa4fadb9a53dda964a50d79c5eaaf/{path}",
+      "dest": "example_robot_data",
+      "files": {
+        "LICENSE": "69d6aaa72d964c5eac9dfac36dd0955f2f62562cf7de9d879e80788c35b7363e",
+        "robots/panda_description/meshes/collision/hand.stl": "94493e94f30fe940f2c8ca2f155c3bbe67bbff406d3edf5e261670d2f0f6e2ed",
+        "robots/panda_description/meshes/collision/link0.stl": "dfc6d94330de8ddb005b311bfdba9f3b8e1aa7c256b71592ee7ff32cb9a9a5aa",
+        "robots/panda_description/meshes/collision/link1.stl": "e41a39a94108fcf56aacff603fc91ec80541f4c1af17b51a0de5617f5566e6d2",
+        "robots/panda_description/meshes/collision/link2.stl": "370f7605a0fae3529db169ded50f52f171024aa792d4d773bc84197301f6a039",
+        "robots/panda_description/meshes/collision/link3.stl": "0a8d638b9349c6c0eefc4e888636ac4838c4b27170f18a51699321118af709c1",
+        "robots/panda_description/meshes/collision/link4.stl": "0180ebb5772ec9840cb049750cffb29a9ddc90311752a16ea34757782ef9e48d",
+        "robots/panda_description/meshes/collision/link5.stl": "dd17e688c7870e722283525879643d53a74c0024d328b0e14b034b54c8b6c31a",
+        "robots/panda_description/meshes/collision/link6.stl": "20b768e99a0e0440b5754dcca108016434e57937cc356acd9c352ccd3cb27f77",
+        "robots/panda_description/meshes/collision/link7.stl": "92ac6afcf7574c034d3170d8a68e95ac9048ab9d0dd5bbd8311b86e551b9ab1c",
+        "robots/panda_description/meshes/visual/finger.dae": "572bae42ffcde0e88c449f2f9212f8bb4f4c9946a85c52970eb2fb9bb51baa84",
+        "robots/panda_description/meshes/visual/hand.dae": "2fbcfd05e35c3d80a083cc99b6350af276afac3144338b6be07bf6c2de106509",
+        "robots/panda_description/meshes/visual/link0.dae": "4240e8cc303b1318bf8038acfb1185b6c701492a0b8ff8eca41db18c371607d1",
+        "robots/panda_description/meshes/visual/link1.dae": "4ac961729aeddbe8aaa0a259d335388e73c19be58ea5a6673fc1ce9893de3e88",
+        "robots/panda_description/meshes/visual/link2.dae": "78a49e2990d2006d57ea7ec4340a200dbfdebdc0b7cd774dc59a5f1241d2baf4",
+        "robots/panda_description/meshes/visual/link3.dae": "0b8e5e3bcab812109a4c20ffabe96ef3fe1fc7b667f10912404b515f49dc43ee",
+        "robots/panda_description/meshes/visual/link4.dae": "340e99b3dc12b5a5dbdf5d130c940a4d0b68315fab7caebed62cd037c38f0680",
+        "robots/panda_description/meshes/visual/link5.dae": "8e5dbc1cc6bae1501d2c81d55b75d718780654aa82d683128d08cfc7876f094f",
+        "robots/panda_description/meshes/visual/link6.dae": "d1a40a84982b6539f9e161fd036cbdba95c7da2c0c327b7f2fef349947819541",
+        "robots/panda_description/meshes/visual/link7.dae": "9b72fa02ee286116d2afbbeba37cc63a5163799955790d789d9ba097826ff349",
+        "robots/panda_description/urdf/panda.urdf": "63792d2679f22c4e41cda2c4d9d903644e628970ad0656b9eec8485113941555"
+      }
+    }
+  ]
+}
