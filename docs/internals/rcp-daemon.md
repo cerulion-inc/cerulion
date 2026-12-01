@@ -28,6 +28,21 @@ the same directional slip rule when a measured release falls short of open.
 A driver stop, daemon e-stop, session end, loss of obstruction or another
 published target for the jaw invalidates the baseline.
 
+## Body discovery
+
+`discovery:` is opt-in (RCP 2 with `driver`). Without it, the tool list and Body
+loading stay unchanged. `src/discovery/` consumes only caller-supplied
+observations, with no wall clock, hash-order map, transport or MCP types.
+Discovery never confirms a Body or writes a manifest, card or URDF file. Draft
+URDFs carry no `<limit>` tags so reload leaves `limits.complete: false`. A
+Body-less driver exposes raw `state` and discovery tools while refusing motion
+with `body_unconfirmed`.
+
+Configured probe cages cannot exceed `ProbeUnit::hard_ceiling` (`rad` and
+`metre` ceilings are separate), and manifest load refuses any higher value. Any
+effort, bounds, overspeed or stale breach engages `estop`, sends no further
+move and quarantines the joint.
+
 ## Tests
 
 - In-process tests use isolated `init_for_test` shared memory and unique topics.
@@ -35,6 +50,8 @@ published target for the jaw invalidates the baseline.
   Run the switch binary alone because its stand-in graph uses the global
   transport manager. It pins `CERULION_RCP`, the RCP 2 latch and the Body.
 - `tools_test.rs` plays `tests/oracle/` over MCP.
+- `discovery_test.rs` covers manifest refusals, passive and probe reports,
+  breach-to-estop handling and bit-identical reports from identical runs.
 - `eye_*_test.rs` uses a local stand-in with no key or network access.
   `eye_graph_test.rs` installs a log subscriber; keep one test in that binary.
 

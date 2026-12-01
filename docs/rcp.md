@@ -194,7 +194,8 @@ declares.
 
 `tools/list` returns the manifest's tools in the order the manifest declares
 them, then the built-in `estop`, then, under `limits.estop_clear: agent`, the
-built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental).
+built-in `estop_clear`. RCP 2 may add [the Body tool](#the-body-rcp-2-experimental)
+and [the discovery tools](#body-discovery-experimental).
 Manifest calls run these steps in order:
 
 1. A name the manifest does not declare is refused (`not_in_manifest`) and
@@ -780,7 +781,10 @@ absolute image topics by name. Camera names use the characters of tool
 names. No driver or camera topic may repeat another one, a `state` topic or
 an eye topic. Unknown `driver` keys are refused. A driver needs an arm Body
 (a card with `embodiment: arm`): without one the daemon refuses to start,
-because no limit check could apply to its commands. RCP 1 rejects `driver`.
+because no limit check could apply to its commands. The one exception is
+`discovery.allow_without_body` (see
+[Discovery manifest section](#discovery-manifest-section)), which serves
+only the discovery tools. RCP 1 rejects `driver`.
 
 The optional `driver.depth` map binds a name in `driver.cameras` to an
 absolute, distinct depth topic (at most 249 bytes). Each depth name must
@@ -1072,3 +1076,274 @@ window was zero: choose another pixel or view. `camera_moving` means a
 joint on the camera chain was still moving: let it settle, look and retry.
 Remote calls need capture-time and current access to the depth topic and,
 when used, the driver observation; otherwise they return `local_only`.
+
+## Body discovery (experimental)
+
+Body discovery reports what the driver shows about the robot and compares it
+with the Body you declared. It gathers evidence in two layers. Layer 0 is
+passive. The daemon reads joint observations and optional body poses, and
+sends no command. Layer 1 is a probe. The daemon moves one joint a small,
+bounded distance and returns it to its starting position.
+
+Discovery never confirms a Body and never writes a file. A draft is text in
+a tool result. A drafted URDF has no `<limit>` element, so every drafted
+joint has incomplete limits. Review the draft and declare verified limits in
+the Body files. Declared limits alone do not confirm a Body and do not
+unlock motion. The daemon refuses `move_joints`, `move_tip`, `grasp`,
+`release` and `hold` with `body_unconfirmed` unless the Body is confirmed,
+and it confirms only a
+[release-listed simulation](#release-listed-simulations). On a confirmed
+Body, a joint with incomplete limits refuses motion with `limits_missing`.
+See `confirmation` in [Body JSON](#body-json).
+
+### Discovery manifest section
+
+```yaml
+discovery:                    # optional
+  allow_without_body: false   # optional, default false
+  poses:                      # optional
+    topic: /arm/body_poses
+    base: base_link           # optional
+  probe:                      # optional; omit to keep discovery passive
+    settle_ms: 250            # default
+    max_probes: 64            # default
+    joints:
+      shoulder_pan: { unit: rad, max_step: 0.05, max_speed: 0.1, max_effort_delta: 2.0, max_travel: 0.1 }
+    unit_defaults:
+      metre: { max_step: 0.005, max_speed: 0.02, max_effort_delta: 5.0, max_travel: 0.01 }
+```
+
+`discovery` needs `CERULION_RCP=2` and a `driver` section. Without either,
+the daemon refuses to start with one line that names the requirement. Omit
+`discovery` to leave the RCP 2 tools and the Body unchanged. The daemon then
+lists no discovery tool. Unknown keys are refused. A manifest with
+`discovery` cannot declare a tool named `discover_body` or `probe_joint`.
+
+| Key | Meaning |
+|---|---|
+| `allow_without_body` | `true` lets a `driver` start when the manifest has no Body. The daemon then lists `state`, `discover_body` and, with `probe`, `probe_joint`. It refuses `move_joints`, `move_tip`, `grasp`, `release` and `hold` with `body_unconfirmed`. The default `false` keeps the rule that a driver needs an arm Body. |
+| `poses.topic` | Absolute `std_msgs/String` topic that carries [pose frames](#pose-frames). No journal, driver, camera, depth, state or eye topic may repeat it. Omit `poses` to discover from joint observations only. |
+| `poses.base` | Name of one body in each pose frame. The daemon expresses every pose relative to that body and ignores a frame that lacks it. A frame whose `frame` already has that name is used unchanged. The name cannot be blank. To compare fitted axes with a declared Body, name the URDF root link. See [Pose frames](#pose-frames). |
+| `probe` | Enables `probe_joint`. Without it the tool is not listed. |
+| `probe.settle_ms` | Longest wait, in milliseconds, for a settled observation after each probe move. From 1 to 2000. Default 250. |
+| `probe.max_probes` | Number of probes the daemon admits. The count restarts only when the daemon restarts. Default 64. |
+| `probe.min_obs_periods` | Fewest 50 ms observation periods that the outbound move must last. From 5 to 100. Default 5. |
+| `probe.joints` | Probe limits for one joint, keyed by joint name. Each entry needs `unit` (`rad` or `metre`) and the four limits in [Probe limits](#probe-limits). |
+| `probe.unit_defaults` | Probe limits for every joint of one unit, keyed by `rad` or `metre`. Each entry has the four limits and no `unit` key. A default applies only to a joint whose declared Body entry has a speed maximum and, unless the joint is continuous, both position bounds. The daemon lowers the default to the declared range and speed. |
+
+A joint with no entry in `probe.joints` and no usable default cannot be
+probed.
+
+### Probe limits
+
+Each limit must be finite, greater than zero and at most its compiled
+ceiling. `max_step` cannot exceed `max_travel`. Any other value refuses
+startup with one line that names `discovery.probe` and the limit.
+
+| Limit | `rad` ceiling | `metre` ceiling | Meaning |
+|---|---|---|---|
+| `max_step` | 0.15 | 0.015 | Largest `delta` of one probe, in rad or m. |
+| `max_speed` | 0.25 | 0.05 | Largest probe speed, in rad/s or m/s. |
+| `max_effort_delta` | 10.0 | 15.0 | Largest change in a joint's reported effort since the probe started. |
+| `max_travel` | 0.30 | 0.03 | Largest distance from the first position that discovery recorded for the joint. |
+
+`settle_ms` must be between 1 and 2000, and `min_obs_periods` between 5 and
+100. `max_probes` can be at most 256. A value outside these ranges refuses
+startup.
+
+The daemon compares `max_effort_delta` with each driver observation as it
+arrives. It is a trip threshold at the observation rate, not a torque limit
+in the servo loop. Keep the driver's own torque limits active.
+
+### Reading evidence with `discover_body`
+
+`discover_body` is a read tool. It sends no command and writes a read
+receipt. It works while e-stopped and without Body files. Only a local
+caller can use it. A remote call returns `local_only` and is receipted
+`denied`.
+
+| Argument | Values | Meaning |
+|---|---|---|
+| `evidence` | `all` (default), `passive` | `passive` reports layer 0 evidence only. `all` adds the probe evidence. |
+| `window_ms` | 0 to 10000, default 0 | Time to keep reading observations before the daemon builds the report. |
+| `draft` | `true` (default), `false` | Whether the report carries a drafted Robot card and URDF. |
+
+Any other argument returns `invalid_args`.
+
+The daemon adds observations to the evidence only during a discovery call.
+Between calls it keeps the newest 64 driver observations. To record a
+motion, call `discover_body` with a `window_ms` that covers the motion. If
+the driver's sequence number or source timestamp goes backwards, the daemon
+clears the evidence and counts one more reset in `observations.resets`.
+Quarantines and travel limits stay.
+
+| Field | Meaning |
+|---|---|
+| `schema` | `rcp.discovery/1`. |
+| `view` | The `evidence` argument. |
+| `phase` | `state` is `idle`, or `probing` with the `joint` and `start_seq`. |
+| `estopped`, `estop_clear_policy` | As in `state`. |
+| `declared_status` | The `confirmation` status of the declared Body, or null without a Body. |
+| `observations` | `count`, `first_seq`, `last_seq`, `gaps` (missed sequence numbers), `resets` and `epoch`. |
+| `joints` | Keyed by observed joint name. Each entry has `stats` (`samples`, `min_position`, `max_position`, `last_position`, `speed_max`, `min_effort` and `max_effort`), `noise_std`, `session_origin_pos`, `anchor_c0`, `quarantined` (the breach, or null) and `screw` (the fitted joint axis with its `kind`, `axis`, `point` and fit residuals, or null). |
+| `chain` | `parents` gives each joint's parent joint, null for a joint at the root. `ambiguous` lists joints whose parent is not resolved. `moved_bodies` lists the pose bodies each joint moves. |
+| `differences[]` | See [Discovery differences](#discovery-differences). |
+| `missing[]` | Comparisons that the daemon skipped. Each entry has `joint`, `fact` and `reason`. Poses in a frame other than the URDF root link give `fact` `declared_screw_comparison` and `reason` `pose_frame_differs_from_root`. |
+| `probes` | `admitted`, `windows` and `records`. `records` is empty for `evidence: "passive"`. |
+| `draft` | Null when `draft` is false. Otherwise `card`, `urdf`, `missing` and `observed_links`. |
+| `comparison` | `passive_only` and `with_probes` each count `observed_joints`, `joints_with_excursions`, `pose_excursions`, `joints_with_kind`, `joints_with_axis`, `joints_with_resolved_parent` and `moved_bodies`. `delta` is `with_probes` minus `passive_only`. |
+
+`comparison` is the same for both `evidence` values. Read `delta` to see
+what the probes added to passive coverage.
+
+Joint geometry needs pose frames. Without `poses`, the report gives joint
+ranges and probe responses, fits no axis and drafts no URDF.
+
+`draft.card` is a Robot card v1 with every identity field `unknown`,
+`embodiment: arm`, one group named `arm` and no sensors. `draft.urdf` is
+null until every observed joint has a fitted axis, a resolved parent and a
+reference position. `draft.missing` names each gap, for example
+`yaw: screw_unresolved`.
+
+The URDF names its root link `discovery_root`. Each observed joint gets the
+child link `discovery_link_<n>`, where `<n>` counts the joints from 0 with
+each parent before its children. When a pose body is fixed to a joint's
+link, the URDF adds the link `discovery_body_<n>` for that body and attaches
+it with the fixed joint `discovery_mount_<n>`. If an observed joint already
+has that joint name, the daemon appends `_` to it. `observed_links` maps
+each such pose body to its `discovery_body_<n>` link.
+
+### Probing one joint with `probe_joint`
+
+`probe_joint` is listed only when the manifest sets `discovery.probe`. It is
+a `reversible` tool for local callers. Pass `joint`, a nonzero `delta` in
+the joint's unit and an optional `speed`, for example
+`probe_joint {"joint":"shoulder_pan","delta":0.05}`.
+
+The first probe of a joint records its observed position as the anchor
+`c0`. Each probe of that joint moves to `c0 + delta`, waits for a settled
+observation, and returns to exactly `c0`. Each move is one `move_joints`
+driver command with its own intent receipt and outcome receipt. A request
+cancelled after the outbound move is published still returns the joint.
+
+The daemon admits a probe only when all of these conditions hold:
+
+- The newest observation shows `idle` or `holding` with no active operation.
+- The daemon latch and the driver stop are both open.
+- No move, clear or other probe is in flight.
+- Observations from the last 150 ms show every joint still.
+- The joint has probe limits, and `delta`, `speed` and the target fit those
+  limits and the declared limits.
+- The joint is not quarantined and `max_probes` is not used up.
+
+A refused probe sends no command and is receipted `denied`. The codes are
+`local_only`, `invalid_args`, `busy`, `not_settled`, `estopped`,
+`unknown_joint`, `joint_quarantined`, `probe_budget_exhausted`,
+`out_of_limits`, `out_of_cage`, `cancelled`, `preempted`, `session_ended`,
+`receipt_failed`, `source_stale`, `publish_failed` and `journal_stopped`.
+`receipt_failed` means that the daemon could not write the intent receipt.
+`source_stale`, `publish_failed` and `journal_stopped` mean that the journal
+did not publish the outbound move.
+
+Without `speed`, the daemon uses the speed limit, or a slower speed that
+makes the outbound move last `min_obs_periods` observation periods. A faster
+`speed` returns `out_of_cage`.
+
+During both moves the daemon checks every observation against the probe
+cage, which is the set of bounds in the next table. Any breach engages
+`estop` at once with the reason
+`probe cage breached`. The daemon sends no return move and no other move. It
+quarantines the probed joint and the joint that breached. A quarantined
+joint refuses probes (`joint_quarantined`) until the daemon restarts.
+
+| Breach `kind` | Trips when |
+|---|---|
+| `effort_delta` | A joint's effort differs from its reading at admission by more than its `max_effort_delta`. A joint without probe limits uses the probed joint's value. |
+| `box_exceeded` | The probed joint is more than 1.5 times `delta` from `c0`, or outside its travel limit or declared limits. Another joint is more than its own `max_step` from its rest position, or more than 0.002 if it has no probe limits. |
+| `overspeed` | A joint moves faster than twice the probe speed. For a joint of the other unit the bound is twice its own `max_speed`. The bound is never below 0.05, and it is 0.05 for a joint without probe limits. |
+| `stale` | No new observation arrives for 150 ms, an observation frame fails to parse, a sequence number is skipped or goes backwards, the stop state changes, or a joint is missing, new or not finite. |
+
+A bystander joint is any joint other than the probed joint. When a Body is
+loaded, the declared URDF position limits also clip the position bounds of
+each bystander that the Body declares. A bystander that leaves its declared
+range breaches with `box_exceeded`. A bystander that moves inside its own
+bounds does not breach. The result lists that joint in `coupled` with `ratio`, its
+displacement divided by the probed joint's displacement, and still keeps the
+probed joint's own axis evidence.
+
+| `outcome` | Meaning |
+|---|---|
+| `restored` | Both moves completed and a fresh reading shows the joint within 0.002 rad or 0.0002 m of `c0`. |
+| `not_restored` | The outbound move was published and the daemon could not confirm the return to `c0`. It engages `estop`, unless an e-stop or an external hold already stopped the motion. |
+| `aborted_estopped` | A breach stopped the probe. `breach` gives `kind`, `joint`, `value`, `limit` and `observation_seq`. The error code is `probe_breach`. |
+| `unpublished` | Nothing moved. The outbound move never reached the driver, or the driver rejected it before the joint left `c0`. The call is receipted `denied`. |
+
+The result also gives `joint`, `anchor_c0`, `delta`, `speed`,
+`is_seat_leg`, `coupled`, `moved_bodies`, `effort_change_max`, `residual`,
+`probes_used`, `probes_remaining` and `receipt`. `residual` is signed. It is
+the measured position after the return minus `anchor_c0`, or null when no
+fresh reading exists.
+
+Every outcome except `restored` is an MCP error and adds
+`error: {code, message}`. A `restored` probe whose final receipt cannot be
+written also returns an error, with the code `receipt_failed`, and engages
+`estop`.
+
+A probe of a gripper joint ends the `grip` tracking of any grasp on that
+gripper. See [Gripper actions](#gripper-actions).
+
+`is_seat_leg` is true until one probe of that joint is restored. Such a
+probe only sets the anchor. It adds no geometry and no `unresponsive` or
+`command_sign_flipped` row. Probe the joint again to add evidence.
+
+### Pose frames
+
+A pose source publishes one JSON object per `std_msgs/String` message on
+`discovery.poses.topic`:
+
+```json
+{"seq":7,"observed_at_ns":350000000,"frame":"world","bodies":{"upper_arm":{"position":{"x":0.1,"y":0.0,"z":0.3},"orientation":{"w":1.0,"x":0.0,"y":0.0,"z":0.0}}}}
+```
+
+The frame holds only JSON objects. An array anywhere refuses the frame, so
+`position` is `{x, y, z}` in metres and `orientation` is the quaternion
+`{w, x, y, z}`. Unknown keys, a repeated body name, a blank `frame` and a
+non-finite number also refuse the frame. The norm of each quaternion must be
+within `1e-3` of 1. The daemon ignores a refused frame.
+
+The daemon pairs a pose frame with the joint observation nearest in
+`observed_at_ns`, and only when the two differ by less than 150 ms. Stamp
+pose frames with the same source clock as the driver observations. A pose
+frame that arrived 150 ms ago or earlier is not used.
+
+The daemon compares fitted axes with a declared Body only in the frame of
+the URDF root link. `poses.base` must name that link. When `poses.base` is
+omitted, the `frame` of each pose frame must name it. If the names differ,
+the daemon skips the `axis_sign_flipped`, `axis_drift` and `anchor_offset`
+rows, because an axis in another frame would show drift that the robot does
+not have. The report then lists the joint in `missing[]` with the reason
+`pose_frame_differs_from_root`.
+
+### Discovery differences
+
+Each row of `differences[]` has a `kind`. Rows about probes appear only for
+`evidence: "all"`. Rows that compare against the declaration need a declared
+Body, and the geometry rows also need pose frames. The `axis_sign_flipped`,
+`axis_drift` and `anchor_offset` rows also need those poses in the frame of
+the URDF root link. See [Pose frames](#pose-frames).
+
+| `kind` | Other fields | Reported when |
+|---|---|---|
+| `observed_joint_not_in_body` | `joint` | The driver reports a joint that the Body does not declare. |
+| `body_joint_not_observed` | `joint` | The Body declares a joint that no observation carries. |
+| `observed_outside_limits` | `joint`, `observed_min`, `observed_max`, `declared_min`, `declared_max` | An observed position is below the declared lower limit or above the declared upper limit. |
+| `kind_mismatch` | `joint`, `observed`, `declared` | The fitted joint kind differs from the declared kind. An observed `revolute` matches a declared `continuous`. |
+| `axis_sign_flipped` | `joint`, `angle_deg` | The fitted axis and the declared axis differ by more than 165 degrees. |
+| `axis_drift` | `joint`, `angle_deg` | The two axes differ by more than 10 degrees and at most 165 degrees. |
+| `anchor_offset` | `joint`, `offset_m` | A point on the fitted rotation axis is more than 0.005 m from the declared axis line. |
+| `chain_order_mismatch` | `joint`, `observed_parent`, `declared_parent` | The observed parent joint differs from the declared parent joint, and both parents are resolved. |
+| `coupled_joints` | `joint`, `follower`, `ratio` | A probe of `joint` also moved `follower` inside the follower's bounds. |
+| `command_sign_flipped` | `joint`, `command_delta`, `observed_delta` | A restored probe moved the joint opposite to the command. |
+| `unresponsive` | `joint`, `command_delta`, `observed_delta` | A restored probe moved the joint by at most 0.002 rad or 0.0002 m, or by at most 10% of the command if that is smaller. |
+| `return_drift` | `joint`, `residual` | After the return the joint is more than 0.002 rad or 0.0002 m from `c0`. `residual` is the signed value from the probe result. |
+| `identity_unverified` | none | Always. Discovery cannot read the make, model or serial of the robot. |
