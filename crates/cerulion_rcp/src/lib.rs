@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Experimental driver-facing frame types for the Robot Context Protocol (RCP).
 //!
-//! Defines JSON codecs for [`CommandFrame`], [`Outcome`], and [`Observation`],
-//! preserving wire key order via [`IndexMap`].
+//! Defines JSON codecs for [`CommandFrame`], [`Outcome`], [`Observation`], and
+//! [`PoseFrame`], preserving wire key order via [`IndexMap`].
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![deny(missing_docs)]
@@ -34,6 +34,12 @@ pub enum FrameError {
     #[error("non-finite number in `{field}`")]
     NonFinite {
         /// Path of the non-finite field.
+        field: String,
+    },
+    /// An orientation quaternion is outside the allowed unit-norm tolerance.
+    #[error("non-unit quaternion in `{field}`")]
+    NonUnitQuaternion {
+        /// Path of the orientation field.
         field: String,
     },
 }
@@ -378,29 +384,37 @@ fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Er
 fn unique_joints<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
     d: D,
 ) -> Result<IndexMap<String, V>, D::Error> {
-    struct Unique<V>(std::marker::PhantomData<V>);
+    unique_names(d, "joint")
+}
+
+fn unique_names<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+    kind: &'static str,
+) -> Result<IndexMap<String, V>, D::Error> {
+    struct Unique<V>(&'static str, std::marker::PhantomData<V>);
     impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
         type Value = IndexMap<String, V>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of joint names")
+            write!(f, "a map of {} names", self.0)
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut out = IndexMap::new();
-            while let Some((joint, value)) = map.next_entry::<String, V>()? {
-                if out.contains_key(&joint) {
+            while let Some((name, value)) = map.next_entry::<String, V>()? {
+                if out.contains_key(&name) {
                     return Err(serde::de::Error::custom(format!(
-                        "joint `{joint}` appears twice"
+                        "{} `{name}` appears twice",
+                        self.0
                     )));
                 }
-                out.insert(joint, value);
+                out.insert(name, value);
             }
             Ok(out)
         }
     }
-    d.deserialize_map(Unique(std::marker::PhantomData))
+    d.deserialize_map(Unique(kind, std::marker::PhantomData))
 }
 
 fn unique_joints_opt<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
@@ -454,5 +468,130 @@ impl Observation {
     pub fn to_json(&self) -> Result<String, FrameError> {
         self.validate()?;
         Ok(serde_json::to_string(self)?)
+    }
+}
+
+/// Cartesian coordinates in metres.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xyz {
+    /// Coordinate along the x axis.
+    pub x: f64,
+    /// Coordinate along the y axis.
+    pub y: f64,
+    /// Coordinate along the z axis.
+    pub z: f64,
+}
+
+/// Quaternion with named scalar and vector components.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wxyz {
+    /// Scalar component.
+    pub w: f64,
+    /// Vector component along the x axis.
+    pub x: f64,
+    /// Vector component along the y axis.
+    pub y: f64,
+    /// Vector component along the z axis.
+    pub z: f64,
+}
+
+impl Wxyz {
+    fn components(self) -> [f64; 4] {
+        [self.w, self.x, self.y, self.z]
+    }
+}
+
+fn quaternion_norm(q: [f64; 4]) -> f64 {
+    q.into_iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// Position and orientation of a rigid body in the reported frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RigidPose {
+    /// Body origin in the reported frame.
+    pub position: Xyz,
+    /// Body orientation in the reported frame.
+    pub orientation: Wxyz,
+}
+
+impl RigidPose {
+    /// Normalize a finite, nonzero orientation and make its first nonzero
+    /// component in w, x, y, z order positive.
+    pub fn canonical_orientation(&self) -> Wxyz {
+        let q = self.orientation.components();
+        let max = q.into_iter().map(f64::abs).fold(0.0, f64::max);
+        let q = q.map(|v| v / max);
+        let norm = quaternion_norm(q);
+        let q = q.map(|v| v / norm);
+        let sign = if q
+            .into_iter()
+            .find(|&v| v != 0.0)
+            .is_some_and(f64::is_sign_negative)
+        {
+            -1.0
+        } else {
+            1.0
+        };
+        let [w, x, y, z] = q.map(|v| if v == 0.0 { 0.0 } else { sign * v });
+        Wxyz { w, x, y, z }
+    }
+}
+
+fn unique_bodies<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, RigidPose>, D::Error> {
+    unique_names(d, "body")
+}
+
+/// A timestamped observation of body poses in a common coordinate frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoseFrame {
+    /// Monotonic pose observation sequence number.
+    pub seq: u64,
+    /// Source timestamp in nanoseconds.
+    pub observed_at_ns: u64,
+    /// Name of the common coordinate frame.
+    pub frame: String,
+    /// Poses keyed by body name, preserving insertion order.
+    #[serde(deserialize_with = "unique_bodies")]
+    pub bodies: IndexMap<String, RigidPose>,
+}
+
+impl PoseFrame {
+    /// Parse and validate an object-only JSON pose frame.
+    pub fn parse(json: &str) -> Result<Self, FrameError> {
+        refuse_arrays(json)?;
+        let frame: Self = serde_json::from_str(json)?;
+        frame.validate().map(|()| frame)
+    }
+
+    /// Validate and serialize this pose frame to compact deterministic JSON.
+    pub fn to_json(&self) -> Result<String, FrameError> {
+        self.validate()?;
+        Ok(serde_json::to_string(self)?)
+    }
+
+    fn validate(&self) -> Result<(), FrameError> {
+        if self.frame.trim().is_empty() {
+            return Err(FrameError::Json("pose frame name must not be empty".into()));
+        }
+        for (body, pose) in &self.bodies {
+            let Xyz { x, y, z } = pose.position;
+            for (component, value) in ["x", "y", "z"].into_iter().zip([x, y, z]) {
+                check_finite(value, || format!("bodies.{body}.position.{component}"))?;
+            }
+            let q = pose.orientation.components();
+            for (component, value) in ["w", "x", "y", "z"].into_iter().zip(q) {
+                check_finite(value, || format!("bodies.{body}.orientation.{component}"))?;
+            }
+            if (quaternion_norm(q) - 1.0).abs() > 1e-3 {
+                return Err(FrameError::NonUnitQuaternion {
+                    field: format!("bodies.{body}.orientation"),
+                });
+            }
+        }
+        Ok(())
     }
 }

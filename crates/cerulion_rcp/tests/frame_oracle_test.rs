@@ -434,6 +434,9 @@ fn every_frame_error_variant_formats_meaningful_message() {
         FrameError::NonFinite {
             field: "targets.j1.position".into(),
         },
+        FrameError::NonUnitQuaternion {
+            field: "bodies.tool.orientation".into(),
+        },
     ];
     for err in errors {
         let token = match &err {
@@ -442,6 +445,7 @@ fn every_frame_error_variant_formats_meaningful_message() {
             FrameError::EmptyTargets => "at least one joint",
             FrameError::NonPositiveSpeed { .. } => "speed must be positive",
             FrameError::NonFinite { .. } => "non-finite number",
+            FrameError::NonUnitQuaternion { .. } => "non-unit quaternion",
         };
         assert!(err.to_string().contains(token), "got: {err}");
     }
