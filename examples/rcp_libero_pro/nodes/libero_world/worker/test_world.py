@@ -65,10 +65,14 @@ class CellTests(unittest.TestCase):
             self.assertEqual(verify.call_args_list[0].args,
                              (self.bx / "LIBERO", "8f1084e3132a39270c3a13ebe37270a43ece2a01"))
             self.assertTrue(verify.call_args_list[0].kwargs["allow_egg_info"])
+            self.assertEqual(verify.call_args_list[0].kwargs["tree_pin"],
+                             cells.TREE_PINS["libero_commit"])
             self.assertEqual(verify.call_args_list[1].args,
                              (self.bx / "LIBERO-PRO", "eafdb809426b13153aa1e4c42d6601844217dfec"))
             self.assertIn("libero/libero/bddl_files/libero_goal_swap/drawer.bddl",
                           verify.call_args_list[1].kwargs["allowed_extra"])
+            self.assertEqual(verify.call_args_list[1].kwargs["tree_pin"],
+                             cells.TREE_PINS["libero_pro_commit"])
             return result
 
     def test_default_and_explicit_cells_across_all_eight_suites(self):
@@ -181,6 +185,20 @@ class CellTests(unittest.TestCase):
         git("add", "tracked")
         with self.assertRaisesRegex(cells.CellError, "modified tracked"):
             cells._verify_checkout(repo, pin, allowed_extra={"dataset.bddl"})
+        # Git replace refs cannot hide a modified commit behind the pinned HEAD hash.
+        evil_tree = git("write-tree")
+        evil_pin = git("hash-object", "-t", "commit", "-w", "--stdin",
+                       stdin=f"tree {evil_tree}\nauthor {who}\ncommitter {who}\n\nEvil\n")
+        git("update-ref", f"refs/replace/{pin}", evil_pin)
+        with self.assertRaisesRegex(cells.CellError, "git replace refs"):
+            cells._verify_checkout(repo, pin, allowed_extra={"dataset.bddl"})
+        git("update-ref", "-d", f"refs/replace/{pin}")
+        # Mismatched tree pin is refused even when HEAD matches.
+        git("reset", "--quiet", "HEAD", "--", "tracked")
+        git("checkout", "--", "tracked")
+        cells._verify_checkout(repo, pin, allowed_extra={"dataset.bddl"}, allow_egg_info=True, tree_pin=tree)
+        with self.assertRaisesRegex(cells.CellError, "pinned HEAD"):
+            cells._verify_checkout(repo, pin, allowed_extra={"dataset.bddl"}, allow_egg_info=True, tree_pin="0" * 40)
 
     def test_verify_config_refuses_redirected_paths(self):
         class _MiniYaml:
@@ -255,14 +273,50 @@ class ControlTests(unittest.TestCase):
                 world.validate_urdf(path)
             root = ET.Element("robot")
             for name in reversed(world.JOINTS):
-                ET.SubElement(root, "joint", name=name, type="revolute")
+                j = ET.SubElement(root, "joint", name=name, type="prismatic" if "finger" in name else "revolute")
+                if "finger" in name:
+                    ET.SubElement(j, "limit", lower="0.0", upper="0.04")
+                else:
+                    ET.SubElement(j, "limit", lower="-1.0", upper="1.0")
             ET.SubElement(root, "joint", name="fixed", type="fixed")
             ET.ElementTree(root).write(path)
-            world.validate_urdf(path)
+            parsed = world.validate_urdf(path)
+            self.assertEqual(parsed["panda_finger_joint1"], (0.0, 0.04))
+            world.verify_urdf_limits(parsed, [(-2.0, 2.0)] * 7)
+            with self.assertRaisesRegex(cells.CellError, "exceed MuJoCo limits"):
+                world.verify_urdf_limits(parsed, [(-0.5, 0.5)] + [(-2.0, 2.0)] * 6)
             root[0].set("name", "other")
             ET.ElementTree(root).write(path)
             with self.assertRaisesRegex(cells.CellError, "moving joints do not match"):
                 world.validate_urdf(path)
+
+    def test_setpoints_coupled_single_finger_and_conflicting_pair_are_atomic(self):
+        class _FakeNp:
+            float64 = float
+
+            @staticmethod
+            def clip(val, lo, hi):
+                return max(lo, min(hi, val))
+
+        w = object.__new__(world.World)
+        w.np = _FakeNp
+        w.arm_range = [(-2.8973, 2.8973)] * 7
+        w.q_goal = [0.0] * 7
+        w.finger_goal = 0.04
+        # Single-finger target updates the whole coupled gripper (not halfway 0.02).
+        w.setpoints([(7, 0.0)])
+        self.assertAlmostEqual(w.finger_goal, 0.0)
+        w.setpoints([(8, 0.03)])
+        self.assertAlmostEqual(w.finger_goal, 0.03)
+        # Matching two-finger pair succeeds.
+        w.setpoints([(0, 0.5), (7, 0.01), (8, 0.01)])
+        self.assertAlmostEqual(w.q_goal[0], 0.5)
+        self.assertAlmostEqual(w.finger_goal, 0.01)
+        # Conflicting two-finger pair refuses atomically without mutating arm or gripper.
+        with self.assertRaisesRegex(wire.ProtocolError, "conflicting coupled finger"):
+            w.setpoints([(0, 1.0), (7, 0.0), (8, 0.04)])
+        self.assertAlmostEqual(w.q_goal[0], 0.5)
+        self.assertAlmostEqual(w.finger_goal, 0.01)
 
     def test_parse_args_keeps_explicit_depth_flag_over_env_zero(self):
         with patch.dict(os.environ, {"CERULION_LIBERO_DEPTH": "0"}):
@@ -375,8 +429,15 @@ class LiveWorldTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.urdf = Path(tmp.name) / "robot.urdf"
         root = ET.Element("robot", name="panda")
-        for name in world.JOINTS:
-            ET.SubElement(root, "joint", name=name, type="prismatic" if "finger" in name else "revolute")
+        arm_limits = [
+            (-2.8973, 2.8973), (-1.7628, 1.7628), (-2.8973, 2.8973),
+            (-3.0718, -0.0698), (-2.8973, 2.8973), (-0.0175, 3.7525),
+            (-2.8973, 2.8973),
+        ]
+        for i, name in enumerate(world.JOINTS):
+            j = ET.SubElement(root, "joint", name=name, type="prismatic" if "finger" in name else "revolute")
+            lo, hi = (0.0, 0.04) if i >= 7 else arm_limits[i]
+            ET.SubElement(j, "limit", lower=str(lo), upper=str(hi))
         ET.ElementTree(root).write(self.urdf)
 
     def args(self, cell, depth=False):

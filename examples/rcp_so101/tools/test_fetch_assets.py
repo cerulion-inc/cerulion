@@ -96,6 +96,25 @@ class Fetch(unittest.TestCase):
         self.assertEqual(self.run_with({URDF_PATH: ESCAPE_URDF_SHA}), 1)
         self.assertFalse((self.root / "body").exists())
 
+    def test_dot_relative_mesh_path_normalizes_and_installs_pinned_mesh(self):
+        import hashlib
+        (self.upstream / MESH_PATH).parent.mkdir()
+        (self.upstream / MESH_PATH).write_bytes(MESH)
+        for rel in ("./assets/base.stl", "assets/./base.stl"):
+            urdf_bytes = MESH_URDF.replace(b'assets/base.stl', rel.encode("ascii"))
+            urdf_sha = hashlib.sha256(urdf_bytes).hexdigest()
+            (self.upstream / URDF_PATH).write_bytes(urdf_bytes)
+            with self.subTest(rel=rel):
+                self.assertEqual(self.run_with({URDF_PATH: urdf_sha, MESH_PATH: MESH_SHA}), 0)
+                self.assertEqual((self.root / "body/robot.urdf").read_bytes(), urdf_bytes)
+                self.assertEqual((self.root / "body/assets/base.stl").read_bytes(), MESH)
+        for bad in (".", "./.", "/assets/base.stl", "assets//base.stl", r"assets\base.stl"):
+            urdf_bytes = MESH_URDF.replace(b'assets/base.stl', bad.encode("ascii"))
+            urdf_sha = hashlib.sha256(urdf_bytes).hexdigest()
+            (self.upstream / URDF_PATH).write_bytes(urdf_bytes)
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with({URDF_PATH: urdf_sha, MESH_PATH: MESH_SHA}), 1)
+
     def test_a_path_escaping_assets_is_refused(self):
         for dest, path in [("..", "LICENSE"), ("so_arm100", "../../LICENSE"), ("/tmp", "LICENSE")]:
             self.assertEqual(self.run_with({path: LICENSE_SHA}, dest=dest), 1, (dest, path))

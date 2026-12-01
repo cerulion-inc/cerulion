@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use super::*;
-use crate::proto::{ProtoError, Refusal};
+use crate::proto::WorldError;
 // Test-only isolated transport; node code uses the public prelude.
 use cerulion_core::testing::TestTransport;
 
@@ -130,7 +130,7 @@ fn a_scan_preserves_joint_state_paired_with_a_camera_frame() {
     .concat();
     assert_eq!(
         Stream::default().scan(&after_bye),
-        Err(ProtoError::Order("a frame after the bye"))
+        Err(WorldError::Order("a frame after the bye"))
     );
 }
 
@@ -236,7 +236,7 @@ fn after_hello(kind: u8, body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn every_broken_frame_is_refused() {
-    use ProtoError as E;
+    use WorldError as E;
     let t = T_10MS;
     let cases = [
         (vec![0, 0, 0, 0], E::FrameLen(0)),
@@ -321,7 +321,7 @@ fn setpoints_encode_the_pending_joints_in_index_order() {
 
 #[test]
 fn a_target_sets_each_named_joint_and_a_refused_one_changes_nothing() {
-    use Refusal as R;
+    use WorldError as R;
     let joints = ["a".to_owned(), "bc".to_owned(), "d".to_owned()];
     let before = [None, Some(9.0), None];
     let mut pending = before;
@@ -368,6 +368,45 @@ fn a_target_sets_each_named_joint_and_a_refused_one_changes_nothing() {
         };
         assert_eq!(pending, after, "{positions:?}");
     }
+    let panda = [
+        "panda_joint1".to_owned(),
+        "panda_finger_joint1".to_owned(),
+        "panda_finger_joint2".to_owned(),
+    ];
+    let mut pending = [Some(0.1), Some(0.04), None];
+    // Conflicting pair refuses atomically without mutating arm or finger pending state.
+    assert_eq!(
+        proto::apply_target(
+            Some(&panda),
+            &names(&["panda_joint1", "panda_finger_joint1", "panda_finger_joint2"]),
+            &[0.5, 0.0, 0.04],
+            &mut pending,
+        ),
+        Err(R::ConflictingFingers)
+    );
+    assert_eq!(pending, [Some(0.1), Some(0.04), None]);
+    // Updating only finger2 clears the stale pending setpoint on finger1.
+    assert_eq!(
+        proto::apply_target(
+            Some(&panda),
+            &names(&["panda_finger_joint2"]),
+            &[0.0],
+            &mut pending,
+        ),
+        Ok(())
+    );
+    assert_eq!(pending, [Some(0.1), None, Some(0.0)]);
+    // Matching pair updates both cleanly.
+    assert_eq!(
+        proto::apply_target(
+            Some(&panda),
+            &names(&["panda_finger_joint1", "panda_finger_joint2"]),
+            &[0.02, 0.02],
+            &mut pending,
+        ),
+        Ok(())
+    );
+    assert_eq!(pending, [Some(0.1), Some(0.02), Some(0.02)]);
 }
 
 /// A link and the test end of its socket, with the hello sent and read.

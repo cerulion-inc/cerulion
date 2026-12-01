@@ -16,6 +16,10 @@ PINS = {
     "libero_commit": "8f1084e3132a39270c3a13ebe37270a43ece2a01",
     "libero_pro_commit": "eafdb809426b13153aa1e4c42d6601844217dfec",
 }
+TREE_PINS = {
+    "libero_commit": "99f4ada3f1d62e026fc9ff2390eb4ff8a1760e60",
+    "libero_pro_commit": "afa43e29238aab2e4bca08af028602291012494f",
+}
 SUITES = frozenset(f"libero_{family}_{variant}"
                    for family in ("goal", "spatial", "object", "10")
                    for variant in ("swap", "task"))
@@ -100,25 +104,43 @@ def _allowed_extra_entry(rel_str, allowed_extra, allow_egg_info):
     return False
 
 
-def _verify_checkout(repo, pin, allowed_extra=frozenset(), allow_egg_info=False):
+def _verify_checkout(repo, pin, allowed_extra=frozenset(), allow_egg_info=False, tree_pin=None):
     if not repo.is_dir():
         raise CellError(f"missing {repo.name} checkout")
-    # Ignore ambient Git overrides so this check always observes this checkout.
+    git_dir = repo / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        raise CellError(f"{repo.name} checkout must have a local .git directory")
+    if (git_dir / "info" / "grafts").exists():
+        raise CellError(f"{repo.name} checkout contains git grafts")
+    # Ignore ambient Git overrides and disable object replacements so this
+    # check always observes the genuine pinned commit and tree on disk.
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+    env.update({
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })
 
     def git(*args, text=True):
-        return subprocess.run(["git", "--no-optional-locks", "-C", str(repo),
-                               "-c", "core.fsmonitor=false", *args],
-                              env=env, capture_output=True, text=text, check=False)
+        return subprocess.run(
+            ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(repo),
+             "-c", "core.fsmonitor=false", *args],
+            env=env, capture_output=True, text=text, check=False,
+        )
 
-    head = git("rev-parse", "--show-toplevel", "HEAD")
-    if head.returncode or head.stdout.splitlines() != [str(repo.resolve()), pin]:
+    replace_refs = git("for-each-ref", "refs/replace/")
+    if replace_refs.returncode or replace_refs.stdout.strip():
+        raise CellError(f"{repo.name} checkout contains git replace refs")
+    head = git("rev-parse", "--git-dir", "--show-toplevel", "HEAD", "HEAD^{tree}")
+    lines = head.stdout.splitlines()
+    if (head.returncode or len(lines) != 4 or lines[:3] != [".git", str(repo.resolve()), pin]
+            or (tree_pin is not None and lines[3] != tree_pin)):
         raise CellError(f"{repo.name} checkout does not match the pinned HEAD")
     # Index flags such as skip-worktree or assume-unchanged can hide tracked edits from git diff.
     ls = git("ls-files", "-v")
     if ls.returncode or any(line and not line.startswith("H ") for line in ls.stdout.splitlines()):
         raise CellError(f"{repo.name} checkout has non-default git index flags")
-    if git("diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", "HEAD", "--").returncode:
+    if git("diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "HEAD", "--").returncode:
         raise CellError(f"{repo.name} checkout has modified tracked files or cannot be checked")
     status = git("status", "--porcelain=v1", "--ignored", "--untracked-files=all", "-z", text=False)
     if status.returncode:
@@ -188,8 +210,14 @@ def load_cell(catalog, sha256, bx_dir, cell_id=""):
         cell_id, index, suite, task = _select(json.loads(catalog.read_text(encoding="utf-8")), cell_id)
         digests = _digests(sha256)
         pro_allowed = frozenset(f"libero/libero/{rel.as_posix()}" for rel in digests)
-        _verify_checkout(bx_dir / "LIBERO", PINS["libero_commit"], allow_egg_info=True)
-        _verify_checkout(bx_dir / "LIBERO-PRO", PINS["libero_pro_commit"], allowed_extra=pro_allowed)
+        _verify_checkout(
+            bx_dir / "LIBERO", PINS["libero_commit"],
+            allow_egg_info=True, tree_pin=TREE_PINS["libero_commit"],
+        )
+        _verify_checkout(
+            bx_dir / "LIBERO-PRO", PINS["libero_pro_commit"],
+            allowed_extra=pro_allowed, tree_pin=TREE_PINS["libero_pro_commit"],
+        )
         checkout = (bx_dir / "LIBERO-PRO").resolve(strict=True)
         root = checkout.joinpath("libero", "libero").resolve(strict=True)
         if not root.is_relative_to(checkout):
