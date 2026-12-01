@@ -828,12 +828,13 @@ unsafe fn take_response_live(
     })
 }
 
-/// Server availability: true when the transport sees ≥1 subscriber on
-/// the service's request topic (covers in-process and same-host
-/// servers; any subscriber on that topic counts). Cross-machine
-/// discovery is not implemented — local SHM graphs
-/// are single-host by construction and the rcl retry loop tolerates
-/// the latency.
+/// Server availability: true when a request sent now reaches ≥1 server, that
+/// is, ≥1 subscriber on the service's request topic that this client's request
+/// publisher is connected to (covers in-process and same-host servers; any
+/// subscriber on that topic counts). Cross-machine discovery is not
+/// implemented; local SHM graphs are single-host by construction, and a
+/// caller that waits on this and sends once is not sent into the gap before
+/// a new server can receive.
 ///
 /// # Safety
 /// rmw ABI contract.

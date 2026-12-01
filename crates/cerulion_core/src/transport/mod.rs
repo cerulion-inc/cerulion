@@ -4217,8 +4217,8 @@ impl TransportManager {
     /// [`Self::create_ingress_injector`] with the injection publisher built
     /// by [`Self::create_ingress_publisher_with`] for `full_queue`. The
     /// injector also holds the topic's data service, so
-    /// [`IngressInjector::subscriber_count`] reads how many subscribers the
-    /// topic has attached.
+    /// [`IngressInjector::subscriber_count`] answers: it reads how many
+    /// subscribers the injection publisher is connected to.
     ///
     /// # Errors
     ///
@@ -6451,8 +6451,14 @@ impl TransportManager {
     /// processes on this host (iceoryx2's service registry is global).
     /// Returns 0 when the topic's service does not exist yet.
     ///
-    /// Backs `rmw_service_server_is_available` (a service
-    /// server is a subscriber on the request topic).
+    /// The service counts a subscriber the moment it claims its slot, a moment
+    /// before a publisher that already exists can send to it. A sender that
+    /// waits on this count and then sends once can reach nobody; wait on the
+    /// publisher's own count instead
+    /// ([`CerulionPublisher::connected_subscribers`],
+    /// [`ServiceClient::server_count`](service::ServiceClient::server_count),
+    /// [`IngressInjector::subscriber_count`]). This count is the right one for
+    /// "is anything subscribed on this host", which needs no publisher.
     pub fn topic_subscriber_count(&self, topic: &str) -> usize {
         self.topic_port_count(topic, false)
     }

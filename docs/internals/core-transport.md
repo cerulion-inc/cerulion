@@ -221,6 +221,30 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   state IS the late-attach shape). After touching elision or the resweep, run
   `cargo test -p cerulion_core --test notify_elision_resweep_iox2_test --test
   notify_elision_iox2_test -- --test-threads=1`.
+- **Connected count**: a sender that waits for a subscriber count and then sends once
+  must wait on the count its OWN publisher sends by, not on the topic's. The data
+  service counts a subscriber when it claims its slot and raises the change counter a
+  moment later; the publisher's connection update, which every send runs first, acts
+  on the counter. In between the topic-wide count is nonzero and a send reaches nobody
+  (`Ok(0)` recipients, the frame lost). The fork's
+  `Publisher::number_of_connected_subscribers` runs that update and counts the
+  publisher's own connections; `build.rs` turns the fork's
+  `DEP_ICEORYX2_CONNECTED_SUBSCRIBERS` into `cfg(iceoryx2_connected_subscribers)`, and
+  `CerulionPublisher::connected_subscribers` reads it. `ServiceClient::server_available`
+  / `server_count` and `IngressInjector::subscriber_count` read it, and keep the
+  topic-wide count against an iceoryx2 without it. The count is per publisher, and a
+  subscriber with a full queue is still counted. A read runs the update a send runs, so a
+  publisher with history delivers it to a new subscriber during the read; the
+  `SentHistory` wake still follows from `check_subscriber_events`. A connection that
+  cannot be established is not retried by a later read while the subscribers stay as
+  they are. The publishers use iceoryx2's default `Warn` degradation, under which
+  iceoryx2 logs the warning and the count leaves that subscriber out, so a waiting
+  caller polls on and a wait ends at its own deadline; the `Err` arm of
+  `connected_subscribers` (read as no subscriber, after one warning) is reached only by
+  a publisher built with `DegradeAndFail`. `TransportManager::topic_subscriber_count`
+  stays the "is anything subscribed on this host" read. Oracle:
+  `connected_subscribers_iox2_test` (fresh-publisher shape under a lowest-priority
+  subscriber thread, history wake, availability).
 - **Late-joiner history** is iceoryx2-native (`update_connections` / `pump_history` on
   the transport); there is no Cerulion-side heap history buffer. Subscriber
   `buffer_size` must be >= the requested history.
@@ -757,6 +781,7 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 | `failure_regime_latch_test.rs` | shared latch decisions, decade ladder, frame-drop reporting layer |
 | `network_ingress_test.rs` / `network_ingress_e2e_test.rs` | byte-identical re-inject; loop exclusion; cross-session hop |
 | `iceoryx2_version_lockstep_test.rs` | exact-pin + single-version workspace resolution |
+| `connected_subscribers_iox2_test.rs` | a sender that waits on its publisher's connected count and sends once loses no frame (fresh publisher, service-call and topic-pub shapes); history wake after a count read; server availability |
 
 ### Raw node ingress services
 
