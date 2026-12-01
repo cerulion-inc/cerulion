@@ -297,17 +297,28 @@ impl BodyView {
     pub(crate) fn gripper(&self, name: &str) -> (&Gripper, &'static str, Option<f64>) {
         let grip = &self.card.grippers[name];
         let mut limits = grip.joints().iter().map(|f| {
-            self.joints
+            let joint = self
+                .joints
                 .iter()
                 .find(|j| j.name == f.joint)
-                .expect("validated gripper joint")
-                .speed_limit()
+                .expect("validated gripper joint");
+            let (unit, speed) = joint.speed_limit();
+            let scale = joint.mimic.as_ref().map_or(1.0, |m| m.speed_scale());
+            (unit, speed.map(|v| v / scale))
         });
         let (unit, first) = limits.next().expect("nonempty gripper");
         let max = first.and_then(|first| {
             limits.try_fold(first, |min, (_, speed)| speed.map(|speed| min.min(speed)))
         });
         (grip, unit, max)
+    }
+
+    pub(crate) fn mimic_speed_scale(&self, joint_name: &str) -> f64 {
+        self.joints
+            .iter()
+            .find(|j| j.name == joint_name)
+            .and_then(|j| j.mimic.as_ref())
+            .map_or(1.0, |m| m.speed_scale())
     }
 
     pub(crate) fn tip_names(&self) -> impl ExactSizeIterator<Item = &str> {
@@ -414,11 +425,12 @@ impl BodyView {
             match (targets.get(&mimic.joint), targets.get(&joint.name)) {
                 (None, None) => {}
                 (Some(leader), Some(follower))
-                    if (follower.position - mimic.apply(leader.position)).abs() <= 1e-6 => {}
+                    if (follower.position - mimic.apply(leader.position)).abs() <= 1e-6
+                        && (follower.speed - mimic.speed(leader.speed)).abs() <= 1e-6 => {}
                 _ => {
                     return Err((
                         "invalid_args",
-                        "a mimic joint and its leader must be targeted together at matching positions",
+                        "a mimic joint and its leader must be targeted together at matching positions and speeds",
                     ));
                 }
             }
