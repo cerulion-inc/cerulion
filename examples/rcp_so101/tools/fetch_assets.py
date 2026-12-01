@@ -266,9 +266,15 @@ def body_copies(root_fd, urdf, pinned):
     copies = {URDF_TO: urdf}
     for mesh in ET.parse(io.BytesIO(urdf_bytes)).getroot().iter("mesh"):
         raw = mesh.get("filename", "")
-        if "\\" in raw or any(p in ("", ".", "..") for p in raw.split("/")):
+        if not raw or "\\" in raw or raw.startswith("/"):
             raise FetchError(f"{urdf} names a mesh that leaves its folder: {raw!r}")
-        name = PurePosixPath(raw)
+        raw_parts = raw.split("/")
+        if any(p in ("", "..") for p in raw_parts):
+            raise FetchError(f"{urdf} names a mesh that leaves its folder: {raw!r}")
+        parts = tuple(p for p in raw_parts if p != ".")
+        if not parts:
+            raise FetchError(f"{urdf} names a mesh that leaves its folder: {raw!r}")
+        name = PurePosixPath(*parts)
         src = Path(urdf.parent, *name.parts)
         if src not in pinned:
             raise FetchError(f"{urdf} names a mesh that assets.lock does not pin: {name}")
