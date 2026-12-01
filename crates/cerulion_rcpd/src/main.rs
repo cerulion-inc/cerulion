@@ -418,6 +418,7 @@ async fn run(args: Args, rcp: Rcp) -> Result<(), RcpdError> {
             .with_estop_clear(loaded.limits.estop_clear)
             .with_rcp(rcp)
             .with_body(loaded.body)
+            .with_discovery(loaded.discovery)
             .with_camera_feed(
                 cameras
                     .as_ref()

@@ -32,9 +32,11 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::body::{body_error, release, DESCRIBE_ROBOT};
+use crate::discovery::{DiscoverySettings, JointCage, ProbeCage, ProbeUnit};
 use crate::eye::config::EyesConfig;
-use crate::journal::DRIVER_OBSERVATION;
+use crate::journal::{DISCOVERY_POSES, DRIVER_OBSERVATION};
 use crate::tools::arm::{self, STATE};
+use crate::tools::discover::{DISCOVER_BODY, PROBE_JOINT};
 use crate::tools::{locate::LOCATE, look::LOOK};
 use crate::{BodyView, Rcp, RcpdError};
 
@@ -73,6 +75,8 @@ pub struct RcpManifest {
     body: Option<serde_yaml::Value>,
     #[serde(default, deserialize_with = "present_yaml")]
     driver: Option<serde_yaml::Value>,
+    #[serde(default, deserialize_with = "present_yaml")]
+    discovery: Option<serde_yaml::Value>,
 }
 
 fn present_yaml<'de, D: serde::Deserializer<'de>>(
@@ -104,6 +108,109 @@ pub struct DriverConfig {
     /// Registered optical-axis depth topics, keyed by the corresponding colour camera.
     #[serde(default)]
     pub depth: BTreeMap<String, String>,
+}
+
+/// The opt-in RCP 2 discovery settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    /// Allow a driver without a declared Body.
+    pub allow_without_body: bool,
+    /// The optional calibrated body poses source.
+    pub poses: Option<DiscoveryPosesConfig>,
+    /// Omit to allow passive discovery only.
+    pub probe: Option<DiscoveryProbeConfig>,
+}
+
+impl DiscoveryConfig {
+    /// The cage settings used by the discovery ledger.
+    pub fn settings(&self) -> DiscoverySettings {
+        self.probe
+            .as_ref()
+            .map_or_else(DiscoverySettings::default, |p| DiscoverySettings {
+                probe: ProbeCage {
+                    joints: p.joints.clone(),
+                    settle_ms: p.settle_ms,
+                    max_probes: p.max_probes,
+                    min_obs_periods: p.min_obs_periods,
+                },
+                unit_defaults: p
+                    .unit_defaults
+                    .iter()
+                    .map(|(&unit, limits)| {
+                        let ProbeLimits {
+                            max_step,
+                            max_speed,
+                            max_effort_delta,
+                            max_travel,
+                        } = *limits;
+                        (
+                            unit,
+                            JointCage {
+                                unit,
+                                max_step,
+                                max_speed,
+                                max_effort_delta,
+                                max_travel,
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+    }
+
+    /// Whether the probe tool is available.
+    pub fn probing_enabled(&self) -> bool {
+        self.probe.is_some()
+    }
+}
+
+/// The topic and optional reference body for pose evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryPosesConfig {
+    /// The topic carrying `PoseFrame` JSON in `std_msgs/String`.
+    pub topic: String,
+    /// Express poses relative to this named body when present.
+    pub base: Option<String>,
+}
+
+/// Manifest settings for joint probes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryProbeConfig {
+    joints: BTreeMap<String, JointCage>,
+    unit_defaults: BTreeMap<ProbeUnit, ProbeLimits>,
+    settle_ms: u64,
+    max_probes: u32,
+    min_obs_periods: u32,
+}
+
+impl Default for DiscoveryProbeConfig {
+    fn default() -> Self {
+        let ProbeCage {
+            joints,
+            settle_ms,
+            max_probes,
+            min_obs_periods,
+        } = ProbeCage::default();
+        Self {
+            joints,
+            unit_defaults: BTreeMap::new(),
+            settle_ms,
+            max_probes,
+            min_obs_periods,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeLimits {
+    max_step: f64,
+    max_speed: f64,
+    max_effort_delta: f64,
+    max_travel: f64,
 }
 
 /// The topic pair a tool call travels on.
@@ -254,6 +361,8 @@ pub struct LoadedManifest {
     pub body: Option<Arc<BodyView>>,
     /// The configured RCP 2 driver, if present.
     pub driver: Option<DriverConfig>,
+    /// The configured RCP 2 discovery tools, if present.
+    pub discovery: Option<DiscoveryConfig>,
 }
 
 impl LoadedManifest {
@@ -264,6 +373,12 @@ impl LoadedManifest {
             state.push(StateResource {
                 name: DRIVER_OBSERVATION.into(),
                 topic: driver.observation_topic.clone(),
+            });
+        }
+        if let Some(poses) = self.discovery.as_ref().and_then(|d| d.poses.as_ref()) {
+            state.push(StateResource {
+                name: DISCOVERY_POSES.into(),
+                topic: poses.topic.clone(),
             });
         }
         state
@@ -358,6 +473,7 @@ impl RcpManifest {
     /// The parser's message when the text is not a valid manifest.
     pub fn parse(yaml: &str) -> Result<Self, String> {
         let manifest = Self::parse_yaml(yaml)?;
+        manifest.check_discovery_tools()?;
         manifest.check_surface()?;
         Ok(manifest)
     }
@@ -414,12 +530,17 @@ impl RcpManifest {
             path: path.into(),
             reason,
         };
+        manifest.check_discovery_section(rcp).map_err(invalid)?;
         let driver = manifest.resolve_driver(&text, rcp).map_err(invalid)?;
+        let discovery = manifest
+            .resolve_discovery(driver.as_ref())
+            .map_err(invalid)?;
         manifest.check_surface().map_err(invalid)?;
         let base = path.parent().unwrap_or_else(|| Path::new(""));
         let mut body = resolve_body(path, base, manifest.body.take(), rcp)?;
-        // Fail closed: without an arm Body no limit check applies to a driver command.
-        if driver.is_some() && !body.as_ref().is_some_and(BodyView::is_arm) {
+        // A driver without an arm Body can only move through the discovery cage.
+        let body_free = body.is_none() && discovery.as_ref().is_some_and(|d| d.allow_without_body);
+        if driver.is_some() && !body_free && !body.as_ref().is_some_and(BodyView::is_arm) {
             return Err(body_error(path, "`driver` requires an arm Body"));
         }
         if body.is_some()
@@ -471,7 +592,85 @@ impl RcpManifest {
             eyes,
             body: body.map(Arc::new),
             driver,
+            discovery,
         })
+    }
+
+    fn check_discovery_tools(&self) -> Result<(), String> {
+        if self.discovery.is_some() {
+            if let Some(tool) = self
+                .tools
+                .iter()
+                .find(|tool| matches!(tool.name.as_str(), DISCOVER_BODY | PROBE_JOINT))
+            {
+                return Err(format!(
+                    "`{}` is built in and cannot be declared with `discovery`",
+                    tool.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_discovery_section(&self, rcp: Rcp) -> Result<(), String> {
+        if self.discovery.is_some() {
+            if !rcp.is_v2() {
+                return Err("`discovery` requires CERULION_RCP=2".into());
+            }
+            if self.driver.is_none() {
+                return Err("`discovery` requires `driver`".into());
+            }
+        }
+        self.check_discovery_tools()
+    }
+
+    fn resolve_discovery(
+        &mut self,
+        driver: Option<&DriverConfig>,
+    ) -> Result<Option<DiscoveryConfig>, String> {
+        let Some(raw) = self.discovery.take() else {
+            return Ok(None);
+        };
+        let driver = driver.ok_or("`discovery` requires `driver`")?;
+        let config: DiscoveryConfig = serde_yaml::from_value(raw).map_err(|e| e.to_string())?;
+        if let Some(poses) = &config.poses {
+            let eye_topics = self
+                .eyes
+                .jev
+                .iter()
+                .flat_map(|eye| [&eye.frame_topic, &eye.ask_topic, &eye.answer_topic]);
+            if !poses.topic.starts_with('/')
+                || poses.topic.len() == 1
+                || [
+                    &self.journal.calls_topic,
+                    &self.journal.results_topic,
+                    &driver.observation_topic,
+                ]
+                .into_iter()
+                .chain(driver.cameras.values())
+                .chain(driver.depth.values())
+                .chain(self.state.iter().map(|s| &s.topic))
+                .chain(eye_topics)
+                .any(|topic| topic == &poses.topic)
+            {
+                return Err(format!(
+                    "discovery pose topic {:?} must be absolute and used once",
+                    poses.topic
+                ));
+            }
+            if poses
+                .base
+                .as_deref()
+                .is_some_and(|base| base.trim().is_empty())
+            {
+                return Err("discovery pose base must not be blank".into());
+            }
+        }
+        config
+            .settings()
+            .validate()
+            .map_err(|e| format!("discovery.probe: {e}"))?;
+        Ok(Some(config))
     }
 
     fn resolve_driver(&mut self, text: &str, rcp: Rcp) -> Result<Option<DriverConfig>, String> {
@@ -559,7 +758,11 @@ impl RcpManifest {
             path: path.into(),
             reason,
         };
-        manifest.resolve_driver(&text, Rcp::V2).map_err(invalid)?;
+        manifest.check_discovery_section(Rcp::V2).map_err(invalid)?;
+        let driver = manifest.resolve_driver(&text, Rcp::V2).map_err(invalid)?;
+        manifest
+            .resolve_discovery(driver.as_ref())
+            .map_err(invalid)?;
         manifest.check_surface().map_err(invalid)?;
         let (identity, _) = manifest.resolve(path.parent().unwrap_or_else(|| Path::new("")))?;
         Ok(ManifestSettings {

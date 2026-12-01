@@ -17,12 +17,27 @@ mod stop;
 #[cfg(test)]
 mod tests;
 
-const GRASP: &str = "grasp";
-const RELEASE: &str = "release";
+pub(super) const GRASP: &str = "grasp";
+pub(super) const RELEASE: &str = "release";
 pub(crate) const MOVE_TIP: &str = "move_tip";
 pub(crate) const MOVE: &str = "move_joints";
 pub(crate) const HOLD: &str = "hold";
 pub(crate) const STATE: &str = "state";
+
+pub(super) fn end_addressed_grippers(
+    grips: &GripSession,
+    body: &BodyView,
+    targets: &IndexMap<String, JointTarget>,
+    generation: u64,
+    engages: u64,
+) {
+    grips.end_addressed(
+        &grip::addressed_grippers(body, targets),
+        None,
+        generation,
+        engages,
+    );
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,17 +99,17 @@ pub(super) fn catalog(body: &BodyView, driver: bool) -> impl Iterator<Item = Too
 /// A move the daemon still answers for: queued, or dispatched and not yet
 /// answered.
 pub(super) struct InFlight {
-    caller: String,
-    tool: String,
-    digest: String,
-    stage: Stage,
+    pub(super) caller: String,
+    pub(super) tool: String,
+    pub(super) digest: String,
+    pub(super) stage: Stage,
 }
 
 /// Where a tracked move is. Until it is `Answered`, [`ToolHost::end_session`]
 /// may claim it; once `Answered`, its own task owns its stop and terminal
 /// receipt and removes the entry when they are written.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     Queued,
     Dispatched,
     Answered,
@@ -102,9 +117,9 @@ enum Stage {
 
 /// Removes an answered move's entry once its task is done with it, on every
 /// exit.
-struct Answered<'a> {
-    host: &'a ToolHost,
-    id: u64,
+pub(super) struct Answered<'a> {
+    pub(super) host: &'a ToolHost,
+    pub(super) id: u64,
 }
 
 impl Drop for Answered<'_> {
@@ -140,7 +155,7 @@ const MOVE_SLACK_SECS: f64 = 3.0;
 
 /// The outcome deadline of a move from `observation`: the greatest absolute
 /// target distance divided by its requested speed, plus [`MOVE_SLACK_SECS`].
-fn move_deadline(
+pub(super) fn move_deadline(
     targets: &IndexMap<String, JointTarget>,
     observation: &Observation,
 ) -> Result<Duration, (&'static str, &'static str)> {
@@ -793,7 +808,9 @@ impl ToolHost {
         Ok((fields, complete_seq))
     }
 
-    fn moves(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, InFlight>> {
+    pub(super) fn moves(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, InFlight>> {
         self.moves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

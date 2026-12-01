@@ -57,10 +57,11 @@ use serde_json::{json, Value};
 use crate::body::DESCRIBE_ROBOT;
 use crate::camera::CameraFeed;
 use crate::journal::{Cancel, Journal, JournalError, Stops, MAX_CALL_JSON_BYTES};
-use crate::manifest::{EstopClear, SafetyClass, ToolSpec};
+use crate::manifest::{DiscoveryConfig, EstopClear, SafetyClass, ToolSpec};
 use crate::{BodyView, Rcp, RcpdError};
 
 pub(crate) mod arm;
+pub(crate) mod discover;
 pub(crate) mod locate;
 pub(crate) mod look;
 
@@ -354,6 +355,7 @@ pub struct ToolHost {
     /// Which RCP version this host serves.
     rcp: Rcp,
     body: Option<Arc<BodyView>>,
+    discovery: Option<discover::DiscoveryHost>,
     camera_feed: CameraFeed,
     /// Held while the latch and its file change together.
     latch_io: Mutex<()>,
@@ -528,6 +530,7 @@ impl ToolHost {
             estop_clear: EstopClear::Agent,
             rcp: Rcp::V1,
             body: None,
+            discovery: None,
             camera_feed: CameraFeed::default(),
             latch_io: Mutex::new(()),
             stops: Arc::default(),
@@ -567,6 +570,13 @@ impl ToolHost {
     #[must_use]
     pub fn with_body(mut self, body: Option<Arc<BodyView>>) -> Self {
         self.body = body;
+        self
+    }
+
+    /// Enable the configured discovery tools.
+    #[must_use]
+    pub fn with_discovery(mut self, config: Option<DiscoveryConfig>) -> Self {
+        self.discovery = config.map(discover::DiscoveryHost::new);
         self
     }
 
@@ -617,8 +627,8 @@ impl ToolHost {
         self.receipts.clone()
     }
 
-    /// `tools/list`: the manifest's tools, then `estop`, then `estop_clear`
-    /// under `limits.estop_clear: agent`, then `describe_robot` if a Body is served.
+    /// `tools/list`: the manifest's tools, stop tools, and any configured Body,
+    /// arm, or discovery tools.
     pub fn list(&self) -> Vec<Tool> {
         let driver = self.rcp.is_v2() && self.journal.has_driver();
         let mut out: Vec<Tool> = self.tools.iter().map(manifest_tool).collect();
@@ -674,10 +684,19 @@ impl ToolHost {
             out.push(look::tool());
             out.push(locate::tool());
         }
+        if let Some(discovery) = &self.discovery {
+            if self.body().is_none() {
+                out.push(discover::state_tool());
+            }
+            out.push(discover::report_tool());
+            if discovery.probing_enabled() {
+                out.push(discover::probe_tool());
+            }
+        }
         out
     }
 
-    /// `tools/call` from MCP. An arm command, a driver `estop_clear` or a
+    /// `tools/call` from MCP. An arm command, a probe, a driver `estop_clear` or a
     /// driver `estop` runs on its own task. `client_cancelled` (read before
     /// the command is queued and again when the journal takes it) and a
     /// dropped request cancel an arm command or a clear only while it is not
@@ -693,12 +712,17 @@ impl ToolHost {
         let urgent_stop = name == ESTOP_TOOL && driver;
         let driver_clear = name == ESTOP_CLEAR_TOOL && driver;
         let arm_motion = self.arm_body().is_some_and(|b| arm::motion(b, &name));
+        let probe = name == discover::PROBE_JOINT
+            && self
+                .discovery
+                .as_ref()
+                .is_some_and(discover::DiscoveryHost::probing_enabled);
         if let Some(body) = self.arm_body().filter(|_| name == arm::STATE) {
             return self
                 .arm_call(body, grips, &name, args.unwrap_or_default(), None)
                 .await;
         }
-        if !urgent_stop && !driver_clear && !arm_motion {
+        if !urgent_stop && !driver_clear && !arm_motion && !probe {
             return self.call(&name, args).await;
         }
         if urgent_stop {
@@ -716,6 +740,8 @@ impl ToolHost {
                     host.estop_after_engage(&args).await
                 } else if driver_clear {
                     host.estop_clear(&args, Some(cancel)).await
+                } else if probe {
+                    host.probe_joint(args, &grips, Some(cancel)).await
                 } else {
                     host.arm_call(
                         host.arm_body().expect("arm Body"),
@@ -745,6 +771,28 @@ impl ToolHost {
         }
         if name == ESTOP_CLEAR_TOOL {
             return self.estop_clear(&args, None).await;
+        }
+        if let Some(discovery) = &self.discovery {
+            match name {
+                discover::DISCOVER_BODY => return self.discover_body(discovery, args).await,
+                discover::PROBE_JOINT if discovery.probing_enabled() => {
+                    return self.probe_joint(args, &self.grips, None).await;
+                }
+                arm::STATE if self.body().is_none() => return self.discovery_state(args),
+                arm::MOVE | arm::MOVE_TIP | arm::GRASP | arm::RELEASE | arm::HOLD
+                    if self.body().is_none() =>
+                {
+                    let digest = args_digest(&Value::Object(args));
+                    let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                    return refusal(
+                        "body_unconfirmed",
+                        "motion requires a declared arm Body",
+                        receipt.as_ref(),
+                        Value::Null,
+                    );
+                }
+                _ => {}
+            }
         }
         if let Some(body) = self.arm_body().filter(|_| name == locate::LOCATE) {
             return self.locate(body, args).await;
@@ -783,7 +831,10 @@ impl ToolHost {
             let receipt = self.record(verb, &digest, ReceiptOutcome::Denied);
             return refusal(
                 "not_in_manifest",
-                match (self.body().is_some(), self.estop_clear) {
+                match (
+                    self.body().is_some() || self.discovery.is_some(),
+                    self.estop_clear,
+                ) {
                     (true, _) => "no such tool: see tools/list for available tools",
                     (false, EstopClear::Agent) => {
                         "no such tool: only the manifest's tools, estop and estop_clear exist"
