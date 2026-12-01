@@ -505,3 +505,54 @@ fn fingerprint(records: &[(&str, &str, &[u8])]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+impl BodyView {
+    pub(crate) fn discovery_reference(&self) -> crate::discovery::DeclaredReference {
+        use crate::discovery::{DeclaredJointSpec, DeclaredReference, DeclaredScrewSpec};
+
+        let joints = self
+            .joints
+            .iter()
+            .map(|joint| {
+                let limits = joint.json();
+                let name = joint.name.clone();
+                (
+                    name.clone(),
+                    DeclaredJointSpec {
+                        name,
+                        kind: limits["kind"]
+                            .as_str()
+                            .expect("joint kind is a string")
+                            .to_owned(),
+                        lower: limits["position"]["lower"].as_f64(),
+                        upper: limits["position"]["upper"].as_f64(),
+                        speed_max: joint.speed_limit().1,
+                    },
+                )
+            })
+            .collect();
+        let screws = self
+            .geometry
+            .joint_screws()
+            .iter()
+            .map(|(name, screw)| {
+                (
+                    name.clone(),
+                    DeclaredScrewSpec {
+                        name: screw.name.clone(),
+                        kind: screw.kind.to_owned(),
+                        parent_joint: screw.parent_joint.clone(),
+                        axis_root: screw.axis_root,
+                        point_root: screw.point_root,
+                    },
+                )
+            })
+            .collect();
+        DeclaredReference {
+            status: self.plan.confirmation().to_owned(),
+            root_frame: self.geometry.frame.clone().unwrap_or_default(),
+            joints,
+            screws,
+        }
+    }
+}

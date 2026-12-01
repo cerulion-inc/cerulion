@@ -14,7 +14,7 @@ MCP over stdio (stdout MCP, stderr logs) or bearer-token HTTP. User guide: docs/
 - Journal rechecks latch then drops gated requests whose caller left; stop/reads always publish. V2 uses typed frames; `driver` excludes `tools` and manifest mutations refuse before journal. Moves lock after Body check; urgent hold/stop skip lock; stop keeps `estopped`. Dispatch checks age, `Cancel` (except stop; rmcp runs cancelled handlers), `Stops` (clear engages, move hold fence). Moves outlive the request; timeout or stdio/HTTP shutdown stops unanswered moves. V2 clear waits for lagging stop state; opens on durable ack.
 - Driver `state` shows daemon `estopped` and `estop_clear_policy` beside `stop`. Latched daemon/open driver: clear sends and receipts a sync stop first, keeps engage fence, requires acked generation/fresh state and rechecks cancellation before clear.
 - V2 `look`: one store for bytes, metadata and capture scope. Cameras never block start/moves; retry failed subscribe; drain `DRAIN_BATCH` per camera per pass.
-- Follow [the depth, grip, Jev and test rules](../../docs/internals/rcp-daemon.md).
+- See [depth, grip, Jev, discovery, test rules](../../docs/internals/rcp-daemon.md).
 - Tip poses use the URDF root and measured joints along the whole chain; group selects movable joints. Tip plans share joint limits, lane and receipts with joint moves. Gripper actions use that lane; holding needs distinct settled observations after a completed grasp.
 - Tip path: within 5 mm, 5 deg of interpolated approach and 10 deg roll from observed hand. Seed each straight waypoint from its predecessor; other seeds are for diagnostics. Report the admission twist.
 - Time straight segments from fresh joints, budgeting even still axes. Keep one fence until the last command.

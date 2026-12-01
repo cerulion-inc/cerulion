@@ -22,6 +22,7 @@
 //! - [`rcp`]: the `CERULION_RCP` version switch read once at launch.
 //! - [`camera`]: newest-frame camera store and MCP image content builder for
 //!   `sensor_msgs/CompressedImage` topics.
+//! - [`discovery`]: joint and pose evidence, probe cages, and draft Bodies.
 //! - [`server`]: the MCP handler.
 //! - [`http`]: the bearer-token streamable HTTP transport.
 //!
@@ -34,6 +35,7 @@ pub mod audit;
 mod body;
 pub mod caller;
 pub mod camera;
+pub mod discovery;
 pub mod error;
 pub mod eye;
 pub mod graph;

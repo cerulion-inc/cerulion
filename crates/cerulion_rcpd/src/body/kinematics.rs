@@ -2,6 +2,7 @@
 //! Tool points and orientations fixed to a URDF link.
 
 pub(crate) mod inverse;
+pub(crate) mod screws;
 
 use super::{calibration::Mount, urdf::tag, BodyView, RobotCard, Tip};
 use cerulion_rcp::Observation;
@@ -126,6 +127,7 @@ struct Segment {
 pub(super) struct Geometry {
     pub(super) frame: Option<String>,
     chains: BTreeMap<String, Vec<Segment>>,
+    joint_screws: BTreeMap<String, screws::DeclaredScrew>,
 }
 
 fn attr<'a>(node: Node<'a, '_>, child: &str, attr: &str) -> Option<&'a str> {
@@ -211,7 +213,15 @@ impl Geometry {
                 return Err(fail("link must descend from every joint of the group"));
             }
         }
-        Ok(Self { frame, chains })
+        Ok(Self {
+            frame,
+            chains,
+            joint_screws: screws::extract_all_joint_screws(robot),
+        })
+    }
+
+    pub(crate) fn joint_screws(&self) -> &BTreeMap<String, screws::DeclaredScrew> {
+        &self.joint_screws
     }
 }
 

@@ -61,6 +61,7 @@ pub const MAX_CALL_JSON_BYTES: usize = MAX_CALL_BYTES as usize - 1024;
 /// How long the loop sleeps when nothing is queued or pending.
 const IDLE: Duration = Duration::from_millis(1);
 pub(crate) const DRIVER_OBSERVATION: &str = "\0driver.observation";
+pub(crate) const DISCOVERY_POSES: &str = "\0discovery.poses";
 pub(crate) const DRIVER_FRESHNESS: Duration = Duration::from_secs(1);
 // Keep enough recent samples to join a slower camera stream to driver time.
 const DRIVER_HISTORY: usize = 64;
@@ -550,6 +551,26 @@ impl Journal {
         remote: bool,
     ) -> Result<Option<(String, Instant)>, String> {
         self.select_state(name, remote, |_| true)
+    }
+
+    pub(crate) fn driver_history(&self, remote: bool) -> Result<Vec<(String, Instant)>, String> {
+        let _lease = if remote {
+            self.state_lease(DRIVER_OBSERVATION)?
+        } else {
+            None
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(frames) = state.get(DRIVER_OBSERVATION) else {
+            return Ok(Vec::new());
+        };
+        if remote && frames.iter().any(|frame| !frame.remotely_visible) {
+            self.manager.record_remote_access_refusal();
+            return Err("cached state belongs to an excluded or unavailable producer".into());
+        }
+        Ok(frames
+            .iter()
+            .map(|frame| (frame.text.clone(), frame.arrived))
+            .collect())
     }
 
     fn select_state(
