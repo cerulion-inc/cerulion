@@ -60,8 +60,24 @@ struct Tip {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Gripper {
+    Single(Finger),
+    Coupled { joints: Vec<Finger> },
+}
+
+impl Gripper {
+    pub(crate) fn joints(&self) -> &[Finger] {
+        match self {
+            Self::Single(joint) => std::slice::from_ref(joint),
+            Self::Coupled { joints } => joints,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Gripper {
+pub(crate) struct Finger {
     pub(crate) joint: String,
     pub(crate) open: f64,
     pub(crate) closed: f64,
@@ -140,6 +156,18 @@ impl BodyView {
                             format!("{key}.{group} must be a map"),
                         ));
                     }
+                    if key == "grippers" {
+                        if let Some(items) =
+                            entry.get("joints").and_then(serde_yaml::Value::as_sequence)
+                        {
+                            if items.iter().any(|item| !item.is_mapping()) {
+                                return Err(body_error(
+                                    &card_file,
+                                    format!("{key}.{group}.joints entries must be maps"),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -178,24 +206,52 @@ impl BodyView {
         let (mut joints, fixed, geometry) = urdf::parse(&urdf_file, &urdf_bytes, &card)?;
         for (group, g) in &card.grippers {
             let fail = |field| body_error(&card_file, format!("grippers.{group}.{field}"));
-            if !card
+            let names = || g.joints().iter().map(|f| f.joint.as_str());
+            if g.joints().is_empty() || names().collect::<BTreeSet<_>>().len() != g.joints().len() {
+                return Err(fail("joints must be nonempty and unique"));
+            }
+            let group_names = card
                 .groups
                 .get(group)
-                .is_some_and(|names| names.as_slice() == [g.joint.as_str()])
-            {
-                return Err(fail("joint must be the only joint in its group"));
+                .into_iter()
+                .flatten()
+                .map(String::as_str);
+            if names().ne(group_names) {
+                return Err(fail("joint names must match the group in order"));
             }
-            let joint = joints
-                .iter()
-                .find(|j| j.name == g.joint)
-                .ok_or_else(|| fail("joint must be actuated"))?;
-            for (field, value) in [("open", g.open), ("closed", g.closed)] {
-                if !joint.contains_position(value) {
-                    return Err(body_error(
-                        &card_file,
-                        format!("grippers.{group}.{field} must be inside the joint limits"),
-                    ));
+            let mut unit = None;
+            for finger in g.joints() {
+                let joint = joints
+                    .iter()
+                    .find(|j| j.name == finger.joint)
+                    .ok_or_else(|| fail("joint must be actuated"))?;
+                for (field, value) in [("open", finger.open), ("closed", finger.closed)] {
+                    if !joint.contains_position(value) {
+                        return Err(fail(&format!("{field} must be inside the joint limits")));
+                    }
                 }
+                let speed_unit = joint.speed_limit().0;
+                if *unit.get_or_insert(speed_unit) != speed_unit {
+                    return Err(fail("joints must share a speed unit"));
+                }
+            }
+        }
+        for joint in &joints {
+            let Some(mimic) = &joint.mimic else { continue };
+            let coupled = card.grippers.values().any(|g| {
+                let finger = |name: &str| g.joints().iter().find(|f| f.joint == name);
+                finger(&joint.name)
+                    .zip(finger(&mimic.joint))
+                    .is_some_and(|(f, l)| {
+                        (f.open - mimic.apply(l.open)).abs() <= 1e-6
+                            && (f.closed - mimic.apply(l.closed)).abs() <= 1e-6
+                    })
+            });
+            if !coupled {
+                return Err(body_error(&urdf_file, format!(
+                    "joint {:?}: mimic joints need a shared coupled gripper and matching open and closed positions",
+                    joint.name
+                )));
             }
         }
         let differences = reconcile(&card.groups, &mut joints, &fixed);
@@ -240,13 +296,29 @@ impl BodyView {
 
     pub(crate) fn gripper(&self, name: &str) -> (&Gripper, &'static str, Option<f64>) {
         let grip = &self.card.grippers[name];
-        let joint = self
-            .joints
-            .iter()
-            .find(|j| j.name == grip.joint)
-            .expect("validated gripper joint");
-        let (unit, max) = joint.speed_limit();
+        let mut limits = grip.joints().iter().map(|f| {
+            let joint = self
+                .joints
+                .iter()
+                .find(|j| j.name == f.joint)
+                .expect("validated gripper joint");
+            let (unit, speed) = joint.speed_limit();
+            let scale = joint.mimic.as_ref().map_or(1.0, |m| m.speed_scale());
+            (unit, speed.map(|v| v / scale))
+        });
+        let (unit, first) = limits.next().expect("nonempty gripper");
+        let max = first.and_then(|first| {
+            limits.try_fold(first, |min, (_, speed)| speed.map(|speed| min.min(speed)))
+        });
         (grip, unit, max)
+    }
+
+    pub(crate) fn mimic_speed_scale(&self, joint_name: &str) -> f64 {
+        self.joints
+            .iter()
+            .find(|j| j.name == joint_name)
+            .and_then(|j| j.mimic.as_ref())
+            .map_or(1.0, |m| m.speed_scale())
     }
 
     pub(crate) fn tip_names(&self) -> impl ExactSizeIterator<Item = &str> {
@@ -346,6 +418,23 @@ impl BodyView {
                 "a position or speed lies outside the URDF limits",
             ));
         }
+        for joint in &self.joints {
+            let Some(mimic) = &joint.mimic else {
+                continue;
+            };
+            match (targets.get(&mimic.joint), targets.get(&joint.name)) {
+                (None, None) => {}
+                (Some(leader), Some(follower))
+                    if (follower.position - mimic.apply(leader.position)).abs() <= 1e-6
+                        && (follower.speed - mimic.speed(leader.speed)).abs() <= 1e-6 => {}
+                _ => {
+                    return Err((
+                        "invalid_args",
+                        "a mimic joint and its leader must be targeted together at matching positions and speeds",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -372,7 +461,7 @@ impl BodyView {
     }
 
     /// Confirm a hand-written Body fixture to exercise motion admission over MCP.
-    #[cfg(feature = "test-helpers")]
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn confirm_for_test(&mut self) {
         self.plan = release::Plan::Simulation;
@@ -421,7 +510,15 @@ impl BodyView {
         if self.is_arm() {
             doc["frame"] = json!(self.geometry.frame);
             doc["tips"] = self.card.tips.iter().map(|(group,t)| json!({"group":group,"link":t.link,"point":t.point,"approach":t.approach})).collect();
-            doc["grippers"] = self.card.grippers.iter().map(|(group,g)| json!({"group":group,"joint":g.joint,"open":g.open,"closed":g.closed})).collect();
+            doc["grippers"] = self
+                .card
+                .grippers
+                .iter()
+                .map(|(group, g)| match g.joints() {
+                    [j] => json!({"group":group,"joint":j.joint,"open":j.open,"closed":j.closed}),
+                    joints => json!({"group":group,"joints":joints}),
+                })
+                .collect();
         }
         doc
     }
@@ -504,4 +601,4 @@ fn fingerprint(records: &[(&str, &str, &[u8])]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -689,8 +689,15 @@ An arm card may describe `tips` and `grippers`, both maps keyed by group.
 A tip needs a URDF `link`, a finite `point: [x, y, z]` in metres and a
 nonzero finite `approach: [x, y, z]` pointing along the tool, both in that
 link's frame. Every joint in its group must lie on the chain from the unique
-root to the link. A gripper names its group's only `joint` and its `open`
-and `closed` positions in the joint's units, within its URDF limits.
+root to the link. A gripper can use `{joint: gripper, open: 1.0, closed: 0.0}`
+for one joint or a `joints` list of `{joint, open, closed}` entries. List each
+group joint once, in group order. All fingers must share a speed unit, and
+positions must be within URDF limits. Body JSON keeps the flat form for one joint.
+A coupled gripper is the sole exception to the URDF mimic restriction. The
+follower and its direct leader must share the group, with a finite nonzero
+multiplier. At both endpoints the follower must agree with
+`multiplier * leader + offset` within 0.000001. The URDF defaults are
+multiplier 1 and offset 0.
 
 ### URDF and limits
 
@@ -699,8 +706,8 @@ The URDF is UTF-8 XML with a `robot` root, at most 1024 nodes and 128 nested ele
 DTDs and custom XML entities are refused. Standard XML character escapes work.
 Only the robot's direct `joint` children are declarations. Joint names must
 be nonblank and unique. Fixed joints are omitted; revolute, continuous and
-prismatic joints appear in URDF order. Other types and mimic joints are
-unsupported. A joint can have at most one `limit` element.
+prismatic joints appear in URDF order. Other types and mimic joints outside a
+coupled gripper are unsupported. A joint can have at most one `limit` element.
 
 Revolute and prismatic joints need both `lower` and `upper`, in that order
 numerically. Zero is a valid position limit. Continuous joints have an
@@ -811,7 +818,10 @@ Each joint target is an object of exactly two finite numbers, `position` and
 `invalid_args`. The first failed check returns `invalid_args`,
 `unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
 `out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
-are inclusive and speed must be positive and at most the URDF maximum.
+are inclusive and speed must be positive and at most the URDF maximum. A move targeting a mimic joint or its leader must include both at positions
+matching `multiplier * leader + offset` and speeds matching
+`|multiplier| * leader_speed` within 0.000001; otherwise it returns
+`invalid_args` after the limit checks.
 Each refusal is receipted `denied` and publishes no command. A move needs
 every targeted joint in an observation received less than one second ago.
 An `estopped` refusal of `move_joints` or `hold` while the daemon's latch is closed explains that the daemon starts
@@ -951,7 +961,9 @@ opens it to `open`. Specify `gripper` if more than one group is declared.
 Optional `speed` is in the joint's Body speed unit (rad/s for a rotary joint,
 m/s for a sliding joint); it defaults to 10% of that joint's URDF speed
 maximum. Both tools use the same checks, driver command and receipts as
-`move_joints`.
+`move_joints`. Coupled fingers all use the same speed, capped at the lowest
+URDF velocity limit in the group. The default is 10% of that limit, and
+every finger needs a positive limit.
 
 After a completed `grasp`, the daemon reads distinct observations for at
 most one second. It needs 0.1 seconds of observed stillness: joint speed at
@@ -973,9 +985,18 @@ joint has closed by **more than 3%** of its stroke since grasp. At exactly 3% it
 is false. If it is true, set the object down where it is safe and grasp it again.
 This detects jaw movement; an object can also turn without moving the jaws.
 
+Every coupled finger must meet the settling thresholds and have nonzero
+stroke to confirm a hold. Hold uses the mean of the fingers' opening fractions,
+`(position - closed) / (open - closed)`. Slip reports the greatest per-finger
+closing fraction and sets `slipping` true when any finger closes by more than
+3% of its stroke. Scalar positions sum travel from closed in each finger's
+opening direction.
+Grasp, release and `grip` also report `joint_positions`; missing any finger
+leaves the current scalar and map null.
+
 A published `release` ends that grasp. Its answer uses the fresh joint reading after opening.
 `gripper_position` gives the reading; `holding` is false at or within 5% of the
-full stroke from open, or null if opening is incomplete or unconfirmed. The
+full stroke from open on every finger, or null if opening is incomplete or unconfirmed. The
 final `grip` entry uses that reading to report slip from the grasp baseline,
 even if the jaw falls short of open. A reading with `holding: false` is
 reported once and ends tracking.

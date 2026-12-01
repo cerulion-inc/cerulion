@@ -15,11 +15,51 @@ const MAX_DEPTH: usize = 128;
 pub(super) struct Joint {
     pub(super) name: String,
     pub(super) group: Option<String>,
+    pub(super) mimic: Option<Mimic>,
     kind: Kind,
     lower: Option<f64>,
     upper: Option<f64>,
     speed: Option<f64>,
     effort: Option<f64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Mimic {
+    pub(super) joint: String,
+    multiplier: f64,
+    offset: f64,
+}
+
+impl Mimic {
+    fn parse(node: Node<'_, '_>, follower: &str) -> Result<Self, &'static str> {
+        let joint = node
+            .attribute("joint")
+            .filter(|name| !name.trim().is_empty() && *name != follower)
+            .ok_or("mimic joints need a nonempty target other than themselves")?;
+        let number = |name, default| match node.attribute(name) {
+            Some(raw) => raw.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+            None => Some(default),
+        };
+        Ok(Self {
+            joint: joint.to_owned(),
+            multiplier: number("multiplier", 1.0)
+                .filter(|&v| v != 0.0)
+                .ok_or("mimic joints need a finite nonzero multiplier")?,
+            offset: number("offset", 0.0).ok_or("mimic joints need a finite offset")?,
+        })
+    }
+
+    pub(super) fn apply(&self, position: f64) -> f64 {
+        self.multiplier * position + self.offset
+    }
+
+    pub(super) fn speed_scale(&self) -> f64 {
+        self.multiplier.abs()
+    }
+
+    pub(super) fn speed(&self, leader_speed: f64) -> f64 {
+        leader_speed * self.speed_scale()
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -154,8 +194,20 @@ pub(super) fn parse(
         };
         let (lower, upper) = (field("lower")?, field("upper")?);
         let (speed, effort) = (field("velocity")?, field("effort")?);
+        let mut mimics = joint.children().filter(|&node| tag(node, "mimic"));
+        let mimic = mimics
+            .next()
+            .map(|node| Mimic::parse(node, name))
+            .transpose()
+            .map_err(fail)?;
+        if mimics.next().is_some() {
+            return Err(fail("mimic joints may have only one mimic element"));
+        }
         let kind = match joint.attribute("type") {
             Some("fixed") => {
+                if mimic.is_some() {
+                    return Err(fail("mimic joints must be actuated"));
+                }
                 fixed.insert(name.to_owned());
                 continue;
             }
@@ -165,21 +217,31 @@ pub(super) fn parse(
             Some(other) => return Err(fail(&format!("unsupported joint type {other:?}"))),
             None => return Err(fail("missing joint type")),
         };
-        if joint.children().any(|node| tag(node, "mimic")) {
-            return Err(fail("mimic joints are not supported"));
-        }
         if kind != Kind::Continuous && lower.zip(upper).is_some_and(|(lo, hi)| lo > hi) {
             return Err(fail("lower limit exceeds upper limit"));
         }
         joints.push(Joint {
             name: name.to_owned(),
             group: None,
+            mimic,
             kind,
             lower,
             upper,
             speed: speed.filter(|n| *n > 0.0),
             effort: effort.filter(|n| *n > 0.0),
         });
+    }
+    for joint in &joints {
+        if joint.mimic.as_ref().is_some_and(|mimic| {
+            !joints
+                .iter()
+                .any(|leader| leader.name == mimic.joint && leader.mimic.is_none())
+        }) {
+            return Err(super::body_error(path, format!(
+                "joint {:?}: mimic joints need an actuated target that does not mimic another joint",
+                joint.name
+            )));
+        }
     }
     Ok((
         joints,

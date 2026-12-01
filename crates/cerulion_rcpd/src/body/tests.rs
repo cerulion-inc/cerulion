@@ -5,7 +5,7 @@ use super::*;
 const CARD: &str = include_str!("../../tests/fixtures/body-arm-card.yaml");
 const URDF: &str = include_str!("../../tests/fixtures/body-arm.urdf");
 
-fn load(card: &str, urdf: &[u8]) -> Result<BodyView, RcpdError> {
+pub(crate) fn load(card: &str, urdf: &[u8]) -> Result<BodyView, RcpdError> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("card.yaml"), card).unwrap();
     std::fs::write(dir.path().join("robot.urdf"), urdf).unwrap();
@@ -1110,4 +1110,245 @@ fn so101_straight_lift_tracks_each_height_within_one_millimetre() {
         serde_json::to_vec(&(frames, report)).unwrap()
     };
     assert_eq!(run(), run());
+}
+
+pub(crate) const FINGERS: [&str; 2] = ["panda_finger_joint1", "panda_finger_joint2"];
+
+pub(crate) fn panda(mirrored: bool) -> (String, String) {
+    let arm: Vec<_> = (1..=7).map(|i| format!("panda_joint{i}")).collect();
+    let second_open = if mirrored { -0.04 } else { 0.04 };
+    let card = CARD.replace("elbow, shoulder", &arm.join(", "))
+        .replace("[gripper]", &format!("[{}, {}]", FINGERS[1], FINGERS[0]))
+        + &format!("tips: {{arm: {{link: panda_hand, point: [0, 0, 0.0584], approach: [0, 0, 1]}}}}\n\
+            grippers:\n  gripper:\n    joints:\n      - {{joint: {}, open: {second_open}, closed: 0.0}}\n      - {{joint: {}, open: 0.04, closed: 0.0}}\n", FINGERS[1], FINGERS[0]);
+    // Joint origins, axes and hard limits from bullet3's franka_panda/panda.urdf.
+    #[rustfmt::skip]
+    let rows = [
+        ("0 0 0.333", 0, ["-2.9671", "2.9671", "2.175", "87"]),
+        ("0 0 0", -1, ["-1.8326", "1.8326", "2.175", "87"]),
+        ("0 -0.316 0", 1, ["-2.9671", "2.9671", "2.175", "87"]),
+        ("0.0825 0 0", 1, ["-3.1416", "0", "2.175", "87"]),
+        ("-0.0825 0.384 0", -1, ["-2.9671", "2.9671", "2.61", "12"]),
+        ("0 0 0", 1, ["-0.0873", "3.8223", "2.61", "12"]),
+        ("0.088 0 0", 1, ["-2.9671", "2.9671", "2.61", "12"]),
+    ];
+    let mut urdf = String::from("<robot name='panda'><link name='panda_link0'/>");
+    for (i, (xyz, quarter, [lo, hi, speed, effort])) in rows.into_iter().enumerate() {
+        let next = i + 1;
+        let r = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
+        urdf.push_str(&format!("<link name='panda_link{next}'/><joint name='panda_joint{next}' type='revolute'>\
+            <parent link='panda_link{i}'/><child link='panda_link{next}'/><origin xyz='{xyz}' rpy='{r} 0 0'/>\
+            <axis xyz='0 0 1'/><limit lower='{lo}' upper='{hi}' velocity='{speed}' effort='{effort}'/></joint>"));
+    }
+    urdf.push_str("<link name='panda_link8'/><joint name='panda_joint8' type='fixed'>\
+        <parent link='panda_link7'/><child link='panda_link8'/><origin xyz='0 0 0.107'/></joint>\
+        <link name='panda_hand'/><joint name='panda_hand_joint' type='fixed'>\
+        <parent link='panda_link8'/><child link='panda_hand'/><origin rpy='0 0 -0.785398163397'/></joint>");
+    for (i, name) in FINGERS.into_iter().enumerate() {
+        #[rustfmt::skip]
+        let (lo, hi, axis, mimic) = match (i, mirrored) {
+            (0, _) => (0.0, 0.04, 1, ""),
+            (_, false) => (0.0, 0.04, -1, "<mimic joint='panda_finger_joint1'/>"),
+            (_, true) => (-0.04, 0.0, 1, "<mimic joint='panda_finger_joint1' multiplier='-1'/>"),
+        };
+        urdf.push_str(&format!("<link name='finger{i}'/><joint name='{name}' type='prismatic'>\
+            <parent link='panda_hand'/><child link='finger{i}'/><origin xyz='0 0 0.0584'/><axis xyz='0 {axis} 0'/>\
+            <limit lower='{lo}' upper='{hi}' velocity='0.2' effort='20'/>{mimic}</joint>"));
+    }
+    (card, urdf + "</robot>")
+}
+
+#[test]
+fn coupled_gripper_refuses_invalid_membership_fields_setpoints_and_units() {
+    let (card, urdf) = panda(false);
+    let reject = |card: &str, urdf: &str, why: &str| {
+        let err = load(card, urdf.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+    };
+    let empty = card.split_once("    joints:").unwrap().0.to_owned() + "    joints: []\n";
+    reject(&empty, &urdf, "nonempty");
+    #[rustfmt::skip]
+    let cases = [
+        ("    joints:", "    joint: panda_finger_joint1\n    joints:", "untagged enum Gripper"),
+        ("    joints:", "    unexpected: true\n    joints:", "untagged enum Gripper"),
+        ("open: 0.04, closed: 0.0", "open: 0.04, extra: 0, closed: 0.0", "untagged enum Gripper"),
+        ("- {joint: panda_finger_joint2, open: 0.04, closed: 0.0}", "- [panda_finger_joint2, 0.04, 0.0]", "joints entries must be maps"),
+        ("- {joint: panda_finger_joint2", "- {joint: panda_finger_joint1", "nonempty and unique"),
+        ("[panda_finger_joint2, panda_finger_joint1]", "[panda_finger_joint1, panda_finger_joint2]", "match"),
+        ("[panda_finger_joint2, panda_finger_joint1]", "[panda_finger_joint2]", "match"),
+        ("open: 0.04", "open: .inf", "open"),
+        ("closed: 0.0", "closed: -0.001", "closed"),
+    ];
+    for (from, to, why) in cases {
+        reject(&card.replace(from, to), &urdf, why);
+    }
+    let leader = "name='panda_finger_joint1' type='prismatic'";
+    for (kind, reason) in [("fixed", "actuated"), ("revolute", "speed unit")] {
+        let xml = urdf
+            .replace(leader, &format!("name='panda_finger_joint1' type='{kind}'"))
+            .replace("<mimic joint='panda_finger_joint1'/>", "");
+        reject(&card, &xml, reason);
+    }
+    // A one-element joints list serializes in the flat single-joint shape.
+    let single_card = format!("{CARD}grippers:\n  gripper:\n    joints:\n      - {{joint: gripper, open: 0.04, closed: 0.001}}\n");
+    let single_body = load(&single_card, URDF.as_bytes()).unwrap();
+    assert_eq!(
+        single_body.body_json()["grippers"],
+        json!([{"group": "gripper", "joint": "gripper", "open": 0.04, "closed": 0.001}])
+    );
+}
+
+#[test]
+fn mimic_requires_a_direct_actuated_leader_and_matching_endpoints() {
+    let (card, urdf) = panda(false);
+    let valid = "<mimic joint='panda_finger_joint1'/>";
+    #[rustfmt::skip]
+    let cases = [
+        "<mimic/>", "<mimic joint=' '/>", "<mimic joint='panda_finger_joint2'/>",
+        "<mimic joint='missing'/>", "<mimic joint='panda_joint8'/>",
+        "<mimic joint='panda_joint1'/>", "<mimic joint='panda_finger_joint1' multiplier='inf'/>",
+        "<mimic joint='panda_finger_joint1' multiplier='0'/>",
+        "<mimic joint='panda_finger_joint1' multiplier='abc'/>",
+        "<mimic joint='panda_finger_joint1' offset='NaN'/>",
+        "<mimic joint='panda_finger_joint1' offset=''/>",
+        "<mimic joint='panda_finger_joint1' multiplier='0.5'/>",
+        "<mimic joint='panda_finger_joint1' offset='0.001'/>",
+    ];
+    let leader = "<child link='finger0'/>";
+    let chain = urdf.replace(leader, &format!("{leader}<mimic joint='panda_joint1'/>"));
+    let cycle = urdf.replace(
+        leader,
+        &format!("{leader}<mimic joint='panda_finger_joint2'/>"),
+    );
+    let fixed_mimic = urdf.replace(
+        "<child link='panda_link8'/>",
+        "<child link='panda_link8'/><mimic joint='panda_joint7'/>",
+    );
+    let duplicate = urdf.replace(valid, &valid.repeat(2));
+    let invalid = cases.into_iter().map(|tag| urdf.replace(valid, tag));
+    for xml in invalid.chain([chain, cycle, fixed_mimic, duplicate]) {
+        let err = load(&card, xml.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains("mimic joints"), "{err}");
+    }
+    let (card, urdf) = panda(true);
+    let card = card
+        .replace("open: -0.04", "open: -0.039")
+        .replace("open: 0.04, closed: 0.0", "open: 0.04, closed: 0.001");
+    let xml = urdf.replace("multiplier='-1'", "multiplier='-1' offset='0.001'");
+    assert!(load(&card, xml.as_bytes()).is_ok());
+}
+
+#[test]
+fn judge_enforces_mimic_coupling_on_individual_joint_targets() {
+    let make =
+        |rows: &[(&str, f64, f64)]| -> cerulion_rcp::IndexMap<String, cerulion_rcp::JointTarget> {
+            rows.iter()
+                .map(|&(name, position, speed)| {
+                    (
+                        name.to_owned(),
+                        cerulion_rcp::JointTarget { position, speed },
+                    )
+                })
+                .collect()
+        };
+    for mirrored in [false, true] {
+        let (card, urdf) = panda(mirrored);
+        let mut body = load(&card, urdf.as_bytes()).unwrap();
+        body.confirm_for_test();
+        let sign = if mirrored { -1.0 } else { 1.0 };
+        // Arm-only moves do not mention either coupled joint.
+        assert!(body.judge(&make(&[("panda_joint1", 0.1, 0.5)])).is_ok());
+        // Consistent leader + follower targets pass.
+        assert!(body
+            .judge(&make(&[
+                (FINGERS[0], 0.02, 0.1),
+                (FINGERS[1], sign * 0.02, 0.1),
+            ]))
+            .is_ok());
+        // Leader-only, follower-only, mismatched positions, and mismatched speeds are refused.
+        for bad in [
+            make(&[(FINGERS[0], 0.02, 0.1)]),
+            make(&[(FINGERS[1], sign * 0.02, 0.1)]),
+            make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], sign * 0.01, 0.1)]),
+            make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], 0.0, 0.1)]),
+            make(&[(FINGERS[0], 0.02, 0.01), (FINGERS[1], sign * 0.02, 0.02)]),
+            make(&[(FINGERS[0], 0.02, 0.02), (FINGERS[1], sign * 0.02, 0.01)]),
+        ] {
+            assert_eq!(body.judge(&bad).unwrap_err().0, "invalid_args", "{bad:?}");
+        }
+        // Out-of-limits still takes priority over mimic coupling.
+        assert_eq!(
+            body.judge(&make(&[(FINGERS[0], 0.05, 0.1)])).unwrap_err().0,
+            "out_of_limits"
+        );
+    }
+    // Nonzero offset with negative multiplier: follower = -leader + 0.001.
+    let (card, urdf) = panda(true);
+    let card = card
+        .replace("open: -0.04", "open: -0.039")
+        .replace("open: 0.04, closed: 0.0", "open: 0.04, closed: 0.001");
+    let xml = urdf.replace("multiplier='-1'", "multiplier='-1' offset='0.001'");
+    let mut body = load(&card, xml.as_bytes()).unwrap();
+    body.confirm_for_test();
+    assert!(body
+        .judge(&make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], -0.019, 0.1)]))
+        .is_ok());
+    assert_eq!(
+        body.judge(&make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], -0.02, 0.1)]))
+            .unwrap_err()
+            .0,
+        "invalid_args"
+    );
+}
+
+#[test]
+fn panda_fk_and_straight_tip_plan_match_a_quarter_turn_pose() {
+    use std::f64::consts::FRAC_PI_2;
+    let (card, urdf) = panda(false);
+    let mut body = load(&card, urdf.as_bytes()).unwrap();
+    body.confirm_for_test();
+    let names: [String; 7] = std::array::from_fn(|i| format!("panda_joint{}", i + 1));
+    let names = names.each_ref().map(String::as_str);
+    let start = obs(&names, &[0., 0., 0., -FRAC_PI_2, 0., FRAC_PI_2, 0.]);
+    let xyz =
+        |pose: &Value, field| ["x", "y", "z"].map(|k| pose["arm"][field][k].as_f64().unwrap());
+    let measured = body.observed_tips(&start).unwrap();
+    // The quarter turns put joint 7 at [0.0825 + 0.384 + 0.088, 0,
+    // 0.333 + 0.316 + 0.0825]; the flange and hand extend along -Z.
+    let [x, y, z] = xyz(&measured, "position");
+    assert!((x - 0.5545).hypot(y).hypot(z - 0.5661) < 1e-10);
+    let [x, y, z] = xyz(&measured, "approach");
+    assert!(x.hypot(y).hypot(z + 1.0) < 1e-10);
+    let goal = |x| {
+        serde_json::from_value(json!({"position":{"x":x,"y":0,"z":0.5941},"speed":0.05})).unwrap()
+    };
+    let target = goal(0.5545);
+    let plan = || {
+        body.straight_tip("arm", &target, &start, || false)
+            .ok()
+            .unwrap()
+    };
+    let (path, report) = plan();
+    let (again, same_report) = plan();
+    assert!(path.len() >= 7);
+    assert_eq!(report, same_report);
+    assert_eq!(path.len(), again.len());
+    let mut reading = start.clone();
+    for (i, (step, repeated)) in path.iter().zip(&again).enumerate() {
+        let targets = step.targets_from(&reading).ok().unwrap();
+        let other = repeated.targets_from(&reading).ok().unwrap();
+        let bytes = |t| serde_json::to_vec(t).unwrap();
+        assert_eq!(bytes(&targets), bytes(&other));
+        reading = obs(&names, &names.map(|n| targets[n].position));
+        let pose = body.observed_tips(&reading).unwrap();
+        let [x, y, z] = xyz(&pose, "position");
+        let goal_z = 0.5661 + 0.028 * (i + 1) as f64 / path.len() as f64;
+        assert!((x - 0.5545).hypot(y).hypot(z - goal_z) < 0.005);
+        assert!(xyz(&pose, "approach")[2] <= -5_f64.to_radians().cos());
+    }
+    let outside = body.straight_tip("arm", &goal(2.0), &start, || false);
+    assert!(matches!(
+        outside,
+        Err(kinematics::inverse::PlanError::Unreachable(_))
+    ));
 }

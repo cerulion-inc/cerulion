@@ -58,10 +58,10 @@ pub(super) fn catalog(body: &BodyView) -> Vec<(&'static str, String, Value, Safe
         }
         let schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":{"gripper":names,"speed":speed}});
         for (name,action) in [
-            (GRASP,"Close to the declared closed position. On completion, holding=true means the settled joint stopped more than 5% of its stroke short of closed; it suggests contact, not the identity of an object. holding=false means no such obstruction; null means unconfirmed. gripper_position is the measured joint position."),
-            (RELEASE,"Open to the declared open position to let go. Before moving straight up, check that neither open jaw is under a rim or overhang."),
+            (GRASP,"Close to the declared closed positions. On completion, holding=true means the mean opening exceeds 5% of the stroke and suggests contact. holding=false means no such obstruction; null means unconfirmed."),
+            (RELEASE,"Open to the declared open positions. Before moving straight up, check that neither open jaw is under a rim or overhang."),
         ] {
-            tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed is in the joint's units ({units}); the default is 10% of its URDF speed maximum."),schema.clone(),SafetyClass::Reversible));
+            tools.push((name,format!("{action} Select the gripper group if more than one is declared. Optional speed ({units}) defaults to 10% of the lowest URDF speed maximum. Coupled grippers report total opening travel and joint_positions."),schema.clone(),SafetyClass::Reversible));
         }
     }
     tools
@@ -103,6 +103,34 @@ fn admit(
     body.judge(&targets)
         .map_err(|(code, message)| call.deny(code, message))?;
     Ok(targets)
+}
+
+pub(super) fn gripper_targets(
+    body: &BodyView,
+    name: &str,
+    close: bool,
+    speed: Option<f64>,
+) -> Result<IndexMap<String, JointTarget>, (&'static str, &'static str)> {
+    let (g, _, max) = body.gripper(name);
+    let max = max.ok_or((
+        "limits_missing",
+        "Supply a positive URDF velocity limit for this gripper.",
+    ))?;
+    let speed = speed.unwrap_or(max * gripper::DEFAULT_SPEED_FRACTION);
+    Ok(g.joints()
+        .iter()
+        .map(|finger| {
+            let position = if close { finger.closed } else { finger.open };
+            let target_speed = speed * body.mimic_speed_scale(&finger.joint);
+            (
+                finger.joint.clone(),
+                JointTarget {
+                    position,
+                    speed: target_speed,
+                },
+            )
+        })
+        .collect())
 }
 
 pub(super) enum Steps {
@@ -194,19 +222,9 @@ impl Request {
                 )
             })?;
             body.motion_ready().map_err(|(c, m)| call.deny(c, m))?;
-            let (g, _, max) = body.gripper(name);
-            let max = max.ok_or_else(|| {
-                call.deny(
-                    "limits_missing",
-                    "Supply a positive URDF velocity limit for this gripper.",
-                )
-            })?;
-            let close = call.name == GRASP;
-            let target = JointTarget {
-                position: if close { g.closed } else { g.open },
-                speed: args.speed.unwrap_or(max * gripper::DEFAULT_SPEED_FRACTION),
-            };
-            let targets = admit(body, call, IndexMap::from_iter([(g.joint.clone(), target)]))?;
+            let targets = gripper_targets(body, name, call.name == GRASP, args.speed)
+                .map_err(|(c, m)| call.deny(c, m))?;
+            let targets = admit(body, call, targets)?;
             return Ok(Self::Joints(PlannedMove {
                 steps: Steps::Joints(targets),
                 extra: JsonObject::from_iter([("gripper".into(), json!(name))]),
