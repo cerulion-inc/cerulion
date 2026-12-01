@@ -24,9 +24,13 @@ from urllib.parse import quote
 
 WORKSPACE = Path(__file__).resolve().parent.parent
 URDF_TO = Path("body/robot.urdf")
-PACKAGE_URI = "package://moveit_resources_panda_description/"
+PACKAGE_URI = "package://example-robot-data/robots/panda_description/"
 DATA_ROOT = Path("libero/libero")
 BENCH_REPOS = (("LIBERO", "libero"), ("LIBERO-PRO", "libero_pro"))
+BENCH_TREES = {
+    "libero": "99f4ada3f1d62e026fc9ff2390eb4ff8a1760e60",
+    "libero_pro": "afa43e29238aab2e4bca08af028602291012494f",
+}
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 EGG_INFO_FILES = frozenset({
     "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "eager_resources.txt",
@@ -71,6 +75,19 @@ def relative(value):
         raise FetchError(f"expected a relative path without parent traversal: {value!r}")
     parts = value.split("/")
     if not parts or any(part in ("", ".", "..") or Path(part).name != part for part in parts):
+        raise FetchError(f"expected a relative path without parent traversal: {value!r}")
+    return Path(*parts)
+
+
+def mesh_relative(value):
+    """Normalize harmless `.` components in URDF mesh paths while refusing escapes."""
+    if not isinstance(value, str) or not value or "\\" in value or value.startswith("/"):
+        raise FetchError(f"expected a relative path without parent traversal: {value!r}")
+    raw_parts = value.split("/")
+    if any(part in ("", "..") for part in raw_parts):
+        raise FetchError(f"expected a relative path without parent traversal: {value!r}")
+    parts = tuple(part for part in raw_parts if part != ".")
+    if not parts or any(Path(part).name != part for part in parts):
         raise FetchError(f"expected a relative path without parent traversal: {value!r}")
     return Path(*parts)
 
@@ -269,7 +286,7 @@ def body_copies(root_fd, urdf, pinned):
         filename = mesh.get("filename", "")
         if not filename.startswith(PACKAGE_URI):
             raise FetchError(f"{urdf} names a mesh outside the Panda package: {filename!r}")
-        path = relative(filename[len(PACKAGE_URI):])
+        path = mesh_relative(filename[len(PACKAGE_URI):])
         if path.parts[0] != "meshes" or len(path.parts) < 2:
             raise FetchError(f"{urdf} names a mesh outside the meshes directory: {filename!r}")
         src = urdf.parent.parent / path
@@ -354,26 +371,41 @@ def benchmark_manifest(root):
 
 def git(tree, *args, check=True, **kwargs):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })
     return subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(tree), "-c", "core.fsmonitor=false", *args],
+        ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(tree),
+         "-c", "core.fsmonitor=false", *args],
         check=check, env=env, **kwargs,
     )
 
 
-def verify_checkout(tree, commit, allowed_extra=frozenset(), allow_egg_info=False):
-    """Verify HEAD, tracked files without index-flag bypasses, and no unexpected extras."""
-    if not (tree / ".git").exists() or not (tree / DATA_ROOT).is_dir():
+def verify_checkout(tree, commit, allowed_extra=frozenset(), allow_egg_info=False, tree_pin=None):
+    """Verify HEAD, tree, tracked files without replace/index bypasses, and no unexpected extras."""
+    git_dir = tree / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir() or not (tree / DATA_ROOT).is_dir():
         raise FetchError(f"{tree.name} is not a benchmark checkout")
-    top = git(tree, "rev-parse", "--show-toplevel", "HEAD", capture_output=True, text=True)
-    if top.stdout.splitlines() != [str(tree.resolve()), commit]:
+    if (git_dir / "info" / "grafts").exists():
+        raise FetchError(f"{tree.name} contains git grafts")
+    replace_refs = git(tree, "for-each-ref", "refs/replace/", capture_output=True, text=True)
+    if replace_refs.stdout.strip():
+        raise FetchError(f"{tree.name} contains git replace refs")
+    top = git(tree, "rev-parse", "--git-dir", "--show-toplevel", "HEAD", "HEAD^{tree}",
+              capture_output=True, text=True)
+    lines = top.stdout.splitlines()
+    if (len(lines) != 4 or lines[:3] != [".git", str(tree.resolve()), commit]
+            or (tree_pin is not None and lines[3] != tree_pin)):
         raise FetchError(f"{tree.name} does not match pinned commit {commit}")
     # Reject skip-worktree / assume-unchanged index flags that hide tracked edits from git diff.
     ls = git(tree, "ls-files", "-v", capture_output=True, text=True)
     for line in ls.stdout.splitlines():
         if line and not line.startswith("H "):
             raise FetchError(f"{tree.name} has non-default git index flags: {line}")
-    if git(tree, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", "HEAD", "--",
-           check=False).returncode != 0:
+    if git(tree, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+           "HEAD", "--", check=False).returncode != 0:
         raise FetchError(f"{tree.name} has changes to its tracked files")
     status = git(tree, "status", "--porcelain=v1", "--ignored", "--untracked-files=all", "-z",
                  capture_output=True)
@@ -422,10 +454,10 @@ def copy_verified_data(src_tree, dst_tree, pins):
             atomic_write_bytes_at(dst_fd, target, data)
 
 
-def populate_checkout(tree, repo, commit, source, data, data_url, *, allow_egg_info=False):
+def populate_checkout(tree, repo, commit, source, data, data_url, *, allow_egg_info=False, tree_pin=None):
     allowed = frozenset(data)
     if tree.exists():
-        verify_checkout(tree, commit, allowed_extra=allowed, allow_egg_info=allow_egg_info)
+        verify_checkout(tree, commit, allowed_extra=allowed, allow_egg_info=allow_egg_info, tree_pin=tree_pin)
         if data:
             verify_data(tree, data)
         return
@@ -443,7 +475,7 @@ def populate_checkout(tree, repo, commit, source, data, data_url, *, allow_egg_i
             materialize_commit(stage, source.resolve().as_uri(), commit, local=True)
             if data:
                 copy_verified_data(source, stage, data)
-        verify_checkout(stage, commit, allowed_extra=allowed, allow_egg_info=allow_egg_info)
+        verify_checkout(stage, commit, allowed_extra=allowed, allow_egg_info=allow_egg_info, tree_pin=tree_pin)
         if data:
             verify_data(stage, data)
         stage.rename(tree)
@@ -492,6 +524,7 @@ def fetch_benchmark(root, bench_from):
             None if bench_from is None else bench_from / name,
             data if name == "LIBERO-PRO" else {}, url,
             allow_egg_info=(name == "LIBERO"),
+            tree_pin=BENCH_TREES[key],
         )
     write_configs(bx)
     print(f"Benchmark verified: both commits and {len(data)} data files")

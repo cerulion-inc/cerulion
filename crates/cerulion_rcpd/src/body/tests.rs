@@ -1207,6 +1207,7 @@ fn mimic_requires_a_direct_actuated_leader_and_matching_endpoints() {
         "<mimic/>", "<mimic joint=' '/>", "<mimic joint='panda_finger_joint2'/>",
         "<mimic joint='missing'/>", "<mimic joint='panda_joint8'/>",
         "<mimic joint='panda_joint1'/>", "<mimic joint='panda_finger_joint1' multiplier='inf'/>",
+        "<mimic joint='panda_finger_joint1' multiplier='0'/>",
         "<mimic joint='panda_finger_joint1' multiplier='abc'/>",
         "<mimic joint='panda_finger_joint1' offset='NaN'/>",
         "<mimic joint='panda_finger_joint1' offset=''/>",
@@ -1264,12 +1265,14 @@ fn judge_enforces_mimic_coupling_on_individual_joint_targets() {
                 (FINGERS[1], sign * 0.02, 0.1),
             ]))
             .is_ok());
-        // Leader-only, follower-only, and contradictory pairs are refused.
+        // Leader-only, follower-only, mismatched positions, and mismatched speeds are refused.
         for bad in [
             make(&[(FINGERS[0], 0.02, 0.1)]),
             make(&[(FINGERS[1], sign * 0.02, 0.1)]),
             make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], sign * 0.01, 0.1)]),
             make(&[(FINGERS[0], 0.02, 0.1), (FINGERS[1], 0.0, 0.1)]),
+            make(&[(FINGERS[0], 0.02, 0.01), (FINGERS[1], sign * 0.02, 0.02)]),
+            make(&[(FINGERS[0], 0.02, 0.02), (FINGERS[1], sign * 0.02, 0.01)]),
         ] {
             assert_eq!(body.judge(&bad).unwrap_err().0, "invalid_args", "{bad:?}");
         }

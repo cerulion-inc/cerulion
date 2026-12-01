@@ -42,13 +42,23 @@ impl Mimic {
         };
         Ok(Self {
             joint: joint.to_owned(),
-            multiplier: number("multiplier", 1.0).ok_or("mimic joints need a finite multiplier")?,
+            multiplier: number("multiplier", 1.0)
+                .filter(|&v| v != 0.0)
+                .ok_or("mimic joints need a finite nonzero multiplier")?,
             offset: number("offset", 0.0).ok_or("mimic joints need a finite offset")?,
         })
     }
 
     pub(super) fn apply(&self, position: f64) -> f64 {
         self.multiplier * position + self.offset
+    }
+
+    pub(super) fn speed_scale(&self) -> f64 {
+        self.multiplier.abs()
+    }
+
+    pub(super) fn speed(&self, leader_speed: f64) -> f64 {
+        leader_speed * self.speed_scale()
     }
 }
 

@@ -1,5 +1,6 @@
 """Test the asset fetcher with local file URLs and fixed SHA-256 oracles."""
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -11,16 +12,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_assets  # noqa: E402
 
-URDF = "panda_description/urdf/panda.urdf"
-MESH = "panda_description/meshes/collision/base.stl"
+URDF = "robots/panda_description/urdf/panda.urdf"
+MESH = "robots/panda_description/meshes/collision/base.stl"
 URDF_BYTES = (b'<robot><link name="base"><collision><geometry><mesh '
-              b'filename="package://moveit_resources_panda_description/meshes/collision/base.stl"/>'
+              b'filename="package://example-robot-data/robots/panda_description/meshes/collision/base.stl"/>'
               b'</geometry></collision></link></robot>\n')
-URDF_SHA = "2511774ff802e6bffc2808f295741f7560655f58c2ba1f7452cd0a6b3e409f5a"
+URDF_SHA = hashlib.sha256(URDF_BYTES).hexdigest()
 MESH_BYTES = b"solid base\n"
 MESH_SHA = "612cc6097919c3cc9a0662934254bd0db5ca7e9347b36a727edc225ef06e9d7f"
 ESCAPE_BYTES = URDF_BYTES.replace(b"meshes/collision/", b"meshes/../../")
-ESCAPE_SHA = "e823f37b186c99268adcedcad07ca06d2a0bc150e93dd64718514feb8af47253"
+ESCAPE_SHA = hashlib.sha256(ESCAPE_BYTES).hexdigest()
 
 
 class FetchRobot(unittest.TestCase):
@@ -35,7 +36,7 @@ class FetchRobot(unittest.TestCase):
             target.parent.mkdir(parents=True)
             target.write_bytes(data)
 
-    def run_with(self, files, dest="moveit_resources", urdf="moveit_resources/" + URDF):
+    def run_with(self, files, dest="example_robot_data", urdf="example_robot_data/" + URDF):
         lock = {"urdf": urdf, "sources": [
             {"url": self.upstream.as_uri() + "/{path}", "dest": dest, "files": files},
         ]}
@@ -51,14 +52,21 @@ class FetchRobot(unittest.TestCase):
         for upstream, body, expected in (
             (URDF, "robot.urdf", URDF_BYTES), (MESH, "meshes/collision/base.stl", MESH_BYTES),
         ):
-            cached = self.root / "assets/moveit_resources" / upstream
+            cached = self.root / "assets/example_robot_data" / upstream
             self.assertEqual(cached.read_bytes(), expected)
             self.assertEqual((self.root / "body" / body).read_bytes(), expected)
             (self.upstream / upstream).unlink()
         self.assertEqual(self.run_with(pins), (0, ""))
 
+    def test_dot_relative_package_mesh_uri_normalizes_and_installs(self):
+        dot_urdf = URDF_BYTES.replace(b"meshes/collision/", b"./meshes/./collision/")
+        dot_sha = hashlib.sha256(dot_urdf).hexdigest()
+        (self.upstream / URDF).write_bytes(dot_urdf)
+        self.assertEqual(self.run_with({URDF: dot_sha, MESH: MESH_SHA}), (0, ""))
+        self.assertEqual((self.root / "body/meshes/collision/base.stl").read_bytes(), MESH_BYTES)
+
     def test_bad_download_deletes_stale_asset_and_leaves_no_partial_file(self):
-        stale = self.root / "assets/moveit_resources" / MESH
+        stale = self.root / "assets/example_robot_data" / MESH
         stale.parent.mkdir(parents=True)
         stale.write_bytes(b"old mesh\n")
         status, error = self.run_with({URDF: URDF_SHA, MESH: URDF_SHA})
@@ -68,7 +76,7 @@ class FetchRobot(unittest.TestCase):
         self.assertFalse((self.root / "body").exists())
 
     def test_unpinned_package_mesh_is_refused_even_when_cached(self):
-        stray = self.root / "assets/moveit_resources" / MESH
+        stray = self.root / "assets/example_robot_data" / MESH
         stray.parent.mkdir(parents=True)
         stray.write_bytes(MESH_BYTES)
         status, error = self.run_with({URDF: URDF_SHA})
@@ -87,7 +95,7 @@ class FetchRobot(unittest.TestCase):
         for files, kwargs in (
             ({URDF: URDF_SHA}, {"urdf": "../" + URDF}),
             ({URDF: URDF_SHA}, {"urdf": "/" + URDF}),
-            ({URDF: URDF_SHA}, {"dest": "../moveit_resources"}),
+            ({URDF: URDF_SHA}, {"dest": "../example_robot_data"}),
             ({URDF: URDF_SHA, "../" + MESH: MESH_SHA}, {}),
             ({URDF: URDF_SHA, "/" + MESH: MESH_SHA}, {}),
         ):
@@ -109,13 +117,13 @@ class FetchRobot(unittest.TestCase):
         status, error = self.run_with({URDF: URDF_SHA, MESH: MESH_SHA})
         self.assertEqual(status, 1)
         self.assertIn("refusing symbolic link", error)
-        self.assertFalse((self.upstream / "moveit_resources").exists())
+        self.assertFalse((self.upstream / "example_robot_data").exists())
         self.assertFalse((self.root / "body").exists())
 
     def test_final_component_symlink_in_assets_or_body_is_refused(self):
         outside = self.upstream / "outside.bin"
         outside.write_bytes(b"untouched\n")
-        target = self.root / "assets/moveit_resources" / MESH
+        target = self.root / "assets/example_robot_data" / MESH
         target.parent.mkdir(parents=True)
         target.symlink_to(outside)
         status, error = self.run_with({URDF: URDF_SHA, MESH: MESH_SHA})
@@ -133,8 +141,8 @@ class FetchRobot(unittest.TestCase):
 
     def test_duplicate_json_keys_and_malformed_lock_fields_are_refused(self):
         raw = (
-            '{"urdf":"moveit_resources/' + URDF + '","sources":[{"url":"'
-            + self.upstream.as_uri() + '/{path}","dest":"moveit_resources","files":{'
+            '{"urdf":"example_robot_data/' + URDF + '","sources":[{"url":"'
+            + self.upstream.as_uri() + '/{path}","dest":"example_robot_data","files":{'
             + f'"{URDF}":"{URDF_SHA}","{URDF}":"{MESH_SHA}"' + "}}]}"
         )
         (self.root / "assets.lock").write_text(raw, encoding="utf-8")
@@ -146,9 +154,9 @@ class FetchRobot(unittest.TestCase):
         self.assertFalse((self.root / "assets").exists())
 
         for bad in (
-            {"urdf": "moveit_resources/" + URDF, "sources": None},
-            {"urdf": "moveit_resources/" + URDF, "sources": [{"url": "x", "dest": "a", "files": {URDF: 123}}]},
-            {"urdf": "moveit_resources/" + URDF, "sources": [{"url": 5, "dest": "a", "files": {URDF: URDF_SHA}}]},
+            {"urdf": "example_robot_data/" + URDF, "sources": None},
+            {"urdf": "example_robot_data/" + URDF, "sources": [{"url": "x", "dest": "a", "files": {URDF: 123}}]},
+            {"urdf": "example_robot_data/" + URDF, "sources": [{"url": 5, "dest": "a", "files": {URDF: URDF_SHA}}]},
         ):
             (self.root / "assets.lock").write_text(json.dumps(bad), encoding="utf-8")
             stderr = StringIO()
@@ -199,6 +207,20 @@ class FetchRobot(unittest.TestCase):
             fetch_assets.git(dst, "update-index", "--skip-worktree", "libero/libero/module.py")
             (dst / "libero/libero/module.py").write_bytes(b"VALUE = 2\n")
             with self.assertRaisesRegex(fetch_assets.FetchError, "non-default git index flags"):
+                fetch_assets.verify_checkout(dst, commit, allowed_extra={data_rel})
+            fetch_assets.git(dst, "update-index", "--no-skip-worktree", "libero/libero/module.py")
+            # Re-verifying refuses git replace objects attempting to substitute a modified commit.
+            (dst / "libero/libero/module.py").write_bytes(b"VALUE = 2\n")
+            fetch_assets.git(dst, "add", "libero/libero/module.py")
+            evil_tree = fetch_assets.git(dst, "write-tree", capture_output=True, text=True).stdout.strip()
+            who = "Fixture <fixture@example.invalid> 2 +0000"
+            evil_commit = fetch_assets.git(
+                dst, "hash-object", "-t", "commit", "-w", "--stdin",
+                input=f"tree {evil_tree}\nauthor {who}\ncommitter {who}\n\nEvil\n",
+                capture_output=True, text=True,
+            ).stdout.strip()
+            fetch_assets.git(dst, "update-ref", f"refs/replace/{commit}", evil_commit)
+            with self.assertRaisesRegex(fetch_assets.FetchError, "git replace refs"):
                 fetch_assets.verify_checkout(dst, commit, allowed_extra={data_rel})
 
 

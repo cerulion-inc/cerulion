@@ -33,10 +33,10 @@ MuJoCo 3.2.3 worker (Python 3.10, isolated subprocess)
   `CERULION_LIBERO_DEPTH=1` or graph arg `depth:=true`. Only `wrist` has static
   calibration in `body/robot-card.yaml` because `agentview` moves across LIBERO
   scene classes while `wrist` is fixed to `panda_hand`.
-- **Joint names.** All nine moving joints match the pinned Franka Panda URDF
-  (`panda_joint1` through `panda_joint7`, `panda_finger_joint1`, and
-  `panda_finger_joint2`). The worker converts robosuite's mirrored second
-  finger axis cleanly into URDF coordinates.
+- **Joint names and limits.** All nine moving joints match the pinned Franka
+  Panda URDF (`panda_joint1` through `panda_joint7`, `panda_finger_joint1`, and
+  `panda_finger_joint2`) and match robosuite's MuJoCo joint bounds. The worker
+  converts robosuite's mirrored second finger axis into URDF coordinates.
 - **Pinned benchmark cells.** `scene/cells.json` indexes all 80 tasks (160
   SHA-256 pinned `.bddl` and `.pruned_init` files in
   `scene/LIBERO-PRO-data.sha256`). Select a cell with `CERULION_LIBERO_CELL`
@@ -104,7 +104,7 @@ and `/libero/world/joint_target`.
 
 | What | Source | License |
 |---|---|---|
-| Franka Panda URDF and meshes (`body/robot.urdf`, `body/meshes/`) | `moveit/moveit_resources`, `panda_description`, commit `e1657c128ea61621777a041e3783c9c7c93db4ca` | BSD-3-Clause |
+| Franka Panda URDF and meshes (`body/robot.urdf`, `body/meshes/`) | `Gepetto/example-robot-data`, `robots/panda_description`, commit `6249cab1cdffa4fadb9a53dda964a50d79c5eaaf` | BSD-3-Clause |
 | LIBERO (`assets/bx/LIBERO`) | `Lifelong-Robot-Learning/LIBERO`, commit `8f1084e3132a39270c3a13ebe37270a43ece2a01` | MIT |
 | LIBERO-PRO (`assets/bx/LIBERO-PRO`) | `Zxy-MLlab/LIBERO-PRO`, commit `eafdb809426b13153aa1e4c42d6601844217dfec` | MIT |
 | LIBERO-PRO task data (160 files) | Hugging Face `zhouxueyang/LIBERO-Pro`, revision `c86fc3b8293185a6f373677018ff3e37f8391602` | MIT |
@@ -118,5 +118,5 @@ From `examples/rcp_libero_pro`:
 python3 -I -B -m unittest discover -s tools -v
 sim/.venv/bin/python -I -B -m unittest discover -s nodes/libero_world/worker -v
 cargo test --manifest-path Cargo.toml -p libero_world -p panda_driver
-python3 -I -B tools/verify_e2e.py --out-dir /tmp/rcp-libero-pro-e2e
+python3 -I -B tools/verify_e2e.py
 ```
