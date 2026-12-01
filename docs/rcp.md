@@ -694,9 +694,10 @@ for one joint or a `joints` list of `{joint, open, closed}` entries. List each
 group joint once, in group order. All fingers must share a speed unit, and
 positions must be within URDF limits. Body JSON keeps the flat form for one joint.
 A coupled gripper is the sole exception to the URDF mimic restriction. The
-follower and its direct leader must share the group. At both
-endpoints the follower must agree with `multiplier * leader + offset` within
-0.000001. The URDF defaults are multiplier 1 and offset 0.
+follower and its direct leader must share the group, with a finite nonzero
+multiplier. At both endpoints the follower must agree with
+`multiplier * leader + offset` within 0.000001. The URDF defaults are
+multiplier 1 and offset 0.
 
 ### URDF and limits
 
@@ -817,9 +818,9 @@ Each joint target is an object of exactly two finite numbers, `position` and
 `invalid_args`. The first failed check returns `invalid_args`,
 `unknown_joint`, `body_mismatch`, `body_unconfirmed`, `limits_missing`,
 `out_of_limits`, `estopped` or `source_stale`, in that order. Position bounds
-are inclusive and speed must be positive and at most the URDF maximum. A move
-targeting a mimic joint or its leader must include both at positions matching
-`multiplier * leader + offset` within 0.000001; otherwise it returns
+are inclusive and speed must be positive and at most the URDF maximum. A move targeting a mimic joint or its leader must include both at positions
+matching `multiplier * leader + offset` and speeds matching
+`|multiplier| * leader_speed` within 0.000001; otherwise it returns
 `invalid_args` after the limit checks.
 Each refusal is receipted `denied` and publishes no command. A move needs
 every targeted joint in an observation received less than one second ago.
