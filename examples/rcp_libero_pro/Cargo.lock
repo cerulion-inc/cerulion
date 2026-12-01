@@ -338,6 +338,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_rcp"
+version = "2.1.0"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "cexpr"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1995,6 +2005,17 @@ dependencies = [
  "curve25519-dalek",
  "getrandom 0.2.17",
  "hmac-sha512",
+]
+
+[[package]]
+name = "panda_driver"
+version = "0.1.0"
+dependencies = [
+ "cerulion_core",
+ "cerulion_rcp",
+ "native_ros2_messages",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

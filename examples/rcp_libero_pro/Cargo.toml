@@ -1,5 +1,5 @@
 [workspace]
-members = ["nodes/libero_world"]
+members = ["nodes/libero_world", "nodes/panda_driver"]
 resolver = "2"
 
 [workspace.dependencies]

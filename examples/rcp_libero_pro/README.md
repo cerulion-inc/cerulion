@@ -5,7 +5,8 @@ and OSMesa or EGL on Linux x86-64 through the same Python 3.10 environment and
 universal `sim/uv.lock`.
 
 A pinned Franka Emika Panda arm running unmodified LIBERO-PRO benchmark cells
-under MuJoCo 3.2.3 and robosuite 1.4.0, packaged as a Cerulion workspace.
+under MuJoCo 3.2.3 and robosuite 1.4.0, packaged as a Cerulion workspace for
+RCP 2 (`cerulion-rcpd`).
 
 ```
 /libero/world/joint_target  sensor_msgs/JointState (position = setpoint per named joint)
@@ -22,11 +23,16 @@ MuJoCo 3.2.3 worker (Python 3.10, isolated subprocess)
 
 ## Design and parity
 
-- **RGB-only default and optional depth.** `graphs/sim.yaml` renders RGB images
-  at 256x256 (`agentview` and `wrist`) by default. Enable linearized 16-bit depth
-  rendering with `CERULION_LIBERO_DEPTH=1` or graph arg `depth:=true`. Only
-  `wrist` has static calibration in `body/robot-card.yaml` because `agentview`
-  moves across LIBERO scene classes while `wrist` is fixed to `panda_hand`.
+- **Default RGB-only benchmark parity.** `rcp.yaml` registers `agentview` and
+  `wrist` RGB cameras only and omits `driver.depth`, matching the RGB-only
+  sensor surface of the LIBERO-PRO benchmark. `/world/truth` is published on
+  the local bus for external evaluation only and is excluded from both RCP
+  manifests.
+- **Optional wrist RGB-D.** `rcp-depth.yaml` adds `driver.depth.wrist` and
+  carries its own release-fixture digest. Enable worker depth rendering with
+  `CERULION_LIBERO_DEPTH=1` or graph arg `depth:=true`. Only `wrist` has static
+  calibration in `body/robot-card.yaml` because `agentview` moves across LIBERO
+  scene classes while `wrist` is fixed to `panda_hand`.
 - **Joint names and limits.** All nine moving joints match the pinned Franka
   Panda URDF (`panda_joint1` through `panda_joint7`, `panda_finger_joint1`, and
   `panda_finger_joint2`) and match robosuite's MuJoCo joint bounds. The worker
@@ -52,31 +58,47 @@ To reuse an existing local benchmark checkout (`LIBERO`, `LIBERO-PRO`, and the
 materializes only the pinned git commits and copies only SHA-256 verified data
 files.
 
-Build the node and validate the graph using the Cerulion CLI built from this
+Build both nodes and validate the graph using the Cerulion CLI built from this
 checkout:
 
 ```bash
 cerulion node build libero_world
+cerulion node build panda_driver
 cerulion graph validate sim
 ```
 
-## Run, record, and replay
+## Run it
 
-From `examples/rcp_libero_pro`, run the World graph with recording enabled:
+From `examples/rcp_libero_pro`, serve RCP 2 over stdio MCP in default RGB-only
+mode:
 
 ```bash
-CERULION_LIBERO_CELL=pro_object_swap_t00_i00 \
-  cerulion graph run sim --network off --record
+CERULION_RCP=2 CERULION_LIBERO_CELL=pro_object_swap_t00_i00 \
+  cerulion rcp --sim --workspace .
 ```
 
-To also publish 16-bit depth frames, set `CERULION_LIBERO_DEPTH=1` or pass
-`--arg depth:=true`. Verify replay against the recorded `.mcap` bag:
+To run optional wrist RGB-D mode (`locate` enabled on `wrist`) from
+`examples/rcp_libero_pro`, start the graph first in one terminal and wait for
+`LIBERO World ready`, then start `cerulion-rcpd` in a second terminal:
+
+```bash
+CERULION_LIBERO_DEPTH=1 CERULION_LIBERO_CELL=pro_object_swap_t00_i00 \
+  cerulion graph run sim --network off
+CERULION_RCP=2 cerulion-rcpd --manifest rcp-depth.yaml
+```
+
+## Record and replay
+
+`cerulion rcp --sim --workspace .` records an `.mcap` bag automatically. Verify
+deterministic replay of `panda_driver` against any recorded bag:
 
 ```bash
 cerulion bag play "$bag" --resim all --verify
 ```
 
-Resim skips `external_source()` and starts no Python worker.
+Resim skips `external_source()`, starts no Python worker, and verifies
+byte-identical reproduction of `/libero/rcp/outcome`, `/libero/rcp/observation`,
+and `/libero/world/joint_target`.
 
 ## Upstream files and licenses
 
@@ -95,5 +117,5 @@ From `examples/rcp_libero_pro`:
 ```bash
 python3 -I -B -m unittest discover -s tools -v
 sim/.venv/bin/python -I -B -m unittest discover -s nodes/libero_world/worker -v
-cargo test --manifest-path Cargo.toml -p libero_world
+cargo test --manifest-path Cargo.toml -p libero_world -p panda_driver
 ```
