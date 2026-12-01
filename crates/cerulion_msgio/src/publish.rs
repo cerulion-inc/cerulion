@@ -23,7 +23,7 @@ pub const DEFAULT_REPEAT_RATE_HZ: f64 = 1.0;
 /// (netd's network tap among them) drains it before the publisher goes.
 const LINGER: Duration = Duration::from_millis(500);
 
-/// How often the subscriber wait checks the topic's subscriber count.
+/// How often the subscriber wait checks the injector's subscriber count.
 const SUBSCRIBER_POLL: Duration = Duration::from_millis(20);
 
 /// One publish: what to send, where, how often.
@@ -52,9 +52,10 @@ pub struct PubReport {
     pub frames: u64,
     /// Subscribers the last frame was delivered to.
     pub subscribers: usize,
-    /// Deliveries skipped: for each frame, the subscribers attached when it
-    /// was sent less the ones it was delivered to. A subscriber is skipped
-    /// when its queue is full on a topic created without safe overflow.
+    /// Deliveries skipped: for each frame, the subscribers the publisher was
+    /// connected to when it was sent less the ones it was delivered to. A
+    /// subscriber is skipped when its queue is full on a topic created without
+    /// safe overflow.
     pub skipped: u64,
 }
 
@@ -119,7 +120,8 @@ pub fn frames_span(period: Duration, times: u64) -> Duration {
 /// with no side effect. `on_open` runs once the publisher is open, with the
 /// type's schema hash, and what it returns is held until the publish ends
 /// (the CLI registers the topic with `cerulion-netd` there). The call then
-/// waits up to `req.wait_subscribers` for a subscriber, publishes
+/// waits up to `req.wait_subscribers` for a subscriber it can send to (one the
+/// publisher is connected to, not one the topic merely lists), publishes
 /// `req.times` frames at the requested rate (each with the next sequence
 /// number and the transport clock's stamp), and keeps the publisher open
 /// half a second longer. With no subscriber after the wait it publishes anyway
@@ -129,9 +131,9 @@ pub fn frames_span(period: Duration, times: u64) -> Duration {
 /// The publisher is built with [`FullQueueSend::Discard`], so a frame's send
 /// returns without waiting on a subscriber whose queue is full (a topic
 /// created without safe overflow) and skips that subscriber. Each frame's
-/// skipped subscribers, the topic's subscriber count read before and after
-/// the send (the smaller of the two) less the subscribers the frame reached,
-/// add up in [`PubReport::skipped`].
+/// skipped subscribers, the subscribers the publisher is connected to read
+/// before and after the send (the smaller of the two) less the subscribers the
+/// frame reached, add up in [`PubReport::skipped`].
 pub fn publish_message<G>(
     req: &PubRequest<'_>,
     walker: &FrameWalker,
@@ -179,13 +181,12 @@ pub fn publish_message_gated<G>(
     )?;
     let _held = on_open(header.schema_hash);
 
-    let deadline = Instant::now() + req.wait_subscribers;
-    while transport.topic_subscriber_count(req.topic) == 0
-        && Instant::now() < deadline
-        && running.load(Ordering::Relaxed)
-    {
-        std::thread::sleep(SUBSCRIBER_POLL); // ALLOW: a one-shot wait for a first subscriber, bounded by --wait-subscribers
-    }
+    wait_for_first_subscriber(
+        || injector.subscriber_count().unwrap_or(0),
+        Instant::now() + req.wait_subscribers,
+        running,
+        || std::thread::sleep(SUBSCRIBER_POLL), // ALLOW: a one-shot wait for a first subscriber, bounded by --wait-subscribers
+    );
 
     let mut frames = 0u64;
     let mut subscribers = 0usize;
@@ -241,10 +242,10 @@ pub fn publish_message_gated<G>(
     })
 }
 
-/// Re-inject `frame` and return the outcome with the topic's subscriber
-/// count, the smaller of its reads before and after the send, so a
-/// subscriber that attaches or leaves during the send is not counted as
-/// skipped.
+/// Re-inject `frame` and return the outcome with the injector's subscriber
+/// count (the subscribers its publisher is connected to), the smaller of its
+/// reads before and after the send, so a subscriber that attaches or leaves
+/// during the send is not counted as skipped.
 fn reinject_counted(
     injector: &cerulion_core::IngressInjector,
     frame: &[u8],
@@ -269,9 +270,97 @@ fn sleep_until(at: Instant, running: &AtomicBool) -> bool {
     }
 }
 
+/// Reads `count` until it is nonzero, `deadline` passes or `running` clears,
+/// calling `pause` between reads. The count is read once before any pause, so
+/// an already-connected subscriber costs no wait.
+fn wait_for_first_subscriber(
+    mut count: impl FnMut() -> usize,
+    deadline: Instant,
+    running: &AtomicBool,
+    mut pause: impl FnMut(),
+) {
+    while count() == 0 && Instant::now() < deadline && running.load(Ordering::Relaxed) {
+        pause();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    #[test]
+    fn the_wait_ends_on_the_first_nonzero_count_with_a_pause_per_zero() {
+        let script = [0usize, 0, 3, 9];
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        let running = AtomicBool::new(true);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                script[reads - 1]
+            },
+            far(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (3, 2));
+    }
+
+    #[test]
+    fn a_subscriber_already_connected_ends_the_wait_without_a_pause() {
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        let running = AtomicBool::new(true);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                1
+            },
+            far(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (1, 0));
+    }
+
+    #[test]
+    fn a_count_stuck_at_zero_stops_once_running_clears() {
+        let running = AtomicBool::new(true);
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                0
+            },
+            far(),
+            &running,
+            || {
+                pauses += 1;
+                if pauses == 3 {
+                    running.store(false, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!((reads, pauses), (4, 3));
+    }
+
+    #[test]
+    fn a_count_stuck_at_zero_reads_once_and_stops_at_a_passed_deadline() {
+        let running = AtomicBool::new(true);
+        let (mut reads, mut pauses) = (0usize, 0usize);
+        wait_for_first_subscriber(
+            || {
+                reads += 1;
+                0
+            },
+            Instant::now(),
+            &running,
+            || pauses += 1,
+        );
+        assert_eq!((reads, pauses), (1, 0));
+    }
 
     #[test]
     fn one_frame_has_no_period_and_repeats_default_to_one_hz() {
