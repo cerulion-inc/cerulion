@@ -121,7 +121,14 @@ pub(super) fn gripper_targets(
         .iter()
         .map(|finger| {
             let position = if close { finger.closed } else { finger.open };
-            (finger.joint.clone(), JointTarget { position, speed })
+            let target_speed = speed * body.mimic_speed_scale(&finger.joint);
+            (
+                finger.joint.clone(),
+                JointTarget {
+                    position,
+                    speed: target_speed,
+                },
+            )
         })
         .collect())
 }

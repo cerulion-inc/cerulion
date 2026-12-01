@@ -406,3 +406,123 @@ async fn a_second_session_cannot_read_the_first_grasp_and_its_release_ends_that_
     client.cancel().await.unwrap();
     session.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn refused_unequal_coupled_finger_speeds_publish_nothing_and_keep_grip_tracking() {
+    let card = r#"schema: rcp.card/1
+identity: {make: Test, model: Coupled, serial: "1", hardware_revision: "1", firmware: "1"}
+embodiment: arm
+sensors: []
+groups:
+  arm: [shoulder]
+  gripper: [finger_left, finger_right]
+grippers:
+  gripper:
+    joints:
+      - {joint: finger_left, open: 0.04, closed: 0.0}
+      - {joint: finger_right, open: 0.04, closed: 0.0}
+"#;
+    let urdf = r#"<robot name="coupled">
+        <link name="base"/><link name="arm_link"/><link name="left"/><link name="right"/>
+        <joint name="shoulder" type="revolute">
+            <parent link="base"/><child link="arm_link"/><axis xyz="0 0 1"/>
+            <limit lower="-2" upper="2" velocity="2" effort="10"/>
+        </joint>
+        <joint name="finger_left" type="prismatic">
+            <parent link="arm_link"/><child link="left"/><axis xyz="0 1 0"/>
+            <limit lower="0" upper="0.04" velocity="0.2" effort="20"/>
+        </joint>
+        <joint name="finger_right" type="prismatic">
+            <parent link="arm_link"/><child link="right"/><axis xyz="0 -1 0"/>
+            <limit lower="0" upper="0.04" velocity="0.2" effort="20"/>
+            <mimic joint="finger_left"/>
+        </joint>
+    </robot>"#;
+    let mut rig = Rig::start(card, urdf, true, false).await;
+    let mut feedback = rig
+        .manager
+        .create_publisher_simple(&rig.driver.observation_topic, MaxSliceLen::const_new(4096))
+        .unwrap();
+    let mut seq = 1u64;
+    let publish = |fb: &mut CerulionPublisher, seq: &mut u64| {
+        *seq += 1;
+        let joint = |position| json!({"position":position,"velocity":0,"effort":0});
+        publish_json(
+            fb,
+            &json!({"seq":*seq,"observed_at_ns":*seq*50_000_000,
+                "motion":"idle","operation":null,"stop":{"latched":false,"generation":0},
+                "joints":{"shoulder":joint(0.),"finger_left":joint(0.02),"finger_right":joint(0.02)}}),
+        );
+    };
+    publish(&mut feedback, &mut seq);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, state) = call(&rig.client, "state", json!({})).await;
+            if state["seq"] == seq {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let peer = rig.client.peer().clone();
+    let grasp = tokio::spawn(async move { call(&peer, "grasp", json!({})).await });
+    let cmd = rig.driver.next().await;
+    assert_eq!(cmd["tool"], "move_joints");
+    rig.driver.outcome(&cmd, "completed", None, false, 0);
+    let mut cadence = tokio::time::interval(Duration::from_millis(15));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !grasp.is_finished() {
+            cadence.tick().await;
+            publish(&mut feedback, &mut seq);
+        }
+    })
+    .await
+    .unwrap();
+    let (error, grasped) = grasp.await.unwrap();
+    assert!(!error && grasped["holding"] == true, "{grasped}");
+
+    publish(&mut feedback, &mut seq);
+    let before = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, state) = call(&rig.client, "state", json!({})).await;
+            if state["seq"] == seq {
+                return state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(before["grip"]["gripper"]["holding"], true);
+
+    let (error, refused) = call(
+        &rig.client,
+        "move_joints",
+        json!({"targets":{
+            "finger_left":{"position":0.02,"speed":0.01},
+            "finger_right":{"position":0.02,"speed":0.02}
+        }}),
+    )
+    .await;
+    assert!(error, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_args", "{refused}");
+    assert_eq!(refused["grip"]["gripper"]["holding"], true, "{refused}");
+    assert!(rig.driver.quiet_for(Duration::from_millis(50)).await);
+
+    publish(&mut feedback, &mut seq);
+    let after = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, state) = call(&rig.client, "state", json!({})).await;
+            if state["seq"] == seq {
+                return state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(after["grip"]["gripper"]["holding"], true, "{after}");
+}
