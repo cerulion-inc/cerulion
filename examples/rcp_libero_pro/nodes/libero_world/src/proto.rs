@@ -14,8 +14,9 @@
 //! | `B` bye, worker to node | empty |
 //! | `S` setpoints, node to worker | `u8 count`, then per joint `u8 joint` (hello index), `f64 position` |
 
-use std::fmt;
 use std::ops::Range;
+
+use thiserror::Error;
 
 /// The protocol version both sides speak. A hello with another one is refused.
 pub const PROTOCOL_VERSION: u16 = 2;
@@ -31,46 +32,78 @@ pub const CAMERAS: [&str; 2] = ["agentview", "wrist"];
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 const JOINT_SAMPLE_LEN: usize = 24;
 const CAMERA_HEADER_LEN: usize = 13;
+const FINGER_JOINTS: [&str; 2] = ["panda_finger_joint1", "panda_finger_joint2"];
+/// Maximum disagreement between two coupled Panda finger targets in one frame.
+pub const FINGER_COUPLE_TOL_M: f64 = 1e-4;
 
-/// A byte stream that breaks the protocol: the worker and the node disagree,
-/// so the node stops rather than guess.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProtoError {
+/// Protocol and target-validation errors for the LIBERO World node.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorldError<'a> {
     /// A length field of zero or above [`MAX_FRAME_LEN`].
+    #[error("invalid worker frame length {0}")]
     FrameLen(usize),
     /// A kind byte this side does not know.
+    #[error("unknown worker frame kind 0x{0:02x}")]
     UnknownKind(u8),
     /// A frame of this kind whose body is not as long as its fields say.
+    #[error("invalid length for worker frame '{0}'")]
     BadLength(char),
     /// A hello for another protocol version.
+    #[error("unsupported worker protocol version {0}")]
     BadVersion(u16),
     /// A hello joint name that is empty, not UTF-8 or repeated.
+    #[error("invalid joint name in worker hello")]
     BadName,
     /// An image frame for a camera index past [`CAMERAS`].
+    #[error("unknown camera index {0}")]
     UnknownCamera(u8),
     /// An image frame that does not hold a PNG file.
+    #[error("camera frame is not a valid PNG")]
     NotPng,
     /// A truth frame that is not UTF-8.
+    #[error("truth frame is not valid UTF-8")]
     NotUtf8,
     /// A frame out of order: before the hello, a second hello, or after the bye.
+    #[error("worker frame out of order: {0}")]
     Order(&'static str),
+    /// The World has not said hello yet.
+    #[error("the LIBERO World is not ready yet")]
+    NotReady,
+    /// The `name` field is not a well-formed `string[]`.
+    #[error("its name field is not a well-formed string array")]
+    BadNames,
+    /// `name` and `position` have different lengths.
+    #[error("it needs one position per name")]
+    LengthMismatch,
+    /// A name the World's robot does not have.
+    #[error("the robot has no joint named '{0}'")]
+    UnknownJoint(&'a str),
+    /// One joint named twice.
+    #[error("it names joint '{0}' twice")]
+    DuplicateJoint(&'a str),
+    /// A position that is NaN or infinite.
+    #[error("the position for joint '{0}' is not finite")]
+    NonFinite(&'a str),
+    /// Both coupled Panda fingers named in one frame with disagreeing positions.
+    #[error("coupled Panda fingers must be targeted to matching positions")]
+    ConflictingFingers,
 }
 
 /// Read the payload length of the frame at the front of `buf`.
-pub fn frame_len(buf: &[u8]) -> Result<usize, ProtoError> {
+pub fn frame_len(buf: &[u8]) -> Result<usize, WorldError<'static>> {
     let Some(raw) = buf.get(..4) else {
-        return Err(ProtoError::FrameLen(0));
+        return Err(WorldError::FrameLen(0));
     };
     let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
     if len == 0 || len > MAX_FRAME_LEN {
-        return Err(ProtoError::FrameLen(len));
+        return Err(WorldError::FrameLen(len));
     }
     Ok(len)
 }
 
 /// Split the first whole frame off `buf` as `(kind, body)`; `None` until all
 /// of its bytes are there.
-pub fn next_frame(buf: &[u8]) -> Result<Option<(u8, &[u8])>, ProtoError> {
+pub fn next_frame(buf: &[u8]) -> Result<Option<(u8, &[u8])>, WorldError<'static>> {
     if buf.len() < 4 {
         return Ok(None);
     }
@@ -122,7 +155,7 @@ impl Stream {
     /// Consume one whole frame starting at `scan.consumed` inside `buf`.
     /// Returns `true` when `scan` now pairs its joint state with a camera
     /// frame at the same simulation timestamp.
-    pub fn scan_frame(&mut self, scan: &mut Scan, buf: &[u8]) -> Result<bool, ProtoError> {
+    pub fn scan_frame(&mut self, scan: &mut Scan, buf: &[u8]) -> Result<bool, WorldError<'static>> {
         let Some((kind, body)) = next_frame(&buf[scan.consumed..])? else {
             return Ok(false);
         };
@@ -130,38 +163,38 @@ impl Stream {
         scan.consumed = start + body.len();
         let tail = |skip: usize| start + skip..scan.consumed;
         if scan.bye {
-            return Err(ProtoError::Order("a frame after the bye"));
+            return Err(WorldError::Order("a frame after the bye"));
         }
         let Some(joints) = &self.joints else {
             if kind != b'H' {
-                return Err(ProtoError::Order("a frame before the hello"));
+                return Err(WorldError::Order("a frame before the hello"));
             }
             self.joints = Some(parse_hello(body)?);
             scan.hello = true;
             return Ok(false);
         };
         let newer = match kind {
-            b'H' => return Err(ProtoError::Order("a second hello")),
+            b'H' => return Err(WorldError::Order("a second hello")),
             b'J' => {
                 let n = joints.len();
                 if body.len() != 9 + n * JOINT_SAMPLE_LEN || usize::from(body[8]) != n {
-                    return Err(ProtoError::BadLength('J'));
+                    return Err(WorldError::BadLength('J'));
                 }
                 scan.joints.replace((u64_at(body), tail(9))).is_some()
             }
             b'I' => {
-                let rgb_len = u32_at(body, 9).ok_or(ProtoError::BadLength('I'))? as usize;
+                let rgb_len = u32_at(body, 9).ok_or(WorldError::BadLength('I'))? as usize;
                 let slot = scan
                     .images
                     .get_mut(usize::from(body[8]))
-                    .ok_or(ProtoError::UnknownCamera(body[8]))?;
+                    .ok_or(WorldError::UnknownCamera(body[8]))?;
                 let (rgb, depth) = body[CAMERA_HEADER_LEN..]
                     .split_at_checked(rgb_len)
-                    .ok_or(ProtoError::BadLength('I'))?;
+                    .ok_or(WorldError::BadLength('I'))?;
                 if !rgb.starts_with(&PNG_SIGNATURE)
                     || (!depth.is_empty() && !depth.starts_with(&PNG_SIGNATURE))
                 {
-                    return Err(ProtoError::NotPng);
+                    return Err(WorldError::NotPng);
                 }
                 let split = CAMERA_HEADER_LEN + rgb_len;
                 slot.replace(CameraFrame {
@@ -172,15 +205,15 @@ impl Stream {
                 .is_some()
             }
             b'T' => {
-                std::str::from_utf8(body).map_err(|_| ProtoError::NotUtf8)?;
+                std::str::from_utf8(body).map_err(|_| WorldError::NotUtf8)?;
                 scan.truth.replace(tail(0)).is_some()
             }
             b'B' if body.is_empty() => {
                 scan.bye = true;
                 false
             }
-            b'B' => return Err(ProtoError::BadLength('B')),
-            k => return Err(ProtoError::UnknownKind(k)),
+            b'B' => return Err(WorldError::BadLength('B')),
+            k => return Err(WorldError::UnknownKind(k)),
         };
         scan.superseded += u64::from(newer);
         Ok(scan.joints.as_ref().is_some_and(|(t, _)| {
@@ -192,11 +225,11 @@ impl Stream {
     }
 
     /// Read every whole frame at the front of `buf`.
-    pub fn scan(&mut self, buf: &[u8]) -> Result<Scan, ProtoError> {
+    pub fn scan(&mut self, buf: &[u8]) -> Result<Scan, WorldError<'static>> {
         let mut scan = Scan::default();
         while let Some((kind, body)) = next_frame(&buf[scan.consumed..])? {
             if scan.bye {
-                return Err(ProtoError::Order("a frame after the bye"));
+                return Err(WorldError::Order("a frame after the bye"));
             }
             if kind == b'J' {
                 if let Some((prev_t, _)) = scan.joints {
@@ -221,14 +254,14 @@ impl Stream {
     }
 }
 
-fn parse_hello(body: &[u8]) -> Result<Vec<String>, ProtoError> {
-    let bad = ProtoError::BadLength('H');
+fn parse_hello(body: &[u8]) -> Result<Vec<String>, WorldError<'static>> {
+    let bad = WorldError::BadLength('H');
     let [v0, v1, count, ref names @ ..] = *body else {
         return Err(bad);
     };
     let version = u16::from_le_bytes([v0, v1]);
     if version != PROTOCOL_VERSION {
-        return Err(ProtoError::BadVersion(version));
+        return Err(WorldError::BadVersion(version));
     }
     if count == 0 || usize::from(count) > MAX_JOINTS {
         return Err(bad);
@@ -239,9 +272,9 @@ fn parse_hello(body: &[u8]) -> Result<Vec<String>, ProtoError> {
         let n = usize::from(*names.get(at).ok_or(bad.clone())?);
         let raw = names.get(at + 1..at + 1 + n).ok_or(bad.clone())?;
         at += 1 + n;
-        let name = std::str::from_utf8(raw).map_err(|_| ProtoError::BadName)?;
+        let name = std::str::from_utf8(raw).map_err(|_| WorldError::BadName)?;
         if name.is_empty() || out.iter().any(|j| j == name) {
-            return Err(ProtoError::BadName);
+            return Err(WorldError::BadName);
         }
         out.push(name.to_owned());
     }
@@ -285,71 +318,69 @@ pub fn encode_names(names: &[String]) -> Vec<u8> {
     out
 }
 
-/// Why a `joint_target` frame was refused. A refused frame changes no setpoint.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Refusal<'a> {
-    /// The World has not said hello yet.
-    NotReady,
-    /// The `name` field is not a well-formed `string[]`.
-    BadNames,
-    /// `name` and `position` have different lengths.
-    LengthMismatch,
-    /// A name the World's robot does not have.
-    UnknownJoint(&'a str),
-    /// One joint named twice.
-    DuplicateJoint(&'a str),
-    /// A position that is NaN or infinite.
-    NonFinite(&'a str),
-}
-
-impl fmt::Display for Refusal<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotReady => write!(f, "the LIBERO World is not ready yet"),
-            Self::BadNames => write!(f, "its name field is not a well-formed string array"),
-            Self::LengthMismatch => write!(f, "it needs one position per name"),
-            Self::UnknownJoint(j) => write!(f, "the robot has no joint named '{j}'"),
-            Self::DuplicateJoint(j) => write!(f, "it names joint '{j}' twice"),
-            Self::NonFinite(j) => write!(f, "the position for joint '{j}' is not finite"),
-        }
-    }
-}
-
 /// Apply a target to the worker-order setpoints, all or nothing.
 pub fn apply_target<'a>(
     joints: Option<&'a [String]>,
     names: &'a [u8],
     positions: &[f64],
     pending: &mut [Option<f64>],
-) -> Result<(), Refusal<'a>> {
-    let joints = joints.ok_or(Refusal::NotReady)?;
+) -> Result<(), WorldError<'a>> {
+    let joints = joints.ok_or(WorldError::NotReady)?;
     let mut picked = [0usize; MAX_JOINTS];
     let mut at = 4;
-    let count = u32_at(names, 0).ok_or(Refusal::BadNames)? as usize;
+    let count = u32_at(names, 0).ok_or(WorldError::BadNames)? as usize;
     for k in 0..count {
-        let len = u32_at(names, at).ok_or(Refusal::BadNames)? as usize;
-        let raw = names.get(at + 4..at + 4 + len).ok_or(Refusal::BadNames)?;
+        let len = u32_at(names, at).ok_or(WorldError::BadNames)? as usize;
+        let raw = names
+            .get(at + 4..at + 4 + len)
+            .ok_or(WorldError::BadNames)?;
         at += 4 + len;
-        let name = std::str::from_utf8(raw).map_err(|_| Refusal::BadNames)?;
+        let name = std::str::from_utf8(raw).map_err(|_| WorldError::BadNames)?;
         let joint = joints
             .iter()
             .position(|j| j == name)
-            .ok_or(Refusal::UnknownJoint(name))?;
+            .ok_or(WorldError::UnknownJoint(name))?;
         if picked[..k].contains(&joint) {
-            return Err(Refusal::DuplicateJoint(name));
+            return Err(WorldError::DuplicateJoint(name));
         }
         picked[k] = joint;
     }
     if at != names.len() {
-        return Err(Refusal::BadNames);
+        return Err(WorldError::BadNames);
     }
     if count != positions.len() {
-        return Err(Refusal::LengthMismatch);
+        return Err(WorldError::LengthMismatch);
     }
     if let Some(k) = positions.iter().position(|p| !p.is_finite()) {
-        return Err(Refusal::NonFinite(&joints[picked[k]]));
+        return Err(WorldError::NonFinite(&joints[picked[k]]));
     }
-    for (&joint, &position) in picked.iter().zip(positions) {
+    let finger_idx = [
+        joints.iter().position(|j| j == FINGER_JOINTS[0]),
+        joints.iter().position(|j| j == FINGER_JOINTS[1]),
+    ];
+    let mut finger_vals = [None, None];
+    for (&joint, &position) in picked[..count].iter().zip(positions) {
+        if finger_idx[0] == Some(joint) {
+            finger_vals[0] = Some(position);
+        } else if finger_idx[1] == Some(joint) {
+            finger_vals[1] = Some(position);
+        }
+    }
+    if let [Some(p0), Some(p1)] = finger_vals {
+        if (p0 - p1).abs() > FINGER_COUPLE_TOL_M {
+            return Err(WorldError::ConflictingFingers);
+        }
+    }
+    // If a single coupled finger is updated, clear any stale pending setpoint on
+    // its partner so coalesced sends never synthesize a conflicting pair.
+    if let [Some(i0), Some(i1)] = finger_idx {
+        match finger_vals {
+            [Some(_), None] => pending[i1] = None,
+            [None, Some(_)] => pending[i0] = None,
+            _ => {}
+        }
+    }
+    for (&joint, &position) in picked[..count].iter().zip(positions) {
         pending[joint] = Some(position);
     }
     Ok(())

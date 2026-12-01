@@ -13,6 +13,7 @@ default = ["cdylib"]
 [dependencies]
 cerulion_core = { path = "../../../../crates/cerulion_core" }
 native_ros2_messages = { path = "../../../../crates/native_ros2_messages" }
+thiserror = "2"
 
 [dev-dependencies]
 cerulion_core = { path = "../../../../crates/cerulion_core", features = ["test-helpers"] }

@@ -35,21 +35,3 @@ nodes:
       sha256: scene/LIBERO-PRO-data.sha256
       urdf: body/robot.urdf
       depth: ${depth}
-
-  - id: panda_driver
-    type: panda_driver
-    inputs:
-      - name: command
-        source: /libero/rcp/command
-      - name: joint_state
-        source: /libero/world/joint_state
-    outputs:
-      - name: outcome
-        schema: std_msgs/String
-        topic: /libero/rcp/outcome
-      - name: observation
-        schema: std_msgs/String
-        topic: /libero/rcp/observation
-      - name: joint_target
-        schema: sensor_msgs/JointState
-        topic: /libero/world/joint_target

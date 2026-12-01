@@ -139,7 +139,7 @@ impl Link {
                 break;
             }
             let len = proto::frame_len(&self.rx[scan.consumed..])
-                .map_err(|e| NodeError::Fatal(format!("LIBERO worker protocol: {e:?}")))?;
+                .map_err(|e| NodeError::Fatal(format!("LIBERO worker protocol: {e}")))?;
             let frame_end = scan.consumed + 4 + len;
             if frame_end > self.rx.len() {
                 break;
@@ -150,7 +150,7 @@ impl Link {
             let paired = self
                 .stream
                 .scan_frame(&mut scan, &self.rx[..frame_end])
-                .map_err(|e| NodeError::Fatal(format!("LIBERO worker protocol: {e:?}")))?;
+                .map_err(|e| NodeError::Fatal(format!("LIBERO worker protocol: {e}")))?;
             if scan.bye || paired {
                 break;
             }

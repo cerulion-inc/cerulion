@@ -35,6 +35,8 @@ CONTROL_PERIOD_S = CONTROL_PERIOD_NS / 1e9
 CAMERA_PX = 256
 FINGER_MAX_M = 0.04
 FINGER_MID_M = FINGER_MAX_M / 2.0
+FINGER_COUPLE_TOL_M = 1e-4
+LIMIT_TOL = 1e-6
 SOCKET_SNDBUF = 4 * 1024 * 1024
 
 
@@ -66,6 +68,7 @@ def parse_args(argv):
 
 
 def validate_urdf(path):
+    """Validate moving joint names and parse each joint's (lower, upper) bounds."""
     try:
         if not path.is_file():
             raise cells.CellError(f"URDF not found: {path}")
@@ -74,10 +77,46 @@ def validate_urdf(path):
         raise
     except (OSError, ET.ParseError) as exc:
         raise cells.CellError(f"cannot read URDF {path}: {exc}") from exc
-    joints = [joint.get("name", "") for joint in root.findall("joint")
-              if joint.get("type") != "fixed"]
-    if root.tag != "robot" or sorted(joints) != sorted(JOINTS):
+    if root.tag != "robot":
         raise cells.CellError("URDF moving joints do not match the LIBERO-PRO Franka Panda")
+    limits = {}
+    for joint in root.findall("joint"):
+        if joint.get("type") == "fixed":
+            continue
+        name = joint.get("name", "")
+        if name in limits:
+            raise cells.CellError(f"URDF declares duplicate moving joint: {name!r}")
+        lim = joint.find("limit")
+        if lim is None or lim.get("lower") is None or lim.get("upper") is None:
+            raise cells.CellError(f"URDF joint {name!r} is missing lower/upper limits")
+        try:
+            lo = float(lim.get("lower"))
+            hi = float(lim.get("upper"))
+        except ValueError as exc:
+            raise cells.CellError(f"URDF joint {name!r} has non-numeric limits") from exc
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+            raise cells.CellError(f"URDF joint {name!r} has invalid limits [{lo}, {hi}]")
+        limits[name] = (lo, hi)
+    if sorted(limits) != sorted(JOINTS):
+        raise cells.CellError("URDF moving joints do not match the LIBERO-PRO Franka Panda")
+    return limits
+
+
+def verify_urdf_limits(urdf_limits, arm_range):
+    """Ensure every URDF joint bound lies inside MuJoCo's simulated range."""
+    for i, name in enumerate(ARM_JOINTS):
+        lo_u, hi_u = urdf_limits[name]
+        lo_s, hi_s = float(arm_range[i][0]), float(arm_range[i][1])
+        if lo_u < lo_s - LIMIT_TOL or hi_u > hi_s + LIMIT_TOL:
+            raise cells.CellError(
+                f"URDF limits for {name} [{lo_u}, {hi_u}] exceed MuJoCo limits [{lo_s}, {hi_s}]"
+            )
+    for name in JOINTS[7:]:
+        lo_u, hi_u = urdf_limits[name]
+        if lo_u < -LIMIT_TOL or hi_u > FINGER_MAX_M + LIMIT_TOL:
+            raise cells.CellError(
+                f"URDF limits for {name} [{lo_u}, {hi_u}] exceed gripper limits [0.0, {FINGER_MAX_M}]"
+            )
 
 
 def depth_png(np, model, buffer):
@@ -114,7 +153,7 @@ def _finite_list(values):
 
 
 class World:
-    def __init__(self, env, cell, np, start_state_sha256):
+    def __init__(self, env, cell, np, start_state_sha256, urdf_limits=None):
         self.env = env
         self.np = np
         self.cell_id = cell.id
@@ -127,10 +166,13 @@ class World:
         self.qpos = self.model.jnt_qposadr[joints]
         self.dof = self.model.jnt_dofadr[joints]
         self.arm_range = self.model.jnt_range[joints[:7]]
+        if urdf_limits is not None:
+            verify_urdf_limits(urdf_limits, self.arm_range)
         self.signs = np.array(SIGNS)
         q = self.positions()
         self.q_goal = q[:7].copy()
-        self.finger_goal = q[7:].copy()
+        # One coupled scalar goal for both mechanically mirrored fingers.
+        self.finger_goal = float(np.clip(q[7:].mean(), 0.0, FINGER_MAX_M))
         self.goals = env.env.parsed_problem["goal_state"]
         self.objects = [(name, env.env.obj_body_id[name])
                         for name in sorted(set(env.env.objects_dict) | set(env.env.fixtures_dict))]
@@ -144,20 +186,30 @@ class World:
                    d.qfrc_actuator[self.dof] * self.signs)
 
     def setpoints(self, entries):
+        arm_updates = []
+        finger_targets = {}
         for joint, position in entries:
+            if not math.isfinite(position):
+                raise wire.ProtocolError("non-finite setpoint position")
             if joint < 7:
-                lo, hi = self.arm_range[joint]
-                self.q_goal[joint] = self.np.clip(position, lo, hi)
+                arm_updates.append((joint, position))
             else:
-                self.finger_goal[joint - 7] = self.np.clip(position, 0.0, FINGER_MAX_M)
+                finger_targets[joint] = float(self.np.clip(position, 0.0, FINGER_MAX_M))
+        if len(finger_targets) == 2:
+            f1, f2 = finger_targets[7], finger_targets[8]
+            if abs(f1 - f2) > FINGER_COUPLE_TOL_M:
+                raise wire.ProtocolError("conflicting coupled finger targets")
+        for joint, position in arm_updates:
+            lo, hi = self.arm_range[joint]
+            self.q_goal[joint] = self.np.clip(position, lo, hi)
+        if finger_targets:
+            self.finger_goal = float(sum(finger_targets.values()) / len(finger_targets))
 
     def step(self):
         q = self.positions()
         action = self.np.empty(8)
         action[:7] = self.np.clip((self.q_goal - q[:7]) / ARM_SCALE, -1.0, 1.0)
-        self.robot.gripper.current_action = gripper_current_action(
-            float(self.finger_goal.mean()), self.np
-        )
+        self.robot.gripper.current_action = gripper_current_action(self.finger_goal, self.np)
         action[7] = 0.0
         self.env.step(action)
 
@@ -204,7 +256,7 @@ def boot(args):
     except OSError as exc:
         raise cells.CellError(f"benchmark directory not found: {args.bx}") from exc
     cell = cells.load_cell(args.cells, args.sha256, bx_dir, args.cell)
-    validate_urdf(args.urdf)
+    urdf_limits = validate_urdf(args.urdf)
 
     # Import trusted environment packages before putting LIBERO-PRO on sys.path.
     configure_gl()
@@ -251,7 +303,7 @@ def boot(args):
         robot.controller = controller_factory(jp_cfg["type"], jp_cfg)
         robot.controller.update(force=True)
         env.env._action_dim = robot.action_dim
-        return World(env, cell, np, start_state_sha256)
+        return World(env, cell, np, start_state_sha256, urdf_limits=urdf_limits)
     except BaseException:
         env.close()
         raise
