@@ -2617,6 +2617,11 @@ impl Player {
                 if st.current_k < plan.ctor_k {
                     if let Some(r) = st.construction_graph.next(query, name) {
                         st.current_k = st.current_k.max(r.k);
+                        let cursor = st
+                            .pre_open_graph_cursor
+                            .entry((query, name.to_string()))
+                            .or_default();
+                        *cursor = (*cursor).max(plan.graph_cursor_after(r.k));
                         return (r.ret, r.answer);
                     }
                 }

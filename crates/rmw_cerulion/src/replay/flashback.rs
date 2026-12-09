@@ -179,7 +179,7 @@ impl ResumePlan {
             .min(self.open_k);
         let end = self.graph.partition_point(|g| g.k < ceiling);
         let window_start = self.graph[..end].partition_point(|g| g.k < start);
-        let pos = (*cursor).max(window_start);
+        let pos = (*cursor).max(window_start).min(end);
         if let Some(rel) = self.graph[pos..end]
             .iter()
             .position(|g| g.query == query && g.name == name)
@@ -194,6 +194,10 @@ impl ResumePlan {
             .rev()
             .find(|g| g.query == query && g.name == name)
             .map(|g| (g.ret, g.answer))
+    }
+
+    pub fn graph_cursor_after(&self, k: u64) -> usize {
+        self.graph.partition_point(|g| g.k <= k)
     }
 
     #[cfg(test)]
@@ -1052,6 +1056,54 @@ mod tests {
         assert_eq!(
             p.next_graph_before_open(8, GraphQuery::CountSubscribers, "/out", &mut cursor),
             Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn extra_startup_graph_query_keeps_latest_construction_answer_instead_of_rewinding() {
+        use EntityKind::Subscription as S;
+        use TakeKind::Message as M;
+        let log = run(vec![
+            entity(1, 1, "/clock", S),
+            meta(2, 1, 0),
+            graph(3, 0),
+            graph(4, 1),
+            wait(5, &[1]),
+            take(6, 1, 10, M),
+            graph(7, 2),
+            wait(8, &[1]),
+            take(9, 1, 20, M),
+            wait(10, &[1]),
+            take(11, 1, 25, M),
+        ]);
+        let p = plan(&log, request("25", "5")).expect("plan succeeds");
+        let mut ctor = p.construction_graph();
+        let mut cursor = 0usize;
+
+        let first = ctor
+            .next(GraphQuery::CountSubscribers, "/out")
+            .expect("first construction answer");
+        assert_eq!(first.answer, 0);
+        cursor = cursor.max(p.graph_cursor_after(first.k));
+
+        let second = ctor
+            .next(GraphQuery::CountSubscribers, "/out")
+            .expect("second construction answer");
+        assert_eq!(second.answer, 1);
+        cursor = cursor.max(p.graph_cursor_after(second.k));
+        assert!(ctor.next(GraphQuery::CountSubscribers, "/out").is_none());
+
+        assert_eq!(
+            p.next_graph_before_open(second.k, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 1))
+        );
+        assert_eq!(
+            p.next_graph_before_open(6, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 2))
+        );
+        assert_eq!(
+            p.next_graph_before_open(6, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 2))
         );
     }
 }
