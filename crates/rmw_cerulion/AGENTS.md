@@ -18,6 +18,8 @@ ROS 2/MoveIt 2 on zero-copy SHM (cdylib + rlib); C ABI tests run in-process, onl
 - NEVER export an entry point whose types a distro's headers lack: cfg the `extern "C"` fn out WHOLE, never stub it (`rmw_absent_export_table_test`, lane `nm` audit).
 - NEVER strip `ROS_DISTRO` around a fixture: a Kilted-and-later `.so` refuses it (`every_ros_distro_strip_is_declared`).
 
+- Delivery replay: keep structural edits in `replay/edit`. Never route edit takes through live transport. Match endpoint ownership before serving recorded inputs, use wire stamps for companion alignment, and request shutdown only after closing capture and releasing replay locks.
+
 ## Testing
 
 Default `-- --test-threads=1`: SHM singleton, global registries, one `#[traced_test]` slot (each installer needs its own binary). Transport-free bridge/codec suites are parallel. The two `*_linux_test` binaries (real `LD_PRELOAD`) and `rclpy_xproc_test` (Jazzy) use `--ignored`. Add binary contracts/serial reasons/prereqs to the Test map in docs/internals/rmw.md, not here.

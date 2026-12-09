@@ -1,6 +1,6 @@
-# Exact replay of a ROS 2 process
+# Replay a ROS 2 process
 
-`rmw_cerulion` can record what one ROS 2 process consumed, in the order it consumed it, and later replay that process alone against the recording. The replayed process runs its own unmodified code. It gets every message, service request and response and `/clock` tick it got live, in the same order, and nothing else. The rmw checks each callback's outputs against the recording and writes a verdict: `identical`, or the first node, topic and window whose outputs differ although its inputs matched.
+`rmw_cerulion` can record what one ROS 2 process consumed, in the order it consumed it, and later replay that process alone against the recording. By default, verification runs the process with its recorded inputs and compares its outputs against the recording. The verdict is `identical` or names the first difference. Use edit replay to change the process's parameters or topology and see how its outputs change.
 
 This is the debugging loop it is for: a node misbehaved once in a run you cannot reproduce. Record the run, then replay the node by itself, as often as you like, under a debugger or with extra logging. The replay never waits for wall time: on the test probe, 20 s of ROS time replays in about a second, Python start-up included.
 
@@ -40,7 +40,7 @@ Under `use_sim_time`, rclcpp takes `/clock` on its own thread. While recording, 
 
 A replay runs on a private shared-memory namespace of its own (`cer_resim_<slot>_`, from the 256-slot pool shared with `cerulion bag play --resim`). The replayed process still executes its real publish and service-call paths so every output is serialized and hashed against the recording, but its iceoryx2 topics and services stay inside that private namespace: live `cerulion graph run`, `cerulion node run`, `cerulion ros2 run`, `cerulion ros2 launch`, `cerulion ros2 attach`, `cerulion-netd`, `cerulion-remoted`, `cerulion-vizd`, and `cerulion topic echo` on the same machine never see its frames, service requests, or graph entries, and two concurrent replays claim distinct slots so they do not see each other either.
 
-The private shared-memory namespace isolates rmw traffic only. The replayed process's own I/O outside the rmw still runs: a driver that writes to a serial port, a CAN bus, or a socket sends whatever it computes from the recorded inputs to that device, and a replay runs faster than wall time and keeps running after its log is used up until you stop it. Replay a node that touches hardware or external sockets only where those devices are disconnected or safe to drive.
+The private shared-memory namespace isolates rmw traffic only. The replayed process's own I/O outside the rmw still runs: a driver that writes to a serial port, a CAN bus, or a socket sends whatever it computes from the recorded inputs to that device, and replay runs faster than wall time. Verification keeps running after its log is used up until you stop it. Replay a node that touches hardware or external sockets only where those devices are disconnected or safe to drive.
 
 Replay one recorded process, alone, with the same command it was recorded with:
 
@@ -49,6 +49,28 @@ cerulion ros2 run --replay-deliveries ./logs/my_node-4242.rdl.mcap my_pkg my_nod
 ```
 
 or set `CERULION_RMW_REPLAY=<log>` in the environment of that one process, however you start it, together with `RMW_IMPLEMENTATION=rmw_cerulion` as in the recording command above: only `rmw_cerulion` reads the variable, so a process started on another rmw ignores it and runs live on that rmw's own network. `cerulion ros2 launch` has no replay flag, because a replay is one process: replay each process a launch recorded with its own `cerulion ros2 run`, passing the arguments the launch gave it. A different command line is refused, and the refusal prints the recorded command line next to this process's. When the replay starts, `<log>.verdict.json` says `running`; the real verdict replaces it once the log is used up, so stop the process after the file no longer says `running` (Ctrl-C). A replay that crashes or is killed leaves `running`, never an earlier replay's verdict; a replay that cannot write the file (a read-only directory, a full disk) or cannot claim a private namespace slot is refused at `rmw_init`. Nothing else needs to run: no talker, no clock, no robot.
+
+## Replay with edits
+
+Use `--edit` to change parameters, add or remove nodes in the same process, or change which subscriptions the process takes from. This example tests a different parameter value and saves the new outputs:
+
+```bash
+cerulion ros2 run --replay-deliveries ./logs/my_node-4242.rdl.mcap --edit \
+  --input-bag ./companion.mcap --record-out ./edited.mcap \
+  my_pkg my_node --ros-args -p gain:=2.0
+```
+
+Give the replay flags before the package and executable. `--input-bag` and `--record-out` are optional and require `--edit`. Use `--verify` to select strict verification explicitly; it cannot be combined with `--edit`. `ros2 launch` accepts recording only. To start the edited process directly, set `RMW_IMPLEMENTATION=rmw_cerulion`, `CERULION_RMW_REPLAY=<log>` and `CERULION_RMW_REPLAY_MODE=edit`. Set `CERULION_RMW_REPLAY_INPUT_BAG` and `CERULION_RMW_REPLAY_RECORD_OUT` for the optional paths. The CLI refuses ambient replay settings that conflict with its flags.
+
+Keep the executable, or Python interpreter and script, the same. The recording format, ROS distribution and rmw build era must match. Rebuilding the process or library is allowed; the report includes the recorded and running library digests. A log marked not replayable is still refused.
+
+Nodes match by fully qualified name. Endpoints match by owning node, kind and resolved name. An ambiguous match is refused. Older logs identify owners by short name, so they cannot distinguish two owners with the same short name unless their declarations disambiguate the endpoint. Each subscription sees its own recorded sequence in order. An early take returns nothing, and deliveries to a removed endpoint are counted and dropped. A client gets a recorded response only for a live request with the matching sequence and body fingerprint. Serialized takes are unsupported.
+
+The companion bag feeds added subscriptions only. It must be finalized and use the current wire header and a compatible schema. Replay aligns frames between shared `/clock` samples by their sequence, source stamp and body. With no shared clock samples, it needs overlapping, monotone source stamps. The bag's MCAP timestamps do not determine delivery order. An added subscription without an accepted source receives no data. A transient local subscription can receive the latest retained sample when it joins.
+
+Edit replay writes `<log>.edit.json` with its status, provenance, deviations, alignment rule and counts of matching, changed, extra and missing outputs per publisher. It does not write a verification verdict. `--record-out` creates a new MCAP file and refuses to replace any existing file. Output frames use the source stamp of the stimulus. Outputs before any stimulus use stamp zero. Runs with the same output sequence and payloads produce the same bag bytes.
+
+Once the timeline ends and the executor returns from its last callback, edit replay drains or drops pending inputs, finalizes the output bag, writes the report and requests normal shutdown. Each `/clock` update gives the executor a turn to check ROS time timers, including the last update. Check the report for skipped inputs, early shutdown or capture failure before using the bag.
 
 ## The verdict
 
