@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -18,27 +18,46 @@ const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, li
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static NEXT_STATUS: AtomicU64 = AtomicU64::new(0);
 
-struct PrivateStatus(PathBuf);
+struct PrivateStatus {
+    dir: PathBuf,
+    path: PathBuf,
+}
 
 impl PrivateStatus {
-    fn new() -> Self {
-        let seq = NEXT_STATUS.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cerulion-ros2-edit-{}-{seq}.status.json",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
-        Self(path)
+    fn new() -> io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        for _ in 0..64 {
+            let seq = NEXT_STATUS.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = base.join(format!("cerulion-ros2-edit-{pid}-{nanos:x}-{seq}"));
+            match builder.create(&dir) {
+                Ok(()) => {
+                    let path = dir.join("status.json");
+                    return Ok(Self { dir, path });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a private status directory for ROS 2 edit replay",
+        ))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for PrivateStatus {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -175,7 +194,11 @@ impl<'a> ReportWatch<'a> {
 
 pub(super) fn supervise(mut command: Command, watch_status: bool) -> io::Result<i32> {
     let _signals = Signals::install()?;
-    let private_status = watch_status.then(PrivateStatus::new);
+    let private_status = if watch_status {
+        Some(PrivateStatus::new()?)
+    } else {
+        None
+    };
     if let Some(status) = &private_status {
         command.env(EDIT_STATUS_ENV, status.path());
     } else {
@@ -230,5 +253,34 @@ pub(super) fn supervise(mut command: Command, watch_status: bool) -> io::Result<
             }
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn private_status_creates_owner_only_dir_and_removes_it_on_drop() {
+        let status = PrivateStatus::new().expect("create private status directory");
+        let dir = status
+            .path()
+            .parent()
+            .expect("status path lives inside private directory")
+            .to_path_buf();
+        assert_eq!(dir, status.dir);
+        let mode = fs::metadata(&dir)
+            .expect("stat private status directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "private status dir must be owner-only");
+        fs::write(status.path(), b"{\"status\":\"complete\"}").expect("write status file");
+        assert!(status.path().exists());
+        drop(status);
+        assert!(
+            !dir.exists(),
+            "dropping PrivateStatus must remove its private directory and contents"
+        );
     }
 }

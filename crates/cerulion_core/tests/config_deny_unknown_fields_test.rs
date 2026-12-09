@@ -805,6 +805,18 @@ const UNDENIED_TYPES: &[(&str, &str, Classification, &str)] = &[
         Classification::ExemptWithReason,
         "the `telemetry.fires` declaration inside the same lenient `run.json` view; extra keys a newer robot adds are ignored by design",
     ),
+    (
+        "cerulion_cli_engine/src/ros2_edit.rs",
+        "Status",
+        Classification::ExemptWithReason,
+        "NO NAMED FIELDS: unit-variant status enum read from the internal edit-replay status file written by rmw_cerulion and read by the CLI supervisor in the same build",
+    ),
+    (
+        "cerulion_cli_engine/src/ros2_edit.rs",
+        "ReportStatus",
+        Classification::ExemptWithReason,
+        "not user-authored: internal child-to-supervisor JSON probe reading only `status` from the edit-replay status file emitted by rmw_cerulion",
+    ),
 ];
 
 // ─────────────────────────────────────────────────────────────────────────
