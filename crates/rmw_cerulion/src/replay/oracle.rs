@@ -148,8 +148,9 @@ pub(super) struct ResumeVerdict {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Verdict {
     /// `identical`, `diverged`, `input_mismatch`, `log_exhausted_early`,
-    /// `replay_stopped_early`, `watchdog` or `refused`; `running` until the
-    /// replay writes one of those.
+    /// `replay_stopped_early`, `watchdog`, `warmup_unconverged`,
+    /// `warmup_unobserved` or `refused`; `running` until the replay writes one
+    /// of those.
     pub verdict: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) resume: Option<ResumeVerdict>,

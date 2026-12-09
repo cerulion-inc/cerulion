@@ -145,6 +145,7 @@ pub(super) struct ResumePlan {
     pub client_next: BTreeMap<EntityId, i64>,
     pub waits: Vec<WaitRec>,
     pub takes: Vec<TakeRec>,
+    event_ks: Vec<u64>,
     graph: Vec<GraphRec>,
 }
 
@@ -162,7 +163,14 @@ impl ResumePlan {
     }
 
     pub fn graph_before_open(&self, k: u64, query: GraphQuery, name: &str) -> Option<(i32, u64)> {
-        self.graph[..self.graph.partition_point(|g| g.k <= k)]
+        let next = self.event_ks.partition_point(|&ek| ek <= k);
+        let ceiling = self
+            .event_ks
+            .get(next)
+            .copied()
+            .unwrap_or(self.open_k)
+            .min(self.open_k);
+        self.graph[..self.graph.partition_point(|g| g.k < ceiling)]
             .iter()
             .rev()
             .find(|g| g.query == query && g.name == name)
@@ -308,6 +316,7 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         client_next: BTreeMap::new(),
         waits: Vec::new(),
         takes: Vec::new(),
+        event_ks: Vec::new(),
         graph: Vec::new(),
     };
     let mut retained: BTreeMap<EntityId, u64> = metadata
@@ -461,6 +470,15 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
             _ => {}
         }
     }
+    plan.event_ks = plan
+        .waits
+        .iter()
+        .map(|w| w.k)
+        .chain(plan.takes.iter().map(|t| t.k))
+        .filter(|&k| k < open)
+        .collect();
+    plan.event_ks.sort_unstable();
+    plan.event_ks.dedup();
     Ok(plan)
 }
 
@@ -858,6 +876,19 @@ mod tests {
         assert_eq!(seconds_ns("-0.000000001"), Some(-1));
         for text in ["inf", "nan", "0.0000000001", "9223372037", "1e6"] {
             assert_eq!(seconds_ns(text), None);
+        }
+        for (at, preroll) in [
+            ("anchor:", "1"),
+            ("anchor:x", "1"),
+            ("nan", "1"),
+            ("1", "-1"),
+            ("1", "nan"),
+        ] {
+            assert_eq!(
+                ResumeRequest::parse(at, preroll).unwrap_err(),
+                ResumeRefusal::InvalidRequest,
+                "expected InvalidRequest for ({at}, {preroll})"
+            );
         }
     }
 }

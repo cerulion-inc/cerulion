@@ -74,21 +74,28 @@ class Registration {
         dlclose(h);
         return false;
     }
-    bool image(const char* path) {
+    static bool is_rmw_image(const char* path) {
         if (!path) return false;
         std::string_view s(path);
-        auto base = s.substr(s.find_last_of('/') + 1);
-        return (base == "librmw_cerulion.so" || base == "librmw_cerulion.dylib") && probe(path);
+        auto slash = s.find_last_of('/');
+        auto base = (slash == std::string_view::npos) ? s : s.substr(slash + 1);
+        return base == "librmw_cerulion.so" || base == "librmw_cerulion.dylib";
     }
     bool resolve() {
         if (probe("librmw_cerulion.so") || probe("librmw_cerulion.dylib")) return true;
 #if defined(__linux__)
-        if (dl_iterate_phdr([](dl_phdr_info* i, std::size_t, void* self) {
-            return static_cast<Registration*>(self)->image(i->dlpi_name) ? 1 : 0;
-        }, this)) return true;
+        std::string matched;
+        dl_iterate_phdr([](dl_phdr_info* i, std::size_t, void* out) {
+            if (!is_rmw_image(i->dlpi_name)) return 0;
+            *static_cast<std::string*>(out) = i->dlpi_name;
+            return 1;
+        }, &matched);
+        if (!matched.empty() && probe(matched.c_str())) return true;
 #elif defined(__APPLE__)
-        for (std::uint32_t i = 0; i < _dyld_image_count(); ++i)
-            if (image(_dyld_get_image_name(i))) return true;
+        for (std::uint32_t i = 0; i < _dyld_image_count(); ++i) {
+            const char* name = _dyld_get_image_name(i);
+            if (is_rmw_image(name) && probe(name)) return true;
+        }
 #endif
         return symbols(RTLD_DEFAULT);
     }
@@ -99,8 +106,8 @@ public:
     Registration(const Registration&) = delete;
     Registration& operator=(const Registration&) = delete;
     ~Registration() {
-        if (active_) unreg_(node_.c_str());
-        if (handle_) dlclose(handle_);
+        bool detached = !active_ || unreg_(node_.c_str());
+        if (detached && handle_) dlclose(handle_);
     }
     bool active() const { return active_; }
 };

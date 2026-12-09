@@ -50,7 +50,8 @@ fn forget_requests(key: usize) {
 }
 
 /// # Safety
-/// The registry must hold the client data alive while its sequence is set.
+/// `key` must be a valid, aligned, non-null pointer to a live `ClientData`
+/// allocation kept alive by the replay registry for the duration of this call.
 pub(crate) unsafe fn start_sequence_at(key: usize, first: i64) -> bool {
     let data = &*(key as *const ClientData);
     runtime::lock_unpoisoned(&data.client).is_some_and(|mut c| {
@@ -509,23 +510,22 @@ unsafe fn send_response_live(
             return RMW_RET_ERROR;
         };
         crate::replay::capture_output_body(&payload);
-        match server.send_response(&envelope, &payload) {
-            Ok(()) => {
-                pending(
-                    (
-                        (*service).data as usize,
-                        envelope.sequence,
-                        envelope.client_guid,
-                    ),
-                    false,
-                );
-                RMW_RET_OK
-            }
+        let ret = match server.send_response(&envelope, &payload) {
+            Ok(()) => RMW_RET_OK,
             Err(e) => {
                 tracing::error!(service = %data.service_name, error = %e, "send_response failed");
                 RMW_RET_ERROR
             }
-        }
+        };
+        pending(
+            (
+                (*service).data as usize,
+                envelope.sequence,
+                envelope.client_guid,
+            ),
+            false,
+        );
+        ret
     })
 }
 

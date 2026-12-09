@@ -3014,7 +3014,12 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 &data_ref.topic,
                 &node_data.name,
             );
-            crate::replay::on_entity_meta((*ptr).data as usize, durability, provisioned_depth);
+            let recorded_depth = if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+                history_request
+            } else {
+                provisioned_depth
+            };
+            crate::replay::on_entity_meta((*ptr).data as usize, durability, recorded_depth);
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
         list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);

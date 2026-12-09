@@ -466,13 +466,27 @@ fn flashback_options_refuse_conflicts_missing_modes_late_tokens_and_invalid_time
         ),
         (Launch, &["--resume-at", "1"], "requires cerulion ros2 run"),
         (Launch, &["--preroll", "2"], "requires cerulion ros2 run"),
-        (Run, &["pkg", "--anchor-every=2"], "must precede"),
+        (
+            Run,
+            &["--record-deliveries", "d", "pkg", "--anchor-every=2"],
+            "must precede",
+        ),
         (
             Run,
             &["--replay-deliveries", "log", "pkg", "exe", "--preroll", "1"],
             "must precede",
         ),
-        (Run, &["pkg", "exe", "--resume-at=anchor:0"], "must precede"),
+        (
+            Run,
+            &[
+                "--replay-deliveries",
+                "log",
+                "pkg",
+                "exe",
+                "--resume-at=anchor:0",
+            ],
+            "must precede",
+        ),
         (Run, &["--preroll=-1"], "invalid"),
         (Run, &["--resume-at=anchor:-1"], "invalid"),
         (Run, &["--resume-at=NaN"], "invalid"),
@@ -484,5 +498,14 @@ fn flashback_options_refuse_conflicts_missing_modes_late_tokens_and_invalid_time
     ] {
         let e = split_delivery_flags(verb, &args(tokens)).unwrap_err();
         assert!(usage_err(e).contains(reason), "{tokens:?}");
+    }
+    for tokens in [
+        &["pkg", "exe", "--preroll", "3"][..],
+        &["pkg", "--anchor-every=2"][..],
+        &["pkg", "exe", "--resume-at=anchor:0"][..],
+    ] {
+        let (req, rest) = split_delivery_flags(Run, &args(tokens)).unwrap();
+        assert_eq!(req, None);
+        assert_eq!(rest, args(tokens));
     }
 }

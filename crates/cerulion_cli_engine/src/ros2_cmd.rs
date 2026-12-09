@@ -324,6 +324,18 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
                     v.to_string_lossy()
                 )));
             }
+            if matches!(req, DeliveryRequest::Replay(_)) {
+                for key in ["CERULION_RMW_RESUME_AT", "CERULION_RMW_RESUME_PREROLL"] {
+                    if let Some(v) = ambient(key) {
+                        return Err(CliError::Validation(format!(
+                            "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG}: \
+                            {key}={} is set in the environment and conflicts with full-run \
+                            replay; unset it or pass --resume-at",
+                            v.to_string_lossy()
+                        )));
+                    }
+                }
+            }
             let log = absolute(log)?;
             if !log.is_file() {
                 return Err(CliError::Validation(format!(

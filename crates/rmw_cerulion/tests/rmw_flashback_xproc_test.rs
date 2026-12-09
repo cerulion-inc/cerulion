@@ -54,6 +54,8 @@ struct Accumulator {
     drift: bool,
 }
 
+/// # Safety
+/// `ctx` must point to a live `Accumulator` and `out` must be writable for `cap` bytes when non-null.
 unsafe extern "C" fn snapshot(ctx: *mut c_void, out: *mut u8, cap: usize) -> isize {
     if !out.is_null() && cap == 8 {
         std::ptr::copy_nonoverlapping(
@@ -64,6 +66,9 @@ unsafe extern "C" fn snapshot(ctx: *mut c_void, out: *mut u8, cap: usize) -> isi
     }
     8
 }
+
+/// # Safety
+/// `ctx` must point to a live `Accumulator`; `src` and `phases` must be readable for `n` and `timers`.
 unsafe extern "C" fn restore(
     ctx: *mut c_void,
     src: *const u8,
@@ -80,6 +85,9 @@ unsafe extern "C" fn restore(
     s.restores += 1;
     true
 }
+
+/// # Safety
+/// `ctx` must point to a live `Accumulator` and `out` must be writable for `cap` elements when non-null.
 unsafe extern "C" fn timers(ctx: *mut c_void, out: *mut TimerPhase, cap: usize) -> isize {
     if !out.is_null() && cap == 1 {
         out.write(TimerPhase {
@@ -102,9 +110,12 @@ fn flashback_process() {
     let Ok(case) = env::var(SCENARIO) else {
         return;
     };
+    // SAFETY: `execute` runs in an isolated child process owning all RMW handles it allocates.
     unsafe { execute(&case) }
 }
 
+/// # Safety
+/// Calls the `rmw_cerulion` C ABI directly; caller must run inside the isolated child fixture process.
 unsafe fn execute(case: &str) {
     let recording = env::var_os(RECORD).is_some();
     let time = message(
@@ -389,6 +400,8 @@ unsafe fn execute(case: &str) {
     assert_eq!(rmw_init_options_fini(&mut options), 0);
 }
 
+/// # Safety
+/// `context` and `publisher` must be live RMW handles from the active fixture session.
 unsafe fn two_executors(
     context: &mut ffi::rmw_context_t,
     publisher: *mut ffi::rmw_publisher_t,
@@ -402,6 +415,8 @@ unsafe fn two_executors(
         captured: mpsc::SyncSender<()>,
         restores: AtomicU32,
     }
+    /// # Safety
+    /// `ctx` must point to a live `State` and `dst` must be writable when `n == 1`.
     unsafe extern "C" fn capture(ctx: *mut c_void, dst: *mut u8, n: usize) -> isize {
         if n == 1 {
             dst.write(73);
@@ -411,6 +426,8 @@ unsafe fn two_executors(
         }
         1
     }
+    /// # Safety
+    /// `ctx` must point to a live `State` and `src` must be readable for `n` bytes.
     unsafe extern "C" fn restore(
         ctx: *mut c_void,
         src: *const u8,
@@ -554,7 +571,7 @@ impl Run {
         .env_remove(RECORD)
         .env_remove(REPLAY)
         .env_remove(RESUME)
-        .env("CERULION_RMW_RESUME_PREROLL", "4")
+        .env_remove("CERULION_RMW_RESUME_PREROLL")
         .env("CERULION_RMW_ANCHOR_EVERY", "4")
         .env(SCENARIO, case);
         if record {
@@ -564,6 +581,7 @@ impl Run {
         }
         if let Some(target) = target {
             c.env(RESUME, target);
+            c.env("CERULION_RMW_RESUME_PREROLL", "4");
         }
         let out = c.output().unwrap();
         assert!(

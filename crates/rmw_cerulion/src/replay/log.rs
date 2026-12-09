@@ -7,7 +7,7 @@
 //!
 //! | channel | records |
 //! |---|---|
-//! | [`CH_PROCESS`] | the process header (first message), node and entity declarations, a `not_replayable` mark, the trailer (last message) |
+//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata and anchor records, a `not_replayable` mark, the trailer (last message) |
 //! | [`CH_WAITS`] | every `rmw_wait` return |
 //! | [`CH_DELIVERIES`] | every take (message, request, response) and every graph-query answer |
 //! | [`CH_OUTPUTS`] | every output (publish, request, response) as a 64-bit FNV-1a hash of its payload |
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use cerulion_bag::{BagCompleteness, BagReader, BagWriter, BagWriterConfig, FileSink, TopicSchema};
 use serde::{Deserialize, Serialize};
 
-/// Channel of the process header, node and entity declarations and the trailer.
+/// Channel of the process header, node/entity/metadata/anchor records, refusal mark and trailer.
 pub(crate) const CH_PROCESS: &str = "rdl/process";
 /// Channel of the `rmw_wait` returns.
 pub(crate) const CH_WAITS: &str = "rdl/waits";
@@ -44,7 +44,6 @@ pub(crate) const SCHEMA_NAME: &str = "cerulion_rmw/DeliveryLogRecord";
 pub(crate) const PROCESS_ATTACHMENT: &str = "rdl/process.json";
 /// The delivery log's file suffix.
 pub(crate) const LOG_SUFFIX: &str = ".rdl.mcap";
-/// The current binary record encoding.
 pub(crate) const RECORD_VERSION: u8 = 2;
 /// The MCAP library string stamped in the header (fixed, never build info).
 const LIBRARY: &str = "rmw_cerulion delivery log";
@@ -750,11 +749,7 @@ impl<'a> Dec<'a> {
         Ok(n)
     }
     fn ids(&mut self) -> Result<Vec<EntityId>, String> {
-        let n = self.u32()? as usize;
-        // Bound the count by what the buffer can hold BEFORE allocating.
-        if n > (self.buf.len() - self.at) / 4 {
-            return Err(format!("id list of {n} exceeds the record"));
-        }
+        let n = self.count(4)?;
         (0..n).map(|_| self.u32()).collect()
     }
 }

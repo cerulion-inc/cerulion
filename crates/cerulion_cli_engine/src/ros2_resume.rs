@@ -77,12 +77,14 @@ impl Options {
             at,
             preroll,
         } = self;
-        if let Some((flag, _)) = rest
-            .iter()
-            .filter_map(|s| delivery_flag_token(s))
-            .find(|(f, _)| matches!(*f, ANCHOR | AT | PREROLL))
-        {
-            return Err(usage(format!("{flag} must precede the ROS arguments")));
+        if request.is_some() {
+            if let Some((flag, _)) = rest
+                .iter()
+                .filter_map(|s| delivery_flag_token(s))
+                .find(|(f, _)| matches!(*f, ANCHOR | AT | PREROLL))
+            {
+                return Err(usage(format!("{flag} must precede the ROS arguments")));
+            }
         }
         if anchor.is_some() && !matches!(request, Some(DeliveryRequest::Record(_))) {
             return Err(usage(format!("{ANCHOR} requires {RECORD_DELIVERIES_FLAG}")));

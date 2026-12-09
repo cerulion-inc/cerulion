@@ -925,8 +925,10 @@ impl Recorder {
 /// body hash captured.
 pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_ret_t) -> rmw_ret_t {
     let m = mode();
-    if matches!(m, Mode::Replay(p) if p.resume_output_blocked()) {
-        return RMW_RET_ERROR;
+    if let Mode::Replay(p) = m {
+        if p.refuse_if_resume_output_blocked() {
+            return RMW_RET_ERROR;
+        }
     }
     if matches!(m, Mode::Off | Mode::Refused(_)) {
         return live();
@@ -1065,6 +1067,7 @@ pub(crate) struct Recorder {
 impl Recorder {
     fn start(dir: &Path) -> Result<Recorder, String> {
         let interval = std::env::var_os("CERULION_RMW_ANCHOR_EVERY")
+            .filter(|s| !s.is_empty())
             .map_or(Some(10_000_000_000), |s| {
                 s.to_str().and_then(flashback::seconds_ns)
             })
@@ -1333,6 +1336,12 @@ impl Recorder {
     }
 
     fn enter_wait(&self, thread: u32, timeout_ns: i64) {
+        THREAD_EXIT_CLEANUP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(ThreadExitCleanup(thread));
+            }
+        });
         let mut b = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
         b = self
             .barrier_cv
@@ -1340,13 +1349,7 @@ impl Recorder {
             .unwrap_or_else(|e| e.into_inner());
         b.completed_wait.entry(thread).or_default();
         b.in_wait += 1;
-        if timeout_ns == 0
-            || b.in_wait != b.completed_wait.len()
-            || b.completed_wait
-                .iter()
-                .any(|(id, done)| *id != thread && !done)
-            || !state_hooks::registered()
-        {
+        if timeout_ns == 0 || b.in_wait != b.completed_wait.len() || !state_hooks::registered() {
             return;
         }
         let clock = b.ros_ns;
@@ -1387,8 +1390,17 @@ impl Recorder {
             .barrier_cv
             .wait_while(b, |b| b.capturing)
             .unwrap_or_else(|e| e.into_inner());
-        b.in_wait -= 1;
+        b.in_wait = b.in_wait.saturating_sub(1);
         b.completed_wait.insert(thread, true);
+    }
+
+    fn forget_thread(&self, thread: u32) {
+        let b = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .barrier_cv
+            .wait_while(b, |b| b.capturing)
+            .unwrap_or_else(|e| e.into_inner());
+        b.completed_wait.remove(&thread);
     }
 
     unsafe fn wait(
@@ -1415,8 +1427,16 @@ impl Recorder {
             (t.sec as i128 * 1_000_000_000 + t.nsec as i128).min(i64::MAX as i128) as i64
         };
         self.enter_wait(thread, timeout_ns);
-        let ret = live();
-        self.leave_wait(thread);
+        struct WaitLeave<'a>(&'a Recorder, u32);
+        impl Drop for WaitLeave<'_> {
+            fn drop(&mut self) {
+                self.0.leave_wait(self.1);
+            }
+        }
+        let ret = {
+            let _leave = WaitLeave(self, thread);
+            live()
+        };
         let ready: Vec<EntityId> = {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             arrays.entities(&reg).iter().map(|e| e.id).collect()
@@ -1435,10 +1455,6 @@ impl Recorder {
     }
 }
 
-// ===========================================================================
-// Player
-// ===========================================================================
-
 struct CaptureRelease<'a>(&'a Recorder);
 impl Drop for CaptureRelease<'_> {
     fn drop(&mut self) {
@@ -1451,10 +1467,29 @@ impl Drop for CaptureRelease<'_> {
     }
 }
 
+struct ThreadExitCleanup(u32);
+impl Drop for ThreadExitCleanup {
+    fn drop(&mut self) {
+        if let Some(Mode::Record(r)) = MODE.get() {
+            r.forget_thread(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_EXIT_CLEANUP: std::cell::RefCell<Option<ThreadExitCleanup>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// ===========================================================================
+// Player
+// ===========================================================================
+
 struct PlayState {
     current_k: u64,
     restored: bool,
     restoring: bool,
+    clients_seeded: bool,
     parked: HashSet<u32>,
     drain_polls: HashMap<u32, u8>,
     takes: TakeQueues,
@@ -1594,9 +1629,17 @@ impl Player {
     fn load(path: &Path) -> Result<Player, String> {
         let log = LoadedLog::read(path).map_err(|e| format!("rmw_cerulion replay refused: {e}"))?;
         let live = live_header();
-        let mut resume = if let Some(at) = std::env::var_os("CERULION_RMW_RESUME_AT") {
-            let preroll =
-                std::env::var_os("CERULION_RMW_RESUME_PREROLL").unwrap_or_else(|| "15".into());
+        let resume_at = std::env::var_os("CERULION_RMW_RESUME_AT").filter(|s| !s.is_empty());
+        let resume_preroll =
+            std::env::var_os("CERULION_RMW_RESUME_PREROLL").filter(|s| !s.is_empty());
+        if resume_at.is_none() && resume_preroll.is_some() {
+            return Err(
+                "rmw_cerulion resume refused: CERULION_RMW_RESUME_PREROLL requires CERULION_RMW_RESUME_AT"
+                    .into(),
+            );
+        }
+        let mut resume = if let Some(at) = resume_at {
+            let preroll = resume_preroll.unwrap_or_else(|| "15".into());
             let req =
                 ResumeRequest::parse(at.to_str().unwrap_or(""), preroll.to_str().unwrap_or(""))
                     .map_err(|r| r.to_string())?;
@@ -1706,6 +1749,7 @@ impl Player {
                 current_k: 0,
                 restored: false,
                 restoring: false,
+                clients_seeded: false,
                 parked: HashSet::new(),
                 drain_polls: HashMap::new(),
                 takes: TakeQueues::new(&takes, torn),
@@ -2032,6 +2076,19 @@ impl Player {
                     return RMW_RET_TIMEOUT;
                 }
                 let mut st = self.lock();
+                if let Some(plan) = &self.resume {
+                    if plan.anchor.is_none() && !st.clients_seeded && window.k >= plan.pre_k {
+                        st.clients_seeded = true;
+                        drop(st);
+                        let seeded = self.seed_clients(plan);
+                        st = self.lock();
+                        if let Err(e) = seeded {
+                            self.refuse(&mut st, e.to_string(), "run");
+                            arrays.null_all();
+                            return RMW_RET_ERROR;
+                        }
+                    }
+                }
                 st.current_k = st.current_k.max(unit.key);
                 if unit.first {
                     st.oracle.event(live, window.k);
@@ -2104,12 +2161,24 @@ impl Player {
         }
     }
 
-    fn resume_output_blocked(&self) -> bool {
-        self.resume.is_some() && {
-            let st = self.lock();
-            st.refused.is_some()
-                || !st.restored && (!st.parked.is_empty() || !st.drain_polls.is_empty())
+    fn refuse_if_resume_output_blocked(&self) -> bool {
+        if self.resume.is_none() {
+            return false;
         }
+        let mut st = self.lock();
+        if st.refused.is_some() {
+            return true;
+        }
+        if !st.restored && (!st.parked.is_empty() || !st.drain_polls.is_empty()) {
+            self.refuse(
+                &mut st,
+                "rmw_cerulion resume refused: output attempted during the pre-restore drain barrier"
+                    .to_string(),
+                "run",
+            );
+            return true;
+        }
+        false
     }
 
     fn next_wait(&self, thread: u32, zero: bool) -> Result<(&Gate, usize, Turn), rmw_ret_t> {
@@ -2169,15 +2238,25 @@ impl Player {
             {
                 st.restoring = true;
                 drop(st);
-                let result =
-                    state_hooks::restore(&anchor.states).and_then(|()| self.seed_clients(plan));
+                struct RestoreReset<'a>(&'a Player);
+                impl Drop for RestoreReset<'_> {
+                    fn drop(&mut self) {
+                        let mut st = self.0.lock();
+                        st.restoring = false;
+                        self.0.restore_cv.notify_all();
+                    }
+                }
+                let result = {
+                    let _reset = RestoreReset(self);
+                    state_hooks::restore(&anchor.states).and_then(|()| self.seed_clients(plan))
+                };
                 st = self.lock();
-                st.restoring = false;
                 if let Err(e) = result {
                     self.refuse(&mut st, e.to_string(), "run");
                     return Err(RMW_RET_ERROR);
                 }
                 st.restored = true;
+                st.clients_seeded = true;
                 self.restore_cv.notify_all();
                 return Ok(());
             }
@@ -2209,6 +2288,9 @@ impl Player {
                 .rec
                 .ok_or_else(|| ResumeRefusal::RestoreFailed(ent.name.clone()))?;
             let first = plan.client_next.get(&id).copied().unwrap_or(1);
+            // SAFETY: holding `self.registry` guarantees `*key` has not yet
+            // passed `rmw_destroy_client`'s `on_entity_destroyed` removal, so
+            // it points to a live, aligned `ClientData` allocation.
             if !unsafe { services::start_sequence_at(*key, first) } {
                 return Err(ResumeRefusal::RestoreFailed(ent.name.clone()));
             }
