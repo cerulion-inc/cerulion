@@ -438,13 +438,6 @@ pub fn runtime() -> Result<&'static Runtime, String> {
     // the transport constructor below keeps that ceiling.
     #[cfg(unix)]
     cerulion_core::fd_limit::raise_open_file_limit_for_embedding_host();
-    let transport = TransportManager::init(TransportConfig {
-        node_name: format!("rmw_cerulion_{}", std::process::id()),
-        ..Default::default()
-    })
-    .or_else(|_| TransportManager::get())
-    .map_err(|e| format!("transport init failed: {e}"))?;
-
     let topic_scope = cerulion_core::transport::egress_scope::RunTopicScope::from_values(
         std::env::var("CERULION_NETWORK").ok().as_deref(),
         std::env::var(cerulion_core::transport::egress_scope::RUN_SCOPE_ENV)
@@ -452,6 +445,26 @@ pub fn runtime() -> Result<&'static Runtime, String> {
             .as_deref(),
     )
     .map_err(|error| error.to_string())?;
+    let transport_config = TransportConfig {
+        node_name: format!("rmw_cerulion_{}", std::process::id()),
+        ..Default::default()
+    };
+    let transport = if crate::replay::is_replay() {
+        let (transport, slot) =
+            cerulion_core::resim_slots::init_process_resim_transport(transport_config)
+                .map_err(|e| format!("replay transport init failed: {e}"))?;
+        let prefix = transport.iox_config().global.prefix.to_string();
+        tracing::info!(
+            slot,
+            prefix = %prefix,
+            "rmw_cerulion replay running on private shared-memory namespace"
+        );
+        transport
+    } else {
+        TransportManager::init(transport_config)
+            .or_else(|_| TransportManager::get())
+            .map_err(|e| format!("transport init failed: {e}"))?
+    };
     let graph_registry =
         crate::replay::cross_process_graph_allowed().then(|| transport.open_rmw_graph_writer());
     let rt = Runtime {

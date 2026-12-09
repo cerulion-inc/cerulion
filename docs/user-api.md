@@ -2666,17 +2666,19 @@ Runtime controls (`cerulion graph run`, `node run`):
   The ONE exception: `--record` + an explicit block declaring `ingress:` is
   refused (naming both workarounds: recorded ingress re-injection
   is not replay-faithful). Re-execution (`cerulion bag play --resim all`)
-  is structurally network-inert (the bag is the input, and a replay must
-  match the live run): it runs on a private shared-memory namespace of its
-  own and Cerulion opens no network session for it, but a re-executed
-  node's own device or network I/O still runs (see the `bag play --resim`
-  row under [Other](#other)). Plain playback (`cerulion bag play` without
-  `--resim`) and a ROS 2 delivery replay
-  (`cerulion ros2 run --replay-deliveries`) are not: each publishes on
-  this machine's shared-memory namespace, where every live subscriber
-  here receives it and a Cerulion process that serves topics to the
-  network can carry it to other machines (see the `bag play` row under
-  [Other](#other), and `docs/ros2_replay.md` ("Replaying")).
+  and ROS 2 delivery replay (`cerulion ros2 run --replay-deliveries`) are
+  structurally network-inert (the recording is the input, and a replay must
+  match the live run): each runs on a private shared-memory namespace of its
+  own (`cer_resim_<slot>_`, from the same 256-slot pool) and Cerulion opens
+  no network session for it, so neither live subscribers nor `cerulion-netd`
+  or `cerulion-remoted` on this machine see its frames. A replayed node's
+  own device or network I/O outside Cerulion still runs (see the
+  `bag play --resim` row under [Other](#other) and `docs/ros2_replay.md`
+  ("Replaying")). Plain playback (`cerulion bag play` without `--resim`) is
+  not isolated: it publishes on this machine's shared-memory namespace,
+  where every live subscriber here receives it and a Cerulion process that
+  serves topics to the network can carry it to other machines (see the
+  `bag play` row under [Other](#other)).
 - `--time-source virtual`/`external` keep the network INERT (replay-class);
   `graph profile` is local-only by design.
 

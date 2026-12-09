@@ -116,14 +116,16 @@ namespace under their declared topic names, so while a `cerulion-netd` (or
 another gateway on this machine) exports one of those topics for another run,
 the profile run's live frames can leave the machine too (the same
 shared-namespace caveat as plain `cerulion bag play`). Re-execution
-(`cerulion bag play <bag> --resim all`) is likewise network-inert by
-construction (the bag is the input, and a replay must match the live run):
-it runs on a private shared-memory namespace, so neither `cerulion-netd` nor
+(`cerulion bag play <bag> --resim all`) and ROS 2 delivery replay
+(`cerulion ros2 run --replay-deliveries`) are likewise network-inert by
+construction (the recording is the input, and a replay must match the live
+run): each runs on a private shared-memory namespace (`cer_resim_<slot>_`,
+from a shared 256-slot pool), so neither `cerulion-netd` nor
 `cerulion-remoted` on the same machine sees its frames. Cerulion opens no
-network session for it, but a re-executed node that drives hardware or
+network session for either, but a replayed node that drives hardware or
 another network directly (for example a robot's own command channel opened
-in `init`) still does so; run a resim of such a node only where its devices
-are safe to drive or disconnected.
+in `init`, a serial port, or a CAN bus) still does so; run a replay of such
+a node only where its devices are safe to drive or disconnected.
 
 ## Local inspection and compatibility
 

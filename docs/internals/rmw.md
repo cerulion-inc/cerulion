@@ -1290,7 +1290,15 @@ them (user page: `docs/ros2_replay.md`). `CERULION_RMW_DELIVERY_LOG=<dir>` and
 call (`replay::mode()`, a `OnceLock<Mode>`); setting both, an unwritable log
 directory, a log of another process and a log marked not replayable all resolve to
 `Mode::Refused`, which `rmw_init` returns as `RMW_RET_ERROR` with the reason on
-stderr and on rcl's error channel.
+stderr and on rcl's error channel. When `CERULION_RMW_REPLAY` is active,
+`runtime::runtime()` initializes `TransportManager` through
+`cerulion_core::resim_slots::init_process_resim_transport` onto a claimed
+private `cer_resim_<slot:08x>_` namespace (sharing the 256-slot pool and lock
+protocol with `cerulion bag play --resim`) so replayed publishes and service
+traffic never reach the host's live `iox2_` namespace. If no slot is free or
+`TransportManager` was already initialized on another namespace, `rmw_init`
+records a `refused` verdict at `start` via `replay::refuse_at_start` and returns
+`RMW_RET_ERROR`.
 
 **Cost when off.** Every hooked entry point (`rmw_wait`, every take entry, every
 publish, `send_request`/`send_response`, the five graph queries, entity create and

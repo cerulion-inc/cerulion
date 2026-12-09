@@ -30,6 +30,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cerulion_core::resim_slots::resim_namespace_slot;
 use cerulion_core::testing::{
     child_iceoryx_config, IsolatedRoot, CHILD_IOX2_PREFIX_ENV, CHILD_IOX2_ROOT_ENV,
 };
@@ -43,13 +44,15 @@ use cerulion_core::wire::MaxSliceLen;
 use iceoryx2::node::NodeBuilder;
 use iceoryx2::prelude::ServiceName;
 use iceoryx2::service::ipc_threadsafe::Service as CerService;
-use rmw_cerulion::ffi::{self, RMW_RET_OK};
+use rmw_cerulion::ffi::{self, RMW_RET_ERROR, RMW_RET_OK};
 use rmw_cerulion::*;
 
 /// Set to "1" only on a spawned child, so a bare `-- --ignored` run does nothing.
 const ENV_CHILD: &str = "CER_RMW_GRAPH_XPROC_CHILD";
 /// Set to "1" on a child that installs [`PanicOnGraphReport`] before rmw init.
 const ENV_PANICKING_LOG: &str = "CER_RMW_GRAPH_XPROC_PANICKING_LOG";
+const ENV_PREINIT_SHARED_TRANSPORT: &str = "CER_RMW_GRAPH_XPROC_PREINIT_SHARED";
+const ENV_EXPECT_INIT_ERR: &str = "CER_RMW_GRAPH_XPROC_EXPECT_INIT_ERR";
 const CHILD_TEST: &str = "subprocess_child_rmw_process";
 /// The longest a child may take to answer one command before the parent kills
 /// it and fails. It turns a wedged child into a failed test, not a hung one.
@@ -66,6 +69,14 @@ const RMW_RET_BAD_ALLOC: i32 = 10;
 // =====================================================================
 // Type support: `rmw_gx__msg/<Name>` is the ROS graph type `rmw_gx/msg/<Name>`.
 // =====================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PointMsg {
+    x: f64,
+    y: f64,
+    z: f64,
+}
 
 fn cstr(s: &str) -> *const c_char {
     CString::new(s).expect("cstr").into_raw()
@@ -296,6 +307,7 @@ impl tracing::Subscriber for PanicOnGraphReport {
 // =====================================================================
 
 struct ChildState {
+    context: *mut ffi::rmw_context_t,
     node: *mut ffi::rmw_node_t,
     type_supports: HashMap<String, usize>,
     publishers: HashMap<String, *mut ffi::rmw_publisher_t>,
@@ -450,6 +462,53 @@ impl ChildState {
                 self.held_slots.clear();
                 "ok".into()
             }
+            ["prefix"] => {
+                let rt = rmw_cerulion::runtime::runtime().expect("runtime");
+                rt.transport.iox_config().global.prefix.to_string()
+            }
+            ["root_path"] => {
+                let rt = rmw_cerulion::runtime::runtime().expect("runtime");
+                String::from(rt.transport.iox_config().global.root_path())
+            }
+            ["send", topic, x, y, z] => {
+                let p = *self.publishers.get(*topic).expect("publisher to send on");
+                let msg = PointMsg {
+                    x: x.parse().expect("x"),
+                    y: y.parse().expect("y"),
+                    z: z.parse().expect("z"),
+                };
+                let ret = rmw_publish(
+                    p,
+                    &msg as *const PointMsg as *const c_void,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(ret, RMW_RET_OK, "rmw_publish on {topic}");
+                "ok".into()
+            }
+            ["take", topic] => {
+                let s = *self
+                    .subscriptions
+                    .get(*topic)
+                    .expect("subscription to take from");
+                let mut msg = PointMsg::default();
+                let mut taken = false;
+                let ret = rmw_take(
+                    s,
+                    &mut msg as *mut PointMsg as *mut c_void,
+                    &mut taken,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(ret, RMW_RET_OK, "rmw_take on {topic}");
+                if taken {
+                    format!("got:{},{},{}", msg.x, msg.y, msg.z)
+                } else {
+                    "none".into()
+                }
+            }
+            ["shutdown"] => {
+                assert_eq!(rmw_shutdown(self.context), RMW_RET_OK, "rmw_shutdown");
+                "ok".into()
+            }
             other => panic!("unknown child command {other:?}"),
         }
     }
@@ -495,31 +554,54 @@ fn subprocess_child_rmw_process() {
         tracing::subscriber::set_global_default(PanicOnGraphReport)
             .expect("the first subscriber of this process");
     }
-    let config = child_iceoryx_config().expect("the parent sets the isolated root");
-    // The singleton first, on the isolated root; `runtime()` then adopts it.
-    let manager = TransportManager::init_with_config(
-        TransportConfig {
-            node_name: format!("rmw_cerulion_{}", std::process::id()),
-            ..Default::default()
-        },
-        config,
-    )
-    .expect("the child initialises the transport on the isolated root");
+    let is_replay = std::env::var_os("CERULION_RMW_REPLAY").is_some_and(|v| !v.is_empty());
+    let preinit_shared =
+        !is_replay || std::env::var(ENV_PREINIT_SHARED_TRANSPORT).as_deref() == Ok("1");
+    let preinit_manager = if preinit_shared {
+        let config = child_iceoryx_config().expect("the parent sets the isolated root");
+        Some(
+            TransportManager::init_with_config(
+                TransportConfig {
+                    node_name: format!("rmw_cerulion_{}", std::process::id()),
+                    ..Default::default()
+                },
+                config,
+            )
+            .expect("the child initialises the transport on the isolated root"),
+        )
+    } else {
+        None
+    };
     let mut out = std::io::stdout().lock();
     unsafe {
         let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
         let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
         assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
         let context: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
-        assert_eq!(rmw_init(&*options, context), RMW_RET_OK);
+        let init_ret = rmw_init(&*options, context);
+        if std::env::var(ENV_EXPECT_INIT_ERR).as_deref() == Ok("1") {
+            let transport_live = TransportManager::get().is_ok();
+            writeln!(out).expect("reply");
+            writeln!(
+                out,
+                "{REPLY}init_ret:{init_ret}:transport_live:{transport_live}"
+            )
+            .expect("reply");
+            out.flush().expect("flush");
+            std::process::exit(0);
+        }
+        assert_eq!(init_ret, RMW_RET_OK);
         let node = rmw_create_node(context, cstr("graph_xproc_child"), cstr("/"));
         assert!(!node.is_null(), "node");
         let rt = rmw_cerulion::runtime::runtime().expect("runtime");
-        assert!(
-            std::sync::Arc::ptr_eq(&rt.transport, &manager),
-            "the rmw runtime did not adopt the isolated transport"
-        );
+        if let Some(manager) = preinit_manager {
+            assert!(
+                std::sync::Arc::ptr_eq(&rt.transport, &manager),
+                "the rmw runtime did not adopt the isolated transport"
+            );
+        }
         let mut state = ChildState {
+            context,
             node,
             type_supports: HashMap::new(),
             publishers: HashMap::new(),
@@ -565,6 +647,58 @@ impl Child {
     }
 
     fn spawn_with(root: &IsolatedRoot, name: &'static str, envs: &[(&str, &str)]) -> Child {
+        Self::spawn_in(root, None, name, envs)
+    }
+
+    fn spawn_in(
+        root: &IsolatedRoot,
+        cwd: Option<&std::path::Path>,
+        name: &'static str,
+        envs: &[(&str, &str)],
+    ) -> Child {
+        let mut child = Self::spawn_raw(root, cwd, name, envs);
+        assert_eq!(child.reply("start"), "ready");
+        child
+    }
+
+    fn spawn_expecting_init_reply(
+        root: &IsolatedRoot,
+        cwd: Option<&std::path::Path>,
+        name: &'static str,
+        envs: &[(&str, &str)],
+    ) -> (String, Vec<String>) {
+        let mut child = Self::spawn_raw(root, cwd, name, envs);
+        let reply = child.reply("init_ret");
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        loop {
+            match child.process.try_wait().expect("try_wait") {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "child {} exited with {status}",
+                        child.name
+                    );
+                    break;
+                }
+                None if Instant::now() > deadline => {
+                    panic!("child {} did not exit in {REPLY_DEADLINE:?}", child.name)
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        if let Some(reader) = child.stderr_reader.take() {
+            reader.join().expect("stderr reader");
+        }
+        let lines = child.stderr.lock().expect("stderr lines").clone();
+        (reply, lines)
+    }
+
+    fn spawn_raw(
+        root: &IsolatedRoot,
+        cwd: Option<&std::path::Path>,
+        name: &'static str,
+        envs: &[(&str, &str)],
+    ) -> Child {
         let exe = std::env::current_exe().expect("current_exe");
         let mut command = std::process::Command::new(exe);
         command
@@ -581,6 +715,9 @@ impl Child {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -608,16 +745,14 @@ impl Child {
                 sink.lock().expect("stderr lines").push(line);
             }
         });
-        let mut child = Child {
+        Child {
             name,
             process,
             stdin,
             replies,
             stderr,
             stderr_reader: Some(stderr_reader),
-        };
-        assert_eq!(child.reply("start"), "ready");
-        child
+        }
     }
 
     fn reply(&mut self, what: &str) -> String {
@@ -1077,17 +1212,33 @@ fn a_listing_whose_gather_cannot_open_returns_its_own_topics_and_warns_once() {
     assert_eq!(count(&log, HEARD_AGAIN), 1, "{log:#?}");
 }
 
+/// Write `config/iceoryx2.toml` under `dir` so a child whose `Config::global_config()`
+/// resolves from its working directory uses `root` instead of `/tmp/iceoryx2/`.
+fn write_iox_config(dir: &std::path::Path, root: &IsolatedRoot) {
+    let config_dir = dir.join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    std::fs::write(
+        config_dir.join("iceoryx2.toml"),
+        format!(
+            "[global]\nroot-path = \"{}\"\nprefix = \"{}\"\n",
+            root.root, root.prefix
+        ),
+    )
+    .expect("write iceoryx2.toml");
+}
+
 #[test]
 #[serial]
 fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
     let root = IsolatedRoot::mint("rgxm");
     let logs = ScratchDir::mint("rgx_delivery_logs");
+    let cfg_dir = ScratchDir::mint("rgxm_cfg");
+    write_iox_config(&cfg_dir.0, &root);
     let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
     let p = prefix("m");
     let mut talker = Child::spawn(&root, "talker");
     assert_eq!(talker.ask(&format!("pub {p}/live Live")), "ok");
 
-    // Recording keeps the live answer: both ways.
     let mut recorder = Child::spawn_with(
         &root,
         "recorder",
@@ -1097,6 +1248,7 @@ fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
     let both = format!("{p}/live=rmw_gx/msg/Live;{p}/replayed=rmw_gx/msg/Replayed");
     assert_eq!(recorder.ask(&format!("list {p}")), both);
     assert_eq!(talker.ask(&format!("list {p}")), both);
+    assert_eq!(recorder.ask("shutdown"), "ok");
     recorder.exit_without_destroying();
     assert_eq!(
         talker.ask(&format!("list {p}")),
@@ -1109,8 +1261,22 @@ fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
         .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
         .expect("the recorder wrote a delivery log");
     let log = log.to_str().expect("utf-8 path").to_string();
-    let mut replayed =
-        Child::spawn_with(&root, "replayed", &[("CERULION_RMW_REPLAY", log.as_str())]);
+    let mut replayed = Child::spawn_in(
+        &root,
+        Some(&cfg_dir.0),
+        "replayed",
+        &[("CERULION_RMW_REPLAY", log.as_str())],
+    );
+    let replay_prefix = replayed.ask("prefix");
+    assert!(
+        resim_namespace_slot(&replay_prefix).is_some(),
+        "replayed child must run on a private cer_resim_ prefix, got '{replay_prefix}'"
+    );
+    assert_eq!(
+        std::path::Path::new(&replayed.ask("root_path")),
+        std::path::Path::new(&root.root),
+        "replayed child must keep the configured iceoryx2 root_path"
+    );
     assert_eq!(replayed.ask(&format!("pub {p}/replayed Replayed")), "ok");
     assert_eq!(
         replayed.ask(&format!("list {p}")),
@@ -1119,5 +1285,233 @@ fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
     assert_eq!(
         talker.ask(&format!("list {p}")),
         format!("{p}/live=rmw_gx/msg/Live")
+    );
+    assert_eq!(replayed.ask("shutdown"), "ok");
+    replayed.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn a_replayed_process_publishes_only_on_its_private_namespace_and_never_reaches_live_subscribers() {
+    let root = IsolatedRoot::mint("rgxp");
+    let logs = ScratchDir::mint("rgxp_logs");
+    let cfg_dir = ScratchDir::mint("rgxp_cfg");
+    write_iox_config(&cfg_dir.0, &root);
+    let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
+    let p = prefix("p");
+
+    let mut live_sub = Child::spawn(&root, "live_sub");
+    assert_eq!(live_sub.ask(&format!("sub {p}/cmd Point")), "ok");
+
+    let mut recorder = Child::spawn_with(
+        &root,
+        "recorder",
+        &[("CERULION_RMW_DELIVERY_LOG", logs_dir.as_str())],
+    );
+    assert_eq!(recorder.ask(&format!("pub {p}/cmd Point")), "ok");
+    assert_eq!(recorder.ask(&format!("send {p}/cmd 1 2 3")), "ok");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = String::new();
+    while Instant::now() < deadline {
+        received = live_sub.ask(&format!("take {p}/cmd"));
+        if received != "none" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        received, "got:1,2,3",
+        "positive control: live recorder must deliver to live subscriber"
+    );
+    assert_eq!(recorder.ask("shutdown"), "ok");
+    recorder.exit_without_destroying();
+
+    let log_path = std::fs::read_dir(&logs.0)
+        .expect("recording dir")
+        .map(|e| e.expect("entry").path())
+        .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
+        .expect("delivery log");
+    let log2_path = logs.0.join("concurrent_copy.rdl.mcap");
+    std::fs::copy(&log_path, &log2_path).expect("copy delivery log");
+    let log1 = log_path.to_str().expect("utf-8").to_string();
+    let log2 = log2_path.to_str().expect("utf-8").to_string();
+
+    let mut replayed_1 = Child::spawn_in(
+        &root,
+        Some(&cfg_dir.0),
+        "replayed_1",
+        &[("CERULION_RMW_REPLAY", log1.as_str())],
+    );
+    let prefix_1 = replayed_1.ask("prefix");
+    let slot_1 = resim_namespace_slot(&prefix_1)
+        .unwrap_or_else(|| panic!("replayed_1 must run on a cer_resim_ prefix, got '{prefix_1}'"));
+    assert_ne!(prefix_1, root.prefix);
+    assert_eq!(
+        std::path::Path::new(&replayed_1.ask("root_path")),
+        std::path::Path::new(&root.root)
+    );
+
+    let mut replayed_2 = Child::spawn_in(
+        &root,
+        Some(&cfg_dir.0),
+        "replayed_2",
+        &[("CERULION_RMW_REPLAY", log2.as_str())],
+    );
+    let prefix_2 = replayed_2.ask("prefix");
+    let slot_2 = resim_namespace_slot(&prefix_2)
+        .unwrap_or_else(|| panic!("replayed_2 must run on a cer_resim_ prefix, got '{prefix_2}'"));
+    assert_ne!(
+        slot_1, slot_2,
+        "concurrent replays must hold distinct private slots (both got {slot_1})"
+    );
+
+    assert_eq!(replayed_1.ask(&format!("pub {p}/cmd Point")), "ok");
+    assert_eq!(replayed_1.ask(&format!("pub {p}/only_replay Point")), "ok");
+    assert_eq!(replayed_2.ask(&format!("sub {p}/cmd Point")), "ok");
+
+    for i in 0..5 {
+        assert_eq!(
+            replayed_1.ask(&format!("send {p}/cmd {} {} {}", i + 10, i + 20, i + 30)),
+            "ok"
+        );
+    }
+
+    assert_eq!(live_sub.ask(&format!("take {p}/cmd")), "none");
+    assert_eq!(
+        live_sub.ask(&format!("list {p}")),
+        format!("{p}/cmd=rmw_gx/msg/Point")
+    );
+    assert_eq!(replayed_2.ask(&format!("take {p}/cmd")), "none");
+
+    assert_eq!(replayed_1.ask("shutdown"), "ok");
+    assert_eq!(replayed_2.ask("shutdown"), "ok");
+    replayed_1.exit_without_destroying();
+    replayed_2.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn a_replayed_process_refuses_when_transport_is_already_on_shared_namespace() {
+    let root = IsolatedRoot::mint("rgxr");
+    let logs = ScratchDir::mint("rgxr_logs");
+    let cfg_dir = ScratchDir::mint("rgxr_cfg");
+    write_iox_config(&cfg_dir.0, &root);
+    let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
+    let p = prefix("r");
+
+    let mut recorder = Child::spawn_with(
+        &root,
+        "recorder",
+        &[("CERULION_RMW_DELIVERY_LOG", logs_dir.as_str())],
+    );
+    assert_eq!(recorder.ask(&format!("pub {p}/cmd Point")), "ok");
+    assert_eq!(recorder.ask("shutdown"), "ok");
+    recorder.exit_without_destroying();
+
+    let log_path = std::fs::read_dir(&logs.0)
+        .expect("recording dir")
+        .map(|e| e.expect("entry").path())
+        .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
+        .expect("delivery log");
+    let log = log_path.to_str().expect("utf-8").to_string();
+
+    let (reply, stderr_lines) = Child::spawn_expecting_init_reply(
+        &root,
+        Some(&cfg_dir.0),
+        "refused_replay",
+        &[
+            ("CERULION_RMW_REPLAY", log.as_str()),
+            (ENV_PREINIT_SHARED_TRANSPORT, "1"),
+            (ENV_EXPECT_INIT_ERR, "1"),
+        ],
+    );
+    assert_eq!(
+        reply,
+        format!("init_ret:{RMW_RET_ERROR}:transport_live:true"),
+        "rmw_init must return RMW_RET_ERROR when transport is already on shared namespace"
+    );
+    let combined_stderr = stderr_lines.join("\n");
+    assert!(
+        combined_stderr.contains(&root.prefix)
+            && combined_stderr.contains("private resim namespace"),
+        "stderr must name the pre-existing namespace '{}' and refusal reason: {combined_stderr}",
+        root.prefix
+    );
+
+    let verdict_path = format!("{log}.verdict.json");
+    let verdict_raw =
+        std::fs::read_to_string(&verdict_path).expect("verdict file written on refusal");
+    let verdict: serde_json::Value =
+        serde_json::from_str(&verdict_raw).expect("valid verdict JSON");
+    assert_eq!(verdict["verdict"], "refused", "{verdict:#}");
+    assert_eq!(verdict["refused_at"], "start", "{verdict:#}");
+    let refused_msg = verdict["refused"].as_str().unwrap_or_default();
+    assert!(
+        refused_msg.contains(&root.prefix),
+        "verdict refusal must name the pre-existing namespace '{}': {verdict:#}",
+        root.prefix
+    );
+}
+
+#[test]
+#[serial]
+fn a_replayed_process_refuses_cleanly_on_invalid_run_scope_before_transport_init() {
+    let root = IsolatedRoot::mint("rgxscope");
+    let logs = ScratchDir::mint("rgxscope_logs");
+    let cfg_dir = ScratchDir::mint("rgxscope_cfg");
+    write_iox_config(&cfg_dir.0, &root);
+    let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
+    let p = prefix("scope");
+
+    let mut recorder = Child::spawn_with(
+        &root,
+        "recorder",
+        &[("CERULION_RMW_DELIVERY_LOG", logs_dir.as_str())],
+    );
+    assert_eq!(recorder.ask(&format!("pub {p}/cmd Point")), "ok");
+    assert_eq!(recorder.ask("shutdown"), "ok");
+    recorder.exit_without_destroying();
+
+    let log_path = std::fs::read_dir(&logs.0)
+        .expect("recording dir")
+        .map(|e| e.expect("entry").path())
+        .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
+        .expect("delivery log");
+    let log = log_path.to_str().expect("utf-8").to_string();
+    let scope_env = cerulion_core::transport::egress_scope::RUN_SCOPE_ENV;
+
+    let (reply, stderr_lines) = Child::spawn_expecting_init_reply(
+        &root,
+        Some(&cfg_dir.0),
+        "bad_scope_replay",
+        &[
+            ("CERULION_RMW_REPLAY", log.as_str()),
+            ("CERULION_NETWORK", ""),
+            (scope_env, "not-valid-json"),
+            (ENV_EXPECT_INIT_ERR, "1"),
+        ],
+    );
+    assert_eq!(
+        reply,
+        format!("init_ret:{RMW_RET_ERROR}:transport_live:false"),
+        "rmw_init must return RMW_RET_ERROR without initializing transport on invalid {scope_env}"
+    );
+    let combined_stderr = stderr_lines.join("\n");
+    assert!(
+        combined_stderr.contains(scope_env),
+        "stderr must name {scope_env}: {combined_stderr}"
+    );
+
+    let verdict_path = format!("{log}.verdict.json");
+    let verdict_raw =
+        std::fs::read_to_string(&verdict_path).expect("verdict file written on refusal");
+    let verdict: serde_json::Value =
+        serde_json::from_str(&verdict_raw).expect("valid verdict JSON");
+    assert_eq!(verdict["verdict"], "refused", "{verdict:#}");
+    assert_eq!(verdict["refused_at"], "start", "{verdict:#}");
+    let refused_msg = verdict["refused"].as_str().unwrap_or_default();
+    assert!(
+        refused_msg.contains(scope_env),
+        "verdict must record the {scope_env} refusal instead of staying running: {verdict:#}"
     );
 }
