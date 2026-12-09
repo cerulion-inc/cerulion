@@ -257,6 +257,9 @@ pub unsafe extern "C" fn rmw_init(
                 // re-zeroed a live struct by hand) is refused per rmw.h with
                 // the struct untouched.
                 if !crate::adopt_take::context_started(context) {
+                    if crate::replay::is_replay() {
+                        crate::replay::refuse_at_start("rmw context is already live");
+                    }
                     return RMW_RET_INVALID_ARGUMENT;
                 }
                 let ctx = &mut *context;
@@ -333,6 +336,9 @@ pub unsafe extern "C" fn rmw_init(
                 RMW_RET_OK
             }
             Err(e) => {
+                if crate::replay::is_replay() {
+                    crate::replay::refuse_at_start(&e);
+                }
                 tracing::error!(error = %e, "rmw_init failed");
                 RMW_RET_ERROR
             }

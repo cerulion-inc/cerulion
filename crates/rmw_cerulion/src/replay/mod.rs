@@ -9,11 +9,14 @@
 //! answer, and a 64-bit FNV-1a hash of every output.
 //!
 //! `CERULION_RMW_REPLAY=<file>` REPLAYS one recorded process against its log:
-//! each `rmw_wait` reports the recorded readiness (see [`gate`]) without
-//! probing the transport or waiting for wall time, each take is served from
-//! the log and decoded by the same bridge, and each output's hash is compared
-//! segment by segment with the recording (see [`oracle`]). The result is
-//! written to `<file>.verdict.json`.
+//! `runtime::runtime()` initializes the transport on a private
+//! `cer_resim_<slot:08x>_` shared-memory namespace (via
+//! `cerulion_core::resim_slots::init_process_resim_transport`), each `rmw_wait`
+//! reports the recorded readiness (see [`gate`]) without probing the transport
+//! or waiting for wall time, each take is served from the log and decoded by
+//! the same bridge, and each output's hash is compared segment by segment with
+//! the recording (see [`oracle`]). The result is written to
+//! `<file>.verdict.json`.
 //!
 //! Setting both variables is refused. A multi-threaded executor is refused by
 //! name ([`detect`]). With neither variable set every hook costs one
@@ -95,6 +98,11 @@ pub(crate) fn mode() -> &'static Mode {
 #[inline]
 pub(crate) fn active() -> bool {
     !matches!(mode(), Mode::Off)
+}
+
+#[inline]
+pub(crate) fn is_replay() -> bool {
+    matches!(mode(), Mode::Replay(_))
 }
 
 /// What the two variables ask for. Pure, so the refusal is testable.
@@ -689,6 +697,13 @@ pub(crate) fn on_init() -> Result<(), String> {
             register_at_exit();
             Ok(())
         }
+    }
+}
+
+pub(crate) fn refuse_at_start(why: &str) {
+    if let Mode::Replay(p) = mode() {
+        let mut st = p.lock();
+        p.refuse(&mut st, why.to_string(), "start");
     }
 }
 
