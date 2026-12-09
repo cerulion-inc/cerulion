@@ -1113,6 +1113,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             &data_ref.topic,
             &(*((*node).data as *const runtime::NodeData)).name,
         );
+        crate::replay::on_entity_meta((*ptr).data as usize, 0, 0, data_ref.bridge.schema_hash(), 0);
         ptr
     })
 }
@@ -3019,7 +3020,13 @@ pub unsafe extern "C" fn rmw_create_subscription(
             } else {
                 provisioned_depth
             };
-            crate::replay::on_entity_meta((*ptr).data as usize, durability, recorded_depth);
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                durability,
+                recorded_depth,
+                data_ref.bridge.schema_hash(),
+                0,
+            );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
         list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);

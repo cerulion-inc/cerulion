@@ -281,6 +281,8 @@ pub(crate) struct NodeState {
 pub(crate) struct AnchorRec {
     pub k: u64,
     pub thread: u32,
+    pub waiters: Vec<u32>,
+    pub live_nodes: Vec<String>,
     pub ros_clock_ns: Option<i64>,
     pub in_flight_requests: u32,
     pub states: Vec<NodeState>,
@@ -302,6 +304,8 @@ pub(crate) enum Record {
         thread: u32,
         durability: u32,
         depth: u64,
+        schema_hash: u64,
+        aux_schema_hash: u64,
     },
     Anchor(AnchorRec),
     NotReplayable {
@@ -407,6 +411,8 @@ impl Record {
                 thread,
                 durability,
                 depth,
+                schema_hash,
+                aux_schema_hash,
             } => {
                 w.u8(TAG_ENTITY_META);
                 w.u64(*k);
@@ -414,11 +420,18 @@ impl Record {
                 w.u32(*thread);
                 w.u32(*durability);
                 w.u64(*depth);
+                w.u64(*schema_hash);
+                w.u64(*aux_schema_hash);
             }
             Record::Anchor(a) => {
                 w.u8(TAG_ANCHOR);
                 w.u64(a.k);
                 w.u32(a.thread);
+                w.ids(&a.waiters);
+                w.u32(a.live_nodes.len() as u32);
+                for node in &a.live_nodes {
+                    w.str(node);
+                }
                 w.u8(a.ros_clock_ns.is_some() as u8);
                 if let Some(ns) = a.ros_clock_ns {
                     w.i64(ns);
@@ -531,10 +544,17 @@ impl Record {
                 thread: r.u32()?,
                 durability: r.u32()?,
                 depth: r.u64()?,
+                schema_hash: r.u64()?,
+                aux_schema_hash: r.u64()?,
             },
             TAG_ANCHOR if version >= 2 => {
                 let k = r.u64()?;
                 let thread = r.u32()?;
+                let waiters = r.ids()?;
+                let mut live_nodes = Vec::new();
+                for _ in 0..r.count(4)? {
+                    live_nodes.push(r.string()?);
+                }
                 let ros_clock_ns = r.flag()?.then(|| r.i64()).transpose()?;
                 let in_flight_requests = r.u32()?;
                 let mut states = Vec::new();
@@ -553,6 +573,8 @@ impl Record {
                 Record::Anchor(AnchorRec {
                     k,
                     thread,
+                    waiters,
+                    live_nodes,
                     ros_clock_ns,
                     in_flight_requests,
                     states,
@@ -1120,10 +1142,14 @@ mod tests {
                 thread: 1,
                 durability: 1,
                 depth: 17,
+                schema_hash: 0x1234_5678,
+                aux_schema_hash: 0x9abc_def0,
             },
             Record::Anchor(AnchorRec {
                 k: 0,
                 thread: 1,
+                waiters: vec![0, 1],
+                live_nodes: vec!["/reader".into()],
                 ros_clock_ns: Some(-2),
                 in_flight_requests: 3,
                 states: vec![NodeState {

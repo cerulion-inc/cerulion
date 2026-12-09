@@ -329,6 +329,9 @@ struct Registry {
     next_id: EntityId,
     guards: u32,
     nodes: Vec<String>,
+    /// Fully qualified names of currently live nodes (with duplicates if two live
+    /// nodes share a name), maintained by create/destroy hooks for anchor rosters.
+    live_nodes: Vec<String>,
     /// Replay: every recorded entity a live entity has been bound to (kept
     /// after the live entity is destroyed).
     bound: HashSet<EntityId>,
@@ -771,6 +774,26 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn on_node_registered(name: &str, namespace: &str) {
+    if let Mode::Record(r) = mode() {
+        r.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_nodes
+            .push(join_node(namespace, name));
+    }
+}
+
+pub(crate) fn on_node_destroyed(name: &str, namespace: &str) {
+    if let Mode::Record(r) = mode() {
+        let fqn = join_node(namespace, name);
+        let mut reg = r.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = reg.live_nodes.iter().position(|n| n == &fqn) {
+            reg.live_nodes.remove(pos);
+        }
+    }
+}
+
 /// An entity was created. `key` is its `data` pointer (what `rmw_wait`'s
 /// arrays carry).
 pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
@@ -781,15 +804,27 @@ pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
     }
 }
 
-pub(crate) fn on_entity_meta(key: usize, durability: u32, depth: usize) {
-    if let Mode::Record(r) = mode() {
-        r.append(Record::EntityMeta {
-            k: 0,
-            id: r.entity_id(key),
-            thread: thread_ix(),
-            durability,
-            depth: depth as u64,
-        });
+pub(crate) fn on_entity_meta(
+    key: usize,
+    durability: u32,
+    depth: usize,
+    schema_hash: u64,
+    aux_schema_hash: u64,
+) {
+    match mode() {
+        Mode::Record(r) => {
+            r.append(Record::EntityMeta {
+                k: 0,
+                id: r.entity_id(key),
+                thread: thread_ix(),
+                durability,
+                depth: depth as u64,
+                schema_hash,
+                aux_schema_hash,
+            });
+        }
+        Mode::Replay(p) => p.check_entity_schema(key, schema_hash, aux_schema_hash),
+        _ => {}
     }
 }
 
@@ -1050,6 +1085,8 @@ pub(crate) struct Recorder {
     barrier: Mutex<CaptureBarrier>,
     barrier_cv: std::sync::Condvar,
     anchor_interval: Duration,
+    anchor_capture_failures:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     registry: Mutex<Registry>,
     detector: Detector,
     not_replayable: AtomicBool,
@@ -1090,11 +1127,14 @@ impl Recorder {
             } else {
                 dir.join(format!("{stem}.{n}{LOG_SUFFIX}"))
             };
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
+            }
+            match open.open(&path) {
                 Ok(file) => {
                     claimed = Some((path, file));
                     break;
@@ -1124,6 +1164,9 @@ impl Recorder {
             barrier: Mutex::default(),
             barrier_cv: std::sync::Condvar::new(),
             anchor_interval: Duration::from_nanos(interval as u64),
+            anchor_capture_failures: Mutex::new(
+                cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
+            ),
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             not_replayable: AtomicBool::new(false),
@@ -1290,13 +1333,15 @@ impl Recorder {
             topic: ent.topic,
             node: ent.node,
         }));
-        if kind != EntityKind::Subscription {
+        if kind == EntityKind::Guard {
             self.append(Record::EntityMeta {
                 k: 0,
                 id: ent.id,
                 thread: thread_ix(),
                 durability: 0,
                 depth: 0,
+                schema_hash: 0,
+                aux_schema_hash: 0,
             });
         }
     }
@@ -1368,18 +1413,71 @@ impl Recorder {
         }
         b.last = Some((clock, now));
         b.capturing = true;
+        let mut waiters: Vec<u32> = b.completed_wait.keys().copied().collect();
+        waiters.sort_unstable();
         drop(b);
         let capture = CaptureRelease(self);
+        let mut live_nodes = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_nodes
+            .clone();
+        live_nodes.sort();
         if let Some(states) = state_hooks::capture() {
+            let mut latch = cerulion_core::transport::failure_regime_latch::lock_regime_latch(
+                &self.anchor_capture_failures,
+            );
+            if let Some(suppressed) = latch.on_success() {
+                tracing::info!(
+                    suppressed_count = suppressed,
+                    total_failures = latch.total_failures(),
+                    "state hook anchor capture recovered"
+                );
+            }
+            drop(latch);
             self.append(Record::Anchor(log::AnchorRec {
                 k: 0,
                 thread,
+                waiters,
+                live_nodes,
                 ros_clock_ns: clock,
                 in_flight_requests: services::in_flight_requests(),
                 states,
             }));
         } else {
-            tracing::warn!("state hook could not capture an anchor");
+            let mut latch = cerulion_core::transport::failure_regime_latch::lock_regime_latch(
+                &self.anchor_capture_failures,
+            );
+            let decision = latch.on_failure();
+            let total_failures = latch.total_failures();
+            match decision {
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::Loud => {
+                    tracing::warn!(
+                        total_failures,
+                        "state hook could not capture an anchor; further failures are flood-suppressed"
+                    );
+                }
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::StillFailing {
+                    total,
+                    suppressed,
+                } => {
+                    tracing::warn!(
+                        suppressed,
+                        total_failures = total,
+                        "state hook anchor capture is still failing"
+                    );
+                }
+                cerulion_core::transport::failure_regime_latch::RegimeDecision::Suppressed {
+                    suppressed,
+                } => {
+                    tracing::debug!(
+                        suppressed,
+                        total_failures,
+                        "state hook anchor capture failure suppressed"
+                    );
+                }
+            }
         }
         drop(capture);
     }
@@ -1494,6 +1592,7 @@ struct PlayState {
     drain_polls: HashMap<u32, u8>,
     takes: TakeQueues,
     construction_graph: GraphAnswers,
+    pre_open_graph_cursor: HashMap<(GraphQuery, String), usize>,
     graph: GraphAnswers,
     oracle: Oracle,
     /// Live thread → recorded thread.
@@ -1536,6 +1635,8 @@ pub(crate) struct Player {
     detector: Detector,
     /// The recorded entities by (stable name, owning node).
     rec_by_name: HashMap<(String, String), EntityRec>,
+    /// Recorded bridge schema hashes from format-2 `EntityMeta`, keyed by entity id.
+    rec_schemas: HashMap<EntityId, (u64, u64)>,
     rec_nodes: Vec<(String, String)>,
     /// Each recorded thread's first attached set (maps a replaying thread to
     /// the recorded one at its first wait).
@@ -1655,6 +1756,7 @@ impl Player {
         let mut takes = Vec::new();
         let mut graphs = Vec::new();
         let mut rec_by_name = HashMap::new();
+        let mut rec_schemas = HashMap::new();
         let mut rec_nodes = Vec::new();
         let mut first_attached = HashMap::new();
         let mut original_windows = HashMap::new();
@@ -1679,6 +1781,14 @@ impl Player {
                     names.topic.insert(e.id, e.topic.clone());
                     names.node.insert(e.id, e.node.clone());
                     rec_by_name.insert((e.name.clone(), e.node.clone()), e.clone());
+                }
+                Record::EntityMeta {
+                    id,
+                    schema_hash,
+                    aux_schema_hash,
+                    ..
+                } => {
+                    rec_schemas.insert(*id, (*schema_hash, *aux_schema_hash));
                 }
                 Record::Node {
                     name, namespace, ..
@@ -1740,6 +1850,7 @@ impl Player {
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             rec_by_name,
+            rec_schemas,
             rec_nodes,
             first_attached,
             created,
@@ -1754,6 +1865,7 @@ impl Player {
                 drain_polls: HashMap::new(),
                 takes: TakeQueues::new(&takes, torn),
                 construction_graph,
+                pre_open_graph_cursor: HashMap::new(),
                 graph: GraphAnswers::new(&graphs),
                 oracle,
                 thread_map: HashMap::new(),
@@ -1837,6 +1949,28 @@ impl Player {
         }
         if let Some(r) = rec {
             reg.bound.insert(r);
+        }
+    }
+
+    fn check_entity_schema(&self, key: usize, schema_hash: u64, aux_schema_hash: u64) {
+        if self.resume.is_none() {
+            return;
+        }
+        let Some((rec_id, name)) = self.rec_of(key) else {
+            return;
+        };
+        let Some(&(rec_schema, rec_aux)) = self.rec_schemas.get(&rec_id) else {
+            return;
+        };
+        let mismatch = (rec_schema != 0 && rec_schema != schema_hash)
+            || (rec_aux != 0 && rec_aux != aux_schema_hash);
+        if mismatch {
+            let mut st = self.lock();
+            self.refuse(
+                &mut st,
+                ResumeRefusal::ShapeDrift(name).to_string(),
+                "start",
+            );
         }
     }
 
@@ -2486,7 +2620,12 @@ impl Player {
                         return (r.ret, r.answer);
                     }
                 }
-                if let Some(answer) = plan.graph_before_open(st.current_k, query, name) {
+                let current_k = st.current_k;
+                let cursor = st
+                    .pre_open_graph_cursor
+                    .entry((query, name.to_string()))
+                    .or_default();
+                if let Some(answer) = plan.next_graph_before_open(current_k, query, name, cursor) {
                     return answer;
                 }
                 st.oracle.input_mismatch(

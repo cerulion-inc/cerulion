@@ -162,19 +162,44 @@ impl ResumePlan {
         }
     }
 
-    pub fn graph_before_open(&self, k: u64, query: GraphQuery, name: &str) -> Option<(i32, u64)> {
+    pub fn next_graph_before_open(
+        &self,
+        k: u64,
+        query: GraphQuery,
+        name: &str,
+        cursor: &mut usize,
+    ) -> Option<(i32, u64)> {
         let next = self.event_ks.partition_point(|&ek| ek <= k);
+        let start = next.checked_sub(1).map_or(0, |i| self.event_ks[i]);
         let ceiling = self
             .event_ks
             .get(next)
             .copied()
             .unwrap_or(self.open_k)
             .min(self.open_k);
-        self.graph[..self.graph.partition_point(|g| g.k < ceiling)]
+        let end = self.graph.partition_point(|g| g.k < ceiling);
+        let window_start = self.graph[..end].partition_point(|g| g.k < start);
+        let pos = (*cursor).max(window_start);
+        if let Some(rel) = self.graph[pos..end]
+            .iter()
+            .position(|g| g.query == query && g.name == name)
+        {
+            let idx = pos + rel;
+            *cursor = idx + 1;
+            let g = &self.graph[idx];
+            return Some((g.ret, g.answer));
+        }
+        self.graph[..end]
             .iter()
             .rev()
             .find(|g| g.query == query && g.name == name)
             .map(|g| (g.ret, g.answer))
+    }
+
+    #[cfg(test)]
+    pub fn graph_before_open(&self, k: u64, query: GraphQuery, name: &str) -> Option<(i32, u64)> {
+        let mut cursor = 0;
+        self.next_graph_before_open(k, query, name, &mut cursor)
     }
 
     pub fn construction_graph(&self) -> super::gate::GraphAnswers {
@@ -243,13 +268,25 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         return Err(ResumeRefusal::LogPredatesResume);
     }
     let usable = |a: &&AnchorRec| {
-        a.in_flight_requests == 0
-            && !a.states.is_empty()
-            && last_wait > a.k
-            && nodes
+        if a.in_flight_requests != 0 || a.states.is_empty() || last_wait <= a.k {
+            return false;
+        }
+        let roster: Vec<&str> = if !a.live_nodes.is_empty() {
+            a.live_nodes.iter().map(String::as_str).collect()
+        } else {
+            nodes
                 .iter()
                 .take_while(|(k, _)| *k < a.k)
-                .all(|(_, node)| a.states.iter().any(|s| &s.node == node))
+                .map(|(_, node)| node.as_str())
+                .collect()
+        };
+        let unique: BTreeSet<&str> = roster.iter().copied().collect();
+        if unique.len() != roster.len() {
+            return false;
+        }
+        unique
+            .iter()
+            .all(|node| a.states.iter().any(|s| s.node == *node))
     };
     let (open, anchor, pre, verify) =
         match request.target {
@@ -304,14 +341,18 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         verify_from_k: verify,
         anchor: anchor.cloned(),
         waiters: anchor.map_or_else(BTreeSet::new, |a| {
-            log.records
-                .iter()
-                .filter_map(|r| match r {
-                    Record::Wait(w) if w.k < a.k => Some(w.thread),
-                    _ => None,
-                })
-                .chain([a.thread])
-                .collect()
+            if !a.waiters.is_empty() {
+                a.waiters.iter().copied().chain([a.thread]).collect()
+            } else {
+                log.records
+                    .iter()
+                    .filter_map(|r| match r {
+                        Record::Wait(w) if w.k < a.k => Some(w.thread),
+                        _ => None,
+                    })
+                    .chain([a.thread])
+                    .collect()
+            }
         }),
         client_next: BTreeMap::new(),
         waits: Vec::new(),
@@ -441,12 +482,10 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
                 }
             }
             Record::Entity(e) if plan.phase(e.k) == Phase::Prime => {
-                let covered = metadata
+                let skipped_callback = metadata
                     .get(&e.id)
-                    .and_then(|(_, _, t)| pinned_segment.get(t))
-                    .copied()
-                    .unwrap_or(false);
-                if !covered {
+                    .is_none_or(|(_, _, t)| pinned_segment.get(t) == Some(&false));
+                if skipped_callback {
                     return Err(ResumeRefusal::EntityCreatedInSkippedRange(e.name.clone()));
                 }
             }
@@ -470,12 +509,14 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
             _ => {}
         }
     }
-    plan.event_ks = plan
-        .waits
+    plan.event_ks = log
+        .records
         .iter()
-        .map(|w| w.k)
-        .chain(plan.takes.iter().map(|t| t.k))
-        .filter(|&k| k < open)
+        .filter_map(|r| match r {
+            Record::Wait(w) if w.k < open => Some(w.k),
+            Record::Take(t) if t.k < open => Some(t.k),
+            _ => None,
+        })
         .collect();
     plan.event_ks.sort_unstable();
     plan.event_ks.dedup();
@@ -543,6 +584,8 @@ mod tests {
             thread: 0,
             durability: if depth > 0 { 1 } else { 2 },
             depth,
+            schema_hash: 0,
+            aux_schema_hash: 0,
         }
     }
     fn wait(k: u64, ids: &[u32]) -> Record {
@@ -598,6 +641,8 @@ mod tests {
         Record::Anchor(AnchorRec {
             k,
             thread: 0,
+            waiters: vec![0],
+            live_nodes: vec!["/observer".into()],
             ros_clock_ns: None,
             in_flight_requests: flight,
             states: vec![NodeState {
@@ -890,5 +935,123 @@ mod tests {
                 "expected InvalidRequest for ({at}, {preroll})"
             );
         }
+    }
+
+    #[test]
+    fn anchor_roster_tracks_live_waiters_live_nodes_and_refuses_duplicate_node_names() {
+        let mut setup_wait = match wait(4, &[]) {
+            Record::Wait(w) => w,
+            _ => unreachable!(),
+        };
+        setup_wait.thread = 1;
+        let log = run(vec![
+            Record::Node {
+                k: 1,
+                name: "setup".into(),
+                namespace: "/".into(),
+            },
+            Record::Node {
+                k: 2,
+                name: "main".into(),
+                namespace: "/".into(),
+            },
+            Record::Wait(setup_wait),
+            wait(5, &[]),
+            Record::Anchor(AnchorRec {
+                k: 6,
+                thread: 0,
+                waiters: vec![0],
+                live_nodes: vec!["/main".into()],
+                ros_clock_ns: None,
+                in_flight_requests: 0,
+                states: vec![NodeState {
+                    node: "/main".into(),
+                    blob: vec![7],
+                    timers: Vec::new(),
+                }],
+            }),
+            wait(7, &[]),
+        ]);
+        let p = plan(&log, request("anchor:0", "0")).expect("exited thread and destroyed node");
+        assert_eq!(p.waiters, BTreeSet::from([0]));
+
+        let dup = run(vec![
+            Record::Node {
+                k: 1,
+                name: "worker".into(),
+                namespace: "/".into(),
+            },
+            Record::Node {
+                k: 2,
+                name: "worker".into(),
+                namespace: "/".into(),
+            },
+            wait(3, &[]),
+            Record::Anchor(AnchorRec {
+                k: 4,
+                thread: 0,
+                waiters: vec![0],
+                live_nodes: vec!["/worker".into(), "/worker".into()],
+                ros_clock_ns: None,
+                in_flight_requests: 0,
+                states: vec![NodeState {
+                    node: "/worker".into(),
+                    blob: vec![1],
+                    timers: Vec::new(),
+                }],
+            }),
+            wait(5, &[]),
+        ]);
+        assert_eq!(
+            plan(&dup, request("anchor:0", "0")).unwrap_err(),
+            ResumeRefusal::NoUsableAnchor
+        );
+    }
+
+    #[test]
+    fn startup_thread_entity_creation_after_other_executor_wait_is_allowed_and_graph_order_preserved(
+    ) {
+        use EntityKind::Subscription as S;
+        use TakeKind::Message as M;
+        let log = run(vec![
+            entity(1, 1, "/clock", S),
+            meta(2, 1, 0),
+            wait(3, &[1]),
+            take(4, 1, 1, M),
+            // Thread 1 never waited: concurrent startup entity creation.
+            entity(5, 2, "/late_startup", S),
+            Record::EntityMeta {
+                k: 6,
+                id: 2,
+                thread: 1,
+                durability: 2,
+                depth: 0,
+                schema_hash: 0,
+                aux_schema_hash: 0,
+            },
+            wait(7, &[1]),
+            take(8, 1, 20, M),
+            graph(9, 0),
+            graph(10, 1),
+            wait(11, &[2]),
+            take(12, 2, 0, M),
+            graph(13, 9),
+            wait(14, &[1]),
+            take(15, 1, 25, M),
+        ]);
+        let p = plan(&log, request("25", "5")).expect("concurrent startup thread allowed");
+        let mut cursor = 0;
+        assert_eq!(
+            p.next_graph_before_open(8, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 0))
+        );
+        assert_eq!(
+            p.next_graph_before_open(8, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 1))
+        );
+        assert_eq!(
+            p.next_graph_before_open(8, GraphQuery::CountSubscribers, "/out", &mut cursor),
+            Some((0, 1))
+        );
     }
 }

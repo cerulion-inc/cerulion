@@ -210,6 +210,13 @@ pub unsafe extern "C" fn rmw_create_service(
                 &data_ref.service_name,
                 &(*((*node).data as *const runtime::NodeData)).name,
             );
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                0,
+                0,
+                data_ref.request_bridge.schema_hash(),
+                data_ref.response_bridge.schema_hash(),
+            );
         }
         runtime::notify_graph_change();
         ptr
@@ -658,6 +665,13 @@ pub unsafe extern "C" fn rmw_create_client(
                 (*ptr).data as usize,
                 &data_ref.service_name,
                 &(*((*node).data as *const runtime::NodeData)).name,
+            );
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                0,
+                0,
+                data_ref.request_bridge.schema_hash(),
+                data_ref.response_bridge.schema_hash(),
             );
         }
         runtime::notify_graph_change();
