@@ -18,7 +18,7 @@ The [README](../README.md#bring-your-ros-2-stack) starts a stock talker and list
 | Bridge a running stack into a graph | `cerulion ros2 attach --iface <local-interface-IP>` | A signed-in machine (`cerulion login`) and a workspace with the `dds_bridge` node type, as in the [Go2 example](../examples/go2/). Writes `graphs/attach.yaml` and its bridge config, then runs it after you confirm. |
 | Move C++ publishers to zero-copy loans | `cerulion ros2 migrate --workspace <colcon workspace>`, then `--write` for one commit | A signed-in machine (`cerulion login`), a compile database and the `cerulion-ros2-migrate-clang` engine, [built from this repository](../tools/ros2_migrate/README.md). Without it the command exits 69. |
 
-**Replaying one ROS 2 process (`cerulion ros2 run --replay-deliveries`) publishes live and still drives any device it writes to directly, such as a serial port or CAN bus. Run it where neither reaches a live robot** ([ROS 2 replay](ros2_replay.md)).
+**Replaying one ROS 2 process (`cerulion ros2 run --replay-deliveries`) isolates its rmw traffic on a private shared-memory namespace, but still drives any device or socket the node opens directly, such as a serial port or CAN bus. Replay such a node only where those devices are disconnected or safe to drive** ([ROS 2 replay](ros2_replay.md)).
 
 ## 1. How the rmw is built, and why a deployed library is per distro
 
