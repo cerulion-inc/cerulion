@@ -1,0 +1,190 @@
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::graph_cmd::{ChildGuard, ChildPoll};
+
+const POLL: Duration = Duration::from_millis(15);
+const GRACE: Duration = Duration::from_secs(5);
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+struct Signals {
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+    mask: Option<libc::sigset_t>,
+}
+
+impl Signals {
+    fn install() -> io::Result<Self> {
+        SIGNAL.store(0, Ordering::Relaxed);
+        let mut reset = Self {
+            previous: Vec::new(),
+            mask: None,
+        };
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut set = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in SIGNALS {
+                let mut old = std::mem::zeroed();
+                if libc::sigaction(signal, &action, &mut old) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                reset.previous.push((signal, old));
+                libc::sigaddset(&mut set, signal);
+            }
+            let mut old = std::mem::zeroed();
+            let err = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, &mut old);
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            reset.mask = Some(old);
+        }
+        Ok(reset)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(mask) = &self.mask {
+                libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+            }
+            for (signal, old) in &self.previous {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+}
+
+impl Revision {
+    fn at(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Running,
+    Complete,
+    Stopped,
+    Refused,
+    CaptureFailed,
+}
+
+#[derive(Deserialize)]
+struct ReportStatus {
+    status: Status,
+}
+
+struct ReportWatch<'a> {
+    path: Option<&'a Path>,
+    seen: Option<Revision>,
+    terminal: Option<Status>,
+}
+
+impl<'a> ReportWatch<'a> {
+    fn new(path: Option<&'a Path>) -> Self {
+        Self {
+            path,
+            seen: path.and_then(Revision::at),
+            terminal: None,
+        }
+    }
+
+    fn observe(&mut self) {
+        let Some(path) = self.path else {
+            return;
+        };
+        let revision = Revision::at(path);
+        if revision.is_some() && revision != self.seen {
+            self.seen = revision;
+            if let Some(report) = File::open(path)
+                .ok()
+                .and_then(|f| serde_json::from_reader::<_, ReportStatus>(f).ok())
+            {
+                if report.status != Status::Running {
+                    self.terminal = Some(report.status);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn supervise(mut command: Command, report: Option<&Path>) -> io::Result<i32> {
+    let _signals = Signals::install()?;
+    let mut report = ReportWatch::new(report);
+    command.process_group(0);
+    crate::child_signals::make_sigint_deliverable(&mut command);
+    let child = command.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let mut child = ChildGuard::new_group_leader(child, "ros2 edit replay".into());
+    let mut shutdown = None;
+    let mut forwarded = false;
+    loop {
+        report.observe();
+        match child.try_status_reaping_group() {
+            ChildPoll::Exited(status) => {
+                let code = status
+                    .code()
+                    .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
+                let failed = matches!(
+                    report.terminal,
+                    Some(Status::Refused | Status::CaptureFailed)
+                );
+                return Ok(if failed && code == 0 { 1 } else { code });
+            }
+            ChildPoll::Lost => {
+                return Err(io::Error::other("could not wait for the ROS 2 edit replay"))
+            }
+            ChildPoll::Running => {}
+        }
+        let signal = SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 && !forwarded {
+            if unsafe { libc::kill(-pgid, signal) } != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    tracing::warn!(error = %error, "could not signal the ROS 2 edit replay group");
+                }
+            }
+            forwarded = true;
+        }
+        if forwarded || report.terminal.is_some() {
+            let deadline = *shutdown.get_or_insert_with(|| Instant::now() + GRACE);
+            if Instant::now() >= deadline {
+                child.kill_group_and_reap();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the ROS 2 edit replay did not shut down",
+                ));
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}

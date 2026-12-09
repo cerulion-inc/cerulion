@@ -16,7 +16,8 @@ use cerulion_cli_engine::error::CliError;
 use cerulion_cli_engine::ros2_cmd::{
     build_ros2_passthrough_plan_for_host, classify, delivery_child_env, delivery_notice,
     split_delivery_flags, DeliveryRequest, HostAbi, Ros2NativeVerb, DELIVERY_LOG_CHILD_ENV,
-    EXIT_UNAVAILABLE, EXIT_USAGE, REPLAY_CHILD_ENV, RMW_LIB_FILENAME, ROS2_PRELOAD_ENV,
+    EXIT_UNAVAILABLE, EXIT_USAGE, REPLAY_CHILD_ENV, REPLAY_INPUT_BAG_CHILD_ENV,
+    REPLAY_MODE_CHILD_ENV, REPLAY_RECORD_OUT_CHILD_ENV, RMW_LIB_FILENAME, ROS2_PRELOAD_ENV,
 };
 use serial_test::serial;
 
@@ -381,4 +382,367 @@ fn the_plan_forwards_and_stages_bytes_that_are_not_utf8_as_given() {
         .find(|(k, _)| k == DELIVERY_LOG_CHILD_ENV)
         .map(|(_, v)| v.clone());
     assert_eq!(staged, Some(dir.into_os_string()));
+}
+
+#[test]
+fn edit_and_verify_are_leading_modifiers_and_keep_path_bytes() {
+    let flags = raw_args(&[
+        b"--replay-deliveries=log\xFF.rdl.mcap",
+        b"--edit",
+        b"--input-bag",
+        b"bytes\xFE.mcap",
+        b"--record-out=out\xFD.mcap",
+        b"pkg",
+        b"exe",
+        b"--verify",
+        b"--ros-args",
+        b"-p",
+        b"gain:=2.0",
+    ]);
+    let (request, rest) = split_delivery_flags(Ros2NativeVerb::Run, &flags).unwrap();
+    assert_eq!(
+        request,
+        Some(DeliveryRequest::Edit {
+            log: raw_args(&[b"log\xFF.rdl.mcap"]).remove(0).into(),
+            input_bag: Some(raw_args(&[b"bytes\xFE.mcap"]).remove(0).into()),
+            record_out: Some(raw_args(&[b"out\xFD.mcap"]).remove(0).into()),
+        })
+    );
+    assert_eq!(
+        rest,
+        raw_args(&[
+            b"pkg",
+            b"exe",
+            b"--verify",
+            b"--ros-args",
+            b"-p",
+            b"gain:=2.0"
+        ])
+    );
+    let (verify, rest) = split_delivery_flags(
+        Ros2NativeVerb::Run,
+        &args(&[
+            "--verify",
+            "--replay-deliveries",
+            "run.rdl.mcap",
+            "pkg",
+            "exe",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(verify, Some(DeliveryRequest::Replay("run.rdl.mcap".into())));
+    assert_eq!(rest, args(&["pkg", "exe"]));
+    let (none, rest) = split_delivery_flags(
+        Ros2NativeVerb::Run,
+        &args(&["pkg", "exe", "--edit", "--input-bag=own"]),
+    )
+    .unwrap();
+    assert_eq!(none, None);
+    assert_eq!(rest, args(&["pkg", "exe", "--edit", "--input-bag=own"]));
+}
+
+#[test]
+fn invalid_edit_combinations_fail_before_forwarding_arguments() {
+    for (flags, contains) in [
+        (&["--edit"][..], "require --replay-deliveries"),
+        (&["--verify"], "require --replay-deliveries"),
+        (
+            &["--edit", "--record-deliveries=dest"],
+            "require --replay-deliveries",
+        ),
+        (
+            &["--replay-deliveries=log", "--edit", "--verify"],
+            "mutually exclusive",
+        ),
+        (
+            &["--replay-deliveries=log", "--edit", "--edit"],
+            "only once",
+        ),
+        (
+            &["--replay-deliveries=log", "--edit=on"],
+            "does not take a value",
+        ),
+        (
+            &["--replay-deliveries=log", "--input-bag=bag"],
+            "require --edit",
+        ),
+        (
+            &["--replay-deliveries=log", "--verify", "--record-out=bag"],
+            "require --edit",
+        ),
+        (
+            &[
+                "--replay-deliveries=log",
+                "--edit",
+                "--input-bag",
+                "--record-out=bag",
+            ],
+            "--input-bag needs a value",
+        ),
+        (
+            &[
+                "--replay-deliveries=log",
+                "--edit",
+                "--record-out=one",
+                "--record-out=two",
+            ],
+            "--record-out may be given only once",
+        ),
+    ] {
+        let error = split_delivery_flags(Ros2NativeVerb::Run, &args(flags)).unwrap_err();
+        assert!(usage_err(error).contains(contains), "{flags:?}");
+    }
+    let e = split_delivery_flags(
+        Ros2NativeVerb::Launch,
+        &args(&["--edit", "--replay-deliveries=log", "pkg", "file.launch.py"]),
+    )
+    .unwrap_err();
+    assert!(usage_err(e).contains("ONE process"));
+}
+
+#[test]
+#[serial]
+fn the_edit_plan_stages_absolute_paths_and_rejects_ambient_overrides() {
+    let f = fixture();
+    let _env = [
+        ROS2_PRELOAD_ENV,
+        DELIVERY_LOG_CHILD_ENV,
+        REPLAY_CHILD_ENV,
+        REPLAY_MODE_CHILD_ENV,
+        REPLAY_INPUT_BAG_CHILD_ENV,
+        REPLAY_RECORD_OUT_CHILD_ENV,
+    ]
+    .map(EnvVarGuard::unset);
+    let log = f.root.path().join("a.rdl.mcap");
+    std::fs::write(&log, b"delivery log test path").unwrap();
+    let edit = args(&[
+        "--replay-deliveries",
+        log.to_str().unwrap(),
+        "--edit",
+        "--input-bag=rel/input.mcap",
+        "--record-out=rel/output.mcap",
+        "pkg",
+        "exe",
+    ]);
+    let verify = args(&[
+        "--replay-deliveries",
+        log.to_str().unwrap(),
+        "--verify",
+        "pkg",
+        "exe",
+    ]);
+    let plan = |verb, args: &[std::ffi::OsString]| {
+        build_ros2_passthrough_plan_for_host(
+            verb,
+            args,
+            &f.lib_dir,
+            &f.ament_prefix,
+            HostAbi::LINUX_GNU,
+        )
+    };
+    let edited = plan(Ros2NativeVerb::Run, &edit).unwrap();
+    assert_eq!(edited.args, args(&["run", "pkg", "exe"]));
+    assert_eq!(env_value(&edited.env, REPLAY_MODE_CHILD_ENV), Some("edit"));
+    assert_eq!(env_value(&edited.env, REPLAY_CHILD_ENV), log.to_str());
+    for (key, tail) in [
+        (REPLAY_INPUT_BAG_CHILD_ENV, "rel/input.mcap"),
+        (REPLAY_RECORD_OUT_CHILD_ENV, "rel/output.mcap"),
+    ] {
+        let staged = Path::new(env_value(&edited.env, key).unwrap());
+        assert!(
+            staged.is_absolute() && staged.ends_with(tail),
+            "{key}: {staged:?}"
+        );
+        assert!(!staged.exists());
+    }
+    let notice = delivery_notice(&edited).unwrap();
+    assert!(notice.contains(".edit.json") && !notice.contains(".verdict.json"));
+    let verified = plan(Ros2NativeVerb::Run, &verify).unwrap();
+    assert!(delivery_notice(&verified)
+        .unwrap()
+        .contains(".verdict.json"));
+    for (key, val) in [
+        (REPLAY_MODE_CHILD_ENV, "verify"),
+        (REPLAY_CHILD_ENV, "other.rdl.mcap"),
+        (REPLAY_INPUT_BAG_CHILD_ENV, "other-input.mcap"),
+        (REPLAY_RECORD_OUT_CHILD_ENV, "other-output.mcap"),
+        (DELIVERY_LOG_CHILD_ENV, "records"),
+    ] {
+        let _v = EnvVarGuard::set(key, val);
+        assert!(usage_err(plan(Ros2NativeVerb::Run, &edit).unwrap_err()).contains(key));
+    }
+    {
+        let _mode = EnvVarGuard::set(REPLAY_MODE_CHILD_ENV, "edit");
+        assert!(usage_err(plan(Ros2NativeVerb::Run, &verify).unwrap_err())
+            .contains(REPLAY_MODE_CHILD_ENV));
+        assert!(
+            usage_err(plan(Ros2NativeVerb::Run, &args(&["pkg", "exe"])).unwrap_err())
+                .contains(REPLAY_CHILD_ENV)
+        );
+        let _log = EnvVarGuard::set(REPLAY_CHILD_ENV, log.to_str().unwrap());
+        assert!(usage_err(
+            plan(Ros2NativeVerb::Launch, &args(&["pkg", "file.launch.py"])).unwrap_err()
+        )
+        .contains("ONE process"));
+        let ambient = plan(Ros2NativeVerb::Run, &args(&["pkg", "exe"])).unwrap();
+        assert_eq!(env_value(&ambient.env, REPLAY_MODE_CHILD_ENV), Some("edit"));
+    }
+}
+
+#[test]
+#[ignore]
+fn exec_edit_fixture() {
+    let Some(root) = std::env::var_os("CER_ROS2_EDIT_EXEC_FIXTURE") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let plan = cerulion_cli_engine::ros2_cmd::Ros2Plan {
+        program: "/bin/sh".into(),
+        args: vec![root.join("ros2.sh").into(), root.clone().into()],
+        env: vec![
+            (REPLAY_MODE_CHILD_ENV.into(), "edit".into()),
+            (REPLAY_CHILD_ENV.into(), root.join("input.rdl.mcap").into()),
+        ],
+        inspected: Vec::new(),
+    };
+    let error = cerulion_cli_engine::ros2_cmd::exec_ros2(&plan);
+    panic!("edit exec returned: {error}");
+}
+
+struct SupervisedFixture(std::process::Child);
+
+impl SupervisedFixture {
+    fn spawn(root: &Path, source: &str) -> Self {
+        std::fs::write(root.join("ros2.sh"), source).unwrap();
+        Self(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "exec_edit_fixture", "--nocapture"])
+                .env("CER_ROS2_EDIT_EXEC_FIXTURE", root)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn exit_code(&mut self) -> i32 {
+        let stop = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status.code().expect("supervisor exits with a code");
+            }
+            assert!(
+                std::time::Instant::now() < stop,
+                "the edit supervisor did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for SupervisedFixture {
+    fn drop(&mut self) {
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            unsafe {
+                libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[serial]
+fn the_supervisor_keeps_the_exit_code_and_kills_surviving_group_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut child = SupervisedFixture::spawn(
+        root,
+        r#"
+sleep 30 &
+child=$!
+ps -o pgid= -p "$child" > "$1/group"
+printf '%s %s\n' "$$" "$child" > "$1/ids"
+exit 37
+"#,
+    );
+    assert_eq!(child.exit_code(), 37);
+    let ids = std::fs::read_to_string(root.join("ids")).unwrap();
+    let (leader, member) = ids.trim().split_once(' ').unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("group")).unwrap().trim(),
+        leader
+    );
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let status = std::process::Command::new("ps")
+            .args(["-p", member, "-o", "stat="])
+            .output()
+            .unwrap();
+        if !status.status.success()
+            || String::from_utf8_lossy(&status.stdout)
+                .trim()
+                .starts_with('Z')
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < stop,
+            "the supervisor left its group member running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[serial]
+fn the_supervisor_forwards_a_directed_shutdown_to_its_owned_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut child = SupervisedFixture::spawn(
+        root,
+        r#"
+trap 'printf stopped > "$1/stopped"; exit 42' TERM
+printf waiting > "$1/ready"
+while :; do sleep 1; done
+"#,
+    );
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !root.join("ready").is_file() {
+        assert!(
+            std::time::Instant::now() < stop,
+            "the supervised command never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    assert_eq!(child.exit_code(), 42);
+    assert_eq!(
+        std::fs::read_to_string(root.join("stopped")).unwrap(),
+        "stopped"
+    );
+}
+
+#[test]
+#[serial]
+fn the_supervisor_uses_the_current_report_and_propagates_capture_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("input.rdl.mcap.edit.json"),
+        br#"{"status":"refused"}"#,
+    )
+    .unwrap();
+    let mut stale = SupervisedFixture::spawn(root, "exit 0");
+    assert_eq!(stale.exit_code(), 0);
+    let mut current = SupervisedFixture::spawn(
+        root,
+        r#"
+printf '%s\n' '{"status":"capture_failed"}' > "$1/new-report"
+mv "$1/new-report" "$CERULION_RMW_REPLAY.edit.json"
+exit 0
+"#,
+    );
+    assert_eq!(current.exit_code(), 1);
 }
