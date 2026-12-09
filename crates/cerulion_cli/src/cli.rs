@@ -875,8 +875,10 @@ pub enum Ros2Action {
     /// Put these flags before the package and executable. Recording and
     /// replay exclude each other. See docs/ros2_replay.md.
     ///
-    /// Exit codes (pre-exec failures only; a successful exec inherits ros2's
-    /// own): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
+    /// Exit codes (pre-exec failures for pass-through runs; edit replay returns
+    /// 0 on a complete report, 1 if the report records `refused` or
+    /// `capture_failed` on a zero child exit, and otherwise the child's status
+    /// or 128 + signal): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
     /// 2 = a refused delivery-log flag, 127 = `ros2` not on PATH, 1 = other.
     /// Unix-only.
     Run {

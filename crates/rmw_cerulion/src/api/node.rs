@@ -25,9 +25,6 @@ pub unsafe extern "C" fn rmw_create_node(
         let (Some(name_s), Some(ns_s)) = (ffi::cstr(name), ffi::cstr(namespace_)) else {
             return std::ptr::null_mut();
         };
-        // Delivery log: record the node. Replay: refuse a node the recording
-        // did not create at this point (the message is already logged and on
-        // rcl's error channel).
         if crate::replay::on_node(name_s, ns_s).is_err() {
             return std::ptr::null_mut();
         }
@@ -35,15 +32,11 @@ pub unsafe extern "C" fn rmw_create_node(
             return std::ptr::null_mut();
         };
 
-        // Graph guard condition for this node (rcl wires it into executors;
-        // we trigger it on local graph changes).
-        let graph_guard =
-            crate::replay::create_node_graph_guard(name_s, ns_s, super::create_guard_condition_raw);
+        let graph_guard = super::create_guard_condition_raw_with_owner(Some((name_s, ns_s)));
         if graph_guard.is_null() {
             return std::ptr::null_mut();
         }
 
-        crate::replay::on_node_graph_guard((*graph_guard).data as usize, name_s, ns_s);
         let data = Box::new(NodeData {
             name: name_s.to_string(),
             namespace: ns_s.to_string(),

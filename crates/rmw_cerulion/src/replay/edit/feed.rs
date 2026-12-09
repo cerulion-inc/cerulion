@@ -122,6 +122,8 @@ fn choose_alignment(
     clock: &BTreeMap<ClockKey<'_>, usize>,
 ) -> Result<(Alignment, Anchors), FeedRefusal> {
     let mut shared = Vec::new();
+    let mut seen_per_entity = BTreeMap::<(u32, ClockKey<'_>), ()>::new();
+    let mut seen_keys = BTreeMap::<ClockKey<'_>, u64>::new();
     for event in timeline.events.values() {
         let Event::Input(take) = event else {
             continue;
@@ -134,10 +136,12 @@ fn choose_alignment(
         };
         let key = (take.seq, stamp, take.body.as_slice());
         if let Some(&count) = clock.get(&key) {
-            if count != 1 {
+            if count != 1 || seen_per_entity.insert((take.entity, key), ()).is_some() {
                 return Err(FeedRefusal::AmbiguousAnchors);
             }
-            shared.push((stamp, take.k));
+            if seen_keys.insert(key, take.k).is_none() {
+                shared.push((stamp, take.k));
+            }
         }
     }
     if shared.is_empty() {

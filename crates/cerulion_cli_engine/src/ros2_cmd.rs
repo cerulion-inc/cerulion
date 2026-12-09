@@ -157,8 +157,11 @@ pub const DELIVERY_LOG_CHILD_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// The variable `rmw_cerulion` replays a delivery log under (a file).
 pub const REPLAY_CHILD_ENV: &str = "CERULION_RMW_REPLAY";
 
+/// The variable selecting strict verification (`verify`) or edit replay (`edit`).
 pub const REPLAY_MODE_CHILD_ENV: &str = "CERULION_RMW_REPLAY_MODE";
+/// The companion bag path staged for added subscriptions in edit replay.
 pub const REPLAY_INPUT_BAG_CHILD_ENV: &str = "CERULION_RMW_REPLAY_INPUT_BAG";
+/// The destination bag path staged for `--record-out` in edit replay.
 pub const REPLAY_RECORD_OUT_CHILD_ENV: &str = "CERULION_RMW_REPLAY_RECORD_OUT";
 const EDIT_FLAG: &str = "--edit";
 const VERIFY_FLAG: &str = "--verify";
@@ -180,13 +183,20 @@ pub enum DeliveryRequest {
     Record(PathBuf),
     /// Replay this log.
     Replay(PathBuf),
+    /// Replay this log in edit mode with optional companion input and output capture.
     Edit {
+        /// Recorded delivery log path.
         log: PathBuf,
+        /// Optional companion MCAP bag for newly added subscriptions.
         input_bag: Option<PathBuf>,
+        /// Optional destination MCAP bag for edited outputs.
         record_out: Option<PathBuf>,
     },
 }
 
+/// Split leading delivery flags (`--record-deliveries`, `--replay-deliveries`,
+/// `--edit`, `--verify`, `--input-bag`, `--record-out`) off `args`, returning
+/// the remaining tokens verbatim.
 pub fn split_delivery_flags(
     verb: Ros2NativeVerb,
     args: &[OsString],
@@ -2845,6 +2855,65 @@ pub fn stage_base_child_env(
     Ok(env)
 }
 
+#[cfg(unix)]
+fn prepare_ros2_command(plan: &Ros2Plan) -> CliResult<std::process::Command> {
+    verify_inspected(plan)?;
+    for file in &plan.inspected {
+        let Some(handle) = &file.fd else {
+            continue;
+        };
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(handle.as_ref());
+        // SAFETY: `fd` is owned by `handle`, which outlives this call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+            return Err(CliError::Validation(format!(
+                "{PRELOAD_CHANGED_PREFIX}: the validated hook's descriptor could not be kept \
+                 open across exec ({}) — the child would then resolve `{}` by name, which is \
+                 the substitution window this launcher closes; re-run, or drop \
+                 {ADOPT_TAKE_FLAG} to run on the copy path",
+                std::io::Error::last_os_error(),
+                file.path.display()
+            )));
+        }
+    }
+    let mut cmd = std::process::Command::new(&plan.program);
+    cmd.args(&plan.args);
+    for (key, value) in &plan.env {
+        cmd.env(key, value);
+    }
+    Ok(cmd)
+}
+
+/// Execute a staged ROS 2 plan. Edit-mode replay supervises the child in its own
+/// process group and returns its exit code; all other plans replace the current
+/// process via `exec()` and return only on failure.
+#[cfg(unix)]
+pub fn run_ros2(plan: &Ros2Plan) -> CliResult<u8> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = prepare_ros2_command(plan)?;
+    if is_edit_plan(plan) {
+        let report = plan
+            .env
+            .iter()
+            .find(|(key, _)| key == REPLAY_CHILD_ENV)
+            .map(|(_, log)| {
+                let mut report = log.clone();
+                report.push(EDIT_REPORT_SUFFIX);
+                PathBuf::from(report)
+            });
+        let code = edit::supervise(cmd, report.as_deref())?;
+        return Ok(code.clamp(0, 255) as u8);
+    }
+    Err(cmd.exec().into())
+}
+
+/// Non-Unix stub: the verb depends on the Unix dynamic loader and `exec()` semantics.
+#[cfg(not(unix))]
+pub fn run_ros2(_plan: &Ros2Plan) -> CliResult<u8> {
+    Err(exec_ros2(_plan))
+}
+
 /// `exec()` the plan — replaces the `cerulion` process image with the real
 /// `ros2`, so stdin/stdout/stderr stream untouched and signals + exit code
 /// propagate through the kernel with ZERO relay code. Returns ONLY on
@@ -2857,58 +2926,10 @@ pub fn stage_base_child_env(
 #[cfg(unix)]
 pub fn exec_ros2(plan: &Ros2Plan) -> CliError {
     use std::os::unix::process::CommandExt;
-    // TOCTOU guard: the last thing before the
-    // image is replaced. See `Ros2Plan::inspected` for what this does and
-    // does not close.
-    if let Err(e) = verify_inspected(plan) {
-        return e;
-    }
-    // The child must inherit the descriptors
-    // whose paths it is being handed, so their close-on-exec bit comes
-    // off — last, after verification, and only for entries the launcher
-    // itself opened and validated.
-    for file in &plan.inspected {
-        let Some(handle) = &file.fd else {
-            continue;
-        };
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(handle.as_ref());
-        // SAFETY: `fd` is owned by `handle`, which outlives this call.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-            return CliError::Validation(format!(
-                "{PRELOAD_CHANGED_PREFIX}: the validated hook's descriptor could not be kept \
-                 open across exec ({}) — the child would then resolve `{}` by name, which is \
-                 the substitution window this launcher closes; re-run, or drop \
-                 {ADOPT_TAKE_FLAG} to run on the copy path",
-                std::io::Error::last_os_error(),
-                file.path.display()
-            ));
-        }
-    }
-    let mut cmd = std::process::Command::new(&plan.program);
-    cmd.args(&plan.args);
-    for (key, value) in &plan.env {
-        cmd.env(key, value);
-    }
-    if is_edit_plan(plan) {
-        let report = plan
-            .env
-            .iter()
-            .find(|(key, _)| key == REPLAY_CHILD_ENV)
-            .map(|(_, log)| {
-                let mut report = log.clone();
-                report.push(EDIT_REPORT_SUFFIX);
-                PathBuf::from(report)
-            });
-        return match edit::supervise(cmd, report.as_deref()) {
-            Ok(status) => std::process::Command::new("/bin/sh")
-                .args(["-c", "exit \"$1\"", "cerulion", &status.to_string()])
-                .env_clear()
-                .exec()
-                .into(),
-            Err(e) => e.into(),
-        };
-    }
+    let mut cmd = match prepare_ros2_command(plan) {
+        Ok(cmd) => cmd,
+        Err(e) => return e,
+    };
     cmd.exec().into()
 }
 

@@ -13,7 +13,7 @@ use crate::graph_cmd::{ChildGuard, ChildPoll};
 
 const POLL: Duration = Duration::from_millis(15);
 const GRACE: Duration = Duration::from_secs(5);
-const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_signal(signal: libc::c_int) {
@@ -32,6 +32,8 @@ impl Signals {
             previous: Vec::new(),
             mask: None,
         };
+        // SAFETY: `action`, `old`, and `set` are properly initialized POSIX structs
+        // and `on_signal` is an async-signal-safe handler writing only to an atomic.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
@@ -39,6 +41,13 @@ impl Signals {
             let mut set = std::mem::zeroed();
             libc::sigemptyset(&mut set);
             for signal in SIGNALS {
+                let mut current = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut current) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if current.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
                 let mut old = std::mem::zeroed();
                 if libc::sigaction(signal, &action, &mut old) != 0 {
                     return Err(io::Error::last_os_error());
@@ -59,6 +68,7 @@ impl Signals {
 
 impl Drop for Signals {
     fn drop(&mut self) {
+        // SAFETY: restores the signal mask and actions previously captured by `install`.
         unsafe {
             if let Some(mask) = &self.mask {
                 libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
@@ -151,14 +161,15 @@ pub(super) fn supervise(mut command: Command, report: Option<&Path>) -> io::Resu
         report.observe();
         match child.try_status_reaping_group() {
             ChildPoll::Exited(status) => {
+                report.observe();
                 let code = status
                     .code()
                     .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
-                let failed = matches!(
-                    report.terminal,
-                    Some(Status::Refused | Status::CaptureFailed)
-                );
-                return Ok(if failed && code == 0 { 1 } else { code });
+                return Ok(match report.terminal {
+                    Some(Status::Complete) => 0,
+                    Some(Status::Refused | Status::CaptureFailed) if code == 0 => 1,
+                    _ => code,
+                });
             }
             ChildPoll::Lost => {
                 return Err(io::Error::other("could not wait for the ROS 2 edit replay"))
@@ -167,6 +178,7 @@ pub(super) fn supervise(mut command: Command, report: Option<&Path>) -> io::Resu
         }
         let signal = SIGNAL.load(Ordering::Relaxed);
         if signal != 0 && !forwarded {
+            // SAFETY: `-pgid` targets the owned child process group created above.
             if unsafe { libc::kill(-pgid, signal) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {

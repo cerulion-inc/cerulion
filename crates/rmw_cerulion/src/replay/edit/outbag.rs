@@ -43,8 +43,10 @@ impl RpcFrame {
         .ok()?;
         let mut header = WireHeader::new(bridge.schema_hash(), 0, 0);
         header.total_size = size;
-        let mut frame = vec![0; size as usize]; // hot-path-alloc-ok: edit output capture owns the staged RPC bytes
+        let mut frame = vec![0; size as usize];
         header.write_to_buf(&mut frame);
+        envelope
+            .write_to_buf(&mut frame[WireHeader::SIZE..WireHeader::SIZE + ServiceEnvelope::SIZE]);
         frame[WireHeader::SIZE + ServiceEnvelope::SIZE..].copy_from_slice(payload);
         Some(Self {
             schema: schema("", bridge),

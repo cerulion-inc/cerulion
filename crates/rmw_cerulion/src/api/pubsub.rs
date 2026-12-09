@@ -1047,6 +1047,21 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // the request).
         // Process-LOCAL only.
         let node_data = &*((*node).data as *const runtime::NodeData);
+        if !crate::replay::on_endpoint_schema(
+            EntityKind::Publisher,
+            (*ptr).data as usize,
+            &data_ref.topic,
+            node_data,
+            Some((
+                &data_ref.bridge,
+                (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+            )),
+        ) {
+            super::unleak_ros_name((*ptr).topic_name);
+            drop(Box::from_raw((*ptr).data as *mut PublisherData));
+            drop(Box::from_raw(ptr));
+            return std::ptr::null_mut();
+        }
         let record = runtime::EndpointRecord {
             node_name: node_data.name.clone(),
             node_namespace: node_data.namespace.clone(),
@@ -1105,20 +1120,6 @@ pub unsafe extern "C" fn rmw_create_publisher(
                 &data_ref.topic,
                 data_ref.bridge.schema_hash(),
             );
-        }
-        // Delivery log / replay: the publisher's stable name (`pub:<topic>#n`).
-        if !crate::replay::on_endpoint_schema(
-            EntityKind::Publisher,
-            (*ptr).data as usize,
-            &data_ref.topic,
-            node_data,
-            Some((
-                &data_ref.bridge,
-                (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
-            )),
-        ) {
-            let _ = rmw_destroy_publisher(node.cast_mut(), ptr);
-            return std::ptr::null_mut();
         }
         ptr
     })
@@ -3000,6 +3001,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
             // Endpoint record for rmw_get_subscriptions_info_by_topic
             // — mirrors the publisher side.
             let node_data = &*((*node).data as *const runtime::NodeData);
+            if !crate::replay::on_endpoint_schema(
+                EntityKind::Subscription,
+                (*ptr).data as usize,
+                &data_ref.topic,
+                node_data,
+                Some((
+                    &data_ref.bridge,
+                    (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                )),
+            ) {
+                super::unleak_ros_name((*ptr).topic_name);
+                drop(Box::from_raw((*ptr).data as *mut SubscriptionData));
+                drop(Box::from_raw(ptr));
+                return std::ptr::null_mut();
+            }
             let record = runtime::EndpointRecord {
                 node_name: node_data.name.clone(),
                 node_namespace: node_data.namespace.clone(),
@@ -3015,21 +3031,6 @@ pub unsafe extern "C" fn rmw_create_subscription(
             };
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
-            // Delivery log / replay: the stable name (`sub:<topic>#n`).
-            if !crate::replay::on_endpoint_schema(
-                EntityKind::Subscription,
-                (*ptr).data as usize,
-                &data_ref.topic,
-                node_data,
-                Some((
-                    &data_ref.bridge,
-                    (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
-                )),
-            ) {
-                drop(graph);
-                let _ = rmw_destroy_subscription(node.cast_mut(), ptr);
-                return std::ptr::null_mut();
-            }
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
         list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);

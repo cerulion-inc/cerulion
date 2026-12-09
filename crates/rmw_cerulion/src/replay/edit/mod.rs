@@ -33,10 +33,11 @@ use report::{Deviation, Fingerprint, Provenance, Report};
 use sched::{decide, Decision, Phase, Sched, Token, World};
 use timeline::{Endpoint, Event, Mailbox, Pos, Timeline};
 
-const START_QUIET: Duration = Duration::from_millis(12);
-const START_LIMIT: Duration = Duration::from_millis(100);
+const START_QUIET: Duration = Duration::from_millis(60);
+const START_LIMIT: Duration = Duration::from_millis(400);
 const TURN_LIMIT: Duration = Duration::from_secs(5);
 const DRAIN_LIMIT: Duration = Duration::from_millis(100);
+const DONE_IDLE: Duration = Duration::from_millis(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EditRequest {
@@ -69,6 +70,8 @@ struct State {
     sched: Sched,
     first_wait: Option<Instant>,
     last_creation: Instant,
+    pending_deadline: Option<Instant>,
+    waited_threads: BTreeSet<u32>,
     nodes: BTreeMap<String, Option<usize>>,
     seen_nodes: BTreeSet<String>,
     guards: BTreeMap<usize, GuardRole>,
@@ -237,6 +240,8 @@ impl EditSession {
                 },
                 first_wait: None,
                 last_creation: Instant::now(),
+                pending_deadline: None,
+                waited_threads: BTreeSet::new(),
                 nodes: BTreeMap::new(),
                 seen_nodes: BTreeSet::new(),
                 guards: BTreeMap::new(),
@@ -448,11 +453,21 @@ impl EditSession {
             return Err(());
         }
         let thread = thread_ix();
+        if let Some(why) = self
+            .detector
+            .on_take(thread, st.waited_threads.contains(&thread))
+        {
+            self.refuse(&mut st, &why);
+            return Err(());
+        }
         if st.sched.token.is_some_and(|token| token.thread != thread) {
             return Ok(None);
         }
         let rec = st.bindings.get_mut(&key).and_then(|b| b.mailbox.take(kind));
         if let Some(take) = &rec {
+            if !st.bindings.values().any(|b| b.mailbox.is_ready()) {
+                st.pending_deadline = None;
+            }
             let clock_taken = kind == TakeKind::Message
                 && st
                     .bindings
@@ -473,8 +488,10 @@ impl EditSession {
                 thread,
                 until: Instant::now() + TURN_LIMIT,
                 clock_taken: false,
+                took_any: false,
             });
             token.clock_taken |= clock_taken;
+            token.took_any = true;
             self.wake();
         }
         Ok(rec)
@@ -677,6 +694,9 @@ impl EditSession {
         st.sched.phase = Phase::Done;
     }
 
+    /// # Safety
+    /// Every live guard handle tracked in `st.nodes` must point to a valid
+    /// `GuardConditionState` until `destroyed()` removes it.
     unsafe fn advance(&self, st: &mut State, now: Instant) {
         let mut started = false;
         let mut released = false;
@@ -706,6 +726,8 @@ impl EditSession {
                 Event::Boundary(nodes) => {
                     for node in nodes {
                         if let Some(Some(key)) = st.nodes.get(&node) {
+                            // SAFETY: `key` is a live `GuardConditionState` pointer
+                            // removed by `destroyed()` before the allocation is freed.
                             (&*(*key as *const GuardConditionState)).trigger();
                         }
                     }
@@ -772,9 +794,14 @@ impl EditSession {
                 }
             }
         }
+        if released {
+            st.pending_deadline = Some(now + DRAIN_LIMIT);
+        }
         self.wake();
     }
 
+    /// # Safety
+    /// Follows the `rmw_wait` ABI contract for `arrays`, `events`, and `timeout`.
     pub(super) unsafe fn wait(
         &self,
         arrays: WaitArrays,
@@ -793,7 +820,9 @@ impl EditSession {
         });
         let holds_gil = holds_python_gil();
         let mut st = self.lock();
+        st.waited_threads.insert(thread);
         let mut keys = Vec::new();
+        let mut attached_keys = BTreeSet::new();
         let mut clock = false;
         let mut other = false;
         arrays.for_each_slot(|kind, slot| {
@@ -803,41 +832,69 @@ impl EditSession {
             }
             if kind == EntityKind::Guard {
                 keys.push(key);
-            } else if st
-                .bindings
-                .get(&key)
-                .is_some_and(|b| b.endpoint.topic == "/clock" && kind == EntityKind::Subscription)
-            {
-                clock = true;
             } else {
-                other = true;
+                attached_keys.insert(key);
+                if st.bindings.get(&key).is_some_and(|b| {
+                    b.endpoint.topic == "/clock" && kind == EntityKind::Subscription
+                }) {
+                    clock = true;
+                } else {
+                    other = true;
+                }
             }
         });
         st.waiters.insert(thread, keys);
         st.clock_only.insert(thread, clock && !other);
         st.first_wait.get_or_insert(now);
+        let mut returned_token = false;
         if let Some(token) = st.sched.token.filter(|token| token.thread == thread) {
+            returned_token = true;
             st.sched.token = None;
             if token.clock_taken && st.sched.phase != Phase::Done {
                 st.sched.phase = Phase::TimerCheck {
                     clock_thread: thread,
                     until: now + DRAIN_LIMIT,
                 };
+            } else if token.took_any {
+                match &mut st.sched.phase {
+                    Phase::ClockQueued { until, .. }
+                    | Phase::TimerCheck { until, .. }
+                    | Phase::Draining { until } => *until = now + DRAIN_LIMIT,
+                    Phase::Starting | Phase::Playing | Phase::Done => {}
+                }
+            }
+            if token.took_any && st.bindings.values().any(|b| b.mailbox.is_ready()) {
+                st.pending_deadline = Some(now + DRAIN_LIMIT);
+            } else if !st.bindings.values().any(|b| b.mailbox.is_ready()) {
+                st.pending_deadline = None;
             }
             self.wake();
         }
         let mut advanced = false;
-        let (ret, signal) = loop {
+        let (ret, signal, idle_done) = loop {
             let epoch = *self.epoch();
             let now = Instant::now();
-            let quiet = st
-                .last_creation
-                .max(*st.first_wait.as_ref().expect("first wait recorded"))
-                + START_QUIET;
-            let settle =
-                quiet.min(*st.first_wait.as_ref().expect("first wait recorded") + START_LIMIT);
+            let first_wait = *st.first_wait.as_ref().expect("first wait recorded");
+            let quiet = st.last_creation.max(first_wait) + START_QUIET;
+            let settle = quiet.min(first_wait + START_LIMIT);
+            let all_bound = st
+                .timeline
+                .expected_inputs
+                .iter()
+                .all(|id| st.attached.contains_key(id));
             let mut ready = false;
             arrays.for_each_slot(|kind, slot| ready |= st.ready(kind, *slot as usize));
+            let pending = st.bindings.values().any(|b| b.mailbox.is_ready());
+            let pending_other = st
+                .bindings
+                .iter()
+                .any(|(key, b)| b.mailbox.is_ready() && !attached_keys.contains(key));
+            if pending_other {
+                st.pending_deadline.get_or_insert(now + DRAIN_LIMIT);
+            } else if !pending {
+                st.pending_deadline = None;
+            }
+            let pending_expired = st.pending_deadline.is_some_and(|until| now >= until);
             let world = World {
                 now,
                 thread,
@@ -846,11 +903,13 @@ impl EditSession {
                     if st.clock_only.get(&clock_thread) == Some(&true)
                         && (st.timeline.split_clock || st.clock_only.values().any(|only| !only))),
                 holds_gil,
-                settled: now >= settle,
-                advance: !advanced,
+                settled: all_bound || now >= settle,
+                advance: returned_token && !advanced,
                 more: !st.timeline.events.is_empty(),
                 ready,
-                pending: st.bindings.values().any(|b| b.mailbox.is_ready()),
+                pending,
+                pending_other,
+                pending_expired,
                 guards_triggered: st
                     .waiters
                     .values()
@@ -888,8 +947,13 @@ impl EditSession {
                         thread,
                         until: now + TURN_LIMIT,
                         clock_taken: false,
+                        took_any: false,
                     });
-                    break (if kept { RMW_RET_OK } else { RMW_RET_TIMEOUT }, false);
+                    break (
+                        if kept { RMW_RET_OK } else { RMW_RET_TIMEOUT },
+                        false,
+                        false,
+                    );
                 }
                 Decision::ExpireClock(key) => {
                     if let Some(b) = st.bindings.get_mut(&key) {
@@ -914,6 +978,7 @@ impl EditSession {
                             *skipped.entry(b.endpoint.clone()).or_default() += count;
                         }
                     }
+                    st.pending_deadline = None;
                 }
                 Decision::Finish => {
                     self.finalize(&mut st, "complete");
@@ -926,9 +991,10 @@ impl EditSession {
                             RMW_RET_TIMEOUT
                         },
                         true,
+                        false,
                     );
                 }
-                Decision::Timeout | Decision::Done => {
+                Decision::Timeout => {
                     arrays.null_all();
                     break (
                         if st.failure.is_some() {
@@ -937,12 +1003,25 @@ impl EditSession {
                             RMW_RET_TIMEOUT
                         },
                         false,
+                        false,
+                    );
+                }
+                Decision::Done => {
+                    arrays.null_all();
+                    break (
+                        if st.failure.is_some() {
+                            RMW_RET_ERROR
+                        } else {
+                            RMW_RET_TIMEOUT
+                        },
+                        false,
+                        true,
                     );
                 }
                 Decision::Watchdog => {
                     self.refuse(&mut st, "an edit replay executor did not return its turn");
                     arrays.null_all();
-                    break (RMW_RET_ERROR, true);
+                    break (RMW_RET_ERROR, true, false);
                 }
                 Decision::Park => {
                     let until = if let Some(token) = st.sched.token {
@@ -953,7 +1032,8 @@ impl EditSession {
                             Phase::ClockQueued { until, .. }
                             | Phase::TimerCheck { until, .. }
                             | Phase::Draining { until } => until,
-                            _ => now + DRAIN_LIMIT,
+                            Phase::Playing => st.pending_deadline.unwrap_or(now + DRAIN_LIMIT),
+                            Phase::Done => now + DONE_IDLE,
                         };
                         let until = if until <= now {
                             now + DRAIN_LIMIT
@@ -984,6 +1064,13 @@ impl EditSession {
         drop(st);
         if signal {
             request_shutdown();
+        } else if idle_done && ret == RMW_RET_TIMEOUT {
+            let pause = deadline.map_or(DONE_IDLE, |t| {
+                t.saturating_duration_since(Instant::now()).min(DONE_IDLE)
+            });
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
         }
         ret
     }
@@ -1002,6 +1089,8 @@ impl State {
 
     fn guard_triggered(&self, key: usize) -> bool {
         self.guards.contains_key(&key)
+            // SAFETY: `key` is tracked in `self.guards` until `destroyed()` runs
+            // before `GuardConditionState` is freed.
             && unsafe {
                 (&*(key as *const GuardConditionState))
                     .triggered
@@ -1013,6 +1102,8 @@ impl State {
         if !self.guards.contains_key(&key) {
             return false;
         }
+        // SAFETY: `key` is tracked in `self.guards` until `destroyed()` runs
+        // before `GuardConditionState` is freed.
         let guard = unsafe { &*(key as *const GuardConditionState) };
         let triggered = guard.triggered.swap(false, Ordering::AcqRel);
         if triggered {
@@ -1032,7 +1123,6 @@ fn same_artifact(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(unix)]
     if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
         use std::os::unix::fs::MetadataExt;
         if a.dev() == b.dev() && a.ino() == b.ino() {
@@ -1054,19 +1144,16 @@ fn same_artifact(a: &Path, b: &Path) -> bool {
     resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b)
 }
 
-#[cfg(unix)]
 fn request_shutdown() {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGINT: i32 = 2;
+    // SAFETY: sending SIGINT to our own process id triggers normal ROS shutdown.
     if unsafe { kill(std::process::id() as i32, SIGINT) } != 0 {
         tracing::error!(error = %std::io::Error::last_os_error(), "could not request edit replay shutdown");
     }
 }
-
-#[cfg(not(unix))]
-fn request_shutdown() {}
 
 #[cfg(test)]
 mod tests {

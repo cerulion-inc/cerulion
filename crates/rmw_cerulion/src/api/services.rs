@@ -152,23 +152,23 @@ pub unsafe extern "C" fn rmw_create_service(
         // Registry mutation LAST (see rmw_create_publisher).
         {
             let data_ref = &*((*ptr).data as *const ServiceData);
-            let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
-            GraphRegistry::add(
-                &mut graph.services,
-                &data_ref.service_name,
-                &data_ref.type_name,
-            );
-            drop(graph);
-            // Delivery log / replay: the stable name (`srv:<name>#n`).
             if !crate::replay::on_endpoint(
                 EntityKind::Service,
                 (*ptr).data as usize,
                 &data_ref.service_name,
                 &*((*node).data as *const runtime::NodeData),
             ) {
-                let _ = rmw_destroy_service(node.cast_mut(), ptr);
+                super::unleak_ros_name((*ptr).service_name);
+                drop(Box::from_raw((*ptr).data as *mut ServiceData));
+                drop(Box::from_raw(ptr));
                 return std::ptr::null_mut();
             }
+            let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
+            GraphRegistry::add(
+                &mut graph.services,
+                &data_ref.service_name,
+                &data_ref.type_name,
+            );
         }
         runtime::notify_graph_change();
         ptr
@@ -586,23 +586,23 @@ pub unsafe extern "C" fn rmw_create_client(
         // Registry mutation LAST (see rmw_create_publisher).
         {
             let data_ref = &*((*ptr).data as *const ClientData);
-            let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
-            GraphRegistry::add(
-                &mut graph.clients,
-                &data_ref.service_name,
-                &data_ref.type_name,
-            );
-            drop(graph);
-            // Delivery log / replay: the stable name (`cli:<name>#n`).
             if !crate::replay::on_endpoint(
                 EntityKind::Client,
                 (*ptr).data as usize,
                 &data_ref.service_name,
                 &*((*node).data as *const runtime::NodeData),
             ) {
-                let _ = rmw_destroy_client(node.cast_mut(), ptr);
+                super::unleak_ros_name((*ptr).service_name);
+                drop(Box::from_raw((*ptr).data as *mut ClientData));
+                drop(Box::from_raw(ptr));
                 return std::ptr::null_mut();
             }
+            let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
+            GraphRegistry::add(
+                &mut graph.clients,
+                &data_ref.service_name,
+                &data_ref.type_name,
+            );
         }
         runtime::notify_graph_change();
         ptr
@@ -689,17 +689,17 @@ unsafe fn send_request_live(
             tracing::error!("entity wedged by an earlier panic; failing call");
             return RMW_RET_ERROR;
         };
-        crate::replay::capture_service_output(
-            &data.request_bridge,
-            ServiceEnvelope {
-                client_guid: data.gid,
-                sequence: 0,
-            },
-            &payload,
-        );
         match client_guard.send_request(&payload) {
             Ok(seq) => {
                 *sequence_id = seq;
+                crate::replay::capture_service_output(
+                    &data.request_bridge,
+                    ServiceEnvelope {
+                        client_guid: data.gid,
+                        sequence: seq,
+                    },
+                    &payload,
+                );
                 RMW_RET_OK
             }
             Err(e) => {

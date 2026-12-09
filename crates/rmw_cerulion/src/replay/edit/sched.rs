@@ -15,6 +15,7 @@ pub(super) struct Token {
     pub thread: u32,
     pub until: Instant,
     pub clock_taken: bool,
+    pub took_any: bool,
 }
 
 pub(super) struct Sched {
@@ -33,6 +34,8 @@ pub(super) struct World {
     pub more: bool,
     pub ready: bool,
     pub pending: bool,
+    pub pending_other: bool,
+    pub pending_expired: bool,
     pub guards_triggered: bool,
     pub expired: bool,
 }
@@ -73,9 +76,11 @@ pub(super) fn decide(sched: &Sched, world: &World) -> Decision {
         Phase::Starting if world.settled => D::Start,
         Phase::Starting if world.ready => D::Ready,
         Phase::Starting => idle,
-        Phase::ClockQueued { key, until } if world.now >= until => D::ExpireClock(key),
         Phase::ClockQueued { .. } if world.ready => D::Ready,
+        Phase::ClockQueued { key, until } if world.now >= until => D::ExpireClock(key),
         Phase::ClockQueued { .. } => idle,
+        Phase::Playing if world.pending_other && world.pending_expired => D::DropPending,
+        Phase::Playing if world.pending_other => idle,
         Phase::Playing if !world.more => D::BeginDrain,
         Phase::Playing if world.advance || !world.ready => D::Advance,
         Phase::Playing => D::Ready,
@@ -93,7 +98,7 @@ pub(super) fn decide(sched: &Sched, world: &World) -> Decision {
         Phase::Draining { .. } if world.ready => D::Ready,
         Phase::Draining { .. } if world.pending || world.guards_triggered => idle,
         Phase::Draining { .. } => D::Finish,
-        Phase::Done => D::Done,
+        Phase::Done => unreachable!("handled above"),
     }
 }
 
@@ -102,27 +107,35 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn scheduling_uses_clock_turns_and_live_readiness() {
-        let now = Instant::now();
-        let until = now + Duration::from_secs(1);
-        let mut world = World {
+    fn base_world(now: Instant) -> World {
+        World {
             now,
             thread: 2,
             clock_only: false,
             split_clock: true,
             holds_gil: false,
             settled: true,
-            advance: true,
+            advance: false,
             more: true,
-            ready: true,
-            pending: true,
+            ready: false,
+            pending: false,
+            pending_other: false,
+            pending_expired: false,
             guards_triggered: false,
             expired: false,
-        };
+        }
+    }
+
+    #[test]
+    fn scheduling_uses_clock_turns_and_live_readiness() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let mut world = base_world(now);
+        world.ready = true;
+        world.pending = true;
         let rows = [
             (Phase::Starting, Decision::Start),
-            (Phase::Playing, Decision::Advance),
+            (Phase::Playing, Decision::Ready),
             (Phase::ClockQueued { key: 99, until }, Decision::Ready),
             (
                 Phase::TimerCheck {
@@ -137,6 +150,31 @@ mod tests {
         for (phase, want) in rows {
             assert_eq!(decide(&Sched { phase, token: None }, &world), want);
         }
+        world.ready = false;
+        assert_eq!(
+            decide(
+                &Sched {
+                    phase: Phase::Playing,
+                    token: None
+                },
+                &world
+            ),
+            Decision::Advance
+        );
+        world.ready = true;
+        world.advance = true;
+        assert_eq!(
+            decide(
+                &Sched {
+                    phase: Phase::Playing,
+                    token: None
+                },
+                &world
+            ),
+            Decision::Advance
+        );
+        world.advance = false;
+        world.ready = false;
         world.thread = 1;
         world.clock_only = true;
         let timer = Sched {
@@ -152,28 +190,68 @@ mod tests {
     }
 
     #[test]
+    fn playing_parks_for_another_threads_pending_mailbox_until_deadline() {
+        let now = Instant::now();
+        let mut world = base_world(now);
+        world.pending = true;
+        world.pending_other = true;
+        let sched = Sched {
+            phase: Phase::Playing,
+            token: None,
+        };
+        assert_eq!(decide(&sched, &world), Decision::Park);
+        world.expired = true;
+        assert_eq!(decide(&sched, &world), Decision::Timeout);
+        world.pending_expired = true;
+        assert_eq!(decide(&sched, &world), Decision::DropPending);
+        world.pending_other = false;
+        world.ready = true;
+        assert_eq!(decide(&sched, &world), Decision::Ready);
+    }
+
+    #[test]
+    fn ready_takes_precedence_over_clock_deadline_and_drain_expires_unread_pending() {
+        let now = Instant::now();
+        let mut world = base_world(now);
+        world.ready = true;
+        world.pending = true;
+        assert_eq!(
+            decide(
+                &Sched {
+                    phase: Phase::ClockQueued { key: 7, until: now },
+                    token: None,
+                },
+                &world
+            ),
+            Decision::Ready
+        );
+        assert_eq!(
+            decide(
+                &Sched {
+                    phase: Phase::Draining { until: now },
+                    token: None,
+                },
+                &world
+            ),
+            Decision::DropPending
+        );
+    }
+
+    #[test]
     fn token_watchdog_and_mailbox_deadlines_are_bounded() {
         let now = Instant::now();
-        let mut world = World {
-            now,
-            thread: 2,
-            clock_only: false,
-            split_clock: true,
-            holds_gil: false,
-            settled: false,
-            advance: false,
-            more: false,
-            ready: false,
-            pending: true,
-            guards_triggered: false,
-            expired: true,
-        };
+        let mut world = base_world(now);
+        world.settled = false;
+        world.more = false;
+        world.pending = true;
+        world.expired = true;
         let mut sched = Sched {
             phase: Phase::Playing,
             token: Some(Token {
                 thread: 1,
                 until: now + Duration::from_secs(1),
                 clock_taken: true,
+                took_any: true,
             }),
         };
         assert_eq!(decide(&sched, &world), Decision::Park);
@@ -195,30 +273,14 @@ mod tests {
         world.guards_triggered = false;
         assert_eq!(decide(&sched, &world), Decision::Finish);
     }
-}
-
-#[cfg(test)]
-mod additional_tests {
-    use super::*;
-    use std::time::Duration;
 
     #[test]
     fn idle_and_zero_timeout_waits_keep_their_boundaries() {
         let now = Instant::now();
-        let mut world = World {
-            now,
-            thread: 1,
-            clock_only: true,
-            split_clock: true,
-            holds_gil: false,
-            settled: false,
-            advance: false,
-            more: true,
-            ready: false,
-            pending: false,
-            guards_triggered: false,
-            expired: false,
-        };
+        let mut world = base_world(now);
+        world.thread = 1;
+        world.clock_only = true;
+        world.settled = false;
         let mut sched = Sched {
             phase: Phase::Starting,
             token: None,
@@ -230,9 +292,9 @@ mod additional_tests {
         assert_eq!(decide(&sched, &world), Decision::Ready);
         sched.phase = Phase::Playing;
         assert_eq!(decide(&sched, &world), Decision::Ready);
+        world.ready = false;
         world.more = false;
         assert_eq!(decide(&sched, &world), Decision::BeginDrain);
-        world.ready = false;
         sched.phase = Phase::ClockQueued {
             key: 7,
             until: now + Duration::from_secs(1),

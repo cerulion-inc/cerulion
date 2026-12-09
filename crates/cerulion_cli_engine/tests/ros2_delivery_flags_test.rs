@@ -605,29 +605,41 @@ fn exec_edit_fixture() {
         ],
         inspected: Vec::new(),
     };
-    let error = cerulion_cli_engine::ros2_cmd::exec_ros2(&plan);
-    panic!("edit exec returned: {error}");
+    let code = cerulion_cli_engine::ros2_cmd::run_ros2(&plan).expect("edit run_ros2 succeeds");
+    std::fs::write(root.join("supervisor.code"), code.to_string()).unwrap();
 }
 
-struct SupervisedFixture(std::process::Child);
+struct SupervisedFixture {
+    child: std::process::Child,
+    root: PathBuf,
+}
 
 impl SupervisedFixture {
     fn spawn(root: &Path, source: &str) -> Self {
         std::fs::write(root.join("ros2.sh"), source).unwrap();
-        Self(
-            std::process::Command::new(std::env::current_exe().unwrap())
+        Self {
+            child: std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "exec_edit_fixture", "--nocapture"])
                 .env("CER_ROS2_EDIT_EXEC_FIXTURE", root)
                 .spawn()
                 .unwrap(),
-        )
+            root: root.to_path_buf(),
+        }
     }
 
     fn exit_code(&mut self) -> i32 {
         let stop = std::time::Instant::now() + std::time::Duration::from_secs(8);
         loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return status.code().expect("supervisor exits with a code");
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "supervisor fixture failed unexpectedly: {status:?}"
+                );
+                return std::fs::read_to_string(self.root.join("supervisor.code"))
+                    .expect("supervisor.code written")
+                    .trim()
+                    .parse()
+                    .unwrap();
             }
             assert!(
                 std::time::Instant::now() < stop,
@@ -640,12 +652,13 @@ impl SupervisedFixture {
 
 impl Drop for SupervisedFixture {
     fn drop(&mut self) {
-        if self.0.try_wait().is_ok_and(|s| s.is_none()) {
+        if self.child.try_wait().is_ok_and(|s| s.is_none()) {
+            // SAFETY: terminating our own test fixture child on drop.
             unsafe {
-                libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM);
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
             }
         }
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }
 
@@ -714,7 +727,7 @@ while :; do sleep 1; done
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(
-        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+        unsafe { libc::kill(child.child.id() as libc::pid_t, libc::SIGTERM) },
         0
     );
     assert_eq!(child.exit_code(), 42);
@@ -745,4 +758,54 @@ exit 0
 "#,
     );
     assert_eq!(current.exit_code(), 1);
+    let mut complete_sigint = SupervisedFixture::spawn(
+        root,
+        r#"
+printf '%s\n' '{"status":"complete"}' > "$1/done-report"
+mv "$1/done-report" "$CERULION_RMW_REPLAY.edit.json"
+exit 130
+"#,
+    );
+    assert_eq!(complete_sigint.exit_code(), 0);
+    let mut killed = SupervisedFixture::spawn(root, "kill -9 $$");
+    assert_eq!(killed.exit_code(), 128 + libc::SIGKILL);
+}
+
+#[test]
+#[serial]
+fn the_supervisor_preserves_inherited_sig_ign_on_sighup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let plan = cerulion_cli_engine::ros2_cmd::Ros2Plan {
+        program: "/bin/sh".into(),
+        args: vec![root.join("ros2.sh").into(), root.into()],
+        env: vec![
+            (REPLAY_MODE_CHILD_ENV.into(), "edit".into()),
+            (REPLAY_CHILD_ENV.into(), root.join("input.rdl.mcap").into()),
+        ],
+        inspected: Vec::new(),
+    };
+    std::fs::write(
+        root.join("ros2.sh"),
+        "sleep 0.1\nkill -HUP $PPID 2>/dev/null || true\nsleep 0.1\nexit 0\n",
+    )
+    .unwrap();
+    // SAFETY: install SIG_IGN on SIGHUP and restore the previous disposition after run_ros2.
+    let prev = unsafe {
+        let mut ign: libc::sigaction = std::mem::zeroed();
+        ign.sa_sigaction = libc::SIG_IGN;
+        libc::sigemptyset(&mut ign.sa_mask);
+        let mut old: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(libc::SIGHUP, &ign, &mut old), 0);
+        old
+    };
+    let result = cerulion_cli_engine::ros2_cmd::run_ros2(&plan);
+    // SAFETY: restoring the signal disposition saved immediately above.
+    unsafe {
+        assert_eq!(
+            libc::sigaction(libc::SIGHUP, &prev, std::ptr::null_mut()),
+            0
+        );
+    }
+    assert_eq!(result.unwrap(), 0);
 }

@@ -62,6 +62,7 @@ pub(super) struct Timeline {
     pub events: BTreeMap<Pos, Event>,
     pub endpoints: BTreeMap<Endpoint, EntityId>,
     pub by_id: BTreeMap<EntityId, Endpoint>,
+    pub expected_inputs: BTreeSet<EntityId>,
     pub nodes: BTreeSet<String>,
     pub graph: GraphStateAtK,
     pub requests: BTreeMap<(EntityId, i64), Request>,
@@ -148,6 +149,7 @@ impl Timeline {
         let mut unordered_requests = BTreeSet::new();
         let mut responses = Vec::new();
         let mut client_guids = BTreeMap::new();
+        let mut expected_inputs = BTreeSet::new();
         let mut outputs: OutputHistory = endpoints
             .keys()
             .filter(|e| e.kind == EntityKind::Publisher)
@@ -176,6 +178,7 @@ impl Timeline {
                             t.k
                         ));
                     }
+                    expected_inputs.insert(t.entity);
                     if t.kind == TakeKind::Response {
                         responses.push((t.entity, t.seq, pos));
                         if client_guids
@@ -252,6 +255,7 @@ impl Timeline {
             events,
             endpoints,
             by_id,
+            expected_inputs,
             nodes,
             graph,
             requests,

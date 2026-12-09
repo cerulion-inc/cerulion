@@ -91,6 +91,8 @@ pub(crate) enum ReplayMode {
 }
 
 impl ReplayMode {
+    /// # Safety
+    /// Follows the `rmw_wait` ABI contract for `arrays`, `events`, and `timeout`.
     unsafe fn wait(
         &self,
         arrays: WaitArrays,
@@ -255,7 +257,6 @@ thread_local! {
     static OUTPUT_ARMED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT_CAPTURE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
     static FRAME_ARMED: Cell<bool> = const { Cell::new(false) };
-    static RECORD_GRAPH_OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
     static FRAME_CAPTURE: RefCell<Option<StagedFrame>> = const { RefCell::new(None) };
     /// Recording: this thread took `/clock` and has not re-entered `rmw_wait`.
     static CLOCK_HELD: Cell<bool> = const { Cell::new(false) };
@@ -364,8 +365,7 @@ pub(crate) fn capture_output_body(body: &[u8]) {
 pub(crate) fn capture_output_frame(frame: &[u8]) {
     if FRAME_ARMED.with(Cell::get) {
         FRAME_CAPTURE.with(|slot| {
-            let bytes = frame.to_vec(); // hot-path-alloc-ok: armed edit capture stages before the loan is sent
-            slot.replace(Some(StagedFrame::Publish(bytes)));
+            slot.replace(Some(StagedFrame::Publish(frame.to_vec())));
         });
     }
 }
@@ -847,21 +847,21 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
     }
 }
 
-/// An entity was created. `key` is its `data` pointer (what `rmw_wait`'s
-/// arrays carry).
-pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
+pub(crate) fn on_guard(key: usize, owner: Option<(&str, &str)>) {
     match mode() {
         Mode::Record(r) => {
-            let owner = if kind == EntityKind::Guard {
-                RECORD_GRAPH_OWNER.with(RefCell::take)
-            } else {
-                None
-            };
-            r.entity(kind, key, owner.as_deref().unwrap_or(topic), node);
+            let topic = owner.map(|(name, ns)| join_node(ns, name));
+            r.entity(EntityKind::Guard, key, topic.as_deref().unwrap_or(""), "");
         }
         Mode::Replay(p) => match p.as_ref() {
-            ReplayMode::Verify(p) => p.entity(kind, key, topic, node),
-            ReplayMode::Edit(edit) => edit.guard(key, GuardRole::OpaqueLive),
+            ReplayMode::Verify(p) => p.entity(EntityKind::Guard, key, "", ""),
+            ReplayMode::Edit(edit) => {
+                let role = match owner {
+                    Some((name, ns)) => GuardRole::NodeGraph(join_node(ns, name)),
+                    None => GuardRole::OpaqueLive,
+                };
+                edit.guard(key, role);
+            }
         },
         _ => {}
     }
@@ -909,31 +909,6 @@ fn edit_session() -> Option<&'static EditSession> {
     match mode.as_ref() {
         ReplayMode::Verify(_) => None,
         ReplayMode::Edit(edit) => Some(edit),
-    }
-}
-
-pub(crate) fn create_node_graph_guard<T>(
-    name: &str,
-    namespace: &str,
-    create: impl FnOnce() -> T,
-) -> T {
-    if matches!(mode(), Mode::Record(_)) {
-        RECORD_GRAPH_OWNER.with(|owner| owner.replace(Some(join_node(namespace, name))));
-        struct ClearGraphOwner;
-        impl Drop for ClearGraphOwner {
-            fn drop(&mut self) {
-                RECORD_GRAPH_OWNER.with(RefCell::take);
-            }
-        }
-        let _clear = ClearGraphOwner;
-        return create();
-    }
-    create()
-}
-
-pub(crate) fn on_node_graph_guard(key: usize, name: &str, namespace: &str) {
-    if let Some(edit) = edit_session() {
-        edit.guard(key, GuardRole::NodeGraph(join_node(namespace, name)));
     }
 }
 

@@ -493,6 +493,11 @@ fn child_rmw_process() {
             "edit-rpc" => rpc(&mut rmw, true),
             "record-clock-threads" => clock_threads(&mut rmw, false),
             "edit-clock-threads" => clock_threads(&mut rmw, true),
+            "record-two-executors" => two_executors(&mut rmw, false),
+            "edit-two-executors" => two_executors(&mut rmw, true),
+            "record-two-clocks" => two_clock_nodes(&mut rmw, false),
+            "edit-two-clocks" => two_clock_nodes(&mut rmw, true),
+            "edit-stop-early" => stop_early(&mut rmw),
             "edit-duplicate" => refuse_live_edit(&mut rmw, true),
             "edit-serialized" => refuse_live_edit(&mut rmw, false),
             _ => panic!("unknown case {case}"),
@@ -1033,12 +1038,24 @@ fn rpc_responses_require_a_matching_live_request_and_capture_the_rpc_envelope() 
     }
     assert_eq!(fs::read(&out).unwrap(), fs::read(&repeated).unwrap());
     let reader = cerulion_bag::BagReader::open(out).unwrap();
+    let channel_hashes: std::collections::BTreeMap<String, u64> = reader
+        .channels()
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.topic, c.descriptor.unwrap().schema_hash))
+        .collect();
     let (frames, ending) = reader.recover_messages().unwrap();
     assert!(matches!(ending, cerulion_bag::BagCompleteness::Finalized));
     assert_eq!(frames.len(), 5);
-    let guid = &frames[1].data[40..56];
-    assert_ne!(&frames[0].data[40..56], guid);
-    let hex: String = guid.iter().map(|b| format!("{b:02x}")).collect();
+    let expected_early_guid =
+        cerulion_core::transport::service::derive_client_guid("/cell/early", "/sum", 0);
+    let expected_rpc_guid =
+        cerulion_core::transport::service::derive_client_guid("/cell/rpc", "/sum", 0);
+    assert_ne!(expected_early_guid, expected_rpc_guid);
+    let hex: String = expected_rpc_guid
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     for (i, (message, (sequence, value))) in frames
         .iter()
         .zip([(1_i64, 5.0_f64), (1, 99.0), (2, 8.0), (1, 15.0), (2, 18.0)])
@@ -1049,11 +1066,20 @@ fn rpc_responses_require_a_matching_live_request_and_capture_the_rpc_envelope() 
         } else {
             format!("svc/sum/reply/{hex}")
         };
+        let header = cerulion_core::wire::WireHeader::read_from_buf(&message.data)
+            .expect("valid 40-byte wire header");
+        assert_ne!(header.schema_hash, 0);
+        assert_eq!(header.schema_hash, channel_hashes[&topic]);
+        assert_eq!(header.total_size, 72);
+        assert_eq!(header.timestamp_ns, 0);
         assert_eq!(message.topic, topic);
         assert_eq!(message.data.len(), 72);
-        if i > 0 {
-            assert_eq!(&message.data[40..56], guid);
-        }
+        let want_guid = if i == 0 {
+            &expected_early_guid
+        } else {
+            &expected_rpc_guid
+        };
+        assert_eq!(&message.data[40..56], want_guid);
         assert_eq!(&message.data[56..64], &sequence.to_le_bytes());
         assert_eq!(&message.data[64..72], &value.to_le_bytes());
         assert_eq!(message.log_time, 0);
@@ -1194,4 +1220,198 @@ fn duplicate_endpoints_and_serialized_takes_refuse_edit_without_creating_a_verdi
         assert_eq!(report["status"], "refused");
         assert!(report["reason"].as_str().unwrap().contains(reason));
     }
+}
+
+unsafe fn two_executors(rmw: &mut Rmw, editing: bool) {
+    const COUNT: usize = 80;
+    let node = rmw.node("dual", c"/");
+    let sub_a = rmw.sub(node, c"/a");
+    let sub_b = rmw.sub(node, c"/b");
+    let ws_b = rmw_create_wait_set(&mut *rmw.context, 1);
+    assert!(!ws_b.is_null());
+    let got_b = std::sync::Mutex::new(Vec::<f64>::new());
+    let done_b = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (ack_b_tx, ack_b_rx) = std::sync::mpsc::sync_channel(4);
+        let b_addr = (sub_b as usize, ws_b as usize);
+        let got_b_ref = &got_b;
+        let done_b_ref = &done_b;
+        let worker = scope.spawn(move || {
+            let (sub_b, ws_b) = (b_addr.0 as Sub, b_addr.1 as *mut ffi::rmw_wait_set_t);
+            while !(editing && INTERRUPTED.load(Ordering::Relaxed)
+                || !editing && done_b_ref.load(Ordering::Acquire))
+            {
+                if wait_clock_thread(sub_b, ws_b) {
+                    while let Some(v) = take(sub_b) {
+                        got_b_ref.lock().unwrap().push(v);
+                        if !editing {
+                            ack_b_tx.send(v).unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        if editing {
+            let mut got_a = Vec::new();
+            while !INTERRUPTED.load(Ordering::Relaxed) {
+                let (subs, _) = rmw.wait(&[sub_a], &[]);
+                if subs[0] {
+                    while let Some(v) = take(sub_a) {
+                        got_a.push(v);
+                    }
+                }
+            }
+            worker.join().unwrap();
+            let want_a: Vec<f64> = (1..=COUNT).map(|i| i as f64).collect();
+            let want_b: Vec<f64> = (1..=COUNT).map(|i| (i * 10) as f64).collect();
+            assert_eq!(got_a, want_a);
+            assert_eq!(*got_b.lock().unwrap(), want_b);
+        } else {
+            let pub_a = rmw.publisher(node, c"/a");
+            let pub_b = rmw.publisher(node, c"/b");
+            for i in 1..=COUNT {
+                publish(pub_a, i as f64);
+                loop {
+                    let (subs, _) = rmw.wait(&[sub_a], &[]);
+                    if subs[0] && take(sub_a) == Some(i as f64) {
+                        break;
+                    }
+                }
+                publish(pub_b, (i * 10) as f64);
+                assert_eq!(
+                    ack_b_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    (i * 10) as f64
+                );
+            }
+            done_b.store(true, Ordering::Release);
+            worker.join().unwrap();
+            assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+            assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+        }
+    });
+    assert_eq!(rmw_destroy_wait_set(ws_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn two_executor_threads_receive_all_interleaved_inputs_without_starvation() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-two-executors");
+    fixture.run(
+        "edit-two-executors",
+        &[(REPLAY, &log), (MODE, Path::new("edit"))],
+    );
+    let r = report(&log);
+    assert_eq!(r["status"], "complete");
+    assert!(
+        r["deviations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["kind"] != "inputs_skipped"),
+        "expected zero skipped inputs across both executors: {r}"
+    );
+}
+
+unsafe fn two_clock_nodes(rmw: &mut Rmw, editing: bool) {
+    let a = rmw.node("alpha", c"/");
+    let b = rmw.node("beta", c"/");
+    let clk_a = rmw.sub(a, c"/clock");
+    let clk_b = rmw.sub(b, c"/clock");
+    if editing {
+        let extra = rmw.sub(a, c"/odom");
+        let mut odom = Vec::new();
+        let mut clocks = 0usize;
+        while !INTERRUPTED.load(Ordering::Relaxed) {
+            let (subs, _) = rmw.wait(&[clk_a, clk_b, extra], &[]);
+            if subs[0] && take(clk_a).is_some() {
+                clocks += 1;
+            }
+            if subs[1] && take(clk_b).is_some() {
+                clocks += 1;
+            }
+            if subs[2] {
+                while let Some(v) = take(extra) {
+                    odom.push(v);
+                }
+            }
+        }
+        assert_eq!(clocks, 4);
+        assert_eq!(odom, [77.0]);
+        assert_eq!(rmw_destroy_subscription(a, extra), RMW_RET_OK);
+    } else {
+        let p = rmw.publisher(a, c"/clock");
+        let mut stamps = Vec::new();
+        for (i, tick) in [1.0, 2.0].into_iter().enumerate() {
+            publish(p, tick);
+            let mut got = [false, false];
+            let mut stamp = 0u64;
+            while !(got[0] && got[1]) {
+                let (subs, _) = rmw.wait(&[clk_a, clk_b], &[]);
+                if subs[0] && !got[0] {
+                    stamp = take_stamped(clk_a, tick);
+                    got[0] = true;
+                }
+                if subs[1] && !got[1] {
+                    let _ = take_stamped(clk_b, tick);
+                    got[1] = true;
+                }
+            }
+            stamps.push((i as u32, stamp, tick));
+            if i == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mid = stamps[0].1 + (stamps[1].1 - stamps[0].1) / 2;
+        write_feed(
+            "two-clocks.mcap",
+            &[
+                ("/clock", POINT_HASH, stamps[0].0, stamps[0].1, stamps[0].2),
+                ("/odom", POINT_HASH, 1, mid, 77.0),
+                ("/clock", POINT_HASH, stamps[1].0, stamps[1].1, stamps[1].2),
+            ],
+        );
+        assert_eq!(rmw_destroy_publisher(a, p), RMW_RET_OK);
+    }
+    assert_eq!(rmw_destroy_subscription(b, clk_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(a, clk_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(a), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn two_nodes_subscribing_to_clock_still_align_a_companion_bag() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-two-clocks");
+    let bag = fixture.path.join("two-clocks.mcap");
+    fixture.run(
+        "edit-two-clocks",
+        &[(REPLAY, &log), (MODE, Path::new("edit")), (INPUT_BAG, &bag)],
+    );
+    let r = report(&log);
+    assert_eq!(r["status"], "complete");
+    assert_eq!(r["feed_alignment"], "anchored");
+}
+
+unsafe fn stop_early(rmw: &mut Rmw) {
+    let node = rmw.node("mixer", c"/");
+    let sub = rmw.sub(node, c"/clock");
+    assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn exiting_before_the_timeline_ends_records_stopped_status() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-feed");
+    fixture.run(
+        "edit-stop-early",
+        &[(REPLAY, &log), (MODE, Path::new("edit"))],
+    );
+    assert_eq!(report(&log)["status"], "stopped");
 }
