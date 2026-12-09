@@ -148,8 +148,6 @@ pub const REPLAY_NODE_NAME_PREFIX: &str = "cerulion_replay_";
 
 #[cfg(any(test, feature = "test-seams"))]
 use crate::resim_slots::resim_ix_config as resim_ix_config_inner;
-#[cfg(test)]
-use crate::resim_slots::ResimSlot;
 pub use crate::resim_slots::{
     resim_namespace_prefix, resim_namespace_slot, RESIM_NAMESPACE_MARKER,
 };
@@ -160,18 +158,6 @@ fn resim_ix_config(
     slot: u32,
 ) -> Result<iceoryx2::config::Config, ReplayError> {
     resim_ix_config_inner(base, slot).map_err(|reason| ReplayError::Internal { reason })
-}
-
-#[cfg(test)]
-fn claim_and_reclaim_resim_slot(
-    base: &iceoryx2::config::Config,
-    lock_dir: &Path,
-    segment_dir: Option<&Path>,
-    slots: u32,
-    budget: Duration,
-) -> Result<ResimSlot, ReplayError> {
-    crate::resim_slots::claim_and_reclaim_resim_slot(base, lock_dir, segment_dir, slots, budget)
-        .map_err(|reason| ReplayError::Internal { reason })
 }
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -44042,13 +44028,12 @@ mod unlisted_macro_output_tests {
 #[cfg(test)]
 mod resim_namespace_tests {
     use super::{
-        claim_and_reclaim_resim_slot, resim_ix_config, resim_namespace_prefix,
-        resim_namespace_slot, verify_resim_transport_prefix, ReplayError, ResimSlot,
-        RESIM_NAMESPACE_MARKER,
+        resim_ix_config, resim_namespace_prefix, resim_namespace_slot,
+        verify_resim_transport_prefix, ReplayError, RESIM_NAMESPACE_MARKER,
     };
     use crate::resim_slots::{
-        check_slot_lock_owner, reclaim_resim_slot, SlotLock, SlotPassedOver, SlotReclaim,
-        RESIM_NAMESPACE_SLOTS, SEGMENT_NAME_DIR,
+        check_slot_lock_owner, reclaim_resim_slot, ResimSlot, SlotLock, SlotPassedOver,
+        SlotReclaim, RESIM_NAMESPACE_SLOTS, SEGMENT_NAME_DIR,
     };
     use cerulion_core::testing::IsolatedRoot;
     use cerulion_core::transport::dead_node_sweep::BoundedCleanup;
@@ -44058,6 +44043,17 @@ mod resim_namespace_tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    fn claim_and_reclaim_resim_slot(
+        base: &iceoryx2::config::Config,
+        lock_dir: &Path,
+        segment_dir: Option<&Path>,
+        slots: u32,
+        budget: Duration,
+    ) -> Result<ResimSlot, ReplayError> {
+        crate::resim_slots::claim_and_reclaim_resim_slot(base, lock_dir, segment_dir, slots, budget)
+            .map_err(|reason| ReplayError::Internal { reason })
+    }
 
     fn claim_resim_slot(
         lock_dir: &Path,

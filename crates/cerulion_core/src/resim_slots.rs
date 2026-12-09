@@ -960,7 +960,7 @@ fn remove_macos_unused_state_file(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
-        let shm_name = CString::new(format!("/{real_name}"))
+        let shm_name = CString::new(real_name.as_str())
             .map_err(|_| format!("{}: invalid shm name '{real_name}'", path.display()))?;
         // SAFETY: `shm_name` is a valid NUL-terminated POSIX shm object name.
         let rc = unsafe { crate::posix_shm::shm_unlink(shm_name.as_ptr()) };
@@ -1601,5 +1601,77 @@ mod tests {
         assert!(parse_macos_real_shm_name(b"4242_1_2").is_err());
         assert!(parse_macos_real_shm_name(b"4242_a_2_3").is_err());
         assert!(parse_macos_real_shm_name(b"../etc/passwd").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remove_leftover_segment_unlinks_real_macos_shm_object_without_leading_slash() {
+        use std::ffi::CString;
+
+        struct UnlinkGuard(CString);
+        impl Drop for UnlinkGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a valid NUL-terminated POSIX shm name.
+                unsafe {
+                    crate::posix_shm::shm_unlink(self.0.as_ptr());
+                }
+            }
+        }
+
+        let pid = std::process::id();
+        let real_name = format!("{pid}_1700000000_123456_9");
+        let c_name = CString::new(real_name.as_str()).expect("valid CString");
+        // SAFETY: `c_name` is a valid NUL-terminated POSIX shm name; mode 0o600
+        // is passed as c_uint per Darwin's variadic `shm_open`.
+        let fd = unsafe {
+            crate::posix_shm::shm_open(
+                c_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600 as libc::c_uint,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "shm_open({real_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `fd` is a live open descriptor returned by `shm_open`.
+        unsafe {
+            libc::close(fd);
+        }
+        let _guard = UnlinkGuard(c_name.clone());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_path = tmp
+            .path()
+            .join(format!("{}00000000_test.shm_state", RESIM_NAMESPACE_MARKER));
+        let mut buf = [0u8; 33];
+        buf[..real_name.len()].copy_from_slice(real_name.as_bytes());
+        std::fs::write(&state_path, buf).expect("write state file");
+
+        assert_eq!(
+            remove_leftover_segment(&state_path),
+            SegmentRemoval::Removed
+        );
+        assert!(
+            !state_path.exists(),
+            "state file must be removed after unlinking its backing shm object"
+        );
+        // SAFETY: `c_name` is a valid NUL-terminated POSIX shm name.
+        let probe_fd = unsafe { crate::posix_shm::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+        if probe_fd >= 0 {
+            // SAFETY: close the leaked descriptor before failing the test.
+            unsafe {
+                libc::close(probe_fd);
+            }
+        }
+        assert!(
+            probe_fd < 0,
+            "kernel shm object '{real_name}' was leaked instead of unlinked"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT)
+        );
     }
 }
