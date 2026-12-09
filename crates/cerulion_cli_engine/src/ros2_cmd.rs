@@ -2893,16 +2893,8 @@ pub fn run_ros2(plan: &Ros2Plan) -> CliResult<u8> {
 
     let mut cmd = prepare_ros2_command(plan)?;
     if is_edit_plan(plan) {
-        let report = plan
-            .env
-            .iter()
-            .find(|(key, _)| key == REPLAY_CHILD_ENV)
-            .map(|(_, log)| {
-                let mut report = log.clone();
-                report.push(EDIT_REPORT_SUFFIX);
-                PathBuf::from(report)
-            });
-        let code = edit::supervise(cmd, report.as_deref())?;
+        let watch_status = plan.env.iter().any(|(key, _)| key == REPLAY_CHILD_ENV);
+        let code = edit::supervise(cmd, watch_status)?;
         return Ok(code.clamp(0, 255) as u8);
     }
     Err(cmd.exec().into())
@@ -2914,14 +2906,14 @@ pub fn run_ros2(_plan: &Ros2Plan) -> CliResult<u8> {
     Err(exec_ros2(_plan))
 }
 
-/// `exec()` the plan — replaces the `cerulion` process image with the real
+/// `exec()` the plan: replaces the `cerulion` process image with the real
 /// `ros2`, so stdin/stdout/stderr stream untouched and signals + exit code
 /// propagate through the kernel with ZERO relay code. Returns ONLY on
 /// failure (`ErrorKind::NotFound` = "ros2 not on PATH", classified by the
 /// caller via [`classify`] → [`EXIT_ROS2_NOT_FOUND`]).
 ///
 /// Deliberately installs NO signal handler: after `exec()` the real `ros2`
-/// owns the process group and SIGINT — a handler installed here would be both
+/// owns the process group and SIGINT, so a handler installed here would be both
 /// discarded by `exec()` and a transparency violation.
 #[cfg(unix)]
 pub fn exec_ros2(plan: &Ros2Plan) -> CliError {

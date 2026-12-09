@@ -280,7 +280,11 @@ impl EditSession {
         let mut st = self.lock();
         if st.nodes.contains_key(&name) {
             let why = format!("ambiguous live node {name}");
-            self.refuse(&mut st, &why);
+            let refused = self.refuse(&mut st, &why);
+            drop(st);
+            if refused {
+                request_shutdown();
+            }
             return Err(why);
         }
         if !st.timeline.nodes.contains(&name) {
@@ -319,10 +323,14 @@ impl EditSession {
             topic: topic.to_string(),
         };
         if !st.names.insert(endpoint.clone()) {
-            self.refuse(
+            let refused = self.refuse(
                 &mut st,
                 &format!("ambiguous live endpoint {}", endpoint.label()),
             );
+            drop(st);
+            if refused {
+                request_shutdown();
+            }
             return false;
         }
         let recorded = st.timeline.endpoints.get(&endpoint).copied();
@@ -457,7 +465,11 @@ impl EditSession {
             .detector
             .on_take(thread, st.waited_threads.contains(&thread))
         {
-            self.refuse(&mut st, &why);
+            let refused = self.refuse(&mut st, &why);
+            drop(st);
+            if refused {
+                request_shutdown();
+            }
             return Err(());
         }
         if st.sched.token.is_some_and(|token| token.thread != thread) {
@@ -590,7 +602,8 @@ impl EditSession {
         live: impl FnOnce() -> (i32, u64),
     ) -> (i32, u64) {
         let mut st = self.lock();
-        if let Some(answer) = st.timeline.graph.at(st.cursor.k, query, name) {
+        let ceiling = st.timeline.graph_ceiling(st.cursor.k);
+        if let Some(answer) = st.timeline.graph.at(ceiling, query, name) {
             return answer;
         }
         let inferred = matches!(
@@ -629,17 +642,25 @@ impl EditSession {
     }
 
     pub(super) fn fail(&self, why: &str) {
-        self.refuse(&mut self.lock(), why);
+        let refused = {
+            let mut st = self.lock();
+            self.refuse(&mut st, why)
+        };
+        if refused {
+            request_shutdown();
+        }
     }
 
-    fn refuse(&self, st: &mut State, why: &str) {
+    fn refuse(&self, st: &mut State, why: &str) -> bool {
         if st.failure.is_none() && st.sched.phase != Phase::Done {
             st.failure = Some(why.to_string());
             let _ = ffi::rcutils_set_error_state_best_effort(why);
             tracing::error!(reason = why, "edit replay refused");
             self.finalize(st, "refused");
             self.wake();
+            return true;
         }
+        false
     }
 
     pub(super) fn finish(&self) {
@@ -704,12 +725,28 @@ impl EditSession {
             match event {
                 Event::Boundary(_) if started => break,
                 Event::Input(take) if released && st.timeline.is_clock(take) => break,
-                Event::Feed(frame)
+                Event::Input(take)
                     if released
                         && st
-                            .feed
-                            .as_ref()
-                            .is_some_and(|feed| feed.topic(*frame) == "/clock") =>
+                            .attached
+                            .get(&take.entity)
+                            .and_then(|key| st.bindings.get(key))
+                            .is_some_and(|b| b.mailbox.is_full()) =>
+                {
+                    break
+                }
+                Event::Feed(frame)
+                    if released
+                        && st.feed.as_ref().is_some_and(|feed| {
+                            let topic = feed.topic(*frame);
+                            topic == "/clock"
+                                || st.bindings.values().any(|b| {
+                                    b.endpoint.topic == topic
+                                        && b.feed_latched
+                                            .is_some_and(|latched| frame.applies(latched))
+                                        && b.mailbox.is_full()
+                                })
+                        }) =>
                 {
                     break
                 }
@@ -1019,13 +1056,14 @@ impl EditSession {
                     );
                 }
                 Decision::Watchdog => {
-                    self.refuse(&mut st, "an edit replay executor did not return its turn");
+                    let refused =
+                        self.refuse(&mut st, "an edit replay executor did not return its turn");
                     arrays.null_all();
-                    break (RMW_RET_ERROR, true, false);
+                    break (RMW_RET_ERROR, refused, false);
                 }
                 Decision::Park => {
                     let until = if let Some(token) = st.sched.token {
-                        token.until
+                        deadline.map_or(token.until, |t| token.until.min(t))
                     } else {
                         let until = match st.sched.phase {
                             Phase::Starting => settle,

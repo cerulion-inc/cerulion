@@ -747,13 +747,20 @@ fn the_supervisor_uses_the_current_report_and_propagates_capture_failure() {
         br#"{"status":"refused"}"#,
     )
     .unwrap();
-    let mut stale = SupervisedFixture::spawn(root, "exit 0");
+    let mut stale = SupervisedFixture::spawn(
+        root,
+        r#"
+printf '%s\n' '{"status":"refused"}' > "$1/other-report"
+mv "$1/other-report" "$CERULION_RMW_REPLAY.edit.json"
+exit 0
+"#,
+    );
     assert_eq!(stale.exit_code(), 0);
     let mut current = SupervisedFixture::spawn(
         root,
         r#"
 printf '%s\n' '{"status":"capture_failed"}' > "$1/new-report"
-mv "$1/new-report" "$CERULION_RMW_REPLAY.edit.json"
+mv "$1/new-report" "$CERULION_RMW_EDIT_STATUS_FILE"
 exit 0
 "#,
     );
@@ -762,7 +769,7 @@ exit 0
         root,
         r#"
 printf '%s\n' '{"status":"complete"}' > "$1/done-report"
-mv "$1/done-report" "$CERULION_RMW_REPLAY.edit.json"
+mv "$1/done-report" "$CERULION_RMW_EDIT_STATUS_FILE"
 exit 130
 "#,
     );

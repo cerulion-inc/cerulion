@@ -60,6 +60,7 @@ pub(super) struct Request {
 
 pub(super) struct Timeline {
     pub events: BTreeMap<Pos, Event>,
+    pub recorded_ks: Vec<u64>,
     pub endpoints: BTreeMap<Endpoint, EntityId>,
     pub by_id: BTreeMap<EntityId, Endpoint>,
     pub expected_inputs: BTreeSet<EntityId>,
@@ -251,8 +252,10 @@ impl Timeline {
         let split_clock = clock_threads
             .iter()
             .any(|c| other_threads.iter().any(|t| t != c));
+        let recorded_ks: Vec<u64> = events.keys().map(|pos| pos.k).collect();
         Ok(Self {
             events,
+            recorded_ks,
             endpoints,
             by_id,
             expected_inputs,
@@ -263,6 +266,13 @@ impl Timeline {
             client_guids,
             split_clock,
         })
+    }
+
+    pub(super) fn graph_ceiling(&self, cursor_k: u64) -> u64 {
+        let next = self.recorded_ks.partition_point(|&k| k <= cursor_k);
+        self.recorded_ks
+            .get(next)
+            .map_or(u64::MAX, |&k| k.saturating_sub(1))
     }
 
     pub(super) fn is_clock(&self, take: &TakeRec) -> bool {
@@ -277,6 +287,10 @@ pub(super) struct Mailbox(VecDeque<TakeRec>);
 
 impl Mailbox {
     const CAPACITY: usize = 64;
+
+    pub(super) fn is_full(&self) -> bool {
+        self.0.len() >= Self::CAPACITY
+    }
 
     pub(super) fn push(&mut self, take: TakeRec) -> bool {
         let full = self.0.len() == Self::CAPACITY;
@@ -302,5 +316,127 @@ impl Mailbox {
         let count = self.0.len();
         self.0.clear();
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::log::{EntityRec, GraphQuery, GraphRec, LogEnding, ProcessHeader, WaitRec};
+
+    fn dummy_header() -> ProcessHeader {
+        ProcessHeader {
+            format: 1,
+            cmdline: vec!["/bin/node".into()],
+            ros_distro: "humble".into(),
+            built_for: "humble".into(),
+            library_digest: "digest".into(),
+            pid: 1,
+        }
+    }
+
+    #[test]
+    fn timeline_resolves_same_named_nodes_in_distinct_namespaces_and_scopes_graph_ceiling() {
+        let log = LoadedLog {
+            header: dummy_header(),
+            ending: LogEnding::Complete,
+            records: vec![
+                Record::Node {
+                    k: 1,
+                    name: "camera".into(),
+                    namespace: "/front".into(),
+                },
+                Record::Node {
+                    k: 2,
+                    name: "camera".into(),
+                    namespace: "/rear".into(),
+                },
+                Record::Entity(EntityRec {
+                    k: 3,
+                    id: 0,
+                    kind: EntityKind::Publisher,
+                    name: "pub:/front/image#0".into(),
+                    topic: "/front/image".into(),
+                    node: "/front/camera".into(),
+                }),
+                Record::Entity(EntityRec {
+                    k: 4,
+                    id: 1,
+                    kind: EntityKind::Publisher,
+                    name: "pub:/rear/image#0".into(),
+                    topic: "/rear/image".into(),
+                    node: "/rear/camera".into(),
+                }),
+                Record::Graph(GraphRec {
+                    k: 5,
+                    thread: 0,
+                    query: GraphQuery::ServerIsAvailable,
+                    name: "/add".into(),
+                    ret: 0,
+                    answer: 0,
+                }),
+                Record::Wait(WaitRec {
+                    k: 10,
+                    thread: 0,
+                    ret: 0,
+                    timeout_ns: -1,
+                    attached: vec![],
+                    ready: vec![],
+                }),
+                Record::Graph(GraphRec {
+                    k: 12,
+                    thread: 0,
+                    query: GraphQuery::ServerIsAvailable,
+                    name: "/add".into(),
+                    ret: 0,
+                    answer: 1,
+                }),
+                Record::Wait(WaitRec {
+                    k: 15,
+                    thread: 0,
+                    ret: 0,
+                    timeout_ns: -1,
+                    attached: vec![],
+                    ready: vec![],
+                }),
+                Record::Graph(GraphRec {
+                    k: 18,
+                    thread: 0,
+                    query: GraphQuery::ServerIsAvailable,
+                    name: "/add".into(),
+                    ret: 0,
+                    answer: 0,
+                }),
+            ],
+        };
+        let tl = Timeline::from_log(log).expect("distinct namespaces must resolve");
+        assert!(tl.endpoints.contains_key(&Endpoint {
+            owner: "/front/camera".into(),
+            kind: EntityKind::Publisher,
+            topic: "/front/image".into(),
+        }));
+        assert!(tl.endpoints.contains_key(&Endpoint {
+            owner: "/rear/camera".into(),
+            kind: EntityKind::Publisher,
+            topic: "/rear/image".into(),
+        }));
+        // Startup cursor 0 sees startup query k=5, not k=12 from wait k=10.
+        assert_eq!(
+            tl.graph
+                .at(tl.graph_ceiling(0), GraphQuery::ServerIsAvailable, "/add"),
+            Some((0, 0))
+        );
+        // After wait k=10, callback query k=12 is visible, but k=18 after wait k=15 is not.
+        assert_eq!(
+            tl.graph
+                .at(tl.graph_ceiling(10), GraphQuery::ServerIsAvailable, "/add"),
+            Some((0, 1))
+        );
+        // After wait k=15, k=18 is visible.
+        assert_eq!(
+            tl.graph
+                .at(tl.graph_ceiling(15), GraphQuery::ServerIsAvailable, "/add"),
+            Some((0, 0))
+        );
     }
 }

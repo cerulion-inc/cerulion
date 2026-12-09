@@ -684,6 +684,7 @@ unsafe fn send_request_live(
                 return RMW_RET_ERROR;
             }
         };
+        crate::replay::capture_output_body(&payload);
         // Poisoned = wedged: never re-enter torn iceoryx2 state.
         let Some(mut client_guard) = runtime::lock_unpoisoned(&data.client) else {
             tracing::error!("entity wedged by an earlier panic; failing call");
@@ -692,7 +693,7 @@ unsafe fn send_request_live(
         match client_guard.send_request(&payload) {
             Ok(seq) => {
                 *sequence_id = seq;
-                crate::replay::capture_service_output(
+                crate::replay::capture_service_frame(
                     &data.request_bridge,
                     ServiceEnvelope {
                         client_guid: data.gid,

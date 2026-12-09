@@ -3,8 +3,12 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+
+const EDIT_STATUS_ENV: &str = "CERULION_RMW_EDIT_STATUS_FILE";
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 use super::super::log::ProcessHeader;
 use super::feed::{Alignment, FeedRefusal};
@@ -134,8 +138,17 @@ pub(super) fn write_refused(log: &Path, reason: &str) {
 
 fn write_json(log: &Path, value: &serde_json::Value) -> io::Result<()> {
     let destination = path(log);
+    write_json_to(&destination, value)?;
+    if let Some(status_path) = std::env::var_os(EDIT_STATUS_ENV).filter(|v| !v.is_empty()) {
+        write_json_to(Path::new(&status_path), value)?;
+    }
+    Ok(())
+}
+
+fn write_json_to(destination: &Path, value: &serde_json::Value) -> io::Result<()> {
     let mut temporary = destination.as_os_str().to_os_string();
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    temporary.push(format!(".{}.{seq}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     let mut f = OpenOptions::new()
         .write(true)

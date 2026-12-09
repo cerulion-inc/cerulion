@@ -65,7 +65,7 @@ pub(super) fn decide(sched: &Sched, world: &World) -> Decision {
     if let Some(token) = sched.token {
         return if world.now >= token.until {
             D::Watchdog
-        } else if world.holds_gil {
+        } else if world.holds_gil || world.expired {
             D::Timeout
         } else {
             D::Park
@@ -79,6 +79,7 @@ pub(super) fn decide(sched: &Sched, world: &World) -> Decision {
         Phase::ClockQueued { .. } if world.ready => D::Ready,
         Phase::ClockQueued { key, until } if world.now >= until => D::ExpireClock(key),
         Phase::ClockQueued { .. } => idle,
+        Phase::Playing if world.ready && !world.advance => D::Ready,
         Phase::Playing if world.pending_other && world.pending_expired => D::DropPending,
         Phase::Playing if world.pending_other => idle,
         Phase::Playing if !world.more => D::BeginDrain,
@@ -207,6 +208,12 @@ mod tests {
         world.pending_other = false;
         world.ready = true;
         assert_eq!(decide(&sched, &world), Decision::Ready);
+        world.pending_other = true;
+        assert_eq!(decide(&sched, &world), Decision::Ready);
+        world.advance = true;
+        world.pending_expired = false;
+        world.expired = false;
+        assert_eq!(decide(&sched, &world), Decision::Park);
     }
 
     #[test]
@@ -244,7 +251,7 @@ mod tests {
         world.settled = false;
         world.more = false;
         world.pending = true;
-        world.expired = true;
+        world.expired = false;
         let mut sched = Sched {
             phase: Phase::Playing,
             token: Some(Token {
@@ -255,8 +262,12 @@ mod tests {
             }),
         };
         assert_eq!(decide(&sched, &world), Decision::Park);
+        world.expired = true;
+        assert_eq!(decide(&sched, &world), Decision::Timeout);
+        world.expired = false;
         world.holds_gil = true;
         assert_eq!(decide(&sched, &world), Decision::Timeout);
+        world.expired = true;
         world.now += Duration::from_secs(1);
         assert_eq!(decide(&sched, &world), Decision::Watchdog);
         sched.token = None;

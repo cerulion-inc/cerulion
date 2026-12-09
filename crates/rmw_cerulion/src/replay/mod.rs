@@ -380,6 +380,15 @@ pub(crate) fn capture_service_output(
         return;
     }
     OUTPUT_CAPTURE.with(|slot| slot.set(Some((log::fnv1a(payload), payload.len() as u32))));
+    capture_service_frame(bridge, envelope, payload);
+}
+
+#[inline]
+pub(crate) fn capture_service_frame(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
     if FRAME_ARMED.with(Cell::get) {
         FRAME_CAPTURE.with(|slot| {
             slot.replace(RpcFrame::stage(bridge, envelope, payload).map(StagedFrame::Rpc))
@@ -854,7 +863,7 @@ pub(crate) fn on_guard(key: usize, owner: Option<(&str, &str)>) {
             r.entity(EntityKind::Guard, key, topic.as_deref().unwrap_or(""), "");
         }
         Mode::Replay(p) => match p.as_ref() {
-            ReplayMode::Verify(p) => p.entity(EntityKind::Guard, key, "", ""),
+            ReplayMode::Verify(p) => p.entity(EntityKind::Guard, key, "", "", ""),
             ReplayMode::Edit(edit) => {
                 let role = match owner {
                     Some((name, ns)) => GuardRole::NodeGraph(join_node(ns, name)),
@@ -883,19 +892,12 @@ pub(crate) fn on_endpoint_schema(
     node: &crate::runtime::NodeData,
     schema: Option<(&crate::bridge::AnyBridge, bool)>,
 ) -> bool {
+    let owner = join_node(&node.namespace, &node.name);
     match mode() {
-        Mode::Record(r) => r.entity(kind, key, topic, &node.name),
+        Mode::Record(r) => r.entity(kind, key, topic, &owner),
         Mode::Replay(p) => match p.as_ref() {
-            ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name),
-            ReplayMode::Edit(edit) => {
-                return edit.endpoint(
-                    kind,
-                    key,
-                    topic,
-                    join_node(&node.namespace, &node.name),
-                    schema,
-                )
-            }
+            ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name, &owner),
+            ReplayMode::Edit(edit) => return edit.endpoint(kind, key, topic, owner, schema),
         },
         _ => {}
     }
@@ -1556,6 +1558,8 @@ pub(crate) struct Player {
     detector: Detector,
     /// The recorded entities by (stable name, owning node).
     rec_by_name: HashMap<(String, String), EntityRec>,
+    /// Whether the recorded entities carry fully qualified owner names (`/ns/name`).
+    fqn_owners: bool,
     rec_nodes: Vec<(String, String)>,
     /// Each recorded thread's first attached set (maps a replaying thread to
     /// the recorded one at its first wait).
@@ -1702,6 +1706,9 @@ impl Player {
             units = schedule.units.len(),
             "rmw_cerulion: replaying deliveries"
         );
+        let fqn_owners = rec_by_name
+            .values()
+            .any(|e| e.kind != EntityKind::Guard && e.node.starts_with('/'));
         let player = Player {
             path: path.to_path_buf(),
             header: log.header,
@@ -1710,6 +1717,7 @@ impl Player {
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             rec_by_name,
+            fqn_owners,
             rec_nodes,
             first_attached,
             created,
@@ -1788,9 +1796,16 @@ impl Player {
         Err(why)
     }
 
-    fn entity(&self, kind: EntityKind, key: usize, topic: &str, node: &str) {
+    fn entity(&self, kind: EntityKind, key: usize, topic: &str, short_node: &str, fqn_node: &str) {
+        let owner = if kind == EntityKind::Guard {
+            ""
+        } else if self.fqn_owners {
+            fqn_node
+        } else {
+            short_node
+        };
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let ent = reg.add(kind, key, topic, node);
+        let ent = reg.add(kind, key, topic, owner);
         let rec = self
             .rec_by_name
             .get(&(ent.name.clone(), ent.node.clone()))

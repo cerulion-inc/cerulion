@@ -408,6 +408,10 @@ unsafe fn edit_topology(rmw: &mut Rmw) {
     let subs = [right, left, spare, skipped];
     let guards = [dummy, graph, g];
     assert_eq!(take(left), None);
+    assert_eq!(
+        [count_pubs(main, c"/witness"), count_pubs(main, c"/witness")],
+        [0, 0]
+    );
     assert_eq!(rmw_trigger_guard_condition(g), RMW_RET_OK);
     assert_eq!(
         rmw.wait(&subs, &guards),
@@ -435,7 +439,7 @@ unsafe fn edit_topology(rmw: &mut Rmw) {
     assert_eq!(take(spare), None);
     assert_eq!(
         [count_pubs(main, c"/witness"), count_pubs(main, c"/witness")],
-        [0, 0]
+        [1, 1]
     );
     assert_eq!(
         rmw.wait(&subs, &guards),

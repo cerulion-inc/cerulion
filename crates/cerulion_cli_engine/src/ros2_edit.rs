@@ -2,9 +2,9 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -13,8 +13,34 @@ use crate::graph_cmd::{ChildGuard, ChildPoll};
 
 const POLL: Duration = Duration::from_millis(15);
 const GRACE: Duration = Duration::from_secs(5);
+const EDIT_STATUS_ENV: &str = "CERULION_RMW_EDIT_STATUS_FILE";
 const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static NEXT_STATUS: AtomicU64 = AtomicU64::new(0);
+
+struct PrivateStatus(PathBuf);
+
+impl PrivateStatus {
+    fn new() -> Self {
+        let seq = NEXT_STATUS.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cerulion-ros2-edit-{}-{seq}.status.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateStatus {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 extern "C" fn on_signal(signal: libc::c_int) {
     let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
@@ -147,9 +173,15 @@ impl<'a> ReportWatch<'a> {
     }
 }
 
-pub(super) fn supervise(mut command: Command, report: Option<&Path>) -> io::Result<i32> {
+pub(super) fn supervise(mut command: Command, watch_status: bool) -> io::Result<i32> {
     let _signals = Signals::install()?;
-    let mut report = ReportWatch::new(report);
+    let private_status = watch_status.then(PrivateStatus::new);
+    if let Some(status) = &private_status {
+        command.env(EDIT_STATUS_ENV, status.path());
+    } else {
+        command.env_remove(EDIT_STATUS_ENV);
+    }
+    let mut report = ReportWatch::new(private_status.as_ref().map(PrivateStatus::path));
     command.process_group(0);
     crate::child_signals::make_sigint_deliverable(&mut command);
     let child = command.spawn()?;
