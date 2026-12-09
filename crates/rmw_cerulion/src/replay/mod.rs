@@ -493,6 +493,13 @@ fn live_header() -> ProcessHeader {
         ros_distro: std::env::var("ROS_DISTRO").unwrap_or_default(),
         built_for: crate::era::built_for().to_string(),
         library_digest: library_digest(),
+        executable_digest: std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| format!("{:016x}", log::fnv1a(&b)))
+            .unwrap_or_default(),
+        era: crate::era::CAPABILITY_FINGERPRINT.to_owned(),
+        codec: "packed-le-v1".to_owned(),
         pid: std::process::id(),
     }
 }
@@ -736,6 +743,18 @@ pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
         Mode::Record(r) => r.entity(kind, key, topic, node),
         Mode::Replay(p) => p.entity(kind, key, topic, node),
         _ => {}
+    }
+}
+
+pub(crate) fn on_entity_meta(key: usize, durability: u32, depth: usize) {
+    if let Mode::Record(r) = mode() {
+        r.append(Record::EntityMeta {
+            k: 0,
+            id: r.entity_id(key),
+            thread: thread_ix(),
+            durability,
+            depth: depth as u64,
+        });
     }
 }
 
@@ -2258,6 +2277,9 @@ mod tests {
             ros_distro: "humble".into(),
             built_for: "humble".into(),
             library_digest: "abc".into(),
+            executable_digest: "01".into(),
+            era: "humble".into(),
+            codec: "packed-le-v1".into(),
             pid: 1,
         }
     }
