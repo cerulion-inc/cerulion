@@ -1107,12 +1107,15 @@ pub unsafe extern "C" fn rmw_create_publisher(
             );
         }
         // Delivery log / replay: the publisher's stable name (`pub:<topic>#n`).
-        crate::replay::on_entity(
+        if !crate::replay::on_endpoint(
             EntityKind::Publisher,
             (*ptr).data as usize,
             &data_ref.topic,
-            &(*((*node).data as *const runtime::NodeData)).name,
-        );
+            node_data,
+        ) {
+            let _ = rmw_destroy_publisher(node.cast_mut(), ptr);
+            return std::ptr::null_mut();
+        }
         ptr
     })
 }
@@ -3008,12 +3011,16 @@ pub unsafe extern "C" fn rmw_create_subscription(
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
             // Delivery log / replay: the stable name (`sub:<topic>#n`).
-            crate::replay::on_entity(
+            if !crate::replay::on_endpoint(
                 EntityKind::Subscription,
                 (*ptr).data as usize,
                 &data_ref.topic,
-                &node_data.name,
-            );
+                node_data,
+            ) {
+                drop(graph);
+                let _ = rmw_destroy_subscription(node.cast_mut(), ptr);
+                return std::ptr::null_mut();
+            }
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
         list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);

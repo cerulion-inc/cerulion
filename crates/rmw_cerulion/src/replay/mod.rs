@@ -27,6 +27,7 @@
 //! log and replay gate" section of `docs/internals/rmw.md`.
 
 pub(crate) mod detect;
+mod edit;
 pub(crate) mod gate;
 pub(crate) mod log;
 pub(crate) mod oracle;
@@ -43,6 +44,7 @@ use crate::ffi::{self, rmw_ret_t, RMW_RET_ERROR, RMW_RET_TIMEOUT};
 use crate::runtime::GuardConditionState;
 
 use detect::Detector;
+use edit::{EditRequest, EditSession, GuardRole};
 use gate::{Gate, GraphAnswers, Schedule, TakeQueues, Turn};
 use log::{
     EntityId, EntityKind, EntityRec, GraphQuery, GraphRec, LoadedLog, LogEnding, LogWriter,
@@ -55,6 +57,7 @@ use oracle::{EntityNames, Oracle, Out, Verdict, WatchdogReport, UNKNOWN_ENTITY};
 pub const DELIVERY_LOG_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// Replay this process against this delivery log.
 pub const REPLAY_ENV: &str = "CERULION_RMW_REPLAY";
+const REPLAY_MODE_ENV: &str = "CERULION_RMW_REPLAY_MODE";
 /// The verdict file's suffix, appended to the log path.
 pub const VERDICT_SUFFIX: &str = ".verdict.json";
 
@@ -74,10 +77,30 @@ pub(crate) enum Mode {
     /// Neither variable set: every hook is one branch.
     Off,
     Record(Box<Recorder>),
-    Replay(Box<Player>),
+    Replay(Box<ReplayMode>),
     /// A requested record or replay that cannot run: `rmw_init` refuses with
     /// this message.
     Refused(String),
+}
+
+pub(crate) enum ReplayMode {
+    Verify(Box<Player>),
+    Edit(Box<EditSession>),
+}
+
+impl ReplayMode {
+    unsafe fn wait(
+        &self,
+        arrays: WaitArrays,
+        events: *mut ffi::rmw_events_t,
+        owner: &AtomicU32,
+        timeout: *const ffi::rmw_time_t,
+    ) -> rmw_ret_t {
+        match self {
+            Self::Verify(p) => p.wait(arrays, events, owner),
+            Self::Edit(edit) => edit.wait(arrays, events, owner, timeout),
+        }
+    }
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
@@ -111,6 +134,7 @@ pub(crate) enum Requested {
     Off,
     Record(PathBuf),
     Replay(PathBuf),
+    Edit(EditRequest),
 }
 
 /// Resolve the two variables (an empty value counts as unset).
@@ -131,12 +155,27 @@ pub(crate) fn requested(
     }
 }
 
+fn requested_mode(request: Requested, replay_mode: Option<OsString>) -> Result<Requested, String> {
+    let Some(value) = replay_mode.filter(|v| !v.is_empty()) else {
+        return Ok(request);
+    };
+    let Requested::Replay(log) = request else {
+        return Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}"));
+    };
+    match value.to_str() {
+        Some("verify") => Ok(Requested::Replay(log)),
+        Some("edit") => Ok(Requested::Edit(EditRequest { log })),
+        _ => Err(format!("{REPLAY_MODE_ENV} must be edit or verify")),
+    }
+}
+
 impl Mode {
     fn from_env() -> Mode {
         let req = requested(
             std::env::var_os(DELIVERY_LOG_ENV),
             std::env::var_os(REPLAY_ENV),
-        );
+        )
+        .and_then(|request| requested_mode(request, std::env::var_os(REPLAY_MODE_ENV)));
         let req = match req {
             Ok(Requested::Off) => return Mode::Off,
             Ok(r) => r,
@@ -155,11 +194,15 @@ impl Mode {
                 Err(e) => Mode::Refused(e),
             },
             Requested::Replay(file) => match Player::load(&file) {
-                Ok(p) => Mode::Replay(Box::new(p)),
+                Ok(p) => Mode::Replay(Box::new(ReplayMode::Verify(Box::new(p)))),
                 Err(e) => {
                     let _ = write_verdict_file(&file, &refused_verdict(&file, &e));
                     Mode::Refused(e)
                 }
+            },
+            Requested::Edit(request) => match EditSession::start(request) {
+                Ok(edit) => Mode::Replay(Box::new(ReplayMode::Edit(Box::new(edit)))),
+                Err(e) => Mode::Refused(e),
             },
         }
     }
@@ -662,7 +705,10 @@ extern "C" fn at_exit() {
         if let Some(m) = MODE.get() {
             match m {
                 Mode::Record(r) => r.finish(),
-                Mode::Replay(p) => p.finish(),
+                Mode::Replay(p) => match p.as_ref() {
+                    ReplayMode::Verify(p) => p.finish(),
+                    ReplayMode::Edit(edit) => edit.finish(),
+                },
                 _ => {}
             }
         }
@@ -702,8 +748,13 @@ pub(crate) fn on_init() -> Result<(), String> {
 
 pub(crate) fn refuse_at_start(why: &str) {
     if let Mode::Replay(p) = mode() {
-        let mut st = p.lock();
-        p.refuse(&mut st, why.to_string(), "start");
+        match p.as_ref() {
+            ReplayMode::Verify(p) => {
+                let mut st = p.lock();
+                p.refuse(&mut st, why.to_string(), "start");
+            }
+            ReplayMode::Edit(edit) => edit.fail(why),
+        }
     }
 }
 
@@ -711,7 +762,10 @@ pub(crate) fn refuse_at_start(why: &str) {
 pub(crate) fn on_shutdown() {
     match mode() {
         Mode::Record(r) => r.flush(),
-        Mode::Replay(p) => p.write_verdict_if_unwritten(),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.write_verdict_if_unwritten(),
+            ReplayMode::Edit(edit) => edit.finish(),
+        },
         _ => {}
     }
 }
@@ -724,7 +778,10 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
             r.node(name, namespace);
             Ok(())
         }
-        Mode::Replay(p) => p.node(name, namespace),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.node(name, namespace),
+            ReplayMode::Edit(edit) => edit.node(join_node(namespace, name)),
+        },
         _ => Ok(()),
     }
 }
@@ -734,8 +791,63 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
 pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
     match mode() {
         Mode::Record(r) => r.entity(kind, key, topic, node),
-        Mode::Replay(p) => p.entity(kind, key, topic, node),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(kind, key, topic, node),
+            ReplayMode::Edit(edit) => edit.guard(key, GuardRole::OpaqueLive),
+        },
         _ => {}
+    }
+}
+
+pub(crate) fn on_endpoint(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+) -> bool {
+    match mode() {
+        Mode::Record(r) => r.entity(kind, key, topic, &node.name),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name),
+            ReplayMode::Edit(edit) => {
+                return edit.endpoint(kind, key, topic, join_node(&node.namespace, &node.name))
+            }
+        },
+        _ => {}
+    }
+    true
+}
+
+fn edit_session() -> Option<&'static EditSession> {
+    let Mode::Replay(mode) = MODE.get()? else {
+        return None;
+    };
+    match mode.as_ref() {
+        ReplayMode::Verify(_) => None,
+        ReplayMode::Edit(edit) => Some(edit),
+    }
+}
+
+pub(crate) fn on_node_graph_guard(key: usize, name: &str, namespace: &str) {
+    if let Some(edit) = edit_session() {
+        edit.guard(key, GuardRole::NodeGraph(join_node(namespace, name)));
+    }
+}
+
+#[inline]
+pub(crate) fn on_guard_trigger() {
+    if HOOKS_ON.load(Ordering::Relaxed) {
+        if let Some(edit) = edit_session() {
+            edit.wake();
+        }
+    }
+}
+
+pub(crate) fn on_request_sent(key: usize, sequence: i64, payload: &[u8]) {
+    if HOOKS_ON.load(Ordering::Relaxed) {
+        if let Some(edit) = edit_session() {
+            edit.request_sent(key, sequence, payload);
+        }
     }
 }
 
@@ -743,7 +855,10 @@ pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
 pub(crate) fn on_entity_destroyed(key: usize) {
     let reg = match mode() {
         Mode::Record(r) => &r.registry,
-        Mode::Replay(p) => &p.registry,
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => &p.registry,
+            ReplayMode::Edit(edit) => return edit.destroyed(key),
+        },
         _ => return,
     };
     reg.lock()
@@ -765,7 +880,7 @@ pub(crate) unsafe fn wait(
 ) -> rmw_ret_t {
     match mode() {
         Mode::Record(r) => r.wait(arrays, owner, timeout, live),
-        Mode::Replay(p) => p.wait(arrays, events, owner),
+        Mode::Replay(p) => p.wait(arrays, events, owner, timeout),
         _ => live(),
     }
 }
@@ -786,7 +901,10 @@ pub(crate) enum TakeAction<'a> {
 pub(crate) fn take_action(key: usize, kind: TakeKind) -> TakeAction<'static> {
     match mode() {
         Mode::Record(r) => TakeAction::Record(r),
-        Mode::Replay(p) => match p.serve_take(key, kind) {
+        Mode::Replay(p) => match match p.as_ref() {
+            ReplayMode::Verify(p) => p.serve_take(key, kind),
+            ReplayMode::Edit(edit) => edit.take(key, kind),
+        } {
             Ok(rec) => TakeAction::Serve(rec),
             Err(()) => TakeAction::Refuse,
         },
@@ -890,16 +1008,19 @@ pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_re
             };
             r.append(Record::Output(rec));
         }
-        Mode::Replay(p) => p.output(
-            key,
-            Out {
+        Mode::Replay(p) => {
+            let out = Out {
                 entity: UNKNOWN_ENTITY,
                 hash,
                 len,
                 has_payload,
                 ret,
-            },
-        ),
+            };
+            match p.as_ref() {
+                ReplayMode::Verify(p) => p.output(key, out),
+                ReplayMode::Edit(edit) => edit.output(key, kind, out),
+            }
+        }
         _ => {}
     }
     ret
@@ -924,7 +1045,10 @@ pub(crate) fn graph(
             }));
             (ret, answer)
         }
-        Mode::Replay(p) => p.graph(query, name, live),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.graph(query, name, live),
+            ReplayMode::Edit(edit) => edit.graph(query, name, live),
+        },
         _ => live(),
     }
 }
@@ -947,6 +1071,15 @@ pub(crate) fn cross_process_graph_allowed() -> bool {
 
 fn cross_process_graph_allowed_in(mode: &Mode) -> bool {
     !matches!(mode, Mode::Replay(_))
+}
+
+pub(crate) fn refuse_edit_serialized_take() -> bool {
+    if let Some(edit) = edit_session() {
+        edit.fail("serialized takes are not supported in edit replay");
+        true
+    } else {
+        false
+    }
 }
 
 /// A serialized take bypasses the bridge, so the delivery log cannot record
@@ -2220,7 +2353,10 @@ fn join_node(namespace: &str, name: &str) -> String {
 /// message: an input mismatch (the caller then returns `RMW_RET_ERROR`).
 pub(crate) fn served_decode_failed(what: &str) {
     if let Mode::Replay(p) = mode() {
-        p.decode_failed(what);
+        match p.as_ref() {
+            ReplayMode::Verify(p) => p.decode_failed(what),
+            ReplayMode::Edit(edit) => edit.decode_failed(what),
+        }
     }
 }
 
@@ -2277,7 +2413,11 @@ mod tests {
         let rows = [
             ("off", Mode::Off, true),
             ("record", Mode::Record(Box::new(recorder)), true),
-            ("replay", Mode::Replay(Box::new(player)), false),
+            (
+                "replay",
+                Mode::Replay(Box::new(ReplayMode::Verify(Box::new(player)))),
+                false,
+            ),
             ("refused", Mode::Refused("refused".into()), true),
         ];
         for (name, mode, allowed) in &rows {

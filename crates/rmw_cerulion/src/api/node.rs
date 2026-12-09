@@ -42,6 +42,7 @@ pub unsafe extern "C" fn rmw_create_node(
             return std::ptr::null_mut();
         }
 
+        crate::replay::on_node_graph_guard((*graph_guard).data as usize, name_s, ns_s);
         let data = Box::new(NodeData {
             name: name_s.to_string(),
             namespace: ns_s.to_string(),

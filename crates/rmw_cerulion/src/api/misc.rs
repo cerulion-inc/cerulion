@@ -454,6 +454,9 @@ pub unsafe extern "C" fn rmw_take_serialized_message_with_info(
         let data = &*((*subscription).data as *const crate::runtime::SubscriptionData);
         // A serialized take bypasses the bridge: a recording marks its log not
         // replayable.
+        if crate::replay::refuse_edit_serialized_take() {
+            return ffi::RMW_RET_UNSUPPORTED;
+        }
         crate::replay::report_serialized_take(&data.topic);
         // Poisoned = wedged: never re-enter torn iceoryx2 state.
         let Some(inner) = runtime::lock_unpoisoned(&data.inner) else {

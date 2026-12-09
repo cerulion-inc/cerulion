@@ -160,12 +160,15 @@ pub unsafe extern "C" fn rmw_create_service(
             );
             drop(graph);
             // Delivery log / replay: the stable name (`srv:<name>#n`).
-            crate::replay::on_entity(
+            if !crate::replay::on_endpoint(
                 EntityKind::Service,
                 (*ptr).data as usize,
                 &data_ref.service_name,
-                &(*((*node).data as *const runtime::NodeData)).name,
-            );
+                &*((*node).data as *const runtime::NodeData),
+            ) {
+                let _ = rmw_destroy_service(node.cast_mut(), ptr);
+                return std::ptr::null_mut();
+            }
         }
         runtime::notify_graph_change();
         ptr
@@ -591,12 +594,15 @@ pub unsafe extern "C" fn rmw_create_client(
             );
             drop(graph);
             // Delivery log / replay: the stable name (`cli:<name>#n`).
-            crate::replay::on_entity(
+            if !crate::replay::on_endpoint(
                 EntityKind::Client,
                 (*ptr).data as usize,
                 &data_ref.service_name,
-                &(*((*node).data as *const runtime::NodeData)).name,
-            );
+                &*((*node).data as *const runtime::NodeData),
+            ) {
+                let _ = rmw_destroy_client(node.cast_mut(), ptr);
+                return std::ptr::null_mut();
+            }
         }
         runtime::notify_graph_change();
         ptr
@@ -685,6 +691,7 @@ unsafe fn send_request_live(
         match client_guard.send_request(&payload) {
             Ok(seq) => {
                 *sequence_id = seq;
+                crate::replay::on_request_sent((*client).data as usize, seq, &payload);
                 RMW_RET_OK
             }
             Err(e) => {
