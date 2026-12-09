@@ -80,3 +80,8 @@ pub mod type_bridge_cpp;
 mod api;
 
 pub use api::*;
+
+pub use api::state_hooks::{
+    cerulion_rmw_register_state_hooks, cerulion_rmw_unregister_state_hooks, StateHooks,
+};
+pub use replay::log::TimerPhase;

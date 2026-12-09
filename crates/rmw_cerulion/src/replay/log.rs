@@ -1247,6 +1247,50 @@ mod tests {
     }
 
     #[test]
+    fn a_finalized_v1_mcap_reads_without_v2_process_or_entity_metadata() {
+        let path = temp_path("v1");
+        let topic = TopicSchema {
+            topic: CH_PROCESS.into(),
+            schema_name: SCHEMA_NAME.into(),
+            schema_hash: 0,
+            wire_fixed_size: 0,
+        };
+        let mut bag = BagWriter::create(&path, BagWriterConfig::default(), &[topic]).unwrap();
+        let channel = bag.channel_id(CH_PROCESS).unwrap();
+        let json_record = |tag, json: &[u8]| {
+            let mut record = vec![1, tag];
+            record.extend((json.len() as u32).to_le_bytes());
+            record.extend(json);
+            record
+        };
+        let header = json_record(1, br#"{"format":1,"cmdline":["reader"],"ros_distro":"humble","built_for":"humble","library_digest":"abc","pid":7}"#);
+        let node = [
+            1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'n', 1, 0, 0, 0, b'/',
+        ];
+        let trailer = json_record(5, br#"{"complete":true,"dropped":0,"records":2}"#);
+        for (i, record) in [header.as_slice(), &node, &trailer].into_iter().enumerate() {
+            let k = i as u64 + 1;
+            bag.write_message(channel, i as u32, k, k, &[record])
+                .unwrap();
+        }
+        bag.finalize().unwrap();
+        let log = LoadedLog::read(&path).unwrap();
+        assert_eq!(log.ending, LogEnding::Complete);
+        assert_eq!(log.header.format, 1);
+        assert_eq!(log.header.cmdline, ["reader"]);
+        assert!(log.header.executable_digest.is_empty());
+        assert_eq!(
+            log.records,
+            [Record::Node {
+                k: 2,
+                name: "n".into(),
+                namespace: "/".into()
+            }]
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_torn_log_reads_every_whole_record_and_says_incomplete() {
         let path = temp_path("torn");
         let mut w = LogWriter::create(&path, &header()).unwrap();
