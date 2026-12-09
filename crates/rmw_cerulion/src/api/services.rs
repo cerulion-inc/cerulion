@@ -459,7 +459,7 @@ unsafe fn send_response_live(
             tracing::error!("entity wedged by an earlier panic; failing call");
             return RMW_RET_ERROR;
         };
-        crate::replay::capture_output_body(&payload);
+        crate::replay::capture_service_output(&data.response_bridge, envelope, &payload);
         match server.send_response(&envelope, &payload) {
             Ok(()) => RMW_RET_OK,
             Err(e) => {
@@ -652,9 +652,11 @@ pub unsafe extern "C" fn rmw_send_request(
     if !crate::replay::active() || client.is_null() {
         return send_request_live(client, ros_request, sequence_id);
     }
-    crate::replay::output((*client).data as usize, OutputKind::Request, || {
-        send_request_live(client, ros_request, sequence_id)
-    })
+    crate::replay::output_request(
+        (*client).data as usize,
+        || send_request_live(client, ros_request, sequence_id),
+        || *sequence_id,
+    )
 }
 
 /// The live `rmw_send_request`.
@@ -687,11 +689,17 @@ unsafe fn send_request_live(
             tracing::error!("entity wedged by an earlier panic; failing call");
             return RMW_RET_ERROR;
         };
-        crate::replay::capture_output_body(&payload);
+        crate::replay::capture_service_output(
+            &data.request_bridge,
+            ServiceEnvelope {
+                client_guid: data.gid,
+                sequence: 0,
+            },
+            &payload,
+        );
         match client_guard.send_request(&payload) {
             Ok(seq) => {
                 *sequence_id = seq;
-                crate::replay::on_request_sent((*client).data as usize, seq, &payload);
                 RMW_RET_OK
             }
             Err(e) => {

@@ -44,7 +44,7 @@ use crate::ffi::{self, rmw_ret_t, RMW_RET_ERROR, RMW_RET_TIMEOUT};
 use crate::runtime::GuardConditionState;
 
 use detect::Detector;
-use edit::{EditRequest, EditSession, GuardRole};
+use edit::{EditRequest, EditSession, GuardRole, RpcFrame, StagedFrame};
 use gate::{Gate, GraphAnswers, Schedule, TakeQueues, Turn};
 use log::{
     EntityId, EntityKind, EntityRec, GraphQuery, GraphRec, LoadedLog, LogEnding, LogWriter,
@@ -58,6 +58,8 @@ pub const DELIVERY_LOG_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// Replay this process against this delivery log.
 pub const REPLAY_ENV: &str = "CERULION_RMW_REPLAY";
 const REPLAY_MODE_ENV: &str = "CERULION_RMW_REPLAY_MODE";
+const REPLAY_INPUT_BAG_ENV: &str = "CERULION_RMW_REPLAY_INPUT_BAG";
+const REPLAY_RECORD_OUT_ENV: &str = "CERULION_RMW_REPLAY_RECORD_OUT";
 /// The verdict file's suffix, appended to the log path.
 pub const VERDICT_SUFFIX: &str = ".verdict.json";
 
@@ -155,18 +157,40 @@ pub(crate) fn requested(
     }
 }
 
-fn requested_mode(request: Requested, replay_mode: Option<OsString>) -> Result<Requested, String> {
-    let Some(value) = replay_mode.filter(|v| !v.is_empty()) else {
-        return Ok(request);
-    };
-    let Requested::Replay(log) = request else {
-        return Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}"));
-    };
-    match value.to_str() {
-        Some("verify") => Ok(Requested::Replay(log)),
-        Some("edit") => Ok(Requested::Edit(EditRequest { log })),
-        _ => Err(format!("{REPLAY_MODE_ENV} must be edit or verify")),
+fn requested_mode(
+    request: Requested,
+    replay_mode: Option<OsString>,
+    input_bag: Option<OsString>,
+    record_out: Option<OsString>,
+) -> Result<Requested, String> {
+    let input_bag = input_bag.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let record_out = record_out.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let replay_mode = replay_mode.filter(|v| !v.is_empty());
+    if replay_mode
+        .as_deref()
+        .is_some_and(|v| v != "verify" && v != "edit")
+    {
+        return Err(format!("{REPLAY_MODE_ENV} must be edit or verify"));
     }
+    if replay_mode.as_deref().is_some_and(|v| v == "edit") {
+        return match request {
+            Requested::Replay(log) => Ok(Requested::Edit(EditRequest {
+                log,
+                input_bag,
+                record_out,
+            })),
+            _ => Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}")),
+        };
+    }
+    if input_bag.is_some() || record_out.is_some() {
+        return Err(format!(
+            "{REPLAY_INPUT_BAG_ENV} and {REPLAY_RECORD_OUT_ENV} require {REPLAY_MODE_ENV}=edit"
+        ));
+    }
+    if replay_mode.is_some() && !matches!(request, Requested::Replay(_)) {
+        return Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}"));
+    }
+    Ok(request)
 }
 
 impl Mode {
@@ -175,7 +199,14 @@ impl Mode {
             std::env::var_os(DELIVERY_LOG_ENV),
             std::env::var_os(REPLAY_ENV),
         )
-        .and_then(|request| requested_mode(request, std::env::var_os(REPLAY_MODE_ENV)));
+        .and_then(|request| {
+            requested_mode(
+                request,
+                std::env::var_os(REPLAY_MODE_ENV),
+                std::env::var_os(REPLAY_INPUT_BAG_ENV),
+                std::env::var_os(REPLAY_RECORD_OUT_ENV),
+            )
+        });
         let req = match req {
             Ok(Requested::Off) => return Mode::Off,
             Ok(r) => r,
@@ -223,6 +254,9 @@ thread_local! {
     };
     static OUTPUT_ARMED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT_CAPTURE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
+    static FRAME_ARMED: Cell<bool> = const { Cell::new(false) };
+    static RECORD_GRAPH_OWNER: RefCell<Option<String>> = const { RefCell::new(None) };
+    static FRAME_CAPTURE: RefCell<Option<StagedFrame>> = const { RefCell::new(None) };
     /// Recording: this thread took `/clock` and has not re-entered `rmw_wait`.
     static CLOCK_HELD: Cell<bool> = const { Cell::new(false) };
     /// Recording: this thread's `rmw_wait` returned and it has made no rmw
@@ -324,6 +358,33 @@ pub(crate) fn capture_output_body(body: &[u8]) {
         return;
     }
     OUTPUT_CAPTURE.with(|c| c.set(Some((log::fnv1a(body), body.len() as u32))));
+}
+
+#[inline]
+pub(crate) fn capture_output_frame(frame: &[u8]) {
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            let bytes = frame.to_vec(); // hot-path-alloc-ok: armed edit capture stages before the loan is sent
+            slot.replace(Some(StagedFrame::Publish(bytes)));
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn capture_service_output(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
+    if !output_capture_armed() {
+        return;
+    }
+    OUTPUT_CAPTURE.with(|slot| slot.set(Some((log::fnv1a(payload), payload.len() as u32))));
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            slot.replace(RpcFrame::stage(bridge, envelope, payload).map(StagedFrame::Rpc))
+        });
+    }
 }
 
 /// Test seam: run `f` with this thread's output capture armed, as an output
@@ -790,7 +851,14 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
 /// arrays carry).
 pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
     match mode() {
-        Mode::Record(r) => r.entity(kind, key, topic, node),
+        Mode::Record(r) => {
+            let owner = if kind == EntityKind::Guard {
+                RECORD_GRAPH_OWNER.with(RefCell::take)
+            } else {
+                None
+            };
+            r.entity(kind, key, owner.as_deref().unwrap_or(topic), node);
+        }
         Mode::Replay(p) => match p.as_ref() {
             ReplayMode::Verify(p) => p.entity(kind, key, topic, node),
             ReplayMode::Edit(edit) => edit.guard(key, GuardRole::OpaqueLive),
@@ -805,12 +873,28 @@ pub(crate) fn on_endpoint(
     topic: &str,
     node: &crate::runtime::NodeData,
 ) -> bool {
+    on_endpoint_schema(kind, key, topic, node, None)
+}
+
+pub(crate) fn on_endpoint_schema(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+    schema: Option<(&crate::bridge::AnyBridge, bool)>,
+) -> bool {
     match mode() {
         Mode::Record(r) => r.entity(kind, key, topic, &node.name),
         Mode::Replay(p) => match p.as_ref() {
             ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name),
             ReplayMode::Edit(edit) => {
-                return edit.endpoint(kind, key, topic, join_node(&node.namespace, &node.name))
+                return edit.endpoint(
+                    kind,
+                    key,
+                    topic,
+                    join_node(&node.namespace, &node.name),
+                    schema,
+                )
             }
         },
         _ => {}
@@ -828,6 +912,25 @@ fn edit_session() -> Option<&'static EditSession> {
     }
 }
 
+pub(crate) fn create_node_graph_guard<T>(
+    name: &str,
+    namespace: &str,
+    create: impl FnOnce() -> T,
+) -> T {
+    if matches!(mode(), Mode::Record(_)) {
+        RECORD_GRAPH_OWNER.with(|owner| owner.replace(Some(join_node(namespace, name))));
+        struct ClearGraphOwner;
+        impl Drop for ClearGraphOwner {
+            fn drop(&mut self) {
+                RECORD_GRAPH_OWNER.with(RefCell::take);
+            }
+        }
+        let _clear = ClearGraphOwner;
+        return create();
+    }
+    create()
+}
+
 pub(crate) fn on_node_graph_guard(key: usize, name: &str, namespace: &str) {
     if let Some(edit) = edit_session() {
         edit.guard(key, GuardRole::NodeGraph(join_node(namespace, name)));
@@ -839,14 +942,6 @@ pub(crate) fn on_guard_trigger() {
     if HOOKS_ON.load(Ordering::Relaxed) {
         if let Some(edit) = edit_session() {
             edit.wake();
-        }
-    }
-}
-
-pub(crate) fn on_request_sent(key: usize, sequence: i64, payload: &[u8]) {
-    if HOOKS_ON.load(Ordering::Relaxed) {
-        if let Some(edit) = edit_session() {
-            edit.request_sent(key, sequence, payload);
         }
     }
 }
@@ -977,15 +1072,37 @@ impl Recorder {
 /// An output under recording or replay: `live` runs the real send with the
 /// body hash captured.
 pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_ret_t) -> rmw_ret_t {
+    output_impl(key, kind, live, || None)
+}
+
+pub(crate) fn output_request(
+    key: usize,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> i64,
+) -> rmw_ret_t {
+    output_impl(key, OutputKind::Request, live, || Some(sequence()))
+}
+
+fn output_impl(
+    key: usize,
+    kind: OutputKind,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> Option<i64>,
+) -> rmw_ret_t {
     let m = mode();
     if matches!(m, Mode::Off | Mode::Refused(_)) {
         return live();
+    }
+    let capture_frame = matches!(m, Mode::Replay(p) if matches!(p.as_ref(), ReplayMode::Edit(edit) if edit.capture_enabled()));
+    if capture_frame {
+        FRAME_CAPTURE.with(|slot| slot.replace(None));
     }
     OUTPUT_CAPTURE.with(|c| c.set(None));
     if let Mode::Record(r) = m {
         r.clock_leave(false);
     }
     let ret = {
+        let _frame = capture_frame.then(|| Armed::new(&FRAME_ARMED));
         let _armed = Armed::new(&OUTPUT_ARMED);
         live()
     };
@@ -1018,7 +1135,19 @@ pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_re
             };
             match p.as_ref() {
                 ReplayMode::Verify(p) => p.output(key, out),
-                ReplayMode::Edit(edit) => edit.output(key, kind, out),
+                ReplayMode::Edit(edit) => {
+                    let staged = if capture_frame {
+                        FRAME_CAPTURE.with(|slot| slot.take())
+                    } else {
+                        None
+                    };
+                    let sequence = if ret == ffi::RMW_RET_OK {
+                        sequence()
+                    } else {
+                        None
+                    };
+                    edit.output(key, kind, out, sequence, staged);
+                }
             }
         }
         _ => {}

@@ -1,13 +1,21 @@
+mod feed;
 mod graph;
+mod outbag;
 mod report;
 mod sched;
 mod timeline;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use cerulion_bag::TopicSchema;
+use cerulion_core::transport::service::{
+    derive_client_guid, reply_topic, request_topic, ServiceEnvelope,
+};
+use cerulion_core::wire::WireHeader;
 
 use super::log::{
     EntityId, EntityKind, GraphQuery, LoadedLog, LogEnding, OutputKind, ProcessHeader, TakeKind,
@@ -15,8 +23,12 @@ use super::log::{
 };
 use super::oracle::Out;
 use super::{detect::Detector, holds_python_gil, null_events, thread_ix, WaitArrays};
+use crate::bridge::AnyBridge;
 use crate::ffi::{self, RMW_RET_ERROR, RMW_RET_OK, RMW_RET_TIMEOUT};
 use crate::runtime::GuardConditionState;
+use feed::BagFeed;
+use outbag::{BagStatus, OutBag};
+pub(super) use outbag::{RpcFrame, StagedFrame};
 use report::{Deviation, Fingerprint, Provenance, Report};
 use sched::{decide, Decision, Phase, Sched, Token, World};
 use timeline::{Endpoint, Event, Mailbox, Pos, Timeline};
@@ -29,6 +41,8 @@ const DRAIN_LIMIT: Duration = Duration::from_millis(100);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EditRequest {
     pub log: PathBuf,
+    pub input_bag: Option<PathBuf>,
+    pub record_out: Option<PathBuf>,
 }
 
 pub(super) enum GuardRole {
@@ -40,11 +54,17 @@ struct Binding {
     endpoint: Endpoint,
     recorded: Option<EntityId>,
     mailbox: Mailbox,
+    feed_latched: Option<bool>,
+    output_schema: Option<TopicSchema>,
     pending_requests: BTreeSet<i64>,
 }
 
 struct State {
     timeline: Timeline,
+    feed: Option<BagFeed>,
+    outbag: Option<OutBag>,
+    stimulus: BTreeMap<u32, u64>,
+    clock_stamp: u64,
     cursor: Pos,
     sched: Sched,
     first_wait: Option<Instant>,
@@ -55,7 +75,9 @@ struct State {
     names: BTreeSet<Endpoint>,
     bindings: BTreeMap<usize, Binding>,
     attached: BTreeMap<EntityId, usize>,
+    matched_requests: BTreeSet<(EntityId, i64)>,
     waiters: BTreeMap<u32, Vec<usize>>,
+    clock_only: BTreeMap<u32, bool>,
     missing: BTreeMap<Endpoint, usize>,
     skipped: BTreeMap<Endpoint, usize>,
     report: Report,
@@ -64,6 +86,7 @@ struct State {
 
 pub(crate) struct EditSession {
     path: PathBuf,
+    capture: bool,
     state: Mutex<State>,
     epoch: Mutex<u64>,
     changed: Condvar,
@@ -113,7 +136,22 @@ fn check_identity(recorded: &ProcessHeader, live: &ProcessHeader) -> Result<(), 
 impl EditSession {
     pub(super) fn start(request: EditRequest) -> Result<Self, String> {
         let log_path = &request.log;
-        match Self::load(log_path) {
+        let report = report::path(log_path);
+        if [
+            Some(log_path),
+            request.input_bag.as_ref(),
+            request.record_out.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| same_artifact(path, &report))
+        {
+            return Err(
+                "rmw_cerulion edit replay refused: the report aliases an input or output file"
+                    .into(),
+            );
+        }
+        match Self::load(&request) {
             Ok(edit) => Ok(edit),
             Err(why) => {
                 let reason = format!("rmw_cerulion edit replay refused: {why}");
@@ -123,7 +161,17 @@ impl EditSession {
         }
     }
 
-    fn load(path: &std::path::Path) -> Result<Self, String> {
+    fn load(request: &EditRequest) -> Result<Self, String> {
+        let path = &request.log;
+        if let Some(output) = &request.record_out {
+            if [Some(path), request.input_bag.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|input| same_artifact(input, output))
+            {
+                return Err("the output bag aliases an input file".into());
+            }
+        }
         let log = LoadedLog::read(path)?;
         let live = super::live_header();
         check_identity(&log.header, &live)?;
@@ -138,18 +186,50 @@ impl EditSession {
             });
         }
         let timeline = Timeline::from_log(log)?;
+        let feed =
+            request
+                .input_bag
+                .as_deref()
+                .and_then(|path| match BagFeed::load(path, &timeline) {
+                    Ok(feed) => Some(feed),
+                    Err(refusal) => {
+                        tracing::warn!(error = %refusal, "edit replay companion bag refused");
+                        deviations.insert(Deviation::FeedRefused {
+                            name: "companion bag".into(),
+                            refusal,
+                        });
+                        None
+                    }
+                });
+        let capture = request.record_out.is_some();
         let report = Report {
             provenance,
             deviations,
             edited: BTreeMap::new(),
+            feed_alignment: feed.as_ref().map(|feed| feed.alignment),
+            output_bag: if capture {
+                BagStatus::Running
+            } else {
+                BagStatus::Disabled
+            },
         };
         report
             .write(path, "running", None, &timeline.outputs)
             .map_err(|e| format!("cannot write edit replay report: {e}"))?;
+        let outbag = request
+            .record_out
+            .as_deref()
+            .map(OutBag::open)
+            .transpose()?;
         Ok(Self {
             path: path.to_path_buf(),
+            capture,
             state: Mutex::new(State {
                 timeline,
+                feed,
+                outbag,
+                stimulus: BTreeMap::new(),
+                clock_stamp: 0,
                 cursor: Pos::default(),
                 sched: Sched {
                     phase: Phase::Starting,
@@ -163,7 +243,9 @@ impl EditSession {
                 names: BTreeSet::new(),
                 bindings: BTreeMap::new(),
                 attached: BTreeMap::new(),
+                matched_requests: BTreeSet::new(),
                 waiters: BTreeMap::new(),
+                clock_only: BTreeMap::new(),
                 missing: BTreeMap::new(),
                 skipped: BTreeMap::new(),
                 report,
@@ -223,6 +305,7 @@ impl EditSession {
         key: usize,
         topic: &str,
         owner: String,
+        schema: Option<(&AnyBridge, bool)>,
     ) -> bool {
         let mut st = self.lock();
         let endpoint = Endpoint {
@@ -238,19 +321,64 @@ impl EditSession {
             return false;
         }
         let recorded = st.timeline.endpoints.get(&endpoint).copied();
+        let mut mailbox = Mailbox::default();
+        let mut feed_latched = None;
         if let Some(id) = recorded {
             st.attached.insert(id, key);
         } else if kind == EntityKind::Subscription {
-            st.report.deviations.insert(Deviation::Unfed {
-                name: endpoint.label(),
-            });
+            let selection = st
+                .feed
+                .as_ref()
+                .zip(schema)
+                .map(|(feed, (bridge, latched))| feed.select(topic, bridge, latched))
+                .transpose();
+            match selection {
+                Ok(Some(Some(selection))) => {
+                    feed_latched = Some(selection.latched);
+                    let frontier = st.cursor;
+                    let first_future = selection.frames.partition_point(|f| f.pos <= frontier);
+                    if selection.latched && first_future != 0 {
+                        let feed = st.feed.as_ref().expect("selected companion feed");
+                        mailbox.push(feed.take(selection.frames[first_future - 1]));
+                    }
+                    for frame in &selection.frames[first_future..] {
+                        st.timeline
+                            .events
+                            .entry(frame.pos)
+                            .or_insert(Event::Feed(*frame));
+                    }
+                }
+                Err(refusal) => {
+                    tracing::warn!(topic, error = %refusal, "edit replay companion channel refused");
+                    st.report.deviations.insert(Deviation::FeedRefused {
+                        name: endpoint.label(),
+                        refusal,
+                    });
+                }
+                Ok(_) => {}
+            }
+            if feed_latched.is_none() {
+                st.report.deviations.insert(Deviation::Unfed {
+                    name: endpoint.label(),
+                });
+            }
         }
+        if kind == EntityKind::Publisher {
+            st.report.edited.entry(endpoint.clone()).or_default();
+        }
+        let output_schema = if self.capture && kind == EntityKind::Publisher {
+            schema.map(|(bridge, _)| outbag::schema(topic, bridge))
+        } else {
+            None
+        };
         st.bindings.insert(
             key,
             Binding {
                 endpoint,
                 recorded,
-                mailbox: Mailbox::default(),
+                mailbox,
+                feed_latched,
+                output_schema,
                 pending_requests: BTreeSet::new(),
             },
         );
@@ -288,26 +416,24 @@ impl EditSession {
         self.wake();
     }
 
-    pub(super) fn request_sent(&self, key: usize, seq: i64, payload: &[u8]) {
-        let mut st = self.lock();
-        let fp = Fingerprint {
-            hash: super::log::fnv1a(payload),
-            len: payload.len() as u32,
-        };
+    fn request_sent(st: &mut State, key: usize, seq: i64, fp: Fingerprint) {
         let id = st.bindings.get(&key).and_then(|binding| binding.recorded);
-        let matched = id
-            .and_then(|id| st.timeline.requests.get(&(id, seq)))
-            .is_some_and(|request| request.fingerprint == fp && request.response > st.cursor);
-        if matched {
+        let matched =
+            id.filter(|&id| {
+                st.timeline.requests.get(&(id, seq)).is_some_and(|request| {
+                    request.fingerprint == fp && request.response > st.cursor
+                }) && st.matched_requests.insert((id, seq))
+            });
+        if matched.is_some() {
             if let Some(binding) = st.bindings.get_mut(&key) {
                 binding.pending_requests.insert(seq);
             }
         } else {
-            self.unanswered(&mut st, key, seq);
+            Self::unanswered(st, key, seq);
         }
     }
 
-    fn unanswered(&self, st: &mut State, key: usize, sequence: i64) {
+    fn unanswered(st: &mut State, key: usize, sequence: i64) {
         if let Some(binding) = st.bindings.get(&key) {
             st.report.deviations.insert(Deviation::RequestUnanswered {
                 name: binding.endpoint.label(),
@@ -326,9 +452,20 @@ impl EditSession {
             return Ok(None);
         }
         let rec = st.bindings.get_mut(&key).and_then(|b| b.mailbox.take(kind));
-        if rec.is_some() {
-            let clock_taken =
-                matches!(st.sched.phase, Phase::ClockQueued { key: k, .. } if k == key);
+        if let Some(take) = &rec {
+            let clock_taken = kind == TakeKind::Message
+                && st
+                    .bindings
+                    .get(&key)
+                    .is_some_and(|b| b.endpoint.topic == "/clock");
+            if let Ok(stamp) = u64::try_from(take.source_ts) {
+                if stamp != 0 || kind == TakeKind::Message {
+                    st.stimulus.insert(thread, stamp);
+                }
+                if clock_taken {
+                    st.clock_stamp = stamp;
+                }
+            }
             if clock_taken {
                 st.sched.phase = Phase::Playing;
             }
@@ -343,20 +480,89 @@ impl EditSession {
         Ok(rec)
     }
 
-    pub(super) fn output(&self, key: usize, kind: OutputKind, out: Out) {
-        if kind != OutputKind::Publish || out.ret != RMW_RET_OK || !out.has_payload {
+    pub(super) fn capture_enabled(&self) -> bool {
+        self.capture
+    }
+
+    pub(super) fn output(
+        &self,
+        key: usize,
+        kind: OutputKind,
+        out: Out,
+        sequence: Option<i64>,
+        staged: Option<StagedFrame>,
+    ) {
+        if out.ret != RMW_RET_OK {
             return;
         }
         let mut st = self.lock();
-        if let Some(endpoint) = st.bindings.get(&key).map(|b| b.endpoint.clone()) {
-            st.report
-                .edited
-                .entry(endpoint)
-                .or_default()
-                .push(Fingerprint {
-                    hash: out.hash,
-                    len: out.len,
-                });
+        let fingerprint = Fingerprint {
+            hash: out.hash,
+            len: out.len,
+        };
+        if let Some(sequence) = sequence {
+            Self::request_sent(&mut st, key, sequence, fingerprint);
+        }
+        if kind == OutputKind::Publish && out.has_payload {
+            if let Some(endpoint) = st.bindings.get(&key).map(|b| b.endpoint.clone()) {
+                st.report
+                    .edited
+                    .entry(endpoint)
+                    .or_default()
+                    .push(fingerprint);
+            }
+        }
+        let State {
+            bindings,
+            timeline,
+            outbag,
+            stimulus,
+            ..
+        } = &mut *st;
+        let Some(bag) = outbag else {
+            return;
+        };
+        let stamp = stimulus.get(&thread_ix()).copied().unwrap_or(0);
+        let Some(binding) = bindings.get(&key) else {
+            bag.fail("output came from an unbound endpoint".into());
+            return;
+        };
+        match staged {
+            Some(StagedFrame::Publish(frame)) => {
+                if let Some(schema) = &binding.output_schema {
+                    bag.append(schema, frame, stamp);
+                } else {
+                    bag.fail(format!(
+                        "output schema is missing for {}",
+                        binding.endpoint.label()
+                    ));
+                }
+            }
+            Some(StagedFrame::Rpc(mut rpc)) => {
+                if let Some(seq) = sequence {
+                    rpc.envelope.sequence = seq;
+                    rpc.envelope.client_guid = stable_guid(&binding.endpoint);
+                    rpc.schema.topic = request_topic(&binding.endpoint.topic);
+                } else {
+                    if let Some(client) = timeline
+                        .client_guids
+                        .get(&rpc.envelope.client_guid)
+                        .and_then(|id| timeline.by_id.get(id))
+                    {
+                        rpc.envelope.client_guid = stable_guid(client);
+                    }
+                    rpc.schema.topic =
+                        reply_topic(&binding.endpoint.topic, &rpc.envelope.client_guid);
+                }
+                rpc.envelope.write_to_buf(
+                    &mut rpc.frame[WireHeader::SIZE..WireHeader::SIZE + ServiceEnvelope::SIZE],
+                );
+                bag.append(&rpc.schema, rpc.frame, stamp);
+            }
+            None => bag.fail(format!(
+                "output bytes were not captured for {}",
+                binding.endpoint.label()
+            )),
         }
     }
 
@@ -370,12 +576,30 @@ impl EditSession {
         if let Some(answer) = st.timeline.graph.at(st.cursor.k, query, name) {
             return answer;
         }
-        st.report.deviations.insert(Deviation::LocalOnly {
-            name: name.to_string(),
-            query: format!("{query:?}"),
+        let inferred = matches!(
+            query,
+            GraphQuery::CountPublishers | GraphQuery::SubscriptionMatchedPublishers
+        ) && st
+            .bindings
+            .values()
+            .any(|b| b.endpoint.topic == name && b.feed_latched.is_some());
+        let name = name.to_string();
+        let query = format!("{query:?}");
+        st.report.deviations.insert(if inferred {
+            Deviation::GraphInferred { name, query }
+        } else {
+            Deviation::LocalOnly { name, query }
         });
         drop(st);
-        live()
+        let (ret, count) = live();
+        (
+            ret,
+            if inferred && ret == RMW_RET_OK {
+                count.max(1)
+            } else {
+                count
+            },
+        )
     }
 
     pub(super) fn decode_failed(&self, topic: &str) {
@@ -427,6 +651,16 @@ impl EditSession {
                 inputs_dropped: count,
             });
         }
+        let status = if let Some(bag) = st.outbag.take() {
+            st.report.output_bag = bag.finalize();
+            if status == "complete" && matches!(st.report.output_bag, BagStatus::Failed { .. }) {
+                "capture_failed"
+            } else {
+                status
+            }
+        } else {
+            status
+        };
         if let Err(error) = st.report.write(
             &self.path,
             status,
@@ -450,6 +684,15 @@ impl EditSession {
             match event {
                 Event::Boundary(_) if started => break,
                 Event::Input(take) if released && st.timeline.is_clock(take) => break,
+                Event::Feed(frame)
+                    if released
+                        && st
+                            .feed
+                            .as_ref()
+                            .is_some_and(|feed| feed.topic(*frame) == "/clock") =>
+                {
+                    break
+                }
                 _ => {}
             }
             let (pos, event) = st
@@ -491,6 +734,35 @@ impl EditSession {
                     }
                     released = true;
                     if clock {
+                        st.sched.phase = Phase::ClockQueued {
+                            key,
+                            until: now + DRAIN_LIMIT,
+                        };
+                        break;
+                    }
+                }
+                Event::Feed(frame) => {
+                    let Some(feed) = &st.feed else {
+                        continue;
+                    };
+                    let topic = feed.topic(frame);
+                    let mut clock = None;
+                    for (&key, binding) in &mut st.bindings {
+                        if binding.endpoint.topic == topic
+                            && binding
+                                .feed_latched
+                                .is_some_and(|latched| frame.applies(latched))
+                        {
+                            if binding.mailbox.push(feed.take(frame)) {
+                                *st.skipped.entry(binding.endpoint.clone()).or_default() += 1;
+                            }
+                            released = true;
+                            if topic == "/clock" {
+                                clock.get_or_insert(key);
+                            }
+                        }
+                    }
+                    if let Some(key) = clock {
                         st.sched.phase = Phase::ClockQueued {
                             key,
                             until: now + DRAIN_LIMIT,
@@ -542,6 +814,7 @@ impl EditSession {
             }
         });
         st.waiters.insert(thread, keys);
+        st.clock_only.insert(thread, clock && !other);
         st.first_wait.get_or_insert(now);
         if let Some(token) = st.sched.token.filter(|token| token.thread == thread) {
             st.sched.token = None;
@@ -569,7 +842,9 @@ impl EditSession {
                 now,
                 thread,
                 clock_only: clock && !other,
-                split_clock: st.timeline.split_clock,
+                split_clock: matches!(st.sched.phase, Phase::TimerCheck { clock_thread, .. }
+                    if st.clock_only.get(&clock_thread) == Some(&true)
+                        && (st.timeline.split_clock || st.clock_only.values().any(|only| !only))),
                 holds_gil,
                 settled: now >= settle,
                 advance: !advanced,
@@ -593,6 +868,8 @@ impl EditSession {
                     let timer = decision == Decision::CheckTimers;
                     if timer {
                         st.sched.phase = Phase::Playing;
+                        let stamp = st.clock_stamp;
+                        st.stimulus.insert(thread, stamp);
                     }
                     let mut kept = false;
                     arrays.for_each_slot(|kind, slot| {
@@ -678,6 +955,11 @@ impl EditSession {
                             | Phase::Draining { until } => until,
                             _ => now + DRAIN_LIMIT,
                         };
+                        let until = if until <= now {
+                            now + DRAIN_LIMIT
+                        } else {
+                            until
+                        };
                         deadline.map_or(until, |t| until.min(t))
                     };
                     drop(st);
@@ -742,6 +1024,36 @@ impl State {
     }
 }
 
+fn stable_guid(endpoint: &Endpoint) -> [u8; 16] {
+    derive_client_guid(&endpoint.owner, &endpoint.topic, 0)
+}
+
+fn same_artifact(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            return true;
+        }
+    }
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        path.canonicalize().ok().or_else(|| {
+            let absolute = std::path::absolute(path).ok()?;
+            Some(
+                absolute
+                    .parent()?
+                    .canonicalize()
+                    .ok()?
+                    .join(absolute.file_name()?),
+            )
+        })
+    }
+    resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b)
+}
+
 #[cfg(unix)]
 fn request_shutdown() {
     extern "C" {
@@ -755,3 +1067,59 @@ fn request_shutdown() {
 
 #[cfg(not(unix))]
 fn request_shutdown() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(args: &[&str]) -> ProcessHeader {
+        ProcessHeader {
+            format: 1,
+            cmdline: args.iter().map(ToString::to_string).collect(),
+            ros_distro: "humble".into(),
+            built_for: "humble".into(),
+            library_digest: "original".into(),
+            pid: 1,
+        }
+    }
+
+    #[test]
+    fn edit_accepts_changed_arguments_and_rebuilt_libraries_for_the_same_program() {
+        for program in [
+            &["/install/lib/pkg/node"][..],
+            &["/bin/python3", "-u", "/install/lib/pkg/node.py"][..],
+        ] {
+            let mut recorded = process(program);
+            recorded
+                .cmdline
+                .extend(["--ros-args".into(), "-p".into(), "gain:=1.0".into()]);
+            let mut live = process(program);
+            live.cmdline
+                .extend(["--ros-args".into(), "-p".into(), "gain:=2.0".into()]);
+            live.library_digest = "rebuilt".into();
+            assert!(check_identity(&recorded, &live).is_ok());
+            assert!(super::super::check_identity(&recorded, &live).is_err());
+        }
+    }
+
+    #[test]
+    fn edit_refuses_different_processes_formats_distros_and_eras() {
+        let recorded = process(&["/bin/python3", "/app/main.py"]);
+        for (args, field, want) in [
+            (["/bin/python3", "/app/other.py"], 0, "script"),
+            (["/bin/python4", "/app/main.py"], 0, "executable"),
+            (["/bin/python3", "/app/main.py"], 1, "format"),
+            (["/bin/python3", "/app/main.py"], 2, "ROS_DISTRO"),
+            (["/bin/python3", "/app/main.py"], 3, "build era"),
+        ] {
+            let mut live = process(&args);
+            match field {
+                1 => live.format += 1,
+                2 => live.ros_distro = "jazzy".into(),
+                3 => live.built_for = "jazzy".into(),
+                _ => {}
+            }
+            assert!(check_identity(&recorded, &live).unwrap_err().contains(want));
+        }
+    }
+}

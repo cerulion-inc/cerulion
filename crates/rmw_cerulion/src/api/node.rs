@@ -37,7 +37,8 @@ pub unsafe extern "C" fn rmw_create_node(
 
         // Graph guard condition for this node (rcl wires it into executors;
         // we trigger it on local graph changes).
-        let graph_guard = super::create_guard_condition_raw();
+        let graph_guard =
+            crate::replay::create_node_graph_guard(name_s, ns_s, super::create_guard_condition_raw);
         if graph_guard.is_null() {
             return std::ptr::null_mut();
         }

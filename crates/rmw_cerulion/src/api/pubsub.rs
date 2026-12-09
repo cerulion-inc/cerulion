@@ -1107,11 +1107,15 @@ pub unsafe extern "C" fn rmw_create_publisher(
             );
         }
         // Delivery log / replay: the publisher's stable name (`pub:<topic>#n`).
-        if !crate::replay::on_endpoint(
+        if !crate::replay::on_endpoint_schema(
             EntityKind::Publisher,
             (*ptr).data as usize,
             &data_ref.topic,
             node_data,
+            Some((
+                &data_ref.bridge,
+                (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+            )),
         ) {
             let _ = rmw_destroy_publisher(node.cast_mut(), ptr);
             return std::ptr::null_mut();
@@ -1407,6 +1411,7 @@ fn capture_frame_output(frame: &[u8]) {
         .filter(|&n| (WireHeader::SIZE..=frame.len()).contains(&n))
         .unwrap_or(frame.len());
     crate::replay::capture_output_body(frame.get(WireHeader::SIZE..end).unwrap_or(&[]));
+    crate::replay::capture_output_frame(&frame[..end]);
 }
 
 /// Delivery log / replay: hash the packed encoding of the message struct
@@ -3011,11 +3016,15 @@ pub unsafe extern "C" fn rmw_create_subscription(
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
             // Delivery log / replay: the stable name (`sub:<topic>#n`).
-            if !crate::replay::on_endpoint(
+            if !crate::replay::on_endpoint_schema(
                 EntityKind::Subscription,
                 (*ptr).data as usize,
                 &data_ref.topic,
                 node_data,
+                Some((
+                    &data_ref.bridge,
+                    (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                )),
             ) {
                 drop(graph);
                 let _ = rmw_destroy_subscription(node.cast_mut(), ptr);

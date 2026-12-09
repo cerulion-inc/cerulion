@@ -50,6 +50,7 @@ impl Endpoint {
 pub(super) enum Event {
     Boundary(Vec<String>),
     Input(TakeRec),
+    Feed(super::feed::FeedFrame),
 }
 
 pub(super) struct Request {
@@ -65,6 +66,7 @@ pub(super) struct Timeline {
     pub graph: GraphStateAtK,
     pub requests: BTreeMap<(EntityId, i64), Request>,
     pub outputs: OutputHistory,
+    pub client_guids: BTreeMap<[u8; 16], EntityId>,
     pub split_clock: bool,
 }
 
@@ -75,6 +77,10 @@ impl Timeline {
         let mut endpoints = BTreeMap::new();
         let mut by_id = BTreeMap::new();
         let mut graph_guards = BTreeMap::new();
+        let tagged_guards = log.records.iter().any(|rec| {
+            matches!(rec,
+            Record::Entity(e) if e.kind == EntityKind::Guard && e.topic.starts_with('/'))
+        });
         let mut last_node = None;
         for rec in &log.records {
             let preceding_node = last_node.take();
@@ -91,7 +97,11 @@ impl Timeline {
                     last_node = Some(fqn);
                 }
                 Record::Entity(e) if e.kind == EntityKind::Guard => {
-                    if let Some(node) = preceding_node {
+                    if tagged_guards {
+                        if nodes.contains(&e.topic) {
+                            graph_guards.insert(e.id, e.topic.clone());
+                        }
+                    } else if let Some(node) = preceding_node {
                         graph_guards.insert(e.id, node);
                     }
                 }
@@ -134,9 +144,15 @@ impl Timeline {
         let mut other_threads = BTreeSet::new();
         let mut graph = GraphStateAtK::default();
         let mut events = BTreeMap::new();
-        let mut sent = BTreeMap::<EntityId, Vec<Option<Fingerprint>>>::new();
+        let mut sent = BTreeMap::<EntityId, (u32, Vec<Option<Fingerprint>>)>::new();
+        let mut unordered_requests = BTreeSet::new();
         let mut responses = Vec::new();
-        let mut outputs = OutputHistory::new();
+        let mut client_guids = BTreeMap::new();
+        let mut outputs: OutputHistory = endpoints
+            .keys()
+            .filter(|e| e.kind == EntityKind::Publisher)
+            .map(|e| (e.clone(), Vec::new()))
+            .collect();
         for rec in log.records {
             let pos = Pos::recorded(rec.k());
             let event = match rec {
@@ -162,6 +178,12 @@ impl Timeline {
                     }
                     if t.kind == TakeKind::Response {
                         responses.push((t.entity, t.seq, pos));
+                        if client_guids
+                            .insert(t.guid, t.entity)
+                            .is_some_and(|other| other != t.entity)
+                        {
+                            return Err("a recorded client GUID names several endpoints".into());
+                        }
                     }
                     Event::Input(t)
                 }
@@ -175,7 +197,15 @@ impl Timeline {
                         len: o.len,
                     });
                     match o.kind {
-                        OutputKind::Request => sent.entry(o.entity).or_default().push(fingerprint),
+                        OutputKind::Request => {
+                            let (thread, requests) = sent
+                                .entry(o.entity)
+                                .or_insert_with(|| (o.thread, Vec::new()));
+                            if *thread != o.thread {
+                                unordered_requests.insert(o.entity);
+                            }
+                            requests.push(fingerprint);
+                        }
                         OutputKind::Publish => {
                             if let (Some(endpoint), Some(fp)) = (by_id.get(&o.entity), fingerprint)
                             {
@@ -194,8 +224,12 @@ impl Timeline {
         }
         let mut requests = BTreeMap::new();
         for (id, seq, response) in responses {
+            if unordered_requests.contains(&id) {
+                continue;
+            }
             let index = seq.checked_sub(1).and_then(|n| usize::try_from(n).ok());
-            if let Some(fingerprint) = index.and_then(|i| sent.get(&id)?.get(i).copied().flatten())
+            if let Some(fingerprint) =
+                index.and_then(|i| sent.get(&id)?.1.get(i).copied().flatten())
             {
                 if requests
                     .insert(
@@ -222,6 +256,7 @@ impl Timeline {
             graph,
             requests,
             outputs,
+            client_guids,
             split_clock,
         })
     }

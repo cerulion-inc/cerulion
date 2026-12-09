@@ -471,10 +471,30 @@ fn child_rmw_process() {
             libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t),
             libc::SIG_ERR
         );
+        if case == "edit-refused-init" {
+            let mut options = std::mem::zeroed();
+            assert_eq!(
+                rmw_init_options_init(&mut options, std::mem::zeroed()),
+                RMW_RET_OK
+            );
+            let mut context = std::mem::zeroed();
+            assert_eq!(rmw_init(&options, &mut context), ffi::RMW_RET_ERROR);
+            assert_eq!(rmw_init_options_fini(&mut options), RMW_RET_OK);
+            return;
+        }
         let mut rmw = Rmw::start();
         match case.as_str() {
             "record-topology" => record_topology(&mut rmw),
             "edit-topology" => edit_topology(&mut rmw),
+            "record-feed" => record_feed(&mut rmw),
+            "edit-feed" => edit_feed(&mut rmw, true),
+            "edit-no-feed" => edit_feed(&mut rmw, false),
+            "record-rpc" => rpc(&mut rmw, false),
+            "edit-rpc" => rpc(&mut rmw, true),
+            "record-clock-threads" => clock_threads(&mut rmw, false),
+            "edit-clock-threads" => clock_threads(&mut rmw, true),
+            "edit-duplicate" => refuse_live_edit(&mut rmw, true),
+            "edit-serialized" => refuse_live_edit(&mut rmw, false),
             _ => panic!("unknown case {case}"),
         }
         rmw.finish();
@@ -504,4 +524,674 @@ fn structural_edits_keep_delivery_order_per_endpoint_and_finish_without_an_exter
         deviation(&r, "inputs_skipped", Some("/room/main sub:/skipped"))["inputs_dropped"],
         1
     );
+}
+
+const POINT_HASH: u64 = 0x420b_4e0e_1f35_2bee;
+
+fn point_frame(hash: u64, sequence: u32, stamp: u64, value: f64) -> [u8; 48] {
+    let mut bytes = [0; 48];
+    bytes[..8].copy_from_slice(&hash.to_le_bytes());
+    bytes[8..12].copy_from_slice(&48_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&8_u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&sequence.to_le_bytes());
+    bytes[24..32].copy_from_slice(&stamp.to_le_bytes());
+    bytes[40..].copy_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+fn write_feed(name: &str, rows: &[(&str, u64, u32, u64, f64)]) {
+    use cerulion_bag::{BagWriter, BagWriterConfig, ChannelProvisioning, TopicSchema};
+    let topics: std::collections::BTreeMap<_, _> = rows
+        .iter()
+        .map(|&(topic, hash, ..)| {
+            (
+                topic,
+                TopicSchema {
+                    topic: topic.into(),
+                    schema_name: "rmw_edit/Point".into(),
+                    schema_hash: hash,
+                    wire_fixed_size: 8,
+                },
+            )
+        })
+        .collect();
+    let schemas: Vec<_> = topics.into_values().collect();
+    let mut conf = BagWriterConfig::default();
+    conf.provisioning.insert(
+        "/latched".into(),
+        ChannelProvisioning {
+            latched: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut writer = BagWriter::create(name, conf, &schemas).unwrap();
+    for &(topic, hash, sequence, stamp, val) in rows {
+        writer
+            .write_message(
+                topic,
+                sequence,
+                9191,
+                8181,
+                &[&point_frame(hash, sequence, stamp, val)],
+            )
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+unsafe fn take_stamped(sub: Sub, expected: f64) -> u64 {
+    let mut value = f64::NAN;
+    let mut taken = false;
+    let mut info = std::mem::zeroed();
+    assert_eq!(
+        rmw_take_with_info(
+            sub,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut taken,
+            &mut info,
+            null_mut()
+        ),
+        RMW_RET_OK
+    );
+    assert!(taken);
+    assert_eq!(value, expected);
+    u64::try_from(info.source_timestamp).unwrap()
+}
+
+unsafe fn record_feed(rmw: &mut Rmw) {
+    let node = rmw.node("mixer", c"/");
+    let source = rmw.node("source", c"/");
+    let clock = rmw.sub(node, c"/clock");
+    let input = rmw.publisher(source, c"/clock");
+    let output = rmw.publisher(node, c"/out");
+    publish(input, 1.0);
+    assert_eq!(rmw.wait(&[clock], &[]).0, [true]);
+    let first = take_stamped(clock, 1.0);
+    publish(output, 11.0);
+    publish(output, 99.0);
+    publish(input, 2.0);
+    assert_eq!(rmw.wait(&[clock], &[]).0, [true]);
+    let last = take_stamped(clock, 2.0);
+    assert!(last > first + 1);
+    let middle = first + (last - first) / 2;
+    fs::write("stimuli.txt", format!("{first} {middle} {last}")).unwrap();
+    let a = ("/clock", POINT_HASH, 0, first, 1.0);
+    let b = ("/clock", POINT_HASH, 1, last, 2.0);
+    let added = ("/added", POINT_HASH, 9, middle, 77.0);
+    let wrong = ("/wrong", POINT_HASH ^ 1, 0, middle, 66.0);
+    let old = ("/latched", POINT_HASH, 0, first - 1, 55.0);
+    write_feed("anchored.mcap", &[old, a, added, wrong, b]);
+    write_feed("source.mcap", &[old, added, wrong]);
+    write_feed("ambiguous.mcap", &[a, a, added, b]);
+    write_feed("far.mcap", &[("/added", POINT_HASH, 0, last + 1, 1.0)]);
+    let whole = fs::read("anchored.mcap").unwrap();
+    fs::write("torn.mcap", &whole[..whole.len() - 8]).unwrap();
+    assert_eq!(rmw_destroy_subscription(node, clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(source, input), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, output), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(source), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+unsafe fn publish_serialized(p: Pub, hash: u64, val: f64) -> i32 {
+    let mut bytes = point_frame(hash, 123, 456, val);
+    let mut msg: ffi::rmw_serialized_message_t = std::mem::zeroed();
+    msg.buffer = bytes.as_mut_ptr();
+    msg.buffer_length = bytes.len();
+    msg.buffer_capacity = bytes.len();
+    rmw_publish_serialized_message(p, &msg, null_mut())
+}
+
+unsafe fn edit_feed(rmw: &mut Rmw, injected: bool) {
+    let node = rmw.node("mixer", c"/");
+    let clock = rmw.sub(node, c"/clock");
+    let added = rmw.sub(node, c"/added");
+    let wrong = rmw.sub(node, c"/wrong");
+    let out = rmw.publisher(node, c"/out");
+    let subs = [clock, added, wrong];
+    assert_eq!(count_pubs(node, c"/added"), usize::from(injected));
+    assert_eq!(take(added), None);
+    assert_eq!(rmw.wait(&subs, &[]).0, [true, false, false]);
+    assert_eq!(take(clock), Some(1.0));
+    if injected {
+        publish(out, 11.0);
+        let mut loan = null_mut();
+        assert_eq!(
+            rmw_borrow_loaned_message(out, rmw.point, &mut loan),
+            RMW_RET_OK
+        );
+        loan.cast::<f64>().write(12.0);
+        assert_eq!(
+            rmw_publish_loaned_message(out, loan, null_mut()),
+            RMW_RET_OK
+        );
+        assert_eq!(
+            publish_serialized(out, POINT_HASH ^ 1, 404.0),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(rmw.wait(&subs, &[]).0, [false; 3]);
+    let mut latched = null_mut();
+    if injected {
+        assert_eq!(rmw.wait(&subs, &[]).0, [false, true, false]);
+        assert_eq!(take(added), Some(77.0));
+        assert_eq!(take(added), None);
+        assert_eq!(take(wrong), None);
+        assert_eq!(publish_serialized(out, POINT_HASH, 13.0), RMW_RET_OK);
+        let mut durable = qos();
+        durable.durability = ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL;
+        latched = rmw_create_subscription(
+            node,
+            rmw.point,
+            c"/latched".as_ptr(),
+            &durable,
+            &std::mem::zeroed(),
+        );
+        assert!(!latched.is_null());
+        assert_eq!(take(latched), Some(55.0));
+        assert_eq!(take(latched), None);
+    }
+    assert_eq!(rmw.wait(&subs, &[]).0, [true, false, false]);
+    assert_eq!(take(clock), Some(2.0));
+    assert_eq!(rmw.wait(&subs, &[]).0, [false; 3]);
+    assert!(
+        !INTERRUPTED.load(Ordering::Relaxed),
+        "last clock tick must get a timer check before shutdown"
+    );
+    if injected {
+        publish(out, 14.0);
+    }
+    while !INTERRUPTED.load(Ordering::Relaxed) {
+        assert_eq!(rmw.wait(&subs, &[]).0, [false; 3]);
+        assert_eq!(
+            take(clock),
+            None,
+            "companion data reached a recorded subscription"
+        );
+    }
+    for sub in subs
+        .into_iter()
+        .chain((!latched.is_null()).then_some(latched))
+    {
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+    }
+    assert_eq!(rmw_destroy_publisher(node, out), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn companion_frames_align_by_clock_and_output_bags_match_independent_wire_oracles() {
+    use cerulion_bag::{BagCompleteness, BagReader};
+    let fixture = Fixture::new();
+    let log = fixture.record("record-feed");
+    let a = fixture.path.join("a.mcap");
+    let b = fixture.path.join("b.mcap");
+    let input = fixture.path.join("anchored.mcap");
+    for out in [&a, &b] {
+        fixture.run(
+            "edit-feed",
+            &[
+                (REPLAY, &log),
+                (MODE, Path::new("edit")),
+                (INPUT_BAG, &input),
+                (RECORD_OUT, out),
+            ],
+        );
+        let r = report(&log);
+        assert_eq!(r["status"], "complete");
+        assert_eq!(r["feed_alignment"], "anchored");
+        assert_eq!(
+            r["output_bag"],
+            serde_json::json!({"status": "finalized", "messages": 4})
+        );
+        assert_eq!(
+            r["publisher_diff"]["/mixer pub:/out"],
+            serde_json::json!({"same": 1, "changed": 1, "extra": 2, "missing": 0})
+        );
+        assert_eq!(r["publisher_diff"]["/source pub:/clock"]["missing"], 2);
+        deviation(&r, "graph_inferred", Some("/added"));
+        assert_eq!(
+            deviation(&r, "feed_refused", Some("/mixer sub:/wrong"))["refusal"]["cause"],
+            "schema_mismatch"
+        );
+    }
+    let raw = fs::read_to_string(fixture.path.join("stimuli.txt")).unwrap();
+    let stamps: Vec<u64> = raw.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    let reader = BagReader::open(&a).unwrap();
+    let channels = reader.channels().unwrap();
+    let channel = channels.iter().find(|c| c.topic == "/out").unwrap();
+    assert_eq!(channel.schema_name, "rmw_edit/Point");
+    let schema = channel.descriptor.as_ref().unwrap();
+    assert_eq!(
+        (schema.schema_hash, schema.wire_fixed_size),
+        (POINT_HASH, 8)
+    );
+    let (frames, ending) = reader.recover_messages().unwrap();
+    assert!(matches!(ending, BagCompleteness::Finalized));
+    assert_eq!(frames.len(), 4);
+    for (msg, (seq, stamp, val)) in frames.iter().zip([
+        (0, stamps[0], 11.0),
+        (1, stamps[0], 12.0),
+        (2, stamps[1], 13.0),
+        (3, stamps[2], 14.0),
+    ]) {
+        assert_eq!(msg.topic, "/out");
+        assert_eq!(
+            (msg.sequence, msg.log_time, msg.publish_time),
+            (seq, stamp, stamp)
+        );
+        assert_eq!(msg.data, point_frame(POINT_HASH, seq, stamp, val));
+    }
+    assert_eq!(fs::read(a).unwrap(), fs::read(b).unwrap());
+}
+
+#[test]
+#[serial]
+fn companion_fallback_uses_an_overlapping_source_hull_and_rejects_unusable_bags() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-feed");
+    let mode = Path::new("edit");
+    let source = fixture.path.join("source.mcap");
+    fixture.run(
+        "edit-feed",
+        &[(REPLAY, &log), (MODE, mode), (INPUT_BAG, &source)],
+    );
+    assert_eq!(report(&log)["feed_alignment"], "source_stamp");
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../cerulion_bag/tests/fixtures/legacy_v1_six_message_roundtrip.mcap");
+    fs::copy(legacy, fixture.path.join("legacy.mcap")).unwrap();
+    for (file, reason) in [
+        ("legacy.mcap", "legacy_header"),
+        ("ambiguous.mcap", "ambiguous_anchors"),
+        ("far.mcap", "no_overlap"),
+        ("torn.mcap", "unfinalized"),
+        ("absent.mcap", "unreadable"),
+    ] {
+        fixture.run(
+            "edit-no-feed",
+            &[
+                (REPLAY, &log),
+                (MODE, mode),
+                (INPUT_BAG, &fixture.path.join(file)),
+            ],
+        );
+        let r = report(&log);
+        assert_eq!(r["status"], "complete");
+        assert!(r["feed_alignment"].is_null());
+        assert_eq!(
+            deviation(&r, "feed_refused", Some("companion bag"))["refusal"]["cause"],
+            reason
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn record_out_refuses_existing_files_and_input_aliases_without_writing_to_them() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-feed");
+    let input = fixture.path.join("anchored.mcap");
+    let existing = fixture.path.join("existing.mcap");
+    fs::write(&existing, b"do not replace").unwrap();
+    let link = fixture.path.join("input-link.mcap");
+    fs::hard_link(&input, &link).unwrap();
+    for target in [&log, &input, &link, &existing] {
+        let original = fs::read(target).unwrap();
+        fixture.run(
+            "edit-refused-init",
+            &[
+                (REPLAY, &log),
+                (MODE, Path::new("edit")),
+                (INPUT_BAG, &input),
+                (RECORD_OUT, target),
+            ],
+        );
+        let r = report(&log);
+        assert_eq!(r["status"], "refused");
+        let why = r["reason"].as_str().unwrap();
+        assert!(
+            why.contains(if target == &existing {
+                "cannot create output bag"
+            } else {
+                "aliases an input file"
+            }),
+            "{why}"
+        );
+        assert_eq!(fs::read(target).unwrap(), original);
+    }
+}
+
+fn service_ts() -> *const ffi::rosidl_service_type_support_t {
+    let request = ts(c"Add_Request");
+    let response = ts(c"Add_Response");
+    let members = Box::leak(Box::new(
+        ffi::rosidl_typesupport_introspection_c__ServiceMembers {
+            service_namespace_: c"rmw_edit__srv".as_ptr(),
+            service_name_: c"Add".as_ptr(),
+            request_members_: unsafe { (*request).data.cast() },
+            response_members_: unsafe { (*response).data.cast() },
+            ..Default::default()
+        },
+    ));
+    Box::leak(Box::new(ffi::rosidl_service_type_support_t {
+        typesupport_identifier: c"rosidl_typesupport_introspection_c".as_ptr(),
+        data: std::ptr::from_ref(members).cast(),
+        ..Default::default()
+    }))
+}
+
+unsafe fn send(client: *const ffi::rmw_client_t, value: f64) -> i64 {
+    let mut seq = -1;
+    assert_eq!(
+        rmw_send_request(client, std::ptr::from_ref(&value).cast(), &mut seq),
+        RMW_RET_OK
+    );
+    seq
+}
+
+unsafe fn response(client: *const ffi::rmw_client_t) -> Option<(i64, f64)> {
+    let mut header: ffi::rmw_service_info_t = std::mem::zeroed();
+    let mut value = f64::NAN;
+    let mut taken = false;
+    assert_eq!(
+        rmw_take_response(
+            client,
+            &mut header,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut taken
+        ),
+        RMW_RET_OK
+    );
+    taken.then_some((header.request_id.sequence_number, value))
+}
+
+unsafe fn reply(service: *const ffi::rmw_service_t, want: f64, seq: i64) {
+    let mut header: ffi::rmw_service_info_t = std::mem::zeroed();
+    let mut value = f64::NAN;
+    let mut taken = false;
+    assert_eq!(
+        rmw_take_request(
+            service,
+            &mut header,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut taken
+        ),
+        RMW_RET_OK
+    );
+    assert!(taken);
+    assert_eq!((header.request_id.sequence_number, value), (seq, want));
+    assert_eq!(
+        rmw_send_response(
+            service,
+            &mut header.request_id,
+            std::ptr::from_mut(&mut (value + 10.0)).cast()
+        ),
+        RMW_RET_OK
+    );
+}
+
+unsafe fn wait_rpc(
+    rmw: &Rmw,
+    service: *mut ffi::rmw_service_t,
+    client: *mut ffi::rmw_client_t,
+) -> (bool, bool) {
+    let mut service = (*service).data;
+    let mut client = (*client).data;
+    let mut services = ffi::rmw_services_t {
+        service_count: 1,
+        services: &mut service,
+    };
+    let mut clients = ffi::rmw_clients_t {
+        client_count: 1,
+        clients: &mut client,
+    };
+    let timeout = ffi::rmw_time_t {
+        sec: 0,
+        nsec: 250_000_000,
+    };
+    let ret = rmw_wait(
+        null_mut(),
+        null_mut(),
+        &mut services,
+        &mut clients,
+        null_mut(),
+        rmw.wait_set,
+        &timeout,
+    );
+    assert!(
+        ret == RMW_RET_OK || ret == RMW_RET_TIMEOUT,
+        "RPC wait returned {ret}"
+    );
+    (!service.is_null(), !client.is_null())
+}
+
+unsafe fn rpc(rmw: &mut Rmw, editing: bool) {
+    let node = rmw.node("rpc", c"/cell");
+    let ts = service_ts();
+    let service = rmw_create_service(node, ts, c"/sum".as_ptr(), &qos());
+    let client = rmw_create_client(node, ts, c"/sum".as_ptr(), &qos());
+    assert!(!service.is_null() && !client.is_null());
+    if editing {
+        let new = rmw.node("early", c"/cell");
+        let added = rmw_create_client(new, ts, c"/sum".as_ptr(), &qos());
+        assert!(!added.is_null());
+        assert_eq!(send(added, 5.0), 1);
+        assert_eq!(send(client, 99.0), 1);
+        assert_eq!(send(client, 8.0), 2);
+        assert_eq!(response(client), None);
+        assert_eq!(wait_rpc(rmw, service, client), (true, false));
+        reply(service, 5.0, 1);
+        assert_eq!(wait_rpc(rmw, service, client), (true, false));
+        reply(service, 8.0, 2);
+        assert_eq!(wait_rpc(rmw, service, client), (false, true));
+        assert_eq!(response(client), Some((2, 18.0)));
+        assert_eq!(response(client), None);
+        assert_eq!(response(added), None);
+        while !INTERRUPTED.load(Ordering::Relaxed) {
+            assert_eq!(wait_rpc(rmw, service, client), (false, false));
+        }
+        assert_eq!(rmw_destroy_client(new, added), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(new), RMW_RET_OK);
+    } else {
+        for (seq, value) in [(1, 5.0), (2, 8.0)] {
+            assert_eq!(send(client, value), seq);
+            assert_eq!(wait_rpc(rmw, service, client), (true, false));
+            reply(service, value, seq);
+            assert_eq!(wait_rpc(rmw, service, client), (false, true));
+            assert_eq!(response(client), Some((seq, value + 10.0)));
+        }
+    }
+    assert_eq!(rmw_destroy_client(node, client), RMW_RET_OK);
+    assert_eq!(rmw_destroy_service(node, service), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn rpc_responses_require_a_matching_live_request_and_capture_the_rpc_envelope() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-rpc");
+    let out = fixture.path.join("rpc.mcap");
+    let repeated = fixture.path.join("repeated.mcap");
+    for bag in [&out, &repeated] {
+        fixture.run(
+            "edit-rpc",
+            &[(REPLAY, &log), (MODE, Path::new("edit")), (RECORD_OUT, bag)],
+        );
+        let r = report(&log);
+        assert_eq!(r["status"], "complete");
+        assert_eq!(r["output_bag"]["messages"], 5);
+        assert_eq!(
+            deviation(&r, "request_unanswered", Some("/cell/rpc cli:/sum"))["sequence"],
+            1
+        );
+        assert_eq!(
+            deviation(&r, "request_unanswered", Some("/cell/early cli:/sum"))["sequence"],
+            1
+        );
+    }
+    assert_eq!(fs::read(&out).unwrap(), fs::read(&repeated).unwrap());
+    let reader = cerulion_bag::BagReader::open(out).unwrap();
+    let (frames, ending) = reader.recover_messages().unwrap();
+    assert!(matches!(ending, cerulion_bag::BagCompleteness::Finalized));
+    assert_eq!(frames.len(), 5);
+    let guid = &frames[1].data[40..56];
+    assert_ne!(&frames[0].data[40..56], guid);
+    let hex: String = guid.iter().map(|b| format!("{b:02x}")).collect();
+    for (i, (message, (sequence, value))) in frames
+        .iter()
+        .zip([(1_i64, 5.0_f64), (1, 99.0), (2, 8.0), (1, 15.0), (2, 18.0)])
+        .enumerate()
+    {
+        let topic = if i < 3 {
+            "svc/sum/request".to_string()
+        } else {
+            format!("svc/sum/reply/{hex}")
+        };
+        assert_eq!(message.topic, topic);
+        assert_eq!(message.data.len(), 72);
+        if i > 0 {
+            assert_eq!(&message.data[40..56], guid);
+        }
+        assert_eq!(&message.data[56..64], &sequence.to_le_bytes());
+        assert_eq!(&message.data[64..72], &value.to_le_bytes());
+        assert_eq!(message.log_time, 0);
+    }
+}
+
+unsafe fn wait_clock_thread(clock: Sub, wait_set: *mut ffi::rmw_wait_set_t) -> bool {
+    let mut data = (*clock).data;
+    let mut sub = ffi::rmw_subscriptions_t {
+        subscriber_count: 1,
+        subscribers: &mut data,
+    };
+    let timeout = ffi::rmw_time_t {
+        sec: 0,
+        nsec: 250_000_000,
+    };
+    let ret = rmw_wait(
+        &mut sub,
+        null_mut(),
+        null_mut(),
+        null_mut(),
+        null_mut(),
+        wait_set,
+        &timeout,
+    );
+    assert!(
+        ret == RMW_RET_OK || ret == RMW_RET_TIMEOUT,
+        "clock wait returned {ret}"
+    );
+    !data.is_null()
+}
+
+unsafe fn clock_threads(rmw: &mut Rmw, editing: bool) {
+    let node = rmw.node("clocked", c"/");
+    let clock = rmw.sub(node, c"/clock");
+    let ws = rmw_create_wait_set(&mut *rmw.context, 1);
+    assert!(!ws.is_null());
+    let live_tick = AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        let (next, taken) = std::sync::mpsc::sync_channel(2);
+        let addr = (clock as usize, ws as usize);
+        let tick = &live_tick;
+        let driver = scope.spawn(move || {
+            let (clock, ws) = (addr.0 as Sub, addr.1 as *mut ffi::rmw_wait_set_t);
+            while !(editing && INTERRUPTED.load(Ordering::Relaxed)
+                || !editing && tick.load(Ordering::Relaxed) == 2)
+            {
+                if wait_clock_thread(clock, ws) {
+                    if let Some(value) = take(clock) {
+                        tick.store(value as u32, Ordering::Release);
+                        if !editing {
+                            next.send(value).unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        if editing {
+            let mut seen = Vec::new();
+            while !INTERRUPTED.load(Ordering::Relaxed) {
+                rmw.wait(&[], &[]);
+                let now = live_tick.load(Ordering::Acquire);
+                if now != 0 && seen.last().copied() != Some(now) {
+                    seen.push(now);
+                }
+            }
+            assert_eq!(
+                seen,
+                [1, 2],
+                "the executor must check timers between ticks and after the last tick"
+            );
+        } else {
+            let publisher = rmw.publisher(node, c"/clock");
+            rmw.wait(&[], &[]);
+            for value in [1.0, 2.0] {
+                publish(publisher, value);
+                assert_eq!(taken.recv_timeout(Duration::from_secs(2)).unwrap(), value);
+                rmw.wait(&[], &[]);
+            }
+            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        }
+        driver.join().unwrap();
+    });
+    assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn the_clock_thread_cannot_advance_past_an_executor_timer_check_even_on_the_last_tick() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-clock-threads");
+    fixture.run(
+        "edit-clock-threads",
+        &[(REPLAY, &log), (MODE, Path::new("edit"))],
+    );
+    assert_eq!(report(&log)["status"], "complete");
+}
+
+unsafe fn refuse_live_edit(rmw: &mut Rmw, duplicate: bool) {
+    let node = rmw.node("mixer", c"/");
+    let sub = rmw.sub(node, c"/clock");
+    if duplicate {
+        let second = rmw_create_subscription(
+            node,
+            rmw.point,
+            c"/clock".as_ptr(),
+            &qos(),
+            &std::mem::zeroed(),
+        );
+        assert!(second.is_null());
+    } else {
+        let mut message = std::mem::zeroed();
+        let mut taken = true;
+        assert_eq!(
+            rmw_take_serialized_message(sub, &mut message, &mut taken, null_mut()),
+            ffi::RMW_RET_UNSUPPORTED
+        );
+        assert!(!taken);
+        assert!(message.buffer.is_null());
+    }
+    assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn duplicate_endpoints_and_serialized_takes_refuse_edit_without_creating_a_verdict() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-feed");
+    for (case, reason) in [
+        ("edit-duplicate", "ambiguous live endpoint"),
+        ("edit-serialized", "serialized takes are not supported"),
+    ] {
+        fixture.run(case, &[(REPLAY, &log), (MODE, Path::new("edit"))]);
+        let report = report(&log);
+        assert_eq!(report["status"], "refused");
+        assert!(report["reason"].as_str().unwrap().contains(reason));
+    }
 }

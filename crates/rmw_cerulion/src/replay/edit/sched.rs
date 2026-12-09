@@ -196,3 +196,58 @@ mod tests {
         assert_eq!(decide(&sched, &world), Decision::Finish);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn idle_and_zero_timeout_waits_keep_their_boundaries() {
+        let now = Instant::now();
+        let mut world = World {
+            now,
+            thread: 1,
+            clock_only: true,
+            split_clock: true,
+            holds_gil: false,
+            settled: false,
+            advance: false,
+            more: true,
+            ready: false,
+            pending: false,
+            guards_triggered: false,
+            expired: false,
+        };
+        let mut sched = Sched {
+            phase: Phase::Starting,
+            token: None,
+        };
+        assert_eq!(decide(&sched, &world), Decision::Park);
+        world.expired = true;
+        assert_eq!(decide(&sched, &world), Decision::Timeout);
+        world.ready = true;
+        assert_eq!(decide(&sched, &world), Decision::Ready);
+        sched.phase = Phase::Playing;
+        assert_eq!(decide(&sched, &world), Decision::Ready);
+        world.more = false;
+        assert_eq!(decide(&sched, &world), Decision::BeginDrain);
+        world.ready = false;
+        sched.phase = Phase::ClockQueued {
+            key: 7,
+            until: now + Duration::from_secs(1),
+        };
+        assert_eq!(decide(&sched, &world), Decision::Timeout);
+        sched.phase = Phase::TimerCheck {
+            clock_thread: 1,
+            until: now,
+        };
+        assert_eq!(decide(&sched, &world), Decision::CheckTimers);
+        sched.phase = Phase::Draining {
+            until: now + Duration::from_secs(1),
+        };
+        world.expired = false;
+        world.pending = true;
+        assert_eq!(decide(&sched, &world), Decision::Park);
+    }
+}

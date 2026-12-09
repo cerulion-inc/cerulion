@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::super::log::ProcessHeader;
+use super::feed::{Alignment, FeedRefusal};
+use super::outbag::BagStatus;
 use super::timeline::Endpoint;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub(super) enum Deviation {
     NodeMissing { name: String },
     EntityMissing { name: String, inputs_dropped: usize },
     Unfed { name: String },
+    FeedRefused { name: String, refusal: FeedRefusal },
+    GraphInferred { name: String, query: String },
     LocalOnly { name: String, query: String },
     RequestUnanswered { name: String, sequence: i64 },
     InputsSkipped { name: String, inputs_dropped: usize },
@@ -65,6 +69,8 @@ pub(super) struct Report {
     pub provenance: Provenance,
     pub deviations: BTreeSet<Deviation>,
     pub edited: OutputHistory,
+    pub feed_alignment: Option<Alignment>,
+    pub output_bag: BagStatus,
 }
 
 impl Report {
@@ -104,8 +110,8 @@ impl Report {
                 "provenance": self.provenance,
                 "deviations": self.deviations,
                 "publisher_diff": diff,
-                "feed_alignment": null,
-                "output_bag": { "status": "disabled" },
+                "feed_alignment": self.feed_alignment,
+                "output_bag": self.output_bag,
             }),
         )
     }
