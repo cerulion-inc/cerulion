@@ -382,3 +382,107 @@ fn the_plan_forwards_and_stages_bytes_that_are_not_utf8_as_given() {
         .map(|(_, v)| v.clone());
     assert_eq!(staged, Some(dir.into_os_string()));
 }
+
+#[test]
+#[serial]
+fn flashback_options_reach_only_the_requested_child() {
+    let f = fixture();
+    let _p = EnvVarGuard::unset(ROS2_PRELOAD_ENV);
+    let _r = EnvVarGuard::unset(REPLAY_CHILD_ENV);
+    let _d = EnvVarGuard::unset(DELIVERY_LOG_CHILD_ENV);
+    let log = f.root.path().join("sample.rdl.mcap");
+    std::fs::File::create(&log).unwrap();
+    for (options, want) in [
+        (
+            vec!["--anchor-every=0.25", "--record-deliveries", "logs"],
+            vec![("CERULION_RMW_ANCHOR_EVERY", "0.25")],
+        ),
+        (
+            vec![
+                "--replay-deliveries",
+                log.to_str().unwrap(),
+                "--preroll",
+                "4",
+                "--resume-at=anchor:2",
+            ],
+            vec![
+                ("CERULION_RMW_RESUME_AT", "anchor:2"),
+                ("CERULION_RMW_RESUME_PREROLL", "4"),
+            ],
+        ),
+        (
+            vec![
+                "--resume-at",
+                "-0.000000001",
+                "--replay-deliveries",
+                log.to_str().unwrap(),
+            ],
+            vec![("CERULION_RMW_RESUME_AT", "-0.000000001")],
+        ),
+    ] {
+        let mut input = args(&options);
+        input.extend(args(&["pkg", "exe"]));
+        let p = build_ros2_passthrough_plan_for_host(
+            Ros2NativeVerb::Run,
+            &input,
+            &f.lib_dir,
+            &f.ament_prefix,
+            HostAbi::LINUX_GNU,
+        )
+        .unwrap();
+        assert_eq!(p.args, args(&["run", "pkg", "exe"]));
+        for (k, v) in want {
+            assert_eq!(env_value(&p.env, k), Some(v));
+        }
+    }
+}
+
+#[test]
+fn flashback_options_refuse_conflicts_missing_modes_late_tokens_and_invalid_times() {
+    use Ros2NativeVerb::{Launch, Run};
+    for (verb, tokens, reason) in [
+        (Run, &["--resume-at", "1"][..], "require --replay"),
+        (Run, &["--preroll", "2"], "require --replay"),
+        (
+            Run,
+            &["--record-deliveries", "d", "--resume-at", "2"],
+            "require --replay",
+        ),
+        (Run, &["--anchor-every", "1"], "requires --record"),
+        (
+            Run,
+            &["--replay-deliveries", "log", "--anchor-every", "1"],
+            "requires --record",
+        ),
+        (
+            Run,
+            &["--replay-deliveries", "log", "--preroll", "1"],
+            "requires --resume-at",
+        ),
+        (
+            Launch,
+            &["--record-deliveries", "d", "--anchor-every", "1"],
+            "requires cerulion ros2 run",
+        ),
+        (Launch, &["--resume-at", "1"], "requires cerulion ros2 run"),
+        (Launch, &["--preroll", "2"], "requires cerulion ros2 run"),
+        (Run, &["pkg", "--anchor-every=2"], "must precede"),
+        (
+            Run,
+            &["--replay-deliveries", "log", "pkg", "exe", "--preroll", "1"],
+            "must precede",
+        ),
+        (Run, &["pkg", "exe", "--resume-at=anchor:0"], "must precede"),
+        (Run, &["--preroll=-1"], "invalid"),
+        (Run, &["--resume-at=anchor:-1"], "invalid"),
+        (Run, &["--resume-at=NaN"], "invalid"),
+        (Run, &["--anchor-every=0"], "invalid"),
+        (Run, &["--anchor-every=9223372037"], "invalid"),
+        (Run, &["--resume-at=0.0000000001"], "invalid"),
+        (Run, &["--resume-at=1", "--resume-at=2"], "only once"),
+        (Run, &["--resume-at"], "needs a value"),
+    ] {
+        let e = split_delivery_flags(verb, &args(tokens)).unwrap_err();
+        assert!(usage_err(e).contains(reason), "{tokens:?}");
+    }
+}
