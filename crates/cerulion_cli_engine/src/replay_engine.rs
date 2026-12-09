@@ -146,14 +146,15 @@ const REPLAY_SUBSCRIBER_BUFFER: usize = 16;
 /// `TransportManager::init`'s conversion became fallible, a PANIC one rename away).
 pub const REPLAY_NODE_NAME_PREFIX: &str = "cerulion_replay_";
 
-use crate::resim_slots::{
-    claim_and_reclaim_resim_slot as claim_and_reclaim_resim_slot_inner,
-    resim_ix_config as resim_ix_config_inner, resim_segment_dir, resim_slot_lock_dir, ResimSlot,
-};
+#[cfg(any(test, feature = "test-seams"))]
+use crate::resim_slots::resim_ix_config as resim_ix_config_inner;
+#[cfg(test)]
+use crate::resim_slots::ResimSlot;
 pub use crate::resim_slots::{
     resim_namespace_prefix, resim_namespace_slot, RESIM_NAMESPACE_MARKER,
 };
 
+#[cfg(any(test, feature = "test-seams"))]
 fn resim_ix_config(
     base: &iceoryx2::config::Config,
     slot: u32,
@@ -161,6 +162,7 @@ fn resim_ix_config(
     resim_ix_config_inner(base, slot).map_err(|reason| ReplayError::Internal { reason })
 }
 
+#[cfg(test)]
 fn claim_and_reclaim_resim_slot(
     base: &iceoryx2::config::Config,
     lock_dir: &Path,
@@ -168,61 +170,17 @@ fn claim_and_reclaim_resim_slot(
     slots: u32,
     budget: Duration,
 ) -> Result<ResimSlot, ReplayError> {
-    claim_and_reclaim_resim_slot_inner(base, lock_dir, segment_dir, slots, budget)
+    crate::resim_slots::claim_and_reclaim_resim_slot(base, lock_dir, segment_dir, slots, budget)
         .map_err(|reason| ReplayError::Internal { reason })
 }
 
-/// The slot this process's resims run on: claimed, and its namespace
-/// reclaimed, by the first resim the process starts, then held until the
-/// process ends. The process has one transport, so every resim it runs uses
-/// that one namespace, and a later resim never reclaims the namespace the
-/// transport is running on.
-///
-/// A static is never dropped, so the claimed slot's `SlotLock` never runs its
-/// unlock: the kernel releases the lock when the last copy of the descriptor
-/// closes, at process exit, or at the exec of a child forked just before it.
-static RESIM_SLOT: std::sync::Mutex<Option<ResimSlot>> = std::sync::Mutex::new(None);
-
-/// The slot of this process's resims (see [`RESIM_SLOT`]): the first call
-/// claims the lowest free slot whose namespace reclaims clean, within the
-/// startup sweep budget for all the slots it tries.
-fn process_resim_slot(base: &iceoryx2::config::Config) -> Result<u32, ReplayError> {
-    let mut held = RESIM_SLOT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(running) = held.as_ref() {
-        return Ok(running.slot);
-    }
-    let budget = cerulion_core::transport::dead_node_sweep::STARTUP_DEAD_NODE_SWEEP_BUDGET;
-    let lock_dir = resim_slot_lock_dir(base);
-    let claimed = claim_and_reclaim_resim_slot(
-        base,
-        &lock_dir,
-        resim_segment_dir(),
-        crate::resim_slots::RESIM_NAMESPACE_SLOTS,
-        budget,
-    )?;
-    let slot = claimed.slot;
-    *held = Some(claimed);
-    Ok(slot)
-}
-
-/// Verify that the active replay transport is running on `expected` rather
-/// than another namespace (such as the shared `iox2_` namespace or a different
-/// resim slot).
+#[cfg(any(test, feature = "test-seams"))]
 fn verify_resim_transport_prefix(running: &str, expected: &str) -> Result<(), ReplayError> {
-    if running != expected {
-        return Err(ReplayError::Internal {
-            reason: format!(
-                "the replay transport was already running on the iceoryx2 namespace '{running}' \
-                 instead of the resim's private '{expected}'; refusing to re-execute onto a \
-                 namespace other processes attach to"
-            ),
-        });
-    }
-    Ok(())
+    cerulion_core::resim_slots::verify_resim_transport_prefix(running, expected)
+        .map_err(|reason| ReplayError::Internal { reason })
 }
 
+#[cfg(any(test, feature = "test-seams"))]
 fn init_resim_transport_with_slot(
     config: cerulion_core::TransportConfig,
     base: &iceoryx2::config::Config,
@@ -248,31 +206,19 @@ pub fn init_resim_transport_with_slot_for_test(
     init_resim_transport_with_slot(config, base, slot)
 }
 
-/// Start the process transport of a resim on the resim's private namespace.
-///
-/// The cross-process transport is built with [`resim_ix_config`] for the slot
-/// [`process_resim_slot`] holds. It is the process singleton (one iceoryx2
-/// node per process), so every later [`TransportManager::get`] in the run
-/// lands on the same private namespace. The singleton keeps the config of its
-/// FIRST initialization, so the namespace is checked after the call: a
-/// transport some earlier code started on another namespace refuses the run
-/// (exit 5) instead of re-executing onto it.
-///
-/// The `local-transport` build's transport is in-process only, so nothing
-/// outside the process can attach to it and it keeps the plain initializer.
 fn init_resim_transport(
     config: cerulion_core::TransportConfig,
 ) -> Result<Arc<TransportManager>, ReplayError> {
-    match cerulion_core::transport::TRANSPORT_KIND {
-        cerulion_core::transport::TransportKind::InProcess => {
-            TransportManager::init(config).map_err(replay_transport_init_error)
-        }
-        cerulion_core::transport::TransportKind::CrossProcess => {
-            let base = iceoryx2::config::Config::global_config();
-            let slot = process_resim_slot(base)?;
-            init_resim_transport_with_slot(config, base, slot)
-        }
-    }
+    cerulion_core::resim_slots::init_process_resim_transport(config)
+        .map(|(transport, _slot)| transport)
+        .map_err(|err| match err {
+            cerulion_core::resim_slots::ResimTransportInitError::Transport(e) => {
+                replay_transport_init_error(e)
+            }
+            cerulion_core::resim_slots::ResimTransportInitError::Slot(reason) => {
+                ReplayError::Internal { reason }
+            }
+        })
 }
 
 /// Burst-aware provisioning: headroom added on top of the recording's
@@ -44325,7 +44271,7 @@ mod resim_namespace_tests {
         let dir = tempfile::tempdir().expect("a lock directory");
         let first = claim(dir.path(), 4);
         assert_eq!(first.slot, 0);
-        let copy = first._lock.0.try_clone().expect("a second descriptor");
+        let copy = first.lock_file().try_clone().expect("a second descriptor");
         drop(first);
         assert_eq!(claim(dir.path(), 4).slot, 0, "slot 0's lock was released");
         drop(copy);
