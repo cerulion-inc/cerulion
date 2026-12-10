@@ -45,6 +45,10 @@ pub mod bag_hash_remap;
 // writer — never in place — so the module is `cfg(unix)` like `bag_cmd`.
 #[cfg(unix)]
 pub mod bag_migrate;
+// `cerulion bag slice`: extract a time- and topic-filtered slice of a bag into
+// a new finalized `.mcap` file without modifying the input.
+#[cfg(unix)]
+pub mod bag_slice;
 // Making a signal Cerulion SENDS a child actually REACH it. An ignored
 // disposition AND the blocked set both survive `execve`, so a launcher that
 // ignores or blocks SIGINT (a shell script's `cmd &`, `nohup`) would otherwise

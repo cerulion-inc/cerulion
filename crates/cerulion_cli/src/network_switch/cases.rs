@@ -567,6 +567,12 @@ pub(crate) static CASES: &[Case] = &[
         1,
         "run.mcap",
     ),
+    local_runs(
+        &["bag", "slice"],
+        &["bag", "slice", "run.mcap", "-o", "out.mcap"],
+        1,
+        "run.mcap",
+    ),
     local_no_gate(
         &["bag", "record"],
         &["bag", "record", "/camera"],

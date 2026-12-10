@@ -403,6 +403,8 @@ fn bag_migrate_completes_mcap_bags_on_both_the_input_and_the_output() {
     for argv in [
         vec!["cerulion", "bag", "migrate", ""],
         vec!["cerulion", "bag", "migrate", "run1.mcap", "-o", ""],
+        vec!["cerulion", "bag", "slice", ""],
+        vec!["cerulion", "bag", "slice", "run1.mcap", "-o", ""],
     ] {
         let got = values(&argv);
         assert!(
@@ -502,6 +504,8 @@ fn the_wired_completer_inventory_is_exactly_the_declared_set() {
         // value", and the completer offers the one selection that resolves.
         "cerulion bag play::resim",
         "cerulion bag record::topics",
+        "cerulion bag slice::input",
+        "cerulion bag slice::output",
         "cerulion connect::robot",
         "cerulion graph fires::robot",
         "cerulion graph levels::name",
@@ -758,6 +762,7 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         // completer's hard "no I/O beyond an instant local read" budget forbids.
         // `cerulion bag info <bag>` is the way to see a bag's topics.
         "cerulion bag play::topics",
+        "cerulion bag slice::topics",
         // ---- Free-form REGEX patterns (the `ros2 bag record -e/-x`
         // surface). A pattern is not a name: completing the topic set here
         // would offer literals where the user is typing an expression.
@@ -792,6 +797,8 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion bag play::verifier_record_budget",
         "cerulion bag record::duration",
         "cerulion bag record::schema_wait_ms",
+        "cerulion bag slice::t0",
+        "cerulion bag slice::t1",
         "cerulion graph fires::for_secs",
         "cerulion graph partition::budget_ns",
         "cerulion graph profile::duration",

@@ -5292,6 +5292,8 @@ pub struct RecordOptions {
     ///
     /// `None` is the verb as it was before `--run` existed, byte-for-byte.
     pub run: Option<RunTarget>,
+    /// MCAP chunk compression mode (`ChunkCompression::None` by default).
+    pub compression: cerulion_bag::ChunkCompression,
 }
 
 impl Default for RecordOptions {
@@ -5307,6 +5309,7 @@ impl Default for RecordOptions {
             schema_wait: Duration::from_millis(2_000),
             schemas_dir: None,
             run: None,
+            compression: cerulion_bag::ChunkCompression::None,
         }
     }
 }
@@ -6127,6 +6130,7 @@ pub fn bag_record_with_manager(
     );
     config.size_cap_bytes = opts.max_bag_size;
     config.schema_wait = opts.schema_wait;
+    config.compression = opts.compression;
     // Hand the recorder this machine's schema knowledge. bagd resolves
     // each learned wire hash through it to NAME the channel (the wire carries no
     // name, so an attach tap can only write "unknown") and prunes it to the

@@ -599,7 +599,10 @@ fn is_resim_family(action: &BagAction) -> bool {
         }
         // `bag migrate` REWRITES a bag rather than executing one — no
         // resim flags exist on it, so it can never be a resim-surface misuse.
-        BagAction::Info { .. } | BagAction::Record { .. } | BagAction::Migrate { .. } => false,
+        BagAction::Info { .. }
+        | BagAction::Record { .. }
+        | BagAction::Migrate { .. }
+        | BagAction::Slice { .. } => false,
     }
 }
 
@@ -746,6 +749,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             duration,
             schema_wait_ms,
             run,
+            compression,
         } => {
             let started = std::time::Instant::now();
             let running = setup_ctrlc_handler().inspect_err(|_| {
@@ -786,6 +790,14 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     // text into the bag. Outside one, the bag still records
                     // exactly as before.
                     schemas_dir: discover_workspace().ok().map(|w| w.schemas_dir),
+                    compression: match compression {
+                        cli::BagCompressionArg::None => {
+                            cerulion_cli_engine::bag_slice::ChunkCompression::None
+                        }
+                        cli::BagCompressionArg::Zstd => {
+                            cerulion_cli_engine::bag_slice::ChunkCompression::zstd_default()
+                        }
+                    },
                 },
                 running,
                 &mut out,
@@ -865,6 +877,30 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     println!("\naborted — nothing written.");
                 }
             }
+            std::io::stdout().flush()?;
+            Ok(())
+        }
+        BagAction::Slice {
+            input,
+            output,
+            t0,
+            t1,
+            topics,
+            compression,
+        } => {
+            use cerulion_cli_engine::bag_slice;
+
+            let opts = bag_slice::SliceOptions {
+                t0,
+                t1,
+                topics,
+                compression: compression.map(|c| match c {
+                    cli::BagCompressionArg::None => bag_slice::ChunkCompression::None,
+                    cli::BagCompressionArg::Zstd => bag_slice::ChunkCompression::zstd_default(),
+                }),
+            };
+            let report = bag_slice::bag_slice(&input, &output, &opts)?;
+            print!("{}", bag_slice::render_slice_summary(&report));
             std::io::stdout().flush()?;
             Ok(())
         }

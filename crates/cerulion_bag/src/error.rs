@@ -321,6 +321,14 @@ pub enum BagError {
         /// Why the remap was refused.
         reason: String,
     },
+
+    /// Chunk compression or decompression failed (codec error, unsupported
+    /// compression, or a chunk exceeding the configured decompressed size cap).
+    #[error("bag chunk compression error: {reason}")]
+    Compression {
+        /// What failed during compression or decompression.
+        reason: String,
+    },
 }
 
 impl From<mcap::McapError> for BagError {
