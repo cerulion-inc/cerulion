@@ -48,7 +48,7 @@ use cerulion_pairing::verify::{
 use cerulion_pairing::PairingError;
 
 use crate::clock::RemotedClock;
-use crate::estop_lease::EstopLease;
+use crate::estop_lease::{ClearError, EstopLease};
 use crate::flashback::{EstopCaptureAsk, TransportAsk};
 use crate::rcp::RcpdEstop;
 use crate::trust::{SharedTrust, CODE_PAIR_SCOPE};
@@ -724,9 +724,14 @@ impl VerbHandler for EngageEstopVerb {
     fn execute_with_caller(
         &self,
         caller: &CallerIdentity,
-        _args: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> CerudResult<serde_json::Value> {
-        let safe = self.lease.engage(&caller.id);
+        let reason = args
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("ops e-stop engaged");
+        let safe = self.lease.engage_with_reason(&caller.id, reason);
         // rcpd's own latch closes on an `estop` tool call. The delivery runs
         // on a task of its own and `send` returns at once, after the lease
         // has flipped and before the ENGAGED line below is written. In the
@@ -761,6 +766,104 @@ impl VerbHandler for EngageEstopVerb {
             "by": caller.id,
             "safe_frame": safe.description,
         }))
+    }
+}
+
+/// `clear-estop`: clears the daemon's persisted e-stop latch and removes
+/// `<data_dir>/estop.latch` atomically (with parent directory fsync), then
+/// syncs the clear to `cerulion-rcpd` when wired.
+///
+/// Mutating: `cerud::OpsServer` writes a durable intent receipt before
+/// execution and fails closed if the audit receipt cannot be recorded.
+/// Authorization is enforced by [`crate::authorizer::PairingAuthorizer`]:
+/// requires role `OPERATOR` or higher from a non-cloud device.
+pub struct ClearEstopVerb {
+    lease: EstopLease,
+    rcpd: Option<Arc<RcpdEstop>>,
+}
+
+impl ClearEstopVerb {
+    /// Build `clear-estop` over the shared daemon e-stop lease.
+    pub fn new(lease: EstopLease) -> Self {
+        ClearEstopVerb { lease, rcpd: None }
+    }
+
+    /// Wire the daemon's rcpd e-stop coordinator so clearing the ops latch also
+    /// cancels any pre-clear `estop` retries and sends `estop_clear` to rcpd.
+    pub(crate) fn with_rcpd_estop(mut self, rcpd: Arc<RcpdEstop>) -> Self {
+        self.rcpd = Some(rcpd);
+        self
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearEstopArgs {
+    reason: Option<String>,
+}
+
+impl VerbHandler for ClearEstopVerb {
+    fn name(&self) -> &'static str {
+        verbs::CLEAR_ESTOP
+    }
+
+    fn is_mutating(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, _args: &serde_json::Value) -> CerudResult<serde_json::Value> {
+        Err(requires_caller(verbs::CLEAR_ESTOP))
+    }
+
+    fn execute_with_caller(
+        &self,
+        caller: &CallerIdentity,
+        args: &serde_json::Value,
+    ) -> CerudResult<serde_json::Value> {
+        let clearer = caller_device_key(caller)?;
+        let parsed: ClearEstopArgs = if args.is_null() {
+            ClearEstopArgs { reason: None }
+        } else {
+            serde_json::from_value(args.clone()).map_err(|err| {
+                CerudError::Verb(
+                    cerulion_msgio::text::VerbError::Usage(format!(
+                        "invalid clear-estop args: {err}"
+                    ))
+                    .to_classed(),
+                )
+            })?
+        };
+        let reason = parsed.reason.as_deref().unwrap_or("");
+        let outcome = self.lease.clear().map_err(|err| match err {
+            ClearError::Overtaken => CerudError::Verb(
+                cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
+            ),
+            ClearError::Poisoned | ClearError::Io(_) => CerudError::Verb(
+                cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
+            ),
+        })?;
+        tracing::warn!(
+            by = %caller.id,
+            was_engaged = outcome.was_engaged,
+            previous_by = ?outcome.previous_by,
+            "cerulion_remoted: e-stop CLEARED"
+        );
+        let rcpd_status = self
+            .rcpd
+            .as_ref()
+            .map(|rcpd| rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease));
+        let mut reply = serde_json::json!({
+            "cleared": true,
+            "was_engaged": outcome.was_engaged,
+            "by": caller.id,
+        });
+        if let Some(status) = rcpd_status {
+            reply["rcpd_cleared"] = serde_json::Value::Bool(status.cleared);
+            if let Some(err) = status.error {
+                reply["rcpd_error"] = serde_json::Value::String(err);
+            }
+        }
+        Ok(reply)
     }
 }
 

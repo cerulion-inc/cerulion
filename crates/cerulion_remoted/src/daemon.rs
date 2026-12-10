@@ -470,7 +470,7 @@ pub async fn serve_endpoint(
     };
     serve_core(
         &PlaneFiles::of(config),
-        OpsHost::daemon(),
+        OpsHost::daemon_with_latch(config.estop_latch_file.clone(), access_clock.clone()),
         DAEMON_SERVER_NAME,
         trust_store,
         device_index,
@@ -531,6 +531,14 @@ pub(crate) async fn serve_core(
     // in flight ends when the planes stop.
     let ops_host = ops_host.with_rcpd_estop(rcp.as_ref(), &shared);
     let rcpd_estop = ops_host.rcpd_estop();
+    // If startup loaded a persisted e-stop latch (valid or corrupt), sync that
+    // engaged state to rcpd immediately so rcpd's own latch closes even after a
+    // crash between persisting estop.latch and delivering the previous estop.
+    if let (Some(lease), Some(rcpd)) = (&estop_lease, &rcpd_estop) {
+        if let Some(actor) = lease.latched_actor() {
+            rcpd.send_startup(&actor);
+        }
+    }
     let serving_holds = if server_name == DAEMON_SERVER_NAME {
         let root = files
             .beacon_facts_file

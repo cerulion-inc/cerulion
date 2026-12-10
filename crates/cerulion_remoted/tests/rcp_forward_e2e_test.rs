@@ -1371,9 +1371,7 @@ async fn an_engaged_ops_estop_refuses_rcp_tool_calls_but_not_the_estop() {
     assert_eq!(r["error"]["code"], json!(-32001), "{r}");
     assert_eq!(
         r["error"]["message"],
-        json!(
-            "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted restarts"
-        ),
+        json!("refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops verb"),
         "{r}"
     );
     // Reading and the e-stop still pass.

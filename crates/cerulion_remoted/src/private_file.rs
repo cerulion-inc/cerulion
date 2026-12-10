@@ -6,7 +6,89 @@
 //! other permission bits of a file at that path that others can access, through
 //! the open handle, without following a symbolic link (see [`narrow_to_owner`]).
 
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `bytes` to a private file at `path` with owner-only mode
+/// (`0600` on Unix): create parent directories if needed, write a unique sibling
+/// temporary file, call `sync_all` on the file, rename it onto `path`, and call
+/// `sync_all` on the parent directory so the rename is durable across crashes.
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("private file path has no parent directory"))?;
+    let mut dir_builder = std::fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.mode(0o700);
+    }
+    dir_builder.create(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("private");
+    let nonce = ATOMIC_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let write_and_rename = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        sync_parent_dir(parent)?;
+        Ok(())
+    })();
+    if write_and_rename.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_and_rename
+}
+
+/// Remove `path` and fsync its parent directory so the unlink is durable across
+/// crashes. Returns `Ok(true)` when a file was removed, `Ok(false)` when `path`
+/// was already absent (`NotFound`), and propagates any other unlink or fsync
+/// error without masking it.
+pub(crate) fn remove_file_durable(path: &Path) -> io::Result<bool> {
+    let existed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        if parent.exists() {
+            sync_parent_dir(parent)?;
+        }
+    }
+    Ok(existed)
+}
+
+/// Fsync `dir` so directory entry updates (renames, unlinks) are durable.
+pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
 
 /// Read the file at `path`, one of the robot's private files named by `what` in the
 /// log. On Unix, when `path` is itself a regular file with a single link that group
@@ -250,5 +332,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = read_private(&dir.path().join("absent"), "test file").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn write_private_atomic_creates_0600_file_and_overwrites_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("estop.latch");
+        write_private_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(mode_of(&path), 0o600);
+        write_private_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(mode_of(&path), 0o600);
+        // No temp files remain in the parent directory.
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["estop.latch"]);
+    }
+
+    #[test]
+    fn remove_file_durable_removes_file_tolerates_missing_and_errors_on_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        assert!(!remove_file_durable(&path).unwrap());
+        write_private_atomic(&path, b"engaged").unwrap();
+        assert!(remove_file_durable(&path).unwrap());
+        assert!(!path.exists());
+        assert!(!remove_file_durable(&path).unwrap());
+
+        let subdir = dir.path().join("not-a-file");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(remove_file_durable(&subdir).is_err());
+        assert!(subdir.exists());
     }
 }

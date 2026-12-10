@@ -68,7 +68,8 @@
 //! [the ops e-stop in rcpd](#the-ops-e-stop-in-rcpd)): rcpd then refuses each
 //! mutating call it holds when the `estop` reaches it and has not yet
 //! published, and the call it is running, already published, runs on. The
-//! latch clears only when `cerulion-remoted` restarts. While it is clear,
+//! latch persists to `<data_dir>/estop.latch` across restarts and clears only
+//! through the authorized `clear-estop` ops verb. While it is clear,
 //! `estop_clear` reaches rcpd as any tool call does.
 //!
 //! ## The ops e-stop in rcpd
@@ -325,7 +326,7 @@ pub const ESTOP_ENGAGED_REFUSAL: &str = "refused: the robot's e-stop is engaged"
 /// The error message of an [`ESTOP_CLEAR_TOOL`] call refused while the
 /// robot's e-stop latch is engaged.
 pub const ESTOP_CLEAR_REFUSAL: &str =
-    "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted restarts";
+    "refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops verb";
 
 /// The error message of a request rcpd answered with HTTP 404 for the session
 /// id it carried, and of every later request on that stream but `estop`.
@@ -1209,7 +1210,7 @@ fn answers(request_id: Option<&Value>, message: &[u8]) -> bool {
 /// it waits for the lease's lock and out after the latch is engaged and the
 /// lock released, and a poisoned lock is taken as it is.
 fn engage_estop(lease: &EstopLease, caller: &str) {
-    lease.engage(caller);
+    lease.engage_with_reason(caller, "rcp estop tool call");
     tracing::warn!(by = %caller, "cerulion_remoted: e-stop ENGAGED by an rcp estop");
 }
 
@@ -2086,6 +2087,24 @@ async fn delete_session(upstream: &Upstream) {
 /// in the e-stop frame the graph receives.
 pub const OPS_ESTOP_REASON: &str = "the robot's ops e-stop was engaged (engage-estop)";
 
+/// The `reason` of the [`ESTOP_TOOL`] call sent to rcpd when startup restores
+/// a persisted `<data_dir>/estop.latch`.
+const OPS_ESTOP_STARTUP_REASON: &str = "persisted e-stop latch restored on startup";
+
+/// Default `reason` of the [`ESTOP_CLEAR_TOOL`] call an ops `clear-estop` sends
+/// to rcpd.
+const OPS_ESTOP_CLEAR_REASON: &str = "the robot's ops e-stop was cleared (clear-estop)";
+
+/// How long one `clear-estop` sync attempt waits for each response head from
+/// rcpd.
+const OPS_ESTOP_CLEAR_HEAD_CAP: Duration = Duration::from_secs(2);
+
+/// How long one `clear-estop` sync attempt waits for the `estop_clear` answer.
+const OPS_ESTOP_CLEAR_ANSWER: Duration = Duration::from_secs(3);
+
+/// Upper bound on blocking wait inside `RcpdEstop::clear_sync`.
+const OPS_ESTOP_CLEAR_WAIT: Duration = Duration::from_secs(6);
+
 /// The MCP protocol version an ops e-stop session offers rcpd.
 const OPS_ESTOP_PROTOCOL: &str = "2025-06-18";
 
@@ -2144,11 +2163,63 @@ impl EstopTarget {
     }
 }
 
+/// Outcome of syncing an authorized `clear-estop` to the local `cerulion-rcpd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RcpdClearStatus {
+    /// True when `cerulion-rcpd` answered that its latch is open.
+    pub(crate) cleared: bool,
+    /// Diagnostic reason when `cerulion-rcpd` could not be cleared (for example
+    /// unreachable, `limits.estop_clear: operator`, or overtaken by an engage).
+    pub(crate) error: Option<String>,
+}
+
+/// Who triggered an ops-to-rcpd `estop` delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstopCaller {
+    /// A paired device key (from `engage-estop` or a hex persisted actor).
+    DeviceKey([u8; 32]),
+    /// A non-key persisted startup actor (for example a corrupt latch file).
+    Startup { label: String, header: String },
+}
+
+impl EstopCaller {
+    fn from_startup_actor(actor: &str) -> Self {
+        let hex_candidate = actor
+            .strip_prefix("iroh:")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or(actor);
+        if let Ok(bytes) = hex::decode(hex_candidate) {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes) {
+                return Self::DeviceKey(key);
+            }
+        }
+        Self::Startup {
+            label: actor.to_string(),
+            header: "cerulion-remoted:persisted-latch".to_string(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::DeviceKey(key) => hex::encode(key),
+            Self::Startup { label, .. } => label.clone(),
+        }
+    }
+
+    fn header(&self, shared: &SharedTrust) -> String {
+        match self {
+            Self::DeviceKey(key) => caller_identity(key, shared.account_for_key(key)),
+            Self::Startup { header, .. } => header.clone(),
+        }
+    }
+}
+
 /// Sends the robot's rcpd an [`ESTOP_TOOL`] call for an ops `engage-estop`
 /// and sends it again until rcpd answers that its latch closed
-/// ([the ops e-stop in rcpd](self#the-ops-e-stop-in-rcpd)). One delivery runs
-/// at a time. The daemon builds one from its [`RcpLink`], and only its
-/// `engage-estop` verb holds it.
+/// ([the ops e-stop in rcpd](self#the-ops-e-stop-in-rcpd)), and sends
+/// [`ESTOP_CLEAR_TOOL`] on an authorized `clear-estop`. One engage delivery
+/// runs at a time. The daemon builds one from its [`RcpLink`], and its
+/// `engage-estop` and `clear-estop` verbs hold it.
 pub(crate) struct RcpdEstop {
     owing: Arc<Owing>,
     target: EstopTarget,
@@ -2165,6 +2236,9 @@ pub(crate) struct RcpdEstop {
     /// `true` once the daemon stops; a delivery ends when it reads `true` or
     /// this sender is dropped.
     stop: watch::Sender<bool>,
+    /// Bumped when an authorized `clear-estop` cancels any pre-clear engage
+    /// delivery so stale retries do not re-engage rcpd after the clear.
+    cancel_epoch: watch::Sender<u64>,
     /// The latest delivery's id and task, awaited by
     /// [`RcpdEstop::shut_down`]. Its lock is never taken while
     /// `Owing::period` is held.
@@ -2191,9 +2265,9 @@ struct Owing {
 /// The engages since rcpd last answered a delivery.
 #[derive(Default)]
 struct Period {
-    /// The device key of the period's first engage, which every attempt of
+    /// The caller of the period's first engage, which every attempt of
     /// the period names.
-    engager: Option<[u8; 32]>,
+    engager: Option<EstopCaller>,
     /// The id of the last delivery started.
     last_id: u64,
 }
@@ -2267,6 +2341,7 @@ impl RcpdEstop {
             #[cfg(test)]
             mark_line_delay: Duration::ZERO,
             stop: watch::channel(false).0,
+            cancel_epoch: watch::channel(0).0,
             task: Mutex::new(None),
         }
     }
@@ -2281,18 +2356,35 @@ impl RcpdEstop {
     /// in the caller's span; a covered engage's line is likewise written
     /// after the release.
     pub(crate) fn send(&self, engager: &[u8; 32]) -> bool {
+        self.send_caller(EstopCaller::DeviceKey(*engager), OPS_ESTOP_REASON)
+    }
+
+    /// Sync a persisted startup e-stop latch to rcpd so rcpd's own latch closes
+    /// even after a crash between persisting `estop.latch` and delivering the
+    /// previous `estop`.
+    pub(crate) fn send_startup(&self, actor: &str) -> bool {
+        self.send_caller(
+            EstopCaller::from_startup_actor(actor),
+            OPS_ESTOP_STARTUP_REASON,
+        )
+    }
+
+    fn send_caller(&self, engager: EstopCaller, reason: &'static str) -> bool {
         let span = tracing::Span::current();
         let mut period = self
             .owing
             .period
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let first = *period.engager.get_or_insert(*engager);
+        let first = period
+            .engager
+            .get_or_insert_with(|| engager.clone())
+            .clone();
         self.owing.engages.fetch_add(1, Ordering::AcqRel);
         if self.owing.running.load(Ordering::Acquire) != 0 {
             drop(period);
             tracing::info!(
-                by = %hex::encode(engager),
+                by = %engager.label(),
                 "cerulion_remoted: an estop to rcpd is already on its way; it covers this \
                  engage-estop"
             );
@@ -2300,30 +2392,14 @@ impl RcpdEstop {
         }
         period.last_id += 1;
         let id = period.last_id;
+        let start_cancel_epoch = *self.cancel_epoch.borrow();
         self.owing.running.store(id, Ordering::Release);
-        // `running` holds `id` from here, so a `send` while it runs is covered.
-        // Its engage is counted either before an attempt reads `engages`, so
-        // that attempt covers it, or after the read of the attempt rcpd
-        // answers, so `finish` reads the larger count and answers `Again`; a
-        // delivery that ends before `finish` has its mark read that count
-        // under `period`. Only this delivery's task calls `finish` for `id`,
-        // and it runs only after the spawn, so nothing ends the period before
-        // the spawn.
         drop(period);
-        // The delivery is built after the release: its mark's drop takes
-        // `period`, so no mark is dropped on a thread that holds it. The mark
-        // is built first, so a panic while the rest is built drops it here,
-        // with `period` released. A `shut_down` before the handle store below
-        // does not find this delivery's handle; the `stop` receiver
-        // subscribed below reads the stop, so the delivery ends as on any
-        // stop and its mark writes the early-end line. On a runtime that has
-        // shut down, `spawn` drops the delivery and its mark writes that line
-        // on this thread. Both lines are written with `period` released.
         let delivery = Delivery {
             guard: Running {
                 owing: self.owing.clone(),
                 id,
-                by: hex::encode(first),
+                by: first.label(),
                 attempts: 0,
                 answered_at_start: None,
                 #[cfg(test)]
@@ -2332,18 +2408,133 @@ impl RcpdEstop {
             target: self.target.clone(),
             shared: self.shared.clone(),
             engager: first,
+            reason,
             retry_first: self.retry_first,
             retry_cap: self.retry_cap,
             stop: self.stop.subscribe(),
+            cancel_epoch: self.cancel_epoch.subscribe(),
+            start_cancel_epoch,
         };
         let task = self.runtime.spawn(delivery.run().instrument(span));
-        // A delivery can end and a later one store its handle before this
-        // store runs; the slot keeps the handle with the larger id.
         let mut latest = self.task.lock().unwrap_or_else(PoisonError::into_inner);
         if latest.as_ref().is_none_or(|(stored, _)| *stored < id) {
             *latest = Some((id, task));
         }
         true
+    }
+
+    /// Cancel any pre-clear `estop` delivery and send a single bounded
+    /// [`ESTOP_CLEAR_TOOL`] call to rcpd for an authorized `clear-estop`.
+    /// If a concurrent engage overtakes the clear before or during the rcpd
+    /// call, the clear is aborted and an `estop` delivery is ensured so e-stop
+    /// always wins in rcpd.
+    pub(crate) fn clear_sync(
+        &self,
+        clearer: &[u8; 32],
+        reason: &str,
+        seen_seq: u64,
+        lease: &EstopLease,
+    ) -> RcpdClearStatus {
+        {
+            let mut period = self
+                .owing
+                .period
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if lease.engage_seq() != seen_seq || lease.holds() {
+                return RcpdClearStatus {
+                    cleared: false,
+                    error: Some("overtaken by a concurrent e-stop".to_string()),
+                };
+            }
+            // Cancel any in-flight pre-clear engage delivery and clear its
+            // running mark so its drop does not emit a false error line.
+            period.engager = None;
+            self.owing.running.store(0, Ordering::Release);
+            self.cancel_epoch
+                .send_modify(|epoch| *epoch = epoch.saturating_add(1));
+        }
+
+        let caller = caller_identity(clearer, self.shared.account_for_key(clearer));
+        let target = EstopTarget {
+            addr: self.target.addr,
+            token_file: self.target.token_file.clone(),
+            head_timeout: self.target.head_timeout.min(OPS_ESTOP_CLEAR_HEAD_CAP),
+            answer_timeout: OPS_ESTOP_CLEAR_ANSWER,
+        };
+        let clear_reason = if reason.trim().is_empty() {
+            OPS_ESTOP_CLEAR_REASON.to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let lease_for_task = lease.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let outcome = match target.upstream(caller) {
+                Err(reason) => Err(reason),
+                Ok(upstream) => {
+                    let res = estop_clear_session(
+                        &upstream,
+                        &clear_reason,
+                        target.answer_timeout,
+                        &lease_for_task,
+                        seen_seq,
+                    )
+                    .await;
+                    if upstream.session_id().is_some() {
+                        let _ =
+                            tokio::time::timeout(OPS_ESTOP_DELETE, delete_session(&upstream)).await;
+                    }
+                    res
+                }
+            };
+            let _ = tx.send(outcome);
+        });
+
+        let result = match rx.recv_timeout(OPS_ESTOP_CLEAR_WAIT) {
+            Ok(outcome) => outcome,
+            Err(_) => Err(format!(
+                "rcpd clear-estop sync timed out after {}s",
+                OPS_ESTOP_CLEAR_WAIT.as_secs()
+            )),
+        };
+
+        // If an engage arrived concurrently during the clear call, ensure rcpd
+        // is re-engaged so e-stop always wins.
+        if lease.engage_seq() != seen_seq || lease.holds() {
+            let actor = lease
+                .latched_actor()
+                .unwrap_or_else(|| "concurrent-estop".to_string());
+            self.send_startup(&actor);
+            return RcpdClearStatus {
+                cleared: false,
+                error: Some("overtaken by a concurrent e-stop".to_string()),
+            };
+        }
+
+        match result {
+            Ok(()) => {
+                tracing::info!(
+                    by = %hex::encode(clearer),
+                    "cerulion_remoted: rcpd e-stop latch cleared by clear-estop"
+                );
+                RcpdClearStatus {
+                    cleared: true,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    by = %hex::encode(clearer),
+                    error = %err,
+                    "cerulion_remoted: ops e-stop cleared, but syncing estop_clear to rcpd did not complete"
+                );
+                RcpdClearStatus {
+                    cleared: false,
+                    error: Some(err),
+                }
+            }
+        }
     }
 
     /// Whether [`RcpdEstop::shut_down`] has marked the daemon stopping.
@@ -2428,51 +2619,39 @@ impl Drop for Running {
 }
 
 /// One ops e-stop on its way to rcpd: attempts until rcpd answers one that
-/// began after the period's last engage.
+/// began after the period's last engage, or until cancelled by a daemon stop
+/// or an authorized `clear-estop`.
 struct Delivery {
     guard: Running,
     target: EstopTarget,
     shared: SharedTrust,
-    engager: [u8; 32],
+    engager: EstopCaller,
+    reason: &'static str,
     retry_first: Duration,
     retry_cap: Duration,
     stop: watch::Receiver<bool>,
+    cancel_epoch: watch::Receiver<u64>,
+    start_cancel_epoch: u64,
 }
 
 impl Delivery {
-    /// Attempt until rcpd answers that its latch closed, logged at warn, and
-    /// [`Owing::finish`], called on this task, answers [`AfterAnswer::Done`];
-    /// on [`AfterAnswer::Again`] it sends at once again. Each attempt reads
-    /// the token, then sends `initialize`, `notifications/initialized` and the
-    /// [`ESTOP_TOOL`] call with [`OPS_ESTOP_REASON`] ([`estop_session`]),
-    /// records on the delivery's mark, as soon as that call returns, the
-    /// engage count that an attempt rcpd answered with its latch closed began
-    /// with, and deletes the session rcpd issued, also when the daemon stops
-    /// mid attempt. After a failed attempt it logs through [`log_failure`]
-    /// and waits `retry_first`, then twice as long after each further
-    /// failure, up to `retry_cap`. The attempt and the wait end when the
-    /// daemon stops.
     async fn run(mut self) {
         let mut failures = FailureRegimeLatch::new();
         let mut retry_in = self.retry_first;
         loop {
             let engages_at_start = self.guard.owing.engages.load(Ordering::Acquire);
             self.guard.attempts += 1;
-            let caller = caller_identity(&self.engager, self.shared.account_for_key(&self.engager));
+            let caller = self.engager.header(&self.shared);
             let outcome = match self.target.upstream(caller.clone()) {
                 Err(reason) => Some(Err(reason)),
                 Ok(upstream) => {
                     let outcome = tokio::select! {
                         biased;
-                        outcome = estop_session(&upstream, self.target.answer_timeout) => {
+                        outcome = estop_session(&upstream, self.reason, self.target.answer_timeout) => {
                             Some(outcome)
                         }
-                        () = stopping(&mut self.stop) => None,
+                        () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => None,
                     };
-                    // Recorded before the `DELETE`, with the count this
-                    // attempt began with: a delivery that ends in it ends
-                    // after rcpd answered, and its mark compares that count
-                    // with the engages counted since.
                     if matches!(outcome, Some(Ok(_))) {
                         self.guard.answered_at_start = Some(engages_at_start);
                     }
@@ -2517,7 +2696,7 @@ impl Delivery {
             log_failure(&mut failures, &self.guard, &caller, &reason);
             tokio::select! {
                 () = tokio::time::sleep(retry_in) => {}
-                () = stopping(&mut self.stop) => return,
+                () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => return,
             }
             retry_in = retry_in.saturating_mul(2).min(self.retry_cap);
         }
@@ -2558,9 +2737,17 @@ fn log_failure(failures: &mut FailureRegimeLatch, guard: &Running, caller: &str,
     }
 }
 
-/// Resolves once `stop` reads `true` or its sender is dropped.
-async fn stopping(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stopping| *stopping).await;
+/// Resolves once `stop` reads `true`, `cancel_epoch` advances past
+/// `start_epoch`, or either sender is dropped.
+async fn stopping_or_cancelled(
+    stop: &mut watch::Receiver<bool>,
+    cancel_epoch: &mut watch::Receiver<u64>,
+    start_epoch: u64,
+) {
+    tokio::select! {
+        _ = stop.wait_for(|stopping| *stopping) => {}
+        _ = cancel_epoch.wait_for(|epoch| *epoch > start_epoch) => {}
+    }
 }
 
 /// The three messages of an ops e-stop attempt on `upstream`, each answer
@@ -2571,7 +2758,11 @@ async fn stopping(stop: &mut watch::Receiver<bool>) {
 ///
 /// Why the `estop` got no answer from rcpd, or rcpd's error answer, its text
 /// passed through `sanitize_peer_text`.
-async fn estop_session(upstream: &Upstream, answer_timeout: Duration) -> Result<bool, String> {
+async fn estop_session(
+    upstream: &Upstream,
+    reason: &str,
+    answer_timeout: Duration,
+) -> Result<bool, String> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_INITIALIZE_ID,
@@ -2593,12 +2784,77 @@ async fn estop_session(upstream: &Upstream, answer_timeout: Duration) -> Result<
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_CALL_ID,
         "method": "tools/call",
-        "params": { "name": ESTOP_TOOL, "arguments": { "reason": OPS_ESTOP_REASON } },
+        "params": { "name": ESTOP_TOOL, "arguments": { "reason": reason } },
     });
     let answer = ops_estop_post(upstream, &call, answer_timeout)
         .await?
         .ok_or_else(|| "rcpd answered the estop call with no body".to_string())?;
     estop_outcome(&rpc_result(&answer, ESTOP_TOOL)?)
+}
+
+/// Send one `estop_clear` MCP tool call on `upstream` for an authorized
+/// `clear-estop`, checking that no concurrent engage arrived on `lease` before
+/// sending the tool call.
+async fn estop_clear_session(
+    upstream: &Upstream,
+    reason: &str,
+    answer_timeout: Duration,
+    lease: &EstopLease,
+    seen_seq: u64,
+) -> Result<(), String> {
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": OPS_ESTOP_INITIALIZE_ID,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": OPS_ESTOP_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": { "name": "cerulion-remoted", "version": env!("CARGO_PKG_VERSION") },
+        },
+    });
+    let answer = ops_estop_post(upstream, &initialize, answer_timeout)
+        .await?
+        .ok_or_else(|| "rcpd answered initialize with no body".to_string())?;
+    rpc_result(&answer, "initialize")?;
+    record_protocol(upstream, initialize.get("id"), &answer);
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    ops_estop_post(upstream, &initialized, answer_timeout).await?;
+    if lease.engage_seq() != seen_seq || lease.holds() {
+        return Err("overtaken by a concurrent e-stop".to_string());
+    }
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": OPS_ESTOP_CALL_ID,
+        "method": "tools/call",
+        "params": { "name": ESTOP_CLEAR_TOOL, "arguments": { "reason": reason } },
+    });
+    let answer = ops_estop_post(upstream, &call, answer_timeout)
+        .await?
+        .ok_or_else(|| "rcpd answered the estop_clear call with no body".to_string())?;
+    estop_clear_outcome(&rpc_result(&answer, ESTOP_CLEAR_TOOL)?)
+}
+
+/// Validate rcpd's `estop_clear` tool result: succeeds when `isError` is not
+/// `true` and the JSON payload reports `"estopped": false`.
+fn estop_clear_outcome(result: &Value) -> Result<(), String> {
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        return Err(format!(
+            "rcpd's estop_clear answered an error: {}",
+            cerulion_wireclient::epoch::sanitize_peer_text(text)
+        ));
+    }
+    let body = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+    if body.get("estopped") != Some(&Value::Bool(false)) {
+        return Err(format!(
+            "rcpd's estop_clear answer does not say estopped=false: {}",
+            cerulion_wireclient::epoch::sanitize_peer_text(text)
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the graph acknowledged the e-stop, from the result of rcpd's
@@ -3407,8 +3663,8 @@ mod tests {
         assert_eq!(
             estop_refusal(&lease, &clear),
             Some(
-                "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted \
-                 restarts"
+                "refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops \
+                 verb"
             )
         );
 
@@ -4535,7 +4791,7 @@ mod tests {
         assert_eq!(rcpd.owing.engages.load(Ordering::Acquire), 2);
         assert_eq!(
             rcpd.owing.period.lock().unwrap().engager,
-            Some([1; 32]),
+            Some(EstopCaller::DeviceKey([1; 32])),
             "the dropped delivery ended its period"
         );
     }
@@ -4741,7 +4997,7 @@ mod tests {
     {
         let owing = Arc::new(Owing {
             period: Mutex::new(Period {
-                engager: Some([2; 32]),
+                engager: Some(EstopCaller::DeviceKey([2; 32])),
                 last_id: 4,
             }),
             engages: AtomicU64::new(1),
@@ -4785,7 +5041,7 @@ mod tests {
         });
         assert_eq!(
             owing.period.lock().unwrap().engager,
-            Some([2; 32]),
+            Some(EstopCaller::DeviceKey([2; 32])),
             "a delivery's mark ended its period"
         );
     }
@@ -4794,7 +5050,7 @@ mod tests {
     fn finish_ends_the_period_only_when_no_engage_came_during_the_answered_attempt() {
         let owing = Owing {
             period: Mutex::new(Period {
-                engager: Some([1; 32]),
+                engager: Some(EstopCaller::DeviceKey([1; 32])),
                 last_id: 5,
             }),
             engages: AtomicU64::new(3),
@@ -4802,7 +5058,10 @@ mod tests {
         };
         assert_eq!(owing.finish(5, 2), AfterAnswer::Again);
         assert_eq!(owing.running.load(Ordering::Acquire), 5);
-        assert_eq!(owing.period.lock().unwrap().engager, Some([1; 32]));
+        assert_eq!(
+            owing.period.lock().unwrap().engager,
+            Some(EstopCaller::DeviceKey([1; 32]))
+        );
         // Done clears the mark under the lock, so an engage right after it
         // starts a delivery.
         assert_eq!(owing.finish(5, 3), AfterAnswer::Done);
@@ -4847,7 +5106,7 @@ mod tests {
             assert_eq!(events.load(Ordering::Acquire), 1, "the subscriber counts");
             let owing = Owing {
                 period: Mutex::new(Period {
-                    engager: Some([1; 32]),
+                    engager: Some(EstopCaller::DeviceKey([1; 32])),
                     last_id: 5,
                 }),
                 engages: AtomicU64::new(3),

@@ -46,9 +46,10 @@ the same entry instead of running the daemon.
   once for both hosts. A library host
   (`RemotePlane::new`) refuses the daemon-only verbs by name with
   `unsupported_host`: `restart` (it restarts a systemd unit), `engage-estop`
-  (it engages the daemon's control lease, sends an `estop` to rcpd and asks for
-  an incident capture; a library host has neither that lease nor an rcpd
-  link), and the act verbs
+  (it engages the daemon's control lease, persists `estop.latch`, sends an
+  `estop` to rcpd and asks for an incident capture; a library host has neither
+  that lease nor an rcpd link), `clear-estop` (it clears the daemon's persisted
+  e-stop latch and syncs `estop_clear` to rcpd), and the act verbs
   `topic-publish`, `service-call`, `topic-snapshot` and `topic-echo-once` (they
   run on the process's transport singleton and the daemon's schema directory, and
   the two that send are gated by the daemon's e-stop, which a library host does
@@ -549,10 +550,11 @@ snapshot (`topic-snapshot`).
   role ≥ OPERATOR; `clear-estop` needs the OPERATOR role or higher and is
   refused to a row whose principal is cloud whether the allow-from-cloud switch
   is on or off (class `NonCloud`: the authorizer refuses it before dispatch, so
-  the refusal is receipted `Denied`); `estop-status` needs `CAP_OBSERVE` AND the
-  VIEWER role or higher; no host registers either e-stop verb, so a caller
-  the authorizer admits gets `unknown_verb`; an UNCLASSIFIED verb is DENIED,
-  never fail-open. Lower `Role` value = higher privilege.
+  the refusal is receipted `Denied`), and is registered on the daemon (refused
+  with `unsupported_host` on an embedded host); `estop-status` needs
+  `CAP_OBSERVE` AND the VIEWER role or higher (no host registers `estop-status`
+  yet, so a caller the authorizer admits gets `unknown_verb`); an UNCLASSIFIED
+  verb is DENIED, never fail-open. Lower `Role` value = higher privilege.
 - **The pairing subject is always the authenticated device key**, never read
   from client args (`pairing_verbs.rs` module docs; `ops_loopback_test.rs`).
   Validity, anti-rollback and the CPace TTL are evaluated against the robot's
