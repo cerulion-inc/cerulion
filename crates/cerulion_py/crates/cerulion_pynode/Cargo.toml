@@ -24,7 +24,7 @@ cerulion_core = { path = "../../../cerulion_core" }
 native_ros2_messages = { path = "../../../native_ros2_messages" }
 libc = "=0.2.189"
 tracing = "=0.1.44"
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 indexmap = "=2.14.0"
 
 [build-dependencies]
