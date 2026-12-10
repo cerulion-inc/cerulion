@@ -19,7 +19,7 @@ use ed25519_dalek::SigningKey;
 use cerulion_pairing::format::{
     AccessListEpoch, AccountId, DeviceCert, Grant, IntermediateCert, PrincipalKind, PublicKey,
     RobotId, RootSet, Scope, SignedDeviceCert, SignedEpoch, SignedGrant, SignedIntermediateCert,
-    Validity, FORMAT_VERSION,
+    Validity, DEFAULT_SHARE_GRANT_TTL_NS, EPOCH_FORMAT_VERSION_V3, FORMAT_VERSION,
 };
 
 use crate::config::SEC_NS;
@@ -48,7 +48,7 @@ impl Default for CaConfig {
             root_threshold: 2,
             intermediate_ttl_ns: 90 * 24 * 3600 * SEC_NS, // 90 days
             device_cert_ttl_ns: 7 * 24 * 3600 * SEC_NS,   // 7 days
-            grant_ttl_ns: 30 * 24 * 3600 * SEC_NS,        // 30 days
+            grant_ttl_ns: DEFAULT_SHARE_GRANT_TTL_NS,     // 24 hours
         }
     }
 }
@@ -222,22 +222,27 @@ impl Ca {
         .sign(&self.intermediate_key)
     }
 
-    /// Issue a signed revocation epoch for `robot` (the robot's ACL
-    /// sync artifact). Carries BOTH the revoked-account set AND the revoked-device
-    /// set so an owner can cut a whole account OR one compromised desk; the robot
-    /// applies it monotonically via `TrustStore::apply_epoch`.
+    /// Issue a signed `access-epoch:v3` revocation epoch for `robot`.
+    /// Carries the prune floor (`min_robot_epoch`, `pruned_before_ns`) along with
+    /// both the revoked-account set and the revoked-device set; the robot applies
+    /// it monotonically via `TrustStore::apply_epoch`.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue_epoch(
         &self,
         robot: RobotId,
         epoch: u64,
+        min_robot_epoch: u32,
+        pruned_before_ns: u64,
         revoked_accounts: Vec<AccountId>,
         revoked_devices: Vec<PublicKey>,
         now_ns: u64,
     ) -> SignedEpoch {
         AccessListEpoch {
-            version: FORMAT_VERSION,
+            version: EPOCH_FORMAT_VERSION_V3,
             robot,
             epoch,
+            min_robot_epoch,
+            pruned_before_ns,
             revoked_accounts,
             revoked_devices,
             issued_at_ns: now_ns,

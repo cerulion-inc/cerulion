@@ -1614,6 +1614,10 @@ struct RobotAccessResponse {
     robot_id: String,
     /// The current epoch number (0 when the robot has no revocations yet).
     epoch: u64,
+    /// Monotonic prune floor counter (0 when no revocations have been pruned yet).
+    min_robot_epoch: u32,
+    /// Monotonic prune watermark in Unix nanoseconds (0 when unpruned).
+    pruned_before_ns: u64,
     /// The revoked account ids, `base64url`.
     revoked_accounts: Vec<String>,
     /// The revoked device (transport) keys, `base64url`.
@@ -1636,6 +1640,8 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
         None => Ok(RobotAccessResponse {
             robot_id: URL_SAFE_NO_PAD.encode(robot_id_b),
             epoch: 0,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
             revoked_accounts: Vec::new(),
             revoked_devices: Vec::new(),
             signed_epoch: None,
@@ -1645,6 +1651,8 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
             let signed = state.ca.issue_epoch(
                 RobotId(*robot_id_b),
                 row.epoch,
+                row.min_robot_epoch,
+                row.pruned_before_ns,
                 row.revoked_accounts
                     .iter()
                     .copied()
@@ -1656,6 +1664,8 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
             Ok(RobotAccessResponse {
                 robot_id: URL_SAFE_NO_PAD.encode(robot_id_b),
                 epoch: row.epoch,
+                min_robot_epoch: row.min_robot_epoch,
+                pruned_before_ns: row.pruned_before_ns,
                 revoked_accounts: row
                     .revoked_accounts
                     .iter()

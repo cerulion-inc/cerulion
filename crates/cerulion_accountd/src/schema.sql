@@ -183,8 +183,22 @@ CREATE TABLE IF NOT EXISTS service_accounts (
 CREATE TABLE IF NOT EXISTS access_list_epochs (
     robot_id         BLOB NOT NULL,
     epoch            INTEGER NOT NULL,
+    min_robot_epoch  INTEGER NOT NULL DEFAULT 0,
+    pruned_before_ns INTEGER NOT NULL DEFAULT 0,
     revoked_accounts BLOB NOT NULL,              -- flat 32*N bytes (Vec<AccountId>)
     revoked_devices  BLOB NOT NULL DEFAULT x'',  -- flat 32*N bytes (Vec<PublicKey>)
     issued_at_ns     INTEGER NOT NULL,
     PRIMARY KEY (robot_id, epoch)
 );
+
+-- Per-entry revocation retention tracking for bounded epoch pruning.
+CREATE TABLE IF NOT EXISTS access_revocations (
+    robot_id       BLOB NOT NULL,
+    kind           TEXT NOT NULL,
+    target         BLOB NOT NULL,
+    revoked_at_ns  INTEGER NOT NULL,
+    prune_after_ns INTEGER NOT NULL,
+    PRIMARY KEY (robot_id, kind, target)
+);
+CREATE INDEX IF NOT EXISTS idx_access_revocations_prune
+    ON access_revocations (robot_id, prune_after_ns);
