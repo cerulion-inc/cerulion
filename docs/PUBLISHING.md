@@ -151,8 +151,8 @@ Run from the workspace root, in order:
 - [ ] Test fixtures (`crates/test_fixtures/*`) and `crates/cerulion_core/fuzz` all carry
       `publish = false`: they must never reach crates.io.
 - [ ] The shipped programs: every release archive, the Debian package and the
-      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`
-      and `cerulion-remoted`, and from 2.1.0 the agent harness tree `harness/`
+      Homebrew formula carry `cerulion`, `cerulion-netd`, `cerulion-connectd`,
+      `cerulion-remoted` and `cerulion-rcpd`, and from 2.1.0 the agent harness tree `harness/`
       beside them, staged from the tagged tree by `tools/scripts/stage_harness.sh`,
       which leaves out its development files (its tests, its git ignore file and
       its coding-agent instruction files) and removes group and other write. `./tools/scripts/install.sh --self-test`,
@@ -338,7 +338,7 @@ installer self-test.
 
 After every binary is activated and verified, `install.sh` links the
 programs (`cerulion`, `cerulion-netd`, `cerulion-connectd` and, when the
-archive carries it, `cerulion-remoted`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
+archive carries them, `cerulion-remoted` and `cerulion-rcpd`) into `~/.local/bin` (and into `/usr/local/bin` when that directory is
 on the PATH, writable without sudo, reachable by every account from the install
 directory, and neither `~/.local/bin` nor another `cerulion` is on the PATH), never replacing
 a name that is not already its own link, then writes the PATH setup
@@ -403,7 +403,7 @@ with contents read and write and pull requests read and write. The job keeps
 the branch push and the pull request are the token's two jobs, and the tap's
 `main` keeps its protection.
 
-The rendered formula installs the four binaries and the agent harness tree
+The rendered formula installs the five binaries and the agent harness tree
 beside them, plus the ROS 2 Jazzy rmw and the heap hook on Linux, generates
 shell completions, and carries the release's
 own `install_rust.sh` in `libexec` behind a `cerulion-install-rust` command,

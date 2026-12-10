@@ -92,10 +92,11 @@ Cerulion run end to end, install the CLI and follow the
 
 ```bash
 cargo build --release --locked -p cerulion_cli -p cerulion_netd -p cerulion_connectd \
-  -p cerulion_remoted
+  -p cerulion_remoted -p cerulion_rcpd
 mkdir -p "$HOME/.cargo/bin"
 install -m 0755 target/release/cerulion target/release/cerulion-netd \
-  target/release/cerulion-connectd target/release/cerulion-remoted "$HOME/.cargo/bin/"
+  target/release/cerulion-connectd target/release/cerulion-remoted \
+  target/release/cerulion-rcpd "$HOME/.cargo/bin/"
 ```
 
 The quickstart's commands run under a Cerulion account: sign in once on that

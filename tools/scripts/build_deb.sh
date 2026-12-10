@@ -2,7 +2,7 @@
 #
 # Assemble a Cerulion Debian package from an existing release archive.
 #
-# The archive carries the four binaries and four license notices: LICENSE
+# The archive carries the five binaries and four license notices: LICENSE
 # (the AGPL-3.0-only text the combined work is under), NOTICE (third-party
 # attributions), LICENSE-BSD-3-CLAUSE (the license of the vendored ROS 2
 # message packages that carry it) and THIRD-PARTY-LICENSES.md (the generated
@@ -109,7 +109,7 @@ tar -xzf "$archive" -C "$workdir" ||
 archive_dir="$workdir/$archive_stem"
 [ -d "$archive_dir" ] || die "archive is missing top-level directory $archive_stem"
 
-for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
     if [ ! -f "$archive_dir/$binary" ] || [ -L "$archive_dir/$binary" ]; then
         die "archive is missing $binary"
     fi
@@ -169,7 +169,7 @@ stage="$workdir/root"
 mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/doc/cerulion"
 chmod 0755 "$stage" "$stage/DEBIAN" "$stage/usr" "$stage/usr/bin" \
     "$stage/usr/share" "$stage/usr/share/doc" "$stage/usr/share/doc/cerulion"
-for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
     cp "$archive_dir/$binary" "$stage/usr/bin/$binary"
     chmod 0755 "$stage/usr/bin/$binary"
 done
@@ -259,10 +259,11 @@ Suggests: ros-jazzy-ros-base
 Description: Zero-copy deterministic communication for real-time robotics
  Cerulion provides deterministic, zero-copy communication tools for robotics.
  The package includes the CLI and its daemon siblings (network, desk-side
- connect and robot-side remote access), plus librmw_cerulion.so, the ROS 2
- Jazzy rmw that cerulion ros2 run and cerulion ros2 launch load,
- libcerulion_heaphook.so, the heap hook those verbs preload into ROS 2 nodes,
- and /usr/bin/harness, the agent harness the CLI reads beside itself.
+ connect, robot-side remote access and Robot Context Protocol), plus
+ librmw_cerulion.so (the ROS 2 Jazzy rmw that cerulion ros2 run and
+ ros2 launch load), libcerulion_heaphook.so (the heap hook those verbs
+ preload into ROS 2 nodes) and /usr/bin/harness (the agent harness the CLI
+ reads beside itself).
  ROS 2 Jazzy itself (ros-jazzy-ros-base on Ubuntu 24.04) is installed
  separately.
 EOF

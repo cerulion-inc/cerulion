@@ -1,7 +1,7 @@
 # Robot Context Protocol (`cerulion-rcpd`)
 
-Experimental: `cerulion-rcpd` is not in any release; build it from source. The simulated robot of
-[Try it in simulation](#try-it-in-simulation) needs no source build when `cerulion` comes from a release package,
+Experimental: `cerulion-rcpd` ships in the GitHub Release archives, the Debian/APT package and the Homebrew formula beside `cerulion`, so it needs no source build when installed from a release package (earlier releases predate it). The simulated robot of
+[Try it in simulation](#try-it-in-simulation) also needs no source build when `cerulion` comes from a release package,
 which installs the harness beside it; the release's `cerulion` runs it from there.
 
 `cerulion-rcpd` is an MCP server that lets an agent read the live state of a
