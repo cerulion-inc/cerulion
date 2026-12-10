@@ -1169,6 +1169,8 @@ fn revoke_operator_device_in(trust: &SharedTrust) {
         version: FORMAT_VERSION,
         robot: ROBOT_ID,
         epoch: 2,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![PublicKey(desk_key(OPERATOR.0))],
         issued_at_ns: ISSUED,

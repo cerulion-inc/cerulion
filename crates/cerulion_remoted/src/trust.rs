@@ -609,7 +609,7 @@ mod tests {
     fn wide() -> Validity {
         Validity {
             not_before_ns: 0,
-            not_after_ns: 100_000_000_000_000,
+            not_after_ns: u64::MAX,
         }
     }
 
@@ -1150,6 +1150,8 @@ mod tests {
             version: FORMAT_VERSION,
             robot: ROBOT,
             epoch: 2,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: vec![PublicKey(k_b)],
             issued_at_ns: ISSUED,
@@ -1251,6 +1253,8 @@ mod tests {
             version: FORMAT_VERSION,
             robot: ROBOT,
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: devices,
             issued_at_ns: ISSUED,

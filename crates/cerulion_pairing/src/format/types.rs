@@ -14,10 +14,19 @@ use crate::crypto;
 const INTERMEDIATE_DOMAIN: &[u8] = b"cerulion-pairing:intermediate-cert:v1";
 const DEVICE_DOMAIN: &[u8] = b"cerulion-pairing:device-cert:v1";
 const GRANT_DOMAIN: &[u8] = b"cerulion-pairing:grant:v1";
-// A6 bumped this from `:v1` → `:v2` when `AccessListEpoch` gained
-// `revoked_devices` (folded into the signed payload). Nothing has shipped a v1
-// epoch, so this is a clean format change, not a migration.
-const EPOCH_DOMAIN: &[u8] = b"cerulion-pairing:access-epoch:v2";
+const EPOCH_DOMAIN_V2: &[u8] = b"cerulion-pairing:access-epoch:v2";
+const EPOCH_DOMAIN: &[u8] = b"cerulion-pairing:access-epoch:v3";
+
+/// Format version for access-list epochs signed under `access-epoch:v2`
+/// (without `min_robot_epoch` or `pruned_before_ns`).
+pub const EPOCH_FORMAT_VERSION_V2: u16 = 1;
+
+/// Format version for access-list epochs signed under `access-epoch:v3`
+/// (with `min_robot_epoch` and `pruned_before_ns`).
+pub const EPOCH_FORMAT_VERSION_V3: u16 = 2;
+
+/// Default validity lifetime for cloud-issued share grants (24 hours in nanoseconds).
+pub const DEFAULT_SHARE_GRANT_TTL_NS: u64 = 24 * 3600 * 1_000_000_000;
 // A5: the owner-signed access grant is a DISTINCT artifact from the
 // cloud-issued `GRANT_DOMAIN` grant — it is signed by the ROBOT OWNER's device key
 // (not the intermediate) and verified OFFLINE against the robot's own owner chain.
@@ -519,28 +528,185 @@ impl AccessGrant {
 
 /// A monotonic, signed revocation epoch. Every trusted client pushes the latest
 /// epoch on connect; the robot applies it if the epoch number is newer.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AccessListEpoch {
-    /// Format version.
+    /// Format version ([`EPOCH_FORMAT_VERSION_V2`] = 1, [`EPOCH_FORMAT_VERSION_V3`] = 2).
     pub version: u16,
     /// The robot this epoch is for.
     pub robot: RobotId,
     /// The monotonic epoch number.
     pub epoch: u64,
+    /// Monotonic prune floor counter (incremented by 1 on each prune event).
+    /// Always 0 for [`EPOCH_FORMAT_VERSION_V2`] epochs.
+    pub min_robot_epoch: u32,
+    /// Watermark (Unix ns) at or before which revoked credentials may have been pruned.
+    /// Always 0 for [`EPOCH_FORMAT_VERSION_V2`] epochs.
+    pub pruned_before_ns: u64,
     /// Accounts revoked as of this epoch.
     pub revoked_accounts: Vec<AccountId>,
     /// Device (transport) keys revoked as of this epoch. A revoked
     /// device is denied at the accept gate INDEPENDENTLY of its account row, so an
-    /// owner can cut ONE compromised desk without revoking the whole account — the
+    /// owner can cut ONE compromised desk without revoking the whole account. The
     /// account's OTHER devices keep their access. Like `revoked_accounts` this set is
     /// authoritative and monotonic: `apply_epoch` REPLACES it wholesale, so a newer
     /// epoch dropping a device is the only re-admit (a revoked device cannot
-    /// resurrect itself by re-presenting an old signed grant — the tombstone).
+    /// resurrect itself by re-presenting an old signed grant).
     pub revoked_devices: Vec<PublicKey>,
     /// Issuance time (feeds anti-rollback high-water).
     pub issued_at_ns: u64,
     /// The key that signs this epoch (the intermediate).
     pub issuer_key: PublicKey,
+}
+
+impl Serialize for AccessListEpoch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        match self.version {
+            EPOCH_FORMAT_VERSION_V2 => {
+                if self.min_robot_epoch != 0 || self.pruned_before_ns != 0 {
+                    return Err(serde::ser::Error::custom(
+                        "access-list epoch version 1 cannot carry non-zero min_robot_epoch or pruned_before_ns",
+                    ));
+                }
+                let mut st = serializer.serialize_struct("AccessListEpoch", 7)?;
+                st.serialize_field("version", &self.version)?;
+                st.serialize_field("robot", &self.robot)?;
+                st.serialize_field("epoch", &self.epoch)?;
+                st.serialize_field("revoked_accounts", &self.revoked_accounts)?;
+                st.serialize_field("revoked_devices", &self.revoked_devices)?;
+                st.serialize_field("issued_at_ns", &self.issued_at_ns)?;
+                st.serialize_field("issuer_key", &self.issuer_key)?;
+                st.end()
+            }
+            EPOCH_FORMAT_VERSION_V3 => {
+                let mut st = serializer.serialize_struct("AccessListEpoch", 9)?;
+                st.serialize_field("version", &self.version)?;
+                st.serialize_field("robot", &self.robot)?;
+                st.serialize_field("epoch", &self.epoch)?;
+                st.serialize_field("min_robot_epoch", &self.min_robot_epoch)?;
+                st.serialize_field("pruned_before_ns", &self.pruned_before_ns)?;
+                st.serialize_field("revoked_accounts", &self.revoked_accounts)?;
+                st.serialize_field("revoked_devices", &self.revoked_devices)?;
+                st.serialize_field("issued_at_ns", &self.issued_at_ns)?;
+                st.serialize_field("issuer_key", &self.issuer_key)?;
+                st.end()
+            }
+            v => Err(serde::ser::Error::custom(format!(
+                "unsupported access-list epoch version {v}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AccessListEpoch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &[
+            "version",
+            "robot",
+            "epoch",
+            "min_robot_epoch",
+            "pruned_before_ns",
+            "revoked_accounts",
+            "revoked_devices",
+            "issued_at_ns",
+            "issuer_key",
+        ];
+
+        struct EpochVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EpochVisitor {
+            type Value = AccessListEpoch;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a version 1 (v2) or version 2 (v3) AccessListEpoch")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<AccessListEpoch, A::Error> {
+                use serde::de::Error;
+                let version: u16 = seq
+                    .next_element()?
+                    .ok_or_else(|| Error::invalid_length(0, &self))?;
+                match version {
+                    EPOCH_FORMAT_VERSION_V2 => {
+                        let robot = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(1, &self))?;
+                        let epoch = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(2, &self))?;
+                        let revoked_accounts = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(3, &self))?;
+                        let revoked_devices = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(4, &self))?;
+                        let issued_at_ns = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(5, &self))?;
+                        let issuer_key = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(6, &self))?;
+                        Ok(AccessListEpoch {
+                            version,
+                            robot,
+                            epoch,
+                            min_robot_epoch: 0,
+                            pruned_before_ns: 0,
+                            revoked_accounts,
+                            revoked_devices,
+                            issued_at_ns,
+                            issuer_key,
+                        })
+                    }
+                    EPOCH_FORMAT_VERSION_V3 => {
+                        let robot = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(1, &self))?;
+                        let epoch = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(2, &self))?;
+                        let min_robot_epoch = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(3, &self))?;
+                        let pruned_before_ns = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(4, &self))?;
+                        let revoked_accounts = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(5, &self))?;
+                        let revoked_devices = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(6, &self))?;
+                        let issued_at_ns = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(7, &self))?;
+                        let issuer_key = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(8, &self))?;
+                        Ok(AccessListEpoch {
+                            version,
+                            robot,
+                            epoch,
+                            min_robot_epoch,
+                            pruned_before_ns,
+                            revoked_accounts,
+                            revoked_devices,
+                            issued_at_ns,
+                            issuer_key,
+                        })
+                    }
+                    other => Err(Error::custom(format!(
+                        "unsupported access-list epoch version {other}"
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_struct("AccessListEpoch", FIELDS, EpochVisitor)
+    }
 }
 
 /// A signed access-list epoch.
@@ -552,10 +718,42 @@ pub struct SignedEpoch {
     pub signature: Signature,
 }
 
+impl SignedEpoch {
+    /// Encode as a deterministic postcard blob.
+    pub fn to_postcard(&self) -> Result<Vec<u8>, crate::PairingError> {
+        postcard::to_stdvec(self).map_err(crate::error::ser_err)
+    }
+
+    /// Decode a postcard blob for either format version 1 (`access-epoch:v2`) or
+    /// version 2 (`access-epoch:v3`), rejecting unknown versions and trailing bytes.
+    pub fn from_postcard(bytes: &[u8]) -> Result<Self, crate::PairingError> {
+        let (signed, rest): (Self, &[u8]) =
+            postcard::take_from_bytes(bytes).map_err(crate::error::ser_err)?;
+        if !rest.is_empty() {
+            return Err(crate::PairingError::Serialization(format!(
+                "signed epoch carries {} unexpected trailing byte(s)",
+                rest.len()
+            )));
+        }
+        Ok(signed)
+    }
+}
+
 impl SignedPayload for AccessListEpoch {
     const DOMAIN: &'static [u8] = EPOCH_DOMAIN;
     fn signing_payload(&self) -> Vec<u8> {
-        let mut w = CanonicalWriter::new(Self::DOMAIN);
+        if self.version == EPOCH_FORMAT_VERSION_V2 {
+            self.signing_payload_v2()
+        } else {
+            self.signing_payload_v3()
+        }
+    }
+}
+
+impl AccessListEpoch {
+    /// Canonical signing bytes under `access-epoch:v2` (`version == 1`).
+    pub fn signing_payload_v2(&self) -> Vec<u8> {
+        let mut w = CanonicalWriter::new(EPOCH_DOMAIN_V2);
         w.u16(self.version)
             .robot(&self.robot)
             .u64(self.epoch)
@@ -563,11 +761,6 @@ impl SignedPayload for AccessListEpoch {
         for a in &self.revoked_accounts {
             w.account(a);
         }
-        // A6: the revoked-device set is folded into the SAME signed payload
-        // (its own length prefix then each key) so an owner's device revocation is
-        // as tamper-evident as an account revocation. Appended AFTER the accounts
-        // collection, BEFORE `issued_at_ns` — the `EPOCH_DOMAIN` bump to `:v2`
-        // marks this layout change (nothing has shipped a v1 epoch).
         w.count(self.revoked_devices.len());
         for d in &self.revoked_devices {
             w.key(d);
@@ -575,9 +768,28 @@ impl SignedPayload for AccessListEpoch {
         w.u64(self.issued_at_ns).key(&self.issuer_key);
         w.finish()
     }
-}
 
-impl AccessListEpoch {
+    /// Canonical signing bytes under `access-epoch:v3` (`version == 2`), folding
+    /// `min_robot_epoch` and `pruned_before_ns` into the signed payload.
+    pub fn signing_payload_v3(&self) -> Vec<u8> {
+        let mut w = CanonicalWriter::new(EPOCH_DOMAIN);
+        w.u16(self.version)
+            .robot(&self.robot)
+            .u64(self.epoch)
+            .u32(self.min_robot_epoch)
+            .u64(self.pruned_before_ns)
+            .count(self.revoked_accounts.len());
+        for a in &self.revoked_accounts {
+            w.account(a);
+        }
+        w.count(self.revoked_devices.len());
+        for d in &self.revoked_devices {
+            w.key(d);
+        }
+        w.u64(self.issued_at_ns).key(&self.issuer_key);
+        w.finish()
+    }
+
     /// Sign this epoch with the issuer key.
     pub fn sign(self, issuer: &SigningKey) -> SignedEpoch {
         let signature = crypto::ed25519_sign(issuer, &self.signing_payload());

@@ -150,6 +150,29 @@ pub enum PairingError {
     /// The presented time is behind the persisted anti-rollback high-water mark.
     #[error("clock rollback detected: now={now_ns} is behind high-water={high_water_ns}")]
     RollbackDetected { now_ns: u64, high_water_ns: u64 },
+    /// A credential was issued at or before the store's revocation prune watermark,
+    /// so its revocation entry may have been pruned from the access-list epoch.
+    #[error(
+        "{kind} was issued at or before the revocation prune watermark \
+         (issued_at={issued_at_ns}, pruned_before={pruned_before_ns}); renew credentials online"
+    )]
+    PrePruneCredential {
+        kind: CertKind,
+        issued_at_ns: u64,
+        pruned_before_ns: u64,
+    },
+    /// A pushed access-list epoch tried to regress the monotonic prune floor.
+    #[error(
+        "access-list epoch prune floor regressed (held min_robot_epoch={held_min_robot_epoch}, \
+         offered={offered_min_robot_epoch}; held pruned_before_ns={held_pruned_before_ns}, \
+         offered={offered_pruned_before_ns})"
+    )]
+    EpochFloorRegressed {
+        held_min_robot_epoch: u32,
+        offered_min_robot_epoch: u32,
+        held_pruned_before_ns: u64,
+        offered_pruned_before_ns: u64,
+    },
 
     // ---- trust store -------------------------------------------------------
     /// The trust store's HMAC tag did not verify — the file was tampered with.

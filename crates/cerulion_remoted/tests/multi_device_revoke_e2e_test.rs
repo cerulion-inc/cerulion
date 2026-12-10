@@ -103,7 +103,7 @@ fn pk(k: &SigningKey) -> PublicKey {
 fn wide() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 100_000_000_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 /// The observer scope both desks pair with (CAP_OBSERVE is the wire-plane requirement).
@@ -167,6 +167,8 @@ fn device_revoke_epoch(n: u64, devices: Vec<PublicKey>) -> SignedEpoch {
         version: FORMAT_VERSION,
         robot: ROBOT,
         epoch: n,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: devices,
         issued_at_ns: ISSUED,

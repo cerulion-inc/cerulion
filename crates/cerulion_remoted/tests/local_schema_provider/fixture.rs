@@ -239,6 +239,8 @@ pub fn revoke(device: PublicKey) -> WireRequest {
         version: FORMAT_VERSION,
         robot: ROBOT_ID,
         epoch: 1,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![device],
         issued_at_ns: T_NOW,

@@ -41,7 +41,7 @@ fn pk(k: &SigningKey) -> PublicKey {
 fn wide() -> Validity {
     Validity {
         not_before_ns: 0,
-        not_after_ns: 100_000_000_000_000,
+        not_after_ns: u64::MAX,
     }
 }
 
@@ -242,6 +242,8 @@ fn claimed_authorizer_viewer_device_revoked() -> (PairingAuthorizer, Fixtures) {
         version: FORMAT_VERSION,
         robot,
         epoch: 2,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: vec![f.viewer_device_key],
         issued_at_ns: ISSUED,

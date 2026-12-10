@@ -245,6 +245,8 @@ fn epoch(
         version: FORMAT_VERSION,
         robot: RobotId([5; 32]),
         epoch: n,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: devices,
         issued_at_ns,

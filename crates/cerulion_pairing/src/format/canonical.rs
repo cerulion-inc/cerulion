@@ -62,6 +62,12 @@ impl CanonicalWriter {
         self
     }
 
+    /// A u32, little-endian.
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
     /// A u64, little-endian.
     pub fn u64(&mut self, v: u64) -> &mut Self {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -143,6 +149,7 @@ mod tests {
         let mut w = CanonicalWriter::new(b"dom");
         w.u8(0xAB)
             .u16(0x1234)
+            .u32(0x1234_5678)
             .u64(0x0102_0304_0506_0708)
             .bytes(&[0xDE, 0xAD])
             .fixed(&[0xBE, 0xEF]);
@@ -153,6 +160,7 @@ mod tests {
         want.extend_from_slice(b"dom"); // domain
         want.push(0xAB); // u8
         want.extend_from_slice(&0x1234u16.to_le_bytes()); // u16 LE
+        want.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // u32 LE
         want.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes()); // u64 LE
         want.extend_from_slice(&2u32.to_le_bytes()); // bytes length
         want.extend_from_slice(&[0xDE, 0xAD]); // bytes

@@ -1145,6 +1145,8 @@ mod tests {
             version: cerulion_pairing::format::FORMAT_VERSION,
             robot: RobotId([0x0B; 32]),
             epoch: n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
             revoked_accounts: vec![AccountId(revoked_account)],
             revoked_devices: vec![revoked_device],
             issued_at_ns: A5_ISSUED,

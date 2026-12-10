@@ -104,6 +104,8 @@ impl OwnerRobot {
                 version: FORMAT_VERSION,
                 robot: robot_id,
                 epoch: 1,
+                min_robot_epoch: 0,
+                pruned_before_ns: 0,
                 revoked_accounts: vec![],
                 revoked_devices: vec![device],
                 issued_at_ns: T_NOW,
