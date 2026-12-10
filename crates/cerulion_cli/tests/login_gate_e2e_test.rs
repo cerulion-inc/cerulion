@@ -1218,3 +1218,85 @@ fn cerulion_token_with_bag_play_resim_verify_writes_nothing_to_empty_home() {
         "bag play --resim --verify with CERULION_TOKEN must write nothing under HOME"
     );
 }
+
+#[test]
+fn cerulion_token_suppresses_telemetry_writes_even_with_posthog_key_configured() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let account_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let account_addr = account_listener.local_addr().unwrap();
+    let account_server = std::thread::spawn(move || {
+        let (mut stream, _) = account_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"devices":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let sink_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink_listener.set_nonblocking(true).unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_hits = Arc::new(AtomicUsize::new(0));
+    let sink_hits_bg = sink_hits.clone();
+    let sink_done = Arc::new(AtomicBool::new(false));
+    let sink_done_bg = sink_done.clone();
+    let sink_thread = std::thread::spawn(move || {
+        while !sink_done_bg.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = sink_listener.accept() {
+                sink_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let empty_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+        .args(["account", "devices", "list"])
+        .current_dir(cwd.path())
+        .env_remove("CERULION_LOGIN_GATE")
+        .env_remove("CERULION_HOME")
+        .env_remove("CERULION_TELEMETRY")
+        .env_remove("DO_NOT_TRACK")
+        .env("HOME", empty_home.path())
+        .env("CI", "true")
+        .env("POSTHOG_API_KEY", "phc_test_key")
+        .env("POSTHOG_HOST", format!("http://{sink_addr}"))
+        .env("CERULION_ACCOUNT_SERVICE", format!("http://{account_addr}"))
+        .env("CERULION_TOKEN", "cer_sa_ci_telemetry_no_write")
+        .output()
+        .expect("spawn cerulion with telemetry configured");
+    account_server.join().unwrap();
+    sink_done.store(true, Ordering::Relaxed);
+    sink_thread.join().unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(
+        sink_hits.load(Ordering::SeqCst),
+        0,
+        "CERULION_TOKEN run must not emit telemetry events"
+    );
+    let entries: Vec<_> = std::fs::read_dir(empty_home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "CERULION_TOKEN run with telemetry enabled must create zero files under HOME (including telemetry.json.lock), found: {entries:?}"
+    );
+}

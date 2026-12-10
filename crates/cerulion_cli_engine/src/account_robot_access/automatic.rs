@@ -117,9 +117,11 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         Ok(pins) => (pins, None),
         Err(error) => (Vec::new(), Some(super::display_text(&error.to_string()))),
     };
-    let signed_in = auth::load()
-        .state()
-        .is_some_and(|state| state.logged_in_ever);
+    let has_env_token = auth::env_token().is_some();
+    let signed_in = !has_env_token
+        && auth::load()
+            .state()
+            .is_some_and(|state| state.logged_in_ever);
     let mut result = RemoteCatalogs {
         _paired: pins.clone(),
         ..Default::default()
@@ -127,10 +129,20 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     if let Some(error) = pairing_error {
         result.diagnostics.push(error);
     }
-    if !signed_in && pins.is_empty() {
+    if !signed_in && !has_env_token && pins.is_empty() {
         return Ok(result);
     }
-    let directory = if signed_in {
+    let directory = if has_env_token {
+        match account_robots::fetch_within(account_robots::LISTING_FETCH_BUDGET) {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                result
+                    .diagnostics
+                    .push(super::display_text(&error.to_string()));
+                None
+            }
+        }
+    } else if signed_in {
         // Finish single-use token rotation on this thread before the read-only
         // directory worker starts. A failed refresh falls back to the saved directory.
         let fetched =
@@ -176,19 +188,21 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         None
     };
     if let Some(directory) = &directory {
-        let epoch_rows: Vec<_> = directory
-            .robots
-            .iter()
-            .cloned()
-            .map(|robot| super::AccountRobotStatus {
-                robot,
-                presence: RobotPresence::Unknown {
-                    reason: "metadata not checked".into(),
-                },
-            })
-            .collect();
-        if let Some(diagnostic) = super::sync_epochs(directory, &epoch_rows) {
-            result.diagnostics.push(diagnostic);
+        if !directory.is_env_token() {
+            let epoch_rows: Vec<_> = directory
+                .robots
+                .iter()
+                .cloned()
+                .map(|robot| super::AccountRobotStatus {
+                    robot,
+                    presence: RobotPresence::Unknown {
+                        reason: "metadata not checked".into(),
+                    },
+                })
+                .collect();
+            if let Some(diagnostic) = super::sync_epochs(directory, &epoch_rows) {
+                result.diagnostics.push(diagnostic);
+            }
         }
         for robot in &directory.robots {
             result.robots.push(RobotCatalog {
@@ -229,6 +243,16 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     if directory.is_none() && pins.is_empty() {
         return Ok(result);
     }
+    if directory.as_ref().is_some_and(|d| d.is_env_token()) && pins.is_empty() {
+        if let Some(directory) = &directory {
+            directory.validate_current_login()?;
+        }
+        result
+            .robots
+            .sort_by(|a, b| (&a.name, &a.route).cmp(&(&b.name, &b.route)));
+        result._account = directory;
+        return Ok(result);
+    }
     let attempt = (|| {
         if let Some(directory) = &directory {
             directory.validate_current_login()?;
@@ -237,7 +261,9 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
         // Installations and every robot share one deadline after bounded daemon startup.
         let deadline = Instant::now() + Duration::from_secs(4);
         if let Some(directory) = &directory {
-            super::install_directory_until(directory, &mut client, deadline)?;
+            if !directory.is_env_token() {
+                super::install_directory_until(directory, &mut client, deadline)?;
+            }
         }
         client
             .account_access_until(
@@ -267,7 +293,21 @@ pub fn discover() -> CliResult<RemoteCatalogs> {
     })();
     match attempt {
         Ok((client, robots)) => {
-            result.robots = robots;
+            if directory.as_ref().is_some_and(|d| d.is_env_token()) {
+                result
+                    .robots
+                    .retain(|r| r.trust == RobotTrustSource::Account);
+                for robot in robots {
+                    if !result.robots.iter().any(|existing| {
+                        existing.endpoint_key.is_some()
+                            && existing.endpoint_key == robot.endpoint_key
+                    }) {
+                        result.robots.push(robot);
+                    }
+                }
+            } else {
+                result.robots = robots;
+            }
             result._hold = Some(client);
         }
         Err(error) => result

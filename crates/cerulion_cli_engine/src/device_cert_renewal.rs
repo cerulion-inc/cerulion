@@ -158,7 +158,7 @@ pub fn is_due_now() -> bool {
 /// Renew the cached device certificate when it is due, over `session_token`.
 /// Logs the result; never fails, never blocks on a peer.
 pub fn renew_if_due(session_token: &str) {
-    if auth::env_token().is_some() {
+    if auth::env_token().as_deref() == Some(session_token) {
         return;
     }
     match renew_device_cert_if_due(session_token, &auth::now_unix_ns) {
