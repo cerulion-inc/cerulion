@@ -1199,11 +1199,14 @@ mod tests {
 
     fn process(args: &[&str]) -> ProcessHeader {
         ProcessHeader {
-            format: 1,
+            format: crate::replay::log::RECORD_VERSION,
             cmdline: args.iter().map(ToString::to_string).collect(),
             ros_distro: "humble".into(),
             built_for: "humble".into(),
             library_digest: "original".into(),
+            executable_digest: "01".into(),
+            era: "humble".into(),
+            codec: "packed-le-v1".into(),
             pid: 1,
         }
     }

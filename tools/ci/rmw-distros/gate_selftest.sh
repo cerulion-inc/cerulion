@@ -40,15 +40,23 @@ printf "  process didn't exit successfully: (signal: 11, SIGSEGV: invalid memory
 #    table passes, one leaked entry point fails, and a table without the control symbol fails even
 #    though it contains none of the named symbols either.
 absent="rmw_feature_supported rmw_qos_profile_check_compatible rmw_subscription_set_content_filter"
-symbol_audit "$here/fixtures/nm-defined-clean.txt" "$absent" > /dev/null || { echo "SELFTEST FAIL: the clean symbol table does not pass the audit"; fail=1; }
-symbol_audit "$here/fixtures/nm-defined-leaked-symbol.txt" "$absent" > /dev/null && { echo "SELFTEST FAIL: a header-absent symbol passed the audit"; fail=1; }
-symbol_audit "$here/fixtures/nm-defined-no-control.txt" "$absent" > /dev/null && { echo "SELFTEST FAIL: a table without $NM_CONTROL_SYMBOL passed the audit"; fail=1; }
+for table in clean leaked-symbol no-control; do
+    cat "$here/fixtures/nm-defined-$table.txt" > "$plain.$table"
+    printf '%s\n' '0001 T cerulion_rmw_register_state_hooks' '0002 T cerulion_rmw_unregister_state_hooks' >> "$plain.$table"
+done
+for hook in cerulion_rmw_register_state_hooks cerulion_rmw_unregister_state_hooks; do
+    grep -v " $hook$" "$plain.clean" > "$plain.n"
+    symbol_audit "$plain.n" "" > /dev/null && { echo "SELFTEST FAIL: missing $hook passed"; fail=1; }
+done
+symbol_audit "$plain.clean" "$absent" > /dev/null || { echo "SELFTEST FAIL: the clean symbol table does not pass the audit"; fail=1; }
+symbol_audit "$plain.leaked-symbol" "$absent" > /dev/null && { echo "SELFTEST FAIL: a header-absent symbol passed the audit"; fail=1; }
+symbol_audit "$plain.no-control" "$absent" > /dev/null && { echo "SELFTEST FAIL: a table without $NM_CONTROL_SYMBOL passed the audit"; fail=1; }
 # An EMPTY table is the same class and is exactly what a silently-failing `nm` leaves behind.
 : > "$plain.n"; symbol_audit "$plain.n" "$absent" > /dev/null && { echo "SELFTEST FAIL: an empty symbol table passed the audit"; fail=1; }
 # A row with an EMPTY absent list (jazzy, lyrical, humble) still checks the control, so the audit
 # is never a no-op on those rows.
-symbol_audit "$here/fixtures/nm-defined-clean.txt" "" > /dev/null || { echo "SELFTEST FAIL: an empty absent list must still pass on a table with the control"; fail=1; }
-symbol_audit "$here/fixtures/nm-defined-no-control.txt" "" > /dev/null && { echo "SELFTEST FAIL: an empty absent list must still FAIL without the control"; fail=1; }
+symbol_audit "$plain.clean" "" > /dev/null || { echo "SELFTEST FAIL: an empty absent list must still pass on a table with the control"; fail=1; }
+symbol_audit "$plain.no-control" "" > /dev/null && { echo "SELFTEST FAIL: an empty absent list must still FAIL without the control"; fail=1; }
 # 8. The name reader: a "@@VERSION" suffix is stripped, and the address and type columns are never
 #    mistaken for names.
 names="$(defined_symbols "$here/fixtures/nm-defined-clean.txt")"
@@ -166,6 +174,6 @@ case "$(measured_hashes_judge "$m.dup" 2 selftest)" in *"GATE FAIL"*"over 1 dist
 case "$(measured_hashes_judge "$m.none" 2 selftest)" in *"GATE FAIL"*"got no frame"*"PoseStamped"*) : ;; *) echo "SELFTEST FAIL: a type that got no frame was not named"; fail=1 ;; esac
 : > "$m.empty"
 case "$(measured_hashes_judge "$m.empty" 2 selftest)" in *"GATE FAIL"*"0 MEASURED line(s)"*) : ;; *) echo "SELFTEST FAIL: a log with no MEASURED line passed"; fail=1 ;; esac
-rm -f "$plain" "$plain.c" "$plain.s" "$plain.n" "$t" "$l" "$t.py" "$l.py" "$l.stray" "$t.none" "$t.bad" "$l.bad" "$l.none" "$t.many" "$l.late" "$l.dup" "$m" "$m.dup" "$m.none" "$m.empty"
+rm -f "$plain" "$plain.clean" "$plain.no-control" "$plain.leaked-symbol" "$plain.c" "$plain.s" "$plain.n" "$t" "$l" "$t.py" "$l.py" "$l.stray" "$t.none" "$t.bad" "$l.bad" "$l.none" "$t.many" "$l.late" "$l.dup" "$m" "$m.dup" "$m.none" "$m.empty"
 [ "$fail" -eq 0 ] && echo "SELFTEST PASS: harvester proven over the coloured fixture (3 binaries + doc tests, 5 qualified failures incl. one doc test), the symbol audit over three nm fixtures, the refuse-row pin guard, and the rclpy red paths (missing .so, absent import probe, timeout rc) each named, the serial-suite skip decision pinned on both arches, and the rclcpp pair judge's pass and every red path (bad floor, abort, traceback, rmw or core error, malformed frame, early end, crash at the deadline, duplicate, floor, loss, stray number) named, node_status pinned, the pair rows pinned, and the schema hash capture row, its MEASURED reader and its judge (missing type, duplicate type, no frame, empty log) named"
 exit "$fail"

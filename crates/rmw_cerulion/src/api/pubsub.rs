@@ -1121,6 +1121,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
                 data_ref.bridge.schema_hash(),
             );
         }
+        crate::replay::on_entity_meta((*ptr).data as usize, 0, 0, data_ref.bridge.schema_hash(), 0);
         ptr
     })
 }
@@ -3031,6 +3032,19 @@ pub unsafe extern "C" fn rmw_create_subscription(
             };
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
+            drop(graph);
+            let recorded_depth = if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+                history_request
+            } else {
+                provisioned_depth
+            };
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                durability,
+                recorded_depth,
+                data_ref.bridge.schema_hash(),
+                0,
+            );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
         list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);

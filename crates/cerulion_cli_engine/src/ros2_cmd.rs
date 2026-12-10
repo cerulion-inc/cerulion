@@ -176,13 +176,32 @@ pub const VERDICT_SUFFIX: &str = ".verdict.json";
 /// [`EXIT_USAGE`]).
 const DELIVERY_FLAG_USAGE_PREFIX: &str = "delivery-log flag";
 
+#[path = "ros2_resume.rs"]
+mod resume;
+
 /// What the leading delivery flags ask for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryRequest {
     /// Record into this directory.
     Record(PathBuf),
+    /// Record into this directory with an explicit state-hook anchor interval.
+    RecordAnchors {
+        /// Output directory for per-process delivery logs.
+        dir: PathBuf,
+        /// Positive anchor capture interval in seconds.
+        every: OsString,
+    },
     /// Replay this log.
     Replay(PathBuf),
+    /// Replay this log from a mid-run target (`<ROS_SEC>` or `anchor:<N>`).
+    Resume {
+        /// Recorded delivery log path.
+        log: PathBuf,
+        /// Target ROS time in seconds or `anchor:<N>`.
+        at: OsString,
+        /// Optional pre-roll warmup duration in seconds.
+        preroll: Option<OsString>,
+    },
     /// Replay this log in edit mode with optional companion input and output capture.
     Edit {
         /// Recorded delivery log path.
@@ -195,8 +214,9 @@ pub enum DeliveryRequest {
 }
 
 /// Split leading delivery flags (`--record-deliveries`, `--replay-deliveries`,
-/// `--edit`, `--verify`, `--input-bag`, `--record-out`) off `args`, returning
-/// the remaining tokens verbatim.
+/// `--edit`, `--verify`, `--input-bag`, `--record-out`, `--anchor-every`,
+/// `--resume-at`, `--preroll`) off `args`, returning the remaining tokens
+/// verbatim. A resume option after the first other token is a usage error.
 pub fn split_delivery_flags(
     verb: Ros2NativeVerb,
     args: &[OsString],
@@ -205,6 +225,7 @@ pub fn split_delivery_flags(
     let mut mode = None;
     let mut input_bag = None;
     let mut record_out = None;
+    let mut options = resume::Options::default();
     let mut i = 0;
     while let Some((flag, inline)) = args.get(i).and_then(|arg| delivery_flag_token(arg)) {
         i += 1;
@@ -219,18 +240,24 @@ pub fn split_delivery_flags(
             }
             continue;
         }
-        let path = match inline {
+        let raw_value = match inline {
             Some(v) => v,
-            None => {
-                let value = args.get(i).cloned().unwrap_or_default();
-                i += 1;
-                value
-            }
+            None => match args.get(i) {
+                Some(v) => {
+                    i += 1;
+                    v.clone()
+                }
+                None => OsString::new(),
+            },
         };
-        if path.is_empty() || path.as_encoded_bytes().starts_with(b"-") {
+        if matches!(flag, resume::ANCHOR | resume::AT | resume::PREROLL) {
+            options.set(verb, flag, raw_value)?;
+            continue;
+        }
+        if raw_value.is_empty() || raw_value.as_encoded_bytes().starts_with(b"-") {
             return Err(delivery_usage(format!("{flag} needs a value")));
         }
-        let path = PathBuf::from(path);
+        let path = PathBuf::from(raw_value);
         match flag {
             INPUT_BAG_FLAG | RECORD_OUT_FLAG => {
                 let value = if flag == INPUT_BAG_FLAG {
@@ -282,7 +309,7 @@ pub fn split_delivery_flags(
         }
         delivery
     };
-    Ok((delivery, args[i..].to_vec()))
+    Ok((options.bind(delivery, &args[i..])?, args[i..].to_vec()))
 }
 
 fn delivery_usage(reason: impl std::fmt::Display) -> CliError {
@@ -305,6 +332,9 @@ fn delivery_flag_token(token: &OsStr) -> Option<(&'static str, Option<OsString>)
         VERIFY_FLAG,
         INPUT_BAG_FLAG,
         RECORD_OUT_FLAG,
+        resume::ANCHOR,
+        resume::AT,
+        resume::PREROLL,
     ]
     .into_iter()
     .find_map(
@@ -364,12 +394,14 @@ fn validate_replay_ambient_path(key: &str, want: Option<&Path>) -> CliResult<()>
 pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)> {
     let mode = delivery_ambient(REPLAY_MODE_CHILD_ENV);
     let (log, expected_mode, input_bag, record_out) = match req {
-        DeliveryRequest::Record(dir) => {
+        DeliveryRequest::Record(dir) | DeliveryRequest::RecordAnchors { dir, .. } => {
             for key in [
                 REPLAY_CHILD_ENV,
                 REPLAY_MODE_CHILD_ENV,
                 REPLAY_INPUT_BAG_CHILD_ENV,
                 REPLAY_RECORD_OUT_CHILD_ENV,
+                "CERULION_RMW_RESUME_AT",
+                "CERULION_RMW_RESUME_PREROLL",
             ] {
                 if delivery_ambient(key).is_some() {
                     return Err(delivery_usage(format!(
@@ -383,6 +415,7 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
             ));
         }
         DeliveryRequest::Replay(log) => (log, "verify", None, None),
+        DeliveryRequest::Resume { log, .. } => (log, "verify", None, None),
         DeliveryRequest::Edit {
             log,
             input_bag,
@@ -393,6 +426,19 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
         return Err(delivery_usage(format!(
             "{DELIVERY_LOG_CHILD_ENV} is set; recording and replay exclude each other"
         )));
+    }
+    if matches!(
+        req,
+        DeliveryRequest::Replay(_) | DeliveryRequest::Edit { .. }
+    ) {
+        for key in ["CERULION_RMW_RESUME_AT", "CERULION_RMW_RESUME_PREROLL"] {
+            if let Some(v) = delivery_ambient(key) {
+                return Err(delivery_usage(format!(
+                    "{key}={} conflicts with {expected_mode} replay; unset it or pass --resume-at",
+                    v.to_string_lossy()
+                )));
+            }
+        }
     }
     if mode.as_deref().is_some_and(|v| v != expected_mode) {
         return Err(delivery_usage(format!(
@@ -441,21 +487,23 @@ fn delivery_environment(
         return Err(replay_requires_run());
     }
     let mut env = vec![delivery_child_env(&req)?];
-    if let DeliveryRequest::Edit {
-        input_bag,
-        record_out,
-        ..
-    } = req
-    {
-        env.push((REPLAY_MODE_CHILD_ENV.into(), "edit".into()));
-        for (key, path) in [
-            (REPLAY_INPUT_BAG_CHILD_ENV, input_bag),
-            (REPLAY_RECORD_OUT_CHILD_ENV, record_out),
-        ] {
-            if let Some(path) = path {
-                env.push((key.into(), delivery_absolute(&path)?.into_os_string()));
+    match req {
+        DeliveryRequest::Edit {
+            input_bag,
+            record_out,
+            ..
+        } => {
+            env.push((REPLAY_MODE_CHILD_ENV.into(), "edit".into()));
+            for (key, path) in [
+                (REPLAY_INPUT_BAG_CHILD_ENV, input_bag),
+                (REPLAY_RECORD_OUT_CHILD_ENV, record_out),
+            ] {
+                if let Some(path) = path {
+                    env.push((key.into(), delivery_absolute(&path)?.into_os_string()));
+                }
             }
         }
+        other => resume::stage(other, &mut env),
     }
     Ok(env)
 }

@@ -866,11 +866,15 @@ pub enum Ros2Action {
     /// malloc/free).
     ///
     /// `--record-deliveries <DIR>` records what the process consumed, in the
-    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`.
+    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`. With recording,
+    /// `--anchor-every <SEC>` sets the state hook capture interval.
     /// `--replay-deliveries <LOG>` verifies that one process and writes
-    /// `<LOG>.verdict.json`. Use `--verify` to select that default explicitly.
-    /// `--edit` lets you change parameters and topology, then writes
-    /// `<LOG>.edit.json`. With `--edit`, `--input-bag <BAG>` can feed added
+    /// `<LOG>.verdict.json` (identical, or the first node, topic and window
+    /// whose outputs diverged). Use `--verify` to select that default
+    /// explicitly, or `--resume-at <ROS_SEC|anchor:N>` (with optional
+    /// `--preroll <SEC>`, default 15 seconds) to compare a suffix after a code
+    /// edit. `--edit` lets you change parameters and topology, then writes
+    /// `<LOG>.edit.json`; with `--edit`, `--input-bag <BAG>` can feed added
     /// subscriptions and `--record-out <OUT.mcap>` saves outputs to a new bag.
     /// Put these flags before the package and executable. Recording and
     /// replay exclude each other. See docs/ros2_replay.md.

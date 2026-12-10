@@ -326,11 +326,14 @@ mod tests {
 
     fn dummy_header() -> ProcessHeader {
         ProcessHeader {
-            format: 1,
+            format: crate::replay::log::RECORD_VERSION,
             cmdline: vec!["/bin/node".into()],
             ros_distro: "humble".into(),
             built_for: "humble".into(),
             library_digest: "digest".into(),
+            executable_digest: "01".into(),
+            era: "humble".into(),
+            codec: "packed-le-v1".into(),
             pid: 1,
         }
     }

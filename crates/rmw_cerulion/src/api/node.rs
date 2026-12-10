@@ -55,6 +55,7 @@ pub unsafe extern "C" fn rmw_create_node(
         });
         let node_ptr = Box::into_raw(node);
         let data_ref = &*((*node_ptr).data as *const NodeData);
+        crate::replay::on_node_registered(&data_ref.name, &data_ref.namespace);
         tracing::info!(node = %data_ref.name, namespace = %data_ref.namespace, "node created");
 
         // Registration is the LAST step: register the
@@ -110,6 +111,7 @@ pub unsafe extern "C" fn rmw_destroy_node(node: *mut ffi::rmw_node_t) -> rmw_ret
                 }
                 runtime::notify_graph_change();
             }
+            crate::replay::on_node_destroyed(&data.name, &data.namespace);
             tracing::info!(node = %data.name, "node destroyed");
             data.graph_guard
         };

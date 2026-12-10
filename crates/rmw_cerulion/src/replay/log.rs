@@ -7,7 +7,7 @@
 //!
 //! | channel | records |
 //! |---|---|
-//! | [`CH_PROCESS`] | the process header (first message), node and entity declarations, a `not_replayable` mark, the trailer (last message) |
+//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata and anchor records, a `not_replayable` mark, the trailer (last message) |
 //! | [`CH_WAITS`] | every `rmw_wait` return |
 //! | [`CH_DELIVERIES`] | every take (message, request, response) and every graph-query answer |
 //! | [`CH_OUTPUTS`] | every output (publish, request, response) as a 64-bit FNV-1a hash of its payload |
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use cerulion_bag::{BagCompleteness, BagReader, BagWriter, BagWriterConfig, FileSink, TopicSchema};
 use serde::{Deserialize, Serialize};
 
-/// Channel of the process header, node and entity declarations and the trailer.
+/// Channel of the process header, node/entity/metadata/anchor records, refusal mark and trailer.
 pub(crate) const CH_PROCESS: &str = "rdl/process";
 /// Channel of the `rmw_wait` returns.
 pub(crate) const CH_WAITS: &str = "rdl/waits";
@@ -44,8 +44,7 @@ pub(crate) const SCHEMA_NAME: &str = "cerulion_rmw/DeliveryLogRecord";
 pub(crate) const PROCESS_ATTACHMENT: &str = "rdl/process.json";
 /// The delivery log's file suffix.
 pub(crate) const LOG_SUFFIX: &str = ".rdl.mcap";
-/// The binary record encoding's version byte. A reader refuses any other.
-pub(crate) const RECORD_VERSION: u8 = 1;
+pub(crate) const RECORD_VERSION: u8 = 2;
 /// The MCAP library string stamped in the header (fixed, never build info).
 const LIBRARY: &str = "rmw_cerulion delivery log";
 /// Chunk size of the log. A SIGKILL loses at most the open chunk.
@@ -167,6 +166,12 @@ pub(crate) struct ProcessHeader {
     pub built_for: String,
     /// FNV-1a 64 of the loaded rmw_cerulion library file, hex.
     pub library_digest: String,
+    #[serde(default)]
+    pub executable_digest: String,
+    #[serde(default)]
+    pub era: String,
+    #[serde(default)]
+    pub codec: String,
     /// The recording process id (informational; never compared).
     pub pid: u32,
 }
@@ -258,6 +263,31 @@ pub(crate) struct EntityRec {
     pub node: String,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimerPhase {
+    pub period_ns: i64,
+    pub until_next_ns: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeState {
+    pub node: String,
+    pub blob: Vec<u8>,
+    pub timers: Vec<TimerPhase>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnchorRec {
+    pub k: u64,
+    pub thread: u32,
+    pub waiters: Vec<u32>,
+    pub live_nodes: Vec<String>,
+    pub ros_clock_ns: Option<i64>,
+    pub in_flight_requests: u32,
+    pub states: Vec<NodeState>,
+}
+
 /// Every record the log carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -268,6 +298,16 @@ pub(crate) enum Record {
         namespace: String,
     },
     Entity(EntityRec),
+    EntityMeta {
+        k: u64,
+        id: EntityId,
+        thread: u32,
+        durability: u32,
+        depth: u64,
+        schema_hash: u64,
+        aux_schema_hash: u64,
+    },
+    Anchor(AnchorRec),
     NotReplayable {
         k: u64,
         reason: String,
@@ -284,6 +324,8 @@ const TAG_NODE: u8 = 2;
 const TAG_ENTITY: u8 = 3;
 const TAG_NOT_REPLAYABLE: u8 = 4;
 const TAG_TRAILER: u8 = 5;
+const TAG_ENTITY_META: u8 = 6;
+const TAG_ANCHOR: u8 = 7;
 const TAG_WAIT: u8 = 10;
 const TAG_TAKE: u8 = 11;
 const TAG_OUTPUT: u8 = 12;
@@ -296,6 +338,8 @@ impl Record {
             Record::Header(_)
             | Record::Node { .. }
             | Record::Entity(_)
+            | Record::EntityMeta { .. }
+            | Record::Anchor(_)
             | Record::NotReplayable { .. }
             | Record::Trailer(_) => 0,
             Record::Wait(_) => 1,
@@ -309,7 +353,10 @@ impl Record {
     pub(crate) fn k(&self) -> u64 {
         match self {
             Record::Header(_) | Record::Trailer(_) => 0,
-            Record::Node { k, .. } | Record::NotReplayable { k, .. } => *k,
+            Record::Node { k, .. }
+            | Record::EntityMeta { k, .. }
+            | Record::NotReplayable { k, .. } => *k,
+            Record::Anchor(a) => a.k,
             Record::Entity(e) => e.k,
             Record::Wait(w) => w.k,
             Record::Take(t) => t.k,
@@ -322,7 +369,10 @@ impl Record {
     pub(crate) fn set_k(&mut self, key: u64) {
         match self {
             Record::Header(_) | Record::Trailer(_) => {}
-            Record::Node { k, .. } | Record::NotReplayable { k, .. } => *k = key,
+            Record::Node { k, .. }
+            | Record::EntityMeta { k, .. }
+            | Record::NotReplayable { k, .. } => *k = key,
+            Record::Anchor(a) => a.k = key,
             Record::Entity(e) => e.k = key,
             Record::Wait(w) => w.k = key,
             Record::Take(t) => t.k = key,
@@ -354,6 +404,49 @@ impl Record {
                 w.str(&e.name);
                 w.str(&e.topic);
                 w.str(&e.node);
+            }
+            Record::EntityMeta {
+                k,
+                id,
+                thread,
+                durability,
+                depth,
+                schema_hash,
+                aux_schema_hash,
+            } => {
+                w.u8(TAG_ENTITY_META);
+                w.u64(*k);
+                w.u32(*id);
+                w.u32(*thread);
+                w.u32(*durability);
+                w.u64(*depth);
+                w.u64(*schema_hash);
+                w.u64(*aux_schema_hash);
+            }
+            Record::Anchor(a) => {
+                w.u8(TAG_ANCHOR);
+                w.u64(a.k);
+                w.u32(a.thread);
+                w.ids(&a.waiters);
+                w.u32(a.live_nodes.len() as u32);
+                for node in &a.live_nodes {
+                    w.str(node);
+                }
+                w.u8(a.ros_clock_ns.is_some() as u8);
+                if let Some(ns) = a.ros_clock_ns {
+                    w.i64(ns);
+                }
+                w.u32(a.in_flight_requests);
+                w.u32(a.states.len() as u32);
+                for state in &a.states {
+                    w.str(&state.node);
+                    w.bytes(&state.blob);
+                    w.u32(state.timers.len() as u32);
+                    for timer in &state.timers {
+                        w.i64(timer.period_ns);
+                        w.i64(timer.until_next_ns);
+                    }
+                }
             }
             Record::NotReplayable { k, reason } => {
                 w.u8(TAG_NOT_REPLAYABLE);
@@ -415,7 +508,7 @@ impl Record {
     pub(crate) fn decode(buf: &[u8]) -> Result<Record, String> {
         let mut r = Dec { buf, at: 0 };
         let version = r.u8()?;
-        if version != RECORD_VERSION {
+        if !(1..=RECORD_VERSION).contains(&version) {
             return Err(format!(
                 "record version {version}, this build reads {RECORD_VERSION}"
             ));
@@ -443,6 +536,48 @@ impl Record {
                     name: r.string()?,
                     topic: r.string()?,
                     node: r.string()?,
+                })
+            }
+            TAG_ENTITY_META if version >= 2 => Record::EntityMeta {
+                k: r.u64()?,
+                id: r.u32()?,
+                thread: r.u32()?,
+                durability: r.u32()?,
+                depth: r.u64()?,
+                schema_hash: r.u64()?,
+                aux_schema_hash: r.u64()?,
+            },
+            TAG_ANCHOR if version >= 2 => {
+                let k = r.u64()?;
+                let thread = r.u32()?;
+                let waiters = r.ids()?;
+                let mut live_nodes = Vec::new();
+                for _ in 0..r.count(4)? {
+                    live_nodes.push(r.string()?);
+                }
+                let ros_clock_ns = r.flag()?.then(|| r.i64()).transpose()?;
+                let in_flight_requests = r.u32()?;
+                let mut states = Vec::new();
+                for _ in 0..r.count(12)? {
+                    let node = r.string()?;
+                    let blob = r.bytes()?.to_vec();
+                    let mut timers = Vec::new();
+                    for _ in 0..r.count(16)? {
+                        timers.push(TimerPhase {
+                            period_ns: r.i64()?,
+                            until_next_ns: r.i64()?,
+                        });
+                    }
+                    states.push(NodeState { node, blob, timers });
+                }
+                Record::Anchor(AnchorRec {
+                    k,
+                    thread,
+                    waiters,
+                    live_nodes,
+                    ros_clock_ns,
+                    in_flight_requests,
+                    states,
                 })
             }
             TAG_NOT_REPLAYABLE => Record::NotReplayable {
@@ -628,12 +763,15 @@ impl<'a> Dec<'a> {
     fn string(&mut self) -> Result<String, String> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|e| format!("string field: {e}"))
     }
-    fn ids(&mut self) -> Result<Vec<EntityId>, String> {
+    fn count(&mut self, min_size: usize) -> Result<usize, String> {
         let n = self.u32()? as usize;
-        // Bound the count by what the buffer can hold BEFORE allocating.
-        if n > (self.buf.len() - self.at) / 4 {
-            return Err(format!("id list of {n} exceeds the record"));
+        if n > (self.buf.len() - self.at) / min_size {
+            return Err(format!("list of {n} exceeds the record"));
         }
+        Ok(n)
+    }
+    fn ids(&mut self) -> Result<Vec<EntityId>, String> {
+        let n = self.count(4)?;
         (0..n).map(|_| self.u32()).collect()
     }
 }
@@ -894,7 +1032,7 @@ impl LoadedLog {
                 path.display()
             )
         })?;
-        if header.format != RECORD_VERSION {
+        if !(1..=RECORD_VERSION).contains(&header.format) {
             return Err(format!(
                 "delivery log {} is format {}, this build reads {RECORD_VERSION}",
                 path.display(),
@@ -937,6 +1075,9 @@ mod tests {
             ros_distro: "humble".into(),
             built_for: "humble".into(),
             library_digest: "00ff".into(),
+            executable_digest: "01".into(),
+            era: "humble".into(),
+            codec: "packed-le-v1".into(),
             pid: 42,
         }
     }
@@ -995,6 +1136,31 @@ mod tests {
                 ret: 0,
                 answer: 2,
             }),
+            Record::EntityMeta {
+                k: 0,
+                id: 0,
+                thread: 1,
+                durability: 1,
+                depth: 17,
+                schema_hash: 0x1234_5678,
+                aux_schema_hash: 0x9abc_def0,
+            },
+            Record::Anchor(AnchorRec {
+                k: 0,
+                thread: 1,
+                waiters: vec![0, 1],
+                live_nodes: vec!["/reader".into()],
+                ros_clock_ns: Some(-2),
+                in_flight_requests: 3,
+                states: vec![NodeState {
+                    node: "/reader".into(),
+                    blob: vec![1, 2, 3],
+                    timers: vec![TimerPhase {
+                        period_ns: 11,
+                        until_next_ns: -3,
+                    }],
+                }],
+            }),
             Record::NotReplayable {
                 k: 0,
                 reason: "x".into(),
@@ -1041,6 +1207,29 @@ mod tests {
     }
 
     #[test]
+    fn reads_v1_records_and_refuses_v2_tags_in_v1() {
+        let mut node = vec![
+            1, 2, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'n', 1, 0, 0, 0, b'/',
+        ];
+        assert_eq!(
+            Record::decode(&node),
+            Ok(Record::Node {
+                k: 9,
+                name: "n".into(),
+                namespace: "/".into()
+            })
+        );
+        node[1] = TAG_ANCHOR;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        let mut anchor = vec![2, 7];
+        anchor.extend([0; 17]);
+        anchor.extend(u32::MAX.to_le_bytes());
+        assert!(Record::decode(&anchor).unwrap_err().contains("exceeds"));
+    }
+
+    #[test]
     fn fnv1a_matches_the_published_vectors() {
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
@@ -1076,6 +1265,50 @@ mod tests {
             assert_eq!(*got, want);
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_finalized_v1_mcap_reads_without_v2_process_or_entity_metadata() {
+        let path = temp_path("v1");
+        let topic = TopicSchema {
+            topic: CH_PROCESS.into(),
+            schema_name: SCHEMA_NAME.into(),
+            schema_hash: 0,
+            wire_fixed_size: 0,
+        };
+        let mut bag = BagWriter::create(&path, BagWriterConfig::default(), &[topic]).unwrap();
+        let channel = bag.channel_id(CH_PROCESS).unwrap();
+        let json_record = |tag, json: &[u8]| {
+            let mut record = vec![1, tag];
+            record.extend((json.len() as u32).to_le_bytes());
+            record.extend(json);
+            record
+        };
+        let header = json_record(1, br#"{"format":1,"cmdline":["reader"],"ros_distro":"humble","built_for":"humble","library_digest":"abc","pid":7}"#);
+        let node = [
+            1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'n', 1, 0, 0, 0, b'/',
+        ];
+        let trailer = json_record(5, br#"{"complete":true,"dropped":0,"records":2}"#);
+        for (i, record) in [header.as_slice(), &node, &trailer].into_iter().enumerate() {
+            let k = i as u64 + 1;
+            bag.write_message(channel, i as u32, k, k, &[record])
+                .unwrap();
+        }
+        bag.finalize().unwrap();
+        let log = LoadedLog::read(&path).unwrap();
+        assert_eq!(log.ending, LogEnding::Complete);
+        assert_eq!(log.header.format, 1);
+        assert_eq!(log.header.cmdline, ["reader"]);
+        assert!(log.header.executable_digest.is_empty());
+        assert_eq!(
+            log.records,
+            [Record::Node {
+                k: 2,
+                name: "n".into(),
+                namespace: "/".into()
+            }]
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

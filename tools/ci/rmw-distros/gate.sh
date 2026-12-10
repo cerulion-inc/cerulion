@@ -137,7 +137,7 @@ case "$expect" in
         nm -D --defined-only target/release/librmw_cerulion.so > "$nmlog" || { echo "GATE FAIL: nm could not read librmw_cerulion.so"; exit 1; }
         symbol_audit "$nmlog" "$absent_symbols" || { echo "GATE FAIL: $distro exports a symbol its headers do not declare"; exit 1; }
         absent_n=$(printf '%s\n' "$absent_symbols" | sed '/^$/d' | wc -l | tr -d ' ')
-        echo "SYMBOL AUDIT PASS: $NM_CONTROL_SYMBOL defined and $absent_n header-absent symbol(s) undefined"
+        echo "SYMBOL AUDIT PASS: $NM_CONTROL_SYMBOL and $NM_STATE_HOOKS defined and $absent_n header-absent symbol(s) undefined"
         # The in-process serial suite runs on every lane EXCEPT when a caller sets
         # RMW_GATE_SKIP_SERIAL_SUITE=1 AND the lane is not x86_64 (serial_suite_runs in harvest.sh,
         # self-tested in gate_selftest.sh). The emulated aarch64 leg sets it; the x86_64 lanes run the
