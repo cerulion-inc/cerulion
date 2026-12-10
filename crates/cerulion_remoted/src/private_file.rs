@@ -12,11 +12,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum retries on `AlreadyExists` when picking a sibling temp filename.
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
+fn temp_file_path(
+    parent: &Path,
+    file_name: &str,
+    nonce: u64,
+    salt: Option<u64>,
+) -> std::path::PathBuf {
+    match salt {
+        Some(random) => parent.join(format!(
+            ".{file_name}.{}.{nonce}.{random:016x}.tmp",
+            std::process::id()
+        )),
+        None => parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id())),
+    }
+}
+
 /// Atomically write `bytes` to a private file at `path` with owner-only mode
 /// (`0600` on Unix): create parent directories if needed, write a unique sibling
-/// temporary file, call `sync_all` on the file, rename it onto `path`, and call
-/// `sync_all` on the parent directory so the rename is durable across crashes.
+/// temporary file (retrying with fresh names if a stale temp file exists from a
+/// prior process with the same PID), call `sync_all` on the file, rename it onto
+/// `path`, and call `sync_all` on the parent directory so the rename is durable
+/// across crashes.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomic_inner(path, bytes, true)
+}
+
+/// Same as [`write_private_atomic`], optionally skipping the final parent
+/// directory sync (used only when restoring a latch file after a parent
+/// directory sync failure so the file is put back on disk even if directory
+/// fsync itself is failing).
+pub(crate) fn write_private_atomic_no_dir_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_atomic_inner(path, bytes, false)
+}
+
+fn write_private_atomic_inner(path: &Path, bytes: &[u8], sync_dir: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -34,8 +66,6 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("private");
-    let nonce = ATOMIC_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.{}.{nonce}.tmp", std::process::id()));
 
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -44,13 +74,54 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp)?;
+
+    let (tmp, mut file) = {
+        let mut opened = None;
+        let mut last_err = None;
+        for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
+            let nonce = ATOMIC_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let salt = if attempt == 0 {
+                None
+            } else {
+                let mut buf = [0u8; 8];
+                getrandom::fill(&mut buf)
+                    .ok()
+                    .map(|()| u64::from_le_bytes(buf))
+            };
+            let candidate = temp_file_path(parent, file_name, nonce, salt);
+            match options.open(&candidate) {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "could not allocate a unique temporary file name",
+                    )
+                }));
+            }
+        }
+    };
+
     let write_and_rename = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
-        sync_parent_dir(parent)?;
+        if sync_dir {
+            sync_parent_dir(parent)?;
+        }
         Ok(())
     })();
     if write_and_rename.is_err() {
@@ -366,5 +437,20 @@ mod tests {
         std::fs::create_dir(&subdir).unwrap();
         assert!(remove_file_durable(&subdir).is_err());
         assert!(subdir.exists());
+    }
+
+    #[test]
+    fn write_private_atomic_retries_past_stale_temp_file_on_pid_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let next_nonce = ATOMIC_TEMP_NONCE.load(Ordering::Relaxed);
+        // Simulate leftover temp files from a prior crash under a reused PID.
+        for offset in 0..4 {
+            let stale = temp_file_path(dir.path(), "estop.latch", next_nonce + offset, None);
+            std::fs::write(&stale, b"stale").unwrap();
+        }
+        write_private_atomic(&path, b"fresh-payload").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh-payload");
+        assert_eq!(mode_of(&path), 0o600);
     }
 }

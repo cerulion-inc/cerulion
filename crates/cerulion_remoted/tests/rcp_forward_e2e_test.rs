@@ -1068,6 +1068,14 @@ fn the_default_rcpd_address_matches_rcpd() {
         cerulion_remoted::rcp::ESTOP_CLEAR_TOOL,
         cerulion_rcpd::tools::ESTOP_CLEAR_TOOL
     );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_REASON_MAX_CHARS,
+        cerulion_rcpd::tools::ESTOP_REASON_MAX_CHARS
+    );
+    assert_eq!(
+        cerulion_remoted::rcp::ESTOP_GEN_HEADER,
+        cerulion_rcpd::caller::ESTOP_GEN_HEADER
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

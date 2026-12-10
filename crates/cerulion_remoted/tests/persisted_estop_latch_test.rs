@@ -807,3 +807,71 @@ async fn directory_at_latch_path_fails_closed_and_clear_fails_without_opening_la
     drop(rcp);
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_clear_reason_is_rejected_before_touching_either_latch_and_200_unicode_chars_succeeds()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let robot_key = pk(&sk(ROBOT_SEED)).0;
+    provision_robot_state(dir.path(), robot_key);
+    let side = RcpdSide::start(dir.path()).await;
+    let latch_path = dir.path().join("remoted").join("estop.latch");
+    let operator = endpoint(OPERATOR.0).await;
+    let daemon = RunningDaemon::start(dir.path(), &side).await;
+
+    ops_call(&operator, daemon.robot.clone(), "engage-estop", json!({}))
+        .await
+        .expect("engage succeeds");
+    wait_for_graph_tool(&side, "estop").await;
+    assert!(latch_path.exists());
+
+    // 201 ASCII chars and 201 multi-byte Unicode chars must both be rejected
+    // BEFORE clearing either remoted's latch or rcpd's latch.
+    for too_long in ["a".repeat(201), "é".repeat(201)] {
+        let err = ops_call(
+            &operator,
+            daemon.robot.clone(),
+            "clear-estop",
+            json!({ "reason": too_long }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, CerudError::Remote { kind, message }
+                if kind == "verb_error" && message.contains("usage:") && message.contains("200")),
+            "expected usage error for >200 char reason, got {err:?}"
+        );
+        assert!(
+            latch_path.exists(),
+            "overlong clear-estop must leave estop.latch intact"
+        );
+        assert_eq!(
+            topic_publish_error(&operator, daemon.robot.clone()).await,
+            PUBLISH_ESTOP_REFUSAL
+        );
+    }
+
+    // Exactly 200 multi-byte Unicode characters (400 bytes, 200 chars) passes
+    // validation and clears BOTH remoted and rcpd.
+    let exact_200 = format!("  {}  ", "é".repeat(200));
+    let cleared = ops_call(
+        &operator,
+        daemon.robot.clone(),
+        "clear-estop",
+        json!({ "reason": exact_200 }),
+    )
+    .await
+    .expect("200 Unicode characters after trim succeeds");
+    assert_eq!(cleared["cleared"], json!(true));
+    assert_eq!(cleared["rcpd_cleared"], json!(true));
+    assert!(!latch_path.exists());
+
+    let mut rcp = RcpSession::open(&operator, daemon.robot.clone()).await;
+    let step_ok = rcp.call_step(2).await;
+    assert!(
+        step_ok.get("error").is_none(),
+        "arm.step should succeed after 200-char clear, got {step_ok}"
+    );
+    drop(rcp);
+    daemon.stop().await;
+}

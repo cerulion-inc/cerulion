@@ -536,7 +536,7 @@ pub(crate) async fn serve_core(
     // crash between persisting estop.latch and delivering the previous estop.
     if let (Some(lease), Some(rcpd)) = (&estop_lease, &rcpd_estop) {
         if let Some(actor) = lease.latched_actor() {
-            rcpd.send_startup(&actor);
+            rcpd.send_startup(&actor, lease.engage_seq());
         }
     }
     let serving_holds = if server_name == DAEMON_SERVER_NAME {

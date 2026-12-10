@@ -731,18 +731,16 @@ impl VerbHandler for EngageEstopVerb {
             .and_then(serde_json::Value::as_str)
             .filter(|text| !text.trim().is_empty())
             .unwrap_or("ops e-stop engaged");
-        let safe = self.lease.engage_with_reason(&caller.id, reason);
-        // rcpd's own latch closes on an `estop` tool call. The delivery runs
-        // on a task of its own and `send` returns at once, after the lease
-        // has flipped and before the ENGAGED line below is written. In the
-        // daemon every `tracing` line is queued for the log writer's own
-        // thread (`crate::log_writer`), so a full stderr holds neither this
-        // verb nor an attempt of the delivery. Nothing the delivery does
-        // reaches this verb's answer.
+        // 1. Flip the in-memory latch immediately with zero disk I/O so Act
+        //    verbs and RCP calls stop at once and we obtain a monotonic
+        //    generation that orders downstream rcpd delivery against clears.
+        let (safe, engage_gen) = self.lease.engage_in_memory(&caller.id);
+        // 2. Dispatch e-stop delivery to rcpd BEFORE any disk write/fsync so a
+        //    stalled disk never delays the graph's stop frame.
         if let Some(rcpd) = &self.rcpd {
             match caller_device_key(caller) {
                 Ok(engager) => {
-                    rcpd.send(&engager);
+                    rcpd.send_for_generation(&engager, engage_gen);
                 }
                 Err(e) => tracing::warn!(
                     by = %caller.id,
@@ -752,15 +750,12 @@ impl VerbHandler for EngageEstopVerb {
             }
         }
         tracing::warn!(by = %caller.id, "cerulion_remoted: e-stop ENGAGED (safety floor)");
-        // A human declared an incident; ask the machine's
-        // recorder for the moment.
-        //
-        // AFTER the lease has already flipped, which is the ordering that makes
-        // the whole thing safe to do at all: the robot is stopped before this
-        // line runs, so anything that happens here can delay an ACK but never a
-        // stop. `ask` returns `()` and publishes on a detached thread, so it can
-        // neither fail this verb nor block it.
+        // 3. Ask Flashback on a detached thread (non-blocking, best-effort).
         self.capture.ask(&caller.id);
+        // 4. Persist `<data_dir>/estop.latch` atomically before answering so
+        //    crash durability holds once the verb returns, without ever
+        //    delaying step 1 or step 2.
+        self.lease.persist_engaged(&caller.id, reason, engage_gen);
         Ok(serde_json::json!({
             "engaged": true,
             "by": caller.id,
@@ -833,7 +828,18 @@ impl VerbHandler for ClearEstopVerb {
                 )
             })?
         };
-        let reason = parsed.reason.as_deref().unwrap_or("");
+        // Validate the trimmed reason against rcpd's Unicode character limit
+        // BEFORE clearing either latch so remoted and rcpd never split state.
+        let reason = parsed.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.chars().count() > crate::rcp::ESTOP_REASON_MAX_CHARS {
+            return Err(CerudError::Verb(
+                cerulion_msgio::text::VerbError::Usage(format!(
+                    "invalid clear-estop args: reason exceeds {} characters",
+                    crate::rcp::ESTOP_REASON_MAX_CHARS
+                ))
+                .to_classed(),
+            ));
+        }
         let outcome = self.lease.clear().map_err(|err| match err {
             ClearError::Overtaken => CerudError::Verb(
                 cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),

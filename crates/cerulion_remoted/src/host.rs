@@ -182,14 +182,18 @@ impl OpsHost {
     /// When the daemon is given a `link` outside a tokio runtime.
     pub(crate) fn with_rcpd_estop(self, link: Option<&RcpLink>, shared: &SharedTrust) -> Self {
         match (self, link) {
-            (OpsHost::Daemon { lease, .. }, Some(link)) => OpsHost::Daemon {
-                lease,
-                rcpd: Some(Arc::new(RcpdEstop::new(
-                    link,
-                    shared.clone(),
-                    tokio::runtime::Handle::current(),
-                ))),
-            },
+            (OpsHost::Daemon { lease, .. }, Some(link)) => {
+                let epoch = lease.epoch();
+                OpsHost::Daemon {
+                    lease,
+                    rcpd: Some(Arc::new(RcpdEstop::new_with_epoch(
+                        link,
+                        shared.clone(),
+                        tokio::runtime::Handle::current(),
+                        epoch,
+                    ))),
+                }
+            }
             (host, _) => host,
         }
     }
