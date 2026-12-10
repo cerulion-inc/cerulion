@@ -286,12 +286,14 @@ fn robot_bootstrap_prepare_uses_saved_login_even_when_cerulion_token_is_set() {
 
     let (base, _state, email, _rt) = spawn_accountd();
     let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(state_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let state_root = state_dir.path().join("robot-state");
+    let state_dir_path = state_dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&state_dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state_root = state_dir_path.join("robot-state");
 
     let _gate = EnvGuard::unset("CERULION_LOGIN_GATE");
-    let _home = EnvGuard::set("CERULION_HOME", home.path().to_str().unwrap());
+    let _home = EnvGuard::set("CERULION_HOME", home_path.to_str().unwrap());
     let _svc = EnvGuard::set(login_cmd::ACCOUNT_SERVICE_ENV, &base);
     let _tok_unset = EnvGuard::unset(auth::TOKEN_ENV);
     let _robot_id = EnvGuard::set("CERULION_ROBOT_IDENTITY", "bootstrap-regression-bot");
