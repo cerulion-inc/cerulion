@@ -1,9 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 -- A0 account-service schema (§A resource model).
 --
--- ACTIVE in A0: users, devices, sessions, device_codes, magic_links, oauth_flows.
--- DORMANT (created so A2/A4/A7 build on a stable schema; no A0 endpoint touches
--- them): orgs, org_members, robots, grants, service_accounts, access_list_epochs.
+-- ACTIVE: users, devices, sessions, device_codes, magic_links, oauth_flows,
+-- device_challenges, robot_pop_challenges, robot_pop_rate, robots,
+-- service_accounts, access_list_epochs.
+-- DORMANT: orgs, org_members, grants.
 --
 -- 32-byte ids/keys are BLOBs; timestamps are INTEGER Unix nanoseconds. Only
 -- token HASHES are stored (never plaintext secrets).
@@ -157,10 +158,19 @@ CREATE TABLE IF NOT EXISTS grants (
     revoked          INTEGER NOT NULL DEFAULT 0
 );
 
+-- Non-interactive machine principals for CI and automation. Only the 32-byte
+-- SHA-256 hash of each `cer_sa_...` token is stored (never the plaintext).
+-- The unique index on `token_hash` is created in `run_migrations` (db.rs) so it
+-- also applies to older databases upgraded from the four-column table.
 CREATE TABLE IF NOT EXISTS service_accounts (
     service_account_id TEXT PRIMARY KEY,
     org_id             TEXT NOT NULL,
     account_id         BLOB NOT NULL UNIQUE,
+    name               TEXT NOT NULL DEFAULT '',
+    token_hash         BLOB,
+    created_by_user_id TEXT NOT NULL DEFAULT '',
+    expires_at_ns      INTEGER,
+    revoked_at_ns      INTEGER,
     created_at_ns      INTEGER NOT NULL
 );
 
