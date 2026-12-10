@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -28,14 +28,14 @@ use cerulion_pairing::pop::{
 
 use crate::codec;
 use crate::config::SEC_NS;
-use crate::db::{RevocationTarget, RobotChallengeIssue, SessionLookup, UserRow};
+use crate::db::{RevocationTarget, RobotChallengeIssue, ServiceAccountRow, SessionLookup};
 use crate::device_code::{poll_outcome, should_record_poll, DeviceCodeSnapshot, PollOutcome};
 use crate::error::{AccountdError, Result};
-use crate::hash::hash_token;
+use crate::hash::{hash_token, hash_token_bytes};
 use crate::rng;
 use crate::session::{
-    authenticate_session, derive_rotated_pair, evaluate_refresh, reuse_window_open,
-    RefreshDecision, SessionAuth,
+    authenticate_service_account, authenticate_session, derive_rotated_pair, evaluate_refresh,
+    reuse_window_open, RefreshDecision, SessionAuth,
 };
 use crate::AppState;
 
@@ -59,6 +59,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/oauth/{provider}/start", get(oauth_start))
         .route("/v1/auth/oauth/{provider}/callback", get(oauth_callback))
         .route("/v1/me", get(me))
+        .route(
+            "/v1/service-accounts",
+            post(create_service_account).get(list_service_accounts),
+        )
+        .route(
+            "/v1/service-accounts/{service_account_id}",
+            delete(revoke_service_account),
+        )
         .route("/v1/devices", post(register_device).get(list_devices))
         .route("/v1/devices/challenge", post(device_challenge))
         .route("/v1/devices/{device_id}/revoke", post(revoke_device))
@@ -95,23 +103,81 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Authenticate a request's `Authorization: Bearer <session_token>` and resolve
-/// the owning user. The only authorization primitive on the API surface.
-fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<UserRow> {
+/// Resolved caller identity for an authenticated request: either a human user
+/// session or a non-interactive machine service account.
+struct AuthenticatedPrincipal {
+    user_id: String,
+    account_id: [u8; 32],
+    principal_kind: PrincipalKind,
+    email: Option<String>,
+    orgs: Vec<String>,
+}
+
+/// Authenticate a request's `Authorization: Bearer <token>` and resolve the
+/// owning principal (human session or machine service account).
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthenticatedPrincipal> {
     let token = bearer(headers).ok_or(AccountdError::Unauthorized("missing bearer token"))?;
-    let lookup = state
-        .db
-        .session_by_session_hash(&hash_token(&token))?
-        .ok_or(AccountdError::Unauthorized("unknown session token"))?;
-    match authenticate_session(&lookup.snapshot, state.clock.now_ns()) {
-        SessionAuth::Valid => {}
-        SessionAuth::Expired => return Err(AccountdError::Unauthorized("session expired")),
-        SessionAuth::Revoked => return Err(AccountdError::Unauthorized("session revoked")),
+    let now = state.clock.now_ns();
+    if let Some(lookup) = state.db.session_by_session_hash(&hash_token(&token))? {
+        match authenticate_session(&lookup.snapshot, now) {
+            SessionAuth::Valid => {}
+            SessionAuth::Expired => return Err(AccountdError::Unauthorized("session expired")),
+            SessionAuth::Revoked => return Err(AccountdError::Unauthorized("session revoked")),
+        }
+        let user = state
+            .db
+            .get_user(&lookup.user_id)?
+            .ok_or(AccountdError::Unauthorized("session user no longer exists"))?;
+        return Ok(AuthenticatedPrincipal {
+            user_id: user.user_id,
+            account_id: user.account_id,
+            principal_kind: principal_from_u8(user.principal_kind),
+            email: user.email,
+            orgs: Vec::new(),
+        });
     }
-    state
+    if let Some(sa) = state
         .db
-        .get_user(&lookup.user_id)?
-        .ok_or(AccountdError::Unauthorized("session user no longer exists"))
+        .service_account_by_token_hash(&hash_token_bytes(&token))?
+    {
+        match authenticate_service_account(&sa.snapshot(), now) {
+            SessionAuth::Valid => {}
+            SessionAuth::Expired => {
+                return Err(AccountdError::Unauthorized("service account token expired"));
+            }
+            SessionAuth::Revoked => {
+                return Err(AccountdError::Unauthorized("service account token revoked"));
+            }
+        }
+        let orgs = if sa.org_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![sa.org_id]
+        };
+        return Ok(AuthenticatedPrincipal {
+            user_id: sa.service_account_id,
+            account_id: sa.account_id,
+            principal_kind: PrincipalKind::Machine,
+            email: None,
+            orgs,
+        });
+    }
+    if token.starts_with(rng::SERVICE_ACCOUNT_TOKEN_PREFIX) {
+        return Err(AccountdError::Unauthorized("unknown service account token"));
+    }
+    Err(AccountdError::Unauthorized("unknown session token"))
+}
+
+/// Authenticate a caller and require a non-machine (human) principal.
+/// Service-account callers are rejected with 403 Forbidden.
+fn authenticate_human(state: &AppState, headers: &HeaderMap) -> Result<AuthenticatedPrincipal> {
+    let principal = authenticate(state, headers)?;
+    if principal.principal_kind == PrincipalKind::Machine {
+        return Err(AccountdError::Forbidden(
+            "service accounts cannot perform human-only administrative actions",
+        ));
+    }
+    Ok(principal)
 }
 
 /// A freshly-minted session + refresh token pair (returned to the client once;
@@ -848,15 +914,188 @@ struct MeResponse {
 }
 
 async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Result<Json<MeResponse>> {
-    let user = authenticate(&state, &headers)?;
+    let principal = authenticate(&state, &headers)?;
     Ok(Json(MeResponse {
-        user_id: user.user_id,
-        account_id: URL_SAFE_NO_PAD.encode(user.account_id),
-        // Org membership is dormant: nothing populates it.
-        orgs: Vec::new(),
-        principal_kind: principal_str(user.principal_kind),
-        email: user.email,
+        user_id: principal.user_id,
+        account_id: URL_SAFE_NO_PAD.encode(principal.account_id),
+        orgs: principal.orgs,
+        principal_kind: principal_str(principal.principal_kind as u8),
+        email: principal.email,
     }))
+}
+
+// ============================================================================
+// /v1/service-accounts (human-managed machine principals)
+// ============================================================================
+
+/// Maximum byte length of a service account's human-readable name.
+const MAX_SERVICE_ACCOUNT_NAME_LEN: usize = 128;
+
+#[derive(Deserialize)]
+struct CreateServiceAccountRequest {
+    name: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct CreateServiceAccountResponse {
+    service_account_id: String,
+    org_id: String,
+    account_id: String,
+    name: String,
+    principal_kind: &'static str,
+    token: String,
+    created_at_ns: u64,
+    expires_at_ns: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ListServiceAccountsParams {
+    #[serde(default)]
+    org_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ServiceAccountEntry {
+    service_account_id: String,
+    org_id: String,
+    account_id: String,
+    name: String,
+    principal_kind: &'static str,
+    created_at_ns: u64,
+    expires_at_ns: Option<u64>,
+    revoked_at_ns: Option<u64>,
+}
+
+impl From<ServiceAccountRow> for ServiceAccountEntry {
+    fn from(row: ServiceAccountRow) -> Self {
+        ServiceAccountEntry {
+            service_account_id: row.service_account_id,
+            org_id: row.org_id,
+            account_id: URL_SAFE_NO_PAD.encode(row.account_id),
+            name: row.name,
+            principal_kind: principal_str(PrincipalKind::Machine as u8),
+            created_at_ns: row.created_at_ns,
+            expires_at_ns: row.expires_at_ns,
+            revoked_at_ns: row.revoked_at_ns,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListServiceAccountsResponse {
+    service_accounts: Vec<ServiceAccountEntry>,
+}
+
+async fn create_service_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateServiceAccountRequest>,
+) -> Result<(StatusCode, Json<CreateServiceAccountResponse>)> {
+    let caller = authenticate_human(&state, &headers)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AccountdError::BadRequest(
+            "service account name must not be empty".into(),
+        ));
+    }
+    if name.len() > MAX_SERVICE_ACCOUNT_NAME_LEN {
+        return Err(AccountdError::BadRequest(format!(
+            "service account name must be at most {MAX_SERVICE_ACCOUNT_NAME_LEN} bytes"
+        )));
+    }
+    let org_id = match req.org_id.as_deref().map(str::trim) {
+        Some("") => {
+            return Err(AccountdError::BadRequest(
+                "org_id must not be empty when provided".into(),
+            ));
+        }
+        Some(org) => org.to_string(),
+        None => URL_SAFE_NO_PAD.encode(caller.account_id),
+    };
+    let now = state.clock.now_ns();
+    let expires_at_ns = match req.expires_in_secs {
+        None => None,
+        Some(0) => {
+            return Err(AccountdError::BadRequest(
+                "expires_in_secs must be greater than zero".into(),
+            ));
+        }
+        Some(secs) => {
+            let ttl_ns = secs.checked_mul(SEC_NS).ok_or_else(|| {
+                AccountdError::BadRequest("expires_in_secs is out of range".into())
+            })?;
+            let exp = now.checked_add(ttl_ns).ok_or_else(|| {
+                AccountdError::BadRequest("expires_in_secs is out of range".into())
+            })?;
+            if exp > i64::MAX as u64 {
+                return Err(AccountdError::BadRequest(
+                    "expires_in_secs is out of range".into(),
+                ));
+            }
+            Some(exp)
+        }
+    };
+    let token = rng::service_account_token()?;
+    let token_hash = hash_token_bytes(&token);
+    let row = state.db.create_service_account(
+        &org_id,
+        name,
+        &token_hash,
+        &caller.user_id,
+        expires_at_ns,
+        now,
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateServiceAccountResponse {
+            service_account_id: row.service_account_id,
+            org_id: row.org_id,
+            account_id: URL_SAFE_NO_PAD.encode(row.account_id),
+            name: row.name,
+            principal_kind: principal_str(PrincipalKind::Machine as u8),
+            token,
+            created_at_ns: row.created_at_ns,
+            expires_at_ns: row.expires_at_ns,
+        }),
+    ))
+}
+
+async fn list_service_accounts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<ListServiceAccountsParams>,
+) -> Result<Json<ListServiceAccountsResponse>> {
+    let caller = authenticate_human(&state, &headers)?;
+    let org_filter = params
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let service_accounts = state
+        .db
+        .list_service_accounts_for_creator(&caller.user_id, org_filter)?
+        .into_iter()
+        .map(ServiceAccountEntry::from)
+        .collect();
+    Ok(Json(ListServiceAccountsResponse { service_accounts }))
+}
+
+async fn revoke_service_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(service_account_id): Path<String>,
+) -> Result<Json<ServiceAccountEntry>> {
+    let caller = authenticate_human(&state, &headers)?;
+    let now = state.clock.now_ns();
+    let row = state
+        .db
+        .revoke_service_account_for_creator(&service_account_id, &caller.user_id, now)?
+        .ok_or(AccountdError::NotFound("service account"))?;
+    Ok(Json(ServiceAccountEntry::from(row)))
 }
 
 // ============================================================================
@@ -1156,7 +1395,7 @@ async fn register_robot(
         AccountId(robot.owner_account_id),
         RobotId(robot.robot_id),
         Scope::OWNER_FULL,
-        principal_from_u8(user.principal_kind),
+        user.principal_kind,
         now,
     );
 
@@ -1355,7 +1594,7 @@ fn authenticate_robot_owner(
     state: &AppState,
     headers: &HeaderMap,
     robot_id: &str,
-) -> Result<(UserRow, crate::db::RobotRow)> {
+) -> Result<(AuthenticatedPrincipal, crate::db::RobotRow)> {
     let user = authenticate(state, headers)?;
     let id = parse_key32_b64(robot_id, "robot_id")?;
     let robot = state

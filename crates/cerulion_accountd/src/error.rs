@@ -33,6 +33,11 @@ pub enum AccountdError {
     /// No valid session was presented (missing/expired/revoked bearer token).
     #[error("unauthorized: {0}")]
     Unauthorized(&'static str),
+    /// The caller is authenticated, but its principal kind is not allowed to
+    /// invoke this endpoint (for example, a service account calling a human-only
+    /// administrative endpoint). Maps to 403 Forbidden.
+    #[error("forbidden: {0}")]
+    Forbidden(&'static str),
     /// A referenced resource does not exist.
     #[error("not found: {0}")]
     NotFound(&'static str),
@@ -105,6 +110,7 @@ impl AccountdError {
             AccountdError::Serialization(_) => "serialization_error",
             AccountdError::Random(_) => "entropy_error",
             AccountdError::Unauthorized(_) => "unauthorized",
+            AccountdError::Forbidden(_) => "forbidden",
             AccountdError::NotFound(_) => "not_found",
             AccountdError::BadRequest(_) => "invalid_request",
             AccountdError::Conflict(_) => "conflict",
@@ -126,6 +132,7 @@ impl AccountdError {
     fn status(&self) -> StatusCode {
         match self {
             AccountdError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AccountdError::Forbidden(_) => StatusCode::FORBIDDEN,
             AccountdError::NotFound(_) => StatusCode::NOT_FOUND,
             AccountdError::Conflict(_) => StatusCode::CONFLICT,
             AccountdError::ProofOfPossessionFailed(_) => StatusCode::FORBIDDEN,

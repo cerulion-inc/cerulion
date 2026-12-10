@@ -206,6 +206,12 @@ impl CommandRun {
         matches: &clap::ArgMatches,
         switch: &crate::network_switch::SwitchEnv,
     ) -> Option<CommandRun> {
+        // Non-interactive runs authenticated via CERULION_TOKEN follow a strict
+        // no-write policy under HOME / CERULION_HOME, so telemetry does not
+        // acquire consent locks or touch disk.
+        if auth::env_token().is_some() {
+            return None;
+        }
         let (verb, sub) = matches.subcommand()?;
         let subverb = sub.subcommand_name();
         if !is_recorded(verb, subverb) {

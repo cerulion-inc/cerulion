@@ -331,8 +331,29 @@ pub fn wan_gate(state: &AuthState, now_ns: u64) -> WanGate {
 }
 
 // ===========================================================================
-// Path resolution
+// Environment token & path resolution
 // ===========================================================================
+
+/// Environment variable carrying a non-interactive bearer token (such as a
+/// service-account token `cer_sa_...`) for CI and automation.
+///
+/// When set to a non-empty, non-whitespace value, the CLI authenticates
+/// directly with this bearer token without reading or writing `auth.json` or
+/// anything under `CERULION_HOME` / `~/.cerulion`.
+pub const TOKEN_ENV: &str = "CERULION_TOKEN";
+
+/// Read [`TOKEN_ENV`] from the process environment, trimmed of surrounding
+/// whitespace. Returns `None` when unset, empty, whitespace-only, or
+/// non-Unicode.
+pub fn env_token() -> Option<String> {
+    let raw = std::env::var(TOKEN_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
 
 /// The Cerulion config directory: `CERULION_HOME` verbatim when set (the test /
 /// deployment isolation knob), else `~/.cerulion`. `None` only when there is no
@@ -2670,5 +2691,31 @@ mod debug_redaction_tests {
         assert!(pretty.contains("[REDACTED]"));
         assert!(!pretty.contains("session-sensitive-vector-7f"));
         assert!(!pretty.contains("refresh-sensitive-vector-9b"));
+    }
+
+    #[test]
+    fn env_token_trims_and_ignores_empty_or_whitespace() {
+        struct TokenGuard(Option<String>);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(TOKEN_ENV, v),
+                    None => std::env::remove_var(TOKEN_ENV),
+                }
+            }
+        }
+        let _lock = crate::test_env::env_lock();
+        let _guard = TokenGuard(std::env::var(TOKEN_ENV).ok());
+
+        std::env::remove_var(TOKEN_ENV);
+        assert_eq!(env_token(), None);
+
+        for blank in ["", " ", "  \t\n  "] {
+            std::env::set_var(TOKEN_ENV, blank);
+            assert_eq!(env_token(), None, "blank {blank:?} must resolve to None");
+        }
+
+        std::env::set_var(TOKEN_ENV, "  cer_sa_abc123 \n");
+        assert_eq!(env_token().as_deref(), Some("cer_sa_abc123"));
     }
 }
