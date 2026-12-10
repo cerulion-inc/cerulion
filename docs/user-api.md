@@ -4359,22 +4359,29 @@ You generally don't set these; the CLI generates the right feature wiring per no
 
 ## Python client
 
+For a Python release listed on PyPI, run `pip install cerulion` with Python
+3.11 or later. Every wheel includes `cerulion.rcp.RcpClient`. See
+[Python installation](python.md#install) for wheel selection and source builds.
+
+Building Python nodes with `cerulion_pynode` requires a Cerulion source checkout.
+
 Python-authored nodes must declare exactly one scheduling policy: `period_ms`,
 one input marked `trigger=True`, or `sync_window_ms` for synchronized trigger
 inputs. A `trigger=True` input is refused under `period_ms`, and under
 `trigger=` unless it names that same input. Consequently, `node new --lang python` requires `-T` or `--policy`;
 Python nodes cannot be amended with `node modify`.
 
-`cerulion_py` is a standalone PyO3 wheel (its own cargo workspace, not a
-member of the root one) giving Python processes raw and schema-aware access to
-the same transport: 40-byte wire headers plus payload bytes, over iceoryx2
-shared memory. One process-wide transport lives behind `connect()`:
+The native PyO3 wheels give Python processes raw and schema-aware access to
+the local transport. Frames carry 40-byte wire headers plus payload bytes over
+iceoryx2 shared memory. One process-wide transport lives behind `connect()`:
 a Python process that loads it must not also load another module
 embedding `cerulion_core`.
 
+To build from a source checkout instead:
+
 ```bash
 pip install maturin
-cd crates/cerulion_py && maturin develop --release
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
 ```
 
 ```python

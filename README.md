@@ -408,10 +408,11 @@ Next: [the `cerulion ros2` commands](docs/ros2_compatibility.md#start-inspect-br
 |---|---|
 | Works today (2.1.0) | The runtime and the `cerulion` CLI on Linux and macOS. `rmw_cerulion` for ROS 2 Jazzy on Linux, and a [Lyrical archive](docs/install.md#what-the-install-script-does) tested in CI, not on a robot. |
 | Works, with limits | Remote access to your robots. The default public relays are for development only ([remote access](docs/remote_plane.md)). |
-| From a source checkout | Python nodes and the `cerulion` Python package ([Python](docs/python.md)). |
+| Python client | For a release listed on PyPI, run `pip install cerulion` ([platforms and source builds](docs/python.md#install)). |
+| From a source checkout | [Python nodes](docs/python.md#writing-nodes-in-python). |
 | Experimental | The harness, on a simulated arm only. |
 | Early access | The hosted Cerulion MCP (closed source). |
-| Not supported | Windows, SROS2, Cerulion topics in `ros2 topic list` and rqt, and a packaged `rmw_cerulion` for macOS. |
+| Not supported | The runtime and CLI on Windows, SROS2, Cerulion topics in `ros2 topic list` and rqt, and a packaged `rmw_cerulion` for macOS. |
 
 ## Evidence
 

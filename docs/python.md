@@ -1,28 +1,54 @@
 # Python client (`cerulion`)
 
-A raw, zero-copy Python client for the Cerulion transport: iceoryx2 shared
-memory on the local host; cross-host (zenoh) transport is not exposed by
-this client yet. Frames are 40-byte wire headers plus
-an opaque payload; there is no serialization envelope and no type registry.
+The `cerulion` package includes an RCP client for remote access to Cerulion
+robots. Native wheels also provide zero-copy transport over iceoryx2 shared
+memory on the local host. The Python transport does not expose cross-host
+zenoh. Raw frames contain a 40-byte wire header and an opaque payload.
 
 ## Install
 
-Prebuilt `abi3` wheels for Python 3.11, 3.12, and 3.13 (Linux `x86_64`,
-Linux `aarch64`, and macOS `arm64`) are published to PyPI on `python-v*` tagged
-releases:
+For a [Python release listed on PyPI](https://pypi.org/project/cerulion/), use
+Python 3.11 or later:
 
-```bash
+```console
 pip install cerulion
 ```
 
-To build and install from a local checkout instead:
+Every wheel includes `cerulion.rcp.RcpClient`. The local transport requires a
+native wheel.
+
+| Python and platform | What pip installs |
+|---|---|
+| Standard CPython on Linux `x86_64` or `aarch64` with glibc 2.28 or later | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
+| Standard CPython on macOS 11 or later on Apple silicon (`arm64`) | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
+| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP |
+
+The NumPy dependency marker checks the Python implementation, OS, and CPU
+architecture. It can also apply to a pure-Python install, for example on Linux
+with an older glibc. The RCP client itself uses only the standard library; on a
+host where no compatible NumPy wheel exists, `pip install --no-deps cerulion`
+installs the RCP client without NumPy.
+
+### Build from source
+
+To build the native client from a Cerulion source checkout, use a Python
+virtual environment:
 
 ```bash
 pip install maturin
 cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
 ```
 
-A Python node also needs a `cerulion` CLI built from the same checkout:
+On supported Unix source-build hosts outside the wheel matrix, such as Intel
+macOS, install NumPy if the build did not install it:
+
+```console
+python -m pip install 'numpy>=1.26'
+```
+
+Building Python nodes with `cerulion_pynode` requires a Cerulion source
+checkout and a `cerulion` CLI built from that checkout. Run this command from
+the checkout root:
 
 ```bash
 cargo install --path crates/cerulion_cli
@@ -502,7 +528,22 @@ gateways. It uses only the Python 3.11+ standard library (`http.client`,
 `urllib.parse`, `json`), requires no third-party HTTP packages, and works
 whether or not the compiled `cerulion._native` extension is present.
 
-Use it as a context manager or call `connect()` and `close()` explicitly:
+To list the tools on a local server, set `CERULION_RCP_TOKEN` to the server's
+bearer token:
+
+```python-source
+import os
+from cerulion.rcp import RcpClient
+
+with RcpClient(
+    "http://127.0.0.1:7801/mcp",
+    token=os.environ["CERULION_RCP_TOKEN"],
+) as robot:
+    tools = robot.list_tools()
+```
+
+Use the client as a context manager or call `connect()` and `close()` explicitly.
+When the server requires a control lease, pass the lease ID and fencing token:
 
 ```python-source
 from cerulion.rcp import RcpClient, RcpEstopError, RcpLeaseLockedError
@@ -521,12 +562,12 @@ with RcpClient(
     rcp.clear_estop(reason="area clear")
 ```
 
-- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0, *, allow_insecure_http=False)`
+- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0, *, allow_insecure_http=False, ssl_context=None)`
   connects to `base_url` (an empty path or `/` defaults to `/mcp`; explicit paths
   such as `/v1/robots/<id>/mcp` are preserved). Sending a bearer token or lease
   credentials over plain `http://` to a non-loopback host raises `ValueError`
   unless `allow_insecure_http=True` is passed explicitly for a trusted private
-  LAN.
+  LAN. Pass `ssl_context` to supply a custom TLS context for HTTPS.
 - `connect()` sends `initialize` and `notifications/initialized`, records
   `Mcp-Session-Id` when returned by the server, and handles both
   `application/json` and `text/event-stream` SSE responses. If a request with a

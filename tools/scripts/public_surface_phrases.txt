@@ -19,3 +19,4 @@ Debug robots with your AI agent
 robotics middleware
 CI/CD for autonomy
 the operating system for physical AI
+cd cerulion_py && maturin develop

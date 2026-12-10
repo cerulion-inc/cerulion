@@ -76,6 +76,26 @@ request may carry `x-cerulion-caller: <caller>` (1 to 200 characters from
 `[A-Za-z0-9:._@/-]`); a tool call it carries is receipted under that caller
 instead of `rcp-agent`, and a repeated or malformed value fails the call.
 
+### From Python
+
+For a Python release listed on PyPI, run `pip install cerulion` with Python
+3.11 or later. Set `CERULION_RCP_TOKEN` in the client environment to the same
+value as on the server:
+
+```python
+import os
+from cerulion.rcp import RcpClient
+
+with RcpClient(
+    "http://127.0.0.1:7801/mcp",
+    token=os.environ["CERULION_RCP_TOKEN"],
+) as robot:
+    tools = robot.list_tools()
+```
+
+See the [Python RCP client reference](python.md#remote-control-over-rcp-cerulionrcp)
+for session and tool methods.
+
 ## The manifest
 
 ```yaml
