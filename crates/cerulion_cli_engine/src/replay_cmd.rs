@@ -2578,7 +2578,7 @@ fn stamped_trace_format(reader: &BagReader) -> u32 {
 ///   graph ([`replay_engine::DriverStamp::admit`]), both after the version
 ///   gate.
 /// - otherwise → parsed; warn on an arch/os mismatch vs THIS host (see
-///   [`warn_on_recorder_host_mismatch`]), and carry the info into the
+///   [`warn_on_host_identity_mismatch`]), and carry the info into the
 ///   outcome/`--report`.
 ///
 /// A bag READ error (corrupt summary) stays a real `Err` (exit 2), same as
@@ -2728,7 +2728,7 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
     // is an ephemeral log line.
     //
     // The mismatch advisory is asked UNCONDITIONALLY, because it can only
-    // speak where it has a value: `warn_on_recorder_host_mismatch` claims a
+    // speak where it has a value: `warn_on_host_identity_mismatch` claims a
     // mismatch on a field it actually read, so a bag whose `arch` is unreadable
     // and whose `os` is not still gets the `os` half of the advisory instead of
     // losing both.
@@ -2829,19 +2829,9 @@ fn read_record_health(reader: &BagReader, bag: &Path) -> Result<RecordHealthRepo
     }
 }
 
-/// WARN (never refuse) when the bag was recorded on a
-/// different architecture or OS than the replaying host. `host_arch` /
-/// `host_os` are parameters (not read inline) so the `#[traced_test]` pins
-/// below can inject a mismatch on any CI host.
-///
-/// Each half is compared only where there IS a value.
-/// The identity fields are `Option` (absence rides the `Option`, never a
-/// sentinel — see [`RecorderInfo`]), and a field the document did not carry is
-/// not evidence of a mismatch: warning on it would turn "we could not read the
-/// recording host's arch" into "you are replaying cross-arch", which is a
-/// positive claim about a bag nobody measured. An absent value renders as
-/// `<unknown>` in the structured fields for the same reason.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Test adapter forwarding [`RecorderInfo`] fields to
+/// [`warn_on_host_identity_mismatch`].
+#[cfg(test)]
 fn warn_on_recorder_host_mismatch(info: &RecorderInfo, host_arch: &str, host_os: &str) {
     warn_on_host_identity_mismatch(
         info.arch.as_deref(),
@@ -2852,6 +2842,18 @@ fn warn_on_recorder_host_mismatch(info: &RecorderInfo, host_arch: &str, host_os:
     );
 }
 
+/// WARN (never refuse) when the bag was recorded on a
+/// different architecture or OS than the replaying host. `host_arch` /
+/// `host_os` are parameters (not read inline) so the `#[traced_test]` pins
+/// below can inject a mismatch on any CI host.
+///
+/// Each half is compared only where there IS a value.
+/// The identity fields are `Option` (absence rides the `Option`, never a
+/// sentinel; see [`RecorderInfo`]), and a field the document did not carry is
+/// not evidence of a mismatch: warning on it would turn "we could not read the
+/// recording host's arch" into "you are replaying cross-arch", which is a
+/// positive claim about a bag nobody measured. An absent value renders as
+/// `<unknown>` in the structured fields for the same reason.
 fn warn_on_host_identity_mismatch(
     recorded_arch: Option<&str>,
     recorded_os: Option<&str>,

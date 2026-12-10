@@ -1712,7 +1712,7 @@ fn latest_before_first_fire_note(
 ///
 /// A PARTIALLY readable document keeps the halves that decoded instead of
 /// losing all four — a strictly better answer, and one that cannot manufacture
-/// a mismatch warn (see `warn_on_recorder_host_mismatch`, which claims a
+/// a mismatch warn (see `warn_on_host_identity_mismatch`, which claims a
 /// mismatch only where it has a value to compare). That holds for a MISSING
 /// field because serde reads a missing `Option` as `None`, and for a
 /// MALFORMED one too, because

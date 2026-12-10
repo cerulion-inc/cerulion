@@ -295,3 +295,92 @@ pub fn write_upstream_bag_with_options(
     }
     out.into_inner()
 }
+
+/// Remove every `MetadataIndex` record whose `name == drop_name` (or only the
+/// first matching one when `drop_first_only` is true) from a finalized bag's
+/// Summary section while leaving the data section verbatim.
+///
+/// Recomputes `SummaryOffset` records and the `Footer` summary CRC so the
+/// resulting bytes remain a valid finalized MCAP file with partially indexed
+/// metadata.
+pub fn drop_metadata_index_for_test(
+    bytes: &[u8],
+    drop_name: &str,
+    drop_first_only: bool,
+) -> Vec<u8> {
+    let footer_offset = bytes
+        .len()
+        .checked_sub(crate::record::MAGIC.len() + 29)
+        .expect("finalized bag has a footer");
+    assert_eq!(bytes[footer_offset], crate::record::op::FOOTER);
+    let summary_start = u64::from_le_bytes(
+        bytes[footer_offset + 9..footer_offset + 17]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let summary_offset_start = u64::from_le_bytes(
+        bytes[footer_offset + 17..footer_offset + 25]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    assert!(summary_start > 0 && summary_offset_start >= summary_start);
+
+    // Preserve magic + data section + DataEnd verbatim.
+    let mut out = bytes[..summary_start].to_vec();
+
+    // Walk summary records [summary_start..summary_offset_start] and drop
+    // matching MetadataIndex records while tracking new group spans for
+    // SummaryOffset records.
+    let mut groups: Vec<(u8, u64, u64)> = Vec::new();
+    let mut pos = summary_start;
+    let mut dropped = 0usize;
+    while pos < summary_offset_start {
+        let opcode = bytes[pos];
+        let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        let rec_end = pos + 9 + len;
+        let mut keep = true;
+        if opcode == crate::record::op::METADATA_INDEX {
+            if let mcap::records::Record::MetadataIndex(mi) =
+                mcap::parse_record(opcode, &bytes[pos + 9..rec_end]).expect("valid MetadataIndex")
+            {
+                if mi.name == drop_name && (!drop_first_only || dropped == 0) {
+                    keep = false;
+                    dropped += 1;
+                }
+            }
+        }
+        if keep {
+            let rec_start = out.len() as u64;
+            let rec_len = (rec_end - pos) as u64;
+            out.extend_from_slice(&bytes[pos..rec_end]);
+            if let Some(last) = groups.last_mut() {
+                if last.0 == opcode {
+                    last.2 += rec_len;
+                } else {
+                    groups.push((opcode, rec_start, rec_len));
+                }
+            } else {
+                groups.push((opcode, rec_start, rec_len));
+            }
+        }
+        pos = rec_end;
+    }
+
+    let new_summary_offset_start = out.len() as u64;
+    for (group_opcode, group_start, group_len) in groups {
+        crate::record::encode_summary_offset(&mut out, group_opcode, group_start, group_len);
+    }
+
+    // Footer: opcode(1) + len(8) + summary_start(8) + summary_offset_start(8) + summary_crc(4).
+    // MCAP summary_crc covers [summary_start .. footer_crc_field).
+    let footer_start = out.len();
+    out.push(crate::record::op::FOOTER);
+    out.extend_from_slice(&20u64.to_le_bytes());
+    out.extend_from_slice(&(summary_start as u64).to_le_bytes());
+    out.extend_from_slice(&new_summary_offset_start.to_le_bytes());
+    let summary_crc = crc32fast::hash(&out[summary_start..]);
+    out.extend_from_slice(&summary_crc.to_le_bytes());
+    assert_eq!(out.len() - footer_start, 29);
+    out.extend_from_slice(&crate::record::MAGIC);
+    out
+}

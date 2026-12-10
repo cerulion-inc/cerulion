@@ -2068,6 +2068,57 @@ impl BagReader {
         Ok((attachments, metadata))
     }
 
+    /// Scan top-level MCAP Metadata records directly from the data section in
+    /// file order.
+    ///
+    /// Chunk and Attachment bodies are skipped in O(1) via their framing
+    /// lengths without decompressing chunks or copying attachment bytes.
+    pub fn data_section_metadata(&self) -> BagResult<Vec<BagMetadata>> {
+        let data_end = self.finalized_data_end()?;
+        let section = &self.bytes()[crate::record::MAGIC.len()..data_end];
+        let mut metadata = Vec::new();
+        let mut pos = 0usize;
+        while pos + 9 <= section.len() {
+            let opcode = section[pos];
+            let len = u64::from_le_bytes(section[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start
+                .checked_add(len)
+                .ok_or_else(|| BagError::Malformed {
+                    reason: format!("record length {len} at offset {pos} overflows the bag"),
+                })?;
+            if body_end > section.len() {
+                return Err(BagError::Malformed {
+                    reason: format!(
+                        "record (opcode {opcode}) at offset {pos} claims {len} body bytes but \
+                         only {} remain in the data section",
+                        section.len() - body_start
+                    ),
+                });
+            }
+            pos = body_end;
+            if opcode == crate::record::op::METADATA {
+                if let mcap::records::Record::Metadata(m) =
+                    mcap::parse_record(opcode, &section[body_start..body_end])?
+                {
+                    metadata.push(BagMetadata {
+                        name: m.name,
+                        metadata: m.metadata,
+                    });
+                }
+            }
+        }
+        if pos != section.len() {
+            return Err(BagError::Malformed {
+                reason: format!(
+                    "{} byte(s) of residue after the last complete record in the data section",
+                    section.len() - pos
+                ),
+            });
+        }
+        Ok(metadata)
+    }
+
     fn decode_channel(chan: &mcap::Channel<'_>) -> BagResult<BagChannel> {
         let (schema_name, schema_encoding, descriptor) = match &chan.schema {
             Some(s) => {
@@ -2200,65 +2251,57 @@ impl BagReader {
         Ok(self.attachments()?.into_iter().find(|a| a.name == name))
     }
 
-    /// All MCAP Metadata records (via the summary's metadata index, falling
-    /// back to top-level data-section records when a finalized bag omits
-    /// metadata indexes without reporting zero metadata records).
+    /// All MCAP Metadata records in data-section file order.
+    ///
+    /// Returns an empty list for unfinalized bags. On finalized bags, reads
+    /// top-level Metadata records from the data section (skipping chunk and
+    /// attachment bodies in O(1) without copying attachments) so partially
+    /// indexed or unindexed metadata records are never silently dropped.
     pub fn metadata(&self) -> BagResult<Vec<BagMetadata>> {
-        let summary = match mcap::Summary::read(&self.data)? {
-            Some(s) => s,
-            None => return Ok(Vec::new()),
-        };
-        if !summary.metadata_indexes.is_empty() {
-            let mut out = Vec::with_capacity(summary.metadata_indexes.len());
-            for index in &summary.metadata_indexes {
-                let m = mcap::read::metadata(&self.data, index)?;
-                out.push(BagMetadata {
-                    name: m.name,
-                    metadata: m.metadata,
-                });
-            }
-            return Ok(out);
-        }
-        if summary
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.metadata_count == 0)
-        {
+        if mcap::Summary::read(&self.data)?.is_none() {
             return Ok(Vec::new());
         }
-        let (_, metadata) = self.data_section_attachments_and_metadata()?;
-        Ok(metadata)
+        self.data_section_metadata()
     }
 
-    /// The first MCAP Metadata record with the given `name`, if present.
+    /// The first MCAP Metadata record in file order with the given `name`, if
+    /// present.
     ///
-    /// Uses the summary's metadata index when available and falls back to
-    /// scanning top-level data-section records (skipping chunk bodies without
-    /// decompressing) when a finalized bag omits metadata indexes.
+    /// Uses the summary's metadata index in O(1) when statistics prove the
+    /// index covers every metadata record. Otherwise (when the index is absent,
+    /// partial, unverified by statistics, or does not contain `name`), scans
+    /// top-level data-section metadata records via [`Self::data_section_metadata`]
+    /// without decompressing chunks or copying attachment bodies.
     pub fn metadata_by_name(&self, name: &str) -> BagResult<Option<BagMetadata>> {
         let summary = match mcap::Summary::read(&self.data)? {
             Some(s) => s,
             None => return Ok(None),
         };
-        if !summary.metadata_indexes.is_empty() {
-            if let Some(index) = summary.metadata_indexes.iter().find(|i| i.name == name) {
+        let index_matches_stats = summary
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.metadata_count as usize == summary.metadata_indexes.len());
+        if index_matches_stats {
+            if summary.metadata_indexes.is_empty() {
+                return Ok(None);
+            }
+            if let Some(index) = summary
+                .metadata_indexes
+                .iter()
+                .filter(|i| i.name == name)
+                .min_by_key(|i| i.offset)
+            {
                 let m = mcap::read::metadata(&self.data, index)?;
                 return Ok(Some(BagMetadata {
                     name: m.name,
                     metadata: m.metadata,
                 }));
             }
-            return Ok(None);
         }
-        if summary
-            .stats
-            .as_ref()
-            .is_some_and(|s| s.metadata_count == 0)
-        {
-            return Ok(None);
-        }
-        let (_, metadata) = self.data_section_attachments_and_metadata()?;
-        Ok(metadata.into_iter().find(|m| m.name == name))
+        Ok(self
+            .data_section_metadata()?
+            .into_iter()
+            .find(|m| m.name == name))
     }
 
     /// The bag's `cerulion.provenance` MCAP Metadata record, parsed into

@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use cerulion_bag::legacy_fixture::{write_upstream_bag_with_options, UpstreamBagOptions};
+use cerulion_bag::legacy_fixture::{
+    drop_metadata_index_for_test, write_upstream_bag_with_options, UpstreamBagOptions,
+};
 use cerulion_bag::{
     BagProvenance, BagReader, BagWriter, BagWriterConfig, TopicSchema, KEY_BINARY_SHA256,
     KEY_CERULION_VERSION, KEY_GIT_COMMIT, KEY_GIT_DIRTY, KEY_TARGET_ARCH, KEY_TARGET_OS,
@@ -192,4 +194,104 @@ fn identical_provenance_writes_are_byte_identical() {
     assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
     std::fs::remove_file(&a).ok();
     std::fs::remove_file(&b).ok();
+}
+
+#[test]
+fn partially_indexed_metadata_preserves_all_records_and_first_in_file_order() {
+    let base = tmp("partial_idx_base");
+    let mut notes = BTreeMap::new();
+    notes.insert("note".to_string(), "bench run".to_string());
+
+    let prov_first = BagProvenance {
+        git_commit: "111111111111".to_string(),
+        git_dirty: "false".to_string(),
+        target_arch: "aarch64".to_string(),
+        target_os: "linux".to_string(),
+        binary_sha256: "aa".repeat(32),
+        cerulion_version: "2.1.0".to_string(),
+        extra: BTreeMap::new(),
+    };
+    let prov_second = BagProvenance {
+        git_commit: "222222222222".to_string(),
+        git_dirty: "true".to_string(),
+        target_arch: "x86_64".to_string(),
+        target_os: "linux".to_string(),
+        binary_sha256: "bb".repeat(32),
+        cerulion_version: "2.1.0".to_string(),
+        extra: BTreeMap::new(),
+    };
+
+    // Case 1: field_notes is indexed in summary, cerulion.provenance is NOT indexed,
+    // alongside an attachment.
+    let mut w = BagWriter::create(&base, BagWriterConfig::default(), &sample_topics()).unwrap();
+    w.write_metadata("field_notes", &notes).unwrap();
+    w.write_metadata(PROVENANCE_METADATA_NAME, &prov_first.to_metadata())
+        .unwrap();
+    w.write_attachment("blob.bin", "application/octet-stream", 0, 0, &[0x55; 4096])
+        .unwrap();
+    w.write_chunk(|c| c.write_message("/sensor", 0, 100, 100, &[&[0u8; 8]]))
+        .unwrap();
+    w.finalize().unwrap();
+
+    let partial = tmp("partial_idx");
+    let raw = std::fs::read(&base).unwrap();
+    let patched = drop_metadata_index_for_test(&raw, PROVENANCE_METADATA_NAME, false);
+    std::fs::write(&partial, &patched).unwrap();
+
+    // Confirm summary indexes only `field_notes`.
+    let summary = mcap::Summary::read(&patched).unwrap().expect("summary");
+    assert_eq!(summary.metadata_indexes.len(), 1);
+    assert_eq!(summary.metadata_indexes[0].name, "field_notes");
+
+    let reader = BagReader::open(&partial).unwrap();
+    let all = reader.metadata().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].name, "field_notes");
+    assert_eq!(all[1].name, PROVENANCE_METADATA_NAME);
+    assert_eq!(reader.provenance().unwrap(), Some(prov_first.clone()));
+    assert_eq!(
+        reader
+            .metadata_by_name(PROVENANCE_METADATA_NAME)
+            .unwrap()
+            .expect("unindexed provenance found")
+            .metadata,
+        prov_first.to_metadata()
+    );
+    assert_eq!(
+        reader
+            .metadata_by_name("field_notes")
+            .unwrap()
+            .expect("indexed field_notes found")
+            .metadata,
+        notes
+    );
+
+    // Case 2: duplicate `cerulion.provenance` where the FIRST record is
+    // unindexed and the SECOND is indexed. `metadata_by_name` must still honor
+    // first-in-file order.
+    let dup_base = tmp("partial_dup_base");
+    let mut w2 =
+        BagWriter::create(&dup_base, BagWriterConfig::default(), &sample_topics()).unwrap();
+    w2.write_metadata(PROVENANCE_METADATA_NAME, &prov_first.to_metadata())
+        .unwrap();
+    w2.write_metadata(PROVENANCE_METADATA_NAME, &prov_second.to_metadata())
+        .unwrap();
+    w2.write_chunk(|c| c.write_message("/sensor", 0, 100, 100, &[&[0u8; 8]]))
+        .unwrap();
+    w2.finalize().unwrap();
+
+    let dup_partial = tmp("partial_dup");
+    let dup_raw = std::fs::read(&dup_base).unwrap();
+    let dup_patched = drop_metadata_index_for_test(&dup_raw, PROVENANCE_METADATA_NAME, true);
+    std::fs::write(&dup_partial, &dup_patched).unwrap();
+    let dup_summary = mcap::Summary::read(&dup_patched).unwrap().expect("summary");
+    assert_eq!(dup_summary.metadata_indexes.len(), 1);
+
+    let dup_reader = BagReader::open(&dup_partial).unwrap();
+    assert_eq!(dup_reader.provenance().unwrap(), Some(prov_first));
+
+    std::fs::remove_file(&base).ok();
+    std::fs::remove_file(&partial).ok();
+    std::fs::remove_file(&dup_base).ok();
+    std::fs::remove_file(&dup_partial).ok();
 }
