@@ -75,7 +75,8 @@ pub use config::{
 };
 pub use db::{
     Db, EpochRow, PreviousRotation, RevocationTarget, RobotChallengeIssue, RobotRow,
-    ServiceAccountRow,
+    ServiceAccountRow, DEFAULT_ACCOUNT_PRUNE_WINDOW_NS, DEFAULT_DEVICE_PRUNE_WINDOW_NS,
+    EPOCH_PRUNE_SKEW_NS,
 };
 pub use device_code::{
     insert_with_collision_retry, poll_outcome, should_record_poll, AttemptOutcome,

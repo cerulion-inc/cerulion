@@ -72,6 +72,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/devices/{device_id}/revoke", post(revoke_device))
         .route("/v1/robots", post(register_robot).get(list_robots))
         .route("/v1/robots/{robot_id}", get(get_robot))
+        .route("/v1/robots/{robot_id}/grant", get(robot_grant))
         .route(
             "/v1/robots/{robot_id}/access",
             get(robot_access).post(robot_access_by_proof),
@@ -1614,6 +1615,12 @@ struct RobotAccessResponse {
     robot_id: String,
     /// The current epoch number (0 when the robot has no revocations yet).
     epoch: u64,
+    /// Monotonic prune floor counter (0 when no revocations have been pruned yet).
+    min_robot_epoch: u32,
+    /// Monotonic account-revocation prune watermark in Unix nanoseconds (0 when unpruned).
+    pruned_before_ns: u64,
+    /// Monotonic device-revocation prune watermark in Unix nanoseconds (0 when unpruned).
+    device_pruned_before_ns: u64,
     /// The revoked account ids, `base64url`.
     revoked_accounts: Vec<String>,
     /// The revoked device (transport) keys, `base64url`.
@@ -1627,15 +1634,20 @@ struct RobotAccessResponse {
 }
 
 /// Build the current [`RobotAccessResponse`] for a robot from its latest epoch (the
-/// shared read/shape half of `GET .../access` AND `POST .../revoke`). The signed
-/// epoch is re-issued from the STORED `issued_at_ns`, so repeated reads return the
-/// BYTE-IDENTICAL artifact (and a robot re-applying an already-applied epoch is a
-/// monotonic no-op). No revocations yet ⇒ epoch 0, empty sets, no signed epoch.
+/// shared read/shape half of `GET .../access`, `POST .../access`, and `POST .../revoke`).
+/// Prunes any expired revocation entries first so periodic polling advances the
+/// prune floor even when no new revocation occurs. The signed epoch is re-issued
+/// from the STORED `issued_at_ns`, so repeated reads without pruning return the
+/// BYTE-IDENTICAL artifact. No revocations yet => epoch 0, empty sets, no signed epoch.
 fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<RobotAccessResponse> {
+    let _ = state.db.prune_epoch(robot_id_b, state.clock.now_ns())?;
     match state.db.latest_epoch(robot_id_b)? {
         None => Ok(RobotAccessResponse {
             robot_id: URL_SAFE_NO_PAD.encode(robot_id_b),
             epoch: 0,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: Vec::new(),
             revoked_devices: Vec::new(),
             signed_epoch: None,
@@ -1645,6 +1657,9 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
             let signed = state.ca.issue_epoch(
                 RobotId(*robot_id_b),
                 row.epoch,
+                row.min_robot_epoch,
+                row.pruned_before_ns,
+                row.device_pruned_before_ns,
                 row.revoked_accounts
                     .iter()
                     .copied()
@@ -1656,6 +1671,9 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
             Ok(RobotAccessResponse {
                 robot_id: URL_SAFE_NO_PAD.encode(robot_id_b),
                 epoch: row.epoch,
+                min_robot_epoch: row.min_robot_epoch,
+                pruned_before_ns: row.pruned_before_ns,
+                device_pruned_before_ns: row.device_pruned_before_ns,
                 revoked_accounts: row
                     .revoked_accounts
                     .iter()
@@ -1671,6 +1689,83 @@ fn build_access_response(state: &AppState, robot_id_b: &[u8; 32]) -> Result<Robo
             })
         }
     }
+}
+
+#[derive(Deserialize)]
+struct RobotGrantQuery {
+    principal_kind: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RobotGrantResponse {
+    /// `base64url(RobotId)`.
+    robot_id: String,
+    /// `base64url(postcard(SignedGrant))`.
+    grant: String,
+    /// `base64url(postcard(SignedIntermediateCert))`.
+    intermediate: String,
+}
+
+/// `GET /v1/robots/{robot_id}/grant` (optional `?principal_kind=human|machine`):
+/// issue or renew a 24-hour depth-0 `SignedGrant` for an authenticated caller
+/// who owns the robot or holds an active, unrevoked share authorization in `grants`.
+async fn robot_grant(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(robot_id): Path<String>,
+    Query(query): Query<RobotGrantQuery>,
+) -> Result<Json<RobotGrantResponse>> {
+    let caller = authenticate(&state, &headers)?;
+    let robot_id_b = parse_key32_b64(&robot_id, "robot_id")?;
+    if let Some(ref requested) = query.principal_kind {
+        let parsed = match requested.trim() {
+            "human" => PrincipalKind::Human,
+            "machine" => PrincipalKind::Machine,
+            other => {
+                return Err(AccountdError::BadRequest(format!(
+                    "unsupported principal_kind '{other}' (expected 'human' or 'machine')"
+                )));
+            }
+        };
+        if parsed != caller.principal_kind {
+            return Err(AccountdError::Forbidden(
+                "requested principal_kind does not match the authenticated account",
+            ));
+        }
+    }
+    let Some(robot) = state.db.get_robot(&robot_id_b)? else {
+        return Err(AccountdError::NotFound("robot"));
+    };
+    let now = state.clock.now_ns();
+    if let Some(latest) = state.db.latest_epoch(&robot_id_b)? {
+        if latest.revoked_accounts.contains(&caller.account_id) {
+            return Err(AccountdError::Forbidden(
+                "account is revoked for this robot",
+            ));
+        }
+    }
+    let scope = if robot.owner_account_id == caller.account_id {
+        Scope::OWNER_FULL
+    } else if let Some(grant_row) = state.db.active_grant_for(&robot_id_b, &caller.account_id)? {
+        Scope {
+            role: cerulion_pairing::format::Role(grant_row.role),
+            caps: grant_row.caps,
+        }
+    } else {
+        return Err(AccountdError::NotFound("robot"));
+    };
+    let signed_grant = state.ca.issue_grant(
+        AccountId(caller.account_id),
+        RobotId(robot_id_b),
+        scope,
+        caller.principal_kind,
+        now,
+    );
+    Ok(Json(RobotGrantResponse {
+        robot_id: URL_SAFE_NO_PAD.encode(robot_id_b),
+        grant: codec::encode_b64(&signed_grant)?,
+        intermediate: codec::encode_b64(state.ca.intermediate())?,
+    }))
 }
 
 /// Add a revocation target to a robot's set + bump its signed epoch — the shared core

@@ -1755,3 +1755,332 @@ fn a_valid_owner_grant_for_a_second_account_cannot_take_over_a_claimed_robot() {
         .expect("B's grant is itself valid — it claims a fresh unclaimed robot");
     assert_eq!(fresh.owner(), Some(acct(SECOND_OWNER)));
 }
+
+#[test]
+fn epoch_v3_advances_prune_floor_and_rejects_regression_and_pre_prune_credentials() {
+    let mut s = store();
+    s.claim(acct(OWNER), CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    // Apply v3 epoch with min_robot_epoch = 1, pruned_before_ns = ISSUED, device_pruned_before_ns = ISSUED.
+    let e1 = make_epoch_v3(
+        rob(ROBOT),
+        2,
+        1,
+        ISSUED,
+        ISSUED,
+        vec![acct(0x99)],
+        vec![],
+        pk(&inter_sk),
+        T_NOW,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&e1, &inter, T_NOW).unwrap();
+    assert_eq!(s.current_epoch(), 2);
+    assert_eq!(s.min_robot_epoch(), 1);
+    assert_eq!(s.pruned_before_ns(), ISSUED);
+    assert_eq!(s.device_pruned_before_ns(), ISSUED);
+
+    // Regressing min_robot_epoch, pruned_before_ns, or device_pruned_before_ns on a higher epoch fails loudly.
+    let regressed_floor = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        0,
+        ISSUED,
+        ISSUED,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_floor, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_min_robot_epoch: 1,
+            offered_min_robot_epoch: 0,
+            ..
+        })
+    ));
+
+    let regressed_watermark = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        ISSUED - 1,
+        ISSUED,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_watermark, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_pruned_before_ns: ISSUED,
+            ..
+        })
+    ));
+
+    let regressed_device_watermark = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        ISSUED,
+        ISSUED - 1,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 1,
+    )
+    .sign(&inter_sk);
+    assert!(matches!(
+        s.apply_epoch(&regressed_device_watermark, &inter, T_NOW + 1),
+        Err(PairingError::EpochFloorRegressed {
+            held_device_pruned_before_ns: ISSUED,
+            ..
+        })
+    ));
+
+    // A pre-prune credential (issued_at_ns <= pruned_before_ns) fails cleanly with PrePruneCredential.
+    let guest = acct(GUEST);
+    let dev = pk(&sk(20));
+    let old_pres = presentation_for(20, guest);
+    assert!(matches!(
+        s.verify_new_pairing(&old_pres, &dev, T_NOW + 2),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Device,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: ISSUED,
+        })
+    ));
+
+    // A fresh device cert + pre-prune grant fails with PrePruneCredential for Grant.
+    let fresh_cert = make_device_cert(
+        dev,
+        guest,
+        pk(&inter_sk),
+        op_scope(),
+        wide_validity(),
+        ISSUED + 1,
+    )
+    .sign(&inter_sk);
+    let old_grant = make_grant(
+        guest,
+        rob(ROBOT),
+        op_scope(),
+        0,
+        acct(0x90),
+        pk(&inter_sk),
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let mixed_pres = PairingPresentation {
+        intermediate: inter.clone(),
+        device_cert: fresh_cert.clone(),
+        grant: old_grant,
+        delegation: None,
+    };
+    assert!(matches!(
+        s.verify_new_pairing(&mixed_pres, &dev, T_NOW + 2),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Grant,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: ISSUED,
+        })
+    ));
+
+    // Both device cert and grant issued strictly after pruned_before_ns succeed.
+    let fresh_grant = make_grant(
+        guest,
+        rob(ROBOT),
+        op_scope(),
+        0,
+        acct(0x90),
+        pk(&inter_sk),
+        Validity {
+            not_before_ns: ISSUED + 1,
+            not_after_ns: T_NOW + DEFAULT_SHARE_GRANT_TTL_NS,
+        },
+        ISSUED + 1,
+    )
+    .sign(&inter_sk);
+    let fresh_pres = PairingPresentation {
+        intermediate: inter.clone(),
+        device_cert: fresh_cert,
+        grant: fresh_grant,
+        delegation: None,
+    };
+    s.verify_and_establish(&fresh_pres, &dev, T_NOW + 2, None)
+        .unwrap();
+    // Non-owner StrongChain row inherits the 24h grant expiry and lapses offline.
+    assert!(s
+        .is_allowed(&guest, &dev, T_NOW + DEFAULT_SHARE_GRANT_TTL_NS - 1)
+        .is_some());
+    assert!(s
+        .is_allowed(&guest, &dev, T_NOW + DEFAULT_SHARE_GRANT_TTL_NS)
+        .is_none());
+
+    // Factory reset clears min_robot_epoch, pruned_before_ns, and device_pruned_before_ns
+    // while preserving high_water_ns.
+    let hw = s.high_water_ns();
+    s.factory_reset(CHASSIS).unwrap();
+    assert_eq!(s.min_robot_epoch(), 0);
+    assert_eq!(s.pruned_before_ns(), 0);
+    assert_eq!(s.device_pruned_before_ns(), 0);
+    assert_eq!(s.high_water_ns(), hw);
+}
+
+#[test]
+fn account_prune_evicts_old_guest_row_without_blocking_unrevoked_owner_device_cert() {
+    let mut s = store();
+    let owner = acct(OWNER);
+    let guest = acct(GUEST);
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    s.claim(owner, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+
+    // Pair guest with a grant issued at ISSUED.
+    let guest_dev = pk(&sk(20));
+    let guest_pres = presentation_for(20, guest);
+    s.verify_and_establish(&guest_pres, &guest_dev, T_NOW, Some("guest".into()))
+        .unwrap();
+    assert!(s.is_allowed(&guest, &guest_dev, T_NOW).is_some());
+
+    // An unrelated guest account revocation is pruned after 24h+5m: only
+    // `pruned_before_ns` advances; `device_pruned_before_ns` stays 0.
+    let prune_epoch = make_epoch_v3(
+        rob(ROBOT),
+        2,
+        1,
+        T_NOW,
+        0,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        T_NOW + 100,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&prune_epoch, &inter, T_NOW + 100).unwrap();
+
+    // The guest's saved StrongChain row (grant issued at ISSUED <= T_NOW) is evicted
+    // on apply_epoch, and re-presenting the old grant is refused with PrePruneCredential.
+    assert!(s.is_allowed(&guest, &guest_dev, T_NOW + 100).is_none());
+    assert!(matches!(
+        s.verify_new_pairing(&guest_pres, &guest_dev, T_NOW + 101),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Grant,
+            issued_at_ns: ISSUED,
+            pruned_before_ns: T_NOW,
+        })
+    ));
+
+    // Meanwhile, an unrevoked owner desk whose 7-day device cert was issued BEFORE
+    // `pruned_before_ns` (at ISSUED) can still bind via verify_owner_certificate
+    // because device certs are checked against `device_pruned_before_ns` (still 0).
+    let owner_desk = pk(&sk(25));
+    let owner_cert = make_device_cert(
+        owner_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let owner_cert_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), owner_cert);
+    assert_eq!(
+        s.verify_owner_certificate(&owner_cert_pres, &owner_desk, T_NOW + 102)
+            .unwrap(),
+        owner
+    );
+    assert!(s.is_allowed(&owner, &owner_desk, T_NOW + 102).is_some());
+}
+
+#[test]
+fn device_prune_evicts_saved_owner_device_row_and_blocks_old_cert_even_if_revoke_epoch_missed() {
+    let mut s = store();
+    let owner = acct(OWNER);
+    let inter = good_intermediate();
+    let inter_sk = sk(10);
+
+    // Owner claims with desk 1 (account-wide row at T_NOW) and binds desk 2
+    // via verify_owner_certificate (saved row with no expiry, cert issued at ISSUED).
+    s.claim(owner, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    let stolen_desk = pk(&sk(30));
+    let stolen_cert = make_device_cert(
+        stolen_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        ISSUED,
+    )
+    .sign(&inter_sk);
+    let stolen_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), stolen_cert);
+    s.verify_owner_certificate(&stolen_pres, &stolen_desk, T_NOW + 1)
+        .unwrap();
+    assert!(s.is_allowed(&owner, &stolen_desk, T_NOW + 1).is_some());
+
+    // Stolen desk is revoked at T_NOW + 10 and pruned after 7d + 5m. The robot
+    // missed the earlier revocation epoch and receives the pruned epoch directly
+    // (revoked_devices = [], device_pruned_before_ns = T_NOW + 10).
+    let pruned_at = T_NOW + 10;
+    let t_later = T_NOW + 1_000;
+    let pruned_epoch = make_epoch_v3(
+        rob(ROBOT),
+        3,
+        1,
+        0,
+        pruned_at,
+        vec![],
+        vec![],
+        pk(&inter_sk),
+        t_later,
+    )
+    .sign(&inter_sk);
+    s.apply_epoch(&pruned_epoch, &inter, t_later).unwrap();
+
+    // Both the saved device row AND fallback to the pre-prune account-wide owner
+    // row are denied for the stolen desk.
+    assert!(s.is_allowed(&owner, &stolen_desk, t_later).is_none());
+    // Re-presenting the old owner device cert fails with PrePruneCredential.
+    assert!(matches!(
+        s.verify_owner_certificate(&stolen_pres, &stolen_desk, t_later + 1),
+        Err(PairingError::PrePruneCredential {
+            kind: cerulion_pairing::CertKind::Device,
+            issued_at_ns: ISSUED,
+            pruned_before_ns,
+        }) if pruned_before_ns == pruned_at
+    ));
+
+    // A healthy unrevoked owner desk with a renewed device cert issued AFTER
+    // `device_pruned_before_ns` still binds and is admitted.
+    let healthy_desk = pk(&sk(31));
+    let fresh_cert = make_device_cert(
+        healthy_desk,
+        owner,
+        pk(&inter_sk),
+        Scope::OWNER_FULL,
+        wide_validity(),
+        pruned_at + 1,
+    )
+    .sign(&inter_sk);
+    let fresh_pres =
+        cerulion_pairing::verify::OwnerCertificatePresentationWire::new(inter.clone(), fresh_cert);
+    assert_eq!(
+        s.verify_owner_certificate(&fresh_pres, &healthy_desk, t_later + 2)
+            .unwrap(),
+        owner
+    );
+    assert!(s.is_allowed(&owner, &healthy_desk, t_later + 2).is_some());
+}

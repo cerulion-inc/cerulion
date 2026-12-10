@@ -3740,6 +3740,8 @@ mod tests {
             added_at_ns: 0,
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         }
     }
 

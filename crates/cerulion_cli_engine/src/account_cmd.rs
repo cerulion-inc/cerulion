@@ -86,6 +86,15 @@ pub struct RobotAccess {
     /// The current epoch number (0 when the robot has no revocations yet).
     #[serde(default)]
     pub epoch: u64,
+    /// Monotonic prune floor counter (0 when unpruned or omitted by a v2 server).
+    #[serde(default)]
+    pub min_robot_epoch: u32,
+    /// Monotonic account-revocation prune watermark in Unix nanoseconds (0 when unpruned or omitted).
+    #[serde(default)]
+    pub pruned_before_ns: u64,
+    /// Monotonic device-revocation prune watermark in Unix nanoseconds (0 when unpruned or omitted).
+    #[serde(default)]
+    pub device_pruned_before_ns: u64,
     /// The revoked account ids, `base64url`.
     #[serde(default)]
     pub revoked_accounts: Vec<String>,
@@ -245,6 +254,28 @@ pub fn revoke_robot_access(
     handle_json(resp, "revoke robot access", session_token)
 }
 
+/// Fetch a fresh 24-hour share grant for `robot_id` (`base64url(RobotId)`) and
+/// store it in `<config>/share-grants/<robot_id>.json` so background renewal and
+/// robot presentation can use it.
+#[cfg(unix)]
+pub fn sync_robot_share_grant(
+    session_token: &str,
+    robot_id: &str,
+) -> CliResult<crate::device_cert_renewal::CachedShareGrant> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let raw = URL_SAFE_NO_PAD
+        .decode(robot_id.trim().as_bytes())
+        .map_err(|e| CliError::Login(format!("invalid robot_id '{robot_id}': {e}")))?;
+    let id_bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| CliError::Login(format!("robot_id '{robot_id}' must decode to 32 bytes")))?;
+    crate::device_cert_renewal::acquire_share_grant(
+        session_token,
+        &cerulion_pairing::format::RobotId(id_bytes),
+    )
+}
+
 /// Fetch a robot's current revocation state + the signed epoch to sync
 /// (`GET /v1/robots/{id}/access`, owner-only). The engine seam for Studio / the web page.
 pub fn fetch_robot_access(session_token: &str, robot_id: &str) -> CliResult<RobotAccess> {
@@ -296,11 +327,12 @@ pub fn epoch_cache_artifact_from(access: &RobotAccess) -> CliResult<Option<Strin
             ))
         })
     };
-    let signed_epoch: cerulion_pairing::format::SignedEpoch =
-        postcard::from_bytes(&decode("signed_epoch", epoch_b64)?).map_err(|e| {
+    let signed_epoch =
+        cerulion_pairing::format::SignedEpoch::from_postcard(&decode("signed_epoch", epoch_b64)?)
+            .map_err(|e| {
             CliError::Login(format!(
                 "the account service's signed_epoch did not decode as a SignedEpoch ({e}) — \
-                 refusing to write a corrupt epoch cache"
+             refusing to write a corrupt epoch cache"
             ))
         })?;
     let intermediate: cerulion_pairing::format::SignedIntermediateCert =
@@ -690,6 +722,9 @@ mod tests {
             version: FORMAT_VERSION,
             robot: RobotId([0x0B; 32]),
             epoch: epoch_n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![AccountId([0x0C; 32])],
             revoked_devices: vec![PublicKey([0x0D; 32])],
             issued_at_ns: 6,
@@ -699,6 +734,9 @@ mod tests {
         RobotAccess {
             robot_id: "R".into(),
             epoch: epoch_n,
+            min_robot_epoch: 0,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec!["ACC".into()],
             revoked_devices: vec!["DEV".into()],
             signed_epoch: Some(URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&signed_epoch).unwrap())),
@@ -733,6 +771,32 @@ mod tests {
             wire.signed_epoch.epoch_data.revoked_devices,
             vec![cerulion_pairing::format::PublicKey([0x0D; 32])]
         );
+
+        // A v3 signed epoch (with prune floor fields) also round-trips cleanly.
+        let inter_sk = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
+        let inter_pk = cerulion_pairing::format::PublicKey(inter_sk.verifying_key().to_bytes());
+        let signed_v3 = cerulion_pairing::format::AccessListEpoch {
+            version: cerulion_pairing::format::EPOCH_FORMAT_VERSION_V3,
+            robot: cerulion_pairing::format::RobotId([0x0B; 32]),
+            epoch: 9,
+            min_robot_epoch: 2,
+            pruned_before_ns: 42_000,
+            device_pruned_before_ns: 84_000,
+            revoked_accounts: vec![cerulion_pairing::format::AccountId([0x0C; 32])],
+            revoked_devices: vec![cerulion_pairing::format::PublicKey([0x0D; 32])],
+            issued_at_ns: 50_000,
+            issuer_key: inter_pk,
+        }
+        .sign(&inter_sk);
+        let mut access_v3 = access;
+        access_v3.epoch = 9;
+        access_v3.min_robot_epoch = 2;
+        access_v3.pruned_before_ns = 42_000;
+        access_v3.signed_epoch = Some(URL_SAFE_NO_PAD.encode(signed_v3.to_postcard().unwrap()));
+        let artifact_v3 = epoch_cache_artifact_from(&access_v3).unwrap().unwrap();
+        let bytes_v3 = URL_SAFE_NO_PAD.decode(artifact_v3.as_bytes()).unwrap();
+        let wire_v3 = cerulion_pairing::verify::EpochSyncWire::from_postcard(&bytes_v3).unwrap();
+        assert_eq!(wire_v3.signed_epoch, signed_v3);
     }
 
     /// The WRITE half of `sync_robot_epoch_to_cache` (the part that

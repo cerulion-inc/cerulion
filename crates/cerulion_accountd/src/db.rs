@@ -24,6 +24,17 @@ use crate::session::{ServiceAccountSnapshot, SessionSnapshot};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
+/// Issuance clock skew margin folded into revocation prune windows (5 minutes).
+pub const EPOCH_PRUNE_SKEW_NS: u64 = 5 * 60 * crate::config::SEC_NS;
+
+/// Default retention window for revoked accounts before pruning (24 hours + 5 minutes).
+pub const DEFAULT_ACCOUNT_PRUNE_WINDOW_NS: u64 =
+    cerulion_pairing::format::DEFAULT_SHARE_GRANT_TTL_NS + EPOCH_PRUNE_SKEW_NS;
+
+/// Default retention window for revoked devices before pruning (7 days + 5 minutes).
+pub const DEFAULT_DEVICE_PRUNE_WINDOW_NS: u64 =
+    7 * 24 * 3600 * crate::config::SEC_NS + EPOCH_PRUNE_SKEW_NS;
+
 /// Which session token-hash column a lookup keys on. An enum (not a `&str`) so
 /// the SQL is a hardcoded literal per variant — the column name is never
 /// string-interpolated into a query (defense against a future injection rot).
@@ -84,6 +95,34 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    for (column, decl) in [
+        ("min_robot_epoch", "INTEGER NOT NULL DEFAULT 0"),
+        ("pruned_before_ns", "INTEGER NOT NULL DEFAULT 0"),
+        ("device_pruned_before_ns", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !column_exists(conn, "access_list_epochs", column)? {
+            conn.execute(
+                &format!("ALTER TABLE access_list_epochs ADD COLUMN {column} {decl}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS access_revocations ( \
+            robot_id BLOB NOT NULL, \
+            kind TEXT NOT NULL, \
+            target BLOB NOT NULL, \
+            revoked_at_ns INTEGER NOT NULL, \
+            prune_after_ns INTEGER NOT NULL, \
+            PRIMARY KEY (robot_id, kind, target) \
+        )",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_revocations_prune \
+         ON access_revocations (robot_id, prune_after_ns)",
+        [],
+    )?;
     // The refresh-token reuse window's columns on `sessions`. A row an older build
     // wrote keeps them NULL / 0, so its previous refresh token is never replayable.
     for (column, decl) in [
@@ -251,12 +290,54 @@ pub enum RobotChallengeIssue {
 pub struct EpochRow {
     /// The monotonic epoch number.
     pub epoch: u64,
+    /// Monotonic prune floor counter (incremented by 1 on each prune event).
+    pub min_robot_epoch: u32,
+    /// Account-revocation prune watermark (Unix ns).
+    pub pruned_before_ns: u64,
+    /// Device-revocation prune watermark (Unix ns).
+    pub device_pruned_before_ns: u64,
     /// The revoked account ids (32 bytes each).
     pub revoked_accounts: Vec<[u8; 32]>,
     /// The revoked device (transport) keys (32 bytes each).
     pub revoked_devices: Vec<[u8; 32]>,
     /// Issuance time (Unix ns).
     pub issued_at_ns: u64,
+}
+
+struct PruneStats {
+    pruned_count: usize,
+    min_robot_epoch: u32,
+    pruned_before_ns: u64,
+    device_pruned_before_ns: u64,
+}
+
+/// A persisted share-grant authorization row (`grants` table).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantRow {
+    /// Opaque grant id.
+    pub grant_id: String,
+    /// The authorized subject account.
+    pub subject_account: [u8; 32],
+    /// The target robot id.
+    pub robot_id: [u8; 32],
+    /// Role discriminant (`cerulion_pairing::format::Role`).
+    pub role: u16,
+    /// Capability bitmask (`cerulion_pairing::format::Scope::caps`).
+    pub caps: u64,
+    /// Principal kind discriminant (1 = Human, 2 = Machine).
+    pub principal_kind: u8,
+    /// Delegation depth (0 = direct CA grant).
+    pub delegation_depth: u8,
+    /// Grant validity start (Unix ns).
+    pub not_before_ns: u64,
+    /// Grant validity end (Unix ns).
+    pub not_after_ns: u64,
+    /// Issuance time (Unix ns).
+    pub issued_at_ns: u64,
+    /// Issuing account id.
+    pub issuer: [u8; 32],
+    /// Whether this share authorization has been revoked.
+    pub revoked: bool,
 }
 
 /// One target of a robot access-list revocation: a whole account OR one
@@ -815,27 +896,105 @@ impl Db {
         Ok(row)
     }
 
+    // -- share grant authorizations ------------------------------------------
+
+    /// Persist a share-grant authorization for `subject_account` on `robot_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_grant(
+        &self,
+        subject_account: &[u8; 32],
+        robot_id: &[u8; 32],
+        role: u16,
+        caps: u64,
+        principal_kind: u8,
+        delegation_depth: u8,
+        not_before_ns: u64,
+        not_after_ns: u64,
+        issued_at_ns: u64,
+        issuer: &[u8; 32],
+    ) -> Result<String> {
+        let grant_id = crate::rng::opaque_token()?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO grants \
+             (grant_id, subject_account, robot_id, role, caps, principal_kind, \
+              delegation_depth, not_before_ns, not_after_ns, issued_at_ns, issuer, revoked) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+            params![
+                grant_id,
+                &subject_account[..],
+                &robot_id[..],
+                role as i64,
+                caps as i64,
+                principal_kind as i64,
+                delegation_depth as i64,
+                not_before_ns as i64,
+                not_after_ns as i64,
+                issued_at_ns as i64,
+                &issuer[..],
+            ],
+        )?;
+        Ok(grant_id)
+    }
+
+    /// Return the latest non-revoked share-grant authorization for
+    /// `(robot_id, subject_account)`, if any.
+    pub fn active_grant_for(
+        &self,
+        robot_id: &[u8; 32],
+        subject_account: &[u8; 32],
+    ) -> Result<Option<GrantRow>> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT grant_id, subject_account, robot_id, role, caps, principal_kind, \
+                        delegation_depth, not_before_ns, not_after_ns, issued_at_ns, issuer, revoked \
+                 FROM grants \
+                 WHERE robot_id = ?1 AND subject_account = ?2 AND revoked = 0 \
+                 ORDER BY issued_at_ns DESC LIMIT 1",
+                params![&robot_id[..], &subject_account[..]],
+                |row| {
+                    Ok(GrantRow {
+                        grant_id: row.get(0)?,
+                        subject_account: row
+                            .get::<_, Vec<u8>>(1)?
+                            .try_into()
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        robot_id: row
+                            .get::<_, Vec<u8>>(2)?
+                            .try_into()
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        role: row.get::<_, i64>(3)? as u16,
+                        caps: row.get::<_, i64>(4)? as u64,
+                        principal_kind: row.get::<_, i64>(5)? as u8,
+                        delegation_depth: row.get::<_, i64>(6)? as u8,
+                        not_before_ns: row.get::<_, i64>(7)? as u64,
+                        not_after_ns: row.get::<_, i64>(8)? as u64,
+                        issued_at_ns: row.get::<_, i64>(9)? as u64,
+                        issuer: row
+                            .get::<_, Vec<u8>>(10)?
+                            .try_into()
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        revoked: row.get::<_, i64>(11)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     // -- access-list revocation epochs ---------------------------------------
 
     /// The LATEST (highest-numbered) revocation epoch for a robot, or `None` if the
     /// robot has never had one (a fresh robot with no revocations).
     pub fn latest_epoch(&self, robot_id: &[u8; 32]) -> Result<Option<EpochRow>> {
         let conn = self.lock()?;
-        Ok(conn
-            .query_row(
-                "SELECT epoch, revoked_accounts, revoked_devices, issued_at_ns \
-                 FROM access_list_epochs WHERE robot_id = ?1 ORDER BY epoch DESC LIMIT 1",
-                params![&robot_id[..]],
-                Self::map_epoch,
-            )
-            .optional()?)
+        Self::latest_epoch_in(&conn, robot_id)
     }
 
     /// Insert a NEW revocation epoch for a robot. `epoch` MUST be strictly greater
     /// than any existing epoch for the robot (the caller derives it from
     /// [`Db::latest_epoch`]); a collision on `(robot_id, epoch)` is a
-    /// [`AccountdError::Conflict`] (a concurrent revoke lost the race — the caller
-    /// re-reads + retries).
+    /// [`AccountdError::Conflict`].
     pub fn insert_epoch(
         &self,
         robot_id: &[u8; 32],
@@ -847,8 +1006,9 @@ impl Db {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO access_list_epochs \
-             (robot_id, epoch, revoked_accounts, revoked_devices, issued_at_ns) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (robot_id, epoch, min_robot_epoch, pruned_before_ns, device_pruned_before_ns, \
+              revoked_accounts, revoked_devices, issued_at_ns) \
+             VALUES (?1, ?2, 0, 0, 0, ?3, ?4, ?5)",
             params![
                 &robot_id[..],
                 epoch as i64,
@@ -870,15 +1030,70 @@ impl Db {
         })
     }
 
-    /// ATOMICALLY add a revocation `target` to a robot's set and mint the next epoch,
-    /// under ONE connection lock — the read-modify-write (SELECT latest → compute next
-    /// → INSERT) never yields the lock between the read and the write, so a concurrent
-    /// `add_revocation` on the SAME robot cannot slip an epoch in between and force a
-    /// spurious `Conflict` (the two-acquisition race).
-    /// Concurrent calls serialize on the connection mutex: the first mints epoch N+1,
-    /// the second reads N+1 and mints N+2 (monotonic, no conflict). Returns the NEW
-    /// [`EpochRow`], or `None` if the target was already revoked (idempotent — no new
-    /// epoch minted). `now_ns` stamps the new epoch's `issued_at_ns`.
+    /// Prune expired revocation entries (`prune_after_ns <= now_ns`) for `robot_id`
+    /// under the DB mutex. When at least one entry is pruned, increments
+    /// `min_robot_epoch` by 1 (checked against `i32::MAX`), advances
+    /// `pruned_before_ns` for pruned account entries and `device_pruned_before_ns`
+    /// for pruned device entries, mints the next monotonic epoch, and returns it.
+    /// Returns `Ok(None)` when no entries are eligible for pruning.
+    pub fn prune_epoch(&self, robot_id: &[u8; 32], now_ns: u64) -> Result<Option<EpochRow>> {
+        let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
+        let Some(latest) = Self::latest_epoch_in(&tx, robot_id)? else {
+            return Ok(None);
+        };
+        Self::backfill_revocations_in(&tx, robot_id, &latest)?;
+        let mut accounts = latest.revoked_accounts;
+        let mut devices = latest.revoked_devices;
+        let stats = Self::apply_prune_in(
+            &tx,
+            robot_id,
+            now_ns,
+            &mut accounts,
+            &mut devices,
+            latest.min_robot_epoch,
+            latest.pruned_before_ns,
+            latest.device_pruned_before_ns,
+        )?;
+        if stats.pruned_count == 0 {
+            return Ok(None);
+        }
+        let next = latest
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| AccountdError::Internal("epoch number overflow".into()))?;
+        tx.execute(
+            "INSERT INTO access_list_epochs \
+             (robot_id, epoch, min_robot_epoch, pruned_before_ns, device_pruned_before_ns, \
+              revoked_accounts, revoked_devices, issued_at_ns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &robot_id[..],
+                next as i64,
+                stats.min_robot_epoch as i64,
+                stats.pruned_before_ns as i64,
+                stats.device_pruned_before_ns as i64,
+                encode_ids(&accounts),
+                encode_ids(&devices),
+                now_ns as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(EpochRow {
+            epoch: next,
+            min_robot_epoch: stats.min_robot_epoch,
+            pruned_before_ns: stats.pruned_before_ns,
+            device_pruned_before_ns: stats.device_pruned_before_ns,
+            revoked_accounts: accounts,
+            revoked_devices: devices,
+            issued_at_ns: now_ns,
+        }))
+    }
+
+    /// Atomically prune any expired revocations (`prune_after_ns <= now_ns`), add
+    /// `target` to a robot's revocation set, and mint the next epoch under ONE
+    /// connection lock and transaction. Returns the new [`EpochRow`], or `None` if
+    /// `target` was already actively revoked and nothing was pruned (idempotent).
     pub fn add_revocation(
         &self,
         robot_id: &[u8; 32],
@@ -886,17 +1101,19 @@ impl Db {
         now_ns: u64,
     ) -> Result<Option<EpochRow>> {
         let conn = self.lock()?;
+        let tx = conn.unchecked_transaction()?;
 
-        // Read the latest epoch UNDER THE LOCK (no gap before the INSERT below).
-        let latest: Option<EpochRow> = conn
-            .query_row(
-                "SELECT epoch, revoked_accounts, revoked_devices, issued_at_ns \
-                 FROM access_list_epochs WHERE robot_id = ?1 ORDER BY epoch DESC LIMIT 1",
-                params![&robot_id[..]],
-                Self::map_epoch,
-            )
-            .optional()?;
+        let latest = Self::latest_epoch_in(&tx, robot_id)?;
+        if let Some(ref e) = latest {
+            Self::backfill_revocations_in(&tx, robot_id, e)?;
+        }
         let cur_epoch = latest.as_ref().map(|e| e.epoch).unwrap_or(0);
+        let cur_min_robot_epoch = latest.as_ref().map(|e| e.min_robot_epoch).unwrap_or(0);
+        let cur_pruned_before_ns = latest.as_ref().map(|e| e.pruned_before_ns).unwrap_or(0);
+        let cur_device_pruned_before_ns = latest
+            .as_ref()
+            .map(|e| e.device_pruned_before_ns)
+            .unwrap_or(0);
         let mut accounts = latest
             .as_ref()
             .map(|e| e.revoked_accounts.clone())
@@ -906,12 +1123,36 @@ impl Db {
             .map(|e| e.revoked_devices.clone())
             .unwrap_or_default();
 
+        let stats = Self::apply_prune_in(
+            &tx,
+            robot_id,
+            now_ns,
+            &mut accounts,
+            &mut devices,
+            cur_min_robot_epoch,
+            cur_pruned_before_ns,
+            cur_device_pruned_before_ns,
+        )?;
+
         let already_present = match target {
             RevocationTarget::Account(a) => {
+                // Mark any persisted share-grant authorizations revoked so the
+                // account cannot mint a fresh grant after its epoch entry ages out.
+                tx.execute(
+                    "UPDATE grants SET revoked = 1 WHERE robot_id = ?1 AND subject_account = ?2",
+                    params![&robot_id[..], &a[..]],
+                )?;
                 if accounts.contains(&a) {
                     true
                 } else {
                     accounts.push(a);
+                    let prune_after = now_ns.saturating_add(DEFAULT_ACCOUNT_PRUNE_WINDOW_NS);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO access_revocations \
+                         (robot_id, kind, target, revoked_at_ns, prune_after_ns) \
+                         VALUES (?1, 'account', ?2, ?3, ?4)",
+                        params![&robot_id[..], &a[..], now_ns as i64, prune_after as i64],
+                    )?;
                     false
                 }
             }
@@ -920,52 +1161,192 @@ impl Db {
                     true
                 } else {
                     devices.push(d);
+                    let prune_after = now_ns.saturating_add(DEFAULT_DEVICE_PRUNE_WINDOW_NS);
+                    tx.execute(
+                        "INSERT OR REPLACE INTO access_revocations \
+                         (robot_id, kind, target, revoked_at_ns, prune_after_ns) \
+                         VALUES (?1, 'device', ?2, ?3, ?4)",
+                        params![&robot_id[..], &d[..], now_ns as i64, prune_after as i64],
+                    )?;
                     false
                 }
             }
         };
-        if already_present {
+        if already_present && stats.pruned_count == 0 {
+            tx.commit()?;
             return Ok(None);
         }
 
         let next = cur_epoch
             .checked_add(1)
             .ok_or_else(|| AccountdError::Internal("epoch number overflow".into()))?;
-        // INSERT under the SAME lock. A `(robot_id, epoch)` conflict is now impossible
-        // within a process (all Db ops serialize on the connection mutex), so a
-        // constraint violation here is a genuine unexpected error, not the race.
-        conn.execute(
+        tx.execute(
             "INSERT INTO access_list_epochs \
-             (robot_id, epoch, revoked_accounts, revoked_devices, issued_at_ns) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (robot_id, epoch, min_robot_epoch, pruned_before_ns, device_pruned_before_ns, \
+              revoked_accounts, revoked_devices, issued_at_ns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 &robot_id[..],
                 next as i64,
+                stats.min_robot_epoch as i64,
+                stats.pruned_before_ns as i64,
+                stats.device_pruned_before_ns as i64,
                 encode_ids(&accounts),
                 encode_ids(&devices),
                 now_ns as i64,
             ],
         )?;
+        tx.commit()?;
         Ok(Some(EpochRow {
             epoch: next,
+            min_robot_epoch: stats.min_robot_epoch,
+            pruned_before_ns: stats.pruned_before_ns,
+            device_pruned_before_ns: stats.device_pruned_before_ns,
             revoked_accounts: accounts,
             revoked_devices: devices,
             issued_at_ns: now_ns,
         }))
     }
 
+    fn latest_epoch_in(conn: &Connection, robot_id: &[u8; 32]) -> Result<Option<EpochRow>> {
+        Ok(conn
+            .query_row(
+                "SELECT epoch, min_robot_epoch, pruned_before_ns, device_pruned_before_ns, \
+                        revoked_accounts, revoked_devices, issued_at_ns \
+                 FROM access_list_epochs WHERE robot_id = ?1 ORDER BY epoch DESC LIMIT 1",
+                params![&robot_id[..]],
+                Self::map_epoch,
+            )
+            .optional()?)
+    }
+
+    fn backfill_revocations_in(
+        conn: &Connection,
+        robot_id: &[u8; 32],
+        latest: &EpochRow,
+    ) -> Result<()> {
+        let acct_prune = latest
+            .issued_at_ns
+            .saturating_add(DEFAULT_ACCOUNT_PRUNE_WINDOW_NS);
+        for account in &latest.revoked_accounts {
+            conn.execute(
+                "INSERT OR IGNORE INTO access_revocations \
+                 (robot_id, kind, target, revoked_at_ns, prune_after_ns) \
+                 VALUES (?1, 'account', ?2, ?3, ?4)",
+                params![
+                    &robot_id[..],
+                    &account[..],
+                    latest.issued_at_ns as i64,
+                    acct_prune as i64,
+                ],
+            )?;
+        }
+        let dev_prune = latest
+            .issued_at_ns
+            .saturating_add(DEFAULT_DEVICE_PRUNE_WINDOW_NS);
+        for device in &latest.revoked_devices {
+            conn.execute(
+                "INSERT OR IGNORE INTO access_revocations \
+                 (robot_id, kind, target, revoked_at_ns, prune_after_ns) \
+                 VALUES (?1, 'device', ?2, ?3, ?4)",
+                params![
+                    &robot_id[..],
+                    &device[..],
+                    latest.issued_at_ns as i64,
+                    dev_prune as i64,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_prune_in(
+        conn: &Connection,
+        robot_id: &[u8; 32],
+        now_ns: u64,
+        accounts: &mut Vec<[u8; 32]>,
+        devices: &mut Vec<[u8; 32]>,
+        cur_min_robot_epoch: u32,
+        cur_pruned_before_ns: u64,
+        cur_device_pruned_before_ns: u64,
+    ) -> Result<PruneStats> {
+        let mut stmt = conn.prepare(
+            "SELECT kind, target, revoked_at_ns FROM access_revocations \
+             WHERE robot_id = ?1 AND prune_after_ns <= ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![&robot_id[..], now_ns as i64], |row| {
+                let kind: String = row.get(0)?;
+                let target: Vec<u8> = row.get(1)?;
+                let target_arr: [u8; 32] = target
+                    .try_into()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let revoked_at_ns = row.get::<_, i64>(2)? as u64;
+                Ok((kind, target_arr, revoked_at_ns))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if rows.is_empty() {
+            return Ok(PruneStats {
+                pruned_count: 0,
+                min_robot_epoch: cur_min_robot_epoch,
+                pruned_before_ns: cur_pruned_before_ns,
+                device_pruned_before_ns: cur_device_pruned_before_ns,
+            });
+        }
+
+        let mut max_account_revoked_at_ns = 0u64;
+        let mut max_device_revoked_at_ns = 0u64;
+        for (kind, target, revoked_at_ns) in &rows {
+            match kind.as_str() {
+                "account" => {
+                    max_account_revoked_at_ns = max_account_revoked_at_ns.max(*revoked_at_ns);
+                    accounts.retain(|a| a != target);
+                }
+                "device" => {
+                    max_device_revoked_at_ns = max_device_revoked_at_ns.max(*revoked_at_ns);
+                    devices.retain(|d| d != target);
+                }
+                _ => {}
+            }
+        }
+        conn.execute(
+            "DELETE FROM access_revocations WHERE robot_id = ?1 AND prune_after_ns <= ?2",
+            params![&robot_id[..], now_ns as i64],
+        )?;
+        if cur_min_robot_epoch >= i32::MAX as u32 {
+            return Err(AccountdError::Internal(
+                "min_robot_epoch overflow (exceeded i32::MAX)".into(),
+            ));
+        }
+        Ok(PruneStats {
+            pruned_count: rows.len(),
+            min_robot_epoch: cur_min_robot_epoch + 1,
+            pruned_before_ns: cur_pruned_before_ns.max(max_account_revoked_at_ns),
+            device_pruned_before_ns: cur_device_pruned_before_ns.max(max_device_revoked_at_ns),
+        })
+    }
+
     fn map_epoch(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpochRow> {
+        let min_robot_epoch_i64 = row.get::<_, i64>(1)?;
+        let min_robot_epoch =
+            u32::try_from(min_robot_epoch_i64).map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(EpochRow {
             epoch: row.get::<_, i64>(0)? as u64,
-            revoked_accounts: decode_ids(&row.get::<_, Vec<u8>>(1)?).map_err(|e| {
+            min_robot_epoch,
+            pruned_before_ns: row.get::<_, i64>(2)? as u64,
+            device_pruned_before_ns: row.get::<_, i64>(3)? as u64,
+            revoked_accounts: decode_ids(&row.get::<_, Vec<u8>>(4)?).map_err(|e| {
                 tracing::error!(error = %e, "corrupt access_list_epochs revoked_accounts blob");
                 rusqlite::Error::InvalidQuery
             })?,
-            revoked_devices: decode_ids(&row.get::<_, Vec<u8>>(2)?).map_err(|e| {
+            revoked_devices: decode_ids(&row.get::<_, Vec<u8>>(5)?).map_err(|e| {
                 tracing::error!(error = %e, "corrupt access_list_epochs revoked_devices blob");
                 rusqlite::Error::InvalidQuery
             })?,
-            issued_at_ns: row.get::<_, i64>(3)? as u64,
+            issued_at_ns: row.get::<_, i64>(6)? as u64,
         })
     }
 

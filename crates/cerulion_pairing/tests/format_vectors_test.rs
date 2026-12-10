@@ -77,6 +77,30 @@ fn oracle_epoch(e: &AccessListEpoch) -> Vec<u8> {
     o
 }
 
+fn oracle_epoch_v3(e: &AccessListEpoch) -> Vec<u8> {
+    let mut o = Vec::new();
+    let domain = b"cerulion-pairing:access-epoch:v3";
+    o.extend_from_slice(&le32(domain.len()));
+    o.extend_from_slice(domain);
+    o.extend_from_slice(&e.version.to_le_bytes());
+    o.extend_from_slice(&e.robot.0);
+    o.extend_from_slice(&e.epoch.to_le_bytes());
+    o.extend_from_slice(&e.min_robot_epoch.to_le_bytes());
+    o.extend_from_slice(&e.pruned_before_ns.to_le_bytes());
+    o.extend_from_slice(&e.device_pruned_before_ns.to_le_bytes());
+    o.extend_from_slice(&le32(e.revoked_accounts.len()));
+    for a in &e.revoked_accounts {
+        o.extend_from_slice(&a.0);
+    }
+    o.extend_from_slice(&le32(e.revoked_devices.len()));
+    for d in &e.revoked_devices {
+        o.extend_from_slice(&d.0);
+    }
+    o.extend_from_slice(&e.issued_at_ns.to_le_bytes());
+    o.extend_from_slice(&e.issuer_key.0);
+    o
+}
+
 fn oracle_intermediate(i: &IntermediateCert) -> Vec<u8> {
     let mut o = Vec::new();
     let domain = b"cerulion-pairing:intermediate-cert:v1";
@@ -217,9 +241,12 @@ fn grant_signing_bytes_match_hand_oracle() {
 #[test]
 fn epoch_signing_bytes_match_hand_oracle_including_the_revoked_collection() {
     let e = AccessListEpoch {
-        version: 1,
+        version: EPOCH_FORMAT_VERSION_V2,
         robot: RobotId([0x55; 32]),
         epoch: 7,
+        min_robot_epoch: 0,
+        pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![AccountId([0x01; 32]), AccountId([0x02; 32])],
         // A non-empty device set exercises the appended collection.
         revoked_devices: vec![PublicKey([0x0A; 32]), PublicKey([0x0B; 32])],
@@ -238,13 +265,98 @@ fn epoch_signing_bytes_match_hand_oracle_including_the_revoked_collection() {
     assert_ne!(e.signing_payload(), e0.signing_payload());
 
     // Dropping the DEVICE set (accounts unchanged) also changes the
-    // payload — the device collection is genuinely part of the signed bytes.
+    // payload; the device collection is genuinely part of the signed bytes.
     let e_no_dev = AccessListEpoch {
         revoked_devices: vec![],
         ..e.clone()
     };
     assert_eq!(e_no_dev.signing_payload(), oracle_epoch(&e_no_dev));
     assert_ne!(e.signing_payload(), e_no_dev.signing_payload());
+}
+
+#[test]
+fn epoch_v3_signing_bytes_and_postcard_match_hand_oracles() {
+    let inter = common::sk(3);
+    let e = AccessListEpoch {
+        version: EPOCH_FORMAT_VERSION_V3,
+        robot: RobotId([0x55; 32]),
+        epoch: 12,
+        min_robot_epoch: 3,
+        pruned_before_ns: 9_876_543_210,
+        device_pruned_before_ns: 4_321_098_765,
+        revoked_accounts: vec![AccountId([0x01; 32]), AccountId([0x02; 32])],
+        revoked_devices: vec![PublicKey([0x0A; 32])],
+        issued_at_ns: 10_000_000_000,
+        issuer_key: common::pk(&inter),
+    };
+    let got = e.signing_payload();
+    assert_eq!(got, oracle_epoch_v3(&e));
+    assert_eq!(e.signing_payload_v3(), oracle_epoch_v3(&e));
+    assert_ne!(got, e.signing_payload_v2());
+
+    // Mutating any prune floor field changes the signing bytes.
+    let mut m_floor = e.clone();
+    m_floor.min_robot_epoch = 4;
+    assert_ne!(m_floor.signing_payload(), got);
+    let mut m_watermark = e.clone();
+    m_watermark.pruned_before_ns = 9_876_543_211;
+    assert_ne!(m_watermark.signing_payload(), got);
+    let mut m_dev_watermark = e.clone();
+    m_dev_watermark.device_pruned_before_ns = 4_321_098_766;
+    assert_ne!(m_dev_watermark.signing_payload(), got);
+
+    // Postcard round-trip via SignedEpoch::to_postcard / from_postcard.
+    let signed_v3 = e.sign(&inter);
+    let encoded_v3 = signed_v3.to_postcard().unwrap();
+    let decoded_v3 = SignedEpoch::from_postcard(&encoded_v3).unwrap();
+    assert_eq!(decoded_v3, signed_v3);
+    assert_eq!(decoded_v3.epoch_data.version, EPOCH_FORMAT_VERSION_V3);
+    assert_eq!(decoded_v3.epoch_data.min_robot_epoch, 3);
+    assert_eq!(decoded_v3.epoch_data.pruned_before_ns, 9_876_543_210);
+    assert_eq!(decoded_v3.epoch_data.device_pruned_before_ns, 4_321_098_765);
+
+    // Trailing bytes on a SignedEpoch blob are refused loudly.
+    let mut with_tail = encoded_v3.clone();
+    with_tail.push(0x00);
+    assert!(SignedEpoch::from_postcard(&with_tail).is_err());
+
+    // Unknown epoch version is refused loudly on both encode and decode.
+    let mut bad_ver = signed_v3.clone();
+    bad_ver.epoch_data.version = 99;
+    assert!(bad_ver.to_postcard().is_err());
+    let bad_wire = [99u8, 0, 0, 0];
+    assert!(SignedEpoch::from_postcard(&bad_wire).is_err());
+
+    // Version 1 (v2) with non-zero prune floor is refused on serialize.
+    let mut invalid_v2 = signed_v3.clone();
+    invalid_v2.epoch_data.version = EPOCH_FORMAT_VERSION_V2;
+    assert!(invalid_v2.to_postcard().is_err());
+
+    // Version 1 (v2) with zero prune floor encodes/decodes cleanly and hydrates to 0, 0.
+    let signed_v2 = common::make_epoch_with_devices(
+        RobotId([0x55; 32]),
+        7,
+        vec![AccountId([0x01; 32])],
+        vec![PublicKey([0x0A; 32])],
+        common::pk(&inter),
+        123,
+    )
+    .sign(&inter);
+    let encoded_v2 = signed_v2.to_postcard().unwrap();
+    let decoded_v2 = SignedEpoch::from_postcard(&encoded_v2).unwrap();
+    assert_eq!(decoded_v2, signed_v2);
+    assert_eq!(decoded_v2.epoch_data.min_robot_epoch, 0);
+    assert_eq!(decoded_v2.epoch_data.pruned_before_ns, 0);
+
+    // EpochSyncWire round-trips a v3 epoch cleanly too.
+    let wire = cerulion_pairing::verify::EpochSyncWire::new(
+        common::make_intermediate(common::pk(&inter), common::wide_validity(), 5)
+            .sign_by_roots(&[&common::sk(1), &common::sk(2)]),
+        signed_v3,
+    );
+    let wire_bytes = wire.to_postcard().unwrap();
+    let wire_decoded = cerulion_pairing::verify::EpochSyncWire::from_postcard(&wire_bytes).unwrap();
+    assert_eq!(wire_decoded, wire);
 }
 
 #[test]
