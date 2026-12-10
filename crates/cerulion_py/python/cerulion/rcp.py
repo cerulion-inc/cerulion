@@ -507,10 +507,11 @@ class RcpClient:
     def close(self) -> None:
         """Terminate the active MCP session with HTTP DELETE, if one was assigned."""
         session_id = self._session_id
-        self._reset_session()
         if session_id is None:
+            self._reset_session()
             return
         headers = self._base_headers(session_id_override=session_id)
+        self._reset_session()
         conn = self._open_connection()
         try:
             conn.request("DELETE", self._endpoint.target, headers=headers)

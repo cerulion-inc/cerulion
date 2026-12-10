@@ -46,6 +46,7 @@ class RecordedRequest:
 class MockRcpState:
     expected_token: str | None = "secret-token"
     session_id: str | None = "sess-42"
+    negotiated_protocol_version: str | None = None
     use_sse: bool = False
     keep_sse_open: bool = False
     sse_emit_notification: bool = False
@@ -262,7 +263,8 @@ class MockRcpServer:
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": {
-                                "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                                "protocolVersion": state.negotiated_protocol_version
+                                or params.get("protocolVersion", "2025-06-18"),
                                 "capabilities": {"resources": {}, "tools": {}},
                                 "serverInfo": {"name": "cerulion-rcp", "version": "0.1.0"},
                             },
@@ -851,4 +853,18 @@ def test_insecure_plain_http_credential_guard():
         allow_insecure_http=True,
     )
     assert opted_in.lease_id == "lease-1"
+
+
+def test_close_sends_negotiated_protocol_version():
+    state = MockRcpState(negotiated_protocol_version="2025-03-26")
+    with MockRcpServer(state) as srv:
+        with RcpClient(srv.mcp_url(), token="secret-token", protocol_version="2025-06-18") as c:
+            assert c.protocol_version == "2025-03-26"
+            c.read_graph()
+        assert c.protocol_version == "2025-06-18"
+
+    delete_req = state.requests[-1]
+    assert delete_req.method == "DELETE"
+    assert delete_req.headers[SESSION_ID_HEADER.lower()] == "sess-42"
+    assert delete_req.headers[PROTOCOL_VERSION_HEADER.lower()] == "2025-03-26"
 
