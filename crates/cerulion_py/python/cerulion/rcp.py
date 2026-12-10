@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from typing import Any, Self
 from urllib.parse import urlsplit
 
+from cerulion._version import __version__ as CLIENT_VERSION
+
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 DEFAULT_TIMEOUT = 30.0
 CLIENT_NAME = "cerulion-py"
-CLIENT_VERSION = "0.1.0"
 
 GRAPH_URI = "robot://graph"
 STATE_URI_PREFIX = "robot://state/"

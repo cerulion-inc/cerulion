@@ -4,10 +4,38 @@ build-backend = "maturin"
 
 [project]
 name = "cerulion"
-version = "0.1.0"
+dynamic = ["version"]
+description = "Python client for Cerulion RCP and local shared-memory transport"
+readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
-dependencies = ["numpy>=1.26"]
+license-files = ["*LICENSE*", "NOTICE"]
+authors = [{ name = "Cerulion Inc." }]
+keywords = ["robotics", "rcp", "mcp", "ros2", "zero-copy", "shared-memory"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26; implementation_name == 'cpython' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
+]
+
+[project.urls]
+Homepage = "https://cerulion.com"
+Documentation = "https://github.com/cerulion-inc/cerulion/blob/main/docs/python.md"
+Repository = "https://github.com/cerulion-inc/cerulion"
+Issues = "https://github.com/cerulion-inc/cerulion/issues"
+Changelog = "https://github.com/cerulion-inc/cerulion/blob/main/CHANGELOG.md"
 
 [tool.maturin]
 python-source = "python"

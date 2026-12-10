@@ -472,7 +472,7 @@ def _handle_tool_call(
     )
 
 
-def test_exports_and_pure_python_import_without_native():
+def test_exports_and_pure_python_import_without_native(tmp_path):
     assert cerulion.RcpClient is RcpClient
     assert cerulion.RcpError is RcpError
     assert issubclass(RcpAuthError, RcpError)
@@ -499,12 +499,29 @@ def test_exports_and_pure_python_import_without_native():
         check=False,
         capture_output=True,
         text=True,
-        cwd="/tmp",
+        cwd=tmp_path,
         env=env,
         timeout=15,
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "pure-ok"
+
+
+def test_hero_sample_lists_tools(monkeypatch):
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    sample = readme.read_text(encoding="utf-8").split("```python\n", 1)[1].split("```", 1)[0]
+    endpoint = "http://127.0.0.1:7801/mcp"
+    assert sample.count(endpoint) == 1
+
+    monkeypatch.setenv("CERULION_RCP_TOKEN", "secret-token")
+    namespace = {}
+    state = MockRcpState()
+    with MockRcpServer(state) as server:
+        exec(compile(sample.replace(endpoint, server.mcp_url()), str(readme), "exec"), namespace)
+
+    assert [tool["name"] for tool in namespace["tools"]] == ["arm.step", "estop", "estop_clear"]
+    assert state.requests[0].body["params"]["clientInfo"]["version"] == cerulion.__version__
+    assert state.requests[-1].method == "DELETE"
 
 
 @pytest.mark.parametrize("use_sse", [False, True], ids=["json", "sse"])
@@ -541,6 +558,7 @@ def test_session_lifecycle_graph_state_tools_and_delete(use_sse: bool):
 
     init_req = state.requests[0]
     assert init_req.body["method"] == "initialize"
+    assert init_req.body["params"]["clientInfo"]["version"] == cerulion.__version__
     assert init_req.headers["authorization"] == "Bearer secret-token"
     assert "text/event-stream" in init_req.headers["accept"]
     assert SESSION_ID_HEADER.lower() not in init_req.headers

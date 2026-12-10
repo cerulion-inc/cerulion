@@ -245,11 +245,14 @@ def write_builtin_stubs(directory):
 def write_workspace_stubs(out_dir, schemas=None):
     """Write the partial stub package of the bound workspace (or of
     ``schemas``) under ``out_dir``: ``cerulion-stubs/py.typed`` reading
-    ``partial``, ``msgs/__init__.pyi`` (the top of ``cerulion.msgs``, with
+    ``partial``, ``__init__.pyi`` copied from the installed ``cerulion``
+    package, ``msgs/__init__.pyi`` (the top of ``cerulion.msgs``, with
     any package-less messages) and ``msgs/<package>.pyi`` for every package
     of the set and every built-in package, unchanged built-ins included.
     The ``cerulion-stubs`` directory is replaced. Returns the paths
     written."""
+    import cerulion
+
     if schemas is None:
         from cerulion.msgs import _message_set
 
@@ -258,8 +261,12 @@ def write_workspace_stubs(out_dir, schemas=None):
     root = os.path.join(out_dir, "cerulion-stubs")
     if os.path.isdir(root):
         shutil.rmtree(root)
+    package_stub = os.path.join(os.path.dirname(os.path.abspath(cerulion.__file__)), "__init__.pyi")
+    with open(package_stub, encoding="utf-8") as handle:
+        package_stub_text = handle.read()
     written = [
         _write(os.path.join(root, "py.typed"), "partial\n"),
+        _write(os.path.join(root, "__init__.pyi"), package_stub_text),
         _write(os.path.join(root, "msgs", "__init__.pyi"), render_module(schemas, None)),
     ]
     for module in sorted(_modules(schemas) | _modules(builtins)):
