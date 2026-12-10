@@ -1627,6 +1627,9 @@ pub struct ReplayOptions {
     /// the frame stays byte-exact; a tolerance that only relaxes to `bit_exact`
     /// (or targets no field) leaves the replay byte-identical.
     pub tolerance_path: Option<PathBuf>,
+    /// Built-in tolerance profile (`--tolerance-profile strict|cross-arch`).
+    /// Mutually exclusive with `tolerance_path`.
+    pub tolerance_profile: Option<crate::tolerance::ToleranceProfile>,
     /// `--strict-state`. On a replay that RESUMES from a
     /// recorded checkpoint, refuse if any executed node declares no restorable
     /// state rather than running it from its constructor.
@@ -1930,7 +1933,12 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
     //     the engine constructs the runtime (`run_engine` → `build_runtime`),
     //     so a bad tolerance document fails FAST without loading a node cdylib
     //     or touching the transport. Any failure is `ToleranceInvalid` (exit 4).
-    let tolerance = validate_tolerance(opts.tolerance_path.as_deref(), &config, &workspace_root)?;
+    let tolerance = validate_tolerance(
+        opts.tolerance_path.as_deref(),
+        opts.tolerance_profile,
+        &config,
+        &workspace_root,
+    )?;
 
     // 5. Trace manifests — EVERY worker rank's node-id table (index == rank,
     //    contiguity-validated); STRICT record gate on the SAME single pass:
@@ -2267,6 +2275,7 @@ pub fn run_replay(bag: &Path, opts: ReplayOptions) -> Result<ReplayOutcome, Repl
         report_path: opts.report_path,
         fire_tap: None,
         tolerance,
+        tolerance_profile: opts.tolerance_profile,
         strict_state: opts.strict_state,
         allow_param_change: opts.allow_param_change,
         ros2_entries_skipped,
@@ -2388,9 +2397,38 @@ fn detect_schema_drift(
 /// and the rest byte-exact; an untargeted topic stays byte-exact).
 fn validate_tolerance(
     tolerance_path: Option<&Path>,
+    tolerance_profile: Option<crate::tolerance::ToleranceProfile>,
     config: &cerulion_core::graph::GraphConfig,
     workspace_root: &Path,
 ) -> Result<Option<CompiledTolerance>, ReplayError> {
+    if tolerance_path.is_some() && tolerance_profile.is_some() {
+        return Err(ReplayError::ToleranceInvalid {
+            reason: "`--tolerance` and `--tolerance-profile` are mutually exclusive; pass either \
+                     a tolerance YAML file or a built-in profile, not both"
+                .to_string(),
+        });
+    }
+    if let Some(profile) = tolerance_profile {
+        let registry =
+            crate::replay_field_registry::FieldRegistry::from_graph(config, workspace_root);
+        let Some(spec) = profile.synthesize_spec(&registry) else {
+            tracing::info!(
+                tolerance_profile = %profile,
+                "replay: built-in strict tolerance profile active (bit-exact on every field)"
+            );
+            return Ok(None);
+        };
+        spec.validate(&registry)
+            .map_err(|reason| ReplayError::ToleranceInvalid { reason })?;
+        tracing::info!(
+            tolerance_profile = %profile,
+            topics = spec.topics.len(),
+            max_ulps = crate::tolerance::CROSS_ARCH_MAX_ULPS,
+            "replay: built-in cross-arch tolerance profile synthesized (float fields use ULP \
+             bounds; integer, bool, string, bytes, and nested fields stay bit-exact)"
+        );
+        return Ok(Some(CompiledTolerance { spec, registry }));
+    }
     let path = match tolerance_path {
         Some(p) => p,
         None => return Ok(None),
@@ -2546,6 +2584,17 @@ fn stamped_trace_format(reader: &BagReader) -> u32 {
 /// A bag READ error (corrupt summary) stays a real `Err` (exit 2), same as
 /// every other attachment fetch.
 fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, ReplayError> {
+    let provenance = match reader.provenance() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!(
+                metadata = cerulion_bag::PROVENANCE_METADATA_NAME,
+                error = %e,
+                "replay: could not read provenance metadata for host-mismatch check"
+            );
+            None
+        }
+    };
     let att =
         match reader
             .attachment(RECORDER_ATTACHMENT)
@@ -2555,11 +2604,20 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
             })? {
             Some(att) => att,
             None => {
+                if let Some(prov) = &provenance {
+                    warn_on_host_identity_mismatch(
+                        prov.known_target_arch(),
+                        prov.known_target_os(),
+                        prov.known_cerulion_version(),
+                        std::env::consts::ARCH,
+                        std::env::consts::OS,
+                    );
+                }
                 return Ok(RecorderRead {
                     info: None,
                     unknown_coordination: None,
                     driver_stamp: replay_engine::RecordedDriverStamp::Absent,
-                })
+                });
             }
         };
     let invalid = |reason: String| ReplayError::BagInvalidAttachment {
@@ -2674,7 +2732,19 @@ fn read_recorder_info(reader: &BagReader, bag: &Path) -> Result<RecorderRead, Re
     // mismatch on a field it actually read, so a bag whose `arch` is unreadable
     // and whose `os` is not still gets the `os` half of the advisory instead of
     // losing both.
-    warn_on_recorder_host_mismatch(&info, std::env::consts::ARCH, std::env::consts::OS);
+    warn_on_host_identity_mismatch(
+        info.arch
+            .as_deref()
+            .or_else(|| provenance.as_ref().and_then(|p| p.known_target_arch())),
+        info.os
+            .as_deref()
+            .or_else(|| provenance.as_ref().and_then(|p| p.known_target_os())),
+        info.cerulion_version
+            .as_deref()
+            .or_else(|| provenance.as_ref().and_then(|p| p.known_cerulion_version())),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
     Ok(RecorderRead {
         info: Some(info),
         unknown_coordination,
@@ -2771,20 +2841,37 @@ fn read_record_health(reader: &BagReader, bag: &Path) -> Result<RecordHealthRepo
 /// recording host's arch" into "you are replaying cross-arch", which is a
 /// positive claim about a bag nobody measured. An absent value renders as
 /// `<unknown>` in the structured fields for the same reason.
+#[cfg_attr(not(test), allow(dead_code))]
 fn warn_on_recorder_host_mismatch(info: &RecorderInfo, host_arch: &str, host_os: &str) {
-    let arch_mismatch = info.arch.as_deref().is_some_and(|a| a != host_arch);
-    let os_mismatch = info.os.as_deref().is_some_and(|o| o != host_os);
+    warn_on_host_identity_mismatch(
+        info.arch.as_deref(),
+        info.os.as_deref(),
+        info.cerulion_version.as_deref(),
+        host_arch,
+        host_os,
+    );
+}
+
+fn warn_on_host_identity_mismatch(
+    recorded_arch: Option<&str>,
+    recorded_os: Option<&str>,
+    recorded_cerulion_version: Option<&str>,
+    host_arch: &str,
+    host_os: &str,
+) {
+    let arch_mismatch = recorded_arch.is_some_and(|a| a != host_arch);
+    let os_mismatch = recorded_os.is_some_and(|o| o != host_os);
     if arch_mismatch || os_mismatch {
         let unknown = "<unknown>";
         tracing::warn!(
-            recorded_arch = %info.arch.as_deref().unwrap_or(unknown),
+            recorded_arch = %recorded_arch.unwrap_or(unknown),
             host_arch = %host_arch,
-            recorded_os = %info.os.as_deref().unwrap_or(unknown),
+            recorded_os = %recorded_os.unwrap_or(unknown),
             host_os = %host_os,
-            recorded_cerulion_version = %info.cerulion_version.as_deref().unwrap_or(unknown),
-            "cross-architecture/OS replay: float/libm results MAY differ in ULPs — a \
+            recorded_cerulion_version = %recorded_cerulion_version.unwrap_or(unknown),
+            "cross-architecture/OS replay: float/libm results MAY differ in ULPs; a \
              byte-mismatch on transcendental-heavy nodes may be arch skew, not a regression; \
-             a tolerance file is the remedy"
+             pass `--tolerance-profile cross-arch` or a tolerance file is the remedy"
         );
     }
 }
@@ -4431,5 +4518,103 @@ mod resim_identity_tests {
         ] {
             assert_ne!(a, b, "every decline reason must be distinguishable");
         }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn provenance_arch_mismatch_warns_even_without_recorder_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let bag_path = dir.path().join("prov_only.mcap");
+        let other_arch = if std::env::consts::ARCH == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        let prov = cerulion_bag::BagProvenance {
+            git_commit: "0123456789abcdef".to_string(),
+            git_dirty: "false".to_string(),
+            target_arch: other_arch.to_string(),
+            target_os: std::env::consts::OS.to_string(),
+            binary_sha256: "11".repeat(32),
+            cerulion_version: "2.1.0".to_string(),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let mut w = cerulion_bag::BagWriter::create(
+            &bag_path,
+            cerulion_bag::BagWriterConfig::default(),
+            &[],
+        )
+        .unwrap();
+        w.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &prov.to_metadata())
+            .unwrap();
+        w.write_chunk(|_c| Ok(())).unwrap();
+        w.finalize().unwrap();
+
+        let reader = cerulion_bag::BagReader::open(&bag_path).unwrap();
+        let read = super::read_recorder_info(&reader, &bag_path).unwrap();
+        assert!(read.info.is_none());
+        assert!(
+            logs_contain("cross-architecture/OS replay")
+                && logs_contain("--tolerance-profile cross-arch")
+                && logs_contain(other_arch),
+            "expected cross-arch warning citing --tolerance-profile cross-arch"
+        );
+    }
+
+    #[test]
+    fn validate_tolerance_supports_profiles_and_refuses_conflict() {
+        let config = cerulion_core::graph::parse_graph(
+            "name: tp\nprefix: tp\nnodes:\n  - id: arm\n    type: t\n    outputs:\n      - name: out\n        schema: sensor_msgs/JointState\n        topic: /tp/arm/out\n",
+        )
+        .expect("graph parses");
+        let root = tempfile::tempdir().unwrap();
+
+        // Strict profile returns None (pure bit-exact).
+        let strict = super::validate_tolerance(
+            None,
+            Some(crate::tolerance::ToleranceProfile::Strict),
+            &config,
+            root.path(),
+        )
+        .expect("strict profile succeeds");
+        assert!(strict.is_none());
+
+        // CrossArch profile synthesizes and passes validate() on real ROS 2 JointState
+        // (which contains nested Header + string[] name + float64[] arrays) without exit 4.
+        let cross = super::validate_tolerance(
+            None,
+            Some(crate::tolerance::ToleranceProfile::CrossArch),
+            &config,
+            root.path(),
+        )
+        .expect("cross-arch profile validates cleanly on JointState")
+        .expect("cross-arch returns compiled tolerance");
+        assert_eq!(
+            cross.spec.resolve("/tp/arm/out", "position"),
+            &crate::tolerance::MetricKind::MaxUlp {
+                max_ulps: crate::tolerance::CROSS_ARCH_MAX_ULPS
+            }
+        );
+        assert_eq!(
+            cross.spec.resolve("/tp/arm/out", "header"),
+            &crate::tolerance::MetricKind::BitExact {}
+        );
+        assert_eq!(
+            cross.spec.resolve("/tp/arm/out", "name"),
+            &crate::tolerance::MetricKind::BitExact {}
+        );
+
+        // Passing both --tolerance and --tolerance-profile is refused.
+        let dummy = root.path().join("t.yaml");
+        let err = super::validate_tolerance(
+            Some(&dummy),
+            Some(crate::tolerance::ToleranceProfile::CrossArch),
+            &config,
+            root.path(),
+        );
+        assert!(matches!(
+            err,
+            Err(super::ReplayError::ToleranceInvalid { .. })
+        ));
     }
 }

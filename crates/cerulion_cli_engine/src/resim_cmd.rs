@@ -113,6 +113,9 @@ pub struct ResimOptions {
     pub report_path: Option<PathBuf>,
     /// `--tolerance PATH` (requires `--verify`).
     pub tolerance_path: Option<PathBuf>,
+    /// `--tolerance-profile <strict|cross-arch>` (requires `--verify`; mutually
+    /// exclusive with `--tolerance`).
+    pub tolerance_profile: Option<crate::tolerance::ToleranceProfile>,
     /// `--strict-state` — refuse the re-execution unless every executed node's
     /// state restored (carried across from `cerulion replay`).
     pub strict_state: bool,
@@ -183,6 +186,8 @@ pub struct PlayFlags {
     pub report: Option<PathBuf>,
     /// `--tolerance PATH` — resim + `--verify` only.
     pub tolerance: Option<PathBuf>,
+    /// `--tolerance-profile <strict|cross-arch>`: resim + `--verify` only.
+    pub tolerance_profile: Option<crate::tolerance::ToleranceProfile>,
     /// `--strict-state` — resim only, in EITHER mode.
     pub strict_state: bool,
     /// `--allow-param-change`: resim only, in EITHER mode.
@@ -271,6 +276,10 @@ const RESIM_ONLY: &[(&str, &str)] = &[
         "a tolerance RELAXES a byte-comparison, and plain playback performs none",
     ),
     (
+        "--tolerance-profile",
+        "a tolerance profile governs byte-comparison verification, and plain playback performs none",
+    ),
+    (
         "--strict-state",
         "there is no node state to restore: playback re-publishes recorded frames \
          and executes nothing",
@@ -326,6 +335,7 @@ pub fn resolve_play_mode(flags: PlayFlags) -> Result<PlayMode, String> {
         start_offset,
         report,
         tolerance,
+        tolerance_profile,
         strict_state,
         allow_param_change,
         record_out,
@@ -340,10 +350,11 @@ pub fn resolve_play_mode(flags: PlayFlags) -> Result<PlayMode, String> {
 
     let Some(raw) = resim else {
         // Playback. Refuse every resim-only flag, in declaration order.
-        let present: [bool; 8] = [
+        let present: [bool; 9] = [
             verify,
             report.is_some(),
             tolerance.is_some(),
+            tolerance_profile.is_some(),
             strict_state,
             allow_param_change,
             record_out.is_some(),
@@ -396,6 +407,7 @@ pub fn resolve_play_mode(flags: PlayFlags) -> Result<PlayMode, String> {
         for (flag, given) in [
             ("--report", report.is_some()),
             ("--tolerance", tolerance.is_some()),
+            ("--tolerance-profile", tolerance_profile.is_some()),
         ] {
             if given {
                 return Err(format!(
@@ -406,6 +418,15 @@ pub fn resolve_play_mode(flags: PlayFlags) -> Result<PlayMode, String> {
                 ));
             }
         }
+    }
+
+    if tolerance.is_some() && tolerance_profile.is_some() {
+        return Err(
+            "`--tolerance` and `--tolerance-profile` cannot be combined: pass either a tolerance \
+             YAML file (`--tolerance <PATH>`) or a built-in profile (`--tolerance-profile \
+             strict|cross-arch`), not both."
+                .to_string(),
+        );
     }
 
     if !verify && feed_index_budget.is_some() {
@@ -445,6 +466,7 @@ pub fn resolve_play_mode(flags: PlayFlags) -> Result<PlayMode, String> {
             duration_bound_ns,
             report_path: report,
             tolerance_path: tolerance,
+            tolerance_profile,
             strict_state,
             allow_param_change,
             record_out_path: record_out,
@@ -1047,6 +1069,7 @@ fn engine_options(o: ResimOptions, verify: bool) -> replay_cmd::ReplayOptions {
         duration_bound_ns,
         report_path,
         tolerance_path,
+        tolerance_profile,
         strict_state,
         allow_param_change,
         record_out_path,
@@ -1059,6 +1082,7 @@ fn engine_options(o: ResimOptions, verify: bool) -> replay_cmd::ReplayOptions {
         verifier_record_budget,
         report_path,
         tolerance_path,
+        tolerance_profile,
         strict_state,
         allow_param_change,
         record_out_path,
@@ -1390,6 +1414,7 @@ mod tests {
                     duration_bound_ns: Some(12_000_000_000),
                     report_path: Some(PathBuf::from("/tmp/r.json")),
                     tolerance_path: Some(PathBuf::from("/tmp/t.yaml")),
+                    tolerance_profile: None,
                     strict_state: true,
                     allow_param_change: true,
                     record_out_path: None,
@@ -2469,6 +2494,7 @@ mod tests {
                 duration_bound_ns: Some(7_000_000_000),
                 report_path: Some(PathBuf::from("/tmp/r.json")),
                 tolerance_path: Some(PathBuf::from("/tmp/t.yaml")),
+                tolerance_profile: Some(crate::tolerance::ToleranceProfile::CrossArch),
                 strict_state: true,
                 allow_param_change: true,
                 record_out_path: Some(PathBuf::from("/tmp/o.mcap")),
@@ -2495,6 +2521,11 @@ mod tests {
             got.tolerance_path.as_deref(),
             Some(Path::new("/tmp/t.yaml"))
         );
+        assert_eq!(
+            got.tolerance_profile,
+            Some(crate::tolerance::ToleranceProfile::CrossArch),
+            "`--tolerance-profile` must reach the engine"
+        );
         assert!(
             got.strict_state,
             "`--strict-state` must reach the engine — it is INERT on a \
@@ -2516,6 +2547,7 @@ mod tests {
         assert_eq!(none.duration_bound_ns, None);
         assert!(none.report_path.is_none());
         assert!(none.tolerance_path.is_none());
+        assert!(none.tolerance_profile.is_none());
         assert!(!none.strict_state);
         assert!(!none.allow_param_change);
         assert!(none.record_out_path.is_none());
@@ -2531,5 +2563,57 @@ mod tests {
         // makes CI announce a regression that does not exist.
         assert_ne!(EXIT_USAGE, EXIT_PASS);
         assert_ne!(EXIT_USAGE, EXIT_VIOLATION);
+    }
+
+    #[test]
+    fn tolerance_profile_requires_resim_verify_and_conflicts_with_tolerance_file() {
+        // Without --resim: refused as resim-only.
+        let err = resolve_play_mode(PlayFlags {
+            tolerance_profile: Some(crate::tolerance::ToleranceProfile::CrossArch),
+            ..PlayFlags::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("--tolerance-profile"), "got: {err}");
+        assert!(err.contains("--resim"), "got: {err}");
+
+        // With --resim all but without --verify: refused as verify-only.
+        let err = resolve_play_mode(PlayFlags {
+            resim: Some("all".into()),
+            tolerance_profile: Some(crate::tolerance::ToleranceProfile::CrossArch),
+            ..PlayFlags::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("--tolerance-profile"), "got: {err}");
+        assert!(err.contains("--verify"), "got: {err}");
+
+        // Combined with --tolerance: mutually exclusive.
+        let err = resolve_play_mode(PlayFlags {
+            resim: Some("all".into()),
+            verify: true,
+            tolerance: Some(PathBuf::from("/tmp/t.yaml")),
+            tolerance_profile: Some(crate::tolerance::ToleranceProfile::CrossArch),
+            ..PlayFlags::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("--tolerance"), "got: {err}");
+        assert!(err.contains("--tolerance-profile"), "got: {err}");
+
+        // Legal with --resim all --verify.
+        for profile in [
+            crate::tolerance::ToleranceProfile::Strict,
+            crate::tolerance::ToleranceProfile::CrossArch,
+        ] {
+            let mode = resolve_play_mode(PlayFlags {
+                resim: Some("all".into()),
+                verify: true,
+                tolerance_profile: Some(profile),
+                ..PlayFlags::default()
+            })
+            .expect("legal resim --verify --tolerance-profile");
+            let PlayMode::Resim { options, .. } = mode else {
+                panic!("expected resim mode");
+            };
+            assert_eq!(options.tolerance_profile, Some(profile));
+        }
     }
 }

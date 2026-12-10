@@ -2200,21 +2200,73 @@ impl BagReader {
         Ok(self.attachments()?.into_iter().find(|a| a.name == name))
     }
 
-    /// All MCAP Metadata records (via the summary's metadata index).
+    /// All MCAP Metadata records (via the summary's metadata index, falling
+    /// back to top-level data-section records when a finalized bag omits
+    /// metadata indexes without reporting zero metadata records).
     pub fn metadata(&self) -> BagResult<Vec<BagMetadata>> {
         let summary = match mcap::Summary::read(&self.data)? {
             Some(s) => s,
             None => return Ok(Vec::new()),
         };
-        let mut out = Vec::with_capacity(summary.metadata_indexes.len());
-        for index in &summary.metadata_indexes {
-            let m = mcap::read::metadata(&self.data, index)?;
-            out.push(BagMetadata {
-                name: m.name,
-                metadata: m.metadata,
-            });
+        if !summary.metadata_indexes.is_empty() {
+            let mut out = Vec::with_capacity(summary.metadata_indexes.len());
+            for index in &summary.metadata_indexes {
+                let m = mcap::read::metadata(&self.data, index)?;
+                out.push(BagMetadata {
+                    name: m.name,
+                    metadata: m.metadata,
+                });
+            }
+            return Ok(out);
         }
-        Ok(out)
+        if summary
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.metadata_count == 0)
+        {
+            return Ok(Vec::new());
+        }
+        let (_, metadata) = self.data_section_attachments_and_metadata()?;
+        Ok(metadata)
+    }
+
+    /// The first MCAP Metadata record with the given `name`, if present.
+    ///
+    /// Uses the summary's metadata index when available and falls back to
+    /// scanning top-level data-section records (skipping chunk bodies without
+    /// decompressing) when a finalized bag omits metadata indexes.
+    pub fn metadata_by_name(&self, name: &str) -> BagResult<Option<BagMetadata>> {
+        let summary = match mcap::Summary::read(&self.data)? {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        if !summary.metadata_indexes.is_empty() {
+            if let Some(index) = summary.metadata_indexes.iter().find(|i| i.name == name) {
+                let m = mcap::read::metadata(&self.data, index)?;
+                return Ok(Some(BagMetadata {
+                    name: m.name,
+                    metadata: m.metadata,
+                }));
+            }
+            return Ok(None);
+        }
+        if summary
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.metadata_count == 0)
+        {
+            return Ok(None);
+        }
+        let (_, metadata) = self.data_section_attachments_and_metadata()?;
+        Ok(metadata.into_iter().find(|m| m.name == name))
+    }
+
+    /// The bag's `cerulion.provenance` MCAP Metadata record, parsed into
+    /// [`crate::BagProvenance`], if present.
+    pub fn provenance(&self) -> BagResult<Option<crate::BagProvenance>> {
+        Ok(self
+            .metadata_by_name(crate::PROVENANCE_METADATA_NAME)?
+            .map(|m| crate::BagProvenance::from_metadata(&m.metadata)))
     }
 
     /// The bag's OWN schema provenance — the custom-type text + the

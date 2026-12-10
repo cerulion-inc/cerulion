@@ -802,6 +802,19 @@ impl FieldResolver for FieldRegistry {
         Some(field_names(&layout))
     }
 
+    fn topic_float_fields(&self, topic: &str) -> Vec<String> {
+        let Some(fields) = self.topic_field_names(topic) else {
+            return Vec::new();
+        };
+        fields
+            .into_iter()
+            .filter(|field| {
+                self.top_level_field_type(topic, field)
+                    .is_some_and(|ft| is_float_field(&ft))
+            })
+            .collect()
+    }
+
     fn check_field_metric(
         &self,
         topic: &str,
@@ -850,6 +863,17 @@ impl FieldResolver for FieldRegistry {
                     Err(format!(
                         "the metric 'bbox_iou' needs a float64[] field of flattened [x,y,w,h] \
                          boxes, but '{path}' is {}; use a float64[] layout or bit_exact",
+                        describe_field_type(&ft)
+                    ))
+                }
+            }
+            MetricKind::MaxUlp { .. } => {
+                if is_float_field(&ft) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "the metric 'max_ulp' applies only to float32/float64 scalars or float \
+                         arrays, but '{path}' is {}; use bit_exact or a numeric metric instead",
                         describe_field_type(&ft)
                     ))
                 }
@@ -1295,6 +1319,46 @@ impl FrameDecoder {
                 field: field.to_string(),
             })
     }
+
+    /// Decode a top-level `float32`, `float32[N]`, or `float32[]` field into
+    /// its native `f32` element sequence for IEEE-754 32-bit ULP comparisons.
+    /// Bounds-checked via [`Self::locate`].
+    pub fn decode_field_f32(&mut self, frame: &[u8], field: &str) -> Result<Vec<f32>, DecodeError> {
+        let located = self.locate(frame, field)?;
+        if is_f32_array(&located.field_type) {
+            if !located.bytes.len().is_multiple_of(4) {
+                return Err(DecodeError::VariableOutOfBounds {
+                    field: field.to_string(),
+                    offset: 0,
+                    end: located.bytes.len(),
+                    payload_len: located.bytes.len(),
+                });
+            }
+            return Ok(located
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect());
+        }
+        if located.field_type == FieldType::F32 {
+            let arr: [u8; 4] = located
+                .bytes
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| DecodeError::FixedOutOfBounds {
+                    field: field.to_string(),
+                    offset: 0,
+                    end: 4,
+                    payload_len: located.bytes.len(),
+                })?;
+            return Ok(vec![f32::from_le_bytes(arr)]);
+        }
+        Err(DecodeError::UndecodableVariableNested {
+            field: field.to_string(),
+        })
+    }
 }
 
 /// Decode a fixed numeric scalar field's bytes into an `f64` (widening every
@@ -1346,6 +1410,15 @@ fn is_64bit_int(ft: &FieldType) -> bool {
     matches!(ft, FieldType::I64 | FieldType::U64)
 }
 
+/// `true` if `ft` is a `float32[]` / `float32[N]` array (4-byte `f32` chunks).
+pub(crate) fn is_f32_array(ft: &FieldType) -> bool {
+    matches!(
+        ft,
+        FieldType::DynamicArray { element_type } | FieldType::FixedArray { element_type, .. }
+            if **element_type == FieldType::F32
+    )
+}
+
 /// `true` if `ft` is a `float64[]` / `float64[N]` array (the metric-decodable
 /// sequence form — the metric decoder decodes 8-byte `f64` chunks).
 fn is_f64_array(ft: &FieldType) -> bool {
@@ -1354,6 +1427,17 @@ fn is_f64_array(ft: &FieldType) -> bool {
         FieldType::DynamicArray { element_type } | FieldType::FixedArray { element_type, .. }
             if **element_type == FieldType::F64
     )
+}
+
+/// `true` if `ft` is a `float32` scalar or `float32` fixed/dynamic array.
+pub(crate) fn is_f32_field(ft: &FieldType) -> bool {
+    *ft == FieldType::F32 || is_f32_array(ft)
+}
+
+/// `true` if `ft` is any float scalar or float array (`float32`, `float64`,
+/// `float32[N]`, `float32[]`, `float64[N]`, `float64[]`).
+pub(crate) fn is_float_field(ft: &FieldType) -> bool {
+    matches!(ft, FieldType::F32 | FieldType::F64) || is_f32_array(ft) || is_f64_array(ft)
 }
 
 /// `true` if `ft` is metric-decodable to an `f64` sequence: a fixed numeric
@@ -2420,5 +2504,142 @@ mod tests {
         // height/width/is_bigendian/step are fixed; encoding/data variable.
         assert!(layout.fixed_fields.iter().any(|f| f.name == "height"));
         assert!(layout.variable_fields.iter().any(|f| f.name == "data"));
+    }
+
+    #[test]
+    fn max_ulp_accepts_float_scalars_and_arrays_and_rejects_non_floats() {
+        let mut header = MessageSchema::new_in_package("Header", "std_msgs");
+        header.add_field(FieldDef::new("stamp_ns", FieldType::I64));
+        header.add_field(FieldDef::new("frame_id", FieldType::String));
+
+        let mut msg = MessageSchema::new_in_package("Mixed", "test_msgs");
+        msg.add_field(FieldDef::new(
+            "header",
+            FieldType::Nested {
+                schema_name: "Header".to_string(),
+                package: Some("std_msgs".to_string()),
+                fixed: None,
+                target_hash: None,
+            },
+        ));
+        msg.add_field(FieldDef::new("seq", FieldType::I32));
+        msg.add_field(FieldDef::new("ts", FieldType::U64));
+        msg.add_field(FieldDef::new("ok", FieldType::Bool));
+        msg.add_field(FieldDef::new("label", FieldType::String));
+        msg.add_field(FieldDef::new("raw", FieldType::Bytes));
+        msg.add_field(FieldDef::new("temp_f32", FieldType::F32));
+        msg.add_field(FieldDef::new("temp_f64", FieldType::F64));
+        msg.add_field(FieldDef::new(
+            "vec_f32",
+            FieldType::FixedArray {
+                element_type: Box::new(FieldType::F32),
+                length: 3,
+            },
+        ));
+        msg.add_field(FieldDef::new(
+            "ranges_f32",
+            FieldType::DynamicArray {
+                element_type: Box::new(FieldType::F32),
+            },
+        ));
+        msg.add_field(FieldDef::new(
+            "cov_f64",
+            FieldType::FixedArray {
+                element_type: Box::new(FieldType::F64),
+                length: 2,
+            },
+        ));
+        msg.add_field(FieldDef::new(
+            "samples_f64",
+            FieldType::DynamicArray {
+                element_type: Box::new(FieldType::F64),
+            },
+        ));
+
+        let reg = registry_over(vec![header, msg], "/mixed", "test_msgs/Mixed");
+        let ulp = MetricKind::MaxUlp { max_ulps: 4 };
+
+        // Float scalars and float arrays are accepted.
+        for field in [
+            "temp_f32",
+            "temp_f64",
+            "vec_f32",
+            "ranges_f32",
+            "cov_f64",
+            "samples_f64",
+        ] {
+            assert!(
+                reg.check_field_metric("/mixed", field, &ulp).is_ok(),
+                "expected max_ulp to accept float field '{field}'"
+            );
+        }
+
+        // Integers, bool, string, bytes, and nested fields are rejected.
+        for field in ["header", "seq", "ts", "ok", "label", "raw"] {
+            assert!(
+                reg.check_field_metric("/mixed", field, &ulp).is_err(),
+                "expected max_ulp to reject non-float field '{field}'"
+            );
+        }
+
+        // Synthesizing CrossArch over this multi-field ROS-style message passes
+        // strict validate() (never exit 4) and relaxes ONLY the float fields.
+        let spec = crate::tolerance::ToleranceProfile::CrossArch
+            .synthesize_spec(&reg)
+            .expect("cross-arch synthesizes spec");
+        spec.validate(&reg)
+            .expect("cross-arch synthesized spec must pass validate()");
+        assert_eq!(
+            spec.resolve("/mixed", "temp_f32"),
+            &MetricKind::MaxUlp {
+                max_ulps: crate::tolerance::CROSS_ARCH_MAX_ULPS
+            }
+        );
+        assert_eq!(
+            spec.resolve("/mixed", "ranges_f32"),
+            &MetricKind::MaxUlp {
+                max_ulps: crate::tolerance::CROSS_ARCH_MAX_ULPS
+            }
+        );
+        for strict_field in ["header", "seq", "ts", "ok", "label", "raw"] {
+            assert_eq!(
+                spec.resolve("/mixed", strict_field),
+                &MetricKind::BitExact {},
+                "field '{strict_field}' must remain bit_exact under cross-arch"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_field_f32_reads_scalar_and_dynamic_array() {
+        let mut msg = MessageSchema::new_in_package("F32Msg", "test_msgs");
+        msg.add_field(FieldDef::new("scalar", FieldType::F32));
+        msg.add_field(FieldDef::new(
+            "arr",
+            FieldType::DynamicArray {
+                element_type: Box::new(FieldType::F32),
+            },
+        ));
+        let schemas = vec![msg];
+        let reg = registry_over(schemas.clone(), "/f32", "test_msgs/F32Msg");
+
+        let elems = [1.25f32, -3.5, 4.0];
+        let mut var_bytes = Vec::new();
+        for e in &elems {
+            var_bytes.extend_from_slice(&e.to_le_bytes());
+        }
+        let mut frame = vec![0u8; WireHeader::SIZE];
+        frame.extend_from_slice(&2.5f32.to_le_bytes()); // scalar@0 (fixed_size = 4)
+        frame.extend_from_slice(&12u32.to_le_bytes()); // offset entry: off=4+8=12
+        frame.extend_from_slice(&(var_bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&var_bytes);
+        stamp_hash(&mut frame, &schemas, "test_msgs/F32Msg");
+
+        let mut dec = reg.decoder_for("/f32").unwrap();
+        assert_eq!(dec.decode_field_f32(&frame, "scalar").unwrap(), vec![2.5]);
+        assert_eq!(
+            dec.decode_field_f32(&frame, "arr").unwrap(),
+            vec![1.25, -3.5, 4.0]
+        );
     }
 }

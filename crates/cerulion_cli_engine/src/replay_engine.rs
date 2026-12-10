@@ -121,10 +121,10 @@ use crate::replay_cmd::{
     PrintableAscii, ReplayError, TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX,
     TRACE_MANIFEST_SUFFIX,
 };
-use crate::replay_field_registry::FrameDecoder;
-use crate::tolerance::MetricKind;
+use crate::replay_field_registry::{is_f32_field, FrameDecoder};
+use crate::tolerance::{MetricKind, ToleranceProfile};
 use crate::tolerance_metrics::{
-    eval_int_metric, eval_sequence_metric, MetricFrame, NonFiniteCause,
+    eval_f32_metric, eval_int_metric, eval_sequence_metric, MetricFrame, NonFiniteCause,
 };
 
 /// The transport subscriber-buffer floor the CLI replay path mints its
@@ -652,6 +652,11 @@ pub struct ReplayOutcome {
     /// readers ignore it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_out: Option<String>,
+    /// Built-in `--tolerance-profile` active for this run, when explicitly
+    /// selected. Omitted from `--report` JSON when unset so existing reports
+    /// stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance_profile: Option<ToleranceProfile>,
     /// Why the `--record-out` bag could not be finished, when it could not. The
     /// bag is removed in that case. Not part of the report: the surface decides
     /// the exit code, because only it knows whether a verdict was asked for.
@@ -4860,6 +4865,8 @@ pub struct ReplayInputs {
     /// `bit_exact` override is compared by its metric while every other byte of
     /// the frame stays byte-exact; an untargeted topic is unchanged.
     pub tolerance: Option<CompiledTolerance>,
+    /// Built-in `--tolerance-profile` selected by the caller, if any.
+    pub tolerance_profile: Option<ToleranceProfile>,
     /// `--strict-state`. Refuse the replay if ANY executed
     /// node declares no restorable state, instead of running it from its
     /// constructor and discovering the consequence in a divergence report.
@@ -4988,6 +4995,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
         report_path,
         mut fire_tap,
         tolerance,
+        tolerance_profile,
         strict_state,
         allow_param_change,
         ros2_entries_skipped,
@@ -5793,6 +5801,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
             ros2_entries_skipped,
             purpose,
             driver_inputs,
+            tolerance_profile,
         },
         abort_marker,
     );
@@ -5987,6 +5996,7 @@ struct EpilogueInputs<'a> {
     /// whose [`DriverInputsReport::unattributed_topics`] the per-topic diff
     /// fills in.
     driver_inputs: Option<DriverInputsReport>,
+    tolerance_profile: Option<ToleranceProfile>,
 }
 
 /// The `?`-FREE epilogue of [`run_engine`] — fold the passes'
@@ -6044,6 +6054,7 @@ fn assemble_outcome(
         ros2_entries_skipped,
         purpose,
         mut driver_inputs,
+        tolerance_profile,
     } = ep;
 
     // 5. The read-log verdict, folded across the passes. Under lockstep there
@@ -6814,6 +6825,7 @@ fn assemble_outcome(
         divergence_classes,
         report_version: REPORT_VERSION,
         record_out: None,
+        tolerance_profile,
         record_out_error: None,
     }
 }
@@ -21282,6 +21294,19 @@ struct CaptureTolerance {
     non_overridden_variable_fields: Vec<String>,
 }
 
+/// Numeric decode domain used when evaluating a field metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetricDomain {
+    /// Default f64 sequence path (scalars widened to f64, or `float64` arrays).
+    Float64,
+    /// Native IEEE-754 `f32` path (`float32` scalars and `float32` arrays),
+    /// required so `max_ulp` measures 32-bit float ULPs rather than 64-bit.
+    Float32,
+    /// Exact 128-bit integer domain for `i64`/`u64` scalars (avoids `f64`
+    /// precision collapse above 2^53).
+    Int128,
+}
+
 /// One overridden field's metric plan + O(1) running-worst accumulator.
 #[derive(Debug, Clone)]
 struct FieldMetric {
@@ -21289,10 +21314,8 @@ struct FieldMetric {
     field: String,
     /// The metric to compare it under (never `bit_exact`).
     metric: MetricKind,
-    /// `true` when the field is a 64-bit INTEGER scalar (`I64`/`U64`), so
-    /// each frame is decoded to `i128` and compared in EXACT integer domain
-    /// (never the lossy `f64` widening that collapses values above 2^53).
-    integer_domain: bool,
+    /// Decode and comparison domain for this field.
+    domain: MetricDomain,
     /// The worst (most extreme) natural metric VALUE observed across frames.
     worst_value: f64,
     /// The worst `exceedance` observed (`> 0.0` ⇔ some frame violated). Starts
@@ -21569,6 +21592,139 @@ mod remainder_refusal_tests {
         refused(plan.remainder_first_diff(&bad, &bad), Side::Recorded);
         // Neither refused and nothing differs.
         assert_eq!(plan.remainder_first_diff(&good, &good), None);
+    }
+
+    #[test]
+    fn cross_arch_profile_allows_one_ulp_float_skew_and_catches_non_float_or_strict_skew() {
+        let config = cerulion_core::graph::parse_graph(&format!(
+            "name: rt\nprefix: rt\nnodes:\n\
+             \x20 - id: arm\n    type: t\n    outputs:\n      - name: out\n        \
+             schema: sensor_msgs/JointState\n        topic: {TOPIC}\n"
+        ))
+        .expect("fixture graph parses");
+        let root = tempfile::tempdir().expect("workspace dir");
+        let registry =
+            crate::replay_field_registry::FieldRegistry::from_graph(&config, root.path());
+        let spec = crate::tolerance::ToleranceProfile::CrossArch
+            .synthesize_spec(&registry)
+            .expect("cross-arch synthesizes spec");
+        spec.validate(&registry)
+            .expect("cross-arch validates cleanly on sensor_msgs/JointState");
+
+        let walker = crate::topic_cmd::local_walker_from_workspace(None);
+        let golden = cerulion_core::dynamic::yaml_to_message(
+            &walker,
+            "sensor_msgs/JointState",
+            b"header: {stamp: {sec: 1, nanosec: 2}, frame_id: \"base\"}\nname: [\"j1\"]\n\
+              position: [1.0]\nvelocity: [0.5]\neffort: [-2.0]\n",
+            7,
+        )
+        .expect("golden frame encodes");
+
+        // Perturb `position[0]` by +1 ULP (within CROSS_ARCH_MAX_ULPS = 4).
+        let pos_1ulp_val = f64::from_bits(1.0f64.to_bits() + 1);
+        let cand_1ulp = cerulion_core::dynamic::yaml_to_message(
+            &walker,
+            "sensor_msgs/JointState",
+            format!(
+                "header: {{stamp: {{sec: 1, nanosec: 2}}, frame_id: \"base\"}}\nname: [\"j1\"]\n\
+                 position: [{pos_1ulp_val:?}]\nvelocity: [0.5]\neffort: [-2.0]\n"
+            )
+            .as_bytes(),
+            7,
+        )
+        .expect("1-ulp frame encodes");
+        assert_ne!(golden, cand_1ulp, "1-ULP skew must differ in wire bytes");
+
+        // Under strict (None tolerance), 1-ULP skew is caught as a byte violation.
+        let mut strict_viol = None;
+        diff_recorded_twin(None, &mut strict_viol, 0, &golden, &cand_1ulp);
+        assert!(
+            strict_viol.is_some(),
+            "strict (bit-exact) must catch 1-ULP float skew"
+        );
+
+        // Under cross-arch, 1-ULP float skew passes both metric and remainder checks.
+        let compiled = CompiledTolerance { spec, registry };
+        let mut plan_pass =
+            build_capture_tolerance(&compiled, TOPIC).expect("cross-arch builds plan");
+        let mut cross_viol = None;
+        diff_recorded_twin(
+            Some(&mut plan_pass),
+            &mut cross_viol,
+            0,
+            &golden,
+            &cand_1ulp,
+        );
+        assert!(
+            cross_viol.is_none(),
+            "cross-arch remainder must pass when only float field skewed by 1 ULP"
+        );
+        assert!(
+            plan_pass.metrics.iter().all(|m| !m.violated),
+            "cross-arch float metric must pass on 1-ULP skew"
+        );
+
+        // Under cross-arch, 5-ULP float skew fails the max_ulp metric.
+        let pos_5ulp_val = f64::from_bits(1.0f64.to_bits() + 5);
+        let cand_5ulp = cerulion_core::dynamic::yaml_to_message(
+            &walker,
+            "sensor_msgs/JointState",
+            format!(
+                "header: {{stamp: {{sec: 1, nanosec: 2}}, frame_id: \"base\"}}\nname: [\"j1\"]\n\
+                 position: [{pos_5ulp_val:?}]\nvelocity: [0.5]\neffort: [-2.0]\n"
+            )
+            .as_bytes(),
+            7,
+        )
+        .expect("5-ulp frame encodes");
+        let mut plan_5ulp =
+            build_capture_tolerance(&compiled, TOPIC).expect("cross-arch builds plan");
+        let mut v5 = None;
+        diff_recorded_twin(Some(&mut plan_5ulp), &mut v5, 0, &golden, &cand_5ulp);
+        assert!(
+            plan_5ulp
+                .metrics
+                .iter()
+                .any(|m| m.field == "position" && m.violated),
+            "cross-arch must fail 5-ULP float skew"
+        );
+
+        // Under cross-arch, a non-float skew (string[] `name` or `header.stamp.sec`)
+        // STILL fails the bit-exact remainder check.
+        let cand_name = cerulion_core::dynamic::yaml_to_message(
+            &walker,
+            "sensor_msgs/JointState",
+            b"header: {stamp: {sec: 1, nanosec: 2}, frame_id: \"base\"}\nname: [\"j2\"]\n\
+              position: [1.0]\nvelocity: [0.5]\neffort: [-2.0]\n",
+            7,
+        )
+        .expect("name-skew frame encodes");
+        let mut plan_name =
+            build_capture_tolerance(&compiled, TOPIC).expect("cross-arch builds plan");
+        let mut v_name = None;
+        diff_recorded_twin(Some(&mut plan_name), &mut v_name, 0, &golden, &cand_name);
+        assert!(
+            v_name.is_some(),
+            "cross-arch must still fail string field skew"
+        );
+
+        let cand_hdr = cerulion_core::dynamic::yaml_to_message(
+            &walker,
+            "sensor_msgs/JointState",
+            b"header: {stamp: {sec: 2, nanosec: 2}, frame_id: \"base\"}\nname: [\"j1\"]\n\
+              position: [1.0]\nvelocity: [0.5]\neffort: [-2.0]\n",
+            7,
+        )
+        .expect("header-skew frame encodes");
+        let mut plan_hdr =
+            build_capture_tolerance(&compiled, TOPIC).expect("cross-arch builds plan");
+        let mut v_hdr = None;
+        diff_recorded_twin(Some(&mut plan_hdr), &mut v_hdr, 0, &golden, &cand_hdr);
+        assert!(
+            v_hdr.is_some(),
+            "cross-arch must still fail integer/nested header skew"
+        );
     }
 }
 
@@ -22505,23 +22661,32 @@ fn diff_recorded_twin(
         for i in 0..ct.metrics.len() {
             let field = ct.metrics[i].field.clone();
             let metric = ct.metrics[i].metric.clone();
-            // A 64-bit integer scalar decodes to i128 and compares in
-            // EXACT integer domain; everything else uses the f64 sequence path.
-            let mf = if ct.metrics[i].integer_domain {
-                let golden = ct.decoder.decode_field_i128(rec_frame, &field);
-                let candidate = ct.decoder.decode_field_i128(rep_frame, &field);
-                match (golden, candidate) {
-                    (Ok(g), Ok(c)) => eval_int_metric(&metric, &g, &c),
-                    // A decode failure (corrupt frame) is a definite violation,
-                    // never a silent pass.
-                    _ => MetricFrame::incomparable(),
+            let mf = match ct.metrics[i].domain {
+                MetricDomain::Int128 => {
+                    let golden = ct.decoder.decode_field_i128(rec_frame, &field);
+                    let candidate = ct.decoder.decode_field_i128(rep_frame, &field);
+                    match (golden, candidate) {
+                        (Ok(g), Ok(c)) => eval_int_metric(&metric, &g, &c),
+                        // A decode failure (corrupt frame) is a definite violation,
+                        // never a silent pass.
+                        _ => MetricFrame::incomparable(),
+                    }
                 }
-            } else {
-                let golden = ct.decoder.decode_field_f64(rec_frame, &field);
-                let candidate = ct.decoder.decode_field_f64(rep_frame, &field);
-                match (golden, candidate) {
-                    (Ok(g), Ok(c)) => eval_sequence_metric(&metric, &g, &c),
-                    _ => MetricFrame::incomparable(),
+                MetricDomain::Float32 => {
+                    let golden = ct.decoder.decode_field_f32(rec_frame, &field);
+                    let candidate = ct.decoder.decode_field_f32(rep_frame, &field);
+                    match (golden, candidate) {
+                        (Ok(g), Ok(c)) => eval_f32_metric(&metric, &g, &c),
+                        _ => MetricFrame::incomparable(),
+                    }
+                }
+                MetricDomain::Float64 => {
+                    let golden = ct.decoder.decode_field_f64(rec_frame, &field);
+                    let candidate = ct.decoder.decode_field_f64(rep_frame, &field);
+                    match (golden, candidate) {
+                        (Ok(g), Ok(c)) => eval_sequence_metric(&metric, &g, &c),
+                        _ => MetricFrame::incomparable(),
+                    }
                 }
             };
             ct.metrics[i].observe(mf, index as u64);
@@ -22838,8 +23003,7 @@ fn build_capture_tolerance(tol: &CompiledTolerance, topic: &str) -> Option<Captu
             continue;
         }
         overridden_names.insert(field.clone());
-        let mut integer_domain = false;
-        if is_fixed {
+        let domain = if is_fixed {
             let fl = layout
                 .fixed_fields
                 .iter()
@@ -22849,19 +23013,34 @@ fn build_capture_tolerance(tol: &CompiledTolerance, topic: &str) -> Option<Captu
             // from the byte-exact remainder.
             let start = WireHeader::SIZE + fl.offset;
             excluded_frame_ranges.push((start, start + fl.size));
-            // A 64-bit integer scalar is compared in exact integer domain.
-            integer_domain = matches!(
+            if matches!(
                 fl.field_type,
                 cerulion_core::codegen::FieldType::I64 | cerulion_core::codegen::FieldType::U64
-            );
+            ) {
+                MetricDomain::Int128
+            } else if is_f32_field(&fl.field_type) {
+                MetricDomain::Float32
+            } else {
+                MetricDomain::Float64
+            }
         } else {
-            // Variable field override → the structural remainder path.
+            // Variable field override -> the structural remainder path.
             has_variable_override = true;
-        }
+            let vf = layout
+                .variable_fields
+                .iter()
+                .find(|f| f.name == field)
+                .expect("field came from layout.variable_fields");
+            if is_f32_field(&vf.field_type) {
+                MetricDomain::Float32
+            } else {
+                MetricDomain::Float64
+            }
+        };
         metrics.push(FieldMetric {
             field: field.clone(),
             metric: resolved.clone(),
-            integer_domain,
+            domain,
             worst_value: f64::NEG_INFINITY,
             worst_exceedance: f64::NEG_INFINITY,
             worst_tick: 0,
@@ -38361,7 +38540,7 @@ mod field_metric_report_tests {
         FieldMetric {
             field: "x".to_string(),
             metric,
-            integer_domain: false,
+            domain: MetricDomain::Float64,
             worst_value: f64::NEG_INFINITY,
             worst_exceedance: f64::NEG_INFINITY,
             worst_tick: 0,
@@ -41528,7 +41707,7 @@ mod capture_partition_tests {
         FieldMetric {
             field: field.to_string(),
             metric: MetricKind::MaxAbs { threshold: 0.5 },
-            integer_domain: false,
+            domain: MetricDomain::Float64,
             worst_value: worst,
             worst_exceedance: exceedance,
             worst_tick: tick,

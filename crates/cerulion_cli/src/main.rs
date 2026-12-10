@@ -501,6 +501,7 @@ fn play_flags_of(action: &BagAction) -> Option<cerulion_cli_engine::resim_cmd::P
         start_offset,
         report,
         tolerance,
+        tolerance_profile,
         strict_state,
         allow_param_change,
         record_out,
@@ -522,6 +523,7 @@ fn play_flags_of(action: &BagAction) -> Option<cerulion_cli_engine::resim_cmd::P
         start_offset: *start_offset,
         report: report.clone(),
         tolerance: tolerance.clone(),
+        tolerance_profile: tolerance_profile.map(Into::into),
         strict_state: *strict_state,
         allow_param_change: *allow_param_change,
         record_out: record_out.clone(),
@@ -557,6 +559,7 @@ fn is_resim_family(action: &BagAction) -> bool {
             verify,
             report,
             tolerance,
+            tolerance_profile,
             strict_state,
             allow_param_change,
             record_out,
@@ -591,6 +594,7 @@ fn is_resim_family(action: &BagAction) -> bool {
                 || *verify
                 || report.is_some()
                 || tolerance.is_some()
+                || tolerance_profile.is_some()
                 || *strict_state
                 || *allow_param_change
                 || record_out.is_some()
@@ -671,6 +675,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
             start_offset,
             report,
             tolerance,
+            tolerance_profile,
             strict_state,
             allow_param_change,
             record_out,
@@ -692,6 +697,7 @@ fn run_bag(action: BagAction) -> CliResult<()> {
                     start_offset,
                     report,
                     tolerance,
+                    tolerance_profile: tolerance_profile.map(Into::into),
                     strict_state,
                     allow_param_change,
                     record_out,
@@ -5349,6 +5355,7 @@ mod resim_flag_mapping_tests {
             start_offset: Some(4.5),
             report: Some(PathBuf::from("/tmp/r.json")),
             tolerance: Some(PathBuf::from("/tmp/t.yaml")),
+            tolerance_profile: verify.then_some(cli::ToleranceProfileArg::CrossArch),
             strict_state,
             // The other bool that is inert on a step-0 bag rides the same
             // switch, so both arms below cover it.
@@ -5376,6 +5383,11 @@ mod resim_flag_mapping_tests {
         assert_eq!(
             f.tolerance.as_deref(),
             Some(std::path::Path::new("/tmp/t.yaml"))
+        );
+        assert_eq!(
+            f.tolerance_profile,
+            Some(cerulion_cli_engine::tolerance::ToleranceProfile::CrossArch),
+            "`--tolerance-profile` must survive the variant -> PlayFlags mapping"
         );
         assert_eq!(
             f.record_out.as_deref(),
@@ -5416,6 +5428,7 @@ mod resim_flag_mapping_tests {
         assert!(f.rate.is_none());
         assert!(f.topics.is_empty());
         assert!(f.feed_index_budget.is_none());
+        assert!(f.tolerance_profile.is_none());
         assert!(f.verifier_record_budget.is_none());
         // The two bag-time bounds are `Option`s for the same
         // reason `--rate` is — the refusal seam has to tell "asked for nothing"
@@ -5448,6 +5461,67 @@ mod resim_flag_mapping_tests {
             panic!("expected resim mode");
         };
         assert_eq!(options.verifier_record_budget, Some(750_000));
+    }
+
+    #[test]
+    fn resim_tolerance_profile_flag_wiring() {
+        use clap::Parser as _;
+        for (raw, expected) in [
+            (
+                "strict",
+                cerulion_cli_engine::tolerance::ToleranceProfile::Strict,
+            ),
+            (
+                "cross-arch",
+                cerulion_cli_engine::tolerance::ToleranceProfile::CrossArch,
+            ),
+        ] {
+            let cli = cli::Cli::try_parse_from([
+                "cerulion",
+                "bag",
+                "play",
+                "b.mcap",
+                "--resim",
+                "all",
+                "--verify",
+                "--tolerance-profile",
+                raw,
+            ])
+            .expect("clap parses --tolerance-profile");
+            let Commands::Bag { action } = cli.command else {
+                panic!("expected bag command");
+            };
+            let flags = play_flags_of(&action).expect("bag play maps to PlayFlags");
+            assert_eq!(flags.tolerance_profile, Some(expected));
+            let mode = cerulion_cli_engine::resim_cmd::resolve_play_mode(flags)
+                .expect("resolve_play_mode accepts --tolerance-profile with --resim --verify");
+            let cerulion_cli_engine::resim_cmd::PlayMode::Resim { options, .. } = mode else {
+                panic!("expected resim mode");
+            };
+            assert_eq!(options.tolerance_profile, Some(expected));
+        }
+
+        // Combining --tolerance and --tolerance-profile is refused by resolve_play_mode.
+        let cli = cli::Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "play",
+            "b.mcap",
+            "--resim",
+            "all",
+            "--verify",
+            "--tolerance",
+            "t.yaml",
+            "--tolerance-profile",
+            "cross-arch",
+        ])
+        .expect("clap parses both flags before engine mutual-exclusion check");
+        let Commands::Bag { action } = cli.command else {
+            panic!("expected bag command");
+        };
+        let flags = play_flags_of(&action).expect("bag play maps to PlayFlags");
+        let err = cerulion_cli_engine::resim_cmd::resolve_play_mode(flags).unwrap_err();
+        assert!(err.contains("--tolerance") && err.contains("--tolerance-profile"));
     }
 
     #[test]
@@ -5485,6 +5559,7 @@ mod is_resim_family_tests {
         start_offset: Option<f64>,
         report: Option<PathBuf>,
         tolerance: Option<PathBuf>,
+        tolerance_profile: Option<cli::ToleranceProfileArg>,
         strict_state: bool,
         allow_param_change: bool,
         record_out: Option<PathBuf>,
@@ -5504,6 +5579,7 @@ mod is_resim_family_tests {
             start_offset: f.start_offset,
             report: f.report,
             tolerance: f.tolerance,
+            tolerance_profile: f.tolerance_profile,
             strict_state: f.strict_state,
             allow_param_change: f.allow_param_change,
             record_out: f.record_out,
@@ -5597,6 +5673,13 @@ mod is_resim_family_tests {
                 "--tolerance",
                 play(Flags {
                     tolerance: Some(PathBuf::from("/tmp/t.yaml")),
+                    ..Flags::default()
+                }),
+            ),
+            (
+                "--tolerance-profile",
+                play(Flags {
+                    tolerance_profile: Some(cli::ToleranceProfileArg::CrossArch),
                     ..Flags::default()
                 }),
             ),

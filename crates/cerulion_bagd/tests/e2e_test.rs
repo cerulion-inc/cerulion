@@ -6212,6 +6212,21 @@ fn a_stalled_writer_stops_the_drain_at_the_staging_budget_and_counts_it() {
         health.frames_lost
     );
 
+    let reader = cerulion_bag::BagReader::open(&out).expect("open recorded bag");
+    let prov = reader
+        .provenance()
+        .expect("read provenance metadata")
+        .expect("continuous bagd recording must stamp cerulion.provenance");
+    assert_eq!(prov.target_arch, std::env::consts::ARCH);
+    assert_eq!(prov.target_os, std::env::consts::OS);
+    assert_eq!(prov.cerulion_version, env!("CARGO_PKG_VERSION"));
+    assert!(!prov.git_commit.is_empty());
+    assert!(matches!(
+        prov.git_dirty.as_str(),
+        "true" | "false" | "unknown"
+    ));
+    assert_eq!(prov.binary_sha256.len(), 64);
+
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
