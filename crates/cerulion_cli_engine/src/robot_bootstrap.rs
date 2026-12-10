@@ -1041,6 +1041,7 @@ mod tests {
             epoch: 1,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: revoked,
             issued_at_ns: 6,

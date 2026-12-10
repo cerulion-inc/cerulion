@@ -539,9 +539,12 @@ pub struct AccessListEpoch {
     /// Monotonic prune floor counter (incremented by 1 on each prune event).
     /// Always 0 for [`EPOCH_FORMAT_VERSION_V2`] epochs.
     pub min_robot_epoch: u32,
-    /// Watermark (Unix ns) at or before which revoked credentials may have been pruned.
-    /// Always 0 for [`EPOCH_FORMAT_VERSION_V2`] epochs.
+    /// Account-revocation prune watermark (Unix ns) at or before which revoked
+    /// account entries may have been pruned. Always 0 for [`EPOCH_FORMAT_VERSION_V2`].
     pub pruned_before_ns: u64,
+    /// Device-revocation prune watermark (Unix ns) at or before which revoked
+    /// device entries may have been pruned. Always 0 for [`EPOCH_FORMAT_VERSION_V2`].
+    pub device_pruned_before_ns: u64,
     /// Accounts revoked as of this epoch.
     pub revoked_accounts: Vec<AccountId>,
     /// Device (transport) keys revoked as of this epoch. A revoked
@@ -563,9 +566,12 @@ impl Serialize for AccessListEpoch {
         use serde::ser::SerializeStruct;
         match self.version {
             EPOCH_FORMAT_VERSION_V2 => {
-                if self.min_robot_epoch != 0 || self.pruned_before_ns != 0 {
+                if self.min_robot_epoch != 0
+                    || self.pruned_before_ns != 0
+                    || self.device_pruned_before_ns != 0
+                {
                     return Err(serde::ser::Error::custom(
-                        "access-list epoch version 1 cannot carry non-zero min_robot_epoch or pruned_before_ns",
+                        "access-list epoch version 1 cannot carry non-zero prune floor fields",
                     ));
                 }
                 let mut st = serializer.serialize_struct("AccessListEpoch", 7)?;
@@ -579,12 +585,13 @@ impl Serialize for AccessListEpoch {
                 st.end()
             }
             EPOCH_FORMAT_VERSION_V3 => {
-                let mut st = serializer.serialize_struct("AccessListEpoch", 9)?;
+                let mut st = serializer.serialize_struct("AccessListEpoch", 10)?;
                 st.serialize_field("version", &self.version)?;
                 st.serialize_field("robot", &self.robot)?;
                 st.serialize_field("epoch", &self.epoch)?;
                 st.serialize_field("min_robot_epoch", &self.min_robot_epoch)?;
                 st.serialize_field("pruned_before_ns", &self.pruned_before_ns)?;
+                st.serialize_field("device_pruned_before_ns", &self.device_pruned_before_ns)?;
                 st.serialize_field("revoked_accounts", &self.revoked_accounts)?;
                 st.serialize_field("revoked_devices", &self.revoked_devices)?;
                 st.serialize_field("issued_at_ns", &self.issued_at_ns)?;
@@ -606,6 +613,7 @@ impl<'de> Deserialize<'de> for AccessListEpoch {
             "epoch",
             "min_robot_epoch",
             "pruned_before_ns",
+            "device_pruned_before_ns",
             "revoked_accounts",
             "revoked_devices",
             "issued_at_ns",
@@ -655,6 +663,7 @@ impl<'de> Deserialize<'de> for AccessListEpoch {
                             epoch,
                             min_robot_epoch: 0,
                             pruned_before_ns: 0,
+                            device_pruned_before_ns: 0,
                             revoked_accounts,
                             revoked_devices,
                             issued_at_ns,
@@ -674,24 +683,28 @@ impl<'de> Deserialize<'de> for AccessListEpoch {
                         let pruned_before_ns = seq
                             .next_element()?
                             .ok_or_else(|| Error::invalid_length(4, &self))?;
-                        let revoked_accounts = seq
+                        let device_pruned_before_ns = seq
                             .next_element()?
                             .ok_or_else(|| Error::invalid_length(5, &self))?;
-                        let revoked_devices = seq
+                        let revoked_accounts = seq
                             .next_element()?
                             .ok_or_else(|| Error::invalid_length(6, &self))?;
-                        let issued_at_ns = seq
+                        let revoked_devices = seq
                             .next_element()?
                             .ok_or_else(|| Error::invalid_length(7, &self))?;
-                        let issuer_key = seq
+                        let issued_at_ns = seq
                             .next_element()?
                             .ok_or_else(|| Error::invalid_length(8, &self))?;
+                        let issuer_key = seq
+                            .next_element()?
+                            .ok_or_else(|| Error::invalid_length(9, &self))?;
                         Ok(AccessListEpoch {
                             version,
                             robot,
                             epoch,
                             min_robot_epoch,
                             pruned_before_ns,
+                            device_pruned_before_ns,
                             revoked_accounts,
                             revoked_devices,
                             issued_at_ns,
@@ -770,7 +783,8 @@ impl AccessListEpoch {
     }
 
     /// Canonical signing bytes under `access-epoch:v3` (`version == 2`), folding
-    /// `min_robot_epoch` and `pruned_before_ns` into the signed payload.
+    /// `min_robot_epoch`, `pruned_before_ns`, and `device_pruned_before_ns` into
+    /// the signed payload.
     pub fn signing_payload_v3(&self) -> Vec<u8> {
         let mut w = CanonicalWriter::new(EPOCH_DOMAIN);
         w.u16(self.version)
@@ -778,6 +792,7 @@ impl AccessListEpoch {
             .u64(self.epoch)
             .u32(self.min_robot_epoch)
             .u64(self.pruned_before_ns)
+            .u64(self.device_pruned_before_ns)
             .count(self.revoked_accounts.len());
         for a in &self.revoked_accounts {
             w.account(a);

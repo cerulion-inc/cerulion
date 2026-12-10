@@ -503,6 +503,116 @@ pub fn resolve_owner_grant(
     bundle.to_present_grant_blob(subject_cert).map(Some)
 }
 
+/// Cached cloud-issued share-grant bundle (`<config>/share-grants/<robot_id>.json`),
+/// written by the CLI's share-grant acquisition and renewal loop.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedShareGrantWire {
+    robot_id: String,
+    grant: String,
+    intermediate: String,
+}
+
+/// Wire shape matching `cerulion_remoted::pairing_verbs::PresentationWire` for
+/// the `pair` ops verb's `presentation_postcard` argument.
+#[derive(serde::Serialize)]
+struct PairPresentationWire {
+    intermediate: cerulion_pairing::format::SignedIntermediateCert,
+    device_cert: cerulion_pairing::format::SignedDeviceCert,
+    grant: cerulion_pairing::format::SignedGrant,
+    delegation: Option<cerulion_pairing::format::Delegation>,
+}
+
+/// Resolve the desk's `pair` (`presentation_postcard`) hex blob from a cached
+/// cloud-issued share-grant bundle (`<config>/share-grants/<robot_id>.json`)
+/// combined with the desk's own `device.cert`.
+///
+/// - `Ok(None)` when no cached share grant exists at `share_grant_path`.
+/// - `Ok(Some(blob))` when the bundle exists, binds this desk's account, and
+///   encodes into the hex postcard blob expected by `pair` (`presentation_postcard`).
+/// - `Err(..)` when the bundle or device cert is corrupt or mismatched.
+pub fn resolve_share_grant(
+    desk_seed: &[u8; 32],
+    device_cert_path: &Path,
+    share_grant_path: &Path,
+) -> ConnectResult<Option<String>> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let raw = match std::fs::read_to_string(share_grant_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConnectError::OwnerGrant(format!(
+                "reading {}: {e}",
+                share_grant_path.display()
+            )))
+        }
+    };
+    let bundle: CachedShareGrantWire = serde_json::from_str(&raw).map_err(|e| {
+        ConnectError::OwnerGrant(format!(
+            "parsing cached share grant {}: {e}",
+            share_grant_path.display()
+        ))
+    })?;
+    let grant_bytes = URL_SAFE_NO_PAD
+        .decode(bundle.grant.trim().as_bytes())
+        .map_err(|e| ConnectError::OwnerGrant(format!("cached share grant not base64url: {e}")))?;
+    let grant: cerulion_pairing::format::SignedGrant = postcard::from_bytes(&grant_bytes)
+        .map_err(|e| ConnectError::OwnerGrant(format!("cached share grant did not decode: {e}")))?;
+    let expected_robot = URL_SAFE_NO_PAD.encode(grant.grant.robot.0);
+    if bundle.robot_id.trim() != expected_robot {
+        return Err(ConnectError::OwnerGrant(
+            "cached share grant robot_id does not match the signed grant".into(),
+        ));
+    }
+    let inter_bytes = URL_SAFE_NO_PAD
+        .decode(bundle.intermediate.trim().as_bytes())
+        .map_err(|e| {
+            ConnectError::OwnerGrant(format!(
+                "cached share grant intermediate not base64url: {e}"
+            ))
+        })?;
+    let intermediate: cerulion_pairing::format::SignedIntermediateCert =
+        postcard::from_bytes(&inter_bytes).map_err(|e| {
+            ConnectError::OwnerGrant(format!(
+                "cached share grant intermediate did not decode: {e}"
+            ))
+        })?;
+    let cert_b64 = std::fs::read_to_string(device_cert_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ConnectError::OwnerGrant(format!(
+                "a share grant is cached at {} but no desk device cert is at {}; \
+                 run `cerulion login` first",
+                share_grant_path.display(),
+                device_cert_path.display()
+            ))
+        } else {
+            ConnectError::OwnerGrant(format!("reading {}: {e}", device_cert_path.display()))
+        }
+    })?;
+    let desk_public_key = cerulion_pairing::client::DeviceIdentity::from_seed(desk_seed)
+        .public_key()
+        .0;
+    let device_cert = parse_desk_subject_cert(&cert_b64, &desk_public_key)?;
+    if grant.grant.subject != device_cert.cert.account {
+        return Err(ConnectError::OwnerGrant(
+            "cached share grant was issued for a different account than this desk's device cert"
+                .into(),
+        ));
+    }
+    let wire = PairPresentationWire {
+        intermediate,
+        device_cert,
+        grant,
+        delegation: None,
+    };
+    let bytes = postcard::to_stdvec(&wire).map_err(|e| {
+        ConnectError::OwnerGrant(format!("encoding share grant presentation failed: {e}"))
+    })?;
+    Ok(Some(hex::encode(bytes)))
+}
+
 // ===========================================================================
 // The desk-side revocation-EPOCH carriage.
 //
@@ -1147,6 +1257,7 @@ mod tests {
             epoch: n,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![AccountId(revoked_account)],
             revoked_devices: vec![revoked_device],
             issued_at_ns: A5_ISSUED,
@@ -1275,5 +1386,99 @@ mod tests {
             resolve_epoch_sync(&path).unwrap(),
             resolve_epoch_sync(&path).unwrap()
         );
+    }
+
+    #[test]
+    fn resolve_share_grant_combines_cached_bundle_and_device_cert_for_pair_verb() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use cerulion_pairing::format::{
+            AccountId, DeviceCert, Grant, IntermediateCert, PrincipalKind, RobotId, Role, Scope,
+            Validity, FORMAT_VERSION,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let desk_seed = [0x31u8; 32];
+        let desk_pk = cerulion_pairing::client::DeviceIdentity::from_seed(&desk_seed).public_key();
+        let root_sk = a5_sk(1);
+        let inter_sk = a5_sk(2);
+        let inter_pk = a5_pk(&inter_sk);
+        let subject = AccountId([0x44; 32]);
+        let robot = RobotId([0x55; 32]);
+        let validity = Validity {
+            not_before_ns: 100,
+            not_after_ns: 10_000,
+        };
+        let intermediate = IntermediateCert {
+            version: FORMAT_VERSION,
+            intermediate_key: inter_pk,
+            validity,
+            issued_at_ns: 100,
+            max_scope: Scope::OWNER_FULL,
+        }
+        .sign_by_roots(&[&root_sk]);
+        let device_cert = DeviceCert {
+            version: FORMAT_VERSION,
+            device_key: desk_pk,
+            account: subject,
+            principal_kind: PrincipalKind::Human,
+            scope: Scope::OWNER_FULL,
+            validity,
+            issued_at_ns: 100,
+            issuer_key: inter_pk,
+        }
+        .sign(&inter_sk);
+        let grant = Grant {
+            version: FORMAT_VERSION,
+            subject,
+            robot,
+            scope: Scope {
+                role: Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            principal_kind: PrincipalKind::Human,
+            delegation_depth: 0,
+            validity,
+            issued_at_ns: 100,
+            issuer: AccountId([0x99; 32]),
+            issuer_key: inter_pk,
+        }
+        .sign(&inter_sk);
+
+        let cert_path = dir.path().join("device.cert");
+        let share_path = dir.path().join("share.json");
+        assert_eq!(
+            resolve_share_grant(&desk_seed, &cert_path, &share_path).unwrap(),
+            None
+        );
+
+        std::fs::write(
+            &cert_path,
+            URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&device_cert).unwrap()),
+        )
+        .unwrap();
+        let cached = CachedShareGrantWire {
+            robot_id: URL_SAFE_NO_PAD.encode(robot.0),
+            grant: URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&grant).unwrap()),
+            intermediate: URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&intermediate).unwrap()),
+        };
+        std::fs::write(&share_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let hex_blob = resolve_share_grant(&desk_seed, &cert_path, &share_path)
+            .unwrap()
+            .expect("cached share grant yields presentation_postcard blob");
+        let raw = hex::decode(&hex_blob).unwrap();
+        #[derive(serde::Deserialize)]
+        struct DecodedWire {
+            intermediate: cerulion_pairing::format::SignedIntermediateCert,
+            device_cert: cerulion_pairing::format::SignedDeviceCert,
+            grant: cerulion_pairing::format::SignedGrant,
+            delegation: Option<cerulion_pairing::format::Delegation>,
+        }
+        let decoded: DecodedWire = postcard::from_bytes(&raw).unwrap();
+        assert_eq!(decoded.intermediate, intermediate);
+        assert_eq!(decoded.device_cert, device_cert);
+        assert_eq!(decoded.grant, grant);
+        assert!(decoded.delegation.is_none());
     }
 }

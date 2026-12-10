@@ -82,6 +82,12 @@ pub struct AccessRow {
     /// only [`crate::verify::TrustStore::owner_readmit`] clears it. Epoch revocation
     /// is held in the store's revocation sets, not here.
     pub revoked: bool,
+    /// Issuance timestamp (Unix ns) of the grant that established this row, if any.
+    /// Checked against the account-revocation prune watermark on epoch apply.
+    pub grant_issued_at_ns: Option<u64>,
+    /// Issuance timestamp (Unix ns) of the device certificate that established this
+    /// row, if any. Checked against the device-revocation prune watermark on epoch apply.
+    pub device_cert_issued_at_ns: Option<u64>,
 }
 
 /// Ownership: robots ship unclaimed; the first physical-possession pairing writes

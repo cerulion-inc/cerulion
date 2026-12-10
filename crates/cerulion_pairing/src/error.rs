@@ -165,13 +165,16 @@ pub enum PairingError {
     #[error(
         "access-list epoch prune floor regressed (held min_robot_epoch={held_min_robot_epoch}, \
          offered={offered_min_robot_epoch}; held pruned_before_ns={held_pruned_before_ns}, \
-         offered={offered_pruned_before_ns})"
+         offered={offered_pruned_before_ns}; held device_pruned_before_ns={held_device_pruned_before_ns}, \
+         offered={offered_device_pruned_before_ns})"
     )]
     EpochFloorRegressed {
         held_min_robot_epoch: u32,
         offered_min_robot_epoch: u32,
         held_pruned_before_ns: u64,
         offered_pruned_before_ns: u64,
+        held_device_pruned_before_ns: u64,
+        offered_device_pruned_before_ns: u64,
     },
 
     // ---- trust store -------------------------------------------------------

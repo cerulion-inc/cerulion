@@ -181,13 +181,14 @@ CREATE TABLE IF NOT EXISTS service_accounts (
 -- read and write. `PRIMARY KEY (robot_id, epoch)` keeps the epoch numbers
 -- monotonic per robot.
 CREATE TABLE IF NOT EXISTS access_list_epochs (
-    robot_id         BLOB NOT NULL,
-    epoch            INTEGER NOT NULL,
-    min_robot_epoch  INTEGER NOT NULL DEFAULT 0,
-    pruned_before_ns INTEGER NOT NULL DEFAULT 0,
-    revoked_accounts BLOB NOT NULL,              -- flat 32*N bytes (Vec<AccountId>)
-    revoked_devices  BLOB NOT NULL DEFAULT x'',  -- flat 32*N bytes (Vec<PublicKey>)
-    issued_at_ns     INTEGER NOT NULL,
+    robot_id                BLOB NOT NULL,
+    epoch                   INTEGER NOT NULL,
+    min_robot_epoch         INTEGER NOT NULL DEFAULT 0,
+    pruned_before_ns        INTEGER NOT NULL DEFAULT 0,
+    device_pruned_before_ns INTEGER NOT NULL DEFAULT 0,
+    revoked_accounts        BLOB NOT NULL,              -- flat 32*N bytes (Vec<AccountId>)
+    revoked_devices         BLOB NOT NULL DEFAULT x'',  -- flat 32*N bytes (Vec<PublicKey>)
+    issued_at_ns            INTEGER NOT NULL,
     PRIMARY KEY (robot_id, epoch)
 );
 

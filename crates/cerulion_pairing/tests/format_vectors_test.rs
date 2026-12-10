@@ -87,6 +87,7 @@ fn oracle_epoch_v3(e: &AccessListEpoch) -> Vec<u8> {
     o.extend_from_slice(&e.epoch.to_le_bytes());
     o.extend_from_slice(&e.min_robot_epoch.to_le_bytes());
     o.extend_from_slice(&e.pruned_before_ns.to_le_bytes());
+    o.extend_from_slice(&e.device_pruned_before_ns.to_le_bytes());
     o.extend_from_slice(&le32(e.revoked_accounts.len()));
     for a in &e.revoked_accounts {
         o.extend_from_slice(&a.0);
@@ -245,6 +246,7 @@ fn epoch_signing_bytes_match_hand_oracle_including_the_revoked_collection() {
         epoch: 7,
         min_robot_epoch: 0,
         pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![AccountId([0x01; 32]), AccountId([0x02; 32])],
         // A non-empty device set exercises the appended collection.
         revoked_devices: vec![PublicKey([0x0A; 32]), PublicKey([0x0B; 32])],
@@ -281,6 +283,7 @@ fn epoch_v3_signing_bytes_and_postcard_match_hand_oracles() {
         epoch: 12,
         min_robot_epoch: 3,
         pruned_before_ns: 9_876_543_210,
+        device_pruned_before_ns: 4_321_098_765,
         revoked_accounts: vec![AccountId([0x01; 32]), AccountId([0x02; 32])],
         revoked_devices: vec![PublicKey([0x0A; 32])],
         issued_at_ns: 10_000_000_000,
@@ -291,13 +294,16 @@ fn epoch_v3_signing_bytes_and_postcard_match_hand_oracles() {
     assert_eq!(e.signing_payload_v3(), oracle_epoch_v3(&e));
     assert_ne!(got, e.signing_payload_v2());
 
-    // Mutating either prune floor field changes the signing bytes.
+    // Mutating any prune floor field changes the signing bytes.
     let mut m_floor = e.clone();
     m_floor.min_robot_epoch = 4;
     assert_ne!(m_floor.signing_payload(), got);
     let mut m_watermark = e.clone();
     m_watermark.pruned_before_ns = 9_876_543_211;
     assert_ne!(m_watermark.signing_payload(), got);
+    let mut m_dev_watermark = e.clone();
+    m_dev_watermark.device_pruned_before_ns = 4_321_098_766;
+    assert_ne!(m_dev_watermark.signing_payload(), got);
 
     // Postcard round-trip via SignedEpoch::to_postcard / from_postcard.
     let signed_v3 = e.sign(&inter);
@@ -307,6 +313,7 @@ fn epoch_v3_signing_bytes_and_postcard_match_hand_oracles() {
     assert_eq!(decoded_v3.epoch_data.version, EPOCH_FORMAT_VERSION_V3);
     assert_eq!(decoded_v3.epoch_data.min_robot_epoch, 3);
     assert_eq!(decoded_v3.epoch_data.pruned_before_ns, 9_876_543_210);
+    assert_eq!(decoded_v3.epoch_data.device_pruned_before_ns, 4_321_098_765);
 
     // Trailing bytes on a SignedEpoch blob are refused loudly.
     let mut with_tail = encoded_v3.clone();

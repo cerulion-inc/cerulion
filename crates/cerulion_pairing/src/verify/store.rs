@@ -108,10 +108,28 @@ struct TrustStoreInner {
     allow_cloud: bool,
     /// Monotonic prune floor counter from the latest applied access-list epoch.
     min_robot_epoch: u32,
-    /// Monotonic revocation prune watermark (Unix ns) from the latest applied
-    /// access-list epoch. Credentials issued at or before this timestamp are
-    /// rejected when non-zero because their revocation entries may have been pruned.
+    /// Monotonic account-revocation prune watermark (Unix ns) from the latest applied
+    /// access-list epoch. Grants issued at or before this timestamp are rejected when
+    /// non-zero because their account revocation entries may have been pruned.
     pruned_before_ns: u64,
+    /// Monotonic device-revocation prune watermark (Unix ns) from the latest applied
+    /// access-list epoch. Device certificates issued at or before this timestamp are
+    /// rejected when non-zero because their device revocation entries may have been pruned.
+    device_pruned_before_ns: u64,
+}
+
+/// A v4 access row: predates `grant_issued_at_ns` and `device_cert_issued_at_ns`.
+#[derive(Deserialize)]
+struct AccessRowV4 {
+    account: AccountId,
+    device: Option<PublicKey>,
+    scope: Scope,
+    principal_kind: crate::format::PrincipalKind,
+    source: PairingSource,
+    name: Option<String>,
+    added_at_ns: u64,
+    expires_at_ns: Option<u64>,
+    revoked: bool,
 }
 
 /// The v4 body, kept only to migrate a v4 file (field order is the wire).
@@ -123,7 +141,7 @@ struct TrustStoreInnerV4 {
     root_set: RootSet,
     ownership: OwnershipState,
     chassis_secret_hash: [u8; 32],
-    access_rows: Vec<AccessRow>,
+    access_rows: Vec<AccessRowV4>,
     current_epoch: u64,
     revoked_accounts: Vec<AccountId>,
     revoked_devices: Vec<PublicKey>,
@@ -142,7 +160,23 @@ impl TrustStoreInnerV4 {
             root_set: self.root_set,
             ownership: self.ownership,
             chassis_secret_hash: self.chassis_secret_hash,
-            access_rows: self.access_rows,
+            access_rows: self
+                .access_rows
+                .into_iter()
+                .map(|row| AccessRow {
+                    account: row.account,
+                    device: row.device,
+                    scope: row.scope,
+                    principal_kind: row.principal_kind,
+                    source: row.source,
+                    name: row.name,
+                    added_at_ns: row.added_at_ns,
+                    expires_at_ns: row.expires_at_ns,
+                    revoked: row.revoked,
+                    grant_issued_at_ns: None,
+                    device_cert_issued_at_ns: None,
+                })
+                .collect(),
             current_epoch: self.current_epoch,
             revoked_accounts: self.revoked_accounts,
             revoked_devices: self.revoked_devices,
@@ -150,6 +184,7 @@ impl TrustStoreInnerV4 {
             allow_cloud: self.allow_cloud,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
         }
     }
 }
@@ -208,6 +243,8 @@ impl TrustStoreInnerV3 {
                     added_at_ns: row.added_at_ns,
                     expires_at_ns: row.expires_at_ns,
                     revoked: row.revoked,
+                    grant_issued_at_ns: None,
+                    device_cert_issued_at_ns: None,
                 })
                 .collect(),
             current_epoch: self.current_epoch,
@@ -217,6 +254,7 @@ impl TrustStoreInnerV3 {
             allow_cloud: true,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
         }
     }
 }
@@ -271,6 +309,7 @@ impl TrustStore {
                 allow_cloud: true,
                 min_robot_epoch: 0,
                 pruned_before_ns: 0,
+                device_pruned_before_ns: 0,
             },
             path: None,
         })
@@ -430,9 +469,27 @@ impl TrustStore {
     pub fn min_robot_epoch(&self) -> u32 {
         self.inner.min_robot_epoch
     }
-    /// The monotonic revocation prune watermark (Unix ns) from the latest applied epoch.
+    /// The monotonic account-revocation prune watermark (Unix ns) from the latest applied epoch.
     pub fn pruned_before_ns(&self) -> u64 {
         self.inner.pruned_before_ns
+    }
+    /// The monotonic device-revocation prune watermark (Unix ns) from the latest applied epoch.
+    pub fn device_pruned_before_ns(&self) -> u64 {
+        self.inner.device_pruned_before_ns
+    }
+    /// Whether `(account, device)` still has a covering row that survives the
+    /// store's device-prune watermark (ignoring live revocation/expiry flags).
+    /// Used by the daemon's device-account index to drop stale bindings after
+    /// epoch pruning while keeping bindings for rows that are merely revoked.
+    pub fn has_unpruned_row_for_device(&self, account: &AccountId, device: &PublicKey) -> bool {
+        if self.row_for(account, Some(device)).is_some() {
+            return true;
+        }
+        self.row_for(account, None).is_some_and(|row| {
+            self.inner.device_pruned_before_ns == 0
+                || row.device_cert_issued_at_ns.unwrap_or(row.added_at_ns)
+                    > self.inner.device_pruned_before_ns
+        })
     }
     /// The anti-rollback high-water mark (Unix ns).
     pub fn high_water_ns(&self) -> u64 {
@@ -483,10 +540,18 @@ impl TrustStore {
             return None;
         }
         // A device's own row decides for that device: a revoked or expired
-        // device row does not fall back to the account-wide row.
-        let row = self
-            .row_for(account, Some(device))
-            .or_else(|| self.row_for(account, None))?;
+        // device row does not fall back to the account-wide row. Once a device
+        // revocation has been pruned (`device_pruned_before_ns > 0`), an
+        // account-wide row established at or before that watermark cannot admit
+        // an unbound device either: the device must present a fresh certificate
+        // issued after the watermark.
+        let row = self.row_for(account, Some(device)).or_else(|| {
+            self.row_for(account, None).filter(|r| {
+                self.inner.device_pruned_before_ns == 0
+                    || r.device_cert_issued_at_ns.unwrap_or(r.added_at_ns)
+                        > self.inner.device_pruned_before_ns
+            })
+        })?;
         row_active(row, now_ns).then_some(row)
     }
 
@@ -598,6 +663,8 @@ impl TrustStore {
             // The owner's account-wide row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         self.inner.high_water_ns = self.inner.high_water_ns.max(now_ns);
         tracing::info!("robot claimed by owner account");
@@ -628,6 +695,7 @@ impl TrustStore {
         self.inner.current_epoch = 0;
         self.inner.min_robot_epoch = 0;
         self.inner.pruned_before_ns = 0;
+        self.inner.device_pruned_before_ns = 0;
         self.inner.revoked_accounts.clear();
         // The device-revocation set is CLEARED for the same reason as
         // `revoked_accounts` — a new owner starts from a blank slate (the
@@ -713,13 +781,11 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::Device,
                 ..
-            }) if self.is_pre_prune(pres.device_cert.cert.issued_at_ns) => {
+            }) if self.is_device_pre_prune(pres.device_cert.cert.issued_at_ns) => {
                 if pres.device_cert.cert.device_key != *authenticated_peer_key {
                     return Err(PairingError::PeerKeyMismatch);
                 }
-                return Err(
-                    self.pre_prune_error(pres.device_cert.cert.issued_at_ns, CertKind::Device)
-                );
+                return Err(self.device_pre_prune_error(pres.device_cert.cert.issued_at_ns));
             }
             Err(e) => return Err(e),
         }
@@ -737,7 +803,7 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
-        self.check_not_pre_prune(cert.issued_at_ns, CertKind::Device)?;
+        self.check_device_not_pre_prune(cert.issued_at_ns)?;
         let owner_row = self
             .row_for(&owner, None)
             .ok_or(PairingError::StoreCorrupt(
@@ -772,6 +838,8 @@ impl TrustStore {
                 owner_row.expires_at_ns,
             ),
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: Some(cert.issued_at_ns),
         };
         self.upsert_active_row(device_row);
         self.inner.high_water_ns = now_ns;
@@ -815,13 +883,11 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::Device,
                 ..
-            }) if self.is_pre_prune(pres.device_cert.cert.issued_at_ns) => {
+            }) if self.is_device_pre_prune(pres.device_cert.cert.issued_at_ns) => {
                 if pres.device_cert.cert.device_key != *authenticated_peer_key {
                     return Err(PairingError::PeerKeyMismatch);
                 }
-                return Err(
-                    self.pre_prune_error(pres.device_cert.cert.issued_at_ns, CertKind::Device)
-                );
+                return Err(self.device_pre_prune_error(pres.device_cert.cert.issued_at_ns));
             }
             Err(e) => return Err(e),
         }
@@ -839,7 +905,7 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::Grant,
                 ..
-            }) if self.is_pre_prune(pres.grant.grant.issued_at_ns) => {
+            }) if self.is_account_pre_prune(pres.grant.grant.issued_at_ns) => {
                 // Verify authenticity before reporting a pre-prune refusal so a
                 // forged expired grant still fails with BadSignature/IssuerMismatch.
                 let g = &pres.grant.grant;
@@ -878,7 +944,7 @@ impl TrustStore {
                         }
                     }
                 }
-                return Err(self.pre_prune_error(g.issued_at_ns, CertKind::Grant));
+                return Err(self.account_pre_prune_error(g.issued_at_ns, CertKind::Grant));
             }
             Err(e) => return Err(e),
         }
@@ -934,11 +1000,11 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
-        self.check_not_pre_prune(pres.device_cert.cert.issued_at_ns, CertKind::Device)?;
-        self.check_not_pre_prune(pres.grant.grant.issued_at_ns, CertKind::Grant)?;
+        self.check_device_not_pre_prune(pres.device_cert.cert.issued_at_ns)?;
+        self.check_account_not_pre_prune(pres.grant.grant.issued_at_ns, CertKind::Grant)?;
         if let Some(del) = pres.delegation.as_ref() {
-            self.check_not_pre_prune(del.parent.grant.issued_at_ns, CertKind::Grant)?;
-            self.check_not_pre_prune(del.delegator_cert.cert.issued_at_ns, CertKind::Device)?;
+            self.check_account_not_pre_prune(del.parent.grant.issued_at_ns, CertKind::Grant)?;
+            self.check_device_not_pre_prune(del.delegator_cert.cert.issued_at_ns)?;
         }
 
         // Least-privilege effective scope: intersect device cert + grant, and for
@@ -961,6 +1027,8 @@ impl TrustStore {
             pres.device_cert.cert.principal_kind,
             pres.device_cert.cert.device_key,
             pres.device_cert.cert.validity.not_after_ns,
+            Some(pres.grant.grant.issued_at_ns),
+            pres.device_cert.cert.issued_at_ns,
         ))
     }
 
@@ -1087,6 +1155,8 @@ impl TrustStore {
             // The owner's account-wide row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: verified.grant_issued_at_ns(),
+            device_cert_issued_at_ns: Some(verified.device_cert_issued_at_ns()),
         });
         // verify_chain already advanced the anti-rollback floor to `now_ns`.
         tracing::info!("robot claimed by owner account via login-gated owner grant");
@@ -1160,10 +1230,8 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::Device,
                 ..
-            }) if self.is_pre_prune(pres.owner_cert.cert.issued_at_ns) => {
-                return Err(
-                    self.pre_prune_error(pres.owner_cert.cert.issued_at_ns, CertKind::Device)
-                );
+            }) if self.is_device_pre_prune(pres.owner_cert.cert.issued_at_ns) => {
+                return Err(self.device_pre_prune_error(pres.owner_cert.cert.issued_at_ns));
             }
             Err(e) => return Err(e),
         }
@@ -1182,13 +1250,11 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::Device,
                 ..
-            }) if self.is_pre_prune(pres.subject_cert.cert.issued_at_ns) => {
+            }) if self.is_device_pre_prune(pres.subject_cert.cert.issued_at_ns) => {
                 if pres.subject_cert.cert.device_key != *authenticated_peer_key {
                     return Err(PairingError::PeerKeyMismatch);
                 }
-                return Err(
-                    self.pre_prune_error(pres.subject_cert.cert.issued_at_ns, CertKind::Device)
-                );
+                return Err(self.device_pre_prune_error(pres.subject_cert.cert.issued_at_ns));
             }
             Err(e) => return Err(e),
         }
@@ -1207,7 +1273,7 @@ impl TrustStore {
             Err(PairingError::Expired {
                 kind: CertKind::AccessGrant,
                 ..
-            }) if self.is_pre_prune(pres.access_grant.grant.issued_at_ns) => {
+            }) if self.is_account_pre_prune(pres.access_grant.grant.issued_at_ns) => {
                 let g = &pres.access_grant.grant;
                 match crypto::ed25519_verify(
                     &g.owner_device_key,
@@ -1220,7 +1286,7 @@ impl TrustStore {
                         return Err(PairingError::BadSignature(CertKind::AccessGrant));
                     }
                 }
-                return Err(self.pre_prune_error(g.issued_at_ns, CertKind::AccessGrant));
+                return Err(self.account_pre_prune_error(g.issued_at_ns, CertKind::AccessGrant));
             }
             Err(e) => return Err(e),
         }
@@ -1266,9 +1332,12 @@ impl TrustStore {
                 epoch: self.inner.current_epoch,
             });
         }
-        self.check_not_pre_prune(pres.owner_cert.cert.issued_at_ns, CertKind::Device)?;
-        self.check_not_pre_prune(pres.subject_cert.cert.issued_at_ns, CertKind::Device)?;
-        self.check_not_pre_prune(pres.access_grant.grant.issued_at_ns, CertKind::AccessGrant)?;
+        self.check_device_not_pre_prune(pres.owner_cert.cert.issued_at_ns)?;
+        self.check_device_not_pre_prune(pres.subject_cert.cert.issued_at_ns)?;
+        self.check_account_not_pre_prune(
+            pres.access_grant.grant.issued_at_ns,
+            CertKind::AccessGrant,
+        )?;
         // The owner needs no grant for its own access; refuse a self-grant that could
         // only downgrade the owner's own claim row.
         if subject == owner_account {
@@ -1288,6 +1357,8 @@ impl TrustStore {
             pres.subject_cert.cert.principal_kind,
             pres.subject_cert.cert.device_key,
             pres.subject_cert.cert.validity.not_after_ns,
+            Some(pres.access_grant.grant.issued_at_ns),
+            pres.subject_cert.cert.issued_at_ns,
         ))
     }
 
@@ -1396,6 +1467,8 @@ impl TrustStore {
             row.added_at_ns = now_ns;
             // A re-presented grant refreshes the expiry (extend OR tighten).
             row.expires_at_ns = expires_at_ns;
+            row.grant_issued_at_ns = verified.grant_issued_at_ns;
+            row.device_cert_issued_at_ns = Some(verified.device_cert_issued_at_ns);
             // row.revoked deliberately preserved (sticky owner-revocation).
         } else {
             let revoked = self.is_account_owner_revoked(&verified.account);
@@ -1409,6 +1482,8 @@ impl TrustStore {
                 added_at_ns: now_ns,
                 expires_at_ns,
                 revoked,
+                grant_issued_at_ns: verified.grant_issued_at_ns,
+                device_cert_issued_at_ns: Some(verified.device_cert_issued_at_ns),
             });
         }
         Ok(())
@@ -1478,6 +1553,8 @@ impl TrustStore {
             // A code-paired row is written with no expiry.
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         Ok(())
     }
@@ -1512,7 +1589,10 @@ impl TrustStore {
         }
         let signing_payload = match e.version {
             crate::format::EPOCH_FORMAT_VERSION_V2 => {
-                if e.min_robot_epoch != 0 || e.pruned_before_ns != 0 {
+                if e.min_robot_epoch != 0
+                    || e.pruned_before_ns != 0
+                    || e.device_pruned_before_ns != 0
+                {
                     return Err(PairingError::Serialization(
                         "v2 access-list epoch cannot carry non-zero prune floor fields".into(),
                     ));
@@ -1542,12 +1622,15 @@ impl TrustStore {
         }
         if e.min_robot_epoch < self.inner.min_robot_epoch
             || e.pruned_before_ns < self.inner.pruned_before_ns
+            || e.device_pruned_before_ns < self.inner.device_pruned_before_ns
         {
             return Err(PairingError::EpochFloorRegressed {
                 held_min_robot_epoch: self.inner.min_robot_epoch,
                 offered_min_robot_epoch: e.min_robot_epoch,
                 held_pruned_before_ns: self.inner.pruned_before_ns,
                 offered_pruned_before_ns: e.pruned_before_ns,
+                held_device_pruned_before_ns: self.inner.device_pruned_before_ns,
+                offered_device_pruned_before_ns: e.device_pruned_before_ns,
             });
         }
 
@@ -1593,9 +1676,43 @@ impl TrustStore {
             .filter(|d| !old_devices.contains(d))
             .count();
 
+        // Evict saved rows whose authorizing credential predates the new prune
+        // watermarks so dropping a pruned revocation from the epoch set cannot
+        // restore an already-saved row (even if this robot missed the earlier
+        // revocation epoch). Sticky owner-revoked tombstones (`r.revoked`) are
+        // always preserved so `owner_revoke` stays sticky until `owner_readmit`.
+        let owner = self.inner.ownership.owner();
+        let mut evicted_rows = 0usize;
+        if e.pruned_before_ns > 0 || e.device_pruned_before_ns > 0 {
+            self.inner.access_rows.retain(|r| {
+                if r.revoked {
+                    return true;
+                }
+                let grant_pruned = e.pruned_before_ns > 0
+                    && matches!(
+                        r.source,
+                        PairingSource::StrongChain | PairingSource::OwnerSignedGrant
+                    )
+                    && owner != Some(r.account)
+                    && r.grant_issued_at_ns.unwrap_or(r.added_at_ns) <= e.pruned_before_ns;
+                let device_pruned = e.device_pruned_before_ns > 0
+                    && r.device.is_some()
+                    && r.source != PairingSource::CodePaired
+                    && r.device_cert_issued_at_ns.unwrap_or(r.added_at_ns)
+                        <= e.device_pruned_before_ns;
+                if grant_pruned || device_pruned {
+                    evicted_rows += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
         self.inner.current_epoch = e.epoch;
         self.inner.min_robot_epoch = e.min_robot_epoch;
         self.inner.pruned_before_ns = e.pruned_before_ns;
+        self.inner.device_pruned_before_ns = e.device_pruned_before_ns;
         self.inner.revoked_accounts = e.revoked_accounts.clone();
         // The device-revocation set moves with the account set:
         // authoritative + monotonic (the epoch REPLACES it wholesale, so a newer
@@ -1608,18 +1725,24 @@ impl TrustStore {
             epoch = e.epoch,
             min_robot_epoch = e.min_robot_epoch,
             pruned_before_ns = e.pruned_before_ns,
+            device_pruned_before_ns = e.device_pruned_before_ns,
             newly_revoked,
             newly_revoked_devices,
+            evicted_rows,
             "applied access-list epoch"
         );
         Ok(EpochOutcome::Applied { newly_revoked })
     }
 
-    fn is_pre_prune(&self, issued_at_ns: u64) -> bool {
+    fn is_account_pre_prune(&self, issued_at_ns: u64) -> bool {
         self.inner.pruned_before_ns > 0 && issued_at_ns <= self.inner.pruned_before_ns
     }
 
-    fn pre_prune_error(&self, issued_at_ns: u64, kind: CertKind) -> PairingError {
+    fn is_device_pre_prune(&self, issued_at_ns: u64) -> bool {
+        self.inner.device_pruned_before_ns > 0 && issued_at_ns <= self.inner.device_pruned_before_ns
+    }
+
+    fn account_pre_prune_error(&self, issued_at_ns: u64, kind: CertKind) -> PairingError {
         PairingError::PrePruneCredential {
             kind,
             issued_at_ns,
@@ -1627,9 +1750,28 @@ impl TrustStore {
         }
     }
 
-    fn check_not_pre_prune(&self, issued_at_ns: u64, kind: CertKind) -> Result<(), PairingError> {
-        if self.is_pre_prune(issued_at_ns) {
-            return Err(self.pre_prune_error(issued_at_ns, kind));
+    fn device_pre_prune_error(&self, issued_at_ns: u64) -> PairingError {
+        PairingError::PrePruneCredential {
+            kind: CertKind::Device,
+            issued_at_ns,
+            pruned_before_ns: self.inner.device_pruned_before_ns,
+        }
+    }
+
+    fn check_account_not_pre_prune(
+        &self,
+        issued_at_ns: u64,
+        kind: CertKind,
+    ) -> Result<(), PairingError> {
+        if self.is_account_pre_prune(issued_at_ns) {
+            return Err(self.account_pre_prune_error(issued_at_ns, kind));
+        }
+        Ok(())
+    }
+
+    fn check_device_not_pre_prune(&self, issued_at_ns: u64) -> Result<(), PairingError> {
+        if self.is_device_pre_prune(issued_at_ns) {
+            return Err(self.device_pre_prune_error(issued_at_ns));
         }
         Ok(())
     }
@@ -2530,6 +2672,8 @@ mod owner_certificate_state_tests {
                 added_at_ns: 2,
                 expires_at_ns: Some(3),
                 revoked: false,
+                grant_issued_at_ns: None,
+                device_cert_issued_at_ns: Some(proof.device_cert.cert.issued_at_ns),
             }
         );
         assert!(matches!(
@@ -2603,6 +2747,8 @@ mod owner_certificate_state_tests {
             added_at_ns: 2,
             expires_at_ns: None,
             revoked: false,
+            grant_issued_at_ns: None,
+            device_cert_issued_at_ns: None,
         });
         let guest_row = store.inner.access_rows[2].clone();
         store.inner.access_rows.push(AccessRow {
@@ -2634,6 +2780,8 @@ mod owner_certificate_state_tests {
                 PrincipalKind::Cloud,
                 key(12),
                 u64::MAX,
+                None,
+                2,
             );
             assert!(matches!(
                 store.establish_pairing(&cloud, source, None, 2, None),
@@ -2647,6 +2795,8 @@ mod owner_certificate_state_tests {
             PrincipalKind::Human,
             key(13),
             u64::MAX,
+            None,
+            2,
         );
         store
             .establish_pairing(&human, PairingSource::StrongChain, None, 2, None)
@@ -2708,6 +2858,8 @@ mod owner_certificate_state_tests {
                 PrincipalKind::Cloud,
                 key(seed),
                 40,
+                None,
+                2,
             )
         };
         let source = PairingSource::OwnerSignedGrant;
@@ -2726,6 +2878,8 @@ mod owner_certificate_state_tests {
             PrincipalKind::Human,
             key(23),
             40,
+            None,
+            2,
         );
         store
             .establish_pairing(&human, source, None, 2, Some(90))
@@ -2745,6 +2899,7 @@ mod owner_certificate_state_tests {
             epoch: n,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: devices,
             issued_at_ns,
@@ -2907,6 +3062,20 @@ mod owner_certificate_state_tests {
         );
     }
 
+    /// The v4 access row layout as a v4 writer laid it out (predates credential issuance timestamps).
+    #[derive(Serialize)]
+    struct V4Row {
+        account: AccountId,
+        device: Option<PublicKey>,
+        scope: Scope,
+        principal_kind: PrincipalKind,
+        source: PairingSource,
+        name: Option<String>,
+        added_at_ns: u64,
+        expires_at_ns: Option<u64>,
+        revoked: bool,
+    }
+
     /// The v4 body as a v4 writer laid it out (field order is the wire).
     #[derive(Serialize)]
     struct V4Body {
@@ -2916,7 +3085,7 @@ mod owner_certificate_state_tests {
         root_set: RootSet,
         ownership: OwnershipState,
         chassis_secret_hash: [u8; 32],
-        access_rows: Vec<AccessRow>,
+        access_rows: Vec<V4Row>,
         current_epoch: u64,
         revoked_accounts: Vec<AccountId>,
         revoked_devices: Vec<PublicKey>,
@@ -2934,7 +3103,7 @@ mod owner_certificate_state_tests {
             ownership: OwnershipState::Claimed(OWNER),
             chassis_secret_hash: [0x5a; 32],
             access_rows: vec![
-                AccessRow {
+                V4Row {
                     account: OWNER,
                     device: None,
                     scope: Scope::OWNER_FULL,
@@ -2945,7 +3114,7 @@ mod owner_certificate_state_tests {
                     expires_at_ns: None,
                     revoked: false,
                 },
-                AccessRow {
+                V4Row {
                     account: AccountId([6; 32]),
                     device: Some(key(22)),
                     scope: Scope::CODE_PAIR_DEFAULT,
@@ -3079,6 +3248,8 @@ mod owner_certificate_state_tests {
             PrincipalKind::Human,
             tablet,
             u64::MAX,
+            None,
+            50,
         );
         store
             .establish_pairing(&tablet_pairing, PairingSource::StrongChain, None, 50, None)

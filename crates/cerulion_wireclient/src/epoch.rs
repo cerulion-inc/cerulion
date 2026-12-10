@@ -768,6 +768,7 @@ mod tests {
                 epoch,
                 min_robot_epoch: 0,
                 pruned_before_ns: 0,
+                device_pruned_before_ns: 0,
                 revoked_accounts: vec![AccountId([0x0C; 32])],
                 revoked_devices: vec![],
                 issued_at_ns: 2,

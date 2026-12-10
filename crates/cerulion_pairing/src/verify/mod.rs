@@ -480,6 +480,8 @@ pub struct VerifiedPairing {
     principal_kind: PrincipalKind,
     device_key: PublicKey,
     cert_not_after_ns: u64,
+    grant_issued_at_ns: Option<u64>,
+    device_cert_issued_at_ns: u64,
 }
 
 impl VerifiedPairing {
@@ -491,6 +493,8 @@ impl VerifiedPairing {
         principal_kind: PrincipalKind,
         device_key: PublicKey,
         cert_not_after_ns: u64,
+        grant_issued_at_ns: Option<u64>,
+        device_cert_issued_at_ns: u64,
     ) -> Self {
         VerifiedPairing {
             account,
@@ -498,6 +502,8 @@ impl VerifiedPairing {
             principal_kind,
             device_key,
             cert_not_after_ns,
+            grant_issued_at_ns,
+            device_cert_issued_at_ns,
         }
     }
 
@@ -521,5 +527,13 @@ impl VerifiedPairing {
     /// cloud row's expiry.
     pub fn cert_not_after_ns(&self) -> u64 {
         self.cert_not_after_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified grant, if any.
+    pub fn grant_issued_at_ns(&self) -> Option<u64> {
+        self.grant_issued_at_ns
+    }
+    /// Issuance timestamp (Unix ns) of the verified device certificate.
+    pub fn device_cert_issued_at_ns(&self) -> u64 {
+        self.device_cert_issued_at_ns
     }
 }

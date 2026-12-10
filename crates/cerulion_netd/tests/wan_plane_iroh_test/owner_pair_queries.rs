@@ -150,6 +150,7 @@ fn cached_self_revocation_is_applied_before_fresh_metadata_is_returned() {
             epoch: 5,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: vec![PublicKey(public_of(&seed))],
             issued_at_ns: T_NOW,

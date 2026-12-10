@@ -442,11 +442,20 @@ fn revoking_200_accounts_across_24h_prunes_epoch_below_2_kib_and_enforces_waterm
         "revoked device must remain retained until 7d + 5m"
     );
 
+    // Unpruned epoch (all prune floor fields 0) stays on access-epoch:v2 for
+    // backward compatibility with robots that have not upgraded yet.
+    let unpruned_v2 = ca.issue_epoch(robot, 1, 0, 0, 0, vec![old_acct], vec![], NOW);
+    assert_eq!(
+        unpruned_v2.epoch_data.version,
+        cerulion_pairing::format::EPOCH_FORMAT_VERSION_V2
+    );
+
     let signed_epoch = ca.issue_epoch(
         robot,
         row.epoch,
         row.min_robot_epoch,
         row.pruned_before_ns,
+        row.device_pruned_before_ns,
         row.revoked_accounts
             .iter()
             .copied()
@@ -456,6 +465,10 @@ fn revoking_200_accounts_across_24h_prunes_epoch_below_2_kib_and_enforces_waterm
         row.issued_at_ns,
     );
     assert_eq!(signed_epoch.epoch_data.version, EPOCH_FORMAT_VERSION_V3);
+    assert_eq!(
+        row.device_pruned_before_ns, 0,
+        "account-only pruning must not advance device_pruned_before_ns"
+    );
 
     // Both canonical signing payload and postcard wire payload stay well below 2 KiB
     // (well under the AWS KMS Ed25519 4096-byte raw-message ceiling).
@@ -555,5 +568,13 @@ fn revoking_200_accounts_across_24h_prunes_epoch_below_2_kib_and_enforces_waterm
     assert_eq!(
         pruned_device.min_robot_epoch,
         pruned_accounts.min_robot_epoch + 1
+    );
+    assert_eq!(
+        pruned_device.pruned_before_ns, pruned_accounts.pruned_before_ns,
+        "device-only pruning must not alter pruned_before_ns"
+    );
+    assert_eq!(
+        pruned_device.device_pruned_before_ns, NOW,
+        "device pruning must advance device_pruned_before_ns to the pruned device's revoked_at_ns"
     );
 }

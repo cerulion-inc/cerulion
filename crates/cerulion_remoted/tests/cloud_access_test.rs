@@ -247,6 +247,7 @@ fn epoch(
         epoch: n,
         min_robot_epoch: 0,
         pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: vec![],
         revoked_devices: devices,
         issued_at_ns,

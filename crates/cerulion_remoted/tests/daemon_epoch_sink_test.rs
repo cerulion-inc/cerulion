@@ -168,6 +168,7 @@ fn epoch(n: u64, accounts: Vec<AccountId>) -> SignedEpoch {
         epoch: n,
         min_robot_epoch: 0,
         pruned_before_ns: 0,
+        device_pruned_before_ns: 0,
         revoked_accounts: accounts,
         revoked_devices: vec![],
         issued_at_ns: ISSUED,

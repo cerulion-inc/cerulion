@@ -89,9 +89,12 @@ pub struct RobotAccess {
     /// Monotonic prune floor counter (0 when unpruned or omitted by a v2 server).
     #[serde(default)]
     pub min_robot_epoch: u32,
-    /// Monotonic prune watermark in Unix nanoseconds (0 when unpruned or omitted).
+    /// Monotonic account-revocation prune watermark in Unix nanoseconds (0 when unpruned or omitted).
     #[serde(default)]
     pub pruned_before_ns: u64,
+    /// Monotonic device-revocation prune watermark in Unix nanoseconds (0 when unpruned or omitted).
+    #[serde(default)]
+    pub device_pruned_before_ns: u64,
     /// The revoked account ids, `base64url`.
     #[serde(default)]
     pub revoked_accounts: Vec<String>,
@@ -249,6 +252,28 @@ pub fn revoke_robot_access(
         .send()
         .map_err(|e| CliError::Login(format!("revoking robot access ({base}) failed: {e}")))?;
     handle_json(resp, "revoke robot access", session_token)
+}
+
+/// Fetch a fresh 24-hour share grant for `robot_id` (`base64url(RobotId)`) and
+/// store it in `<config>/share-grants/<robot_id>.json` so background renewal and
+/// robot presentation can use it.
+#[cfg(unix)]
+pub fn sync_robot_share_grant(
+    session_token: &str,
+    robot_id: &str,
+) -> CliResult<crate::device_cert_renewal::CachedShareGrant> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let raw = URL_SAFE_NO_PAD
+        .decode(robot_id.trim().as_bytes())
+        .map_err(|e| CliError::Login(format!("invalid robot_id '{robot_id}': {e}")))?;
+    let id_bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| CliError::Login(format!("robot_id '{robot_id}' must decode to 32 bytes")))?;
+    crate::device_cert_renewal::acquire_share_grant(
+        session_token,
+        &cerulion_pairing::format::RobotId(id_bytes),
+    )
 }
 
 /// Fetch a robot's current revocation state + the signed epoch to sync
@@ -699,6 +724,7 @@ mod tests {
             epoch: epoch_n,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![AccountId([0x0C; 32])],
             revoked_devices: vec![PublicKey([0x0D; 32])],
             issued_at_ns: 6,
@@ -710,6 +736,7 @@ mod tests {
             epoch: epoch_n,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec!["ACC".into()],
             revoked_devices: vec!["DEV".into()],
             signed_epoch: Some(URL_SAFE_NO_PAD.encode(postcard::to_stdvec(&signed_epoch).unwrap())),
@@ -754,6 +781,7 @@ mod tests {
             epoch: 9,
             min_robot_epoch: 2,
             pruned_before_ns: 42_000,
+            device_pruned_before_ns: 84_000,
             revoked_accounts: vec![cerulion_pairing::format::AccountId([0x0C; 32])],
             revoked_devices: vec![cerulion_pairing::format::PublicKey([0x0D; 32])],
             issued_at_ns: 50_000,

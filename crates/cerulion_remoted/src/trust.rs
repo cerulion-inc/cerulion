@@ -472,23 +472,45 @@ impl SharedTrust {
         let outcome = guard
             .store
             .apply_epoch(signed_epoch, intermediate, now_ns)?;
-        // A stale epoch changed nothing → nothing to persist.
+        // A stale epoch changed nothing -> nothing to persist.
         if matches!(outcome, EpochOutcome::NotNewer { .. }) {
             return Ok(outcome);
         }
-        // Read-only handle (no MAC key — the pure-authz test shape): applied in memory
-        // only; nothing to persist.
+        // When pruning advanced either watermark, drop any device-to-account
+        // bindings whose covering row was evicted (or predates the device prune
+        // watermark), so a revoked device whose revocation was pruned can never
+        // regain access through a surviving index entry or account-wide fallback.
+        let mut staged_index =
+            if guard.store.pruned_before_ns() > 0 || guard.store.device_pruned_before_ns() > 0 {
+                let mut idx = guard.index.clone();
+                let removed = idx.retain_bindings(|device_key, account| {
+                    guard.store.has_unpruned_row_for_device(account, device_key)
+                });
+                (removed > 0).then_some(idx)
+            } else {
+                None
+            };
+        // Read-only handle (no MAC key, the pure-authz test shape): applied in
+        // memory only; nothing to persist.
         if self.mac_key.is_empty() {
+            if let Some(idx) = staged_index.take() {
+                guard.index = idx;
+            }
             return Ok(outcome);
         }
         // Snapshot the store to an OWNED buffer, release the lock BEFORE the blocking
-        // disk write (the accept gate never blocks on our I/O), then persist. Only the
-        // store changed (the index is untouched by an epoch).
+        // disk write (the accept gate never blocks on our I/O), then persist
+        // store-before-index so a partial failure stays fail-closed.
         let store_snapshot = guard.store.clone();
         drop(guard);
         store_snapshot
             .save(&self.mac_key)
             .map_err(|e| TrustError::Persist(format!("trust store (epoch): {e}")))?;
+        if let Some(idx) = staged_index {
+            idx.save(&self.mac_key)
+                .map_err(|e| TrustError::Persist(format!("device index (epoch): {e}")))?;
+            self.lock().index = idx;
+        }
         Ok(outcome)
     }
 
@@ -1152,6 +1174,7 @@ mod tests {
             epoch: 2,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: vec![PublicKey(k_b)],
             issued_at_ns: ISSUED,
@@ -1255,6 +1278,7 @@ mod tests {
             epoch: n,
             min_robot_epoch: 0,
             pruned_before_ns: 0,
+            device_pruned_before_ns: 0,
             revoked_accounts: vec![],
             revoked_devices: devices,
             issued_at_ns: ISSUED,
@@ -1373,5 +1397,97 @@ mod tests {
             .apply_epoch(&bad, &good_intermediate_cert(), T_NOW)
             .expect_err("a forged epoch is refused");
         assert!(matches!(err, TrustError::Pairing(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn device_prune_evicts_saved_owner_device_binding_even_if_revocation_epoch_was_missed() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = provision(dir.path());
+        let claim_desk = [1u8; 32];
+        shared
+            .claim(&claim_desk, OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+            .unwrap();
+
+        // Bind a second owner desk via owner certificate presentation (no expiry).
+        let stolen_desk = [2u8; 32];
+        shared
+            .verify_owner_certificate_and_establish(
+                &owner_certificate(stolen_desk),
+                &stolen_desk,
+                T_NOW,
+            )
+            .expect("owner desk 2 binds");
+        assert!(matches!(
+            shared.snapshot_for_key(&claim_desk).1,
+            KeyAccess::Allowed(_)
+        ));
+        assert!(matches!(
+            shared.snapshot_for_key(&stolen_desk).1,
+            KeyAccess::Allowed(_)
+        ));
+
+        // Skip the earlier revocation epoch and apply a pruned v3 epoch whose
+        // device_pruned_before_ns is >= T_NOW and revoked_devices is empty.
+        let pruned_at = T_NOW + 10;
+        let t_later = T_NOW + 1_000;
+        let pruned_epoch = AccessListEpoch {
+            version: cerulion_pairing::format::EPOCH_FORMAT_VERSION_V3,
+            robot: ROBOT,
+            epoch: 3,
+            min_robot_epoch: 1,
+            pruned_before_ns: 0,
+            device_pruned_before_ns: pruned_at,
+            revoked_accounts: vec![],
+            revoked_devices: vec![],
+            issued_at_ns: t_later,
+            issuer_key: pubkey(&int_sk()),
+        }
+        .sign(&int_sk());
+        shared
+            .apply_epoch(&pruned_epoch, &good_intermediate_cert(), t_later)
+            .expect("pruned v3 epoch applies");
+
+        // Both pre-prune owner device bindings are evicted from memory AND disk.
+        assert_eq!(shared.account_for_key(&stolen_desk), None);
+        assert_eq!(shared.snapshot_for_key(&stolen_desk).1, KeyAccess::Unpaired);
+        assert_eq!(shared.account_for_key(&claim_desk), None);
+        assert_eq!(shared.snapshot_for_key(&claim_desk).1, KeyAccess::Unpaired);
+
+        let reloaded = reload(
+            &dir.path().join("trust_store"),
+            &dir.path().join("device_index.json"),
+        );
+        assert_eq!(reloaded.account_for_key(&stolen_desk), None);
+        assert_eq!(
+            reloaded.snapshot_for_key(&stolen_desk).1,
+            KeyAccess::Unpaired
+        );
+
+        // An unrevoked owner desk presenting a fresh certificate issued AFTER
+        // device_pruned_before_ns binds cleanly and becomes Allowed again.
+        let healthy_desk = [3u8; 32];
+        let fresh_cert = DeviceCert {
+            version: FORMAT_VERSION,
+            device_key: PublicKey(healthy_desk),
+            account: OWNER,
+            principal_kind: PrincipalKind::Human,
+            scope: Scope::OWNER_FULL,
+            validity: Validity {
+                not_before_ns: pruned_at + 1,
+                not_after_ns: u64::MAX,
+            },
+            issued_at_ns: pruned_at + 1,
+            issuer_key: pubkey(&int_sk()),
+        }
+        .sign(&int_sk());
+        let fresh_proof =
+            OwnerCertificatePresentationWire::new(good_intermediate_cert(), fresh_cert);
+        shared
+            .verify_owner_certificate_and_establish(&fresh_proof, &healthy_desk, t_later + 1)
+            .expect("fresh owner cert binds after device prune");
+        assert!(matches!(
+            shared.snapshot_for_key(&healthy_desk).1,
+            KeyAccess::Allowed(_)
+        ));
     }
 }

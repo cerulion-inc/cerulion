@@ -881,6 +881,7 @@ fn renewal_error(message: &str) -> CliError {
 /// On-disk cached share-grant bundle (`<config>/share-grants/<robot_id>.json`),
 /// matching the JSON response of `GET /v1/robots/{robot_id}/grant`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedShareGrant {
     /// `base64url(RobotId)` for the target robot.
     pub robot_id: String,
@@ -1044,51 +1045,48 @@ pub fn has_due_share_grants_now() -> bool {
         })
 }
 
-/// Check a reissued share grant against the cached one at `now_ns` and return
-/// its new `not_after_ns`.
-pub fn check_reissued_grant(
-    cached: &SignedGrant,
+fn verify_fetched_grant(
+    expected_account: AccountId,
+    expected_robot: RobotId,
+    expected_principal: PrincipalKind,
     grant_b64: &str,
     intermediate_b64: &str,
     now_ns: u64,
-) -> CliResult<u64> {
+) -> CliResult<SignedGrant> {
     let refuse = |why: &str| {
         CliError::Login(format!(
-            "share grant renewal: the reissued grant was refused: {why}"
+            "share grant renewal: the issued grant was refused: {why}"
         ))
     };
-    let reissued: SignedGrant = decode(grant_b64).ok_or_else(|| refuse("it does not decode"))?;
+    let issued: SignedGrant = decode(grant_b64).ok_or_else(|| refuse("it does not decode"))?;
     let issuer: SignedIntermediateCert =
         decode(intermediate_b64).ok_or_else(|| refuse("its intermediate does not decode"))?;
-    let (old, new) = (&cached.grant, &reissued.grant);
-    if new.version != FORMAT_VERSION || new.validity.not_before_ns >= new.validity.not_after_ns {
+    let g = &issued.grant;
+    if g.version != FORMAT_VERSION || g.validity.not_before_ns >= g.validity.not_after_ns {
         return Err(refuse("its format or validity interval is invalid"));
     }
-    if new.subject != old.subject {
+    if g.subject != expected_account {
         return Err(refuse("it names a different subject account"));
     }
-    if new.robot != old.robot {
+    if g.robot != expected_robot {
         return Err(refuse("it names a different robot"));
     }
-    if new.principal_kind != old.principal_kind {
+    if g.principal_kind != expected_principal {
         return Err(refuse("it names a different principal kind"));
     }
-    if new.delegation_depth != 0 {
+    if g.delegation_depth != 0 {
         return Err(refuse("it is not a direct depth-0 grant"));
     }
-    if new.validity.not_after_ns <= old.validity.not_after_ns {
-        return Err(refuse("it does not outlive the cached grant"));
-    }
-    if new.issuer_key != issuer.cert.intermediate_key {
+    if g.issuer_key != issuer.cert.intermediate_key {
         return Err(refuse(
             "it names an issuer other than the returned intermediate",
         ));
     }
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&new.issuer_key.0)
+    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&g.issuer_key.0)
         .map_err(|_| refuse("its issuer key is not a valid ed25519 key"))?;
-    let signature = ed25519_dalek::Signature::from_bytes(&reissued.signature.0);
+    let signature = ed25519_dalek::Signature::from_bytes(&issued.signature.0);
     verifying
-        .verify_strict(&new.signing_payload(), &signature)
+        .verify_strict(&g.signing_payload(), &signature)
         .map_err(|_| refuse("its signature does not verify under its issuer"))?;
     let parent = &issuer.cert;
     if parent.version != FORMAT_VERSION
@@ -1099,10 +1097,226 @@ pub fn check_reissued_grant(
             "its intermediate has an invalid format or validity interval, or no root signature",
         ));
     }
-    if !new.validity.contains(now_ns) || !parent.validity.contains(now_ns) {
+    if !g.validity.contains(now_ns) || !parent.validity.contains(now_ns) {
         return Err(refuse("it is not valid on this machine's clock"));
     }
-    Ok(new.validity.not_after_ns)
+    Ok(issued)
+}
+
+/// Check a reissued share grant against the cached one at `now_ns` and return
+/// its new `not_after_ns`.
+pub fn check_reissued_grant(
+    cached: &SignedGrant,
+    grant_b64: &str,
+    intermediate_b64: &str,
+    now_ns: u64,
+) -> CliResult<u64> {
+    let old = &cached.grant;
+    let reissued = verify_fetched_grant(
+        old.subject,
+        old.robot,
+        old.principal_kind,
+        grant_b64,
+        intermediate_b64,
+        now_ns,
+    )?;
+    if reissued.grant.validity.not_after_ns <= old.validity.not_after_ns {
+        return Err(CliError::Login(
+            "share grant renewal: the reissued grant was refused: it does not outlive the cached grant"
+                .into(),
+        ));
+    }
+    Ok(reissued.grant.validity.not_after_ns)
+}
+
+/// Acquire a fresh 24-hour share grant for `robot_id` from
+/// `GET /v1/robots/{robot_id}/grant` and cache it atomically under
+/// `<config>/share-grants/<robot_id>.json` so background renewal and robot
+/// presentation can consume it.
+pub fn acquire_share_grant(session_token: &str, robot_id: &RobotId) -> CliResult<CachedShareGrant> {
+    acquire_share_grant_at(session_token, robot_id, &auth::now_unix_ns)
+}
+
+/// Clock-injectable core of [`acquire_share_grant`].
+pub fn acquire_share_grant_at(
+    session_token: &str,
+    robot_id: &RobotId,
+    now: &dyn Fn() -> u64,
+) -> CliResult<CachedShareGrant> {
+    let auth_path = auth::auth_json_path().ok_or_else(|| {
+        CliError::Login("share grant acquisition: no Cerulion config directory is available".into())
+    })?;
+    let account = login_account(&auth_path).ok_or_else(|| {
+        CliError::Login("share grant acquisition: not logged in; run `cerulion login`".into())
+    })?;
+    let principal_kind = auth_path
+        .parent()
+        .map(|dir| dir.join("device.cert"))
+        .and_then(|p| read_bounded(&p).ok())
+        .and_then(|raw| {
+            std::str::from_utf8(&raw)
+                .ok()
+                .and_then(decode::<SignedDeviceCert>)
+        })
+        .filter(|cert| cert.cert.account == account)
+        .map(|cert| cert.cert.principal_kind)
+        .unwrap_or(PrincipalKind::Human);
+    let principal = registration_principal(principal_kind).ok_or_else(|| {
+        CliError::Login(
+            "share grant acquisition: unsupported principal kind for share grants".into(),
+        )
+    })?;
+    let robot_b64 = URL_SAFE_NO_PAD.encode(robot_id.0);
+    let client = login_cmd::http_client_bounded(RENEW_REQUEST_TIMEOUT)?;
+    let base = login_cmd::account_service_base();
+    let bundle = fetch_share_grant(&client, &base, session_token, &robot_b64, principal)?;
+    if bundle.robot_id.trim() != robot_b64 {
+        return Err(CliError::Login(
+            "share grant acquisition: response robot_id does not match request".into(),
+        ));
+    }
+    verify_fetched_grant(
+        account,
+        *robot_id,
+        principal_kind,
+        &bundle.grant,
+        &bundle.intermediate,
+        now(),
+    )?;
+    let encoded = serde_json::to_vec(&bundle).map_err(|e| {
+        CliError::Login(format!(
+            "share grant acquisition: could not encode grant bundle: {e}"
+        ))
+    })?;
+    if encoded.len() as u64 > MAX_CERT_BYTES {
+        return Err(CliError::Login(
+            "share grant acquisition: grant bundle exceeds the cache size limit".into(),
+        ));
+    }
+    let cache_path = share_grants_dir(&auth_path).join(format!("{robot_b64}.json"));
+    auth::with_store_lock(&auth_path, || {
+        Ok((|| -> CliResult<()> {
+            if login_account(&auth_path) != Some(account) {
+                return Err(CliError::Login(
+                    "share grant acquisition: active login changed before cache write".into(),
+                ));
+            }
+            auth::atomic_write_secret(&cache_path, &encoded).map_err(|e| {
+                CliError::Login(format!(
+                    "share grant acquisition: could not persist {}: {e}",
+                    cache_path.display()
+                ))
+            })?;
+            Ok(())
+        })())
+    })
+    .map_err(|e| {
+        CliError::Login(format!(
+            "share grant acquisition: account store lock failed: {e}"
+        ))
+    })??;
+    clear_grant_failure(&auth_path);
+    Ok(bundle)
+}
+
+/// Load the cached share-grant bundle for `robot_id` and combine it with this
+/// desk's `device.cert` into a [`cerulion_pairing::verify::PairingPresentation`]
+/// ready to send to the robot's `pair` verb (`presentation_postcard`).
+///
+/// Returns `Ok(None)` when no cached share grant exists for `robot_id`.
+pub fn load_share_grant_presentation(
+    robot_id: &RobotId,
+    desk_key: &PublicKey,
+) -> CliResult<Option<cerulion_pairing::verify::PairingPresentation>> {
+    let Some(auth_path) = auth::auth_json_path() else {
+        return Ok(None);
+    };
+    let device_cert_path = auth_path.with_file_name("device.cert");
+    load_share_grant_presentation_at(&auth_path, &device_cert_path, robot_id, desk_key)
+}
+
+/// Path-injectable core of [`load_share_grant_presentation`].
+pub fn load_share_grant_presentation_at(
+    auth_path: &Path,
+    device_cert_path: &Path,
+    robot_id: &RobotId,
+    desk_key: &PublicKey,
+) -> CliResult<Option<cerulion_pairing::verify::PairingPresentation>> {
+    let robot_b64 = URL_SAFE_NO_PAD.encode(robot_id.0);
+    let cache_path = share_grants_dir(auth_path).join(format!("{robot_b64}.json"));
+    let raw = match read_bounded(&cache_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "reading cached share grant {}: {e}",
+                cache_path.display()
+            )));
+        }
+    };
+    let bundle: CachedShareGrant = serde_json::from_slice(&raw).map_err(|e| {
+        CliError::Login(format!(
+            "cached share grant {} is malformed: {e}",
+            cache_path.display()
+        ))
+    })?;
+    if bundle.robot_id.trim() != robot_b64 {
+        return Err(CliError::Login(format!(
+            "cached share grant {} names a different robot",
+            cache_path.display()
+        )));
+    }
+    let grant: SignedGrant = decode(&bundle.grant).ok_or_else(|| {
+        CliError::Login(format!(
+            "cached share grant {} has an undecodable grant",
+            cache_path.display()
+        ))
+    })?;
+    let intermediate: SignedIntermediateCert = decode(&bundle.intermediate).ok_or_else(|| {
+        CliError::Login(format!(
+            "cached share grant {} has an undecodable intermediate",
+            cache_path.display()
+        ))
+    })?;
+    let cert_raw = read_bounded(device_cert_path).map_err(|e| {
+        CliError::Login(format!(
+            "reading desk device certificate {}: {e}",
+            device_cert_path.display()
+        ))
+    })?;
+    let cert_b64 = std::str::from_utf8(&cert_raw).map_err(|e| {
+        CliError::Login(format!(
+            "desk device certificate {} is not UTF-8: {e}",
+            device_cert_path.display()
+        ))
+    })?;
+    let device_cert: SignedDeviceCert = decode(cert_b64).ok_or_else(|| {
+        CliError::Login(format!(
+            "desk device certificate {} did not decode",
+            device_cert_path.display()
+        ))
+    })?;
+    let cert_account = device_cert.account_for_device_key(desk_key).map_err(|_| {
+        CliError::Login(
+            "desk device certificate binds a different device key than this desk holds".into(),
+        )
+    })?;
+    if grant.grant.robot != *robot_id {
+        return Err(CliError::Login(
+            "cached share grant names a different robot than requested".into(),
+        ));
+    }
+    if grant.grant.subject != cert_account {
+        return Err(CliError::Login(
+            "cached share grant subject does not match the desk device certificate account".into(),
+        ));
+    }
+    Ok(Some(cerulion_pairing::verify::PairingPresentation {
+        intermediate,
+        device_cert,
+        grant,
+        delegation: None,
+    }))
 }
 
 fn fetch_share_grant(

@@ -2013,3 +2013,252 @@ async fn a_malformed_robot_access_body_names_the_fields_its_route_needs() {
         assert!(!text.contains("/v1/devices/challenge"), "{url}: {text}");
     }
 }
+
+/// Polling `GET /v1/robots/{id}/access` after the 24h+5m retention window prunes
+/// expired account revocations without needing another revoke, upgrades the emitted
+/// epoch from v2 to v3, and keeps `GET /v1/robots/{id}/grant` refusing the revoked
+/// account even after pruning while serving fresh 24h grants to authorized callers.
+#[tokio::test]
+async fn access_fetch_prunes_on_poll_emits_v2_until_pruned_and_serves_share_grant_route() {
+    use cerulion_accountd::DEFAULT_ACCOUNT_PRUNE_WINDOW_NS;
+    use cerulion_pairing::format::{
+        Role, DEFAULT_SHARE_GRANT_TTL_NS, EPOCH_FORMAT_VERSION_V2, EPOCH_FORMAT_VERSION_V3,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    ensure_crypto_provider();
+    let t0 = now_ns();
+    let clock = Arc::new(AtomicU64::new(t0));
+    let email = Arc::new(CapturingEmailSender::new());
+    let config = ServiceConfig {
+        device_code_interval_secs: 0,
+        verification_base_uri: "https://accounts.test".to_string(),
+        session_ttl_ns: 30 * 86_400 * 1_000_000_000,
+        ..ServiceConfig::default()
+    };
+    let state = Arc::new(
+        AppState::dev(
+            config,
+            Clock::Shared(clock.clone()),
+            email.clone(),
+            Arc::new(UnconfiguredResolver),
+        )
+        .expect("dev app state"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let serve_state = state.clone();
+    tokio::spawn(async move {
+        cerulion_accountd::serve(listener, serve_state)
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let (owner_token, owner_acct_b64) = login(&addr, &http, &email, "owner-prune@test.local").await;
+    let (guest_token, guest_acct_b64) = login(&addr, &http, &email, "guest-prune@test.local").await;
+    let (guest2_token, guest2_acct_b64) =
+        login(&addr, &http, &email, "guest2-prune@test.local").await;
+    let (outsider_token, _) = login(&addr, &http, &email, "outsider-prune@test.local").await;
+
+    let owner_acct: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&owner_acct_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let guest_acct: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&guest_acct_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let guest2_acct: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&guest2_acct_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // Register a robot owned by owner.
+    let robot_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let robot_pk = robot_sk.verifying_key().to_bytes();
+    let ch_resp: Value = http
+        .post(format!("{addr}/v1/devices/challenge"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch = ch_resp["challenge"].as_str().unwrap();
+    let pop_sig = sign_pop(
+        &robot_sk,
+        PURPOSE_ROBOT_REGISTRATION,
+        &owner_acct,
+        &robot_pk,
+        ch,
+    );
+    let reg_resp: Value = http
+        .post(format!("{addr}/v1/robots"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({
+            "hostname": "prune-bot",
+            "robot_transport_key": URL_SAFE_NO_PAD.encode(robot_pk),
+            "pop_challenge": ch,
+            "pop_signature": URL_SAFE_NO_PAD.encode(pop_sig.0),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let robot_id_b64 = reg_resp["robot_id"].as_str().unwrap().to_string();
+    let robot_id: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&robot_id_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // Persist active share-grant authorizations for guest and guest2.
+    for subj in [&guest_acct, &guest2_acct] {
+        state
+            .db
+            .insert_grant(
+                subj,
+                &robot_id,
+                Role::OPERATOR.0,
+                Scope::CAP_OBSERVE,
+                PrincipalKind::Human as u8,
+                0,
+                t0,
+                t0 + DEFAULT_SHARE_GRANT_TTL_NS,
+                t0,
+                &owner_acct,
+            )
+            .unwrap();
+    }
+
+    // Authorized guest fetches a fresh 24h grant from GET /v1/robots/{id}/grant.
+    let grant_resp = http
+        .get(format!(
+            "{addr}/v1/robots/{robot_id_b64}/grant?principal_kind=human"
+        ))
+        .bearer_auth(&guest_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_resp.status(), 200);
+    let grant_body: Value = grant_resp.json().await.unwrap();
+    assert_eq!(grant_body["robot_id"], robot_id_b64);
+    let signed_grant: SignedGrant = postcard::from_bytes(
+        &URL_SAFE_NO_PAD
+            .decode(grant_body["grant"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(signed_grant.grant.subject, AccountId(guest_acct));
+    assert_eq!(
+        signed_grant.grant.validity.not_after_ns - signed_grant.grant.validity.not_before_ns,
+        DEFAULT_SHARE_GRANT_TTL_NS
+    );
+
+    // Mismatched principal_kind is 403; unauthorized caller is 404.
+    assert_eq!(
+        http.get(format!(
+            "{addr}/v1/robots/{robot_id_b64}/grant?principal_kind=machine"
+        ))
+        .bearer_auth(&guest_token)
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        403
+    );
+    assert_eq!(
+        http.get(format!("{addr}/v1/robots/{robot_id_b64}/grant"))
+            .bearer_auth(&outsider_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // Owner revokes guest. Before pruning, GET /access emits access-epoch:v2 (version 1).
+    let revoke_resp = http
+        .post(format!("{addr}/v1/robots/{robot_id_b64}/revoke"))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "account_id": guest_acct_b64 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), 200);
+    let unpruned_access: Value = http
+        .get(format!("{addr}/v1/robots/{robot_id_b64}/access"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unpruned_access["min_robot_epoch"], 0);
+    assert_eq!(unpruned_access["pruned_before_ns"], 0);
+    assert_eq!(unpruned_access["device_pruned_before_ns"], 0);
+    let unpruned_epoch = SignedEpoch::from_postcard(
+        &URL_SAFE_NO_PAD
+            .decode(unpruned_access["signed_epoch"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unpruned_epoch.epoch_data.version, EPOCH_FORMAT_VERSION_V2);
+
+    // Advance the clock past 24h + 5m WITHOUT adding another revocation.
+    // Polling GET /v1/robots/{id}/access must prune automatically and emit v3.
+    clock.store(t0 + DEFAULT_ACCOUNT_PRUNE_WINDOW_NS + 1, Ordering::SeqCst);
+    let pruned_access: Value = http
+        .get(format!("{addr}/v1/robots/{robot_id_b64}/access"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pruned_access["min_robot_epoch"], 1);
+    assert_eq!(pruned_access["pruned_before_ns"], t0);
+    assert_eq!(pruned_access["device_pruned_before_ns"], 0);
+    assert_eq!(
+        pruned_access["revoked_accounts"].as_array().unwrap().len(),
+        0
+    );
+    let pruned_epoch = SignedEpoch::from_postcard(
+        &URL_SAFE_NO_PAD
+            .decode(pruned_access["signed_epoch"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pruned_epoch.epoch_data.version, EPOCH_FORMAT_VERSION_V3);
+
+    // Even after pruning removed guest from revoked_accounts, guest's grant row was
+    // marked revoked, so GET /v1/robots/{id}/grant still refuses guest while guest2
+    // keeps renewing normally.
+    assert_eq!(
+        http.get(format!("{addr}/v1/robots/{robot_id_b64}/grant"))
+            .bearer_auth(&guest_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{addr}/v1/robots/{robot_id_b64}/grant"))
+            .bearer_auth(&guest2_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
