@@ -7,69 +7,116 @@ publishers and subscribers exchange whole wire frames over shared
 memory. See ``docs/python.md`` for the full contract.
 """
 
-from cerulion._native import (
-    WIRE_HEADER_SIZE,
-    WIRE_HEADER_VERSION,
-    BorrowLimitExceeded,
-    CerulionError,
-    EncodeError,
-    DecodeError,
-    BagError,
-    ReleasedFrame,
-    SchemaError,
-    SchemaMismatch,
-    TransportError,
-    real_ns,
+from cerulion import rcp
+from cerulion.rcp import (
+    RcpAuthError,
+    RcpClient,
+    RcpError,
+    RcpEstopError,
+    RcpLeaseLockedError,
+    RcpRefusalError,
+    RcpTransportError,
 )
-from cerulion._typed import Layout, Message, SchemaSet
-from cerulion._bag import Bag, Record, TopicInfo, open_bag
-
-from cerulion._api import (
-    DEFAULT_MAX_PAYLOAD_LEN,
-    Frame,
-    Loan,
-    Publisher,
-    Session,
-    Subscriber,
-    connect,
-)
-from cerulion._node import Input, NodeContext, Output, _Runtime, input, node, output
-from cerulion import msgs
 
 __version__ = "0.1.0"
 
-__all__ = [
-    "BorrowLimitExceeded",
-    "Bag",
-    "BagError",
-    "CerulionError",
-    "DEFAULT_MAX_PAYLOAD_LEN",
-    "EncodeError",
-    "DecodeError",
-    "Frame",
-    "Loan",
-    "Publisher",
-    "ReleasedFrame",
-    "SchemaMismatch",
-    "SchemaError",
-    "SchemaSet",
-    "Layout",
-    "Message",
-    "Record",
-    "Session",
-    "Subscriber",
-    "TransportError",
-    "TopicInfo",
-    "WIRE_HEADER_SIZE",
-    "WIRE_HEADER_VERSION",
-    "connect",
-    "open_bag",
-    "real_ns",
-    "Input",
-    "NodeContext",
-    "Output",
-    "input",
-    "msgs",
-    "node",
-    "output",
-]
+# Guard the compiled extension so ``from cerulion.rcp import RcpClient`` works
+# in pure-Python environments where ``cerulion._native`` is not built.
+_HAS_NATIVE = True
+try:
+    from cerulion._native import (
+        WIRE_HEADER_SIZE,
+        WIRE_HEADER_VERSION,
+        BagError,
+        BorrowLimitExceeded,
+        CerulionError,
+        DecodeError,
+        EncodeError,
+        ReleasedFrame,
+        SchemaError,
+        SchemaMismatch,
+        TransportError,
+        real_ns,
+    )
+except ModuleNotFoundError as _native_exc:
+    if _native_exc.name != "cerulion._native":
+        raise
+    _HAS_NATIVE = False
+
+if _HAS_NATIVE:
+    from cerulion import msgs
+    from cerulion._api import (
+        DEFAULT_MAX_PAYLOAD_LEN,
+        Frame,
+        Loan,
+        Publisher,
+        Session,
+        Subscriber,
+        connect,
+    )
+    from cerulion._bag import Bag, Record, TopicInfo, open_bag
+    from cerulion._node import (
+        Input,
+        NodeContext,
+        Output,
+        input,
+        node,
+        output,
+    )
+    from cerulion._node import _Runtime as _Runtime
+    from cerulion._typed import Layout, Message, SchemaSet
+
+    __all__ = [
+        "DEFAULT_MAX_PAYLOAD_LEN",
+        "WIRE_HEADER_SIZE",
+        "WIRE_HEADER_VERSION",
+        "Bag",
+        "BagError",
+        "BorrowLimitExceeded",
+        "CerulionError",
+        "DecodeError",
+        "EncodeError",
+        "Frame",
+        "Input",
+        "Layout",
+        "Loan",
+        "Message",
+        "NodeContext",
+        "Output",
+        "Publisher",
+        "RcpAuthError",
+        "RcpClient",
+        "RcpError",
+        "RcpEstopError",
+        "RcpLeaseLockedError",
+        "RcpRefusalError",
+        "RcpTransportError",
+        "Record",
+        "ReleasedFrame",
+        "SchemaError",
+        "SchemaMismatch",
+        "SchemaSet",
+        "Session",
+        "Subscriber",
+        "TopicInfo",
+        "TransportError",
+        "connect",
+        "input",
+        "msgs",
+        "node",
+        "open_bag",
+        "output",
+        "rcp",
+        "real_ns",
+    ]
+else:
+    __all__ = [
+        "RcpAuthError",
+        "RcpClient",
+        "RcpError",
+        "RcpEstopError",
+        "RcpLeaseLockedError",
+        "RcpRefusalError",
+        "RcpTransportError",
+        "rcp",
+    ]

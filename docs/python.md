@@ -7,6 +7,15 @@ an opaque payload; there is no serialization envelope and no type registry.
 
 ## Install
 
+Prebuilt `abi3` wheels for Python 3.11, 3.12, and 3.13 (Linux `x86_64`,
+Linux `aarch64`, and macOS `arm64`) are published to PyPI on tagged releases:
+
+```bash
+pip install cerulion
+```
+
+To build and install from a local checkout instead:
+
 ```bash
 pip install maturin
 cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
@@ -483,6 +492,59 @@ unset. A GPU replay, or a recording made on another device type, matches
 within a tolerance (`REPLAY_ATOL`, `REPLAY_RTOL`). A policy that samples noise
 when it acts repeats its actions only if the recording seeded the same
 generator the same way (the template seeds 0 before loading the checkpoint).
+
+## Remote control over RCP (`cerulion.rcp`)
+
+`cerulion.rcp.RcpClient` (also re-exported at top level as `cerulion.RcpClient`)
+is a pure-Python MCP Streamable HTTP client for `cerulion-rcpd` and hosted RCP
+gateways. It uses only the Python 3.11+ standard library (`http.client`,
+`urllib.parse`, `json`), requires no third-party HTTP packages, and works
+whether or not the compiled `cerulion._native` extension is present.
+
+Use it as a context manager or call `connect()` and `close()` explicitly:
+
+```python-source
+from cerulion.rcp import RcpClient, RcpEstopError, RcpLeaseLockedError
+
+with RcpClient(
+    "http://127.0.0.1:7801/mcp",
+    token="your-bearer-token",
+    lease_id="lease-123",
+    fencing_token=42,
+) as rcp:
+    graph = rcp.read_graph()
+    arm = rcp.read_state("arm")
+    tools = rcp.list_tools()
+    result = rcp.call_tool("arm.step", {"q": [0.0, 0.1]})
+    rcp.estop(reason="operator requested halt")
+    rcp.clear_estop(reason="area clear")
+```
+
+- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0)`
+  connects to `base_url` (an empty path or `/` defaults to `/mcp`; explicit paths
+  such as `/v1/robots/<id>/mcp` are preserved).
+- `connect()` sends `initialize` and `notifications/initialized`, records
+  `Mcp-Session-Id` when returned by the server, and handles both
+  `application/json` and `text/event-stream` SSE responses. `close()` sends
+  `HTTP DELETE` with `Mcp-Session-Id` to terminate the session.
+- `set_lease(lease_id, fencing_token)` and `clear_lease()` update or remove the
+  `x-cerulion-lease-id` and `x-cerulion-fencing-token` request headers.
+- `read_graph()` reads `robot://graph`, `read_state(name)` reads
+  `robot://state/<name>`, `list_tools()` lists advertised tools across pagination
+  cursors, `call_tool(name, args=None)` invokes a tool, `estop(reason=None)`
+  engages the e-stop latch, and `clear_estop(**kwargs)` calls `estop_clear`.
+
+RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
+
+- `RcpAuthError` - HTTP `401` or `403` authentication or authorization failure.
+- `RcpLeaseLockedError` - HTTP `423` control-lease conflict, exposing
+  `holder_email`, `holder_client`, `acquired_at`, and `observe_url`.
+- `RcpRefusalError` - server tool refusal or JSON-RPC error, exposing `code`,
+  `receipt`, `safety_class`, and `may_have_executed`.
+- `RcpEstopError` - subclass of `RcpRefusalError` raised when the e-stop latch
+  blocks a call or blocks clearing.
+- `RcpTransportError` - HTTP status, socket, timeout, SSE framing, or JSON
+  protocol error.
 
 ## Errors
 
