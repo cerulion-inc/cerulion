@@ -76,8 +76,8 @@ use crate::provisioning::ChannelProvisioning;
 use crate::record::{
     self, encode_attachment, encode_attachment_index, encode_channel, encode_chunk_header,
     encode_chunk_index, encode_data_end, encode_footer_prefix, encode_header, encode_message_frame,
-    encode_message_index, encode_schema, encode_statistics, encode_summary_offset, op,
-    MessageIndexOffset,
+    encode_message_index, encode_metadata, encode_metadata_index, encode_schema, encode_statistics,
+    encode_summary_offset, op, ChunkCompression, MessageIndexOffset,
 };
 use crate::schema::{
     SchemaDescriptor, FRAME_PRODUCERS_SCHEMA, FRAME_PRODUCERS_TOPIC, NONDETERMINISM_SCHEMA,
@@ -295,6 +295,8 @@ pub struct BagWriterConfig {
     /// from the side that created the service.
     /// See the [`provisioning`](crate::provisioning) module docs.
     pub provisioning: BTreeMap<String, ChannelProvisioning>,
+    /// MCAP chunk compression mode. Defaults to [`ChunkCompression::None`].
+    pub compression: ChunkCompression,
 }
 
 impl Default for BagWriterConfig {
@@ -304,6 +306,7 @@ impl Default for BagWriterConfig {
             profile: PROFILE.to_string(),
             library: "cerulion_bag".to_string(),
             provisioning: BTreeMap::new(),
+            compression: ChunkCompression::None,
         }
     }
 }
@@ -379,7 +382,9 @@ struct ChunkIndexData {
     chunk_length: u64,
     message_index_offsets: Vec<MessageIndexOffset>,
     message_index_length: u64,
-    size: u64, // compressed == uncompressed (never compressed)
+    compression: &'static str,
+    compressed_size: u64,
+    uncompressed_size: u64,
 }
 
 struct AttachmentIndexData {
@@ -392,6 +397,12 @@ struct AttachmentIndexData {
     media_type: String,
 }
 
+struct MetadataIndexData {
+    offset: u64,
+    length: u64,
+    name: String,
+}
+
 // ===========================================================================
 // BagWriter
 // ===========================================================================
@@ -402,6 +413,7 @@ pub struct BagWriter<S: WritevSink = FileSink> {
     profile: String,
     library: String,
     chunk_max_bytes: u64,
+    compression: ChunkCompression,
 
     channels: Vec<ChannelInfo>, // index == channel id
     topic_to_id: HashMap<String, u16>,
@@ -455,10 +467,12 @@ pub struct BagWriter<S: WritevSink = FileSink> {
     chunk_msg_end: Option<u64>,
     chunk_index_entries: BTreeMap<u16, Vec<(u64, u64)>>,
     scratch: Vec<u8>,
+    compressed_buf: Vec<u8>,
 
     // Summary accumulators.
     chunk_index_records: Vec<ChunkIndexData>,
     attachment_index_records: Vec<AttachmentIndexData>,
+    metadata_index_records: Vec<MetadataIndexData>,
     total_message_count: u64,
     per_channel_count: BTreeMap<u16, u64>,
     file_msg_start: Option<u64>,
@@ -847,6 +861,7 @@ impl<S: WritevSink> BagWriter<S> {
             profile: config.profile,
             library: config.library,
             chunk_max_bytes: config.chunk_max_bytes as u64,
+            compression: config.compression,
             channels,
             topic_to_id,
             schemas,
@@ -864,8 +879,10 @@ impl<S: WritevSink> BagWriter<S> {
             chunk_msg_end: None,
             chunk_index_entries: BTreeMap::new(),
             scratch: Vec::new(),
+            compressed_buf: Vec::new(),
             chunk_index_records: Vec::new(),
             attachment_index_records: Vec::new(),
+            metadata_index_records: Vec::new(),
             total_message_count: 0,
             per_channel_count: BTreeMap::new(),
             file_msg_start: None,
@@ -1516,15 +1533,26 @@ impl<S: WritevSink> BagWriter<S> {
         // are cleared below, once the bytes are durable.
         let msg_start = self.chunk_msg_start.unwrap_or(0);
         let msg_end = self.chunk_msg_end.unwrap_or(0);
-        let body_len = self.chunk_frames.len() as u64;
+        let uncompressed_size = self.chunk_frames.len() as u64;
+
+        let compression_name = self.compression.mcap_name();
+        let compressed_size = match self.compression {
+            ChunkCompression::None => uncompressed_size,
+            ChunkCompression::Zstd { level } => {
+                compress_zstd_deterministic(&self.chunk_frames, level, &mut self.compressed_buf)?;
+                self.compressed_buf.len() as u64
+            }
+        };
 
         self.scratch.clear();
         encode_chunk_header(
             &mut self.scratch,
             msg_start,
             msg_end,
+            uncompressed_size,
             uncompressed_crc,
-            body_len,
+            compression_name,
+            compressed_size,
         );
         let header_len = self.scratch.len() as u64;
 
@@ -1544,37 +1572,16 @@ impl<S: WritevSink> BagWriter<S> {
             });
         }
 
-        // The chunk-path half of the poison latch — and it poisons on
-        // PARTIAL progress ONLY, which is a real asymmetry with `emit_framed`
-        // rather than a weaker rule.
-        //
-        // `flush_iovecs` resumes across short writes and reports how far it got
-        // when it gives up: both variants it can return carry
-        // `offset == chunk_start + written`. So the two shapes are
-        // DISTINGUISHABLE here, and they are genuinely different states:
-        //
-        // - ZERO progress (`offset == chunk_start`): not one byte reached the
-        //   sink, and `writev_chunk_records` folds `data_crc` only AFTER a
-        //   success, so `pos`, the CRC, the arena and the chunk bounds are all
-        //   exactly as they were. The chunk is legitimately RETRYABLE, which is
-        //   what `bag_writer_syscall_test::a_retried_chunk_flush_keeps_its_real_message_time_bounds`
-        //   and `..._does_not_pollute_data_section_crc` pin, and what the
-        //   recorder's salvage retry does in production. Poisoning here would
-        //   destroy a working recovery path to guard a state that did not occur.
-        // - PARTIAL progress (`offset > chunk_start`): some of the chunk really
-        //   is on disk while `pos` still names its start, so a retry would
-        //   re-emit the prefix and leave a stray torn Chunk record before a
-        //   complete one. Nothing could reconcile that, so the writer latches.
-        //
-        // `emit_framed` cannot make this distinction and therefore does not try:
-        // `WritevSink::write_bytes` returns `io::Result<()>`, an all-or-nothing
-        // signature over a `write_all` that may have written an unknown prefix.
-        // Unmeasurable progress is treated as partial — the safe direction.
+        let chunk_body: &[u8] = match self.compression {
+            ChunkCompression::None => &self.chunk_frames,
+            ChunkCompression::Zstd { .. } => &self.compressed_buf,
+        };
+
         let written = match writev_chunk_records(
             &mut self.sink,
             &mut self.data_crc,
             &self.scratch,
-            &self.chunk_frames,
+            chunk_body,
             chunk_start,
         ) {
             Ok(n) => n,
@@ -1596,9 +1603,9 @@ impl<S: WritevSink> BagWriter<S> {
         };
         // Release-mode backstop mirroring the one inside flush_iovecs.
         assert!(
-            written == header_len + body_len,
+            written == header_len + compressed_size,
             "chunk flush wrote {written} != expected {}",
-            header_len + body_len
+            header_len + compressed_size
         );
         self.pos += written;
         let chunk_length = written;
@@ -1637,13 +1644,16 @@ impl<S: WritevSink> BagWriter<S> {
             chunk_length,
             message_index_offsets,
             message_index_length,
-            size: body_len,
+            compression: compression_name,
+            compressed_size,
+            uncompressed_size,
         });
 
         // Reset chunk state (keep the arena's capacity — it is reused for the
         // life of the writer and is what makes steady-state recording
         // allocation-free).
         self.chunk_frames.clear();
+        self.compressed_buf.clear();
         Ok(())
     }
 
@@ -1734,6 +1744,35 @@ impl<S: WritevSink> BagWriter<S> {
         )
     }
 
+    /// Write an MCAP Metadata record (`name` + sorted key-value map). Flushes
+    /// any open chunk first because Metadata records live in the data section,
+    /// outside chunks. Entries are emitted in sorted key order (`BTreeMap`) to
+    /// preserve byte determinism.
+    pub fn write_metadata(
+        &mut self,
+        name: &str,
+        metadata: &BTreeMap<String, String>,
+    ) -> BagResult<()> {
+        self.check_poisoned()?;
+        self.flush_chunk()?;
+        let offset = self.pos;
+        let pairs: Vec<(String, String)> = metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.scratch.clear();
+        let len = encode_metadata(&mut self.scratch, name, &pairs);
+        let buf = std::mem::take(&mut self.scratch);
+        self.emit_framed(&buf)?;
+        self.scratch = buf;
+        self.metadata_index_records.push(MetadataIndexData {
+            offset,
+            length: len as u64,
+            name: name.to_string(),
+        });
+        Ok(())
+    }
+
     /// Flush the final chunk, write DataEnd, the Summary section, the Footer,
     /// closing magic, and `fsync`. Consumes the writer (post-finalize writes
     /// are a compile error).
@@ -1795,7 +1834,7 @@ impl<S: WritevSink> BagWriter<S> {
             self.schemas.len() as u16,
             self.channels.len() as u32,
             self.attachment_index_records.len() as u32,
-            0, // metadata_count
+            self.metadata_index_records.len() as u32,
             self.chunk_index_records.len() as u32,
             self.file_msg_start.unwrap_or(0),
             self.file_msg_end.unwrap_or(0),
@@ -1819,8 +1858,9 @@ impl<S: WritevSink> BagWriter<S> {
                     ci.chunk_length,
                     &ci.message_index_offsets,
                     ci.message_index_length,
-                    ci.size,
-                    ci.size,
+                    ci.compression,
+                    ci.compressed_size,
+                    ci.uncompressed_size,
                 );
             }
             offsets.push((
@@ -1847,6 +1887,19 @@ impl<S: WritevSink> BagWriter<S> {
             }
             offsets.push((
                 op::ATTACHMENT_INDEX,
+                summary_start + g as u64,
+                (buf.len() - g) as u64,
+            ));
+        }
+
+        // MetadataIndexes.
+        if !self.metadata_index_records.is_empty() {
+            let g = buf.len();
+            for mi in &self.metadata_index_records {
+                encode_metadata_index(&mut buf, mi.offset, mi.length, &mi.name);
+            }
+            offsets.push((
+                op::METADATA_INDEX,
                 summary_start + g as u64,
                 (buf.len() - g) as u64,
             ));
@@ -1993,4 +2046,40 @@ fn writev_chunk_records<S: WritevSink>(
     data_crc.update(header_buf);
     data_crc.update(chunk_body);
     Ok(written)
+}
+
+/// Deterministically compress `src` on a single thread into `dst`.
+///
+/// Pins `NbWorkers(0)`, fixed `level`, `include_checksum(false)` (MCAP carries
+/// its own `uncompressed_crc`), and `include_contentsize(true)` so identical
+/// inputs produce byte-identical compressed frames regardless of CPU count or
+/// `zstdmt` feature unification.
+fn compress_zstd_deterministic(src: &[u8], level: i32, dst: &mut Vec<u8>) -> BagResult<()> {
+    let mut compressor = zstd::bulk::Compressor::new(level).map_err(|e| BagError::Compression {
+        reason: format!("failed to initialize zstd compressor at level {level}: {e}"),
+    })?;
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::NbWorkers(0))
+        .map_err(|e| BagError::Compression {
+            reason: format!("failed to pin zstd single-threaded mode: {e}"),
+        })?;
+    compressor
+        .include_checksum(false)
+        .map_err(|e| BagError::Compression {
+            reason: format!("failed to configure zstd checksum flag: {e}"),
+        })?;
+    compressor
+        .include_contentsize(true)
+        .map_err(|e| BagError::Compression {
+            reason: format!("failed to configure zstd content size flag: {e}"),
+        })?;
+    let bound = zstd::zstd_safe::compress_bound(src.len());
+    dst.resize(bound, 0);
+    let written = compressor
+        .compress_to_buffer(src, dst.as_mut_slice())
+        .map_err(|e| BagError::Compression {
+            reason: format!("zstd chunk compression failed: {e}"),
+        })?;
+    dst.truncate(written);
+    Ok(())
 }

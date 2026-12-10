@@ -68,7 +68,7 @@ pub struct AccountRobotDirectory {
     pub desk_key: PublicKey,
     /// Owned robots, sorted by hostname then robot identifier.
     pub robots: Vec<AccountRobot>,
-    login: LoginSnapshot,
+    auth: DirectoryAuth,
     cached: bool,
 }
 
@@ -88,6 +88,12 @@ impl AccountRobotDirectory {
         self.cached
     }
 
+    /// Whether this directory was fetched via `CERULION_TOKEN` without a saved
+    /// local login or device keypair.
+    pub(crate) fn is_env_token(&self) -> bool {
+        matches!(self.auth, DirectoryAuth::EnvToken(_))
+    }
+
     /// Build the public daemon message under one auth-store transaction lock.
     ///
     /// The HTTP directory remains bound to its original login/session/account/key.
@@ -96,14 +102,23 @@ impl AccountRobotDirectory {
     /// No token or private key is serialized; no session is refreshed here.
     #[cfg(unix)]
     pub fn daemon_snapshot(&self) -> CliResult<cerulion_netd::account_access::AccountSnapshot> {
-        auth::with_store_lock(&self.login.auth_path, || Ok(self.daemon_snapshot_locked()))
+        let DirectoryAuth::SavedLogin(login) = &self.auth else {
+            return Err(invalid(
+                "CERULION_TOKEN has no local device key or certificate; run `cerulion login` or \
+                 set CERULION_HOME with a signed-in machine identity to open WAN robot connections",
+            ));
+        };
+        auth::with_store_lock(&login.auth_path, || Ok(self.daemon_snapshot_locked(login)))
             .map_err(|_| invalid("the account store could not be locked"))?
     }
 
     #[cfg(unix)]
-    fn daemon_snapshot_locked(&self) -> CliResult<cerulion_netd::account_access::AccountSnapshot> {
-        let current = snapshot_locked(&self.login.auth_path)?;
-        ensure_unchanged(&self.login, &current)?;
+    fn daemon_snapshot_locked(
+        &self,
+        login: &LoginSnapshot,
+    ) -> CliResult<cerulion_netd::account_access::AccountSnapshot> {
+        let current = snapshot_locked(&login.auth_path)?;
+        ensure_unchanged(login, &current)?;
         if self.account_id != current.account || self.desk_key != current.key {
             return Err(changed_login());
         }
@@ -155,18 +170,20 @@ impl AccountRobotDirectory {
     /// Save public, login-bound membership for offline reconnects. No token or key is cached.
     #[cfg(unix)]
     pub fn cache_for_offline(&self) -> CliResult<()> {
+        let DirectoryAuth::SavedLogin(login) = &self.auth else {
+            return Ok(());
+        };
         let snapshot = self.daemon_snapshot()?;
-        let path = self
-            .login
+        let path = login
             .auth_path
             .parent()
             .ok_or_else(changed_login)?
             .join("robot-directory.json");
         let bytes = serde_json::to_vec(&snapshot)
             .map_err(|_| invalid("robot directory could not be encoded"))?;
-        auth::with_store_lock(&self.login.auth_path, || {
+        auth::with_store_lock(&login.auth_path, || {
             Ok((|| -> CliResult<()> {
-                ensure_unchanged(&self.login, &snapshot_locked(&self.login.auth_path)?)?;
+                ensure_unchanged(login, &snapshot_locked(&login.auth_path)?)?;
                 auth::atomic_write_secret(&path, &bytes)?;
                 Ok(())
             })())
@@ -178,13 +195,23 @@ impl AccountRobotDirectory {
     /// Refuse a stale result after logout, account/key change or session refresh.
     /// Call immediately before caching or installing this result into another service.
     pub fn validate_current_login(&self) -> CliResult<()> {
-        ensure_unchanged(&self.login, &snapshot(&self.login.auth_path)?)?;
-        if !self.cached && !self.login.state.session_is_valid(auth::now_unix_ns()) {
-            return Err(invalid(
-                "the session expired after fetching the robot catalog",
-            ));
+        match &self.auth {
+            DirectoryAuth::SavedLogin(login) => {
+                ensure_unchanged(login, &snapshot(&login.auth_path)?)?;
+                if !self.cached && !login.state.session_is_valid(auth::now_unix_ns()) {
+                    return Err(invalid(
+                        "the session expired after fetching the robot catalog",
+                    ));
+                }
+                Ok(())
+            }
+            DirectoryAuth::EnvToken(token) => {
+                if auth::env_token().as_deref() != Some(token.as_str()) {
+                    return Err(changed_login());
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
     /// Fetch `robot`'s current revocation epoch from the account service and
     /// write it to the desk's epoch cache under the robot's account route name
@@ -201,7 +228,10 @@ impl AccountRobotDirectory {
         robot: &AccountRobot,
         budget: Duration,
     ) -> CliResult<Option<u64>> {
-        if !self.login.state.session_is_valid(auth::now_unix_ns()) {
+        let DirectoryAuth::SavedLogin(login) = &self.auth else {
+            return Ok(None);
+        };
+        if !login.state.session_is_valid(auth::now_unix_ns()) {
             return Err(invalid(
                 "the session is stale, so revocations were not refreshed",
             ));
@@ -209,7 +239,7 @@ impl AccountRobotDirectory {
         let route = cerulion_netd::account_access::robot_route(&robot.robot_id.0);
         let cache = account_cmd::resolve_epoch_cache_path(&route)
             .ok_or_else(|| invalid("no epoch cache directory resolves on this desk"))?;
-        let session = self.login.state.session_token.clone();
+        let session = login.state.session_token.clone();
         let robot_id = URL_SAFE_NO_PAD.encode(robot.robot_id.0);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -252,7 +282,7 @@ fn present_endpoint<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
     String::deserialize(d).map(Some)
 }
 
-// No Debug: AuthState contains bearer secrets.
+// No Debug: AuthState and env tokens contain bearer secrets.
 #[derive(Clone, PartialEq, Eq)]
 struct LoginSnapshot {
     auth_path: PathBuf,
@@ -261,11 +291,26 @@ struct LoginSnapshot {
     key: PublicKey,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum DirectoryAuth {
+    SavedLogin(LoginSnapshot),
+    EnvToken(String),
+}
+
+#[derive(Deserialize)]
+struct MeIdentityResponse {
+    account_id: String,
+    #[serde(default)]
+    pairing_account_id: Option<String>,
+}
+
 /// Fetch the current account's robots without prompting, probing or writing a cache.
 ///
-/// Uses the existing session refresh flow, then bounds the listing request to 15
-/// seconds and one MiB. A changed login or key discards the response. This must not
-/// run from shell completion. An unsupported endpoint is an error, not an empty list.
+/// Uses `CERULION_TOKEN` directly (without touching the saved account store)
+/// when set; otherwise uses the existing session refresh flow. Bounds requests
+/// to 15 seconds and one MiB. A changed login or key discards the response.
+/// This must not run from shell completion. An unsupported endpoint is an error,
+/// not an empty list.
 pub fn fetch() -> CliResult<AccountRobotDirectory> {
     fetch_with(SessionRefresh::Allowed)
 }
@@ -282,12 +327,15 @@ enum SessionRefresh {
 }
 
 fn fetch_with(refresh: SessionRefresh) -> CliResult<AccountRobotDirectory> {
+    if let Some(token) = auth::env_token() {
+        return fetch_with_env_token(&token);
+    }
     let auth_path =
         auth::auth_json_path().ok_or_else(|| invalid("no account directory is configured"))?;
     let initial = snapshot(&auth_path)?;
     let endpoint = service_url(&login_cmd::account_service_base())?;
     let session = match refresh {
-        SessionRefresh::Allowed => account_cmd::require_session()
+        SessionRefresh::Allowed => account_cmd::require_saved_session()
             .map_err(|_| invalid("a current session is required; run `cerulion login`"))?,
         SessionRefresh::Refused => initial
             .state
@@ -327,6 +375,95 @@ fn fetch_with(refresh: SessionRefresh) -> CliResult<AccountRobotDirectory> {
         return Err(invalid("the robot catalog exceeds the response size limit"));
     }
     finish(before, &read_body(response)?)
+}
+
+fn fetch_with_env_token(token: &str) -> CliResult<AccountRobotDirectory> {
+    let base = login_cmd::account_service_base();
+    let me_endpoint = endpoint_url(&base, "/v1/me")?;
+    let robots_endpoint = service_url(&base)?;
+    let client = login_cmd::http_client_without_redirects()
+        .map_err(|_| invalid("HTTP client could not be initialized"))?;
+
+    let me_response = client
+        .get(me_endpoint.clone())
+        .bearer_auth(token)
+        .timeout(HTTP_TIMEOUT)
+        .send()
+        .map_err(|_| {
+            invalid("the account service could not be reached within the request deadline")
+        })?;
+    if me_response.url() != &me_endpoint {
+        return Err(invalid(
+            "the account service redirected the account identity request",
+        ));
+    }
+    check_status_for_env_token(me_response.status())?;
+    if me_response
+        .content_length()
+        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
+    {
+        return Err(invalid(
+            "the account identity response exceeds the size limit",
+        ));
+    }
+    let me_bytes = read_body(me_response)?;
+    let me: MeIdentityResponse = serde_json::from_slice(&me_bytes)
+        .map_err(|_| invalid("the account service returned a malformed account identity"))?;
+    let account = resolve_env_token_account(&me)?;
+
+    let response = client
+        .get(robots_endpoint.clone())
+        .bearer_auth(token)
+        .timeout(HTTP_TIMEOUT)
+        .send()
+        .map_err(|_| {
+            invalid("the account service could not be reached within the request deadline")
+        })?;
+    if response.url() != &robots_endpoint {
+        return Err(invalid(
+            "the account service redirected the robot catalog request",
+        ));
+    }
+    check_status_for_env_token(response.status())?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
+    {
+        return Err(invalid("the robot catalog exceeds the response size limit"));
+    }
+    let robots = parse_robots(&read_body(response)?, account)?;
+    if auth::env_token().as_deref() != Some(token) {
+        return Err(changed_login());
+    }
+    Ok(AccountRobotDirectory {
+        account_id: account,
+        desk_key: PublicKey([0; 32]),
+        robots,
+        auth: DirectoryAuth::EnvToken(token.to_owned()),
+        cached: false,
+    })
+}
+
+fn resolve_env_token_account(me: &MeIdentityResponse) -> CliResult<AccountId> {
+    match (
+        account_identity::pairing_account_id(&me.account_id),
+        me.pairing_account_id.as_deref(),
+    ) {
+        (Ok(derived), Some(advertised)) => {
+            let parsed = AccountId(parse_id(advertised)?);
+            if derived != parsed {
+                return Err(invalid(
+                    "the account service returned inconsistent pairing identities",
+                ));
+            }
+            Ok(derived)
+        }
+        (Ok(derived), None) => Ok(derived),
+        (Err(_), Some(advertised)) => Ok(AccountId(parse_id(advertised)?)),
+        (Err(_), None) => Err(invalid(
+            "the account service returned an invalid pairing account identity",
+        )),
+    }
 }
 
 /// Read saved public membership only for the same current account and device key.
@@ -397,7 +534,7 @@ pub fn cached_directory() -> CliResult<Option<AccountRobotDirectory>> {
                 account_id: current.account,
                 desk_key: current.key,
                 robots,
-                login: current,
+                auth: DirectoryAuth::SavedLogin(current),
                 cached: true,
             }))
         })())
@@ -443,7 +580,7 @@ fn finish(before: LoginSnapshot, bytes: &[u8]) -> CliResult<AccountRobotDirector
         account_id: before.account,
         desk_key: before.key,
         robots,
-        login: before,
+        auth: DirectoryAuth::SavedLogin(before),
         cached: false,
     })
 }
@@ -459,17 +596,32 @@ fn check_status(status: reqwest::StatusCode) -> CliResult<()> {
     })
 }
 
+fn check_status_for_env_token(status: reqwest::StatusCode) -> CliResult<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    Err(match status {
+        reqwest::StatusCode::NOT_FOUND => invalid("the account service does not provide a robot catalog; account robot presence is unknown"),
+        reqwest::StatusCode::UNAUTHORIZED => invalid("the account service refused CERULION_TOKEN (invalid, expired, or revoked)"),
+        _ => invalid(&format!("the account service refused the catalog request (HTTP {})", status.as_u16())),
+    })
+}
+
 fn service_url(base: &str) -> CliResult<reqwest::Url> {
-    let url = reqwest::Url::parse(&format!("{}/v1/robots", base.trim_end_matches('/')))
+    endpoint_url(base, "/v1/robots")
+}
+
+fn endpoint_url(base: &str, path: &str) -> CliResult<reqwest::Url> {
+    let url = reqwest::Url::parse(&format!("{}{path}", base.trim_end_matches('/')))
         .map_err(|_| invalid("the account service URL is invalid"))?;
-    let loopback = url
-        .host_str()
-        .and_then(|host| {
-            host.trim_matches(['[', ']'])
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
                 .parse::<std::net::IpAddr>()
                 .ok()
-        })
-        .is_some_and(|ip| ip.is_loopback());
+                .is_some_and(|ip| ip.is_loopback())
+    });
     if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
         || url.host_str().is_none()
         || !url.username().is_empty()

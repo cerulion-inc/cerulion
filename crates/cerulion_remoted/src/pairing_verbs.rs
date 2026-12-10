@@ -48,6 +48,7 @@ use cerulion_pairing::verify::{
 use cerulion_pairing::PairingError;
 
 use crate::clock::RemotedClock;
+use crate::error::RemotedError;
 use crate::estop_lease::EstopLease;
 use crate::flashback::{EstopCaptureAsk, TransportAsk};
 use crate::rcp::RcpdEstop;
@@ -724,20 +725,23 @@ impl VerbHandler for EngageEstopVerb {
     fn execute_with_caller(
         &self,
         caller: &CallerIdentity,
-        _args: &serde_json::Value,
+        args: &serde_json::Value,
     ) -> CerudResult<serde_json::Value> {
-        let safe = self.lease.engage(&caller.id);
-        // rcpd's own latch closes on an `estop` tool call. The delivery runs
-        // on a task of its own and `send` returns at once, after the lease
-        // has flipped and before the ENGAGED line below is written. In the
-        // daemon every `tracing` line is queued for the log writer's own
-        // thread (`crate::log_writer`), so a full stderr holds neither this
-        // verb nor an attempt of the delivery. Nothing the delivery does
-        // reaches this verb's answer.
+        let reason = args
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("ops e-stop engaged");
+        // 1. Flip the in-memory latch immediately with zero disk I/O so Act
+        //    verbs and RCP calls stop at once and we obtain a monotonic
+        //    generation that orders downstream rcpd delivery against clears.
+        let (safe, engage_gen) = self.lease.engage_in_memory(&caller.id);
+        // 2. Dispatch e-stop delivery to rcpd BEFORE any disk write/fsync so a
+        //    stalled disk never delays the graph's stop frame.
         if let Some(rcpd) = &self.rcpd {
             match caller_device_key(caller) {
                 Ok(engager) => {
-                    rcpd.send(&engager);
+                    rcpd.send_for_generation(&engager, engage_gen);
                 }
                 Err(e) => tracing::warn!(
                     by = %caller.id,
@@ -747,20 +751,142 @@ impl VerbHandler for EngageEstopVerb {
             }
         }
         tracing::warn!(by = %caller.id, "cerulion_remoted: e-stop ENGAGED (safety floor)");
-        // A human declared an incident; ask the machine's
-        // recorder for the moment.
-        //
-        // AFTER the lease has already flipped, which is the ordering that makes
-        // the whole thing safe to do at all: the robot is stopped before this
-        // line runs, so anything that happens here can delay an ACK but never a
-        // stop. `ask` returns `()` and publishes on a detached thread, so it can
-        // neither fail this verb nor block it.
+        // 3. Ask Flashback on a detached thread (non-blocking, best-effort).
         self.capture.ask(&caller.id);
+        // 4. Persist `<data_dir>/estop.latch` atomically before answering so
+        //    crash durability holds once the verb returns, without ever
+        //    delaying step 1 or step 2. Report any write failure loudly so
+        //    callers never mistake a memory-only stop for a durable latch.
+        if let Err(err) = self
+            .lease
+            .persist_engaged_result(&caller.id, reason, engage_gen)
+        {
+            let detail = if self.rcpd.is_some() {
+                format!(
+                    "e-stop engaged in memory and forwarded to rcpd, but failed to persist estop.latch: {err}"
+                )
+            } else {
+                format!("e-stop engaged in memory, but failed to persist estop.latch: {err}")
+            };
+            return Err(CerudError::Verb(
+                cerulion_msgio::text::VerbError::Internal(detail).to_classed(),
+            ));
+        }
         Ok(serde_json::json!({
             "engaged": true,
             "by": caller.id,
             "safe_frame": safe.description,
+            "latch_persisted": self.lease.latch_file().is_some(),
         }))
+    }
+}
+
+/// `clear-estop`: clears the daemon's persisted e-stop latch and removes
+/// `<data_dir>/estop.latch` atomically (with parent directory fsync), then
+/// syncs the clear to `cerulion-rcpd` when wired.
+///
+/// Mutating: `cerud::OpsServer` writes a durable intent receipt before
+/// execution and fails closed if the audit receipt cannot be recorded.
+/// Authorization is enforced by [`crate::authorizer::PairingAuthorizer`]:
+/// requires role `OPERATOR` or higher from a non-cloud device.
+pub struct ClearEstopVerb {
+    lease: EstopLease,
+    rcpd: Option<Arc<RcpdEstop>>,
+}
+
+impl ClearEstopVerb {
+    /// Build `clear-estop` over the shared daemon e-stop lease.
+    pub fn new(lease: EstopLease) -> Self {
+        ClearEstopVerb { lease, rcpd: None }
+    }
+
+    /// Wire the daemon's rcpd e-stop coordinator so clearing the ops latch also
+    /// cancels any pre-clear `estop` retries and sends `estop_clear` to rcpd.
+    pub(crate) fn with_rcpd_estop(mut self, rcpd: Arc<RcpdEstop>) -> Self {
+        self.rcpd = Some(rcpd);
+        self
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClearEstopArgs {
+    reason: Option<String>,
+}
+
+impl VerbHandler for ClearEstopVerb {
+    fn name(&self) -> &'static str {
+        verbs::CLEAR_ESTOP
+    }
+
+    fn is_mutating(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, _args: &serde_json::Value) -> CerudResult<serde_json::Value> {
+        Err(requires_caller(verbs::CLEAR_ESTOP))
+    }
+
+    fn execute_with_caller(
+        &self,
+        caller: &CallerIdentity,
+        args: &serde_json::Value,
+    ) -> CerudResult<serde_json::Value> {
+        let clearer = caller_device_key(caller)?;
+        let parsed: ClearEstopArgs = if args.is_null() {
+            ClearEstopArgs { reason: None }
+        } else {
+            serde_json::from_value(args.clone()).map_err(|err| {
+                CerudError::Verb(
+                    cerulion_msgio::text::VerbError::Usage(format!(
+                        "invalid clear-estop args: {err}"
+                    ))
+                    .to_classed(),
+                )
+            })?
+        };
+        // Validate the trimmed reason against rcpd's Unicode character limit
+        // BEFORE clearing either latch so remoted and rcpd never split state.
+        let reason = parsed.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.chars().count() > crate::rcp::ESTOP_REASON_MAX_CHARS {
+            return Err(CerudError::Verb(
+                cerulion_msgio::text::VerbError::Usage(format!(
+                    "invalid clear-estop args: reason exceeds {} characters",
+                    crate::rcp::ESTOP_REASON_MAX_CHARS
+                ))
+                .to_classed(),
+            ));
+        }
+        let outcome = self.lease.clear().map_err(|err| match err {
+            RemotedError::EstopClearOvertaken => CerudError::Verb(
+                cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
+            ),
+            _ => CerudError::Verb(
+                cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
+            ),
+        })?;
+        tracing::warn!(
+            by = %caller.id,
+            was_engaged = outcome.was_engaged,
+            previous_by = ?outcome.previous_by,
+            "cerulion_remoted: e-stop CLEARED"
+        );
+        let rcpd_status = self
+            .rcpd
+            .as_ref()
+            .map(|rcpd| rcpd.clear_sync(&clearer, reason, outcome.seen_seq, &self.lease));
+        let mut reply = serde_json::json!({
+            "cleared": true,
+            "was_engaged": outcome.was_engaged,
+            "by": caller.id,
+        });
+        if let Some(status) = rcpd_status {
+            reply["rcpd_cleared"] = serde_json::Value::Bool(status.cleared);
+            if let Some(err) = status.error {
+                reply["rcpd_error"] = serde_json::Value::String(err);
+            }
+        }
+        Ok(reply)
     }
 }
 

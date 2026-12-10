@@ -83,7 +83,7 @@ class Cerulion < Formula
   end
 
   def install
-    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted"].each do |binary|
+    ["cerulion", "cerulion-netd", "cerulion-connectd", "cerulion-remoted", "cerulion-rcpd"].each do |binary|
       path = Dir["{,*/}#{binary}"].find { |candidate| File.file?(candidate) }
       odie "release archive is missing #{binary}" unless path
       bin.install path
@@ -176,6 +176,7 @@ class Cerulion < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/cerulion --version")
+    assert_match version.to_s, shell_output("#{bin}/cerulion-rcpd --version")
     assert_predicate bin/"harness", :directory?
     assert_predicate bin/"harness/rcp.sh", :file?
     assert_predicate bin/"harness/install.sh", :file?

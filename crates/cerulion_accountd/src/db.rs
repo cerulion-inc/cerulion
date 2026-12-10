@@ -4,9 +4,9 @@
 //! The full resource model is created on open so every feature (robots,
 //! grants/epochs, service accounts) builds on a stable schema; the endpoints exercise
 //! the **active** tables: `users`, `devices`, `sessions`, `device_codes`,
-//! `magic_links`, `oauth_flows`, `robots`, `access_list_epochs`. The rest (`orgs`,
-//! `org_members`, `grants`, `service_accounts`) are created but **dormant**
-//! — no endpoint reads or writes them.
+//! `magic_links`, `oauth_flows`, `robots`, `service_accounts`,
+//! `access_list_epochs`. The rest (`orgs`, `org_members`, `grants`) are created
+//! but **dormant** -- no endpoint reads or writes them.
 //!
 //! One `Connection` behind a `Mutex` (SQLite calls are microseconds; the guard is
 //! never held across an `.await`). Only SHA-256 token *hashes* are stored, never
@@ -20,7 +20,7 @@ use crate::device_code::{
     insert_with_collision_retry, AttemptOutcome, DeviceCodeSnapshot, DeviceCodeState, RetryGiveUp,
 };
 use crate::error::{AccountdError, Result};
-use crate::session::SessionSnapshot;
+use crate::session::{ServiceAccountSnapshot, SessionSnapshot};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -104,6 +104,30 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     // ALTER above.
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_sessions_prev_refresh ON sessions (prev_refresh_token_hash)",
+        [],
+    )?;
+    // Additive columns for activating `service_accounts` on databases created
+    // before service-account tokens existed.
+    for (column, decl) in [
+        ("name", "TEXT NOT NULL DEFAULT ''"),
+        ("token_hash", "BLOB"),
+        ("created_by_user_id", "TEXT NOT NULL DEFAULT ''"),
+        ("expires_at_ns", "INTEGER"),
+        ("revoked_at_ns", "INTEGER"),
+    ] {
+        if !column_exists(conn, "service_accounts", column)? {
+            conn.execute(
+                &format!("ALTER TABLE service_accounts ADD COLUMN {column} {decl}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_service_accounts_token_hash ON service_accounts (token_hash)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_service_accounts_org ON service_accounts (org_id)",
         [],
     )?;
     Ok(())
@@ -274,6 +298,39 @@ pub struct SessionLookup {
     pub user_id: String,
     /// The validity snapshot (for the pure session/refresh decisions).
     pub snapshot: SessionSnapshot,
+}
+
+/// A service-account row representing a non-interactive machine principal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceAccountRow {
+    /// Opaque service-account id (primary key).
+    pub service_account_id: String,
+    /// Owning organization or scope identifier.
+    pub org_id: String,
+    /// Stable 32-byte `AccountId` bound to this service account.
+    pub account_id: [u8; 32],
+    /// Human-readable label for the service account.
+    pub name: String,
+    /// Raw 32-byte SHA-256 digest of the bearer token, if provisioned.
+    pub token_hash: Option<[u8; 32]>,
+    /// The human `user_id` that created this service account.
+    pub created_by_user_id: String,
+    /// Optional expiry timestamp (Unix ns).
+    pub expires_at_ns: Option<u64>,
+    /// Optional revocation timestamp (Unix ns).
+    pub revoked_at_ns: Option<u64>,
+    /// Creation timestamp (Unix ns).
+    pub created_at_ns: u64,
+}
+
+impl ServiceAccountRow {
+    /// Validity snapshot for pure authentication checks.
+    pub fn snapshot(&self) -> ServiceAccountSnapshot {
+        ServiceAccountSnapshot {
+            revoked_at_ns: self.revoked_at_ns,
+            expires_at_ns: self.expires_at_ns,
+        }
+    }
 }
 
 /// The account database handle (cheap to clone — shares one connection).
@@ -1123,6 +1180,196 @@ impl Db {
             params![hash],
         )?;
         Ok(n > 0)
+    }
+
+    // -- service accounts ----------------------------------------------------
+
+    /// Create a service account with a fresh `service_account_id` and 32-byte
+    /// `account_id`, storing only the SHA-256 `token_hash` (never the plaintext).
+    pub fn create_service_account(
+        &self,
+        org_id: &str,
+        name: &str,
+        token_hash: &[u8; 32],
+        created_by_user_id: &str,
+        expires_at_ns: Option<u64>,
+        now_ns: u64,
+    ) -> Result<ServiceAccountRow> {
+        let service_account_id = crate::rng::opaque_token()?;
+        let account_id = crate::rng::id_32()?;
+        let conn = self.lock()?;
+        match conn.execute(
+            "INSERT INTO service_accounts \
+             (service_account_id, org_id, account_id, name, token_hash, created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            params![
+                service_account_id,
+                org_id,
+                &account_id[..],
+                name,
+                &token_hash[..],
+                created_by_user_id,
+                expires_at_ns.map(|v| v as i64),
+                now_ns as i64,
+            ],
+        ) {
+            Ok(_) => Ok(ServiceAccountRow {
+                service_account_id,
+                org_id: org_id.to_string(),
+                account_id,
+                name: name.to_string(),
+                token_hash: Some(*token_hash),
+                created_by_user_id: created_by_user_id.to_string(),
+                expires_at_ns,
+                revoked_at_ns: None,
+                created_at_ns: now_ns,
+            }),
+            Err(e) if is_constraint_violation(&e) => Err(AccountdError::Conflict(
+                "service account token hash already exists".to_string(),
+            )),
+            Err(e) => Err(AccountdError::Db(e)),
+        }
+    }
+
+    /// Look up a service account by the 32-byte SHA-256 hash of its bearer token.
+    pub fn service_account_by_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<ServiceAccountRow>> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT service_account_id, org_id, account_id, name, token_hash, \
+                 created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+                 FROM service_accounts WHERE token_hash = ?1",
+                params![&token_hash[..]],
+                Self::map_service_account,
+            )
+            .optional()?)
+    }
+
+    /// List all service accounts belonging to `org_id`, ordered by creation time.
+    pub fn list_service_accounts_for_org(&self, org_id: &str) -> Result<Vec<ServiceAccountRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT service_account_id, org_id, account_id, name, token_hash, \
+             created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+             FROM service_accounts WHERE org_id = ?1 ORDER BY created_at_ns ASC, service_account_id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![org_id], Self::map_service_account)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// List service accounts created by `created_by_user_id`, optionally filtered by `org_id`.
+    pub fn list_service_accounts_for_creator(
+        &self,
+        created_by_user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<ServiceAccountRow>> {
+        let conn = self.lock()?;
+        let rows = match org_id {
+            Some(org) => {
+                let mut stmt = conn.prepare(
+                    "SELECT service_account_id, org_id, account_id, name, token_hash, \
+                     created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+                     FROM service_accounts WHERE created_by_user_id = ?1 AND org_id = ?2 \
+                     ORDER BY created_at_ns ASC, service_account_id ASC",
+                )?;
+                let collected = stmt
+                    .query_map(params![created_by_user_id, org], Self::map_service_account)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT service_account_id, org_id, account_id, name, token_hash, \
+                     created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+                     FROM service_accounts WHERE created_by_user_id = ?1 \
+                     ORDER BY created_at_ns ASC, service_account_id ASC",
+                )?;
+                let collected = stmt
+                    .query_map(params![created_by_user_id], Self::map_service_account)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Revoke a service account by id. Idempotent: preserves the first revocation
+    /// timestamp when already revoked. Returns `None` if no matching row exists.
+    pub fn revoke_service_account(
+        &self,
+        service_account_id: &str,
+        now_ns: u64,
+    ) -> Result<Option<ServiceAccountRow>> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE service_accounts SET revoked_at_ns = COALESCE(revoked_at_ns, ?1) \
+             WHERE service_account_id = ?2",
+            params![now_ns as i64, service_account_id],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT service_account_id, org_id, account_id, name, token_hash, \
+                 created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+                 FROM service_accounts WHERE service_account_id = ?1",
+                params![service_account_id],
+                Self::map_service_account,
+            )
+            .optional()?)
+    }
+
+    /// Revoke a service account scoped to its creator (`created_by_user_id`).
+    /// Returns `None` when the id does not exist or belongs to another creator.
+    pub fn revoke_service_account_for_creator(
+        &self,
+        service_account_id: &str,
+        created_by_user_id: &str,
+        now_ns: u64,
+    ) -> Result<Option<ServiceAccountRow>> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE service_accounts SET revoked_at_ns = COALESCE(revoked_at_ns, ?1) \
+             WHERE service_account_id = ?2 AND created_by_user_id = ?3",
+            params![now_ns as i64, service_account_id, created_by_user_id],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT service_account_id, org_id, account_id, name, token_hash, \
+                 created_by_user_id, expires_at_ns, revoked_at_ns, created_at_ns \
+                 FROM service_accounts WHERE service_account_id = ?1 AND created_by_user_id = ?2",
+                params![service_account_id, created_by_user_id],
+                Self::map_service_account,
+            )
+            .optional()?)
+    }
+
+    fn map_service_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceAccountRow> {
+        let token_hash = match row.get::<_, Option<Vec<u8>>>(4)? {
+            Some(bytes) => Some(
+                bytes
+                    .try_into()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            ),
+            None => None,
+        };
+        Ok(ServiceAccountRow {
+            service_account_id: row.get(0)?,
+            org_id: row.get(1)?,
+            account_id: row
+                .get::<_, Vec<u8>>(2)?
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            name: row.get(3)?,
+            token_hash,
+            created_by_user_id: row.get(5)?,
+            expires_at_ns: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+            revoked_at_ns: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+            created_at_ns: row.get::<_, i64>(8)? as u64,
+        })
     }
 
     // -- device codes --------------------------------------------------------

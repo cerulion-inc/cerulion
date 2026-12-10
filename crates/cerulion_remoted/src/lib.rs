@@ -108,6 +108,7 @@ mod estop_policy;
 pub mod flashback;
 pub mod forward;
 pub mod host;
+pub mod lease_verbs;
 mod local_schema;
 pub mod log_writer;
 pub mod ops;
@@ -131,7 +132,7 @@ pub mod wire;
 
 pub use authorizer::{AcceptDecision, PairingAuthorizer};
 pub use beacon_facts::BeaconFacts;
-pub use clock::RemotedClock;
+pub use clock::{MonotonicClock, RemotedClock};
 pub use config::{
     classify_network, network_disabled, resolve_network_disabled, resolve_network_disabled_loud,
     NetworkSetting, RemotedConfig,

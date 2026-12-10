@@ -24,7 +24,7 @@
 1 crates/cerulion_bag/src/catalog.rs
 8 crates/cerulion_bag/src/error.rs
 3 crates/cerulion_bag/src/provisioning.rs
-10 crates/cerulion_bag/src/reader.rs
+5 crates/cerulion_bag/src/reader.rs
 1 crates/cerulion_bag/src/writer.rs
 11 crates/cerulion_bagd/src/absorbance.rs
 10 crates/cerulion_bagd/src/anchor_window.rs

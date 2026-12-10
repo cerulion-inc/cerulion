@@ -68,7 +68,8 @@
 //! [the ops e-stop in rcpd](#the-ops-e-stop-in-rcpd)): rcpd then refuses each
 //! mutating call it holds when the `estop` reaches it and has not yet
 //! published, and the call it is running, already published, runs on. The
-//! latch clears only when `cerulion-remoted` restarts. While it is clear,
+//! latch persists to `<data_dir>/estop.latch` across restarts and clears only
+//! through the authorized `clear-estop` ops verb. While it is clear,
 //! `estop_clear` reaches rcpd as any tool call does.
 //!
 //! ## The ops e-stop in rcpd
@@ -171,7 +172,7 @@ use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
-use crate::estop_lease::EstopLease;
+use crate::estop_lease::{EstopLease, RcpLeaseHeaders};
 use crate::estop_policy::{after_answer, estop_head_bound, AfterAnswer};
 use crate::trust::{KeyAccess, SharedTrust};
 
@@ -318,6 +319,39 @@ pub const ESTOP_TOOL: &str = "estop";
 /// The name of rcpd's built-in tool that clears its own e-stop latch.
 pub const ESTOP_CLEAR_TOOL: &str = "estop_clear";
 
+/// The HTTP header carrying `cerulion-remoted`'s epoch-scoped e-stop
+/// generation (`<16-hex-epoch>:<decimal-seq>`). Pinned against
+/// `cerulion_rcpd::caller::ESTOP_GEN_HEADER`.
+pub const ESTOP_GEN_HEADER: &str = "x-cerulion-estop-gen";
+
+/// The HTTP header carrying the active control-lease identifier to rcpd.
+/// Pinned against `cerulion_rcpd::caller::LEASE_ID_HEADER`.
+pub const LEASE_ID_HEADER: &str = "x-cerulion-lease-id";
+
+/// The HTTP header carrying the monotonic control-lease fencing token to rcpd.
+/// Pinned against `cerulion_rcpd::caller::FENCING_TOKEN_HEADER`.
+pub const FENCING_TOKEN_HEADER: &str = "x-cerulion-fencing-token";
+
+/// The HTTP header carrying the active control lease's remaining monotonic TTL
+/// in milliseconds to rcpd. Pinned against
+/// `cerulion_rcpd::caller::LEASE_REMAINING_MS_HEADER`.
+pub const LEASE_REMAINING_MS_HEADER: &str = "x-cerulion-lease-remaining-ms";
+
+/// The HTTP header carrying `cerulion-remoted`'s current monotonic fencing
+/// counter when authorizing lease-free mutating calls in default mode. Pinned
+/// against `cerulion_rcpd::caller::LEASE_CLEAR_GEN_HEADER`.
+pub const LEASE_CLEAR_GEN_HEADER: &str = "x-cerulion-lease-clear-gen";
+
+/// The HTTP header indicating that the caller is blocked from mutating tools
+/// while allowing `ToolHost` to serve read-only manifest tools. Pinned against
+/// `cerulion_rcpd::caller::LEASE_BLOCKED_HEADER`.
+pub const LEASE_BLOCKED_HEADER: &str = "x-cerulion-lease-blocked";
+
+/// The longest `reason` string `cerulion-rcpd` accepts on `estop` and
+/// `estop_clear`, in Unicode scalar values. Pinned against
+/// `cerulion_rcpd::tools::ESTOP_REASON_MAX_CHARS`.
+pub const ESTOP_REASON_MAX_CHARS: usize = 200;
+
 /// The error message of an Act message refused while the robot's e-stop
 /// latch is engaged.
 pub const ESTOP_ENGAGED_REFUSAL: &str = "refused: the robot's e-stop is engaged";
@@ -325,7 +359,11 @@ pub const ESTOP_ENGAGED_REFUSAL: &str = "refused: the robot's e-stop is engaged"
 /// The error message of an [`ESTOP_CLEAR_TOOL`] call refused while the
 /// robot's e-stop latch is engaged.
 pub const ESTOP_CLEAR_REFUSAL: &str =
-    "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted restarts";
+    "refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops verb";
+
+/// The error message of a queued RCP `estop` call dropped before reaching rcpd
+/// because a newer authorized `clear-estop` already cleared its generation.
+const ESTOP_SUPERSEDED_REFUSAL: &str = "refused: this e-stop was superseded by a newer clear-estop";
 
 /// The error message of a request rcpd answered with HTTP 404 for the session
 /// id it carried, and of every later request on that stream but `estop`.
@@ -1204,12 +1242,32 @@ fn answers(request_id: Option<&Value>, message: &[u8]) -> bool {
     request_id.is_some_and(|id| response_id(message).as_ref() == Some(id))
 }
 
-/// Engage the e-stop latch on `lease` through [`EstopLease::engage`], naming
-/// `caller` as the engager when it was clear: the engage is counted in before
-/// it waits for the lease's lock and out after the latch is engaged and the
-/// lock released, and a poisoned lock is taken as it is.
+/// Format `cerulion-remoted`'s `(epoch, seq)` pair for [`ESTOP_GEN_HEADER`].
+fn format_estop_gen(epoch: u64, seq: u64) -> String {
+    format!("{epoch:016x}:{seq}")
+}
+
+/// Engage the in-memory e-stop latch on `lease` immediately with zero disk I/O,
+/// schedule coalesced persistence of `<data_dir>/estop.latch` on the lease's
+/// single bounded worker, and return the `(epoch, seq)` generation so the
+/// forwarded `estop` reaches rcpd without waiting on disk writes or fsyncs
+/// while the reply waits for persistence before acknowledging success.
+fn engage_estop_for_rcp(lease: &EstopLease, caller: &str) -> (u64, u64) {
+    let (_safe, seq) = lease.engage_in_memory(caller);
+    tracing::warn!(by = %caller, "cerulion_remoted: e-stop ENGAGED by an rcp estop");
+    lease.schedule_persist(
+        caller,
+        "rcp estop tool call",
+        seq,
+        &tokio::runtime::Handle::current(),
+    );
+    (lease.epoch(), seq)
+}
+
+#[cfg(test)]
 fn engage_estop(lease: &EstopLease, caller: &str) {
-    lease.engage(caller);
+    let (_safe, seq) = lease.engage_in_memory(caller);
+    lease.persist_engaged(caller, "rcp estop tool call", seq);
     tracing::warn!(by = %caller, "cerulion_remoted: e-stop ENGAGED by an rcp estop");
 }
 
@@ -1250,26 +1308,106 @@ struct SendCheck {
     caller: String,
 }
 
+/// Snapshot of the caller's control-lease state at RCP message intake.
+/// Compared against live state in [`SendCheck::evaluate`] immediately before
+/// sending to `cerulion-rcpd` so a queued mutating call can never outlive its
+/// original lease or inherit a newer lease token (while `ToolHost` still
+/// permits read-only manifest tools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdmittedLease {
+    Active { fencing_token: u64 },
+    Clear { high_water_token: u64 },
+    Blocked { reason: String },
+}
+
 impl SendCheck {
-    /// The reply refusing the message of `class` and `method`, whose canonical
-    /// form is `canonical`, now; `None` when it may be sent.
-    fn refusal(&self, class: RcpClass, method: &str, canonical: &[u8]) -> Option<String> {
+    /// Evaluate access, e-stop, and (for `RcpClass::Act`) live control-lease
+    /// headers immediately before sending the HTTP request to `cerulion-rcpd`,
+    /// reconciling live state against `admitted_lease` captured at intake.
+    /// Returns `Err(text)` when the request must be refused before reaching
+    /// `rcpd`, or `Ok(lease_headers)` carrying the fresh send-time control
+    /// lease headers to attach to the outbound request.
+    fn evaluate(
+        &self,
+        class: RcpClass,
+        method: &str,
+        canonical: &[u8],
+        estop_gen: Option<(u64, u64)>,
+        admitted_lease: Option<&AdmittedLease>,
+    ) -> Result<Option<RcpLeaseHeaders>, String> {
+        if class == RcpClass::Estop {
+            if let Some((_, seq)) = estop_gen {
+                if self.plane.lease.is_generation_cleared(seq) {
+                    tracing::info!(
+                        %method,
+                        caller = %self.caller,
+                        seq,
+                        "cerulion_remoted: queued rcp estop dropped because a newer clear-estop committed"
+                    );
+                    return Err(ESTOP_SUPERSEDED_REFUSAL.to_string());
+                }
+            }
+            return Ok(None);
+        }
         if !matches!(class, RcpClass::Observe | RcpClass::Act) {
-            return None;
+            return Ok(None);
         }
         let allowed = authorize_key(&self.plane.shared, &self.device_key, Some(class));
         if let Err(reason) = allowed {
             tracing::info!(%method, %reason, caller = %self.caller, "cerulion_remoted: queued rcp message denied before it was sent");
-            return Some(format!("denied: {method} needs more access: {reason}"));
+            return Err(format!("denied: {method} needs more access: {reason}"));
         }
         if class == RcpClass::Act {
             let refusal = estop_refusal_of(&self.plane.lease, canonical);
             if let Some(text) = refusal {
                 tracing::info!(%method, caller = %self.caller, "cerulion_remoted: queued rcp tool call refused under the e-stop");
-                return Some(text.to_string());
+                return Err(text.to_string());
             }
+            let lease_session = hex::encode(self.device_key);
+            let live = self.plane.lease.evaluate_rcp_lease_headers(&lease_session);
+            let headers = match (admitted_lease, live) {
+                (
+                    Some(AdmittedLease::Active {
+                        fencing_token: admitted_tok,
+                    }),
+                    RcpLeaseHeaders::Active {
+                        lease_id,
+                        fencing_token,
+                        remaining_ms,
+                    },
+                ) if fencing_token == *admitted_tok => RcpLeaseHeaders::Active {
+                    lease_id,
+                    fencing_token,
+                    remaining_ms,
+                },
+                (Some(AdmittedLease::Active { .. }), RcpLeaseHeaders::Blocked { reason }) => {
+                    RcpLeaseHeaders::Blocked { reason }
+                }
+                (Some(AdmittedLease::Active { .. }), _) => RcpLeaseHeaders::Blocked {
+                    reason: "lease_expired".to_string(),
+                },
+                (
+                    Some(AdmittedLease::Clear {
+                        high_water_token: admitted_gen,
+                    }),
+                    RcpLeaseHeaders::Clear { high_water_token },
+                ) if high_water_token == *admitted_gen => {
+                    RcpLeaseHeaders::Clear { high_water_token }
+                }
+                (Some(AdmittedLease::Clear { .. }), RcpLeaseHeaders::Blocked { reason }) => {
+                    RcpLeaseHeaders::Blocked { reason }
+                }
+                (Some(AdmittedLease::Clear { .. }), _) => RcpLeaseHeaders::Blocked {
+                    reason: "lease_changed".to_string(),
+                },
+                (Some(AdmittedLease::Blocked { reason }), _) => RcpLeaseHeaders::Blocked {
+                    reason: reason.clone(),
+                },
+                (None, live) => live,
+            };
+            return Ok(Some(headers));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1460,7 +1598,7 @@ async fn serve_session(
         if lost_at.is_some() {
             let estop = message.class == RcpClass::Estop;
             if estop {
-                engage_estop(&plane.lease, &caller);
+                let _ = engage_estop_for_rcp(&plane.lease, &caller);
             }
             if let Some(id) = message.id {
                 let text = if estop {
@@ -1473,9 +1611,12 @@ async fn serve_session(
             continue;
         }
         // The e-stop latch is read and engaged here, after authorization and
-        // before the upstream check and the e-stop bound.
-        match message.class {
-            RcpClass::Estop => engage_estop(&plane.lease, &caller),
+        // before the upstream check and the e-stop bound. For Act calls,
+        // capture the caller's admission lease snapshot so `SendCheck` can
+        // reject queued mutating calls whose lease changed or ended before
+        // sending, while `ToolHost` still permits read-only manifest tools.
+        let (estop_gen, admitted_lease) = match message.class {
+            RcpClass::Estop => (Some(engage_estop_for_rcp(&plane.lease, &caller)), None),
             RcpClass::Act => {
                 if let Some(text) = estop_refusal(&plane.lease, &message) {
                     tracing::info!(method = %message.method, %caller, "cerulion_remoted: rcp tool call refused under the e-stop");
@@ -1484,9 +1625,20 @@ async fn serve_session(
                     }
                     continue;
                 }
+                let lease_session = hex::encode(device_key);
+                let snapshot = match plane.lease.evaluate_rcp_lease_headers(&lease_session) {
+                    RcpLeaseHeaders::Active { fencing_token, .. } => {
+                        AdmittedLease::Active { fencing_token }
+                    }
+                    RcpLeaseHeaders::Clear { high_water_token } => {
+                        AdmittedLease::Clear { high_water_token }
+                    }
+                    RcpLeaseHeaders::Blocked { reason } => AdmittedLease::Blocked { reason },
+                };
+                (None, Some(snapshot))
             }
-            RcpClass::Session | RcpClass::Observe => {}
-        }
+            RcpClass::Session | RcpClass::Observe => (None, None),
+        };
         let Some(to_forwarder) = &to_forwarder else {
             if let Some(id) = message.id {
                 out.try_error(id, UPSTREAM_CODE, "rcpd is not reachable on this robot");
@@ -1557,7 +1709,14 @@ async fn serve_session(
             }
         };
         let method = message.method.clone();
-        if hand_off(to_forwarder, &out, message, Some(permit)) {
+        if hand_off(
+            to_forwarder,
+            &out,
+            message,
+            Some(permit),
+            estop_gen,
+            admitted_lease,
+        ) {
             match method.as_str() {
                 "initialize" => initialize_seen = true,
                 "notifications/initialized" => initialized = true,
@@ -1592,6 +1751,8 @@ async fn serve_session(
 struct Admitted {
     message: RcpMessage,
     permit: Option<OwnedSemaphorePermit>,
+    estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 }
 
 /// Hand `message` to the stream's forwarder without waiting; whether it was
@@ -1603,8 +1764,15 @@ fn hand_off(
     out: &Outlet,
     message: RcpMessage,
     permit: Option<OwnedSemaphorePermit>,
+    estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) -> bool {
-    let Err(full) = to_forwarder.try_send(Admitted { message, permit }) else {
+    let Err(full) = to_forwarder.try_send(Admitted {
+        message,
+        permit,
+        estop_gen,
+        admitted_lease,
+    }) else {
         return true;
     };
     let Admitted { message, .. } = full.into_inner();
@@ -1670,7 +1838,13 @@ async fn forwarder(
     // task holds the sender of its entry and drops it once the head is in or
     // the request will not be sent.
     let mut unsent: HashMap<String, watch::Receiver<()>> = HashMap::new();
-    while let Some(Admitted { message, permit }) = admitted.recv().await {
+    while let Some(Admitted {
+        message,
+        permit,
+        estop_gen,
+        admitted_lease,
+    }) = admitted.recv().await
+    {
         // The writer has stopped (a revoke closes the connection from it):
         // nothing more is sent to rcpd, and the queued slots are released.
         if out.is_closed() {
@@ -1692,23 +1866,17 @@ async fn forwarder(
                 check.clone(),
                 permit,
                 head_in,
+                estop_gen,
+                admitted_lease,
             ));
             continue;
         }
-        // rcpd (rmcp's stateful streamable HTTP server) answers a request with
-        // its SSE response head as soon as the request is in the MCP session,
-        // before any tool runs, and takes a cancel into that session in the
-        // order it receives it. So a cancel sent once the head of the request
-        // it names is in never reaches rcpd first, and requests stay
-        // concurrent up to `--rcp-in-flight`. Waiting here would stop every
-        // later message, the e-stop included, so the cancel waits in its own
-        // task.
         if let Some(mut head) = cancelled_request(&message).and_then(|id| unsent.get(&id).cloned())
         {
             let (upstream, out, check) = (upstream.clone(), out.clone(), check.clone());
             tasks.spawn(async move {
                 let _ = tokio::time::timeout(upstream.head_timeout, head.changed()).await;
-                let _ = forward(upstream, message, out, false, check, None).await;
+                let _ = forward(upstream, message, out, false, check, None, None, None).await;
                 drop(permit);
             });
             continue;
@@ -1721,6 +1889,8 @@ async fn forwarder(
             out.clone(),
             true,
             check.clone(),
+            None,
+            None,
             None,
         )
         .await;
@@ -1749,6 +1919,7 @@ fn cancelled_request(message: &RcpMessage) -> Option<String> {
     value.pointer("/params/requestId").map(Value::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_and_relay(
     upstream: Arc<Upstream>,
     message: RcpMessage,
@@ -1756,8 +1927,21 @@ async fn forward_and_relay(
     check: Arc<SendCheck>,
     permit: Option<OwnedSemaphorePermit>,
     head_in: watch::Sender<()>,
+    estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) {
-    if let Some(body) = forward(upstream, message, out, false, check, Some(head_in)).await {
+    if let Some(body) = forward(
+        upstream,
+        message,
+        out,
+        false,
+        check,
+        Some(head_in),
+        estop_gen,
+        admitted_lease,
+    )
+    .await
+    {
         body.await;
     }
     drop(permit);
@@ -1794,13 +1978,16 @@ where
 /// the `initialize` result waits, within [`RcpLimits::head_timeout`]. A
 /// spawned task's replies wait for queue space.
 ///
-/// The connection to rcpd is opened first, then `check` runs, then the
-/// request is sent, so a revoke or an engage that lands during the connect
-/// refuses it with [`DENIED_CODE`] before rcpd sees it. `head_in` is dropped
-/// once the response head is in or the request will not be sent.
+/// The connection to rcpd is opened first, then `check` evaluates access,
+/// e-stop, and live control-lease headers right before the request is built
+/// and sent, so a revoke, engage, or lease state change that lands during
+/// queueing or connect is reflected accurately before rcpd sees the request.
+/// `head_in` is dropped once the response head is in or the request will not
+/// be sent.
 ///
 /// An HTTP 404 to a request that carried the session id answers it with
 /// [`UPSTREAM_CODE`] and notifies the session's `Upstream::lost`.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     upstream: Arc<Upstream>,
     message: RcpMessage,
@@ -1808,6 +1995,8 @@ async fn forward(
     inline: bool,
     check: Arc<SendCheck>,
     head_in: Option<watch::Sender<()>>,
+    estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
     let RcpMessage {
         class,
@@ -1832,26 +2021,51 @@ async fn forward(
     };
     let sent_session = upstream.session_id().is_some();
     let canonical = Bytes::from(canonical);
-    let request = upstream
-        .request(Method::POST, "application/json, text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(canonical.clone()));
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => {
-            fail(format!("cannot build the rcpd request: {e}")).await;
-            return None;
-        }
-    };
     let head = async {
         let mut sender = connect::<Full<Bytes>>(upstream.addr)
             .await
             .map_err(NoHead::Failed)?;
         #[cfg(any(test, feature = "test-seam"))]
         check.plane.after_connect_for_test(id.as_ref()).await;
-        if let Some(text) = check.refusal(class, &method, &canonical) {
-            return Err(NoHead::Refused(text));
+        let lease_headers = check
+            .evaluate(
+                class,
+                &method,
+                &canonical,
+                estop_gen,
+                admitted_lease.as_ref(),
+            )
+            .map_err(NoHead::Refused)?;
+        let mut builder = upstream
+            .request(Method::POST, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json");
+        if let Some((epoch, seq)) = estop_gen {
+            if epoch != 0 {
+                builder = builder.header(ESTOP_GEN_HEADER, format_estop_gen(epoch, seq));
+            }
         }
+        match lease_headers {
+            Some(RcpLeaseHeaders::Active {
+                lease_id,
+                fencing_token,
+                remaining_ms,
+            }) => {
+                builder = builder
+                    .header(LEASE_ID_HEADER, lease_id)
+                    .header(FENCING_TOKEN_HEADER, fencing_token.to_string())
+                    .header(LEASE_REMAINING_MS_HEADER, remaining_ms.to_string());
+            }
+            Some(RcpLeaseHeaders::Clear { high_water_token }) => {
+                builder = builder.header(LEASE_CLEAR_GEN_HEADER, high_water_token.to_string());
+            }
+            Some(RcpLeaseHeaders::Blocked { reason }) => {
+                builder = builder.header(LEASE_BLOCKED_HEADER, reason);
+            }
+            None => {}
+        }
+        let request = builder
+            .body(Full::new(canonical.clone()))
+            .map_err(|e| NoHead::Failed(format!("cannot build the rcpd request: {e}")))?;
         sender
             .send_request(request)
             .await
@@ -1914,7 +2128,10 @@ async fn forward(
         return None;
     }
     let head_timeout = upstream.head_timeout;
-    let relay = relay_body(response, upstream, id, is_initialize, class, out);
+    let persist = (class == RcpClass::Estop)
+        .then(|| estop_gen.map(|(_, seq)| (check.plane.lease.clone(), seq)))
+        .flatten();
+    let relay = relay_body(response, upstream, id, is_initialize, class, out, persist);
     if is_initialize {
         if tokio::time::timeout(head_timeout, relay).await.is_err() {
             tracing::warn!("cerulion_remoted: rcpd's initialize result did not finish in time");
@@ -1940,6 +2157,53 @@ fn header_text(response: &Response<Incoming>, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `message` is a successful JSON-RPC `result` (not `isError: true`)
+/// answering `request_id`.
+fn is_success_response(request_id: Option<&Value>, message: &[u8]) -> bool {
+    let Some(expected_id) = request_id else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(message) else {
+        return false;
+    };
+    obj.get("id") == Some(expected_id)
+        && obj
+            .get("result")
+            .is_some_and(|result| result.get("isError") != Some(&Value::Bool(true)))
+}
+
+/// Relay one response message to `out`. When `persist` is present and
+/// `message` is a successful `estop` result, wait for `<data_dir>/estop.latch`
+/// persistence to cover `seq` before forwarding success; if persisting failed,
+/// answer with [`UPSTREAM_CODE`] instead so `remoted` never acknowledges a stop
+/// whose latch is not durable on disk.
+async fn send_relayed_message(
+    out: &Outlet,
+    class: RcpClass,
+    request_id: Option<&Value>,
+    persist: Option<&(EstopLease, u64)>,
+    message: Vec<u8>,
+) -> bool {
+    if let (Some((lease, seq)), true) = (persist, is_success_response(request_id, &message)) {
+        if let Err(err) = lease.wait_for_persist(*seq).await {
+            tracing::error!(
+                error = %err,
+                "cerulion_remoted: refusing to send success reply for rcp estop whose latch failed to persist"
+            );
+            if let Some(id) = request_id.cloned() {
+                out.error(
+                    id,
+                    UPSTREAM_CODE,
+                    "e-stop engaged in memory and forwarded to rcpd, but persisting estop.latch failed",
+                )
+                .await;
+            }
+            return true;
+        }
+    }
+    out.send(class, message).await
+}
+
 /// Relay a response body's JSON-RPC messages to the desk, each under `class`.
 /// Records the protocol version from the initialize result before relaying
 /// it. A body that fails or outgrows the relay bound, or ends without the
@@ -1951,6 +2215,7 @@ async fn relay_body(
     is_initialize: bool,
     class: RcpClass,
     out: Outlet,
+    persist: Option<(EstopLease, u64)>,
 ) {
     let sse = header_text(&response, CONTENT_TYPE.as_str())
         .is_some_and(|ct| ct.starts_with("text/event-stream"));
@@ -1978,7 +2243,9 @@ async fn relay_body(
                     record_protocol(&upstream, request_id.as_ref(), &m);
                 }
                 answered = answered || answers(request_id.as_ref(), &m);
-                if !out.send(class, m).await {
+                if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), m)
+                    .await
+                {
                     return;
                 }
             }
@@ -2006,7 +2273,7 @@ async fn relay_body(
             record_protocol(&upstream, request_id.as_ref(), &whole);
         }
         answered = answered || answers(request_id.as_ref(), &whole);
-        if !out.send(class, whole).await {
+        if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), whole).await {
             return;
         }
     }
@@ -2066,7 +2333,16 @@ async fn standalone_stream(upstream: Arc<Upstream>, out: Outlet) {
         tracing::debug!(status = %response.status(), "cerulion_remoted: rcpd serves no standalone stream");
         return;
     }
-    relay_body(response, upstream, None, false, RcpClass::Observe, out).await;
+    relay_body(
+        response,
+        upstream,
+        None,
+        false,
+        RcpClass::Observe,
+        out,
+        None,
+    )
+    .await;
 }
 
 async fn delete_session(upstream: &Upstream) {
@@ -2085,6 +2361,24 @@ async fn delete_session(upstream: &Upstream) {
 /// rcpd ([the ops e-stop in rcpd](self#the-ops-e-stop-in-rcpd)); rcpd puts it
 /// in the e-stop frame the graph receives.
 pub const OPS_ESTOP_REASON: &str = "the robot's ops e-stop was engaged (engage-estop)";
+
+/// The `reason` of the [`ESTOP_TOOL`] call sent to rcpd when startup restores
+/// a persisted `<data_dir>/estop.latch`.
+const OPS_ESTOP_STARTUP_REASON: &str = "persisted e-stop latch restored on startup";
+
+/// Default `reason` of the [`ESTOP_CLEAR_TOOL`] call an ops `clear-estop` sends
+/// to rcpd.
+const OPS_ESTOP_CLEAR_REASON: &str = "the robot's ops e-stop was cleared (clear-estop)";
+
+/// How long one `clear-estop` sync attempt waits for each response head from
+/// rcpd.
+const OPS_ESTOP_CLEAR_HEAD_CAP: Duration = Duration::from_secs(2);
+
+/// How long one `clear-estop` sync attempt waits for the `estop_clear` answer.
+const OPS_ESTOP_CLEAR_ANSWER: Duration = Duration::from_secs(3);
+
+/// Upper bound on blocking wait inside `RcpdEstop::clear_sync`.
+const OPS_ESTOP_CLEAR_WAIT: Duration = Duration::from_secs(6);
 
 /// The MCP protocol version an ops e-stop session offers rcpd.
 const OPS_ESTOP_PROTOCOL: &str = "2025-06-18";
@@ -2144,13 +2438,79 @@ impl EstopTarget {
     }
 }
 
+/// Outcome of syncing an authorized `clear-estop` to the local `cerulion-rcpd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RcpdClearStatus {
+    /// True when `cerulion-rcpd` answered that its latch is open.
+    pub(crate) cleared: bool,
+    /// Diagnostic reason when `cerulion-rcpd` could not be cleared (for example
+    /// unreachable, `limits.estop_clear: operator`, or overtaken by an engage).
+    pub(crate) error: Option<String>,
+}
+
+/// Who triggered an ops-to-rcpd `estop` delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EstopCaller {
+    /// A paired device key (from `engage-estop` or a hex persisted actor).
+    DeviceKey([u8; 32]),
+    /// A non-key persisted startup actor (for example a corrupt latch file).
+    Startup { label: String, header: String },
+}
+
+impl EstopCaller {
+    fn from_startup_actor(actor: &str) -> Self {
+        let hex_candidate = actor
+            .strip_prefix("iroh:")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or(actor);
+        if let Ok(bytes) = hex::decode(hex_candidate) {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes) {
+                return Self::DeviceKey(key);
+            }
+        }
+        Self::Startup {
+            label: actor.to_string(),
+            header: "cerulion-remoted:persisted-latch".to_string(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::DeviceKey(key) => hex::encode(key),
+            Self::Startup { label, .. } => label.clone(),
+        }
+    }
+
+    fn header(&self, shared: &SharedTrust) -> String {
+        match self {
+            Self::DeviceKey(key) => caller_identity(key, shared.account_for_key(key)),
+            Self::Startup { header, .. } => header.clone(),
+        }
+    }
+}
+
+/// Shared generation fence between [`RcpdEstop`] and its deliveries, updated
+/// under `Owing::period`.
+#[derive(Default)]
+struct GenerationFence {
+    /// Non-zero epoch of the daemon's `EstopLease` (`0` disables the header in
+    /// standalone unit tests built with `RcpdEstop::new`).
+    lease_epoch: u64,
+    /// Highest engage generation superseded by an authorized `clear-estop`.
+    cleared_through_gen: AtomicU64,
+    /// Highest engage generation handed to `RcpdEstop`.
+    max_engage_gen: AtomicU64,
+}
+
 /// Sends the robot's rcpd an [`ESTOP_TOOL`] call for an ops `engage-estop`
 /// and sends it again until rcpd answers that its latch closed
-/// ([the ops e-stop in rcpd](self#the-ops-e-stop-in-rcpd)). One delivery runs
-/// at a time. The daemon builds one from its [`RcpLink`], and only its
-/// `engage-estop` verb holds it.
+/// ([the ops e-stop in rcpd](self#the-ops-e-stop-in-rcpd)), and sends
+/// [`ESTOP_CLEAR_TOOL`] on an authorized `clear-estop`. One engage delivery
+/// runs at a time. The daemon builds one from its [`RcpLink`], and its
+/// `engage-estop` and `clear-estop` verbs hold it.
 pub(crate) struct RcpdEstop {
     owing: Arc<Owing>,
+    fence: Arc<GenerationFence>,
     target: EstopTarget,
     shared: SharedTrust,
     runtime: tokio::runtime::Handle,
@@ -2165,6 +2525,9 @@ pub(crate) struct RcpdEstop {
     /// `true` once the daemon stops; a delivery ends when it reads `true` or
     /// this sender is dropped.
     stop: watch::Sender<bool>,
+    /// Bumped when an authorized `clear-estop` cancels any pre-clear engage
+    /// delivery so stale retries do not re-engage rcpd after the clear.
+    cancel_epoch: watch::Sender<u64>,
     /// The latest delivery's id and task, awaited by
     /// [`RcpdEstop::shut_down`]. Its lock is never taken while
     /// `Owing::period` is held.
@@ -2191,9 +2554,9 @@ struct Owing {
 /// The engages since rcpd last answered a delivery.
 #[derive(Default)]
 struct Period {
-    /// The device key of the period's first engage, which every attempt of
+    /// The caller of the period's first engage, which every attempt of
     /// the period names.
-    engager: Option<[u8; 32]>,
+    engager: Option<EstopCaller>,
     /// The id of the last delivery started.
     last_id: u64,
 }
@@ -2243,16 +2606,33 @@ impl RcpdEstop {
     /// [`estop_head_bound`] of [`RcpLimits::head_timeout`] and by
     /// [`OPS_ESTOP_ANSWER`], that names each engager's account from `shared`
     /// and runs each delivery on `runtime`.
+    #[cfg(test)]
     pub(crate) fn new(
         link: &RcpLink,
         shared: SharedTrust,
         runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self::new_with_epoch(link, shared, runtime, 0)
+    }
+
+    /// Build [`RcpdEstop`] bound to `lease_epoch` so every `estop` and
+    /// `estop_clear` sent to rcpd carries [`ESTOP_GEN_HEADER`].
+    pub(crate) fn new_with_epoch(
+        link: &RcpLink,
+        shared: SharedTrust,
+        runtime: tokio::runtime::Handle,
+        lease_epoch: u64,
     ) -> Self {
         Self {
             owing: Arc::new(Owing {
                 period: Mutex::new(Period::default()),
                 engages: AtomicU64::new(0),
                 running: AtomicU64::new(0),
+            }),
+            fence: Arc::new(GenerationFence {
+                lease_epoch,
+                cleared_through_gen: AtomicU64::new(0),
+                max_engage_gen: AtomicU64::new(0),
             }),
             target: EstopTarget {
                 addr: link.addr,
@@ -2267,32 +2647,76 @@ impl RcpdEstop {
             #[cfg(test)]
             mark_line_delay: Duration::ZERO,
             stop: watch::channel(false).0,
+            cancel_epoch: watch::channel(0).0,
             task: Mutex::new(None),
         }
     }
 
-    /// Count an engage by the device key `engager` and return at once:
-    /// `true` when it marked a delivery running (on a runtime that has shut
-    /// down, the delivery is dropped at once and logs its early end), `false`
-    /// when one runs, which covers this engage. Under `Owing::period`, the
-    /// first engage of a period names its engager, each engage adds one to
-    /// the count, and, when none runs, a delivery is marked running; once
-    /// the lock is released, it is built and spawned on a task of its own,
-    /// in the caller's span; a covered engage's line is likewise written
-    /// after the release.
+    /// Count an engage by the device key `engager` (untagged test path) and
+    /// return at once.
+    #[cfg(test)]
     pub(crate) fn send(&self, engager: &[u8; 32]) -> bool {
+        self.send_caller(EstopCaller::DeviceKey(*engager), OPS_ESTOP_REASON, None)
+    }
+
+    /// Count an engage by `engager` admitted at generation `engage_gen` and
+    /// return at once. If an authorized `clear-estop` has already cleared
+    /// through `engage_gen`, this stale engage is dropped without starting a
+    /// delivery so it can never re-latch rcpd after the clear.
+    pub(crate) fn send_for_generation(&self, engager: &[u8; 32], engage_gen: u64) -> bool {
+        self.send_caller(
+            EstopCaller::DeviceKey(*engager),
+            OPS_ESTOP_REASON,
+            Some(engage_gen),
+        )
+    }
+
+    /// Sync a persisted startup e-stop latch (admitted at `startup_gen`) to
+    /// rcpd so rcpd's own latch closes even after a crash between persisting
+    /// `estop.latch` and delivering the previous `estop`.
+    pub(crate) fn send_startup(&self, actor: &str, startup_gen: u64) -> bool {
+        self.send_caller(
+            EstopCaller::from_startup_actor(actor),
+            OPS_ESTOP_STARTUP_REASON,
+            Some(startup_gen),
+        )
+    }
+
+    fn send_caller(
+        &self,
+        engager: EstopCaller,
+        reason: &'static str,
+        engage_gen: Option<u64>,
+    ) -> bool {
         let span = tracing::Span::current();
         let mut period = self
             .owing
             .period
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let first = *period.engager.get_or_insert(*engager);
+        if let Some(generation) = engage_gen {
+            if generation <= self.fence.cleared_through_gen.load(Ordering::Acquire) {
+                drop(period);
+                tracing::info!(
+                    by = %engager.label(),
+                    engage_gen = generation,
+                    "cerulion_remoted: ignoring stale engage-estop delivery already superseded by clear-estop"
+                );
+                return false;
+            }
+            self.fence
+                .max_engage_gen
+                .fetch_max(generation, Ordering::AcqRel);
+        }
+        let first = period
+            .engager
+            .get_or_insert_with(|| engager.clone())
+            .clone();
         self.owing.engages.fetch_add(1, Ordering::AcqRel);
         if self.owing.running.load(Ordering::Acquire) != 0 {
             drop(period);
             tracing::info!(
-                by = %hex::encode(engager),
+                by = %engager.label(),
                 "cerulion_remoted: an estop to rcpd is already on its way; it covers this \
                  engage-estop"
             );
@@ -2300,50 +2724,210 @@ impl RcpdEstop {
         }
         period.last_id += 1;
         let id = period.last_id;
+        let start_cancel_epoch = *self.cancel_epoch.borrow();
         self.owing.running.store(id, Ordering::Release);
-        // `running` holds `id` from here, so a `send` while it runs is covered.
-        // Its engage is counted either before an attempt reads `engages`, so
-        // that attempt covers it, or after the read of the attempt rcpd
-        // answers, so `finish` reads the larger count and answers `Again`; a
-        // delivery that ends before `finish` has its mark read that count
-        // under `period`. Only this delivery's task calls `finish` for `id`,
-        // and it runs only after the spawn, so nothing ends the period before
-        // the spawn.
         drop(period);
-        // The delivery is built after the release: its mark's drop takes
-        // `period`, so no mark is dropped on a thread that holds it. The mark
-        // is built first, so a panic while the rest is built drops it here,
-        // with `period` released. A `shut_down` before the handle store below
-        // does not find this delivery's handle; the `stop` receiver
-        // subscribed below reads the stop, so the delivery ends as on any
-        // stop and its mark writes the early-end line. On a runtime that has
-        // shut down, `spawn` drops the delivery and its mark writes that line
-        // on this thread. Both lines are written with `period` released.
         let delivery = Delivery {
             guard: Running {
                 owing: self.owing.clone(),
                 id,
-                by: hex::encode(first),
+                by: first.label(),
                 attempts: 0,
                 answered_at_start: None,
                 #[cfg(test)]
                 line_delay: self.mark_line_delay,
             },
+            fence: self.fence.clone(),
             target: self.target.clone(),
             shared: self.shared.clone(),
             engager: first,
+            reason,
             retry_first: self.retry_first,
             retry_cap: self.retry_cap,
             stop: self.stop.subscribe(),
+            cancel_epoch: self.cancel_epoch.subscribe(),
+            start_cancel_epoch,
         };
         let task = self.runtime.spawn(delivery.run().instrument(span));
-        // A delivery can end and a later one store its handle before this
-        // store runs; the slot keeps the handle with the larger id.
         let mut latest = self.task.lock().unwrap_or_else(PoisonError::into_inner);
         if latest.as_ref().is_none_or(|(stored, _)| *stored < id) {
             *latest = Some((id, task));
         }
         true
+    }
+
+    /// Cancel any pre-clear `estop` delivery (and fence out older not-yet-
+    /// registered engages up through `seen_seq`) and send a single bounded
+    /// [`ESTOP_CLEAR_TOOL`] call tagged with [`ESTOP_GEN_HEADER`] to rcpd.
+    ///
+    /// Timeout enforcement and post-settlement restoration run INSIDE the
+    /// spawned task so a timed-out clear never continues detached in the
+    /// background, and rcpd enforces `(epoch, seen_seq)` atomically inside its
+    /// latch lock so a stale clear can never open a newer e-stop.
+    pub(crate) fn clear_sync(
+        self: &Arc<Self>,
+        clearer: &[u8; 32],
+        reason: &str,
+        seen_seq: u64,
+        lease: &EstopLease,
+    ) -> RcpdClearStatus {
+        self.clear_sync_with_wait(clearer, reason, seen_seq, lease, OPS_ESTOP_CLEAR_WAIT)
+    }
+
+    fn clear_sync_with_wait(
+        self: &Arc<Self>,
+        clearer: &[u8; 32],
+        reason: &str,
+        seen_seq: u64,
+        lease: &EstopLease,
+        clear_wait: Duration,
+    ) -> RcpdClearStatus {
+        {
+            let mut period = self
+                .owing
+                .period
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if lease.engage_seq() != seen_seq || lease.holds() {
+                return RcpdClearStatus {
+                    cleared: false,
+                    error: Some("overtaken by a concurrent e-stop".to_string()),
+                };
+            }
+            // Fence out any older engage (even one that has not yet called
+            // `send_for_generation`) and cancel any running pre-clear delivery.
+            self.fence
+                .cleared_through_gen
+                .fetch_max(seen_seq, Ordering::AcqRel);
+            period.engager = None;
+            self.owing.running.store(0, Ordering::Release);
+            self.cancel_epoch
+                .send_modify(|epoch| *epoch = epoch.saturating_add(1));
+        }
+
+        let caller = caller_identity(clearer, self.shared.account_for_key(clearer));
+        let target = EstopTarget {
+            addr: self.target.addr,
+            token_file: self.target.token_file.clone(),
+            head_timeout: self.target.head_timeout.min(OPS_ESTOP_CLEAR_HEAD_CAP),
+            answer_timeout: OPS_ESTOP_CLEAR_ANSWER,
+        };
+        let clear_reason = if reason.trim().is_empty() {
+            OPS_ESTOP_CLEAR_REASON.to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let estop_gen_header = (self.fence.lease_epoch != 0)
+            .then(|| format_estop_gen(self.fence.lease_epoch, seen_seq));
+        let lease_for_task = lease.clone();
+        let rcpd_for_task = Arc::clone(self);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            // Ensure that however this clear task settles (success, error,
+            // timeout, or cancellation/panic), if a newer engage landed on
+            // `lease`, rcpd is re-engaged before responsibility ends.
+            struct RestoreOnOvertake {
+                rcpd: Arc<RcpdEstop>,
+                lease: EstopLease,
+                seen_seq: u64,
+            }
+            impl Drop for RestoreOnOvertake {
+                fn drop(&mut self) {
+                    if self.lease.engage_seq() != self.seen_seq || self.lease.holds() {
+                        let seq = self.lease.engage_seq();
+                        let actor = self
+                            .lease
+                            .latched_actor()
+                            .unwrap_or_else(|| "concurrent-estop".to_string());
+                        self.rcpd.send_startup(&actor, seq);
+                    }
+                }
+            }
+            let _restore = RestoreOnOvertake {
+                rcpd: rcpd_for_task,
+                lease: lease_for_task.clone(),
+                seen_seq,
+            };
+
+            let outcome = match tokio::time::timeout(clear_wait, async {
+                match target.upstream(caller) {
+                    Err(reason) => Err(reason),
+                    Ok(upstream) => {
+                        let res = estop_clear_session(
+                            &upstream,
+                            &clear_reason,
+                            target.answer_timeout,
+                            &lease_for_task,
+                            seen_seq,
+                            estop_gen_header.as_deref(),
+                        )
+                        .await;
+                        if upstream.session_id().is_some() {
+                            let _ =
+                                tokio::time::timeout(OPS_ESTOP_DELETE, delete_session(&upstream))
+                                    .await;
+                        }
+                        res
+                    }
+                }
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(format!(
+                    "rcpd clear-estop sync timed out after {}ms",
+                    clear_wait.as_millis()
+                )),
+            };
+            drop(_restore);
+            let _ = tx.send(outcome);
+        });
+
+        // Wait slightly longer than the task's internal timeout so the task
+        // settles and runs its restoration guard before we reply.
+        let result = match rx.recv_timeout(clear_wait + Duration::from_secs(1)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err(format!(
+                "rcpd clear-estop sync timed out after {}ms",
+                clear_wait.as_millis()
+            )),
+        };
+
+        if lease.engage_seq() != seen_seq || lease.holds() {
+            let seq = lease.engage_seq();
+            let actor = lease
+                .latched_actor()
+                .unwrap_or_else(|| "concurrent-estop".to_string());
+            self.send_startup(&actor, seq);
+            return RcpdClearStatus {
+                cleared: false,
+                error: Some("overtaken by a concurrent e-stop".to_string()),
+            };
+        }
+
+        match result {
+            Ok(()) => {
+                tracing::info!(
+                    by = %hex::encode(clearer),
+                    "cerulion_remoted: rcpd e-stop latch cleared by clear-estop"
+                );
+                RcpdClearStatus {
+                    cleared: true,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    by = %hex::encode(clearer),
+                    error = %err,
+                    "cerulion_remoted: ops e-stop cleared, but syncing estop_clear to rcpd did not complete"
+                );
+                RcpdClearStatus {
+                    cleared: false,
+                    error: Some(err),
+                }
+            }
+        }
     }
 
     /// Whether [`RcpdEstop::shut_down`] has marked the daemon stopping.
@@ -2428,51 +3012,54 @@ impl Drop for Running {
 }
 
 /// One ops e-stop on its way to rcpd: attempts until rcpd answers one that
-/// began after the period's last engage.
+/// began after the period's last engage, or until cancelled by a daemon stop
+/// or an authorized `clear-estop`.
 struct Delivery {
     guard: Running,
+    fence: Arc<GenerationFence>,
     target: EstopTarget,
     shared: SharedTrust,
-    engager: [u8; 32],
+    engager: EstopCaller,
+    reason: &'static str,
     retry_first: Duration,
     retry_cap: Duration,
     stop: watch::Receiver<bool>,
+    cancel_epoch: watch::Receiver<u64>,
+    start_cancel_epoch: u64,
 }
 
 impl Delivery {
-    /// Attempt until rcpd answers that its latch closed, logged at warn, and
-    /// [`Owing::finish`], called on this task, answers [`AfterAnswer::Done`];
-    /// on [`AfterAnswer::Again`] it sends at once again. Each attempt reads
-    /// the token, then sends `initialize`, `notifications/initialized` and the
-    /// [`ESTOP_TOOL`] call with [`OPS_ESTOP_REASON`] ([`estop_session`]),
-    /// records on the delivery's mark, as soon as that call returns, the
-    /// engage count that an attempt rcpd answered with its latch closed began
-    /// with, and deletes the session rcpd issued, also when the daemon stops
-    /// mid attempt. After a failed attempt it logs through [`log_failure`]
-    /// and waits `retry_first`, then twice as long after each further
-    /// failure, up to `retry_cap`. The attempt and the wait end when the
-    /// daemon stops.
     async fn run(mut self) {
         let mut failures = FailureRegimeLatch::new();
         let mut retry_in = self.retry_first;
         loop {
             let engages_at_start = self.guard.owing.engages.load(Ordering::Acquire);
+            let current_gen = self.fence.max_engage_gen.load(Ordering::Acquire);
+            if current_gen > 0
+                && current_gen <= self.fence.cleared_through_gen.load(Ordering::Acquire)
+            {
+                let _ = self.guard.owing.finish(self.guard.id, engages_at_start);
+                return;
+            }
+            let estop_gen_header = (self.fence.lease_epoch != 0 && current_gen > 0)
+                .then(|| format_estop_gen(self.fence.lease_epoch, current_gen));
             self.guard.attempts += 1;
-            let caller = caller_identity(&self.engager, self.shared.account_for_key(&self.engager));
+            let caller = self.engager.header(&self.shared);
             let outcome = match self.target.upstream(caller.clone()) {
                 Err(reason) => Some(Err(reason)),
                 Ok(upstream) => {
                     let outcome = tokio::select! {
                         biased;
-                        outcome = estop_session(&upstream, self.target.answer_timeout) => {
+                        outcome = estop_session(
+                            &upstream,
+                            self.reason,
+                            self.target.answer_timeout,
+                            estop_gen_header.as_deref(),
+                        ) => {
                             Some(outcome)
                         }
-                        () = stopping(&mut self.stop) => None,
+                        () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => None,
                     };
-                    // Recorded before the `DELETE`, with the count this
-                    // attempt began with: a delivery that ends in it ends
-                    // after rcpd answered, and its mark compares that count
-                    // with the engages counted since.
                     if matches!(outcome, Some(Ok(_))) {
                         self.guard.answered_at_start = Some(engages_at_start);
                     }
@@ -2487,7 +3074,7 @@ impl Delivery {
                 return;
             };
             let reason = match outcome {
-                Ok(graph_acknowledged) => {
+                Ok(EstopAttemptOutcome::Engaged { graph_acknowledged }) => {
                     let _ = failures.on_success();
                     tracing::warn!(
                         by = %self.guard.by,
@@ -2512,12 +3099,22 @@ impl Delivery {
                         }
                     }
                 }
+                Ok(EstopAttemptOutcome::Superseded) => {
+                    match self.guard.owing.finish(self.guard.id, engages_at_start) {
+                        AfterAnswer::Done => return,
+                        AfterAnswer::Again => {
+                            self.guard.answered_at_start = None;
+                            retry_in = self.retry_first;
+                            continue;
+                        }
+                    }
+                }
                 Err(reason) => reason,
             };
             log_failure(&mut failures, &self.guard, &caller, &reason);
             tokio::select! {
                 () = tokio::time::sleep(retry_in) => {}
-                () = stopping(&mut self.stop) => return,
+                () = stopping_or_cancelled(&mut self.stop, &mut self.cancel_epoch, self.start_cancel_epoch) => return,
             }
             retry_in = retry_in.saturating_mul(2).min(self.retry_cap);
         }
@@ -2558,9 +3155,17 @@ fn log_failure(failures: &mut FailureRegimeLatch, guard: &Running, caller: &str,
     }
 }
 
-/// Resolves once `stop` reads `true` or its sender is dropped.
-async fn stopping(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stopping| *stopping).await;
+/// Resolves once `stop` reads `true`, `cancel_epoch` advances past
+/// `start_epoch`, or either sender is dropped.
+async fn stopping_or_cancelled(
+    stop: &mut watch::Receiver<bool>,
+    cancel_epoch: &mut watch::Receiver<u64>,
+    start_epoch: u64,
+) {
+    tokio::select! {
+        _ = stop.wait_for(|stopping| *stopping) => {}
+        _ = cancel_epoch.wait_for(|epoch| *epoch > start_epoch) => {}
+    }
 }
 
 /// The three messages of an ops e-stop attempt on `upstream`, each answer
@@ -2571,7 +3176,18 @@ async fn stopping(stop: &mut watch::Receiver<bool>) {
 ///
 /// Why the `estop` got no answer from rcpd, or rcpd's error answer, its text
 /// passed through `sanitize_peer_text`.
-async fn estop_session(upstream: &Upstream, answer_timeout: Duration) -> Result<bool, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstopAttemptOutcome {
+    Engaged { graph_acknowledged: bool },
+    Superseded,
+}
+
+async fn estop_session(
+    upstream: &Upstream,
+    reason: &str,
+    answer_timeout: Duration,
+    estop_gen: Option<&str>,
+) -> Result<EstopAttemptOutcome, String> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_INITIALIZE_ID,
@@ -2582,23 +3198,90 @@ async fn estop_session(upstream: &Upstream, answer_timeout: Duration) -> Result<
             "clientInfo": { "name": "cerulion-remoted", "version": env!("CARGO_PKG_VERSION") },
         },
     });
-    let answer = ops_estop_post(upstream, &initialize, answer_timeout)
+    let answer = ops_estop_post(upstream, &initialize, answer_timeout, None)
         .await?
         .ok_or_else(|| "rcpd answered initialize with no body".to_string())?;
     rpc_result(&answer, "initialize")?;
     record_protocol(upstream, initialize.get("id"), &answer);
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    ops_estop_post(upstream, &initialized, answer_timeout).await?;
+    ops_estop_post(upstream, &initialized, answer_timeout, None).await?;
     let call = json!({
         "jsonrpc": "2.0",
         "id": OPS_ESTOP_CALL_ID,
         "method": "tools/call",
-        "params": { "name": ESTOP_TOOL, "arguments": { "reason": OPS_ESTOP_REASON } },
+        "params": { "name": ESTOP_TOOL, "arguments": { "reason": reason } },
     });
-    let answer = ops_estop_post(upstream, &call, answer_timeout)
+    let answer = ops_estop_post(upstream, &call, answer_timeout, estop_gen)
         .await?
         .ok_or_else(|| "rcpd answered the estop call with no body".to_string())?;
-    estop_outcome(&rpc_result(&answer, ESTOP_TOOL)?)
+    estop_attempt_outcome(&rpc_result(&answer, ESTOP_TOOL)?)
+}
+
+/// Send one `estop_clear` MCP tool call on `upstream` for an authorized
+/// `clear-estop`, checking that no concurrent engage arrived on `lease` before
+/// sending the tool call and attaching [`ESTOP_GEN_HEADER`] so rcpd enforces
+/// generation ordering inside its latch lock.
+async fn estop_clear_session(
+    upstream: &Upstream,
+    reason: &str,
+    answer_timeout: Duration,
+    lease: &EstopLease,
+    seen_seq: u64,
+    estop_gen: Option<&str>,
+) -> Result<(), String> {
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": OPS_ESTOP_INITIALIZE_ID,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": OPS_ESTOP_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": { "name": "cerulion-remoted", "version": env!("CARGO_PKG_VERSION") },
+        },
+    });
+    let answer = ops_estop_post(upstream, &initialize, answer_timeout, None)
+        .await?
+        .ok_or_else(|| "rcpd answered initialize with no body".to_string())?;
+    rpc_result(&answer, "initialize")?;
+    record_protocol(upstream, initialize.get("id"), &answer);
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    ops_estop_post(upstream, &initialized, answer_timeout, None).await?;
+    if lease.engage_seq() != seen_seq || lease.holds() {
+        return Err("overtaken by a concurrent e-stop".to_string());
+    }
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": OPS_ESTOP_CALL_ID,
+        "method": "tools/call",
+        "params": { "name": ESTOP_CLEAR_TOOL, "arguments": { "reason": reason } },
+    });
+    let answer = ops_estop_post(upstream, &call, answer_timeout, estop_gen)
+        .await?
+        .ok_or_else(|| "rcpd answered the estop_clear call with no body".to_string())?;
+    estop_clear_outcome(&rpc_result(&answer, ESTOP_CLEAR_TOOL)?)
+}
+
+/// Validate rcpd's `estop_clear` tool result: succeeds when `isError` is not
+/// `true` and the JSON payload reports `"estopped": false`.
+fn estop_clear_outcome(result: &Value) -> Result<(), String> {
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        return Err(format!(
+            "rcpd's estop_clear answered an error: {}",
+            cerulion_wireclient::epoch::sanitize_peer_text(text)
+        ));
+    }
+    let body = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+    if body.get("estopped") != Some(&Value::Bool(false)) {
+        return Err(format!(
+            "rcpd's estop_clear answer does not say estopped=false: {}",
+            cerulion_wireclient::epoch::sanitize_peer_text(text)
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the graph acknowledged the e-stop, from the result of rcpd's
@@ -2608,6 +3291,21 @@ async fn estop_session(upstream: &Upstream, answer_timeout: Duration) -> Result<
 ///
 /// A result with `isError: true`, or one whose text block does not say
 /// `"estopped": true`, its text passed through `sanitize_peer_text`.
+fn estop_attempt_outcome(result: &Value) -> Result<EstopAttemptOutcome, String> {
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        let body = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+        if body.pointer("/error/code").and_then(Value::as_str) == Some("estop_superseded") {
+            return Ok(EstopAttemptOutcome::Superseded);
+        }
+    }
+    estop_outcome(result)
+        .map(|graph_acknowledged| EstopAttemptOutcome::Engaged { graph_acknowledged })
+}
+
 fn estop_outcome(result: &Value) -> Result<bool, String> {
     let text = result
         .pointer("/content/0/text")
@@ -2668,6 +3366,7 @@ async fn ops_estop_post(
     upstream: &Upstream,
     message: &Value,
     answer_timeout: Duration,
+    estop_gen: Option<&str>,
 ) -> Result<Option<Vec<u8>>, String> {
     let method = message
         .get("method")
@@ -2675,9 +3374,13 @@ async fn ops_estop_post(
         .unwrap_or_default()
         .to_string();
     let sent_session = upstream.session_id().is_some();
-    let request = upstream
+    let mut builder = upstream
         .request(Method::POST, "application/json, text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(gen_value) = estop_gen {
+        builder = builder.header(ESTOP_GEN_HEADER, gen_value);
+    }
+    let request = builder
         .body(Full::new(Bytes::from(message.to_string())))
         .map_err(|e| format!("cannot build the rcpd request: {e}"))?;
     let head = async {
@@ -3407,8 +4110,8 @@ mod tests {
         assert_eq!(
             estop_refusal(&lease, &clear),
             Some(
-                "refused: the robot's ops e-stop is engaged; it clears when cerulion-remoted \
-                 restarts"
+                "refused: the robot's ops e-stop is engaged; clear it with the clear-estop ops \
+                 verb"
             )
         );
 
@@ -4535,7 +5238,7 @@ mod tests {
         assert_eq!(rcpd.owing.engages.load(Ordering::Acquire), 2);
         assert_eq!(
             rcpd.owing.period.lock().unwrap().engager,
-            Some([1; 32]),
+            Some(EstopCaller::DeviceKey([1; 32])),
             "the dropped delivery ended its period"
         );
     }
@@ -4741,7 +5444,7 @@ mod tests {
     {
         let owing = Arc::new(Owing {
             period: Mutex::new(Period {
-                engager: Some([2; 32]),
+                engager: Some(EstopCaller::DeviceKey([2; 32])),
                 last_id: 4,
             }),
             engages: AtomicU64::new(1),
@@ -4785,7 +5488,7 @@ mod tests {
         });
         assert_eq!(
             owing.period.lock().unwrap().engager,
-            Some([2; 32]),
+            Some(EstopCaller::DeviceKey([2; 32])),
             "a delivery's mark ended its period"
         );
     }
@@ -4794,7 +5497,7 @@ mod tests {
     fn finish_ends_the_period_only_when_no_engage_came_during_the_answered_attempt() {
         let owing = Owing {
             period: Mutex::new(Period {
-                engager: Some([1; 32]),
+                engager: Some(EstopCaller::DeviceKey([1; 32])),
                 last_id: 5,
             }),
             engages: AtomicU64::new(3),
@@ -4802,7 +5505,10 @@ mod tests {
         };
         assert_eq!(owing.finish(5, 2), AfterAnswer::Again);
         assert_eq!(owing.running.load(Ordering::Acquire), 5);
-        assert_eq!(owing.period.lock().unwrap().engager, Some([1; 32]));
+        assert_eq!(
+            owing.period.lock().unwrap().engager,
+            Some(EstopCaller::DeviceKey([1; 32]))
+        );
         // Done clears the mark under the lock, so an engage right after it
         // starts a delivery.
         assert_eq!(owing.finish(5, 3), AfterAnswer::Done);
@@ -4847,7 +5553,7 @@ mod tests {
             assert_eq!(events.load(Ordering::Acquire), 1, "the subscriber counts");
             let owing = Owing {
                 period: Mutex::new(Period {
-                    engager: Some([1; 32]),
+                    engager: Some(EstopCaller::DeviceKey([1; 32])),
                     last_id: 5,
                 }),
                 engages: AtomicU64::new(3),
@@ -5296,5 +6002,446 @@ mod tests {
             estop_outcome(&answered("not\u{1b}json")),
             Err("rcpd's estop answer does not say estopped: not\u{fffd}json".to_string())
         );
+    }
+
+    fn write_token(dir: &Path, token: &str) -> PathBuf {
+        let path = dir.join(RCP_TOKEN_FILENAME);
+        crate::private_file::write_private_atomic(&path, token.as_bytes()).unwrap();
+        path
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_latch_persistence_does_not_delay_estop_delivery_to_rcpd() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        let latch_path = dir.path().join("estop.latch");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        )
+        .with_on_persist_for_test({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, wake) = &*release;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, Duration::from_secs(30), |released| !*released)
+                    .unwrap();
+            }
+        });
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr: stand_in.addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let verb = crate::pairing_verbs::EngageEstopVerb::with_capture_ask(
+            lease.clone(),
+            Arc::new(NoCapture),
+        )
+        .with_rcpd_estop(rcpd.clone());
+
+        let engaging = std::thread::spawn(move || {
+            let caller = CallerIdentity::verified(hex::encode([7u8; 32]));
+            verb.execute_with_caller(&caller, &json!({}))
+        });
+
+        until_blocking("persistence hook is held", || {
+            entered.load(Ordering::SeqCst)
+        });
+        // The e-stop reaches rcpd while latch persistence is still stalled on disk!
+        for kind in &attempt()[..3] {
+            assert_eq!(stand_in.next().await.0, *kind);
+        }
+        assert!(
+            !engaging.is_finished(),
+            "persistence hook was not still stalled when estop reached rcpd"
+        );
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        let answer = engaging.join().unwrap().expect("engage answers");
+        assert_eq!(answer["engaged"], json!(true));
+        assert!(
+            latch_path.exists(),
+            "estop.latch written once disk unstalls"
+        );
+        until_delivered(&rcpd).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_engage_generation_after_clear_sync_never_relatches_rcpd() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path,
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+
+        // Engage admitted at generation 1, paused before calling rcpd.send_for_generation.
+        let (_, gen1) = lease.engage_in_memory(&hex::encode([1u8; 32]));
+        assert_eq!(gen1, 1);
+
+        // Authorized clear commits at seen_seq = 1 and fences cleared_through_gen = 1.
+        let cleared = lease.clear().unwrap();
+        assert_eq!(cleared.seen_seq, 1);
+        let rcpd_for_clear = rcpd.clone();
+        let lease_for_clear = lease.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            rcpd_for_clear.clear_sync_with_wait(
+                &[2u8; 32],
+                "cleared",
+                cleared.seen_seq,
+                &lease_for_clear,
+                Duration::from_millis(50),
+            )
+        })
+        .await
+        .unwrap();
+
+        // Now the paused gen-1 engage resumes and attempts to register with rcpd.
+        assert!(
+            !rcpd.send_for_generation(&[1u8; 32], gen1),
+            "stale gen-1 engage must be dropped after gen-1 clear"
+        );
+        assert!(!rcpd.is_owing(), "no delivery started for stale gen-1");
+        rcpd.shut_down().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timed_out_clear_sync_with_concurrent_engage_restores_estop_on_rcpd() {
+        let dir = tempfile::tempdir().unwrap();
+        // First connection hangs (triggers clear_sync timeout); subsequent
+        // connections are accepted by a live stand-in that observes the restored estop.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path,
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+
+        let (_, gen1) = lease.engage_in_memory(&hex::encode([1u8; 32]));
+        let cleared = lease.clear().unwrap();
+        assert_eq!(cleared.seen_seq, gen1);
+
+        // Hold the first incoming connection (the clear's initialize) silently so
+        // clear_sync hits its short internal timeout, while a concurrent engage
+        // arrives mid-flight.
+        let lease_for_engage = lease.clone();
+        let accept_task = tokio::spawn(async move {
+            let (_stalled_clear_conn, _) = listener.accept().await.unwrap();
+            // Concurrent engage arrives while clear_sync is stalled!
+            let _ = lease_for_engage.engage_in_memory(&hex::encode([9u8; 32]));
+            // Once clear_sync's internal timeout fires, its RestoreOnOvertake
+            // guard must start a fresh estop delivery to rcpd!
+            let (restored_conn, _) = within("restored estop connects", listener.accept())
+                .await
+                .unwrap();
+            drop(restored_conn);
+            drop(_stalled_clear_conn);
+        });
+
+        let rcpd_for_clear = rcpd.clone();
+        let lease_for_clear = lease.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            rcpd_for_clear.clear_sync_with_wait(
+                &[2u8; 32],
+                "cleared",
+                cleared.seen_seq,
+                &lease_for_clear,
+                Duration::from_millis(150),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(!status.cleared, "overtaken clear must not report cleared");
+        within("restored estop task", accept_task).await.unwrap();
+        rcpd.shut_down().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcp_estop_reaches_rcpd_immediately_but_waits_for_latch_save_before_replying() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        let latch_path = dir.path().join("estop.latch");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        )
+        .with_on_persist_for_test({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, wake) = &*release;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, Duration::from_secs(30), |done| !*done)
+                    .unwrap();
+            }
+        });
+        let link = RcpLink {
+            addr: stand_in.addr,
+            token_file: write_token(dir.path(), "token"),
+            limits: RcpLimits::default(),
+        };
+        let plane = Arc::new(RcpPlane::new(link, bare_trust(), lease));
+        let caller = format!("iroh:{}", hex::encode([3u8; 32]));
+        let upstream = Arc::new(Upstream {
+            addr: stand_in.addr,
+            head_timeout: Duration::from_secs(5),
+            token: "token".to_string(),
+            caller: caller.clone(),
+            session_id: Mutex::new(None),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        });
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let out = Outlet {
+            tx,
+            budget: Arc::new(Semaphore::new(64 * 1024)),
+            capacity: 64 * 1024,
+        };
+        let check = Arc::new(SendCheck {
+            plane: plane.clone(),
+            device_key: [3u8; 32],
+            caller: caller.clone(),
+        });
+        let canonical = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": ESTOP_TOOL, "arguments": { "reason": "rcp test" } }
+        }))
+        .unwrap();
+        let message = RcpMessage {
+            class: RcpClass::Estop,
+            method: "tools/call".to_string(),
+            id: Some(json!(7)),
+            canonical,
+        };
+
+        // Engage in memory and schedule coalesced persistence (stalled in hook).
+        let estop_gen = engage_estop_for_rcp(&plane.lease, &caller);
+        until_blocking("coalesced persist hook entered", || {
+            entered.load(Ordering::SeqCst)
+        });
+
+        let (head_in, _head) = watch::channel(());
+        let relay_task = tokio::spawn(forward_and_relay(
+            upstream,
+            message,
+            out,
+            check,
+            None,
+            head_in,
+            Some(estop_gen),
+            None,
+        ));
+
+        // Downstream delivery reaches rcpd immediately while disk save is stalled.
+        let (seen_kind, _) = within("estop reaches rcpd", stand_in.next()).await;
+        assert_eq!(seen_kind, "tools/call");
+
+        // The caller must NOT receive a success reply before estop.latch is saved.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "rcp estop success reply must wait for estop.latch persistence"
+        );
+        assert!(!latch_path.exists());
+
+        // Unblock disk persistence: latch is written and caller receives success.
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        let outbound = within("caller receives reply", rx.recv())
+            .await
+            .expect("outbound reply");
+        let reply: Value = serde_json::from_slice(&outbound.frame).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert!(reply.get("result").is_some(), "expected result: {reply}");
+        assert!(latch_path.exists(), "estop.latch must exist before reply");
+        within("relay task finishes", relay_task).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcp_estop_returns_error_reply_when_latch_persistence_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        // Put a directory at `estop.latch` so atomic rename fails with EISDIR.
+        let latch_path = dir.path().join("estop.latch");
+        std::fs::create_dir(&latch_path).unwrap();
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let link = RcpLink {
+            addr: stand_in.addr,
+            token_file: write_token(dir.path(), "token"),
+            limits: RcpLimits::default(),
+        };
+        let plane = Arc::new(RcpPlane::new(link, bare_trust(), lease));
+        let caller = format!("iroh:{}", hex::encode([4u8; 32]));
+        let upstream = Arc::new(Upstream {
+            addr: stand_in.addr,
+            head_timeout: Duration::from_secs(5),
+            token: "token".to_string(),
+            caller: caller.clone(),
+            session_id: Mutex::new(None),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        });
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let out = Outlet {
+            tx,
+            budget: Arc::new(Semaphore::new(64 * 1024)),
+            capacity: 64 * 1024,
+        };
+        let check = Arc::new(SendCheck {
+            plane: plane.clone(),
+            device_key: [4u8; 32],
+            caller: caller.clone(),
+        });
+        let canonical = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": ESTOP_TOOL, "arguments": { "reason": "fail persist" } }
+        }))
+        .unwrap();
+        let message = RcpMessage {
+            class: RcpClass::Estop,
+            method: "tools/call".to_string(),
+            id: Some(json!(9)),
+            canonical,
+        };
+
+        let estop_gen = engage_estop_for_rcp(&plane.lease, &caller);
+        let (head_in, _head) = watch::channel(());
+        let relay_task = tokio::spawn(forward_and_relay(
+            upstream,
+            message,
+            out,
+            check,
+            None,
+            head_in,
+            Some(estop_gen),
+            None,
+        ));
+
+        // Downstream delivery still reaches rcpd immediately and memory stays engaged.
+        let (seen_kind, _) = within("estop reaches rcpd", stand_in.next()).await;
+        assert_eq!(seen_kind, "tools/call");
+        assert!(plane.lease.holds());
+
+        // Caller gets an upstream error instead of false durable success.
+        let outbound = within("caller receives error reply", rx.recv())
+            .await
+            .expect("outbound reply");
+        let reply: Value = serde_json::from_slice(&outbound.frame).unwrap();
+        assert_eq!(reply["id"], json!(9));
+        assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("estop.latch"),
+            "unexpected error reply: {reply}"
+        );
+        within("relay task finishes", relay_task).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engage_estop_verb_reports_persist_failure_while_stopping_memory_and_rcpd() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        // Put a directory at `estop.latch` so atomic rename fails with EISDIR.
+        let latch_path = dir.path().join("estop.latch");
+        std::fs::create_dir(&latch_path).unwrap();
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path,
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr: stand_in.addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let verb = crate::pairing_verbs::EngageEstopVerb::with_capture_ask(
+            lease.clone(),
+            Arc::new(NoCapture),
+        )
+        .with_rcpd_estop(rcpd.clone());
+
+        let err = tokio::task::spawn_blocking(move || {
+            let caller = CallerIdentity::verified(hex::encode([8u8; 32]));
+            verb.execute_with_caller(&caller, &json!({ "reason": "disk full" }))
+        })
+        .await
+        .unwrap()
+        .expect_err("engage-estop must not hide a failed latch save");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("estop.latch"),
+            "error must report failed latch save: {msg}"
+        );
+        // In-memory latch stays engaged and downstream rcpd stop still arrives.
+        assert!(lease.holds(), "in-memory latch must remain engaged");
+        for kind in &attempt()[..3] {
+            assert_eq!(stand_in.next().await.0, *kind);
+        }
+        until_delivered(&rcpd).await;
     }
 }
