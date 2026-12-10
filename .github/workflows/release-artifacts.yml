@@ -286,6 +286,7 @@ jobs:
             "target/$TARGET/release/cerulion-netd" \
             "target/$TARGET/release/cerulion-connectd" \
             "target/$TARGET/release/cerulion-remoted" \
+            "target/$TARGET/release/cerulion-rcpd" \
             "target/$TARGET/release/libcerulion_heaphook.so"
 
       - name: Package archive
@@ -301,11 +302,12 @@ jobs:
           cp "target/$TARGET/release/cerulion-netd" "$stage/cerulion-netd"
           cp "target/$TARGET/release/cerulion-connectd" "$stage/cerulion-connectd"
           cp "target/$TARGET/release/cerulion-remoted" "$stage/cerulion-remoted"
+          cp "target/$TARGET/release/cerulion-rcpd" "$stage/cerulion-rcpd"
           cp tools/scripts/install_rust.sh "$stage/install_rust.sh"
           cp LICENSE README.md "$stage/"
           cp docs/legal/NOTICE docs/legal/LICENSE-BSD-3-CLAUSE "$stage/"
           cp THIRD-PARTY-LICENSES.md "$stage/"
-          chmod +x "$stage"/cerulion "$stage"/cerulion-netd "$stage"/cerulion-connectd "$stage"/cerulion-remoted
+          chmod +x "$stage"/cerulion "$stage"/cerulion-netd "$stage"/cerulion-connectd "$stage"/cerulion-remoted "$stage"/cerulion-rcpd
           # The agent harness ships beside the binaries on every target: the
           # CLI resolves `harness/` in its own directory, the sibling rule the
           # rmw library and cerulion-connectd follow. The source is the tagged
@@ -361,7 +363,7 @@ jobs:
           stage="$RUNNER_TEMP/cerulion-${VERSION}-${TARGET}"
           docker run --rm -v "$stage":/s:ro "$FOCAL_IMAGE" sh -euxc '
             ldd --version | head -n 1
-            for program in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+            for program in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
               "/s/$program" --version
             done
             CERULION_HEAPHOOK_DEBUG=1 LD_PRELOAD=/s/libcerulion_heaphook.so \
@@ -744,10 +746,17 @@ jobs:
           printf '%s\n' "$actual" | grep -F "$expected" >/dev/null ||
             { echo "::error::cerulion --version did not contain $expected"; exit 1; }
           # The installer places every program beside the CLI. v1.0.0
-          # predates cerulion-remoted; every later release carries it.
+          # predates cerulion-remoted; every later release carries it. Releases
+          # whose check_no_dev_issuer.sh lists cerulion_rcpd carry cerulion-rcpd.
           programs="cerulion-netd cerulion-connectd"
           if [ "$TAG" != v1.0.0 ]; then
             programs="$programs cerulion-remoted"
+          fi
+          has_rcpd=0
+          if [ -f source-checkout/tools/scripts/check_no_dev_issuer.sh ] &&
+             grep -qw cerulion_rcpd source-checkout/tools/scripts/check_no_dev_issuer.sh; then
+            programs="$programs cerulion-rcpd"
+            has_rcpd=1
           fi
           for program in $programs; do
             [ -x "$RUNNER_TEMP/cerulion-bin/$program" ] ||
@@ -756,6 +765,10 @@ jobs:
           if [ "$TAG" != v1.0.0 ]; then
             "$RUNNER_TEMP/cerulion-bin/cerulion-remoted" --version | grep -F "$expected" >/dev/null ||
               { echo "::error::cerulion-remoted --version did not contain $expected"; exit 1; }
+          fi
+          if [ "$has_rcpd" -eq 1 ]; then
+            "$RUNNER_TEMP/cerulion-bin/cerulion-rcpd" --version | grep -F "$expected" >/dev/null ||
+              { echo "::error::cerulion-rcpd --version did not contain $expected"; exit 1; }
           fi
           # The Linux archive carries the ROS 2 Jazzy rmw and the heap hook,
           # and the installer places both beside the CLI; macOS archives

@@ -102,7 +102,7 @@ On Linux the formula carries `rmw_cerulion`. No macOS package does, because ROS 
 cargo install --locked cerulion_cli cerulion_netd
 ```
 
-This build has no `rmw_cerulion`, harness, `cerulion-connectd`, `cerulion-remoted` or telemetry key, so it cannot run the ROS 2 trial. The [harness guide](docs/harness.md#try-it) says how to point it at a harness, and [CONTRIBUTING](.github/CONTRIBUTING.md) covers the full source build.
+This build has no `rmw_cerulion`, harness, `cerulion-connectd`, `cerulion-remoted`, `cerulion-rcpd` or telemetry key, so it cannot run the ROS 2 trial. The [harness guide](docs/harness.md#try-it) says how to point it at a harness, and [CONTRIBUTING](.github/CONTRIBUTING.md) covers the full source build.
 
 </details>
 
@@ -195,7 +195,7 @@ claude mcp add --transport http cerulion https://mcp.cerulion.com/mcp/cerulion
 
 </details>
 
-Next: [rerun a start state](docs/evidence.md#rerun-a-start-state-against-your-own-model) against your own model, read the [harness guide](docs/harness.md#try-it) for stdio and `cargo install`, or let an agent read a live robot with [`cerulion-rcpd`](docs/rcp.md) (experimental, built from source).
+Next: [rerun a start state](docs/evidence.md#rerun-a-start-state-against-your-own-model) against your own model, read the [harness guide](docs/harness.md#try-it) for stdio and `cargo install`, or let an agent read a live robot with [`cerulion-rcpd`](docs/rcp.md) (experimental).
 
 ## Try the runtime
 

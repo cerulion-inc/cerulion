@@ -679,9 +679,9 @@ setup_path_for_shells() {
 # The programs that get a link in a bin directory the shell already searches.
 # The libraries stay beside the real binaries, where the CLI looks for them.
 # A program missing from the install directory gets no link, and this
-# installer's own link to it is removed: archives from releases before
-# cerulion-remoted shipped carry the other three only.
-LINKED_PROGRAMS='cerulion cerulion-netd cerulion-connectd cerulion-remoted'
+# installer's own link to it is removed: archives from earlier releases
+# predate cerulion-remoted or cerulion-rcpd.
+LINKED_PROGRAMS='cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd'
 # The links link_programs removed, one per line; a rolled back install puts
 # each one back (cleanup_install).
 removed_own_links=
@@ -1083,7 +1083,7 @@ $(system_bin_dir)"
                 un_keep_marker=1
             }
         fi
-        for un_file in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+        for un_file in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
             librmw_cerulion.so libcerulion_heaphook.so .cerulion-provenance.json; do
             if [ "$un_file" = .cerulion-provenance.json ] && [ "$un_keep_marker" -eq 1 ]; then
                 continue
@@ -1719,7 +1719,7 @@ EOF
     signal_archive_root="$signal_fixture_dir/$signal_archive_stem"
     signal_bin="$owner_test_dir/signal-bin"
     mkdir -p "$signal_source_dir" "$signal_archive_root" "$signal_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "new-$binary" > "$signal_archive_root/$binary"
     done
     printf '%s\n' 'license' > "$signal_archive_root/LICENSE"
@@ -1781,7 +1781,7 @@ EOF
         signal_child_pid="$signal_dir/child.pid"
         mkdir -p "$signal_dir" "$signal_install_dir"
         rm -f "$signal_child_pid"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "old-$binary" > "$signal_install_dir/$binary"
         done
         PATH="$signal_bin:$signal_previous_path"
@@ -1877,7 +1877,7 @@ EOF
         done < "$signal_child_pid"
         [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
             die "self-test: $signal install stranded its lock"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
                 die "self-test: $signal install did not restore old $binary bytes"
         done
@@ -1894,7 +1894,7 @@ EOF
     signal_release="$signal_dir/release"
     signal_child_pid="$signal_dir/child.pid"
     mkdir -p "$signal_dir" "$signal_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$signal_install_dir/$binary"
     done
     PATH="$signal_bin:$signal_previous_path"
@@ -1939,7 +1939,7 @@ EOF
     done < "$signal_child_pid"
     [ ! -e "$signal_install_dir/.cerulion-install.lock" ] ||
         die "self-test: double-signal install stranded its lock"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$signal_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: double-signal install did not restore old $binary bytes"
     done
@@ -1976,7 +1976,7 @@ EOF
         grep -F 'warning: WSL2 is unverified and unsupported; proceeding with the Linux artifact' \
             "$wsl_case_error" >/dev/null ||
             die "self-test: WSL $wsl_case warning was not emitted"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$wsl_case_install_dir/$binary")" = "new-$binary" ] ||
                 die "self-test: WSL $wsl_case warning arm did not install $binary"
         done
@@ -2016,7 +2016,7 @@ EOF
             cat "$toolchain_case_error" >&2
             die "self-test: C toolchain $toolchain_case arm failed to install"
         fi
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$toolchain_case_install_dir/$binary")" = "new-$binary" ] ||
                 die "self-test: C toolchain $toolchain_case arm did not install $binary"
         done
@@ -2065,7 +2065,7 @@ EOF
     upgrade_output="$owner_test_dir/upgrade-output"
     upgrade_error="$owner_test_dir/upgrade-error"
     mkdir -p "$upgrade_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$upgrade_install_dir/$binary"
     done
     if ! "$0" --version v0.1.0 \
@@ -2074,7 +2074,7 @@ EOF
         >"$upgrade_output" 2>"$upgrade_error"; then
         die "self-test: existing installation upgrade failed"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$upgrade_install_dir/$binary")" = "new-$binary" ] ||
             die "self-test: upgrade did not install new $binary bytes"
     done
@@ -2188,7 +2188,7 @@ EOF
         marker_case_release="$marker_case_dir/release"
         marker_case_child_pid="$marker_case_dir/child.pid"
         mkdir -p "$marker_case_install" "$marker_case_home"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "old-$binary" > "$marker_case_install/$binary"
         done
         if [ -n "$marker_case_previous" ]; then
@@ -2256,7 +2256,7 @@ EOF
     }
     # Every binary carries its previous bytes again after a rolled back run.
     assert_marker_case_rolled_back() {
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$marker_case_install/$binary")" = "old-$binary" ] ||
                 die "self-test: marker $marker_case install did not restore old $binary bytes"
         done
@@ -2397,7 +2397,7 @@ EOF
     rmw_output="$owner_test_dir/rmw-output"
     rmw_error="$owner_test_dir/rmw-error"
     mkdir -p "$rmw_source_dir" "$rmw_archive_root" "$rmw_install_dir"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
         librmw_cerulion.so libcerulion_heaphook.so; do
         printf '%s\n' "new-$binary" > "$rmw_archive_root/$binary"
     done
@@ -2415,7 +2415,7 @@ EOF
         cat "$rmw_error" >&2
         die "self-test: install of an archive carrying the rmw library failed"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted \
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd \
         librmw_cerulion.so libcerulion_heaphook.so; do
         [ "$(cat "$rmw_install_dir/$binary")" = "new-$binary" ] ||
             die "self-test: rmw archive install did not place new $binary bytes"
@@ -2448,7 +2448,7 @@ EOF
         harness_fixture="$harness_root/fixture-$1"
         harness_stage="$harness_fixture/$signal_archive_stem"
         mkdir -p "$harness_fixture/v0.1.0" "$harness_stage"
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             printf '%s\n' "$1-$binary" > "$harness_stage/$binary"
         done
         printf '%s\n' 'license' > "$harness_stage/LICENSE"
@@ -2529,7 +2529,7 @@ RUST_EOF
         if [ -e "$1/harness/harness" ]; then
             die "self-test: $3: the harness tree was moved inside another"
         fi
-        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+        for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
             [ "$(cat "$1/$binary")" = "$2-$binary" ] ||
                 die "self-test: $3: $binary does not hold the $2 bytes"
         done
@@ -3070,7 +3070,7 @@ EOF
         die "self-test: directory lock claim did not exercise the race"
     [ -d "$directory_lock_install_dir/.cerulion-install.lock" ] ||
         die "self-test: directory lock race did not create its directory"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ ! -e "$directory_lock_install_dir/$binary" ] ||
             die "self-test: directory lock race installed $binary"
     done
@@ -3125,7 +3125,7 @@ EOF
         die "self-test: replaced lock claim did not exercise the race"
     [ "$(cat "$replacement_install_dir/.cerulion-install.lock")" = "replacement-owner" ] ||
         die "self-test: replaced lock claim was removed"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ ! -e "$replacement_install_dir/$binary" ] ||
             die "self-test: replaced lock claim installed $binary"
     done
@@ -3138,7 +3138,7 @@ EOF
     partial_output="$owner_test_dir/partial-upgrade-output"
     partial_error="$owner_test_dir/partial-upgrade-error"
     mkdir -p "$partial_install_dir" "$partial_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$partial_install_dir/$binary"
     done
     partial_real_mv=$(command -v mv)
@@ -3169,7 +3169,7 @@ EOF
         >"$partial_output" 2>"$partial_error"; then
         die "self-test: partial activation failure unexpectedly succeeded"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$partial_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: rollback did not restore old $binary bytes"
     done
@@ -3190,7 +3190,7 @@ EOF
         >"$partial_output.legacy" 2>"$partial_error.legacy"; then
         die "self-test: partial activation failure of the legacy archive unexpectedly succeeded"
     fi
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$partial_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: legacy rollback did not restore old $binary bytes"
     done
@@ -3206,7 +3206,7 @@ EOF
     directory_output="$owner_test_dir/activation-directory-output"
     directory_error="$owner_test_dir/activation-directory-error"
     mkdir -p "$directory_install_dir" "$directory_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$directory_install_dir/$binary"
     done
     directory_real_mv=$(command -v mv)
@@ -3240,7 +3240,7 @@ EOF
     fi
     [ -e "$directory_marker" ] ||
         die "self-test: activation directory race did not exercise the race"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         [ "$(cat "$directory_install_dir/$binary")" = "old-$binary" ] ||
             die "self-test: activation directory race did not restore old $binary bytes"
         if [ -d "$directory_install_dir/$binary" ]; then
@@ -3264,7 +3264,7 @@ EOF
     checksum_output="$owner_test_dir/activation-checksum-output"
     checksum_error="$owner_test_dir/activation-checksum-error"
     mkdir -p "$checksum_install_dir" "$checksum_bin"
-    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted; do
+    for binary in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
         printf '%s\n' "old-$binary" > "$checksum_install_dir/$binary"
     done
     checksum_real_mv=$(command -v mv)
@@ -3534,34 +3534,40 @@ EOF
         [ "$(readlink "$legacy_home/.local/bin/$binary")" = "$legacy_install/$binary" ] ||
             die "self-test: the archive without cerulion-remoted did not link $binary"
     done
-    if [ -e "$legacy_install/cerulion-remoted" ] ||
-        [ -e "$legacy_home/.local/bin/cerulion-remoted" ] ||
-        [ -L "$legacy_home/.local/bin/cerulion-remoted" ]; then
-        die "self-test: an archive without cerulion-remoted produced a cerulion-remoted file or link"
-    fi
-    if grep -Fq 'cerulion-remoted' "$path_setup_root/legacy-error"; then
-        die "self-test: an archive without cerulion-remoted warned about it: $(cat "$path_setup_root/legacy-error")"
-    fi
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        if [ -e "$legacy_install/$optional_binary" ] ||
+            [ -e "$legacy_home/.local/bin/$optional_binary" ] ||
+            [ -L "$legacy_home/.local/bin/$optional_binary" ]; then
+            die "self-test: an archive without $optional_binary produced a $optional_binary file or link"
+        fi
+        if grep -Fq "$optional_binary" "$path_setup_root/legacy-error"; then
+            die "self-test: an archive without $optional_binary warned about it: $(cat "$path_setup_root/legacy-error")"
+        fi
+    done
 
-    # Installing that archive over a release that carried cerulion-remoted
-    # removes the file and this installer's link to it.
+    # Installing that archive over a release that carried cerulion-remoted and
+    # cerulion-rcpd removes both files and this installer's links to them.
     downgrade_home="$path_setup_root/downgrade-home"
     downgrade_install="$path_setup_root/downgrade-install"
     mkdir -p "$downgrade_home" "$downgrade_install"
     run_path_setup_install "$downgrade_home" "$downgrade_install" \
         "$path_setup_root/downgrade-first-output" "$path_setup_root/downgrade-first-error" ||
         die "self-test: the install before the downgrade failed"
-    [ "$(readlink "$downgrade_home/.local/bin/cerulion-remoted")" = "$downgrade_install/cerulion-remoted" ] ||
-        die "self-test: the install before the downgrade did not link cerulion-remoted"
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        [ "$(readlink "$downgrade_home/.local/bin/$optional_binary")" = "$downgrade_install/$optional_binary" ] ||
+            die "self-test: the install before the downgrade did not link $optional_binary"
+    done
     path_run_base_url="file://$legacy_fixture_dir"
     run_path_setup_install "$downgrade_home" "$downgrade_install" \
         "$path_setup_root/downgrade-output" "$path_setup_root/downgrade-error" ||
         die "self-test: the downgrade to an archive without cerulion-remoted failed: $(cat "$path_setup_root/downgrade-error")"
     path_run_base_url="file://$signal_fixture_dir"
-    if [ -e "$downgrade_install/cerulion-remoted" ] ||
-        [ -L "$downgrade_home/.local/bin/cerulion-remoted" ]; then
-        die "self-test: the downgrade left cerulion-remoted or its link in place"
-    fi
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        if [ -e "$downgrade_install/$optional_binary" ] ||
+            [ -L "$downgrade_home/.local/bin/$optional_binary" ]; then
+            die "self-test: the downgrade left $optional_binary or its link in place"
+        fi
+    done
     for binary in cerulion cerulion-netd cerulion-connectd; do
         [ "$(readlink "$downgrade_home/.local/bin/$binary")" = "$downgrade_install/$binary" ] ||
             die "self-test: the downgrade changed the $binary link"
@@ -3601,10 +3607,12 @@ EOF
     path_run_base_url="file://$signal_fixture_dir"
     path_run_path=$downgrade_term_previous_path
     unset CERULION_SELF_TEST_REAL_RM CERULION_SELF_TEST_TERM_LINK
-    [ "$(cat "$downgrade_term_install/cerulion-remoted")" = "new-cerulion-remoted" ] ||
-        die "self-test: the interrupted downgrade did not restore cerulion-remoted"
-    [ "$(readlink "$downgrade_term_home/.local/bin/cerulion-remoted")" = "$downgrade_term_install/cerulion-remoted" ] ||
-        die "self-test: the interrupted downgrade did not restore the cerulion-remoted link"
+    for optional_binary in cerulion-remoted cerulion-rcpd; do
+        [ "$(cat "$downgrade_term_install/$optional_binary")" = "new-$optional_binary" ] ||
+            die "self-test: the interrupted downgrade did not restore $optional_binary"
+        [ "$(readlink "$downgrade_term_home/.local/bin/$optional_binary")" = "$downgrade_term_install/$optional_binary" ] ||
+            die "self-test: the interrupted downgrade did not restore the $optional_binary link"
+    done
 
     # A shell that already searches ~/.local/bin runs cerulion straight away,
     # and the installer says so in one line instead of naming the env file.
@@ -4286,12 +4294,15 @@ for binary in $archive_files; do
     [ -f "$archive_dir/$binary" ] ||
         die "archive is missing $binary"
 done
-# cerulion-remoted, the robot-side remote-access daemon, is installed beside
-# the other programs. It is taken when the archive carries it rather than
-# required, so releases that predate it still install.
-if [ -f "$archive_dir/cerulion-remoted" ]; then
-    archive_files="$archive_files cerulion-remoted"
-fi
+# cerulion-remoted (remote-access daemon) and cerulion-rcpd (Robot Context
+# Protocol daemon) are installed beside the other programs. Each is taken when
+# the archive carries it rather than required, so releases that predate it
+# still install.
+for optional_binary in cerulion-remoted cerulion-rcpd; do
+    if [ -f "$archive_dir/$optional_binary" ]; then
+        archive_files="$archive_files $optional_binary"
+    fi
+done
 # The ROS 2 Jazzy rmw and the heap hook ship in the Linux archives and are
 # installed beside the CLI, where `cerulion ros2 run` looks for both. Each is
 # taken when the archive carries it rather than required, so releases that
@@ -4723,25 +4734,27 @@ if [ "$archive_harness" -eq 1 ]; then
     chmod -R go-w "$transaction_dir/staged/harness" ||
         die "could not set the modes of the staged harness"
 fi
-# An archive without cerulion-remoted removes the one a later release left in
-# the install directory, so the directory holds the programs of one release.
-# The removal is backed up and recorded like an activation, so a failed
-# install puts the file back.
-case " $archive_files " in
-    *" cerulion-remoted "*) ;;
-    *)
-        if [ -L "$install_dir/cerulion-remoted" ] || [ -f "$install_dir/cerulion-remoted" ]; then
-            run_foreground cp -pP "$install_dir/cerulion-remoted" \
-                "$transaction_dir/backup/cerulion-remoted" ||
-                die "could not back up installation destination: $install_dir/cerulion-remoted"
-            replaced_binaries="$replaced_binaries cerulion-remoted"
-            lock_claim_is_current ||
-                die "could not remove cerulion-remoted: installer lock changed"
-            rm -f "$install_dir/cerulion-remoted" ||
-                die "could not remove $install_dir/cerulion-remoted, which this release does not carry"
-        fi
-        ;;
-esac
+# An archive without cerulion-remoted or cerulion-rcpd removes the one a later
+# release left in the install directory, so the directory holds the programs of
+# one release. The removal is backed up and recorded like an activation, so a
+# failed install puts the file back.
+for optional_binary in cerulion-remoted cerulion-rcpd; do
+    case " $archive_files " in
+        *" $optional_binary "*) ;;
+        *)
+            if [ -L "$install_dir/$optional_binary" ] || [ -f "$install_dir/$optional_binary" ]; then
+                run_foreground cp -pP "$install_dir/$optional_binary" \
+                    "$transaction_dir/backup/$optional_binary" ||
+                    die "could not back up installation destination: $install_dir/$optional_binary"
+                replaced_binaries="$replaced_binaries $optional_binary"
+                lock_claim_is_current ||
+                    die "could not remove $optional_binary: installer lock changed"
+                rm -f "$install_dir/$optional_binary" ||
+                    die "could not remove $install_dir/$optional_binary, which this release does not carry"
+            fi
+            ;;
+    esac
+done
 # Recorded BEFORE the move: a signal caught in the gap after a completed move
 # would otherwise leave that binary new and its siblings behind. Rolling back a
 # move that never happened is a no-op.
