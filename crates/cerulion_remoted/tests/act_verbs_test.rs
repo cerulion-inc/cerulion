@@ -945,3 +945,81 @@ fn a_call_on_a_no_overflow_request_topic_is_bounded_and_an_estop_during_it_compl
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+#[serial]
+fn unleased_multi_frame_publish_and_waiting_service_call_stop_when_another_desk_acquires_lease() {
+    store();
+    // 1. Multi-frame unleased topic-publish: Desk A starts unleased; once the
+    //    first frame arrives, Desk B acquires an exclusive control lease ->
+    //    Desk A's next frame fails immediately with lease_held naming Desk B.
+    let topic = format!("/act_verbs_test/lease_midstream/pub_{}", std::process::id());
+    let mut full = NoOverflowTopic::create(&topic);
+    let l = cerulion_remoted::EstopLease::new(Arc::new(std::sync::Mutex::new(
+        cerud::lease::ControlLease::new(5_000_000_000),
+    )));
+    let desk_a = cerud::transport::CallerIdentity::verified("desk-a");
+    let publish = in_thread({
+        let (l, topic) = (l.clone(), topic.clone());
+        move || {
+            TopicPublishVerb::new(l).execute_with_caller(
+                &desk_a,
+                &json!({"topic": topic, "type": "std_msgs/String", "message": {"data": "x"},
+                        "times": 200, "rate_hz": 50, "wait_subscribers_s": 5}),
+            )
+        }
+    });
+    full.wait_for_publisher("the unleased publish");
+    full.subscribe(true);
+    full.wait_observed(1, "the unleased publish");
+
+    // Desk B acquires exclusive control lease mid-stream.
+    l.lock()
+        .unwrap()
+        .acquire("desk-b", cerud::lease::LeaseRole::Operator, l.mono_now_ns());
+    match full.bounded(&publish, "the unleased publish").unwrap_err() {
+        CerudError::Lease(m) => assert!(
+            m.starts_with("lease_held:") && m.contains("desk-b"),
+            "expected lease_held naming desk-b, got: {m}"
+        ),
+        other => panic!("expected CerudError::Lease, got {other:?}"),
+    }
+
+    // 2. Waiting unleased service-call: Desk A starts unleased while no server
+    //    is listening yet; Desk B acquires exclusive control lease; then a
+    //    server attaches -> Desk A's request send is blocked with lease_held
+    //    naming Desk B and zero request frames are delivered.
+    let service = format!("/act_verbs_test/lease_midstream/srv_{}", std::process::id());
+    let request = cerulion_core::transport::service::request_topic(&service);
+    let mut srv_full = NoOverflowTopic::create(&request);
+    let l2 = cerulion_remoted::EstopLease::new(Arc::new(std::sync::Mutex::new(
+        cerud::lease::ControlLease::new(5_000_000_000),
+    )));
+    let desk_a2 = cerud::transport::CallerIdentity::verified("desk-a");
+    let call = in_thread({
+        let (l2, service) = (l2.clone(), service.clone());
+        move || {
+            ServiceCallVerb::new(l2).execute_with_caller(
+                &desk_a2,
+                &json!({"service": service, "type": "demo_srvs/srv/Ping", "timeout_s": 5}),
+            )
+        }
+    });
+    srv_full.wait_for_publisher("the waiting service call");
+    l2.lock().unwrap().acquire(
+        "desk-b",
+        cerud::lease::LeaseRole::Operator,
+        l2.mono_now_ns(),
+    );
+    srv_full.subscribe(true);
+    match srv_full
+        .bounded(&call, "the waiting service call")
+        .unwrap_err()
+    {
+        CerudError::Lease(m) => assert!(
+            m.starts_with("lease_held:") && m.contains("desk-b"),
+            "expected lease_held naming desk-b, got: {m}"
+        ),
+        other => panic!("expected CerudError::Lease, got {other:?}"),
+    }
+}

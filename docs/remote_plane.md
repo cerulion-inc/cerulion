@@ -88,15 +88,17 @@ host the plane in its own process (see
 [Host the paired remote plane](android.md#host-the-paired-remote-plane)); a
 paired desk reads its catalog, schemas and topics there and cannot publish
 into the app. The public iroh relays an app or a robot uses by default are for
-development only: run your own relays for a robot in service. When an operator
-acquires the robot's exclusive control lease with `acquire-lease`, the daemon
-mints a monotonic `fencing_token` and enforces the lease TTL against the robot's
-trusted clock: mutating `topic-publish`, `service-call`, and RCP tool calls from
-any other desk are refused with `lease_held`, while read-only observation and
-`engage-estop` remain available. An owner may preempt an active operator lease
-(`preempt: true`), bumping `fencing_token` so stale commands are refused with
-`stale_fencing_token`. The `teleop` verb is classified (it needs `CAP_TELEOP`
-and at least the operator role) but has no handler.
+development only: run your own relays for a robot in service. When an operator acquires the robot's exclusive control lease with
+`acquire-lease`, the daemon durably persists a monotonic `fencing_token`
+(`lease.fencing`, mode `0600`) across restarts and enforces the lease TTL
+against the robot's monotonic clock (immune to NTP wall-clock steps): mutating
+`topic-publish`, `service-call`, and mutating RCP tool calls from any other
+desk are refused with `lease_held`, while read-only observation, read-only RCP
+manifest tools, and `engage-estop` remain available. An owner may preempt an
+active operator lease (`preempt: true`), bumping `fencing_token` so stale
+commands are refused with `stale_fencing_token`. The `teleop` verb is
+classified (it needs `CAP_TELEOP` and at least the operator role) but has no
+handler.
 
 ## What a desk can do today
 

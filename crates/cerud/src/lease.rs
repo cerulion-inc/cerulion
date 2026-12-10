@@ -186,17 +186,40 @@ pub struct ControlLease {
 impl ControlLease {
     /// A fresh lease with the given deadman window (ns).
     pub fn new(deadman_window_ns: u64) -> Self {
+        ControlLease::with_initial_fencing_token(deadman_window_ns, 0)
+    }
+
+    /// A fresh lease with the given deadman window (ns) and an initial
+    /// persisted monotonic fencing-token floor (so restarting the daemon
+    /// never mints a token at or below one already accepted downstream).
+    pub fn with_initial_fencing_token(deadman_window_ns: u64, initial_fencing_token: u64) -> Self {
         ControlLease {
             holder: None,
             estop: EstopState::Clear,
             deadman_window_ns,
-            fencing_token: 0,
+            fencing_token: initial_fencing_token,
         }
     }
 
     /// A fresh lease using the ROBOT_CONFIRM default window.
     pub fn with_default_window() -> Self {
         ControlLease::new(LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM * 1_000_000)
+    }
+
+    /// A fresh lease using the ROBOT_CONFIRM default window and an initial
+    /// persisted monotonic fencing-token floor.
+    pub fn with_default_window_and_token(initial_fencing_token: u64) -> Self {
+        ControlLease::with_initial_fencing_token(
+            LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM * 1_000_000,
+            initial_fencing_token,
+        )
+    }
+
+    /// Raise the monotonic fencing-token floor to at least `floor` without
+    /// altering any active holder. Used on startup when restoring a persisted
+    /// fencing counter from disk.
+    pub fn set_fencing_token_floor(&mut self, floor: u64) {
+        self.fencing_token = self.fencing_token.max(floor);
     }
 
     /// Mint the next monotonic fencing token and deterministic lease id.

@@ -36,12 +36,14 @@ use cerulion_rcpd::observer::GraphSource;
 use cerulion_rcpd::server::RcpServer;
 use cerulion_rcpd::tools::{ReceiptLock, ToolHost};
 use cerulion_remoted::act_verbs::{ServiceCallVerb, TopicPublishVerb};
+use cerulion_remoted::lease_verbs::{AcquireLeaseVerb, LeaseStatusVerb, RenewLeaseVerb};
 use cerulion_remoted::rcp::{
-    serve_rcp_connection, RcpLimits, RcpLink, RcpPlane, DENIED_CODE, FENCING_TOKEN_HEADER,
-    LEASE_ID_HEADER, MAX_RESPONSE_MESSAGE,
+    serve_rcp_connection, RcpLimits, RcpLink, RcpPlane, FENCING_TOKEN_HEADER, LEASE_BLOCKED_HEADER,
+    LEASE_CLEAR_GEN_HEADER, LEASE_ID_HEADER, LEASE_REMAINING_MS_HEADER, MAX_RESPONSE_MESSAGE,
 };
 use cerulion_remoted::{
-    serve_endpoint, verbs, DeviceAccountIndex, EstopLease, RemotedClock, RemotedConfig, SharedTrust,
+    serve_endpoint, verbs, DeviceAccountIndex, EstopLease, MonotonicClock, RemotedClock,
+    RemotedConfig, SharedTrust,
 };
 use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt, Full};
@@ -281,6 +283,18 @@ fn header_constants_match_rcpd() {
         FENCING_TOKEN_HEADER,
         cerulion_rcpd::caller::FENCING_TOKEN_HEADER
     );
+    assert_eq!(
+        LEASE_REMAINING_MS_HEADER,
+        cerulion_rcpd::caller::LEASE_REMAINING_MS_HEADER
+    );
+    assert_eq!(
+        LEASE_CLEAR_GEN_HEADER,
+        cerulion_rcpd::caller::LEASE_CLEAR_GEN_HEADER
+    );
+    assert_eq!(
+        LEASE_BLOCKED_HEADER,
+        cerulion_rcpd::caller::LEASE_BLOCKED_HEADER
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -425,7 +439,7 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
         );
     }
 
-    // 5. Operator A renews at T_NOW + 2s: fencing_token stays 1, expiry extends.
+    // 5. Operator A renews: fencing_token stays 1, expiry extends.
     clock.set(T_NOW + 2_000_000_000);
     let renewed = ops_call(
         &op_a,
@@ -439,7 +453,8 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
     assert_eq!(renewed["fencing_token"], json!(1));
     assert_eq!(renewed["expires_at_ns"], json!(T_NOW + 7_000_000_000));
 
-    // 6. Owner with preempt=false gets lease_held; with preempt=true steals and bumps token to 2.
+    // 6. Owner with preempt=false gets lease_held; with preempt=true steals and bumps token to 2
+    //    with a short 150ms monotonic TTL so step 9 tests real monotonic expiry.
     let (kind, msg) = remote_err(
         ops_call(
             &owner,
@@ -456,7 +471,7 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
         &owner,
         &robot_addr,
         verbs::ACQUIRE_LEASE,
-        json!({ "ttl_ms": 4_000, "preempt": true }),
+        json!({ "ttl_ms": 150, "preempt": true }),
     )
     .await
     .expect("owner preempts");
@@ -509,8 +524,8 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
         .await
         .expect("owner clears e-stop");
 
-    // 9. Advance clock past Owner's 4s TTL -> lease expires, Operator B acquires token 3.
-    clock.set(T_NOW + 6_000_000_001);
+    // 9. Wait past Owner's 150ms monotonic TTL -> lease expires, Operator B acquires token 3.
+    tokio::time::sleep(Duration::from_millis(220)).await;
     let expired_status = ops_call(&viewer, &robot_addr, verbs::LEASE_STATUS, json!({}))
         .await
         .expect("lease-status after expiry");
@@ -785,9 +800,11 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     let robot_seed = 62;
     let (store, index, desks) = build_trust(robot_seed);
     let clock = RemotedClock::fixed(T_NOW);
+    let mono = MonotonicClock::fixed(10_000_000_000);
     let shared = SharedTrust::new_with_clock(store, index, MAC_KEY.to_vec(), clock.clone());
     let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::new(5_000_000_000))))
-        .with_clock(clock.clone());
+        .with_clock(clock.clone())
+        .with_monotonic_clock(mono.clone());
 
     let plane = Arc::new(RcpPlane::new(
         RcpLink {
@@ -815,13 +832,14 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     let op_a = disabled_endpoint(desks.op_a_seed).await;
     let op_b = disabled_endpoint(desks.op_b_seed).await;
     let op_a_id = hex::encode(op_a.id().as_bytes());
+    let op_b_id = hex::encode(op_b.id().as_bytes());
     let owner_id = hex::encode(owner.id().as_bytes());
 
     // Operator A acquires control lease -> lease-1, token 1.
     lease.lock().unwrap().acquire_with_ttl(
         &op_a_id,
         LeaseRole::Operator,
-        T_NOW,
+        mono.now_ns(),
         Some(10_000_000_000),
         false,
     );
@@ -870,7 +888,8 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     );
     assert_eq!(tool_host.max_fencing_token(), 1);
 
-    // 2. Operator B (non-holder) calling mutating tool -> refused lease_held naming A!
+    // 2. Operator B (non-holder) calling mutating tool -> forwarded with
+    //    x-cerulion-lease-blocked and refused by ToolHost with lease_held naming A!
     let res_b_act = rcp_round_trip(
         &mut send_b,
         &mut recv_b,
@@ -882,12 +901,15 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
         }),
     )
     .await;
-    assert_eq!(res_b_act["error"]["code"], json!(DENIED_CODE));
-    let err_msg = res_b_act["error"]["message"].as_str().unwrap_or("");
+    assert_eq!(res_b_act["result"]["isError"], json!(true), "{res_b_act}");
+    let err_msg = res_b_act["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
     assert!(err_msg.contains("lease_held"), "{res_b_act}");
     assert!(err_msg.contains(&op_a_id), "{res_b_act}");
 
-    // 3. Operator B calling Observe method (`tools/list`) -> SUCCEEDS!
+    // 3. Operator B calling Observe (`tools/list`) AND read-only manifest tool
+    //    (`read_pose`) -> BOTH SUCCEED while A holds the control lease!
     let res_b_obs = rcp_round_trip(
         &mut send_b,
         &mut recv_b,
@@ -903,8 +925,33 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
         "op B Observe must succeed while A holds lease: {res_b_obs}"
     );
 
+    let res_b_read = rcp_round_trip(
+        &mut send_b,
+        &mut recv_b,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "read_pose", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_b_read["result"]["isError"],
+        json!(false),
+        "non-holder read-only manifest tool must succeed: {res_b_read}"
+    );
+    assert!(
+        res_b_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("read_pose"),
+        "{res_b_read}"
+    );
+
     // 4. Hold Op A's next call after connect, preempt as Owner (token 2), then
-    //    release -> remoted's SendCheck rejects Op A with stale_fencing_token!
+    //    release -> SendCheck rebuilds headers as Blocked(lease_held:<owner>),
+    //    so ToolHost refuses move_arm with lease_held naming Owner!
     let hold = plane.hold_after_connect_for_test(json!(11));
     let bytes_11 = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -922,7 +969,7 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     lease.lock().unwrap().acquire_with_ttl(
         &owner_id,
         LeaseRole::Supervisor,
-        T_NOW + 1_000,
+        mono.now_ns(),
         Some(10_000_000_000),
         true,
     );
@@ -934,13 +981,13 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(reply_11["error"]["code"], json!(DENIED_CODE));
+    assert_eq!(reply_11["result"]["isError"], json!(true), "{reply_11}");
+    let reply_11_text = reply_11["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
     assert!(
-        reply_11["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("stale_fencing_token"),
-        "preempted in-flight call must fail with stale_fencing_token: {reply_11}"
+        reply_11_text.contains("lease_held") && reply_11_text.contains(&owner_id),
+        "preempted in-flight call must be blocked naming owner: {reply_11}"
     );
 
     // 5. Owner calls move_arm over RCP -> forwarded with token 2, advances rcpd high-water to 2!
@@ -1004,14 +1051,125 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
         "rcpd must reject stale fencing token: {stale_resp}"
     );
 
-    // 7. Verify rcpd audit log chain integrity and fencing_token entries!
+    // 7. Owner RELEASES lease -> lease-free mutating call from Op B over RCP
+    //    carries x-cerulion-lease-clear-gen: 2 and SUCCEEDS against the SAME ToolHost!
+    lease.lock().unwrap().release(&owner_id).unwrap();
+    let res_after_release = rcp_round_trip(
+        &mut send_b,
+        &mut recv_b,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_after_release["result"]["isError"],
+        json!(false),
+        "lease-free mutating call after release must succeed: {res_after_release}"
+    );
+
+    // 8. Op B acquires lease (token 3), runs move_arm, then lease EXPIRES ->
+    //    lease-free mutating call from Op A SUCCEEDS against the SAME ToolHost!
+    lease.lock().unwrap().acquire_with_ttl(
+        &op_b_id,
+        LeaseRole::Operator,
+        mono.now_ns(),
+        Some(5_000_000_000),
+        false,
+    );
+    let res_b_tok3 = rcp_round_trip(
+        &mut send_b,
+        &mut recv_b,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_b_tok3["result"]["isError"],
+        json!(false),
+        "{res_b_tok3}"
+    );
+    assert_eq!(tool_host.max_fencing_token(), 3);
+
+    mono.advance(5_000_000_001);
+    let res_after_expiry = rcp_round_trip(
+        &mut send_a,
+        &mut recv_a,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_after_expiry["result"]["isError"],
+        json!(false),
+        "lease-free mutating call after TTL expiry must succeed: {res_after_expiry}"
+    );
+
+    // 9. Call admitted while unleased, held after connect while SAME device (Op A)
+    //    acquires lease (token 4) -> SendCheck rebuilds fresh Active headers and
+    //    advances ToolHost::max_fencing_token() to 4!
+    let hold_13 = plane.hold_after_connect_for_test(json!(13));
+    let bytes_13 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": { "name": "move_arm", "arguments": {} }
+    }))
+    .unwrap();
+    bounded("send 13", write_frame(&mut send_a, &bytes_13))
+        .await
+        .unwrap();
+    bounded("wait connected 13", hold_13.connected()).await;
+
+    lease.lock().unwrap().acquire_with_ttl(
+        &op_a_id,
+        LeaseRole::Operator,
+        mono.now_ns(),
+        Some(5_000_000_000),
+        false,
+    );
+    hold_13.release();
+
+    let reply_13: Value = serde_json::from_slice(
+        &bounded("read 13", read_frame(&mut recv_a, MAX_RESPONSE_MESSAGE))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reply_13["result"]["isError"],
+        json!(false),
+        "rebuilt send-time lease headers must succeed: {reply_13}"
+    );
+    assert_eq!(
+        tool_host.max_fencing_token(),
+        4,
+        "SendCheck must attach newly acquired fencing token 4"
+    );
+
+    // 10. Verify rcpd audit log chain integrity and fencing_token entries!
     let entries = read_all(&receipts_path).expect("read rcpd receipts");
-    assert!(entries.iter().any(|r| {
-        r.verb == "move_arm" && r.outcome == ReceiptOutcome::Intent && r.fencing_token == Some(1)
-    }));
-    assert!(entries.iter().any(|r| {
-        r.verb == "move_arm" && r.outcome == ReceiptOutcome::Intent && r.fencing_token == Some(2)
-    }));
+    for tok in [1u64, 2, 3, 4] {
+        assert!(
+            entries.iter().any(|r| {
+                r.verb == "move_arm"
+                    && r.outcome == ReceiptOutcome::Intent
+                    && r.fencing_token == Some(tok)
+            }),
+            "missing Intent receipt for fencing_token {tok}"
+        );
+    }
     assert!(entries.iter().any(|r| {
         r.verb == "move_arm" && r.outcome == ReceiptOutcome::Denied && r.fencing_token == Some(1)
     }));
@@ -1027,17 +1185,543 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     graph_thread.join().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarting_remoted_preserves_monotonic_fencing_token_against_running_rcpd() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts_path = dir.path().join("restart_rcpd_receipts.log");
+    let token_path = dir.path().join("rcp.token");
+    let latch_path = dir.path().join("estop.latch");
+    std::fs::write(&token_path, format!("CERULION_RCP_TOKEN={RCP_TOKEN}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let tag = format!(
+        "lease_restart_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: tag.clone(),
+            ..Default::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("transport");
+    let calls_topic = format!("/{tag}/calls");
+    let results_topic = format!("/{tag}/results");
+
+    let stop_graph = Arc::new(AtomicBool::new(false));
+    let graph_thread = spawn_graph_responder(
+        mgr.clone(),
+        calls_topic.clone(),
+        results_topic.clone(),
+        stop_graph.clone(),
+    );
+
+    let latch = Arc::new(AtomicBool::new(false));
+    let journal = Journal::spawn(
+        mgr.clone(),
+        JournalConfig {
+            calls_topic,
+            results_topic,
+        },
+        Vec::new(),
+        latch.clone(),
+    )
+    .expect("journal");
+    let lock = ReceiptLock::acquire(&receipts_path).expect("receipt lock");
+    let tools = vec![ToolSpec {
+        name: "move_arm".to_string(),
+        description: "Move arm".to_string(),
+        safety_class: SafetyClass::Reversible,
+        timeout_ms: 5_000,
+        input_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+    }];
+    let tool_host =
+        Arc::new(ToolHost::open(tools, journal, latch, &receipts_path, lock).expect("tool host"));
+    let feed = GraphSource::new(
+        mgr,
+        RobotIdentity {
+            robot: tag,
+            nodes: Vec::new(),
+        },
+    )
+    .feed();
+    let http = HttpServer::bind_serving(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        BearerToken::from_env_value(Some(RCP_TOKEN.into())).expect("token"),
+        {
+            let (feed, host) = (feed.clone(), tool_host.clone());
+            move || RcpServer::with_tools(feed.clone(), host.clone(), Vec::new())
+        },
+    )
+    .await
+    .expect("rcpd http bind");
+    let rcpd_addr = http.local_addr().expect("rcpd local addr");
+    let (stop_http, stop_http_rx) = oneshot::channel::<()>();
+    tokio::spawn(http.serve(async move {
+        let _ = stop_http_rx.await;
+    }));
+
+    // Instance 1 of remoted: acquire token 1, preempt to token 2, run move_arm on rcpd.
+    let (store1, index1, desks) = build_trust(63);
+    let clock = RemotedClock::fixed(T_NOW);
+    let shared1 = SharedTrust::new_with_clock(store1, index1, MAC_KEY.to_vec(), clock.clone());
+    let lease1 = EstopLease::open(
+        Arc::new(Mutex::new(ControlLease::new(5_000_000_000))),
+        latch_path.clone(),
+        clock.clone(),
+    );
+    let op_a = disabled_endpoint(desks.op_a_seed).await;
+    let owner = disabled_endpoint(desks.owner_seed).await;
+    let op_a_id = hex::encode(op_a.id().as_bytes());
+    let owner_id = hex::encode(owner.id().as_bytes());
+
+    let (out1, _, _) = lease1
+        .acquire_control_lease(&op_a_id, LeaseRole::Operator, 5_000_000_000, false)
+        .unwrap();
+    assert!(matches!(
+        out1,
+        cerud::lease::AcquireOutcome::Granted {
+            fencing_token: 1,
+            ..
+        }
+    ));
+    let (out2, _, _) = lease1
+        .acquire_control_lease(&owner_id, LeaseRole::Supervisor, 5_000_000_000, true)
+        .unwrap();
+    assert!(matches!(
+        out2,
+        cerud::lease::AcquireOutcome::Stolen {
+            fencing_token: 2,
+            ..
+        }
+    ));
+
+    let plane1 = Arc::new(RcpPlane::new(
+        RcpLink {
+            addr: rcpd_addr,
+            token_file: token_path.clone(),
+            limits: RcpLimits::default(),
+        },
+        shared1,
+        lease1,
+    ));
+    let ep1 = disabled_endpoint(63).await;
+    let addr1 = loopback_addr(ep1.id(), &ep1.bound_sockets());
+    let accept1 = tokio::spawn({
+        let (ep, plane) = (ep1.clone(), plane1.clone());
+        async move {
+            while let Ok(Some(accepted)) = cerulion_link::accept_one(&ep).await {
+                let key = *accepted.remote_id.as_bytes();
+                tokio::spawn(serve_rcp_connection(
+                    accepted.connection,
+                    key,
+                    plane.clone(),
+                ));
+            }
+        }
+    });
+    let conn1 = bounded("dial owner 1", dial(&owner, addr1, alpn::RCP))
+        .await
+        .unwrap();
+    let (mut s1, mut r1) = bounded("stream 1", open_frame_stream(&conn1))
+        .await
+        .unwrap();
+    rcp_init(&mut s1, &mut r1).await;
+    let resp1 = rcp_round_trip(
+        &mut s1,
+        &mut r1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(resp1["result"]["isError"], json!(false), "{resp1}");
+    assert_eq!(tool_host.max_fencing_token(), 2);
+    drop(conn1);
+    ep1.close().await;
+    accept1.abort();
+
+    // Instance 2 of remoted (simulating remoted restart alone while SAME rcpd stays up):
+    // reloads lease.fencing (2) and mints token 3 on the very first acquire!
+    let (store2, index2, _) = build_trust(64);
+    let shared2 = SharedTrust::new_with_clock(store2, index2, MAC_KEY.to_vec(), clock.clone());
+    let lease2 = EstopLease::open(
+        Arc::new(Mutex::new(ControlLease::new(5_000_000_000))),
+        latch_path,
+        clock,
+    );
+    let (out3, _, _) = lease2
+        .acquire_control_lease(&op_a_id, LeaseRole::Operator, 5_000_000_000, false)
+        .unwrap();
+    assert_eq!(
+        out3,
+        cerud::lease::AcquireOutcome::Granted {
+            lease_id: "lease-3".to_string(),
+            fencing_token: 3,
+        }
+    );
+
+    let plane2 = Arc::new(RcpPlane::new(
+        RcpLink {
+            addr: rcpd_addr,
+            token_file: token_path,
+            limits: RcpLimits::default(),
+        },
+        shared2,
+        lease2,
+    ));
+    let ep2 = disabled_endpoint(64).await;
+    let addr2 = loopback_addr(ep2.id(), &ep2.bound_sockets());
+    let accept2 = tokio::spawn({
+        let (ep, plane) = (ep2.clone(), plane2.clone());
+        async move {
+            while let Ok(Some(accepted)) = cerulion_link::accept_one(&ep).await {
+                let key = *accepted.remote_id.as_bytes();
+                tokio::spawn(serve_rcp_connection(
+                    accepted.connection,
+                    key,
+                    plane.clone(),
+                ));
+            }
+        }
+    });
+    let conn2 = bounded("dial op_a 2", dial(&op_a, addr2, alpn::RCP))
+        .await
+        .unwrap();
+    let (mut s2, mut r2) = bounded("stream 2", open_frame_stream(&conn2))
+        .await
+        .unwrap();
+    rcp_init(&mut s2, &mut r2).await;
+    let resp2 = rcp_round_trip(
+        &mut s2,
+        &mut r2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp2["result"]["isError"],
+        json!(false),
+        "first mutating call after remoted restart must succeed: {resp2}"
+    );
+    assert_eq!(tool_host.max_fencing_token(), 3);
+
+    drop(conn2);
+    ep2.close().await;
+    accept2.abort();
+    let _ = stop_http.send(());
+    stop_graph.store(true, Ordering::Relaxed);
+    graph_thread.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipts_path = dir.path().join("queued_rcpd_receipts.log");
+
+    let tag = format!(
+        "lease_queue_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mgr = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: tag.clone(),
+            ..Default::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("transport");
+    let calls_topic = format!("/{tag}/calls");
+    let results_topic = format!("/{tag}/results");
+
+    let stop_graph = Arc::new(AtomicBool::new(false));
+    let seen_second = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let graph_thread = {
+        let (mgr, calls_topic, results_topic, stop, seen_second) = (
+            mgr.clone(),
+            calls_topic.clone(),
+            results_topic.clone(),
+            stop_graph.clone(),
+            seen_second.clone(),
+        );
+        std::thread::spawn(move || {
+            let sub = mgr.create_subscriber(&calls_topic).expect("calls sub");
+            let mut pub_res = mgr
+                .create_publisher_simple(&results_topic, MaxSliceLen::const_new(4096))
+                .expect("results pub");
+            ready_tx.send(()).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                let mut handled = false;
+                let _ = sub.try_receive(|msg| {
+                    let text = RosString::build_reader(msg.payload())
+                        .data()
+                        .expect("utf8")
+                        .to_owned();
+                    let call: Value = serde_json::from_str(&text).expect("call json");
+                    let call_id = call["call_id"].as_u64().expect("call_id");
+                    let tool = call["tool"].as_str().unwrap_or("");
+                    if tool == "slow_move" {
+                        std::thread::sleep(Duration::from_millis(180));
+                    } else if tool == "move_arm" {
+                        seen_second.store(true, Ordering::SeqCst);
+                    }
+                    let reply = json!({
+                        "call_id": call_id,
+                        "ok": true,
+                        "result": { "ran": tool }
+                    })
+                    .to_string();
+                    let mut proxy = pub_res.loan_proxy::<RosString>().expect("loan");
+                    proxy.set_data(&reply).expect("write result");
+                    handled = true;
+                });
+                if !handled {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        })
+    };
+    ready_rx.recv().unwrap();
+
+    let latch = Arc::new(AtomicBool::new(false));
+    let journal = Journal::spawn(
+        mgr.clone(),
+        JournalConfig {
+            calls_topic,
+            results_topic,
+        },
+        Vec::new(),
+        latch.clone(),
+    )
+    .expect("journal");
+    let lock = ReceiptLock::acquire(&receipts_path).expect("receipt lock");
+    let tools = vec![
+        ToolSpec {
+            name: "slow_move".to_string(),
+            description: "Slow move".to_string(),
+            safety_class: SafetyClass::Reversible,
+            timeout_ms: 5_000,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "move_arm".to_string(),
+            description: "Move arm".to_string(),
+            safety_class: SafetyClass::Reversible,
+            timeout_ms: 5_000,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+    ];
+    let tool_host =
+        Arc::new(ToolHost::open(tools, journal, latch, &receipts_path, lock).expect("tool host"));
+    let feed = GraphSource::new(
+        mgr,
+        RobotIdentity {
+            robot: tag,
+            nodes: Vec::new(),
+        },
+    )
+    .feed();
+    let http = HttpServer::bind_serving(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        BearerToken::from_env_value(Some(RCP_TOKEN.into())).expect("token"),
+        {
+            let (feed, host) = (feed.clone(), tool_host.clone());
+            move || RcpServer::with_tools(feed.clone(), host.clone(), Vec::new())
+        },
+    )
+    .await
+    .expect("rcpd http bind");
+    let rcpd_addr = http.local_addr().expect("rcpd local addr");
+    let (stop_http, stop_http_rx) = oneshot::channel::<()>();
+    tokio::spawn(http.serve(async move {
+        let _ = stop_http_rx.await;
+    }));
+
+    let (sid, _) = direct_http_post(
+        rcpd_addr,
+        RCP_TOKEN,
+        None,
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "queue-ttl", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    let sid = sid.expect("mcp-session-id");
+
+    // Start slow_move (occupies call_lock for ~180ms), then queue move_arm with remaining_ms=50.
+    let slow_task = tokio::spawn({
+        let sid = sid.clone();
+        async move {
+            direct_http_post(
+                rcpd_addr,
+                RCP_TOKEN,
+                Some(&sid),
+                &[
+                    (LEASE_ID_HEADER, "lease-1"),
+                    (FENCING_TOKEN_HEADER, "1"),
+                    (LEASE_REMAINING_MS_HEADER, "5000"),
+                ],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "slow_move", "arguments": {} }
+                }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let (_, queued_resp) = direct_http_post(
+        rcpd_addr,
+        RCP_TOKEN,
+        Some(&sid),
+        &[
+            (LEASE_ID_HEADER, "lease-1"),
+            (FENCING_TOKEN_HEADER, "1"),
+            (LEASE_REMAINING_MS_HEADER, "50"),
+        ],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    let (_, slow_resp) = slow_task.await.unwrap();
+    assert_eq!(slow_resp["result"]["isError"], json!(false), "{slow_resp}");
+    assert_eq!(
+        queued_resp["result"]["isError"],
+        json!(true),
+        "queued call past remaining_ms must fail: {queued_resp}"
+    );
+    let queued_text = queued_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        queued_text.contains("lease_expired"),
+        "expected lease_expired for queued call: {queued_resp}"
+    );
+    assert!(
+        !seen_second.load(Ordering::SeqCst),
+        "expired queued call must never publish to the graph"
+    );
+
+    let entries = read_all(&receipts_path).expect("read receipts");
+    assert!(entries
+        .iter()
+        .any(|r| r.verb == "move_arm" && r.outcome == ReceiptOutcome::Denied));
+    assert!(!entries
+        .iter()
+        .any(|r| r.verb == "move_arm" && r.outcome == ReceiptOutcome::Intent));
+
+    let _ = stop_http.send(());
+    stop_graph.store(true, Ordering::Relaxed);
+    graph_thread.join().unwrap();
+}
+
+#[test]
+fn wall_clock_steps_do_not_affect_lease_verbs_and_status_evicts_lapsed_holder() {
+    let (store, index, desks) = build_trust(65);
+    let base_wall = 10_000_000_000_000u64;
+    let wall = RemotedClock::fixed(base_wall);
+    let mono = MonotonicClock::fixed(10_000_000_000);
+    let shared = SharedTrust::new_with_clock(store, index, MAC_KEY.to_vec(), wall.clone());
+    let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::new(5_000_000_000))))
+        .with_clock(wall.clone())
+        .with_monotonic_clock(mono.clone());
+
+    let acquire = AcquireLeaseVerb::new(lease.clone(), shared, wall.clone());
+    let renew = RenewLeaseVerb::new(lease.clone(), wall.clone());
+    let status = LeaseStatusVerb::new(lease.clone(), wall.clone());
+
+    let op_a_id = hex::encode(pk(&sk(desks.op_a_seed)).0);
+    let op_a = CallerIdentity::verified(&op_a_id);
+
+    let granted = acquire
+        .execute_with_caller(&op_a, &json!({ "ttl_ms": 5_000 }))
+        .expect("acquire");
+    assert_eq!(granted["fencing_token"], json!(1));
+
+    // Step wall clock forward +1 hour and backward -1 hour without moving monotonic clock.
+    wall.set(base_wall + 3_600_000_000_000);
+    let st_fwd = status.execute(&json!({})).expect("status forward");
+    assert_eq!(st_fwd["held"], json!(true));
+    assert_eq!(st_fwd["remaining_ms"], json!(5_000));
+    let ren_fwd = renew
+        .execute_with_caller(&op_a, &json!({ "fencing_token": 1 }))
+        .expect("renew succeeds after forward wall step");
+    assert_eq!(ren_fwd["fencing_token"], json!(1));
+
+    wall.set(base_wall - 3_600_000_000_000);
+    let st_back = status.execute(&json!({})).expect("status backward");
+    assert_eq!(st_back["held"], json!(true));
+    assert_eq!(st_back["remaining_ms"], json!(5_000));
+
+    // Advance monotonic clock past TTL -> LeaseStatusVerb lazily evicts holder.
+    mono.advance(5_000_000_001);
+    let st_exp = status.execute(&json!({})).expect("status expired");
+    assert_eq!(st_exp["held"], json!(false));
+    assert!(
+        lease.lock().unwrap().holder().is_none(),
+        "lease-status must lazily evict lapsed holder"
+    );
+
+    // Stepping wall clock backward after expiry cannot revive the evicted lease.
+    wall.set(base_wall - 7_200_000_000_000);
+    let st_still_exp = status.execute(&json!({})).expect("status still expired");
+    assert_eq!(st_still_exp["held"], json!(false));
+}
+
 #[test]
 fn strict_require_lease_mode_refuses_unleased_act_verbs() {
     let clock = RemotedClock::fixed(T_NOW);
+    let mono = MonotonicClock::fixed(10_000_000_000);
     let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::new(5_000_000_000))))
-        .with_clock(clock.clone())
+        .with_clock(clock)
+        .with_monotonic_clock(mono.clone())
         .with_require_lease(true);
     let caller_id = hex::encode([0xAAu8; 32]);
     let caller = CallerIdentity::verified(&caller_id);
 
-    let publish = TopicPublishVerb::new(lease.clone()).with_clock(clock.clone());
-    let call = ServiceCallVerb::new(lease.clone()).with_clock(clock.clone());
+    let publish = TopicPublishVerb::new(lease.clone());
+    let call = ServiceCallVerb::new(lease.clone());
 
     for verb in [&publish as &dyn VerbHandler, &call as &dyn VerbHandler] {
         let err = verb.execute_with_caller(&caller, &json!({})).unwrap_err();
@@ -1052,7 +1736,7 @@ fn strict_require_lease_mode_refuses_unleased_act_verbs() {
     lease
         .lock()
         .unwrap()
-        .acquire(&caller_id, LeaseRole::Operator, T_NOW);
+        .acquire(&caller_id, LeaseRole::Operator, mono.now_ns());
     let err = publish
         .execute_with_caller(&caller, &json!({ "fencing_token": 1 }))
         .unwrap_err();

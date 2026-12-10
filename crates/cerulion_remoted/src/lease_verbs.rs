@@ -9,7 +9,7 @@
 
 use cerud::error::{CerudError, CerudResult};
 use cerud::lease::{
-    AcquireOutcome, EstopState, LeaseRole, LeaseViolation, DEFAULT_OPS_LEASE_TTL_MS,
+    AcquireOutcome, EstopState, LeaseHolder, LeaseRole, LeaseViolation, DEFAULT_OPS_LEASE_TTL_MS,
     MAX_OPS_LEASE_TTL_MS, MIN_OPS_LEASE_TTL_MS,
 };
 use cerud::transport::CallerIdentity;
@@ -66,6 +66,26 @@ fn map_violation(err: LeaseViolation) -> CerudError {
         LeaseViolation::EstopEngaged { .. } => "estopped",
     };
     CerudError::Lease(format!("{prefix}: {err}"))
+}
+
+/// Project a holder's monotonic timestamps onto diagnostic wall-clock
+/// timestamps (`acquired_at_ns`, `last_renew_ns`, `expires_at_ns`,
+/// `remaining_ms`) so JSON replies remain human-readable while lease age and
+/// expiry are driven exclusively by the monotonic clock.
+fn diagnostic_wall_timestamps(
+    holder: &LeaseHolder,
+    mono_now: u64,
+    wall_now: u64,
+) -> (u64, u64, u64, u64) {
+    let acquired_age = mono_now.saturating_sub(holder.acquired_at_ns);
+    let renew_age = mono_now.saturating_sub(holder.last_renew_ns);
+    let remaining_ns = holder.expires_at_ns().saturating_sub(mono_now);
+    (
+        wall_now.saturating_sub(acquired_age),
+        wall_now.saturating_sub(renew_age),
+        wall_now.saturating_add(remaining_ns),
+        remaining_ns / 1_000_000,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -133,27 +153,28 @@ impl VerbHandler for AcquireLeaseVerb {
             _ => LeaseRole::Operator,
         };
 
-        let now_ns = self.clock.now_ns();
-        let mut guard = self.lease.lock().map_err(|_| {
-            CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
-        })?;
-        let outcome =
-            guard.acquire_with_ttl(&caller.id, lease_role, now_ns, Some(ttl_ns), allow_preempt);
+        let wall_now = self.clock.now_ns();
+        let (outcome, holder_opt, mono_now) =
+            self.lease
+                .acquire_control_lease(&caller.id, lease_role, ttl_ns, allow_preempt)?;
         match outcome {
             AcquireOutcome::Granted {
                 lease_id,
                 fencing_token,
             } => {
-                let holder = guard.holder().expect("granted lease has holder");
+                let holder = holder_opt.expect("granted lease has holder");
+                let (acquired_at_ns, last_renew_ns, expires_at_ns, remaining_ms) =
+                    diagnostic_wall_timestamps(&holder, mono_now, wall_now);
                 Ok(json!({
                     "status": "granted",
                     "lease_id": lease_id,
                     "fencing_token": fencing_token,
                     "holder": holder.session,
                     "role": holder.role.as_str(),
-                    "acquired_at_ns": holder.acquired_at_ns,
-                    "last_renew_ns": holder.last_renew_ns,
-                    "expires_at_ns": holder.expires_at_ns(),
+                    "acquired_at_ns": acquired_at_ns,
+                    "last_renew_ns": last_renew_ns,
+                    "expires_at_ns": expires_at_ns,
+                    "remaining_ms": remaining_ms,
                     "ttl_ms": holder.ttl_ns / 1_000_000,
                     "preempted": Value::Null,
                 }))
@@ -162,16 +183,19 @@ impl VerbHandler for AcquireLeaseVerb {
                 lease_id,
                 fencing_token,
             } => {
-                let holder = guard.holder().expect("renewed lease has holder");
+                let holder = holder_opt.expect("renewed lease has holder");
+                let (acquired_at_ns, last_renew_ns, expires_at_ns, remaining_ms) =
+                    diagnostic_wall_timestamps(&holder, mono_now, wall_now);
                 Ok(json!({
                     "status": "renewed",
                     "lease_id": lease_id,
                     "fencing_token": fencing_token,
                     "holder": holder.session,
                     "role": holder.role.as_str(),
-                    "acquired_at_ns": holder.acquired_at_ns,
-                    "last_renew_ns": holder.last_renew_ns,
-                    "expires_at_ns": holder.expires_at_ns(),
+                    "acquired_at_ns": acquired_at_ns,
+                    "last_renew_ns": last_renew_ns,
+                    "expires_at_ns": expires_at_ns,
+                    "remaining_ms": remaining_ms,
                     "ttl_ms": holder.ttl_ns / 1_000_000,
                     "preempted": Value::Null,
                 }))
@@ -181,7 +205,9 @@ impl VerbHandler for AcquireLeaseVerb {
                 lease_id,
                 fencing_token,
             } => {
-                let holder = guard.holder().expect("preempted lease has holder");
+                let holder = holder_opt.expect("preempted lease has holder");
+                let (acquired_at_ns, last_renew_ns, expires_at_ns, remaining_ms) =
+                    diagnostic_wall_timestamps(&holder, mono_now, wall_now);
                 tracing::warn!(
                     by = %caller.id,
                     preempted = %from,
@@ -194,9 +220,10 @@ impl VerbHandler for AcquireLeaseVerb {
                     "fencing_token": fencing_token,
                     "holder": holder.session,
                     "role": holder.role.as_str(),
-                    "acquired_at_ns": holder.acquired_at_ns,
-                    "last_renew_ns": holder.last_renew_ns,
-                    "expires_at_ns": holder.expires_at_ns(),
+                    "acquired_at_ns": acquired_at_ns,
+                    "last_renew_ns": last_renew_ns,
+                    "expires_at_ns": expires_at_ns,
+                    "remaining_ms": remaining_ms,
                     "ttl_ms": holder.ttl_ns / 1_000_000,
                     "preempted": from,
                 }))
@@ -207,11 +234,16 @@ impl VerbHandler for AcquireLeaseVerb {
                 acquired_at_ns,
                 expires_at_ns,
                 fencing_token,
-            } => Err(CerudError::Lease(format!(
-                "lease_held: control lease is held by '{held_by}' (role {}, fencing_token \
-                 {fencing_token}, acquired_at_ns {acquired_at_ns}, expires_at_ns {expires_at_ns})",
-                held_by_role.as_str()
-            ))),
+            } => {
+                let wall_acquired =
+                    wall_now.saturating_sub(mono_now.saturating_sub(acquired_at_ns));
+                let wall_expires = wall_now.saturating_add(expires_at_ns.saturating_sub(mono_now));
+                Err(CerudError::Lease(format!(
+                    "lease_held: control lease is held by '{held_by}' (role {}, fencing_token \
+                     {fencing_token}, acquired_at_ns {wall_acquired}, expires_at_ns {wall_expires})",
+                    held_by_role.as_str()
+                )))
+            }
         }
     }
 }
@@ -262,13 +294,14 @@ impl VerbHandler for RenewLeaseVerb {
             Some(ms) => Some(validate_ttl_ms(verbs::RENEW_LEASE, ms)?),
             None => None,
         };
-        let now_ns = self.clock.now_ns();
+        let mono_now = self.lease.mono_now_ns();
+        let wall_now = self.clock.now_ns();
         let mut guard = self.lease.lock().map_err(|_| {
             CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
         })?;
         // Check supplied fencing_token / lease_id against active lease before renewing.
         if let Some(tok) = parsed.fencing_token {
-            match guard.active_holder(now_ns) {
+            match guard.active_holder(mono_now) {
                 Some(h) if h.fencing_token != tok => {
                     return Err(map_violation(LeaseViolation::StaleFencingToken {
                         provided: tok,
@@ -287,7 +320,7 @@ impl VerbHandler for RenewLeaseVerb {
             }
         }
         if let Some(ref lid) = parsed.lease_id {
-            if let Some(h) = guard.active_holder(now_ns) {
+            if let Some(h) = guard.active_holder(mono_now) {
                 if h.lease_id != *lid {
                     return Err(CerudError::Lease(format!(
                         "stale_fencing_token: lease_id '{lid}' does not match active lease '{}'",
@@ -297,17 +330,20 @@ impl VerbHandler for RenewLeaseVerb {
             }
         }
         let holder = guard
-            .renew_with_ttl(&caller.id, now_ns, ttl_ns)
+            .renew_with_ttl(&caller.id, mono_now, ttl_ns)
             .map_err(map_violation)?;
+        let (acquired_at_ns, last_renew_ns, expires_at_ns, remaining_ms) =
+            diagnostic_wall_timestamps(&holder, mono_now, wall_now);
         Ok(json!({
             "status": "renewed",
             "lease_id": holder.lease_id,
             "fencing_token": holder.fencing_token,
             "holder": holder.session,
             "role": holder.role.as_str(),
-            "acquired_at_ns": holder.acquired_at_ns,
-            "last_renew_ns": holder.last_renew_ns,
-            "expires_at_ns": holder.expires_at_ns(),
+            "acquired_at_ns": acquired_at_ns,
+            "last_renew_ns": last_renew_ns,
+            "expires_at_ns": expires_at_ns,
+            "remaining_ms": remaining_ms,
             "ttl_ms": holder.ttl_ns / 1_000_000,
         }))
     }
@@ -323,13 +359,13 @@ struct ReleaseLeaseArgs {
 /// `release-lease`: explicitly release the caller's active control lease.
 pub struct ReleaseLeaseVerb {
     lease: EstopLease,
-    clock: RemotedClock,
 }
 
 impl ReleaseLeaseVerb {
-    /// Build `release-lease` over the shared control lease and trusted clock.
-    pub fn new(lease: EstopLease, clock: RemotedClock) -> Self {
-        Self { lease, clock }
+    /// Build `release-lease` over the shared control lease (clock parameter
+    /// kept for constructor symmetry with the other lease verbs).
+    pub fn new(lease: EstopLease, _clock: RemotedClock) -> Self {
+        Self { lease }
     }
 }
 
@@ -353,11 +389,11 @@ impl VerbHandler for ReleaseLeaseVerb {
         } else {
             serde_json::from_value(args.clone()).map_err(|err| usage(verbs::RELEASE_LEASE, err))?
         };
-        let now_ns = self.clock.now_ns();
+        let mono_now = self.lease.mono_now_ns();
         let mut guard = self.lease.lock().map_err(|_| {
             CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
         })?;
-        let _ = guard.poll_deadman(now_ns);
+        let _ = guard.poll_deadman(mono_now);
         if let Some(tok) = parsed.fencing_token {
             match guard.holder() {
                 Some(h) if h.fencing_token != tok => {
@@ -429,32 +465,41 @@ impl VerbHandler for LeaseStatusVerb {
             let _: LeaseStatusArgs = serde_json::from_value(args.clone())
                 .map_err(|err| usage(verbs::LEASE_STATUS, err))?;
         }
-        let now_ns = self.clock.now_ns();
-        let guard = self.lease.lock().map_err(|_| {
+        let mono_now = self.lease.mono_now_ns();
+        let wall_now = self.clock.now_ns();
+        let mut guard = self.lease.lock().map_err(|_| {
             CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
         })?;
+        // Lazily evict any lapsed holder so expired leases cannot linger in
+        // memory regardless of wall-clock adjustments.
+        let _ = guard.poll_deadman(mono_now);
         let snap = guard.snapshot();
-        let active = guard.active_holder(now_ns);
+        let active = guard.active_holder(mono_now);
         let (estop_str, estop_by) = match &snap.estop {
             EstopState::Clear => ("clear", Value::Null),
             EstopState::Engaged { by } => ("engaged", Value::String(by.clone())),
         };
         match active {
-            Some(h) => Ok(json!({
-                "held": true,
-                "holder": h.session,
-                "role": h.role.as_str(),
-                "lease_id": h.lease_id,
-                "fencing_token": h.fencing_token,
-                "acquired_at_ns": h.acquired_at_ns,
-                "last_renew_ns": h.last_renew_ns,
-                "expires_at_ns": h.expires_at_ns(),
-                "ttl_ms": h.ttl_ns / 1_000_000,
-                "deadman_window_ms": snap.deadman_window_ns / 1_000_000,
-                "estop": estop_str,
-                "estop_by": estop_by,
-                "now_ns": now_ns,
-            })),
+            Some(h) => {
+                let (acquired_at_ns, last_renew_ns, expires_at_ns, remaining_ms) =
+                    diagnostic_wall_timestamps(h, mono_now, wall_now);
+                Ok(json!({
+                    "held": true,
+                    "holder": h.session,
+                    "role": h.role.as_str(),
+                    "lease_id": h.lease_id,
+                    "fencing_token": h.fencing_token,
+                    "acquired_at_ns": acquired_at_ns,
+                    "last_renew_ns": last_renew_ns,
+                    "expires_at_ns": expires_at_ns,
+                    "remaining_ms": remaining_ms,
+                    "ttl_ms": h.ttl_ns / 1_000_000,
+                    "deadman_window_ms": snap.deadman_window_ns / 1_000_000,
+                    "estop": estop_str,
+                    "estop_by": estop_by,
+                    "now_ns": wall_now,
+                }))
+            }
             None => Ok(json!({
                 "held": false,
                 "holder": Value::Null,
@@ -464,11 +509,12 @@ impl VerbHandler for LeaseStatusVerb {
                 "acquired_at_ns": Value::Null,
                 "last_renew_ns": Value::Null,
                 "expires_at_ns": Value::Null,
+                "remaining_ms": Value::Null,
                 "ttl_ms": Value::Null,
                 "deadman_window_ms": snap.deadman_window_ns / 1_000_000,
                 "estop": estop_str,
                 "estop_by": estop_by,
-                "now_ns": now_ns,
+                "now_ns": wall_now,
             })),
         }
     }

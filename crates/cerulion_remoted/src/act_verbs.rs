@@ -66,33 +66,18 @@ use cerulion_msgio::text::{frame_to_json, qualified_type_name, InterfaceKind, Ve
 use cerulion_msgio::{publish, service, snapshot};
 use serde_json::{json, Value};
 
-use crate::clock::RemotedClock;
 use crate::estop_lease::EstopLease;
 
 /// Register the four act verbs in `verbs`; `topic-publish` and
 /// `service-call` check the e-stop and control lease on `lease`, the robot's
 /// one shared control lease and the count of the engages that wait for its
-/// lock. Every daemon ops constructor registers them through this function
-/// (or [`register_with_clock`]), with a clone of the `EstopLease` its
-/// `engage-estop` verb engages through; a library host registers refusals
-/// under the same names instead.
+/// lock. Every daemon ops constructor registers them through this function,
+/// with a clone of the `EstopLease` its `engage-estop` verb engages through; a
+/// library host registers refusals under the same names instead.
 pub fn register(verbs: &mut cerud::verbs::VerbRegistry, lease: EstopLease) {
-    let clock = lease.clock().clone();
-    register_with_clock(verbs, lease, clock);
-}
-
-/// [`register`] with an explicit trusted [`RemotedClock`] for control-lease
-/// expiry checks.
-pub fn register_with_clock(
-    verbs: &mut cerud::verbs::VerbRegistry,
-    lease: EstopLease,
-    clock: RemotedClock,
-) {
     verbs
-        .register(Box::new(
-            TopicPublishVerb::new(lease.clone()).with_clock(clock.clone()),
-        ))
-        .register(Box::new(ServiceCallVerb::new(lease).with_clock(clock)))
+        .register(Box::new(TopicPublishVerb::new(lease.clone())))
+        .register(Box::new(ServiceCallVerb::new(lease)))
         .register(Box::new(TopicSnapshotVerb))
         .register(Box::new(TopicEchoOnceVerb));
 }
@@ -291,13 +276,21 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Why [`watched`] cleared the running flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why [`watched`] or [`send_unless_blocked`] stopped an act verb.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
     /// The e-stop latch engaged.
     Estop,
     /// The caller's control lease was preempted or expired mid-operation.
     LeaseLost,
+    /// Another operator acquired an exclusive control lease mid-operation.
+    LeaseHeld {
+        held_by: String,
+        role: &'static str,
+        fencing_token: u64,
+    },
+    /// Strict `require_lease` mode became active with no lease held.
+    LeaseRequired,
     /// The deadline passed.
     Deadline,
 }
@@ -383,37 +376,66 @@ pub(crate) fn estop_refusal(verb: &str) -> CerudError {
     )))
 }
 
-/// Outcome of [`send_unless_blocked`]: either `send` ran, or e-stop / lease
-/// loss blocked it under the shared lease lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outcome of [`send_unless_blocked`]: either `send` ran, or e-stop / control
+/// lease blocked it under the shared lease lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SendGateOutcome {
     Sent,
     Estop,
     LeaseLost,
+    LeaseHeld {
+        held_by: String,
+        role: &'static str,
+        fencing_token: u64,
+    },
+    LeaseRequired,
 }
 
 /// Run `send` while holding `lease`'s lock, if under that lock its e-stop
-/// latch reads clear, no engage is counted, and (when `admitted_lease` is
-/// `Some`) the caller's control lease and fencing token are still active at
-/// `clock.now_ns()`.
+/// latch reads clear, no engage is counted, and the caller is permitted under
+/// the live control lease at `lease.mono_now_ns()` (re-checking active holder
+/// even when admission started unleased so a newly granted exclusive lease
+/// stops competing multi-frame or waiting sends immediately).
 fn send_unless_blocked(
     lease: &EstopLease,
-    clock: &RemotedClock,
-    admitted_lease: Option<(&str, u64)>,
+    caller_id: Option<&str>,
+    admitted_token: Option<u64>,
     send: &mut dyn FnMut(),
 ) -> SendGateOutcome {
     match lease.lock() {
-        Ok(latch) => {
+        Ok(mut latch) => {
             if !matches!(latch.estop(), EstopState::Clear) || lease.engage_pending() {
                 return SendGateOutcome::Estop;
             }
-            if let Some((session, token)) = admitted_lease {
-                if latch
-                    .validate_fencing_token(session, token, clock.now_ns())
-                    .is_err()
-                {
-                    return SendGateOutcome::LeaseLost;
+            let mono_now = lease.mono_now_ns();
+            let _ = latch.poll_deadman(mono_now);
+            match admitted_token {
+                Some(token) => {
+                    let Some(session) = caller_id else {
+                        return SendGateOutcome::LeaseLost;
+                    };
+                    if latch
+                        .validate_fencing_token(session, token, mono_now)
+                        .is_err()
+                    {
+                        return SendGateOutcome::LeaseLost;
+                    }
                 }
+                None => match latch.active_holder(mono_now) {
+                    Some(holder) => {
+                        if caller_id != Some(holder.session.as_str()) {
+                            return SendGateOutcome::LeaseHeld {
+                                held_by: holder.session.clone(),
+                                role: holder.role.as_str(),
+                                fencing_token: holder.fencing_token,
+                            };
+                        }
+                    }
+                    None if lease.require_lease() => {
+                        return SendGateOutcome::LeaseRequired;
+                    }
+                    None => {}
+                },
             }
             send();
             SendGateOutcome::Sent
@@ -424,17 +446,16 @@ fn send_unless_blocked(
 
 #[cfg(test)]
 fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
-    send_unless_blocked(lease, lease.clock(), None, send) == SendGateOutcome::Sent
+    send_unless_blocked(lease, None, None, send) == SendGateOutcome::Sent
 }
 
 /// `topic-publish`: publish frames of one message on a local topic. Refused
 /// while the e-stop is engaged or while another operator holds the active
 /// control lease; each frame goes out only with the latch read clear, no
-/// engage counted, and any admitted control lease still valid under the
-/// lease's lock at its send.
+/// engage counted, and the live control lease re-checked under the lease's
+/// lock at its send.
 pub struct TopicPublishVerb {
     lease: EstopLease,
-    clock: RemotedClock,
 }
 
 impl TopicPublishVerb {
@@ -442,15 +463,9 @@ impl TopicPublishVerb {
     /// `Arc<Mutex<ControlLease>>` becomes an [`EstopLease`] with a count of
     /// its own.
     pub fn new(lease: impl Into<EstopLease>) -> Self {
-        let lease = lease.into();
-        let clock = lease.clock().clone();
-        Self { lease, clock }
-    }
-
-    /// Override the trusted clock used for control-lease expiry checks.
-    pub fn with_clock(mut self, clock: RemotedClock) -> Self {
-        self.clock = clock;
-        self
+        Self {
+            lease: lease.into(),
+        }
     }
 
     fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
@@ -463,7 +478,7 @@ impl TopicPublishVerb {
                 caller_id,
                 provided_token,
                 provided_lease_id,
-                self.clock.now_ns(),
+                self.lease.mono_now_ns(),
             )
             .map_err(CerudError::Lease)?;
         let topic = str_arg(args, "topic")?;
@@ -515,9 +530,7 @@ impl TopicPublishVerb {
             rate_hz,
             wait_subscribers: wait,
         };
-        let lease_check = admitted_lease
-            .as_ref()
-            .and_then(|(_, token)| caller_id.map(|id| (id, *token)));
+        let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
         // The publish loop polls the running flag in the subscriber wait,
         // between frames and in the linger, and sends each frame through
         // send_unless_blocked.
@@ -530,10 +543,32 @@ impl TopicPublishVerb {
                 &name,
                 running,
                 |_| (),
-                |send| match send_unless_blocked(&self.lease, &self.clock, lease_check, send) {
+                |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
                     SendGateOutcome::Sent => {}
-                    SendGateOutcome::Estop => send_stop = Some(Stop::Estop),
-                    SendGateOutcome::LeaseLost => send_stop = Some(Stop::LeaseLost),
+                    SendGateOutcome::Estop => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::Estop);
+                    }
+                    SendGateOutcome::LeaseLost => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseLost);
+                    }
+                    SendGateOutcome::LeaseHeld {
+                        held_by,
+                        role,
+                        fencing_token,
+                    } => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseHeld {
+                            held_by,
+                            role,
+                            fencing_token,
+                        });
+                    }
+                    SendGateOutcome::LeaseRequired => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseRequired);
+                    }
                 },
             )
         });
@@ -555,6 +590,21 @@ impl TopicPublishVerb {
                 return Err(CerudError::Lease(format!(
                     "stale_fencing_token: control lease was preempted or expired after {sent} of \
                      {times} frames{skipped}"
+                )))
+            }
+            Some(Stop::LeaseHeld {
+                held_by,
+                role,
+                fencing_token,
+            }) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_held: control lease acquired by '{held_by}' (role {role}, \
+                     fencing_token {fencing_token}) after {sent} of {times} frames{skipped}"
+                )))
+            }
+            Some(Stop::LeaseRequired) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_required: control lease required after {sent} of {times} frames{skipped}"
                 )))
             }
             Some(Stop::Deadline) => {
@@ -599,10 +649,9 @@ impl VerbHandler for TopicPublishVerb {
 /// `service-call`: call a service on this robot once. Refused while the
 /// e-stop is engaged or while another operator holds the active control lease;
 /// the request goes out only with the latch read clear, no engage counted, and
-/// any admitted control lease still valid under the lease's lock at the send.
+/// the live control lease re-checked under the lease's lock at the send.
 pub struct ServiceCallVerb {
     lease: EstopLease,
-    clock: RemotedClock,
 }
 
 impl ServiceCallVerb {
@@ -610,15 +659,9 @@ impl ServiceCallVerb {
     /// `Arc<Mutex<ControlLease>>` becomes an [`EstopLease`] with a count of
     /// its own.
     pub fn new(lease: impl Into<EstopLease>) -> Self {
-        let lease = lease.into();
-        let clock = lease.clock().clone();
-        Self { lease, clock }
-    }
-
-    /// Override the trusted clock used for control-lease expiry checks.
-    pub fn with_clock(mut self, clock: RemotedClock) -> Self {
-        self.clock = clock;
-        self
+        Self {
+            lease: lease.into(),
+        }
     }
 
     fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
@@ -631,7 +674,7 @@ impl ServiceCallVerb {
                 caller_id,
                 provided_token,
                 provided_lease_id,
-                self.clock.now_ns(),
+                self.lease.mono_now_ns(),
             )
             .map_err(CerudError::Lease)?;
         let service_name = str_arg(args, "service")?;
@@ -651,16 +694,36 @@ impl ServiceCallVerb {
             request: &request,
             timeout,
         };
-        let lease_check = admitted_lease
-            .as_ref()
-            .and_then(|(_, token)| caller_id.map(|id| (id, *token)));
+        let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
         let mut send_stop: Option<Stop> = None;
         let (call, stop) = watched(&self.lease, SERVICE_CALL, None, |running| {
             service::service_call_gated(&req, &types, running, |send| {
-                match send_unless_blocked(&self.lease, &self.clock, lease_check, send) {
+                match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
                     SendGateOutcome::Sent => {}
-                    SendGateOutcome::Estop => send_stop = Some(Stop::Estop),
-                    SendGateOutcome::LeaseLost => send_stop = Some(Stop::LeaseLost),
+                    SendGateOutcome::Estop => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::Estop);
+                    }
+                    SendGateOutcome::LeaseLost => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseLost);
+                    }
+                    SendGateOutcome::LeaseHeld {
+                        held_by,
+                        role,
+                        fencing_token,
+                    } => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseHeld {
+                            held_by,
+                            role,
+                            fencing_token,
+                        });
+                    }
+                    SendGateOutcome::LeaseRequired => {
+                        running.store(false, std::sync::atomic::Ordering::Relaxed);
+                        send_stop = Some(Stop::LeaseRequired);
+                    }
                 }
             })
         });
@@ -675,6 +738,24 @@ impl ServiceCallVerb {
                 return Err(CerudError::Lease(format!(
                     "stale_fencing_token: control lease was preempted or expired before \
                      {SERVICE_CALL} was sent"
+                )))
+            }
+            (
+                _,
+                Some(Stop::LeaseHeld {
+                    held_by,
+                    role,
+                    fencing_token,
+                }),
+            ) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_held: control lease acquired by '{held_by}' (role {role}, \
+                     fencing_token {fencing_token}) before {SERVICE_CALL} was sent"
+                )))
+            }
+            (_, Some(Stop::LeaseRequired)) => {
+                return Err(CerudError::Lease(format!(
+                    "lease_required: control lease required before {SERVICE_CALL} was sent"
                 )))
             }
             (call, _) => call.map_err(verb_error)?,
@@ -1054,6 +1135,52 @@ mod tests {
         let mut sent = false;
         assert!(!send_unless_estop(&l, &mut || sent = true));
         assert!(!sent);
+    }
+
+    #[test]
+    fn unleased_send_is_blocked_immediately_when_another_desk_acquires_lease() {
+        let mono = crate::clock::MonotonicClock::fixed(1_000_000_000);
+        let l = lease().with_monotonic_clock(mono.clone());
+
+        // Desk A starts unleased (admitted_token = None): first send succeeds.
+        let mut count = 0u32;
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::Sent
+        );
+        assert_eq!(count, 1);
+
+        // Desk B acquires exclusive control lease mid-stream.
+        l.lock()
+            .unwrap()
+            .acquire("desk-b", cerud::lease::LeaseRole::Operator, mono.now_ns());
+
+        // Desk A's next send is immediately blocked with LeaseHeld naming desk-b.
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::LeaseHeld {
+                held_by: "desk-b".to_string(),
+                role: "operator",
+                fencing_token: 1,
+            }
+        );
+        assert_eq!(count, 1, "blocked send must not execute");
+
+        // Desk B itself may still send.
+        assert_eq!(
+            send_unless_blocked(&l, Some("desk-b"), None, &mut || count += 1),
+            SendGateOutcome::Sent
+        );
+        assert_eq!(count, 2);
+
+        // Release and enable strict require_lease: unleased send gets LeaseRequired.
+        l.lock().unwrap().release("desk-b").unwrap();
+        let strict = l.with_require_lease(true);
+        assert_eq!(
+            send_unless_blocked(&strict, Some("desk-a"), None, &mut || count += 1),
+            SendGateOutcome::LeaseRequired
+        );
+        assert_eq!(count, 2);
     }
 
     /// Sends back to back through [`send_unless_estop`] on another thread,

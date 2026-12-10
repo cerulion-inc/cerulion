@@ -23,8 +23,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
 use crate::caller::{
-    EstopGeneration, LeaseContext, CALLER_HEADER, ESTOP_GEN_HEADER, FENCING_TOKEN_HEADER,
-    LEASE_ID_HEADER,
+    EstopGeneration, LeaseContext, LeaseDirective, CALLER_HEADER, ESTOP_GEN_HEADER,
+    FENCING_TOKEN_HEADER, LEASE_BLOCKED_HEADER, LEASE_CLEAR_GEN_HEADER, LEASE_ID_HEADER,
+    LEASE_REMAINING_MS_HEADER,
 };
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
@@ -169,76 +170,116 @@ fn estop_gen_from_headers(
     }
 }
 
-/// The [`LEASE_ID_HEADER`] and [`FENCING_TOKEN_HEADER`] pair in `context`, if
-/// present.
+/// The control-lease directive headers in `context`, if present.
 ///
 /// # Errors
 ///
-/// `invalid_params` when either header is repeated, malformed, or supplied
-/// without its companion header.
-fn remote_lease(context: &RequestContext<RoleServer>) -> Result<Option<LeaseContext>, ErrorData> {
+/// `invalid_params` when any lease header is repeated, malformed, conflicting,
+/// or supplied without its required companion header.
+fn remote_lease(context: &RequestContext<RoleServer>) -> Result<Option<LeaseDirective>, ErrorData> {
     match context.extensions.get::<hyper::http::request::Parts>() {
         Some(parts) => lease_from_headers(&parts.headers),
         None => Ok(None),
     }
 }
 
-/// The control-lease header pair in `headers`; see `remote_lease`.
-fn lease_from_headers(headers: &hyper::HeaderMap) -> Result<Option<LeaseContext>, ErrorData> {
-    let mut id_values = headers.get_all(LEASE_ID_HEADER).iter();
-    let mut token_values = headers.get_all(FENCING_TOKEN_HEADER).iter();
-    let id_first = id_values.next();
-    let token_first = token_values.next();
-    match (id_first, token_first) {
-        (None, None) => Ok(None),
-        (Some(_), None) | (None, Some(_)) => Err(ErrorData::invalid_params(
+fn single_header<'a>(
+    headers: &'a hyper::HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, ErrorData> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ErrorData::invalid_params(
+            format!("the {name} header is repeated"),
+            None,
+        ));
+    }
+    let text = first.to_str().map_err(|_| {
+        ErrorData::invalid_params(format!("the {name} header is not valid UTF-8"), None)
+    })?;
+    Ok(Some(text))
+}
+
+/// The control-lease directive headers in `headers`; see `remote_lease`.
+fn lease_from_headers(headers: &hyper::HeaderMap) -> Result<Option<LeaseDirective>, ErrorData> {
+    let lease_id = single_header(headers, LEASE_ID_HEADER)?;
+    let fencing_token = single_header(headers, FENCING_TOKEN_HEADER)?;
+    let remaining_ms = single_header(headers, LEASE_REMAINING_MS_HEADER)?;
+    let clear_gen = single_header(headers, LEASE_CLEAR_GEN_HEADER)?;
+    let blocked = single_header(headers, LEASE_BLOCKED_HEADER)?;
+
+    let has_active = lease_id.is_some() || fencing_token.is_some() || remaining_ms.is_some();
+    let has_clear = clear_gen.is_some();
+    let has_blocked = blocked.is_some();
+    let modes = usize::from(has_active) + usize::from(has_clear) + usize::from(has_blocked);
+    if modes > 1 {
+        return Err(ErrorData::invalid_params(
+            "conflicting control-lease headers",
+            None,
+        ));
+    }
+    if let Some(raw_blocked) = blocked {
+        if !crate::caller::valid_lease_blocked(raw_blocked) {
+            return Err(ErrorData::invalid_params(
+                "the lease blocked header is malformed",
+                None,
+            ));
+        }
+        return Ok(Some(LeaseDirective::Blocked {
+            reason: raw_blocked.to_string(),
+        }));
+    }
+    if let Some(raw_clear) = clear_gen {
+        let high_water_token =
+            crate::caller::parse_non_negative_u64(raw_clear).ok_or_else(|| {
+                ErrorData::invalid_params("the lease clear generation header is malformed", None)
+            })?;
+        return Ok(Some(LeaseDirective::Clear { high_water_token }));
+    }
+    if !has_active {
+        return Ok(None);
+    }
+    let (Some(raw_id), Some(raw_token)) = (lease_id, fencing_token) else {
+        return Err(ErrorData::invalid_params(
             "both x-cerulion-lease-id and x-cerulion-fencing-token headers must be provided together",
             None,
-        )),
-        (Some(id_val), Some(token_val)) => {
-            if id_values.next().is_some() {
-                return Err(ErrorData::invalid_params(
-                    "the lease id header is repeated",
-                    None,
-                ));
-            }
-            if token_values.next().is_some() {
-                return Err(ErrorData::invalid_params(
-                    "the fencing token header is repeated",
-                    None,
-                ));
-            }
-            let lease_id = id_val
-                .to_str()
-                .ok()
-                .filter(|s| crate::caller::valid_lease_id(s))
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("the lease id header is malformed", None)
-                })?;
-            let fencing_token = token_val
-                .to_str()
-                .ok()
-                .and_then(crate::caller::parse_fencing_token)
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("the fencing token header is malformed", None)
-                })?;
-            Ok(Some(LeaseContext {
-                lease_id: lease_id.to_string(),
-                fencing_token,
-            }))
-        }
+        ));
+    };
+    if !crate::caller::valid_lease_id(raw_id) {
+        return Err(ErrorData::invalid_params(
+            "the lease id header is malformed",
+            None,
+        ));
     }
+    let token = crate::caller::parse_fencing_token(raw_token)
+        .ok_or_else(|| ErrorData::invalid_params("the fencing token header is malformed", None))?;
+    let parsed_remaining_ms =
+        match remaining_ms {
+            Some(raw_rem) => Some(crate::caller::parse_non_negative_u64(raw_rem).ok_or_else(
+                || ErrorData::invalid_params("the lease remaining ms header is malformed", None),
+            )?),
+            None => None,
+        };
+    Ok(Some(LeaseDirective::Active(LeaseContext {
+        lease_id: raw_id.to_string(),
+        fencing_token: token,
+        remaining_ms: parsed_remaining_ms,
+        received_at: Some(std::time::Instant::now()),
+    })))
 }
 
 async fn scope_tool_call<F: std::future::Future>(
     caller: Option<String>,
     estop_gen: Option<EstopGeneration>,
-    lease: Option<LeaseContext>,
+    lease: Option<LeaseDirective>,
     fut: F,
 ) -> F::Output {
     let fut = async move {
         match lease {
-            Some(lease) => crate::caller::lease_scope(lease, fut).await,
+            Some(directive) => crate::caller::lease_directive_scope(directive, fut).await,
             None => fut.await,
         }
     };
@@ -518,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lease_headers_are_absent_valid_pair_or_refused() {
+    fn the_lease_headers_are_absent_valid_directive_or_refused() {
         let mut h = hyper::HeaderMap::new();
         assert_eq!(lease_from_headers(&h).ok(), Some(None));
 
@@ -526,25 +567,86 @@ mod tests {
         h.insert(LEASE_ID_HEADER, HeaderValue::from_static("lease-1"));
         assert!(lease_from_headers(&h).is_err());
 
-        // Valid pair is accepted.
-        h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_static("1"));
-        assert_eq!(
-            lease_from_headers(&h).ok(),
-            Some(Some(LeaseContext {
-                lease_id: "lease-1".to_string(),
-                fencing_token: 1,
-            }))
-        );
+        // Remaining ms without active pair is refused.
+        let mut only_rem = hyper::HeaderMap::new();
+        only_rem.insert(LEASE_REMAINING_MS_HEADER, HeaderValue::from_static("500"));
+        assert!(lease_from_headers(&only_rem).is_err());
 
-        // Duplicate lease id is refused.
+        // Valid active pair with remaining_ms is accepted and stamps arrival.
+        h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_static("1"));
+        h.insert(LEASE_REMAINING_MS_HEADER, HeaderValue::from_static("2500"));
+        match lease_from_headers(&h).expect("valid active headers") {
+            Some(LeaseDirective::Active(ctx)) => {
+                assert_eq!(ctx.lease_id, "lease-1");
+                assert_eq!(ctx.fencing_token, 1);
+                assert_eq!(ctx.remaining_ms, Some(2500));
+                assert!(ctx.received_at.is_some());
+            }
+            other => panic!("expected Active directive, got {other:?}"),
+        }
+
+        // Duplicate lease id, fencing token, or remaining ms is refused.
         let mut dup_id = h.clone();
         dup_id.append(LEASE_ID_HEADER, HeaderValue::from_static("lease-2"));
         assert!(lease_from_headers(&dup_id).is_err());
 
-        // Duplicate fencing token is refused.
         let mut dup_tok = h.clone();
         dup_tok.append(FENCING_TOKEN_HEADER, HeaderValue::from_static("2"));
         assert!(lease_from_headers(&dup_tok).is_err());
+
+        let mut dup_rem = h.clone();
+        dup_rem.append(LEASE_REMAINING_MS_HEADER, HeaderValue::from_static("100"));
+        assert!(lease_from_headers(&dup_rem).is_err());
+
+        // Conflicting directives are refused.
+        let mut active_and_clear = h.clone();
+        active_and_clear.insert(LEASE_CLEAR_GEN_HEADER, HeaderValue::from_static("1"));
+        assert!(lease_from_headers(&active_and_clear).is_err());
+
+        let mut active_and_blocked = h.clone();
+        active_and_blocked.insert(
+            LEASE_BLOCKED_HEADER,
+            HeaderValue::from_static("lease_required"),
+        );
+        assert!(lease_from_headers(&active_and_blocked).is_err());
+
+        let mut clear_and_blocked = hyper::HeaderMap::new();
+        clear_and_blocked.insert(LEASE_CLEAR_GEN_HEADER, HeaderValue::from_static("1"));
+        clear_and_blocked.insert(
+            LEASE_BLOCKED_HEADER,
+            HeaderValue::from_static("lease_required"),
+        );
+        assert!(lease_from_headers(&clear_and_blocked).is_err());
+
+        // Valid clear generation header.
+        let mut clear_h = hyper::HeaderMap::new();
+        clear_h.insert(LEASE_CLEAR_GEN_HEADER, HeaderValue::from_static("0"));
+        assert_eq!(
+            lease_from_headers(&clear_h).expect("clear gen 0"),
+            Some(LeaseDirective::Clear {
+                high_water_token: 0
+            })
+        );
+        clear_h.insert(LEASE_CLEAR_GEN_HEADER, HeaderValue::from_static("7"));
+        assert_eq!(
+            lease_from_headers(&clear_h).expect("clear gen 7"),
+            Some(LeaseDirective::Clear {
+                high_water_token: 7
+            })
+        );
+
+        // Valid blocked header.
+        let mut blocked_h = hyper::HeaderMap::new();
+        blocked_h.insert(
+            LEASE_BLOCKED_HEADER,
+            HeaderValue::from_static("lease_held:deadbeef"),
+        );
+        assert_eq!(
+            lease_from_headers(&blocked_h).expect("blocked"),
+            Some(LeaseDirective::Blocked {
+                reason: "lease_held:deadbeef".to_string()
+            })
+        );
 
         // Zero or non-numeric fencing token is refused.
         for bad in ["", "0", "-1", "abc"] {
@@ -559,6 +661,18 @@ mod tests {
             let mut h = hyper::HeaderMap::new();
             h.insert(LEASE_ID_HEADER, HeaderValue::from_str(bad).unwrap());
             h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_static("1"));
+            assert!(lease_from_headers(&h).is_err(), "{bad:?}");
+        }
+
+        // Malformed blocked reason or clear gen is refused.
+        for bad in ["", "lease held", "lease;held"] {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(LEASE_BLOCKED_HEADER, HeaderValue::from_str(bad).unwrap());
+            assert!(lease_from_headers(&h).is_err(), "{bad:?}");
+        }
+        for bad in ["", "-1", "abc"] {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(LEASE_CLEAR_GEN_HEADER, HeaderValue::from_str(bad).unwrap());
             assert!(lease_from_headers(&h).is_err(), "{bad:?}");
         }
     }

@@ -303,6 +303,31 @@ fn lease_role_rank_ordering() {
 }
 
 #[test]
+fn initial_fencing_token_floor_prevents_restart_regression() {
+    let mut lease = ControlLease::with_initial_fencing_token(WINDOW, 7);
+    assert_eq!(lease.fencing_token(), 7);
+    assert_eq!(
+        lease.acquire("op-1", LeaseRole::Operator, 0),
+        AcquireOutcome::Granted {
+            lease_id: "lease-8".to_string(),
+            fencing_token: 8,
+        }
+    );
+    lease.set_fencing_token_floor(3);
+    assert_eq!(lease.fencing_token(), 8);
+    lease.set_fencing_token_floor(15);
+    assert_eq!(lease.fencing_token(), 15);
+    lease.release("op-1").unwrap();
+    assert_eq!(
+        lease.acquire("op-2", LeaseRole::Operator, 10),
+        AcquireOutcome::Granted {
+            lease_id: "lease-16".to_string(),
+            fencing_token: 16,
+        }
+    );
+}
+
+#[test]
 fn lease_is_reacquirable_after_a_deadman_drop_with_bumped_fencing_token() {
     let mut lease = ControlLease::new(WINDOW);
     assert_eq!(

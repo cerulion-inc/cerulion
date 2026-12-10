@@ -35,15 +35,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockResult};
 
-use cerud::lease::{ControlLease, EstopState, SafeFrame};
+use cerud::error::CerudError;
+use cerud::lease::{AcquireOutcome, ControlLease, EstopState, LeaseHolder, LeaseRole, SafeFrame};
 use serde::{Deserialize, Serialize};
 
-use crate::clock::RemotedClock;
+use crate::clock::{MonotonicClock, RemotedClock};
+use crate::config::LEASE_FENCING_FILENAME;
 use crate::error::RemotedError;
 use crate::private_file;
 
 /// Schema version written into and accepted from `estop.latch`.
 pub const ESTOP_LATCH_SCHEMA_VERSION: u32 = 1;
+
+/// Schema version written into and accepted from `lease.fencing`.
+pub const LEASE_FENCING_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum serialized size of `lease.fencing` accepted on load.
+const MAX_LEASE_FENCING_BYTES: usize = 1024;
 
 /// Maximum serialized size of `estop.latch` accepted on load.
 const MAX_ESTOP_LATCH_BYTES: usize = 4096;
@@ -350,10 +358,177 @@ impl PersistCoalescer {
     }
 }
 
+/// Structured, versioned metadata persisted in `<data_dir>/lease.fencing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencingCounterRecord {
+    /// Format version; must equal [`LEASE_FENCING_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Highest monotonic fencing token reserved or granted so far.
+    pub fencing_token: u64,
+}
+
+impl FencingCounterRecord {
+    /// Parse and strictly validate serialized `lease.fencing` bytes.
+    pub fn parse_strict(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("fencing file is empty".to_string());
+        }
+        if bytes.len() > MAX_LEASE_FENCING_BYTES {
+            return Err(format!(
+                "fencing file exceeds {MAX_LEASE_FENCING_BYTES} byte limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let record: Self = serde_json::from_slice(bytes)
+            .map_err(|err| format!("fencing file is not valid JSON record: {err}"))?;
+        if record.schema_version != LEASE_FENCING_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported fencing schema_version {} (expected {LEASE_FENCING_SCHEMA_VERSION})",
+                record.schema_version
+            ));
+        }
+        Ok(record)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FencingLoadState {
+    Absent,
+    Loaded(u64),
+    Corrupt { detail: String },
+}
+
+fn load_fencing_file(path: &Path) -> FencingLoadState {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return FencingLoadState::Absent,
+        Err(err) => {
+            return FencingLoadState::Corrupt {
+                detail: format!("could not inspect fencing path metadata: {err}"),
+            };
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return FencingLoadState::Corrupt {
+            detail: "fencing path is a symbolic link".to_string(),
+        };
+    }
+    if !meta.is_file() {
+        return FencingLoadState::Corrupt {
+            detail: "fencing path is not a regular file".to_string(),
+        };
+    }
+    if meta.len() > MAX_LEASE_FENCING_BYTES as u64 {
+        return FencingLoadState::Corrupt {
+            detail: format!(
+                "fencing file exceeds {MAX_LEASE_FENCING_BYTES} byte limit ({} bytes)",
+                meta.len()
+            ),
+        };
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return FencingLoadState::Corrupt {
+                detail: format!("could not open fencing file: {err}"),
+            };
+        }
+    };
+    let opened = match file.metadata() {
+        Ok(opened) => opened,
+        Err(err) => {
+            return FencingLoadState::Corrupt {
+                detail: format!("could not stat open fencing descriptor: {err}"),
+            };
+        }
+    };
+    if !opened.is_file() {
+        return FencingLoadState::Corrupt {
+            detail: "opened fencing descriptor is not a regular file".to_string(),
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return FencingLoadState::Corrupt {
+                detail: "fencing file changed while opening".to_string(),
+            };
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(err) = file
+        .take((MAX_LEASE_FENCING_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        return FencingLoadState::Corrupt {
+            detail: format!("could not read fencing file: {err}"),
+        };
+    }
+    match FencingCounterRecord::parse_strict(&bytes) {
+        Ok(record) => FencingLoadState::Loaded(record.fencing_token),
+        Err(detail) => FencingLoadState::Corrupt { detail },
+    }
+}
+
+fn serialize_fencing_record(fencing_token: u64) -> io::Result<Vec<u8>> {
+    let record = FencingCounterRecord {
+        schema_version: LEASE_FENCING_SCHEMA_VERSION,
+        fencing_token,
+    };
+    let mut bytes = serde_json::to_vec(&record)
+        .map_err(|err| io::Error::other(format!("serialize lease fencing record: {err}")))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Control-lease state evaluated at send time for a forwarded `RcpClass::Act`
+/// HTTP request to `cerulion-rcpd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcpLeaseHeaders {
+    /// Caller holds the active control lease at send time.
+    Active {
+        lease_id: String,
+        fencing_token: u64,
+        remaining_ms: u64,
+    },
+    /// No control lease is active and strict `require_lease` mode is off;
+    /// `high_water_token` is the daemon's monotonic fencing counter authorizing
+    /// lease-free admission at this generation.
+    Clear { high_water_token: u64 },
+    /// Caller is blocked from running mutating tools (another desk holds the
+    /// lease, strict `require_lease` mode requires a lease, or the lease lock
+    /// is poisoned). `ToolHost` still permits read-only manifest tools and
+    /// refuses mutating tools with `reason`.
+    Blocked { reason: String },
+}
+
+fn sanitize_blocked_holder(holder: &str) -> String {
+    let cleaned: String = holder
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '@' | '-'))
+        .take(160)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// The robot's control lease and the count of e-stop engages waiting for its
-/// lock or holding it, optionally backed by `<data_dir>/estop.latch`. Clones
-/// share all state, so the e-stop verbs, act verbs, `restart` gate, and rcp
-/// plane are built from clones of one `EstopLease`.
+/// lock or holding it, optionally backed by `<data_dir>/estop.latch` and
+/// `<data_dir>/lease.fencing`. Clones share all state, so the e-stop verbs,
+/// control-lease verbs, act verbs, `restart` gate, and rcp plane are built
+/// from clones of one `EstopLease`.
 #[derive(Clone)]
 pub struct EstopLease {
     lease: Arc<Mutex<ControlLease>>,
@@ -362,9 +537,13 @@ pub struct EstopLease {
     engage_seq: Arc<AtomicU64>,
     cleared_through_seq: Arc<AtomicU64>,
     latch_io: Arc<Mutex<()>>,
+    fencing_io: Arc<Mutex<()>>,
     persister: Arc<PersistCoalescer>,
     latch_file: Option<PathBuf>,
+    fencing_file: Option<PathBuf>,
+    fencing_corrupt: Arc<AtomicBool>,
     clock: RemotedClock,
+    mono_clock: MonotonicClock,
     require_lease: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-seam"))]
     on_persist_for_test: Option<PersistHook>,
@@ -380,6 +559,7 @@ impl std::fmt::Debug for EstopLease {
                 &self.cleared_through_seq.load(Ordering::Relaxed),
             )
             .field("latch_file", &self.latch_file)
+            .field("fencing_file", &self.fencing_file)
             .finish()
     }
 }
@@ -396,21 +576,33 @@ impl EstopLease {
             engage_seq: Arc::new(AtomicU64::new(0)),
             cleared_through_seq: Arc::new(AtomicU64::new(0)),
             latch_io: Arc::new(Mutex::new(())),
+            fencing_io: Arc::new(Mutex::new(())),
             persister: Arc::new(PersistCoalescer::new()),
             latch_file: None,
+            fencing_file: None,
+            fencing_corrupt: Arc::new(AtomicBool::new(false)),
             clock: RemotedClock::wall(),
+            mono_clock: MonotonicClock::system(),
             require_lease: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-seam"))]
             on_persist_for_test: None,
         }
     }
 
-    /// Open a persisted `EstopLease` backed by `latch_file`.
+    /// Open a persisted `EstopLease` backed by `latch_file` and its sibling
+    /// `<data_dir>/lease.fencing` monotonic counter file.
     ///
     /// On startup, if `latch_file` (or its incomplete `.clearing` marker)
     /// exists, the lease initializes with e-stop ENGAGED and `engage_seq = 1`.
     /// Any corrupt, truncated, unreadable, oversized, symlinked, or non-regular
     /// entry fails closed (engages the latch) and logs a warning.
+    ///
+    /// If `<data_dir>/lease.fencing` exists and is valid, the control lease's
+    /// monotonic fencing-token floor is initialized to the persisted value so a
+    /// restarted `cerulion-remoted` never regresses below tokens already
+    /// accepted by `cerulion-rcpd`. If `lease.fencing` exists and is corrupt,
+    /// unreadable, symlinked, or non-regular, new control-lease grants fail
+    /// closed until the operator repairs or removes the corrupt file.
     pub fn open(lease: Arc<Mutex<ControlLease>>, latch_file: PathBuf, clock: RemotedClock) -> Self {
         let mut initial_seq = 0u64;
         match load_latch_file(&latch_file) {
@@ -438,6 +630,23 @@ impl EstopLease {
                 initial_seq = 1;
             }
         }
+        let fencing_file = latch_file.with_file_name(LEASE_FENCING_FILENAME);
+        let mut fencing_corrupt = false;
+        match load_fencing_file(&fencing_file) {
+            FencingLoadState::Absent => {}
+            FencingLoadState::Loaded(token) => {
+                let mut guard = lease.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.set_fencing_token_floor(token);
+            }
+            FencingLoadState::Corrupt { detail } => {
+                tracing::error!(
+                    path = %fencing_file.display(),
+                    error = %detail,
+                    "cerulion_remoted: corrupt or unreadable lease.fencing on startup; failing closed on new control-lease grants"
+                );
+                fencing_corrupt = true;
+            }
+        }
         EstopLease {
             lease,
             engaging: Arc::new(AtomicUsize::new(0)),
@@ -445,30 +654,55 @@ impl EstopLease {
             engage_seq: Arc::new(AtomicU64::new(initial_seq)),
             cleared_through_seq: Arc::new(AtomicU64::new(0)),
             latch_io: Arc::new(Mutex::new(())),
+            fencing_io: Arc::new(Mutex::new(())),
             persister: Arc::new(PersistCoalescer::new()),
             latch_file: Some(latch_file),
+            fencing_file: Some(fencing_file),
+            fencing_corrupt: Arc::new(AtomicBool::new(fencing_corrupt)),
             clock,
+            mono_clock: MonotonicClock::system(),
             require_lease: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-seam"))]
             on_persist_for_test: None,
         }
     }
 
-    /// Replace the trusted clock used by control-lease TTL checks and latch
-    /// timestamps.
+    /// Replace the trusted wall clock used for latch and diagnostic timestamps.
     pub fn with_clock(mut self, clock: RemotedClock) -> Self {
         self.clock = clock;
         self
     }
 
-    /// The trusted clock attached to this lease handle.
+    /// Replace the trusted monotonic clock used for control-lease age,
+    /// renewal, and deadman expiry.
+    pub fn with_monotonic_clock(mut self, mono_clock: MonotonicClock) -> Self {
+        self.mono_clock = mono_clock;
+        self
+    }
+
+    /// The trusted wall clock attached to this lease handle.
     pub fn clock(&self) -> &RemotedClock {
         &self.clock
     }
 
-    /// Current trusted timestamp in nanoseconds since the Unix epoch.
+    /// The trusted monotonic clock attached to this lease handle.
+    pub fn monotonic_clock(&self) -> &MonotonicClock {
+        &self.mono_clock
+    }
+
+    /// Current trusted wall-clock timestamp in nanoseconds since the Unix epoch.
     pub fn now_ns(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    /// Current trusted monotonic timestamp in nanoseconds.
+    pub fn mono_now_ns(&self) -> u64 {
+        self.mono_clock.now_ns()
+    }
+
+    /// The persisted fencing counter file path, if configured.
+    pub fn fencing_file(&self) -> Option<&Path> {
+        self.fencing_file.as_deref()
     }
 
     /// Enable or disable strict lease-required mode. When enabled, mutating
@@ -484,9 +718,130 @@ impl EstopLease {
         self.require_lease.load(Ordering::SeqCst)
     }
 
+    /// Acquire, renew in place, or preempt the control lease using monotonic
+    /// time. Whenever a new grant or preemption would mint a strictly higher
+    /// `fencing_token`, the new counter is durably persisted (`0600` + fsync)
+    /// to `<data_dir>/lease.fencing` BEFORE the grant is committed or returned
+    /// (without holding the fast e-stop `lease` mutex across disk I/O).
+    pub fn acquire_control_lease(
+        &self,
+        session: &str,
+        role: LeaseRole,
+        ttl_ns: u64,
+        allow_preempt: bool,
+    ) -> Result<(AcquireOutcome, Option<LeaseHolder>, u64), CerudError> {
+        let _io = self.fencing_io.lock().map_err(|_| {
+            CerudError::Lease("lease_error: fencing persistence lock is poisoned".to_string())
+        })?;
+        if self.fencing_corrupt.load(Ordering::SeqCst) {
+            return Err(CerudError::Lease(
+                "lease_error: persisted lease.fencing is corrupt or unreadable; refusing new \
+                 control-lease grants"
+                    .to_string(),
+            ));
+        }
+
+        loop {
+            let next_token = {
+                let mut guard = self.lease.lock().map_err(|_| {
+                    CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
+                })?;
+                let mono_now = self.mono_now_ns();
+                let _ = guard.poll_deadman(mono_now);
+                let will_mint = match guard.active_holder(mono_now) {
+                    None => true,
+                    Some(h) if h.session == session => false,
+                    Some(h) => allow_preempt && role.rank() > h.role.rank(),
+                };
+                if !will_mint {
+                    let outcome = guard.acquire_with_ttl(
+                        session,
+                        role,
+                        mono_now,
+                        Some(ttl_ns),
+                        allow_preempt,
+                    );
+                    let holder = guard.holder().cloned();
+                    return Ok((outcome, holder, mono_now));
+                }
+                guard.fencing_token().saturating_add(1)
+            };
+
+            if let Some(path) = &self.fencing_file {
+                let bytes = serialize_fencing_record(next_token).map_err(|err| {
+                    CerudError::Lease(format!(
+                        "lease_error: failed to encode lease.fencing: {err}"
+                    ))
+                })?;
+                if let Err(err) = private_file::write_private_atomic(path, &bytes) {
+                    tracing::error!(
+                        path = %path.display(),
+                        fencing_token = next_token,
+                        error = %err,
+                        "cerulion_remoted: failed to persist lease.fencing; refusing control-lease grant"
+                    );
+                    return Err(CerudError::Lease(format!(
+                        "lease_error: failed to persist lease.fencing: {err}"
+                    )));
+                }
+            }
+
+            let mut guard = self.lease.lock().map_err(|_| {
+                CerudError::Lease("lease_error: control lease lock is poisoned".to_string())
+            })?;
+            let mono_now = self.mono_now_ns();
+            let _ = guard.poll_deadman(mono_now);
+            let will_mint = match guard.active_holder(mono_now) {
+                None => true,
+                Some(h) if h.session == session => false,
+                Some(h) => allow_preempt && role.rank() > h.role.rank(),
+            };
+            if will_mint && guard.fencing_token().saturating_add(1) > next_token {
+                // External mutation bumped the floor while we wrote; persist the newer value.
+                continue;
+            }
+            let outcome =
+                guard.acquire_with_ttl(session, role, mono_now, Some(ttl_ns), allow_preempt);
+            let holder = guard.holder().cloned();
+            return Ok((outcome, holder, mono_now));
+        }
+    }
+
+    /// Evaluate live control-lease headers at send time for a forwarded
+    /// `RcpClass::Act` request to `cerulion-rcpd`, using monotonic time and
+    /// lazily expiring any lapsed holder.
+    pub fn evaluate_rcp_lease_headers(&self, caller_session: &str) -> RcpLeaseHeaders {
+        let Ok(mut guard) = self.lease.lock() else {
+            return RcpLeaseHeaders::Blocked {
+                reason: "lease_error:poisoned".to_string(),
+            };
+        };
+        let mono_now = self.mono_now_ns();
+        let _ = guard.poll_deadman(mono_now);
+        match guard.active_holder(mono_now) {
+            Some(holder) if holder.session == caller_session => {
+                let remaining_ns = holder.expires_at_ns().saturating_sub(mono_now);
+                RcpLeaseHeaders::Active {
+                    lease_id: holder.lease_id.clone(),
+                    fencing_token: holder.fencing_token,
+                    remaining_ms: remaining_ns / 1_000_000,
+                }
+            }
+            Some(holder) => RcpLeaseHeaders::Blocked {
+                reason: format!("lease_held:{}", sanitize_blocked_holder(&holder.session)),
+            },
+            None if self.require_lease() => RcpLeaseHeaders::Blocked {
+                reason: "lease_required".to_string(),
+            },
+            None => RcpLeaseHeaders::Clear {
+                high_water_token: guard.fencing_token(),
+            },
+        }
+    }
+
     /// Check whether `caller_session` may perform a mutating operation at
-    /// `now_ns` under the shared control lease (callers MUST check e-stop
-    /// first!).
+    /// monotonic timestamp `mono_now_ns` under the shared control lease
+    /// (callers MUST check e-stop first!).
     ///
     /// Returns `Ok(Some((lease_id, fencing_token)))` when the caller holds the
     /// active lease, `Ok(None)` when no lease is active and strict
@@ -498,13 +853,14 @@ impl EstopLease {
         caller_session: Option<&str>,
         provided_token: Option<u64>,
         provided_lease_id: Option<&str>,
-        now_ns: u64,
+        mono_now_ns: u64,
     ) -> Result<Option<(String, u64)>, String> {
-        let guard = self
+        let mut guard = self
             .lease
             .lock()
             .map_err(|_| "lease_error: control lease lock is poisoned".to_string())?;
-        let active = guard.active_holder(now_ns);
+        let _ = guard.poll_deadman(mono_now_ns);
+        let active = guard.active_holder(mono_now_ns);
         let explicit = provided_token.is_some() || provided_lease_id.is_some();
         match active {
             Some(holder) => {
@@ -1594,5 +1950,173 @@ mod tests {
         .expect("wait_for_persist finishes")
         .expect("coalesced persist succeeds");
         assert!(path.exists());
+    }
+
+    #[test]
+    fn persisted_fencing_counter_survives_restart_and_fails_closed_when_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch_path = dir.path().join("estop.latch");
+        let fencing_path = dir.path().join(LEASE_FENCING_FILENAME);
+
+        let mono1 = MonotonicClock::fixed(1_000_000_000);
+        let first =
+            persisted_lease(latch_path.clone(), 10_000_000_000).with_monotonic_clock(mono1.clone());
+        assert_eq!(first.fencing_file(), Some(fencing_path.as_path()));
+        assert!(!fencing_path.exists());
+
+        // Grant token 1, renew (no token bump), preempt to token 2.
+        let (out1, _, _) = first
+            .acquire_control_lease("op-a", LeaseRole::Operator, 5_000_000_000, false)
+            .unwrap();
+        assert_eq!(
+            out1,
+            AcquireOutcome::Granted {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            }
+        );
+        assert!(fencing_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&fencing_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "lease.fencing must be mode 0600");
+        }
+
+        let (renewed, _, _) = first
+            .acquire_control_lease("op-a", LeaseRole::Operator, 5_000_000_000, false)
+            .unwrap();
+        assert_eq!(
+            renewed,
+            AcquireOutcome::Renewed {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            }
+        );
+
+        let (stolen, _, _) = first
+            .acquire_control_lease("owner", LeaseRole::Supervisor, 5_000_000_000, true)
+            .unwrap();
+        assert_eq!(
+            stolen,
+            AcquireOutcome::Stolen {
+                from: "op-a".to_string(),
+                lease_id: "lease-2".to_string(),
+                fencing_token: 2,
+            }
+        );
+
+        // Simulated restart of remoted loads token 2 and mints token 3 on first acquire.
+        let restarted = persisted_lease(latch_path.clone(), 20_000_000_000)
+            .with_monotonic_clock(MonotonicClock::fixed(500_000_000));
+        assert_eq!(restarted.lock().unwrap().fencing_token(), 2);
+        let (out3, _, _) = restarted
+            .acquire_control_lease("op-b", LeaseRole::Operator, 5_000_000_000, false)
+            .unwrap();
+        assert_eq!(
+            out3,
+            AcquireOutcome::Granted {
+                lease_id: "lease-3".to_string(),
+                fencing_token: 3,
+            }
+        );
+
+        // Corrupt lease.fencing fails closed on startup (refuses new grants).
+        for bad in [
+            b"".as_slice(),
+            b"{not json",
+            br#"{"schema_version":2,"fencing_token":5}"#,
+            br#"{"schema_version":1,"fencing_token":5,"extra":1}"#,
+        ] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_latch = bad_dir.path().join("estop.latch");
+            let bad_fencing = bad_dir.path().join(LEASE_FENCING_FILENAME);
+            std::fs::write(&bad_fencing, bad).unwrap();
+            let loaded = persisted_lease(bad_latch, 0);
+            let err = loaded
+                .acquire_control_lease("op-a", LeaseRole::Operator, 5_000_000_000, false)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("lease.fencing"),
+                "corrupt fencing file must fail closed: {err}"
+            );
+        }
+
+        // Write failure (directory at lease.fencing) refuses grant without mutating memory.
+        let dir_err = tempfile::tempdir().unwrap();
+        let err_latch = dir_err.path().join("estop.latch");
+        let err_fencing = dir_err.path().join(LEASE_FENCING_FILENAME);
+        let clean = persisted_lease(err_latch, 0);
+        std::fs::create_dir(&err_fencing).unwrap();
+        let err = clean
+            .acquire_control_lease("op-a", LeaseRole::Operator, 5_000_000_000, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("lease.fencing"), "{err}");
+        assert!(clean.lock().unwrap().holder().is_none());
+        assert_eq!(clean.lock().unwrap().fencing_token(), 0);
+    }
+
+    #[test]
+    fn wall_clock_steps_do_not_distort_monotonic_lease_expiry() {
+        let base_wall = 10_000_000_000_000u64;
+        let wall = RemotedClock::fixed(base_wall);
+        let mono = MonotonicClock::fixed(10_000_000_000);
+        let l = EstopLease::new(Arc::new(Mutex::new(ControlLease::new(5_000_000_000))))
+            .with_clock(wall.clone())
+            .with_monotonic_clock(mono.clone());
+
+        let (out, _, _) = l
+            .acquire_control_lease("op-a", LeaseRole::Operator, 5_000_000_000, false)
+            .unwrap();
+        assert_eq!(
+            out,
+            AcquireOutcome::Granted {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            }
+        );
+
+        // Step wall clock forward +1 hour and backward -1 hour without moving monotonic clock.
+        wall.set(base_wall + 3_600_000_000_000);
+        assert!(
+            matches!(
+                l.evaluate_rcp_lease_headers("op-a"),
+                RcpLeaseHeaders::Active {
+                    fencing_token: 1,
+                    remaining_ms: 5_000,
+                    ..
+                }
+            ),
+            "forward wall-clock step must not expire lease"
+        );
+        wall.set(base_wall - 3_600_000_000_000);
+        assert!(
+            matches!(
+                l.evaluate_rcp_lease_headers("op-a"),
+                RcpLeaseHeaders::Active {
+                    fencing_token: 1,
+                    remaining_ms: 5_000,
+                    ..
+                }
+            ),
+            "backward wall-clock step must not distort remaining TTL"
+        );
+
+        // Advance monotonic clock past 5s TTL -> expires and lazily evicts holder.
+        mono.advance(5_000_000_001);
+        assert_eq!(
+            l.evaluate_rcp_lease_headers("op-a"),
+            RcpLeaseHeaders::Clear {
+                high_water_token: 1
+            }
+        );
+        assert!(
+            l.lock().unwrap().holder().is_none(),
+            "expired holder must be lazily evicted"
+        );
     }
 }

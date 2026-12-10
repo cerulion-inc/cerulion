@@ -516,21 +516,26 @@ over the remote plane and, under `CERULION_LAN_ACCESS=open`, LAN peers. Stop
 those producers where they run.
 
 The ops latch is read when a desk's message arrives and again on the open
-connection to rcpd just before the plane sends it. Immediately after the e-stop
-check, `cerulion-remoted` checks the robot's active control lease for every Act
-tool call: when another desk holds an active lease, the call is refused with
-error `-32001` (`refused: lease_held: ...`), while Observe calls (`tools/list`,
-resources) and `estop` still succeed. When the calling desk holds the active
-lease, `cerulion-remoted` attaches `x-cerulion-lease-id` and
-`x-cerulion-fencing-token` headers on the forwarded HTTP request; `cerulion-rcpd`
-tracks the highest accepted fencing token, refuses any mutating call carrying a
-lower token (or missing lease headers once fencing is active) with
-`stale_fencing_token` before writing an `intent` receipt, and records the
-fencing token in its hash-chained audit log. A tool call already sent
-to rcpd is stopped by rcpd's own latch, which closes on an `estop` (see
-[E-stop](#e-stop)): rcpd refuses each mutating call it holds when the `estop`
-reaches it and has not yet published, and the call it is running has already
-reached the graph, which receives the e-stop frame next.
+connection to rcpd just before the plane sends it. Immediately before sending
+each Act `tools/call` to rcpd, `cerulion-remoted` evaluates the robot's active
+control lease against its monotonic clock and attaches send-time lease headers:
+when the calling desk holds the active lease, it attaches
+`x-cerulion-lease-id`, `x-cerulion-fencing-token`, and
+`x-cerulion-lease-remaining-ms`; when no lease is held in default mode, it
+attaches `x-cerulion-lease-clear-gen`; when another desk holds an active lease
+(or strict `require_lease` mode has no active holder), it attaches
+`x-cerulion-lease-blocked`. `cerulion-rcpd` enforces these headers using the
+manifest's authoritative safety class: read-only manifest tools (`SafetyClass::Read`)
+and Observe calls (`tools/list`, resources) remain permitted, while mutating
+tools check e-stop first and then refuse blocked callers (`lease_held` or
+`lease_required`), stale fencing tokens or stale clear generations
+(`stale_fencing_token`), and calls queued behind `call_lock` past
+`x-cerulion-lease-remaining-ms` (`lease_expired`) before writing an `intent`
+receipt, recording active fencing tokens in the hash-chained audit log. A tool
+call already sent to rcpd is stopped by rcpd's own latch, which closes on an
+`estop` (see [E-stop](#e-stop)): rcpd refuses each mutating call it holds when
+the `estop` reaches it and has not yet published, and the call it is running
+has already reached the graph, which receives the e-stop frame next.
 
 The `estop` that an ops `engage-estop` sends goes over the same loopback link
 and token file, on an MCP session of its own, with the `reason` `the robot's

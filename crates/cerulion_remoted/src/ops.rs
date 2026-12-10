@@ -680,7 +680,7 @@ fn verb_registry(
                     clock.clone(),
                 )))
                 .register(Box::new(LeaseStatusVerb::new(lease.clone(), clock.clone())));
-            crate::act_verbs::register_with_clock(&mut verbs, lease, clock);
+            crate::act_verbs::register(&mut verbs, lease);
         }
         OpsHost::Embedded => {
             verbs
