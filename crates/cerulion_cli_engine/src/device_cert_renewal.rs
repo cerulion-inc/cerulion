@@ -158,6 +158,9 @@ pub fn is_due_now() -> bool {
 /// Renew the cached device certificate when it is due, over `session_token`.
 /// Logs the result; never fails, never blocks on a peer.
 pub fn renew_if_due(session_token: &str) {
+    if auth::env_token().is_some() {
+        return;
+    }
     match renew_device_cert_if_due(session_token, &auth::now_unix_ns) {
         Ok(RenewalOutcome::Renewed {
             old_not_after_ns,
@@ -189,7 +192,8 @@ pub fn renew_if_due(session_token: &str) {
 /// mismatch the next account command publishes again.
 pub fn renew_once_within(budget: Duration) {
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
-    if crate::graph_cmd::remote_network_suppressed() || !is_due_now() {
+    if auth::env_token().is_some() || crate::graph_cmd::remote_network_suppressed() || !is_due_now()
+    {
         return;
     }
     let Some(session) = auth::load()

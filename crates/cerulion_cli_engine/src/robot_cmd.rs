@@ -146,8 +146,16 @@ pub fn register_robot(session_token: &str, hostname: &str) -> CliResult<RobotOwn
         } else {
             err.error_description
         };
-        // A 401 means the session is stale — name the fix (re-login).
+        // A 401 means the session or env token was refused.
         if status.as_u16() == 401 {
+            if crate::auth::env_token().as_deref() == Some(session_token) {
+                return Err(CliError::Login(format!(
+                    "the account service refused {} ({status}): {detail}. The token is invalid, \
+                     expired, or revoked; provide a valid {} value",
+                    crate::auth::TOKEN_ENV,
+                    crate::auth::TOKEN_ENV,
+                )));
+            }
             return Err(CliError::Login(format!(
                 "the account service refused the session ({status}): {detail} — run `cerulion login`"
             )));

@@ -140,7 +140,7 @@ pub fn list_my_devices(session_token: &str) -> CliResult<Vec<DeviceEntry>> {
     if resp.status().as_u16() == 404 {
         return Err(no_device_surface(&base));
     }
-    let parsed: ListDevicesResponse = handle_json(resp, "list devices")?;
+    let parsed: ListDevicesResponse = handle_json(resp, "list devices", session_token)?;
     Ok(parsed.devices)
 }
 
@@ -205,7 +205,7 @@ pub fn revoke_my_device(session_token: &str, device_id: &str) -> CliResult<Revok
             )));
         }
     }
-    handle_json(resp, "revoke device")
+    handle_json(resp, "revoke device", session_token)
 }
 
 // -- robot ACL revocation (engine seam — NOT a CLI verb; by design) -----
@@ -234,7 +234,7 @@ pub fn revoke_robot_access(
         .json(&body)
         .send()
         .map_err(|e| CliError::Login(format!("revoking robot access ({base}) failed: {e}")))?;
-    handle_json(resp, "revoke robot access")
+    handle_json(resp, "revoke robot access", session_token)
 }
 
 /// Fetch a robot's current revocation state + the signed epoch to sync
@@ -247,7 +247,7 @@ pub fn fetch_robot_access(session_token: &str, robot_id: &str) -> CliResult<Robo
         .bearer_auth(session_token)
         .send()
         .map_err(|e| CliError::Login(format!("fetching robot access ({base}) failed: {e}")))?;
-    handle_json(resp, "fetch robot access")
+    handle_json(resp, "fetch robot access", session_token)
 }
 
 // -- The desk's revocation-epoch CACHE writer ------------------------
@@ -477,6 +477,9 @@ pub fn sync_robot_epoch_to_cache_at(
 /// ([`crate::device_cert_renewal::renew_if_due`]); a renewal failure is logged,
 /// holds the next attempt back for an hour, and never fails this call.
 pub fn require_session() -> CliResult<String> {
+    if let Some(token) = crate::auth::env_token() {
+        return Ok(token);
+    }
     let session = require_session_unrenewed(None)?;
     #[cfg(unix)]
     crate::device_cert_renewal::renew_if_due(&session);
@@ -489,6 +492,9 @@ pub fn require_session() -> CliResult<String> {
 pub(crate) fn require_session_unrenewed(
     stopping: Option<&std::sync::atomic::AtomicBool>,
 ) -> CliResult<String> {
+    if let Some(token) = crate::auth::env_token() {
+        return Ok(token);
+    }
     // Best-effort refresh if the session is stale (never fatal on its own),
     // except that a refresh a stop kept from sending is returned as such.
     match stopping {
@@ -528,6 +534,7 @@ fn now_ns() -> u64 {
 fn handle_json<T: serde::de::DeserializeOwned>(
     resp: reqwest::blocking::Response,
     what: &str,
+    session_token: &str,
 ) -> CliResult<T> {
     if resp.status().is_success() {
         return resp
@@ -542,6 +549,14 @@ fn handle_json<T: serde::de::DeserializeOwned>(
         err.error_description
     };
     if status.as_u16() == 401 {
+        if crate::auth::env_token().as_deref() == Some(session_token) {
+            return Err(CliError::Login(format!(
+                "the account service refused {} ({status}) on {what}: {detail}. The token is \
+                 invalid, expired, or revoked; provide a valid {} value",
+                crate::auth::TOKEN_ENV,
+                crate::auth::TOKEN_ENV,
+            )));
+        }
         return Err(CliError::Login(format!(
             "the account service refused the session ({status}) on {what}: {detail} — run \
              `cerulion login`"
@@ -934,5 +949,75 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("dev-9"));
         assert!(s.contains("REVOKED"));
+    }
+
+    #[test]
+    fn require_session_uses_cerulion_token_without_touching_disk() {
+        let _lock = env_lock();
+        let _snap = EnvSnapshot::take(&[
+            "CERULION_HOME",
+            crate::auth::TOKEN_ENV,
+            login_cmd::ACCOUNT_SERVICE_ENV,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("CERULION_HOME", dir.path());
+        std::env::set_var(login_cmd::ACCOUNT_SERVICE_ENV, "http://127.0.0.1:1");
+        std::env::set_var(crate::auth::TOKEN_ENV, "  cer_sa_ci_secret  ");
+
+        assert_eq!(require_session().unwrap(), "cer_sa_ci_secret");
+        assert_eq!(require_session_unrenewed(None).unwrap(), "cer_sa_ci_secret");
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "require_session with CERULION_TOKEN must write nothing under CERULION_HOME"
+        );
+    }
+
+    #[test]
+    fn list_my_devices_401_with_cerulion_token_reports_token_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _lock = env_lock();
+        let _snap = EnvSnapshot::take(&[
+            "CERULION_HOME",
+            crate::auth::TOKEN_ENV,
+            login_cmd::ACCOUNT_SERVICE_ENV,
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body =
+                r#"{"error":"unauthorized","error_description":"service account token revoked"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("CERULION_HOME", dir.path());
+        std::env::set_var(login_cmd::ACCOUNT_SERVICE_ENV, format!("http://{addr}"));
+        std::env::set_var(crate::auth::TOKEN_ENV, "cer_sa_revoked");
+
+        let err = list_my_devices("cer_sa_revoked").unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(
+            err.contains("CERULION_TOKEN"),
+            "must name CERULION_TOKEN: {err}"
+        );
+        assert!(
+            err.contains("invalid, expired, or revoked"),
+            "must describe token state: {err}"
+        );
+        assert!(
+            !err.contains("cerulion login"),
+            "must not tell CI to run interactive login: {err}"
+        );
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 }

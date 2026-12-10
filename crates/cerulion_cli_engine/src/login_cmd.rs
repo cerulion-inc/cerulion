@@ -269,7 +269,7 @@ fn gate_off_breadcrumb() {
 /// provisioning story on the automation side: point it at a directory holding
 /// the state of a machine that signed in, and the gate reads that state
 /// instead.
-pub const NON_INTERACTIVE_REFUSAL: &str = "This command requires the Cerulion account service (https://app.cerulion.com), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did.";
+pub const NON_INTERACTIVE_REFUSAL: &str = "This command requires the Cerulion account service (https://app.cerulion.com), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory).";
 
 /// The refusal an identity-needing command gets on a signed-out machine
 /// ([`LocalGate::RefuseSignedOut`]) when no terminal can run the login
@@ -282,7 +282,7 @@ pub const SIGNED_OUT_REFUSAL: &str = "This command requires the Cerulion account
 pub fn non_interactive_refusal(service: &str) -> String {
     let service = redact_service_url(service);
     format!(
-        "This command requires the Cerulion account service ({service}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+        "This command requires the Cerulion account service ({service}), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
     )
 }
 
@@ -359,6 +359,11 @@ fn gate_with(
     interactive: bool,
     telemetry_anon_id: impl FnOnce() -> Option<String>,
 ) -> CliResult<Option<LoginOutcome>> {
+    // Non-interactive bearer token in CERULION_TOKEN authenticates directly
+    // without touching ~/.cerulion or auth.json.
+    if auth::env_token().is_some() {
+        return Ok(None);
+    }
     // The same local authority as supervised serving and graph registration:
     // a validated claimed robot keeps working without an auth.json or enrollment.
     #[cfg(unix)]
@@ -1994,7 +1999,7 @@ mod tests {
         );
         assert_eq!(
             lines[1],
-            "Run `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+            "Run `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
         assert_eq!(
             NON_INTERACTIVE_REFUSAL,
@@ -2074,6 +2079,7 @@ mod tests {
         // connection or sit in the poll loop, and either way it would not return
         // the refusal below.
         let _g = env_lock();
+        let _tok = EnvGuard::unset(auth::TOKEN_ENV);
         let dir = tempfile::tempdir().unwrap();
         let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
         let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, "http://127.0.0.1:1");
@@ -2083,7 +2089,7 @@ mod tests {
             .expect_err("a never-signed-in machine with no terminal is refused");
         assert_eq!(
             err.to_string(),
-            "This command requires the Cerulion account service (http://127.0.0.1:1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+            "This command requires the Cerulion account service (http://127.0.0.1:1), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
         // Determinism: a second call returns byte-identical refusal text.
         let err2 = ensure_login_gate_with(&mut out, false)
@@ -2124,6 +2130,7 @@ mod tests {
     #[test]
     fn refusal_and_prompt_redact_credentials_and_query_from_account_url() {
         let _g = env_lock();
+        let _tok = EnvGuard::unset(auth::TOKEN_ENV);
         let dir = tempfile::tempdir().unwrap();
         let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
         let secret_url = "http://alice:s3cr3t@127.0.0.1:1/api?token=topsecret#frag";
@@ -2136,7 +2143,7 @@ mod tests {
             .to_string();
         assert_eq!(
             err,
-            "This command requires the Cerulion account service (http://127.0.0.1:1/api), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation point CERULION_HOME at a directory holding the state of a machine that did."
+            "This command requires the Cerulion account service (http://127.0.0.1:1/api), and this machine has never signed in.\nRun `cerulion login` once in a terminal, or for automation set CERULION_TOKEN (or point CERULION_HOME at a signed-in config directory)."
         );
         for secret in ["alice", "s3cr3t", "topsecret", "frag"] {
             assert!(!err.contains(secret), "refusal leaked {secret:?}: {err}");
@@ -2218,6 +2225,35 @@ mod tests {
                 "no prompt when already signed in (interactive={interactive})"
             );
         }
+    }
+
+    #[test]
+    fn cerulion_token_short_circuits_login_gate_with_zero_disk_writes() {
+        let _g = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("CERULION_HOME", dir.path().to_str().unwrap());
+        let _svc = EnvGuard::set(ACCOUNT_SERVICE_ENV, "http://127.0.0.1:1");
+        let _tok = EnvGuard::set(auth::TOKEN_ENV, "  cer_sa_ci_token  ");
+
+        for interactive in [false, true] {
+            let mut out = Vec::new();
+            let outcome = gate_with(&mut out, interactive, || None)
+                .expect("CERULION_TOKEN must pass the login gate without dialing");
+            assert!(outcome.is_none());
+            assert!(out.is_empty());
+        }
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "CERULION_TOKEN must write zero files under CERULION_HOME"
+        );
+
+        // Whitespace-only CERULION_TOKEN counts as unset and still refuses non-interactively.
+        drop(_tok);
+        let _blank = EnvGuard::set(auth::TOKEN_ENV, "   \t  ");
+        let mut out = Vec::new();
+        let err = ensure_login_gate_with(&mut out, false)
+            .expect_err("whitespace-only CERULION_TOKEN must still refuse");
+        assert!(err.to_string().contains("CERULION_TOKEN"), "{err}");
     }
 
     #[test]
