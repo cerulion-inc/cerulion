@@ -1296,7 +1296,7 @@ fn share_grant_acquire_renew_and_extend_access_on_robot_end_to_end() {
         .post(format!("{base}/v1/robots"))
         .bearer_auth(&owner_state.session_token)
         .json(&serde_json::json!({
-            "hostname": "share-bot",
+            "hostname": "share-bot", // leak-scan: allow host-field an invented robot name
             "robot_transport_key": URL_SAFE_NO_PAD.encode(robot_pk),
             "pop_challenge": ch,
             "pop_signature": URL_SAFE_NO_PAD.encode(pop_sig.0),

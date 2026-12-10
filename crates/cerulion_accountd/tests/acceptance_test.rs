@@ -2055,11 +2055,13 @@ async fn access_fetch_prunes_on_poll_emits_v2_until_pruned_and_serves_share_gran
     });
 
     let http = reqwest::Client::new();
-    let (owner_token, owner_acct_b64) = login(&addr, &http, &email, "owner-prune@test.local").await;
-    let (guest_token, guest_acct_b64) = login(&addr, &http, &email, "guest-prune@test.local").await;
+    let (owner_token, owner_acct_b64) =
+        login(&addr, &http, &email, "owner-prune@example.com").await;
+    let (guest_token, guest_acct_b64) =
+        login(&addr, &http, &email, "guest-prune@example.com").await;
     let (guest2_token, guest2_acct_b64) =
-        login(&addr, &http, &email, "guest2-prune@test.local").await;
-    let (outsider_token, _) = login(&addr, &http, &email, "outsider-prune@test.local").await;
+        login(&addr, &http, &email, "guest2-prune@example.com").await;
+    let (outsider_token, _) = login(&addr, &http, &email, "outsider-prune@example.com").await;
 
     let owner_acct: [u8; 32] = URL_SAFE_NO_PAD
         .decode(&owner_acct_b64)
@@ -2101,7 +2103,7 @@ async fn access_fetch_prunes_on_poll_emits_v2_until_pruned_and_serves_share_gran
         .post(format!("{addr}/v1/robots"))
         .bearer_auth(&owner_token)
         .json(&serde_json::json!({
-            "hostname": "prune-bot",
+            "hostname": "prune-bot", // leak-scan: allow host-field an invented robot name
             "robot_transport_key": URL_SAFE_NO_PAD.encode(robot_pk),
             "pop_challenge": ch,
             "pop_signature": URL_SAFE_NO_PAD.encode(pop_sig.0),
