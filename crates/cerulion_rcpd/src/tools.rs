@@ -339,6 +339,8 @@ struct FencingHighWater {
     cleared_through_token: u64,
 }
 
+type CallLockWaitHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The tools, the receipt log, the e-stop latch and the journal.
 pub struct ToolHost {
     tools: Vec<ToolSpec>,
@@ -363,6 +365,11 @@ pub struct ToolHost {
     /// Monotonic high-water marks for control-lease fencing tokens and
     /// lease-free clear generations accepted for mutating calls.
     fencing_state: Mutex<FencingHighWater>,
+    /// Optional deterministic monotonic nanosecond clock for queue-TTL tests.
+    /// Production leaves this `None` and reads `std::time::Instant::now()`.
+    lease_clock_ns: Option<Arc<AtomicU64>>,
+    /// Optional test hook fired immediately before awaiting `call_lock`.
+    on_call_lock_wait: Option<CallLockWaitHook>,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -508,10 +515,54 @@ impl ToolHost {
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             engages: AtomicU64::new(0),
             fencing_state: Mutex::new(FencingHighWater::default()),
+            lease_clock_ns: None,
+            on_call_lock_wait: None,
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
         })
+    }
+
+    /// Inject a deterministic monotonic nanosecond clock for queued-call
+    /// lease TTL tests. Production leaves this unset and uses `Instant`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_lease_clock_for_test(mut self, clock_ns: Arc<AtomicU64>) -> Self {
+        self.lease_clock_ns = Some(clock_ns);
+        self
+    }
+
+    /// Register a test callback fired immediately before a tool call awaits
+    /// `call_lock`, so tests can synchronize queued calls without sleeping.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_on_call_lock_wait_for_test(
+        mut self,
+        hook: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_call_lock_wait = Some(Arc::new(hook));
+        self
+    }
+
+    /// Record the monotonic arrival timestamp for an incoming HTTP tool call.
+    pub(crate) fn stamp_arrival(&self) -> crate::caller::ArrivalTime {
+        match &self.lease_clock_ns {
+            Some(clk) => crate::caller::ArrivalTime::FixedNs(clk.load(Ordering::SeqCst)),
+            None => crate::caller::ArrivalTime::Instant(std::time::Instant::now()),
+        }
+    }
+
+    fn elapsed_since_arrival(&self, arrival: crate::caller::ArrivalTime) -> Duration {
+        match arrival {
+            crate::caller::ArrivalTime::Instant(at) => at.elapsed(),
+            crate::caller::ArrivalTime::FixedNs(start_ns) => {
+                let now_ns = self
+                    .lease_clock_ns
+                    .as_ref()
+                    .map_or(start_ns, |clk| clk.load(Ordering::SeqCst));
+                Duration::from_nanos(now_ns.saturating_sub(start_ns))
+            }
+        }
     }
 
     /// Set who clears the e-stop latch (`limits.estop_clear`). A host built
@@ -650,6 +701,9 @@ impl ToolHost {
         } else {
             Vec::new()
         };
+        if let Some(hook) = &self.on_call_lock_wait {
+            hook(name);
+        }
         let _serial = self.call_lock.lock().await;
         let call_id = self.next_call_id();
         let frame = Journal::frame(call_id, name, &args_value);
@@ -697,6 +751,10 @@ impl ToolHost {
                         "lease_held"
                     } else if reason == "lease_required" {
                         "lease_required"
+                    } else if reason == "lease_expired" {
+                        "lease_expired"
+                    } else if reason == "lease_changed" {
+                        "stale_fencing_token"
                     } else {
                         "lease_error"
                     };
@@ -748,7 +806,8 @@ impl ToolHost {
                         );
                     }
                     if let (Some(rem_ms), Some(received_at)) = (ctx.remaining_ms, ctx.received_at) {
-                        if received_at.elapsed() >= Duration::from_millis(rem_ms) {
+                        if self.elapsed_since_arrival(received_at) >= Duration::from_millis(rem_ms)
+                        {
                             let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
                             return refusal(
                                 "lease_expired",
@@ -1700,7 +1759,9 @@ mod tests {
                 lease_id: "lease-1".to_string(),
                 fencing_token: 1,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("move_arm", None),
         )
@@ -1718,7 +1779,9 @@ mod tests {
                 lease_id: "lease-2".to_string(),
                 fencing_token: 2,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("move_arm", None),
         )
@@ -1731,7 +1794,9 @@ mod tests {
                 lease_id: "lease-1".to_string(),
                 fencing_token: 1,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("move_arm", None),
         )
@@ -1758,7 +1823,9 @@ mod tests {
             lease_id: "lease-2".to_string(),
             fencing_token: 2,
             remaining_ms: Some(10),
-            received_at: std::time::Instant::now().checked_sub(Duration::from_millis(25)),
+            received_at: std::time::Instant::now()
+                .checked_sub(Duration::from_millis(25))
+                .map(crate::caller::ArrivalTime::Instant),
         };
         let expired = lease_scope(expired_ctx, host.call("move_arm", None)).await;
         assert_eq!(expired.is_error, Some(true));
@@ -1828,7 +1895,9 @@ mod tests {
                 lease_id: "lease-2".to_string(),
                 fencing_token: 2,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("move_arm", None),
         )
@@ -1844,7 +1913,9 @@ mod tests {
                 lease_id: "lease-1".to_string(),
                 fencing_token: 1,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("read_pose", None),
         )
@@ -1862,7 +1933,9 @@ mod tests {
                 lease_id: "lease-1".to_string(),
                 fencing_token: 1,
                 remaining_ms: Some(5_000),
-                received_at: Some(std::time::Instant::now()),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
             },
             host.call("move_arm", None),
         )

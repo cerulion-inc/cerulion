@@ -57,6 +57,17 @@ pub const MAX_LEASE_ID_LEN: usize = 128;
 /// The longest accepted control-lease blocked reason header, bytes.
 pub const MAX_LEASE_BLOCKED_LEN: usize = 200;
 
+/// Arrival timestamp recorded when `cerulion-rcpd` parsed the request headers.
+/// Production records [`Instant::now`]; deterministic tests inject a
+/// controllable monotonic nanosecond clock on [`crate::tools::ToolHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrivalTime {
+    /// Production monotonic instant.
+    Instant(Instant),
+    /// Deterministic monotonic nanosecond timestamp (tests).
+    FixedNs(u64),
+}
+
 /// Control-lease metadata attached by `cerulion-remoted` on forwarded calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseContext {
@@ -66,9 +77,9 @@ pub struct LeaseContext {
     pub fencing_token: u64,
     /// Remaining monotonic TTL in milliseconds measured at send time, if given.
     pub remaining_ms: Option<u64>,
-    /// Local monotonic arrival instant recorded when headers were extracted,
+    /// Local monotonic arrival timestamp recorded when headers were extracted,
     /// used to reject calls queued behind `call_lock` past `remaining_ms`.
-    pub received_at: Option<Instant>,
+    pub received_at: Option<ArrivalTime>,
 }
 
 /// Control-lease admission state carried on a forwarded HTTP request from

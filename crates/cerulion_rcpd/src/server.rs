@@ -23,7 +23,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
 use crate::caller::{
-    EstopGeneration, LeaseContext, LeaseDirective, CALLER_HEADER, ESTOP_GEN_HEADER,
+    ArrivalTime, EstopGeneration, LeaseContext, LeaseDirective, CALLER_HEADER, ESTOP_GEN_HEADER,
     FENCING_TOKEN_HEADER, LEASE_BLOCKED_HEADER, LEASE_CLEAR_GEN_HEADER, LEASE_ID_HEADER,
     LEASE_REMAINING_MS_HEADER,
 };
@@ -170,15 +170,19 @@ fn estop_gen_from_headers(
     }
 }
 
-/// The control-lease directive headers in `context`, if present.
+/// The control-lease directive headers in `context`, if present, stamping
+/// active lease arrival using `arrival`.
 ///
 /// # Errors
 ///
 /// `invalid_params` when any lease header is repeated, malformed, conflicting,
 /// or supplied without its required companion header.
-fn remote_lease(context: &RequestContext<RoleServer>) -> Result<Option<LeaseDirective>, ErrorData> {
+fn remote_lease(
+    context: &RequestContext<RoleServer>,
+    arrival: impl FnOnce() -> ArrivalTime,
+) -> Result<Option<LeaseDirective>, ErrorData> {
     match context.extensions.get::<hyper::http::request::Parts>() {
-        Some(parts) => lease_from_headers(&parts.headers),
+        Some(parts) => lease_from_headers_with_arrival(&parts.headers, arrival),
         None => Ok(None),
     }
 }
@@ -204,7 +208,15 @@ fn single_header<'a>(
 }
 
 /// The control-lease directive headers in `headers`; see `remote_lease`.
+#[cfg(test)]
 fn lease_from_headers(headers: &hyper::HeaderMap) -> Result<Option<LeaseDirective>, ErrorData> {
+    lease_from_headers_with_arrival(headers, || ArrivalTime::Instant(std::time::Instant::now()))
+}
+
+fn lease_from_headers_with_arrival(
+    headers: &hyper::HeaderMap,
+    arrival: impl FnOnce() -> ArrivalTime,
+) -> Result<Option<LeaseDirective>, ErrorData> {
     let lease_id = single_header(headers, LEASE_ID_HEADER)?;
     let fencing_token = single_header(headers, FENCING_TOKEN_HEADER)?;
     let remaining_ms = single_header(headers, LEASE_REMAINING_MS_HEADER)?;
@@ -267,7 +279,7 @@ fn lease_from_headers(headers: &hyper::HeaderMap) -> Result<Option<LeaseDirectiv
         lease_id: raw_id.to_string(),
         fencing_token: token,
         remaining_ms: parsed_remaining_ms,
-        received_at: Some(std::time::Instant::now()),
+        received_at: Some(arrival()),
     })))
 }
 
@@ -363,7 +375,7 @@ impl ServerHandler for RcpServer {
         };
         let caller = remote_caller(&context)?;
         let estop_gen = remote_estop_gen(&context)?;
-        let lease = remote_lease(&context)?;
+        let lease = remote_lease(&context, || host.stamp_arrival())?;
         let result = scope_tool_call(
             caller,
             estop_gen,

@@ -37,13 +37,14 @@ use cerulion_rcpd::server::RcpServer;
 use cerulion_rcpd::tools::{ReceiptLock, ToolHost};
 use cerulion_remoted::act_verbs::{ServiceCallVerb, TopicPublishVerb};
 use cerulion_remoted::lease_verbs::{AcquireLeaseVerb, LeaseStatusVerb, RenewLeaseVerb};
+use cerulion_remoted::pairing_verbs::SharedCodePairSessions;
 use cerulion_remoted::rcp::{
     serve_rcp_connection, RcpLimits, RcpLink, RcpPlane, FENCING_TOKEN_HEADER, LEASE_BLOCKED_HEADER,
     LEASE_CLEAR_GEN_HEADER, LEASE_ID_HEADER, LEASE_REMAINING_MS_HEADER, MAX_RESPONSE_MESSAGE,
 };
 use cerulion_remoted::{
-    serve_endpoint, verbs, DeviceAccountIndex, EstopLease, MonotonicClock, RemotedClock,
-    RemotedConfig, SharedTrust,
+    serve_planes, verbs, DeviceAccountIndex, EstopLease, MonotonicClock, OpsServing,
+    PairingAuthorizer, RemotedClock, RemotedConfig, SharedTrust,
 };
 use ed25519_dalek::SigningKey;
 use http_body_util::{BodyExt, Full};
@@ -304,37 +305,42 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
     let robot_seed = 61;
     let (store, index, desks) = build_trust(robot_seed);
     let clock = RemotedClock::fixed(T_NOW);
+    let mono = MonotonicClock::fixed(10_000_000_000);
     let config = RemotedConfig::from_state_root(dir.path(), RelayConfig::Disabled, false);
     let robot_ep = disabled_endpoint(robot_seed).await;
     let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
 
-    let tag = format!(
-        "lease_ops_{}_{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    let mgr = TransportManager::init_for_test(
-        TransportConfig {
-            node_name: tag,
-            ..Default::default()
-        },
-        cerulion_core::testing::iceoryx_test_config(),
+    let shared = SharedTrust::new_with_clock(store, index, MAC_KEY.to_vec(), clock.clone());
+    let classify = Arc::new(PairingAuthorizer::from_shared(shared.clone()));
+    let lease = EstopLease::open(
+        Arc::new(Mutex::new(ControlLease::with_default_window())),
+        config.estop_latch_file.clone(),
+        clock.clone(),
     )
-    .expect("transport");
+    .with_monotonic_clock(mono.clone());
+    let ops = Arc::new(
+        OpsServing::new(
+            shared,
+            lease,
+            SharedCodePairSessions::new(),
+            clock.clone(),
+            &config.receipt_file,
+            config.log_root.clone(),
+            "cerulion-remoted",
+        )
+        .expect("ops serving"),
+    );
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let serve_ep = robot_ep.clone();
-    let serve_clock = clock.clone();
     let server_task = tokio::spawn(async move {
-        serve_endpoint(
-            &config,
-            store,
-            index,
-            MAC_KEY.to_vec(),
+        serve_planes(
             &serve_ep,
-            serve_clock,
+            classify,
+            Some(ops),
             None,
-            Some(mgr),
+            None,
+            None,
             async move {
                 let _ = stop_rx.await;
             },
@@ -453,8 +459,7 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
     assert_eq!(renewed["fencing_token"], json!(1));
     assert_eq!(renewed["expires_at_ns"], json!(T_NOW + 7_000_000_000));
 
-    // 6. Owner with preempt=false gets lease_held; with preempt=true steals and bumps token to 2
-    //    with a short 150ms monotonic TTL so step 9 tests real monotonic expiry.
+    // 6. Owner with preempt=false gets lease_held; with preempt=true steals and bumps token to 2.
     let (kind, msg) = remote_err(
         ops_call(
             &owner,
@@ -471,7 +476,7 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
         &owner,
         &robot_addr,
         verbs::ACQUIRE_LEASE,
-        json!({ "ttl_ms": 150, "preempt": true }),
+        json!({ "ttl_ms": 4_000, "preempt": true }),
     )
     .await
     .expect("owner preempts");
@@ -524,8 +529,9 @@ async fn ops_control_lease_lifecycle_preempt_expiry_and_act_gating() {
         .await
         .expect("owner clears e-stop");
 
-    // 9. Wait past Owner's 150ms monotonic TTL -> lease expires, Operator B acquires token 3.
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    // 9. Advance monotonic clock past Owner's 4s TTL -> lease expires deterministically,
+    //    Operator B acquires token 3.
+    mono.advance(4_000_000_001);
     let expired_status = ops_call(&viewer, &robot_addr, verbs::LEASE_STATUS, json!({}))
         .await
         .expect("lease-status after expiry");
@@ -604,7 +610,7 @@ fn spawn_graph_responder(
                 handled = true;
             });
             if !handled {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::yield_now();
             }
         }
     });
@@ -1116,9 +1122,10 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
         "lease-free mutating call after TTL expiry must succeed: {res_after_expiry}"
     );
 
-    // 9. Call admitted while unleased, held after connect while SAME device (Op A)
-    //    acquires lease (token 4) -> SendCheck rebuilds fresh Active headers and
-    //    advances ToolHost::max_fencing_token() to 4!
+    // 9. Call admitted while unleased (Clear(3)), held after connect while SAME device (Op A)
+    //    acquires lease (token 4) -> SendCheck detects the lease change and marks the stale
+    //    queued call Blocked(lease_changed), so ToolHost refuses move_arm while still allowing
+    //    read-only read_pose!
     let hold_13 = plane.hold_after_connect_for_test(json!(13));
     let bytes_13 = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
@@ -1149,18 +1156,204 @@ async fn rcp_forwarding_enforces_control_lease_forwards_headers_and_rejects_stal
     .unwrap();
     assert_eq!(
         reply_13["result"]["isError"],
-        json!(false),
-        "rebuilt send-time lease headers must succeed: {reply_13}"
+        json!(true),
+        "queued unleased mutation must be refused when lease state changed: {reply_13}"
     );
+    let reply_13_text = reply_13["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        reply_13_text.contains("stale_fencing_token") && reply_13_text.contains("lease_changed"),
+        "expected stale_fencing_token/lease_changed, got: {reply_13}"
+    );
+    assert_eq!(tool_host.max_fencing_token(), 3);
+
+    // 10. Queued calls admitted under active lease 4 when lease 4 is RELEASED before send:
+    //     mutating move_arm is refused with lease_expired (never downgraded to Clear(4)),
+    //     while read-only read_pose still succeeds!
+    let hold_14 = plane.hold_after_connect_for_test(json!(14));
+    let bytes_14 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "tools/call",
+        "params": { "name": "move_arm", "arguments": {} }
+    }))
+    .unwrap();
+    bounded("send 14", write_frame(&mut send_a, &bytes_14))
+        .await
+        .unwrap();
+    bounded("wait connected 14", hold_14.connected()).await;
+
+    let hold_15 = plane.hold_after_connect_for_test(json!(15));
+    let bytes_15 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "tools/call",
+        "params": { "name": "read_pose", "arguments": {} }
+    }))
+    .unwrap();
+    bounded("send 15", write_frame(&mut send_a, &bytes_15))
+        .await
+        .unwrap();
+    bounded("wait connected 15", hold_15.connected()).await;
+
+    lease.lock().unwrap().release(&op_a_id).unwrap();
+    hold_14.release();
+    hold_15.release();
+
+    let mut replies_14_15 = Vec::new();
+    for _ in 0..2 {
+        let frame: Value = serde_json::from_slice(
+            &bounded("read 14/15", read_frame(&mut recv_a, MAX_RESPONSE_MESSAGE))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        replies_14_15.push(frame);
+    }
+    let reply_14 = replies_14_15
+        .iter()
+        .find(|v| v["id"] == json!(14))
+        .expect("reply 14");
     assert_eq!(
-        tool_host.max_fencing_token(),
-        4,
-        "SendCheck must attach newly acquired fencing token 4"
+        reply_14["result"]["isError"],
+        json!(true),
+        "queued mutation whose lease was released must be blocked: {reply_14}"
+    );
+    assert!(
+        reply_14["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lease_expired"),
+        "expected lease_expired for released lease: {reply_14}"
+    );
+    let reply_15 = replies_14_15
+        .iter()
+        .find(|v| v["id"] == json!(15))
+        .expect("reply 15");
+    assert_eq!(
+        reply_15["result"]["isError"],
+        json!(false),
+        "queued read-only tool must still succeed after lease release: {reply_15}"
     );
 
-    // 10. Verify rcpd audit log chain integrity and fencing_token entries!
+    // 11. Queued calls admitted under active lease 5 when SAME device releases 5 and
+    //     acquires lease 6 before send: queued move_arm must NOT inherit token 6 (refused
+    //     with lease_expired), while queued read_pose still succeeds and a fresh move_arm
+    //     under token 6 advances high-water to 6!
+    lease.lock().unwrap().acquire_with_ttl(
+        &op_a_id,
+        LeaseRole::Operator,
+        mono.now_ns(),
+        Some(5_000_000_000),
+        false,
+    );
+    let res_tok5 = rcp_round_trip(
+        &mut send_a,
+        &mut recv_a,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(res_tok5["result"]["isError"], json!(false), "{res_tok5}");
+    assert_eq!(tool_host.max_fencing_token(), 5);
+
+    let hold_17 = plane.hold_after_connect_for_test(json!(17));
+    let bytes_17 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "tools/call",
+        "params": { "name": "move_arm", "arguments": {} }
+    }))
+    .unwrap();
+    bounded("send 17", write_frame(&mut send_a, &bytes_17))
+        .await
+        .unwrap();
+    bounded("wait connected 17", hold_17.connected()).await;
+
+    let hold_18 = plane.hold_after_connect_for_test(json!(18));
+    let bytes_18 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 18,
+        "method": "tools/call",
+        "params": { "name": "read_pose", "arguments": {} }
+    }))
+    .unwrap();
+    bounded("send 18", write_frame(&mut send_a, &bytes_18))
+        .await
+        .unwrap();
+    bounded("wait connected 18", hold_18.connected()).await;
+
+    // Same device releases lease 5 and acquires lease 6.
+    lease.lock().unwrap().release(&op_a_id).unwrap();
+    lease.lock().unwrap().acquire_with_ttl(
+        &op_a_id,
+        LeaseRole::Operator,
+        mono.now_ns(),
+        Some(5_000_000_000),
+        false,
+    );
+    hold_17.release();
+    hold_18.release();
+
+    let mut replies_17_18 = Vec::new();
+    for _ in 0..2 {
+        let frame: Value = serde_json::from_slice(
+            &bounded("read 17/18", read_frame(&mut recv_a, MAX_RESPONSE_MESSAGE))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        replies_17_18.push(frame);
+    }
+    let reply_17 = replies_17_18
+        .iter()
+        .find(|v| v["id"] == json!(17))
+        .expect("reply 17");
+    assert_eq!(
+        reply_17["result"]["isError"],
+        json!(true),
+        "queued mutation admitted under lease 5 must not inherit lease 6: {reply_17}"
+    );
+    assert!(
+        reply_17["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lease_expired"),
+        "expected lease_expired when token changed 5 -> 6: {reply_17}"
+    );
+    assert_eq!(tool_host.max_fencing_token(), 5);
+    let reply_18 = replies_17_18
+        .iter()
+        .find(|v| v["id"] == json!(18))
+        .expect("reply 18");
+    assert_eq!(
+        reply_18["result"]["isError"],
+        json!(false),
+        "queued read-only tool must still succeed when token changed 5 -> 6: {reply_18}"
+    );
+
+    let res_tok6 = rcp_round_trip(
+        &mut send_a,
+        &mut recv_a,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": { "name": "move_arm", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(res_tok6["result"]["isError"], json!(false), "{res_tok6}");
+    assert_eq!(tool_host.max_fencing_token(), 6);
+
+    // 12. Verify rcpd audit log chain integrity and fencing_token entries!
     let entries = read_all(&receipts_path).expect("read rcpd receipts");
-    for tok in [1u64, 2, 3, 4] {
+    for tok in [1u64, 2, 3, 5, 6] {
         assert!(
             entries.iter().any(|r| {
                 r.verb == "move_arm"
@@ -1455,6 +1648,8 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
     let stop_graph = Arc::new(AtomicBool::new(false));
     let seen_second = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (slow_entered_tx, slow_entered_rx) = oneshot::channel::<()>();
+    let (release_slow_tx, release_slow_rx) = std::sync::mpsc::channel::<()>();
     let graph_thread = {
         let (mgr, calls_topic, results_topic, stop, seen_second) = (
             mgr.clone(),
@@ -1468,6 +1663,7 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
             let mut pub_res = mgr
                 .create_publisher_simple(&results_topic, MaxSliceLen::const_new(4096))
                 .expect("results pub");
+            let mut slow_entered_tx = Some(slow_entered_tx);
             ready_tx.send(()).unwrap();
             while !stop.load(Ordering::Relaxed) {
                 let mut handled = false;
@@ -1480,7 +1676,10 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
                     let call_id = call["call_id"].as_u64().expect("call_id");
                     let tool = call["tool"].as_str().unwrap_or("");
                     if tool == "slow_move" {
-                        std::thread::sleep(Duration::from_millis(180));
+                        if let Some(tx) = slow_entered_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = release_slow_rx.recv();
                     } else if tool == "move_arm" {
                         seen_second.store(true, Ordering::SeqCst);
                     }
@@ -1495,7 +1694,7 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
                     handled = true;
                 });
                 if !handled {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::yield_now();
                 }
             }
         })
@@ -1538,8 +1737,24 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
             }),
         },
     ];
-    let tool_host =
-        Arc::new(ToolHost::open(tools, journal, latch, &receipts_path, lock).expect("tool host"));
+    let lease_clock = Arc::new(AtomicU64::new(10_000_000_000));
+    let (queued_tx, queued_rx) = oneshot::channel::<()>();
+    let queued_slot = Arc::new(Mutex::new(Some(queued_tx)));
+    let tool_host = Arc::new(
+        ToolHost::open(tools, journal, latch, &receipts_path, lock)
+            .expect("tool host")
+            .with_lease_clock_for_test(lease_clock.clone())
+            .with_on_call_lock_wait_for_test({
+                let queued_slot = queued_slot.clone();
+                move |tool_name| {
+                    if tool_name == "move_arm" {
+                        if let Some(tx) = queued_slot.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+            }),
+    );
     let feed = GraphSource::new(
         mgr,
         RobotIdentity {
@@ -1583,7 +1798,7 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
     .await;
     let sid = sid.expect("mcp-session-id");
 
-    // Start slow_move (occupies call_lock for ~180ms), then queue move_arm with remaining_ms=50.
+    // 1. Start slow_move and wait deterministically until it holds call_lock and reaches the graph.
     let slow_task = tokio::spawn({
         let sid = sid.clone();
         async move {
@@ -1606,25 +1821,45 @@ async fn queued_rcp_mutation_expires_behind_slow_call_before_intent() {
             .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    let (_, queued_resp) = direct_http_post(
-        rcpd_addr,
-        RCP_TOKEN,
-        Some(&sid),
-        &[
-            (LEASE_ID_HEADER, "lease-1"),
-            (FENCING_TOKEN_HEADER, "1"),
-            (LEASE_REMAINING_MS_HEADER, "50"),
-        ],
-        json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": { "name": "move_arm", "arguments": {} }
-        }),
-    )
-    .await;
-    let (_, slow_resp) = slow_task.await.unwrap();
+    bounded("slow_move reaches graph", slow_entered_rx)
+        .await
+        .expect("slow_move entered");
+
+    // 2. Queue move_arm with remaining_ms=50 and wait until it stamps arrival and enters call_lock wait.
+    let queued_task = tokio::spawn({
+        let sid = sid.clone();
+        async move {
+            direct_http_post(
+                rcpd_addr,
+                RCP_TOKEN,
+                Some(&sid),
+                &[
+                    (LEASE_ID_HEADER, "lease-1"),
+                    (FENCING_TOKEN_HEADER, "1"),
+                    (LEASE_REMAINING_MS_HEADER, "50"),
+                ],
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "move_arm", "arguments": {} }
+                }),
+            )
+            .await
+        }
+    });
+    bounded("move_arm queues on call_lock", queued_rx)
+        .await
+        .expect("move_arm queued");
+
+    // 3. Advance the deterministic lease clock past 50ms and release slow_move.
+    lease_clock.fetch_add(50_000_001, Ordering::SeqCst);
+    release_slow_tx.send(()).expect("release slow_move");
+
+    let (_, slow_resp) = bounded("slow_move finishes", slow_task).await.unwrap();
+    let (_, queued_resp) = bounded("queued move_arm finishes", queued_task)
+        .await
+        .unwrap();
     assert_eq!(slow_resp["result"]["isError"], json!(false), "{slow_resp}");
     assert_eq!(
         queued_resp["result"]["isError"],
