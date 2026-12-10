@@ -727,7 +727,9 @@ impl Commands {
             Commands::Bag { action } => match action {
                 BagAction::Play { .. } => QuietRuntime,
                 BagAction::Record { .. } => LongRunning,
-                BagAction::Info { .. } | BagAction::Migrate { .. } => OneShot,
+                BagAction::Info { .. }
+                | BagAction::Migrate { .. }
+                | BagAction::Slice { .. } => OneShot,
             },
             // ── One-shot verbs: QUIET (`warn`) default ──
             // `account devices list/revoke` and `logout` run-and-exit.
@@ -2047,6 +2049,16 @@ pub enum TopicAction {
     },
 }
 
+/// CLI value for `--compression` on `cerulion bag record` and `cerulion bag slice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BagCompressionArg {
+    /// Uncompressed MCAP chunks.
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd chunk compression.
+    Zstd,
+}
+
 /// The `cerulion bag` verb family: bag as a data source.
 #[derive(Subcommand)]
 pub enum BagAction {
@@ -2398,6 +2410,50 @@ pub enum BagAction {
             default_missing_value = ""
         )]
         run: Option<String>,
+        /// MCAP chunk compression mode (`none` or `zstd`).
+        #[arg(long, value_enum, default_value_t = BagCompressionArg::None)]
+        compression: BagCompressionArg,
+    },
+    /// Extract a time- and topic-filtered slice of a bag into a new `.mcap` file.
+    ///
+    /// Preserves schemas, filtered user channels, attachments (including schema
+    /// provenance and embedded graph config), and metadata records. The input
+    /// bag is never modified.
+    Slice {
+        /// Path to the input `.mcap` bag (read-only).
+        #[arg(add = ArgValueCompleter::new(
+            PathCompleter::any().filter(|p| {
+                p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+            })
+        ))]
+        input: PathBuf,
+        /// Where to write the sliced `.mcap` bag. Must not be the input path
+        /// and must not already exist.
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "PATH",
+            add = ArgValueCompleter::new(
+                PathCompleter::any().filter(|p| {
+                    p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
+                })
+            )
+        )]
+        output: PathBuf,
+        /// Inclusive lower bound on message `log_time` in nanoseconds.
+        #[arg(long = "t0", value_name = "NS")]
+        t0: Option<u64>,
+        /// Inclusive upper bound on message `log_time` in nanoseconds.
+        #[arg(long = "t1", value_name = "NS")]
+        t1: Option<u64>,
+        /// User topics to include (repeatable or comma-separated). Omit to keep
+        /// all user topics in the input bag.
+        #[arg(long = "topics", value_name = "TOPIC", value_delimiter = ',')]
+        topics: Vec<String>,
+        /// Output chunk compression (`none` or `zstd`). Omit to preserve the
+        /// input bag's compression.
+        #[arg(long = "compression", value_enum)]
+        compression: Option<BagCompressionArg>,
     },
 }
 
@@ -5752,6 +5808,67 @@ mod local_scope_flag_tests {
                 clap::error::ErrorKind::UnknownArgument,
                 "{argv:?}"
             );
+        }
+    }
+
+    #[test]
+    fn bag_slice_and_record_compression_parse_cleanly() {
+        let cli = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "slice",
+            "in.mcap",
+            "-o",
+            "out.mcap",
+            "--t0",
+            "100",
+            "--t1",
+            "500",
+            "--topics",
+            "/imu,/cmd_vel",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag slice` must parse");
+        assert_eq!(cli.command.log_verb_class(), VerbLogClass::OneShot);
+        match cli.command {
+            Commands::Bag {
+                action:
+                    BagAction::Slice {
+                        input,
+                        output,
+                        t0,
+                        t1,
+                        topics,
+                        compression,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("in.mcap"));
+                assert_eq!(output, PathBuf::from("out.mcap"));
+                assert_eq!(t0, Some(100));
+                assert_eq!(t1, Some(500));
+                assert_eq!(topics, vec!["/imu", "/cmd_vel"]);
+                assert_eq!(compression, Some(BagCompressionArg::Zstd));
+            }
+            _ => panic!("expected BagAction::Slice"),
+        }
+
+        let rec = Cli::try_parse_from([
+            "cerulion",
+            "bag",
+            "record",
+            "/imu",
+            "-o",
+            "rec.mcap",
+            "--compression",
+            "zstd",
+        ])
+        .expect("`bag record --compression zstd` must parse");
+        match rec.command {
+            Commands::Bag {
+                action: BagAction::Record { compression, .. },
+            } => assert_eq!(compression, BagCompressionArg::Zstd),
+            _ => panic!("expected BagAction::Record"),
         }
     }
 }

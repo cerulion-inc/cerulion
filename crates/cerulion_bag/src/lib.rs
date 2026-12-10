@@ -76,10 +76,12 @@ pub use provisioning::{
     PROVISIONING_KEY_PREFIX,
 };
 pub use reader::{
-    AdviseCall, AdviseCursor, BagAttachment, BagChannel, BagCompleteness, BagMessage, BagReader,
-    FrameSpan, TraceRecordIter, UserFrameWalk, WalkPosition, ADVISE_BEHIND_BATCH_BYTES,
-    ADVISE_MAX_LAG_BYTES, LEGACY_UPGRADE_CAP_BYTES,
+    AdviseCall, AdviseCursor, BagAttachment, BagChannel, BagCompleteness, BagMessage, BagMetadata,
+    BagReader, FrameSpan, TraceRecordIter, UserFrameWalk, WalkPosition, ADVISE_BEHIND_BATCH_BYTES,
+    ADVISE_MAX_LAG_BYTES, LEGACY_UPGRADE_CAP_BYTES, MAX_DECOMPRESSED_BAG_BYTES,
+    MAX_DECOMPRESSED_CHUNK_BYTES,
 };
+pub use record::{ChunkCompression, DEFAULT_ZSTD_LEVEL};
 pub use schema::{
     SchemaDescriptor, DESCRIPTOR_LEN, DESCRIPTOR_V1_LEN, DESCRIPTOR_VERSION,
     FRAME_PRODUCERS_SCHEMA, FRAME_PRODUCERS_TOPIC, NONDETERMINISM_SCHEMA, NONDETERMINISM_TOPIC,

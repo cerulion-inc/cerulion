@@ -1375,6 +1375,30 @@ pub struct BagdArgs {
     /// there, use `CERULION_RECORD_SCHEMA_DEMAND_MS`, which reaches every path.
     #[arg(long = "schema-demand-timeout-ms", default_value_t = DEFAULT_SCHEMA_DEMAND_MS)]
     pub schema_demand_timeout_ms: u64,
+
+    /// MCAP chunk compression mode (`none` or `zstd`).
+    #[arg(long, value_enum, default_value_t = BagCompressionArg::None)]
+    pub compression: BagCompressionArg,
+}
+
+/// CLI choice for `--compression` on `cerulion bagd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BagCompressionArg {
+    /// Uncompressed MCAP chunks.
+    #[default]
+    None,
+    /// Single-threaded deterministic Zstd chunk compression.
+    Zstd,
+}
+
+impl BagCompressionArg {
+    /// Convert to [`cerulion_bag::ChunkCompression`].
+    pub const fn to_chunk_compression(self) -> cerulion_bag::ChunkCompression {
+        match self {
+            Self::None => cerulion_bag::ChunkCompression::None,
+            Self::Zstd => cerulion_bag::ChunkCompression::zstd_default(),
+        }
+    }
 }
 
 /// The discovery-default POLICY — pure, so the one line the whole fix
@@ -2298,6 +2322,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
     config.status_period = status_period;
     config.status_display_dir = args.status_display_dir;
     config.schema_wait = Duration::from_millis(args.schema_wait_timeout_ms);
+    config.compression = args.compression.to_chunk_compression();
     // The caller's ARM-ORDERING guarantee, recorded verbatim — the
     // recorder never infers it (see the field's doc).
     config.armed_before_producers = args.armed_before_producers;
@@ -2760,6 +2785,8 @@ pub struct BagdConfig {
     pub schema_wait: Duration,
     /// The bag writer's per-chunk flush ceiling (bytes).
     pub chunk_max_bytes: usize,
+    /// MCAP chunk compression mode (`ChunkCompression::None` by default).
+    pub compression: cerulion_bag::ChunkCompression,
     /// Named metadata attachments embedded into EVERY bag file
     /// (each `(name, bytes)` → one MCAP Attachment record, `media_type` inferred
     /// from the name's extension). The graph-integrated recorder passes
@@ -3319,6 +3346,7 @@ impl BagdConfig {
             status_period: Some(Duration::from_millis(DEFAULT_STATUS_PERIOD_MS)),
             schema_wait: Duration::from_millis(DEFAULT_SCHEMA_WAIT_MS),
             chunk_max_bytes: DEFAULT_CHUNK_MAX_BYTES,
+            compression: cerulion_bag::ChunkCompression::None,
             attachments: Vec::new(),
             flashback: None,
             schema_catalog: None,
@@ -7209,6 +7237,7 @@ struct WriterInit {
     display_dir: Option<PathBuf>,
     size_cap_bytes: Option<u64>,
     chunk_max_bytes: usize,
+    compression: cerulion_bag::ChunkCompression,
     /// The channel descriptors the bag is created with (reused on rotation).
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
@@ -7279,6 +7308,7 @@ struct WriterCore {
     display_dir: Option<PathBuf>,
     size_cap_bytes: Option<u64>,
     chunk_max_bytes: usize,
+    compression: cerulion_bag::ChunkCompression,
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
@@ -7485,6 +7515,7 @@ impl WriterCore {
     fn create(init: WriterInit) -> Result<Self, BagdError> {
         let cfg = BagWriterConfig {
             chunk_max_bytes: init.chunk_max_bytes,
+            compression: init.compression,
             library: BAGD_LIBRARY.to_string(),
             ..Default::default()
         };
@@ -7526,6 +7557,7 @@ impl WriterCore {
             display_dir: init.display_dir,
             size_cap_bytes: init.size_cap_bytes,
             chunk_max_bytes: init.chunk_max_bytes,
+            compression: init.compression,
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
             ring_manifest_attachments: init.ring_manifest_attachments,
@@ -8645,6 +8677,7 @@ impl WriterCore {
         let path = rotated_path(&self.out, self.file_index);
         let cfg = BagWriterConfig {
             chunk_max_bytes: self.chunk_max_bytes,
+            compression: self.compression,
             library: BAGD_LIBRARY.to_string(),
             ..Default::default()
         };
@@ -14620,6 +14653,7 @@ impl Recorder {
             display_dir: self.cfg.status_display_dir.clone(),
             size_cap_bytes: self.cfg.size_cap_bytes,
             chunk_max_bytes: self.cfg.chunk_max_bytes,
+            compression: self.cfg.compression,
             created_topics: topics,
             schema_catalog: self.resolved_catalog.clone(),
             ring_manifest_attachments,
@@ -17600,6 +17634,7 @@ impl Recorder {
             coverage,
             record_coverage,
             chunk_max_bytes,
+            compression: self.cfg.compression,
             anchor,
             state_coverage,
             trace: trimmed.records,

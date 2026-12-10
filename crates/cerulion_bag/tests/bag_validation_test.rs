@@ -997,6 +997,13 @@ fn a_poisoned_writer_refuses_every_later_call() {
     );
     assert!(
         matches!(
+            w.write_metadata("meta", &std::collections::BTreeMap::new()),
+            Err(BagError::Poisoned { .. })
+        ),
+        "write_metadata must refuse"
+    );
+    assert!(
+        matches!(
             w.register_topic(&topic("/late")),
             Err(BagError::Poisoned { .. })
         ),
@@ -1107,6 +1114,7 @@ const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
     ("flush_chunk", "Guarded"),
     ("write_attachment", "Guarded"),
     ("write_schema_catalog", "Guarded"),
+    ("write_metadata", "Guarded"),
     ("finalize", "Guarded"),
     // --- Cannot reach the sink (5) ------------------------------------------
     (
