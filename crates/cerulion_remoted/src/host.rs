@@ -22,14 +22,16 @@
 //!
 //! ## Daemon-only verbs
 //!
-//! Six ops verbs act on things only the daemon has, so a host built with
+//! Seven ops verbs act on things only the daemon has, so a host built with
 //! [`RemotePlane::new`] refuses them by name with a clear `unsupported_host`
 //! error, after the authorizer has classified the caller as usual:
 //!
 //! - `restart` restarts a graph's systemd unit;
-//! - `engage-estop` engages the daemon's control lease, sends an `estop` to the
-//!   robot's `cerulion-rcpd` and asks for an incident capture. A host that
-//!   served it would report an e-stop that stops nothing;
+//! - `engage-estop` engages the daemon's control lease, persists `estop.latch`,
+//!   sends an `estop` to the robot's `cerulion-rcpd` and asks for an incident
+//!   capture. A host that served it would report an e-stop that stops nothing;
+//! - `clear-estop` clears the daemon's persisted e-stop latch and syncs the
+//!   clear to `cerulion-rcpd`;
 //! - `topic-publish` and `service-call` send through the process's transport
 //!   singleton only while the daemon's e-stop is clear, and a host serves no
 //!   e-stop that could stop them;
@@ -137,11 +139,26 @@ pub(crate) enum OpsHost {
 }
 
 impl OpsHost {
-    /// The daemon's verb set over a fresh control lease, sending nothing to
-    /// rcpd until [`OpsHost::with_rcpd_estop`] gives it a link.
+    /// The daemon's verb set over a fresh in-memory control lease (no latch
+    /// file), sending nothing to rcpd until [`OpsHost::with_rcpd_estop`] gives
+    /// it a link.
+    #[cfg(test)]
     pub(crate) fn daemon() -> Self {
         OpsHost::Daemon {
             lease: EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window()))),
+            rcpd: None,
+        }
+    }
+
+    /// The daemon's verb set backed by the persisted e-stop latch at
+    /// `latch_file`, failing closed if the file exists on startup.
+    pub(crate) fn daemon_with_latch(latch_file: PathBuf, clock: RemotedClock) -> Self {
+        OpsHost::Daemon {
+            lease: EstopLease::open(
+                Arc::new(Mutex::new(ControlLease::with_default_window())),
+                latch_file,
+                clock,
+            ),
             rcpd: None,
         }
     }
@@ -165,14 +182,18 @@ impl OpsHost {
     /// When the daemon is given a `link` outside a tokio runtime.
     pub(crate) fn with_rcpd_estop(self, link: Option<&RcpLink>, shared: &SharedTrust) -> Self {
         match (self, link) {
-            (OpsHost::Daemon { lease, .. }, Some(link)) => OpsHost::Daemon {
-                lease,
-                rcpd: Some(Arc::new(RcpdEstop::new(
-                    link,
-                    shared.clone(),
-                    tokio::runtime::Handle::current(),
-                ))),
-            },
+            (OpsHost::Daemon { lease, .. }, Some(link)) => {
+                let epoch = lease.epoch();
+                OpsHost::Daemon {
+                    lease,
+                    rcpd: Some(Arc::new(RcpdEstop::new_with_epoch(
+                        link,
+                        shared.clone(),
+                        tokio::runtime::Handle::current(),
+                        epoch,
+                    ))),
+                }
+            }
             (host, _) => host,
         }
     }
@@ -206,6 +227,7 @@ pub(crate) struct PlaneFiles {
     pub(crate) receipt_file: PathBuf,
     pub(crate) log_root: PathBuf,
     pub(crate) beacon_facts_file: PathBuf,
+    pub(crate) estop_latch_file: PathBuf,
 }
 
 impl PlaneFiles {
@@ -216,6 +238,7 @@ impl PlaneFiles {
             receipt_file: config.receipt_file.clone(),
             log_root: config.log_root.clone(),
             beacon_facts_file: config.beacon_facts_file.clone(),
+            estop_latch_file: config.estop_latch_file.clone(),
         }
     }
 }
@@ -476,11 +499,19 @@ impl BoundPlane {
             LocalSchemaSource::InProcess(source) => base.with_in_process_schema_provider(source),
         };
         let (ops_host, server_name, rcp) = match plane.host {
-            HostKind::Daemon { rcp } => (OpsHost::daemon(), DAEMON_SERVER_NAME, Some(rcp)),
+            HostKind::Daemon { rcp } => (
+                OpsHost::daemon_with_latch(
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                ),
+                DAEMON_SERVER_NAME,
+                Some(rcp),
+            ),
             HostKind::Embedded => {
                 tracing::info!(
-                    "cerulion_remoted: serving as a library host; restart, engage-estop \
-                     and the act verbs are refused and no rcp plane is served (daemon only)"
+                    "cerulion_remoted: serving as a library host; restart, engage-estop, \
+                     clear-estop and the act verbs are refused and no rcp plane is served \
+                     (daemon only)"
                 );
                 (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None)
             }

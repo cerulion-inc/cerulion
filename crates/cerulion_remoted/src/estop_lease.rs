@@ -1,43 +1,464 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! [`EstopLease`]: the robot's control lease shared with a count of the
-//! e-stop engages that wait for its lock.
+//! e-stop engages that wait for its lock, plus durable `<data_dir>/estop.latch`
+//! persistence so an engaged e-stop survives daemon restarts and crashes.
 //!
 //! The lease is a [`std::sync::Mutex`], which does not queue its waiters in
 //! order: a thread that unlocks it and locks it again at once can take it
 //! ahead of a thread that is already waiting. The `topic-publish` and
 //! `service-call` act verbs send under that lock ([`crate::act_verbs`]).
-//! [`EstopLease::engage`] counts the engage in before it waits for the lock
-//! and out after it has engaged the latch, and the act verbs send only when
-//! they read the count at zero under the lock, so an engage waits for at most
-//! the one send that holds the lock when it starts waiting.
+//! [`EstopLease::engage_in_memory`] counts the engage in before it waits for
+//! the lock and out after it has engaged the latch, and the act verbs send
+//! only when they read the count at zero under the lock, so an engage waits
+//! for at most the one send that holds the lock when it starts waiting.
 //!
 //! [`EstopLease::holds`] is the e-stop read that the act verbs' refusal,
 //! `restart`'s gate and the rcp plane's Act check share; the act verbs'
 //! watcher and send path read the latch themselves. Its lock wait is
 //! bounded by the same one send.
+//!
+//! In-memory engagement ([`EstopLease::engage_in_memory`]) performs no disk
+//! I/O so downstream e-stop delivery to `cerulion-rcpd` is never delayed by a
+//! slow or stalled disk. Persistence ([`EstopLease::persist_engaged`]) writes
+//! a versioned JSON [`EstopLatchRecord`] atomically (`0600` temp file, fsync,
+//! rename, parent-dir fsync). On startup, any present `estop.latch` or
+//! `estop.latch.clearing` marker initializes the lease engaged, failing closed
+//! if the file is corrupt, truncated, unreadable, oversized, or not a regular
+//! file. [`EstopLease::clear`] runs a two-phase move (`estop.latch` to
+//! `estop.latch.clearing`), unlinks and fsyncs the parent directory, and
+//! restores `estop.latch` if directory sync fails or a concurrent engage
+//! overtakes the clear so a failed clear never leaves the latch absent on disk.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::OpenOptions;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockResult};
 
 use cerud::lease::{ControlLease, EstopState, SafeFrame};
+use serde::{Deserialize, Serialize};
+
+use crate::clock::RemotedClock;
+use crate::error::RemotedError;
+use crate::private_file;
+
+/// Schema version written into and accepted from `estop.latch`.
+pub const ESTOP_LATCH_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum serialized size of `estop.latch` accepted on load.
+const MAX_ESTOP_LATCH_BYTES: usize = 4096;
+
+/// Maximum byte length of the persisted `actor` field.
+const MAX_LATCH_ACTOR_BYTES: usize = 256;
+
+/// Maximum byte length of the persisted `reason` field.
+const MAX_LATCH_REASON_BYTES: usize = 512;
+
+/// Fallback actor stored in memory when startup finds a corrupt or unreadable
+/// latch file and fails closed.
+const CORRUPT_LATCH_ACTOR: &str = "persisted-latch:corrupt";
+
+/// Default reason persisted when `engage` is called without an explicit reason.
+const DEFAULT_ENGAGE_REASON: &str = "ops e-stop engaged";
+
+/// Fallback actor if a caller passes an empty or control-only actor string.
+const UNKNOWN_ACTOR: &str = "unknown-actor";
+
+/// Fallback counter if OS entropy is unavailable when minting a lease epoch.
+static FALLBACK_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn generate_epoch() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let value = u64::from_le_bytes(bytes);
+        if value != 0 {
+            return value;
+        }
+    }
+    let next = FALLBACK_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Sibling marker path used during two-phase `clear` (`<latch_file>.clearing`).
+pub(crate) fn clearing_marker_path(latch_file: &Path) -> PathBuf {
+    let mut name = latch_file.as_os_str().to_owned();
+    name.push(".clearing");
+    PathBuf::from(name)
+}
+
+/// Structured, versioned metadata persisted in `<data_dir>/estop.latch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstopLatchRecord {
+    /// Format version; must equal [`ESTOP_LATCH_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// Trusted robot wall-clock timestamp when the latch was engaged (ms since Unix epoch).
+    pub engaged_at_unix_ms: u64,
+    /// Human-readable reason for the engage.
+    pub reason: String,
+    /// Identity of the actor that engaged the e-stop.
+    pub actor: String,
+}
+
+impl EstopLatchRecord {
+    /// Parse and strictly validate serialized `estop.latch` bytes.
+    pub fn parse_strict(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("latch file is empty".to_string());
+        }
+        if bytes.len() > MAX_ESTOP_LATCH_BYTES {
+            return Err(format!(
+                "latch file exceeds {MAX_ESTOP_LATCH_BYTES} byte limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let record: Self = serde_json::from_slice(bytes)
+            .map_err(|err| format!("latch file is not valid JSON record: {err}"))?;
+        if record.schema_version != ESTOP_LATCH_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported latch schema_version {} (expected {ESTOP_LATCH_SCHEMA_VERSION})",
+                record.schema_version
+            ));
+        }
+        if record.actor.trim().is_empty() {
+            return Err("latch record actor is empty".to_string());
+        }
+        if record.actor.len() > MAX_LATCH_ACTOR_BYTES {
+            return Err(format!(
+                "latch record actor exceeds {MAX_LATCH_ACTOR_BYTES} bytes"
+            ));
+        }
+        if record.actor.chars().any(char::is_control) {
+            return Err("latch record actor contains control characters".to_string());
+        }
+        if record.reason.len() > MAX_LATCH_REASON_BYTES {
+            return Err(format!(
+                "latch record reason exceeds {MAX_LATCH_REASON_BYTES} bytes"
+            ));
+        }
+        if record.reason.chars().any(char::is_control) {
+            return Err("latch record reason contains control characters".to_string());
+        }
+        Ok(record)
+    }
+}
+
+/// Outcome of loading `<data_dir>/estop.latch` (and any incomplete clear
+/// transaction marker) at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LatchLoadState {
+    /// Neither latch file nor incomplete clear marker exists; e-stop starts clear.
+    Clear,
+    /// A valid latch record exists; e-stop starts engaged.
+    Engaged(EstopLatchRecord),
+    /// A latch path or incomplete clear marker exists (or could not be
+    /// inspected) and failed validation; e-stop starts engaged (fail closed).
+    EngagedCorrupt { detail: String },
+}
+
+/// Inspect and strictly validate `path` and its sibling `.clearing` transaction
+/// marker at startup, failing closed on any present corrupt, unreadable,
+/// oversized, symlinked, non-regular, or incomplete-clear entry.
+pub(crate) fn load_latch_file(path: &Path) -> LatchLoadState {
+    match inspect_single_latch_path(path) {
+        LatchLoadState::Clear => {}
+        engaged => return engaged,
+    }
+    let clearing = clearing_marker_path(path);
+    match inspect_single_latch_path(&clearing) {
+        LatchLoadState::Clear => LatchLoadState::Clear,
+        LatchLoadState::Engaged(record) => {
+            tracing::warn!(
+                path = %clearing.display(),
+                actor = %record.actor,
+                "cerulion_remoted: incomplete clear-estop transaction marker found on startup; failing closed with e-stop ENGAGED"
+            );
+            LatchLoadState::Engaged(record)
+        }
+        LatchLoadState::EngagedCorrupt { detail } => LatchLoadState::EngagedCorrupt {
+            detail: format!("incomplete clear marker invalid: {detail}"),
+        },
+    }
+}
+
+fn inspect_single_latch_path(path: &Path) -> LatchLoadState {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LatchLoadState::Clear,
+        Err(err) => {
+            return LatchLoadState::EngagedCorrupt {
+                detail: format!("could not inspect latch path metadata: {err}"),
+            };
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return LatchLoadState::EngagedCorrupt {
+            detail: "latch path is a symbolic link".to_string(),
+        };
+    }
+    if !meta.is_file() {
+        return LatchLoadState::EngagedCorrupt {
+            detail: "latch path is not a regular file".to_string(),
+        };
+    }
+    if meta.len() > MAX_ESTOP_LATCH_BYTES as u64 {
+        return LatchLoadState::EngagedCorrupt {
+            detail: format!(
+                "latch file exceeds {MAX_ESTOP_LATCH_BYTES} byte limit ({} bytes)",
+                meta.len()
+            ),
+        };
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            return LatchLoadState::EngagedCorrupt {
+                detail: format!("could not open latch file: {err}"),
+            };
+        }
+    };
+    let opened = match file.metadata() {
+        Ok(opened) => opened,
+        Err(err) => {
+            return LatchLoadState::EngagedCorrupt {
+                detail: format!("could not stat open latch descriptor: {err}"),
+            };
+        }
+    };
+    if !opened.is_file() {
+        return LatchLoadState::EngagedCorrupt {
+            detail: "opened latch descriptor is not a regular file".to_string(),
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return LatchLoadState::EngagedCorrupt {
+                detail: "latch file changed while opening".to_string(),
+            };
+        }
+        let mode = opened.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = format_args!("{mode:o}"),
+                "cerulion_remoted: e-stop latch file is accessible to other users; keeping e-stop engaged"
+            );
+        }
+    }
+    let mut bytes = Vec::new();
+    if let Err(err) = file
+        .take((MAX_ESTOP_LATCH_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        return LatchLoadState::EngagedCorrupt {
+            detail: format!("could not read latch file: {err}"),
+        };
+    }
+    match EstopLatchRecord::parse_strict(&bytes) {
+        Ok(record) => LatchLoadState::Engaged(record),
+        Err(detail) => LatchLoadState::EngagedCorrupt { detail },
+    }
+}
+
+/// Read up to `max_bytes` from `path` only if it is a verified non-symlink
+/// regular file, using `O_NOFOLLOW | O_NONBLOCK` on Unix so a FIFO, symlink,
+/// or oversized corrupt latch file can never hang or exhaust memory during
+/// `clear-estop`.
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Outcome of a successful [`EstopLease::clear`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearOutcome {
+    /// True when the e-stop was engaged prior to this clear.
+    pub was_engaged: bool,
+    /// Previous engager identity when the latch was engaged.
+    pub previous_by: Option<String>,
+    /// Monotonic engage sequence observed when the clear succeeded.
+    pub seen_seq: u64,
+}
+
+#[cfg(any(test, feature = "test-seam"))]
+type PersistHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct PersistCoalescerState {
+    pending: Option<(u64, String, String)>,
+    completed_gen: u64,
+    last_ok_gen: u64,
+    last_error: Option<(u64, String)>,
+    worker_running: bool,
+    worker_spawns: u64,
+}
+
+struct PersistCoalescer {
+    state: Mutex<PersistCoalescerState>,
+    progress: tokio::sync::watch::Sender<u64>,
+}
+
+impl PersistCoalescer {
+    fn new() -> Self {
+        let (progress, _rx) = tokio::sync::watch::channel(0u64);
+        Self {
+            state: Mutex::new(PersistCoalescerState::default()),
+            progress,
+        }
+    }
+}
 
 /// The robot's control lease and the count of e-stop engages waiting for its
-/// lock or holding it. Clones share both, so the e-stop verb and the act
-/// verbs that share a lease are built from clones of one `EstopLease`.
-#[derive(Clone, Debug)]
+/// lock or holding it, optionally backed by `<data_dir>/estop.latch`. Clones
+/// share all state, so the e-stop verbs, act verbs, `restart` gate, and rcp
+/// plane are built from clones of one `EstopLease`.
+#[derive(Clone)]
 pub struct EstopLease {
     lease: Arc<Mutex<ControlLease>>,
     engaging: Arc<AtomicUsize>,
+    epoch: u64,
+    engage_seq: Arc<AtomicU64>,
+    cleared_through_seq: Arc<AtomicU64>,
+    latch_io: Arc<Mutex<()>>,
+    persister: Arc<PersistCoalescer>,
+    latch_file: Option<PathBuf>,
+    clock: RemotedClock,
+    #[cfg(any(test, feature = "test-seam"))]
+    on_persist_for_test: Option<PersistHook>,
+}
+
+impl std::fmt::Debug for EstopLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EstopLease")
+            .field("epoch", &self.epoch)
+            .field("engage_seq", &self.engage_seq.load(Ordering::Relaxed))
+            .field(
+                "cleared_through_seq",
+                &self.cleared_through_seq.load(Ordering::Relaxed),
+            )
+            .field("latch_file", &self.latch_file)
+            .finish()
+    }
 }
 
 impl EstopLease {
-    /// `lease` with a count of its own, at zero. An engage through another
-    /// `EstopLease` over the same lease is not counted on this one.
+    /// `lease` with a count of its own, at zero, with no on-disk latch file.
+    /// An engage through another `EstopLease` over the same lease is not
+    /// counted on this one.
     pub fn new(lease: Arc<Mutex<ControlLease>>) -> Self {
         EstopLease {
             lease,
             engaging: Arc::new(AtomicUsize::new(0)),
+            epoch: generate_epoch(),
+            engage_seq: Arc::new(AtomicU64::new(0)),
+            cleared_through_seq: Arc::new(AtomicU64::new(0)),
+            latch_io: Arc::new(Mutex::new(())),
+            persister: Arc::new(PersistCoalescer::new()),
+            latch_file: None,
+            clock: RemotedClock::wall(),
+            #[cfg(any(test, feature = "test-seam"))]
+            on_persist_for_test: None,
         }
+    }
+
+    /// Open a persisted `EstopLease` backed by `latch_file`.
+    ///
+    /// On startup, if `latch_file` (or its incomplete `.clearing` marker)
+    /// exists, the lease initializes with e-stop ENGAGED and `engage_seq = 1`.
+    /// Any corrupt, truncated, unreadable, oversized, symlinked, or non-regular
+    /// entry fails closed (engages the latch) and logs a warning.
+    pub fn open(lease: Arc<Mutex<ControlLease>>, latch_file: PathBuf, clock: RemotedClock) -> Self {
+        let mut initial_seq = 0u64;
+        match load_latch_file(&latch_file) {
+            LatchLoadState::Clear => {}
+            LatchLoadState::Engaged(record) => {
+                tracing::warn!(
+                    path = %latch_file.display(),
+                    actor = %record.actor,
+                    reason = %record.reason,
+                    engaged_at_unix_ms = record.engaged_at_unix_ms,
+                    "cerulion_remoted: persisted e-stop latch found on startup; starting with e-stop ENGAGED"
+                );
+                let mut guard = lease.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.engage_estop(&record.actor);
+                initial_seq = 1;
+            }
+            LatchLoadState::EngagedCorrupt { detail } => {
+                tracing::warn!(
+                    path = %latch_file.display(),
+                    error = %detail,
+                    "cerulion_remoted: corrupt or unreadable e-stop latch file on startup; failing closed with e-stop ENGAGED"
+                );
+                let mut guard = lease.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.engage_estop(CORRUPT_LATCH_ACTOR);
+                initial_seq = 1;
+            }
+        }
+        EstopLease {
+            lease,
+            engaging: Arc::new(AtomicUsize::new(0)),
+            epoch: generate_epoch(),
+            engage_seq: Arc::new(AtomicU64::new(initial_seq)),
+            cleared_through_seq: Arc::new(AtomicU64::new(0)),
+            latch_io: Arc::new(Mutex::new(())),
+            persister: Arc::new(PersistCoalescer::new()),
+            latch_file: Some(latch_file),
+            clock,
+            #[cfg(any(test, feature = "test-seam"))]
+            on_persist_for_test: None,
+        }
+    }
+
+    /// Test-only hook invoked right before writing `estop.latch` inside
+    /// [`EstopLease::persist_engaged`], so tests can stall disk persistence
+    /// while verifying immediate stop delivery to rcpd.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn with_on_persist_for_test(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_persist_for_test = Some(Arc::new(hook));
+        self
     }
 
     /// The control lease.
@@ -45,8 +466,43 @@ impl EstopLease {
         &self.lease
     }
 
+    /// The persisted latch file path, if configured.
+    pub fn latch_file(&self) -> Option<&Path> {
+        self.latch_file.as_deref()
+    }
+
+    /// Non-zero per-instance random epoch distinguishing daemon restarts when
+    /// ordering remote e-stop and clear calls to `cerulion-rcpd`.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Monotonic counter bumped on every engage call.
+    pub fn engage_seq(&self) -> u64 {
+        self.engage_seq.load(Ordering::SeqCst)
+    }
+
+    /// True if an authorized clear has already committed at or past
+    /// `engage_gen`, so any delayed persistence or downstream send for
+    /// `engage_gen` is stale and must not re-latch state.
+    pub fn is_generation_cleared(&self, engage_gen: u64) -> bool {
+        self.cleared_through_seq.load(Ordering::SeqCst) >= engage_gen
+    }
+
+    /// The actor that currently holds the e-stop latch, or `None` if clear.
+    /// A poisoned lease lock reports a fail-closed actor string.
+    pub fn latched_actor(&self) -> Option<String> {
+        match self.lease.lock() {
+            Ok(guard) => match guard.estop() {
+                EstopState::Clear => None,
+                EstopState::Engaged { by } => Some(by.clone()),
+            },
+            Err(_) => Some(CORRUPT_LATCH_ACTOR.to_string()),
+        }
+    }
+
     /// Lock the control lease. An engage through this lock is not counted;
-    /// [`EstopLease::engage`] is.
+    /// [`EstopLease::engage_in_memory`] / [`EstopLease::engage`] is.
     pub fn lock(&self) -> LockResult<MutexGuard<'_, ControlLease>> {
         self.lease.lock()
     }
@@ -56,14 +512,414 @@ impl EstopLease {
         self.lease.try_lock()
     }
 
-    /// Engage the e-stop for `session`: count the engage in, wait for the
-    /// lease's lock (a poisoned lock is taken as it is), engage the latch,
-    /// release the lock, and count the engage out, also on a panic. Returns
-    /// the safe frame now in force.
-    pub fn engage(&self, session: &str) -> SafeFrame {
+    /// Engage the in-memory e-stop latch immediately with zero disk I/O and
+    /// return `(SafeFrame, engage_gen)`. Callers that forward the stop to
+    /// `cerulion-rcpd` call this first, dispatch to rcpd immediately using
+    /// `engage_gen`, and then call [`EstopLease::persist_engaged`] without
+    /// delaying stop delivery.
+    pub fn engage_in_memory(&self, session: &str) -> (SafeFrame, u64) {
         let _counted = CountedIn::new(&self.engaging);
-        let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
-        lease.engage_estop(session)
+        let engage_gen = self.engage_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let safe = {
+            let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
+            lease.engage_estop(session)
+        };
+        (safe, engage_gen)
+    }
+
+    /// Durably persist `<data_dir>/estop.latch` for an engage admitted at
+    /// `engage_gen`, returning any I/O error after logging it loudly. If an
+    /// authorized clear has already committed at or past `engage_gen`, this is
+    /// a no-op returning `Ok(())` so a delayed write never resurrects a
+    /// superseded stop. Disk failures never clear the in-memory e-stop.
+    pub fn persist_engaged_result(
+        &self,
+        session: &str,
+        reason: &str,
+        engage_gen: u64,
+    ) -> io::Result<()> {
+        let Some(path) = &self.latch_file else {
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(hook) = &self.on_persist_for_test {
+            hook();
+        }
+        let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_generation_cleared(engage_gen) {
+            return Ok(());
+        }
+        // Re-assert engagement under latch_io so memory and disk stay aligned,
+        // and read the effective engager identity (idempotent engage preserves
+        // the first engager).
+        let effective_actor = {
+            let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_generation_cleared(engage_gen) {
+                return Ok(());
+            }
+            lease.engage_estop(session);
+            match lease.estop() {
+                EstopState::Engaged { by } => by.clone(),
+                EstopState::Clear => session.to_string(),
+            }
+        };
+        let record = EstopLatchRecord {
+            schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+            engaged_at_unix_ms: self.clock.now_ns() / 1_000_000,
+            reason: sanitize_latch_field(reason, MAX_LATCH_REASON_BYTES),
+            actor: sanitize_actor(&effective_actor),
+        };
+        match serialize_latch_record(&record)
+            .and_then(|bytes| private_file::write_private_atomic(path, &bytes))
+        {
+            Ok(()) => {
+                // Clean up any leftover `.clearing` marker once the active
+                // latch is durably written.
+                let clearing = clearing_marker_path(path);
+                let _ = private_file::remove_file_durable(&clearing);
+                Ok(())
+            }
+            Err(err) => {
+                tracing::error!(
+                    path = %path.display(),
+                    actor = %record.actor,
+                    error = %err,
+                    "cerulion_remoted: failed to persist e-stop latch file; in-memory e-stop remains ENGAGED"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Durably persist `<data_dir>/estop.latch` for an engage admitted at
+    /// `engage_gen`. Any disk error is logged loudly and never clears the
+    /// in-memory e-stop.
+    pub fn persist_engaged(&self, session: &str, reason: &str, engage_gen: u64) {
+        let _ = self.persist_engaged_result(session, reason, engage_gen);
+    }
+
+    /// Coalesce background persistence of `<data_dir>/estop.latch` for
+    /// `engage_gen` onto a single blocking worker per `EstopLease`, so repeated
+    /// stops never build an unbounded queue on Tokio's blocking pool while
+    /// downstream delivery to `cerulion-rcpd` proceeds immediately.
+    pub(crate) fn schedule_persist(
+        &self,
+        session: &str,
+        reason: &str,
+        engage_gen: u64,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        if self.latch_file.is_none() {
+            return;
+        }
+        let should_spawn = {
+            let mut state = self
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.completed_gen >= engage_gen && state.last_ok_gen >= engage_gen {
+                return;
+            }
+            if state
+                .pending
+                .as_ref()
+                .is_none_or(|(pending_gen, _, _)| engage_gen >= *pending_gen)
+            {
+                state.pending = Some((engage_gen, session.to_string(), reason.to_string()));
+            }
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                state.worker_spawns = state.worker_spawns.saturating_add(1);
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let lease = self.clone();
+        runtime.spawn_blocking(move || {
+            struct WorkerGuard {
+                persister: Arc<PersistCoalescer>,
+                active_gen: Option<u64>,
+            }
+            impl Drop for WorkerGuard {
+                fn drop(&mut self) {
+                    let mut state = self
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(failed_gen) = self.active_gen.take() {
+                        state.completed_gen = state.completed_gen.max(failed_gen);
+                        state.last_error = Some((
+                            failed_gen,
+                            "e-stop latch persistence worker aborted".to_string(),
+                        ));
+                    }
+                    state.worker_running = false;
+                    let completed = state.completed_gen;
+                    drop(state);
+                    let _ = self.persister.progress.send(completed);
+                }
+            }
+            let mut guard = WorkerGuard {
+                persister: lease.persister.clone(),
+                active_gen: None,
+            };
+            loop {
+                let next = {
+                    let mut state = lease
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match state.pending.take() {
+                        Some(item) => Some(item),
+                        None => {
+                            state.worker_running = false;
+                            None
+                        }
+                    }
+                };
+                let Some((target_gen, actor, reason)) = next else {
+                    guard.active_gen = None;
+                    return;
+                };
+                guard.active_gen = Some(target_gen);
+                let result = lease.persist_engaged_result(&actor, &reason, target_gen);
+                guard.active_gen = None;
+                let completed = {
+                    let mut state = lease
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.completed_gen = state.completed_gen.max(target_gen);
+                    match result {
+                        Ok(()) => {
+                            state.last_ok_gen = state.last_ok_gen.max(target_gen);
+                        }
+                        Err(err) => {
+                            state.last_error = Some((target_gen, err.to_string()));
+                        }
+                    }
+                    state.completed_gen
+                };
+                let _ = lease.persister.progress.send(completed);
+            }
+        });
+    }
+
+    /// Wait until the coalesced persistence worker has finished covering
+    /// `target_gen`. Returns `Ok(())` when `estop.latch` was durably written
+    /// (or cleanly superseded by an authorized `clear-estop`), or `Err` if
+    /// persisting the latch failed.
+    pub(crate) async fn wait_for_persist(&self, target_gen: u64) -> Result<(), String> {
+        if self.latch_file.is_none() {
+            return Ok(());
+        }
+        let mut rx = self.persister.progress.subscribe();
+        loop {
+            {
+                let state = self
+                    .persister
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.completed_gen >= target_gen {
+                    if state.last_ok_gen >= target_gen || self.is_generation_cleared(target_gen) {
+                        return Ok(());
+                    }
+                    let msg = state
+                        .last_error
+                        .as_ref()
+                        .map(|(_, e)| e.clone())
+                        .unwrap_or_else(|| "e-stop latch persistence failed".to_string());
+                    return Err(msg);
+                }
+            }
+            if rx.changed().await.is_err() {
+                return Err("e-stop latch persistence notifier closed".to_string());
+            }
+        }
+    }
+
+    /// Total number of coalesced persistence workers spawned for this lease.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn persist_worker_spawns_for_test(&self) -> u64 {
+        self.persister
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker_spawns
+    }
+
+    /// Engage the e-stop for `session` using the default reason and persist
+    /// `<data_dir>/estop.latch` when configured.
+    pub fn engage(&self, session: &str) -> SafeFrame {
+        self.engage_with_reason(session, DEFAULT_ENGAGE_REASON)
+    }
+
+    /// Engage the e-stop for `session` with `reason` in memory and persist
+    /// `<data_dir>/estop.latch` when configured.
+    pub fn engage_with_reason(&self, session: &str, reason: &str) -> SafeFrame {
+        let (safe, engage_gen) = self.engage_in_memory(session);
+        self.persist_engaged(session, reason, engage_gen);
+        safe
+    }
+
+    /// Clear the e-stop latch using a two-phase marker move
+    /// (`estop.latch` -> `estop.latch.clearing`), unlinking and fsyncing the
+    /// parent directory before clearing in-memory state. If unlink or parent
+    /// directory sync fails, or if a concurrent engage overtakes the clear,
+    /// `estop.latch` is preserved/restored on disk and in-memory state remains
+    /// engaged.
+    pub fn clear(&self) -> Result<ClearOutcome, RemotedError> {
+        self.clear_with_hooks(|_| {}, private_file::sync_parent_dir)
+    }
+
+    fn clear_with_hooks(
+        &self,
+        before_unlink: impl FnOnce(&Path),
+        sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<ClearOutcome, RemotedError> {
+        let seen_seq = self.engage_seq.load(Ordering::SeqCst);
+        let _io = self
+            .latch_io
+            .lock()
+            .map_err(|_| RemotedError::EstopLatchPoisoned)?;
+        if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
+            return Err(RemotedError::EstopClearOvertaken);
+        }
+        if self.lease.is_poisoned() {
+            return Err(RemotedError::EstopLatchPoisoned);
+        }
+
+        let mut recovery_bytes: Option<Vec<u8>> = None;
+        if let Some(path) = &self.latch_file {
+            let clearing = clearing_marker_path(path);
+            let current_actor = self
+                .latched_actor()
+                .unwrap_or_else(|| CORRUPT_LATCH_ACTOR.to_string());
+            let record = EstopLatchRecord {
+                schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+                engaged_at_unix_ms: self.clock.now_ns() / 1_000_000,
+                reason: DEFAULT_ENGAGE_REASON.to_string(),
+                actor: sanitize_actor(&current_actor),
+            };
+            let fallback = serialize_latch_record(&record).map_err(RemotedError::EstopLatchIo)?;
+
+            // First check that `path` is not a directory and move it to
+            // `<latch>.clearing`. Both paths fail closed on startup.
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(RemotedError::EstopLatchIo(io::Error::other(
+                        "e-stop latch path is a directory",
+                    )));
+                }
+                Ok(_) => {
+                    // Preserve original bytes only when it is a verified small
+                    // regular file (bounded non-blocking no-follow read); fall
+                    // back to a structured record for FIFOs, symlinks, or
+                    // oversized corrupt entries.
+                    let preserved =
+                        read_bounded_regular_file(path, MAX_ESTOP_LATCH_BYTES).unwrap_or(fallback);
+                    std::fs::rename(path, &clearing).map_err(RemotedError::EstopLatchIo)?;
+                    recovery_bytes = Some(preserved);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if std::fs::symlink_metadata(&clearing).is_ok() {
+                        let preserved = read_bounded_regular_file(&clearing, MAX_ESTOP_LATCH_BYTES)
+                            .unwrap_or(fallback);
+                        recovery_bytes = Some(preserved);
+                    }
+                }
+                Err(err) => return Err(RemotedError::EstopLatchIo(err)),
+            }
+
+            // Test seam / pre-unlink overtake check: if an engage arrived
+            // between clear's initial check and unlink, roll back the rename
+            // so `estop.latch` stays intact and never vanishes.
+            before_unlink(&clearing);
+            if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
+                if std::fs::symlink_metadata(&clearing).is_ok() {
+                    let _ = std::fs::rename(&clearing, path);
+                }
+                return Err(RemotedError::EstopClearOvertaken);
+            }
+
+            // Then remove the clearing marker and sync the parent directory.
+            match std::fs::remove_file(&clearing) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    // Marker still on disk (fail-closed); best-effort restore active name.
+                    let _ = std::fs::rename(&clearing, path);
+                    return Err(RemotedError::EstopLatchIo(err));
+                }
+            }
+            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                if parent.exists() {
+                    if let Err(err) = sync_dir(parent) {
+                        // Directory sync failed after unlink: restore `estop.latch`
+                        // on disk so a daemon restart never sees an absent latch.
+                        if let Some(bytes) = &recovery_bytes {
+                            if let Err(restore_err) =
+                                private_file::write_private_atomic_no_dir_sync(path, bytes)
+                            {
+                                tracing::error!(
+                                    path = %path.display(),
+                                    error = %restore_err,
+                                    "cerulion_remoted: failed to restore e-stop latch after directory sync error"
+                                );
+                            }
+                        }
+                        return Err(RemotedError::EstopLatchIo(err));
+                    }
+                }
+            }
+        }
+
+        let mut lease = match self.lease.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let (Some(path), Some(bytes)) = (&self.latch_file, &recovery_bytes) {
+                    let _ = private_file::write_private_atomic(path, bytes);
+                }
+                return Err(RemotedError::EstopLatchPoisoned);
+            }
+        };
+        if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
+            drop(lease);
+            // An engage arrived during unlink/sync: restore `estop.latch` while
+            // still holding `latch_io` before reporting `EstopClearOvertaken`.
+            if let (Some(path), Some(bytes)) = (&self.latch_file, &recovery_bytes) {
+                if let Err(restore_err) = private_file::write_private_atomic(path, bytes) {
+                    tracing::error!(
+                        path = %path.display(),
+                        error = %restore_err,
+                        "cerulion_remoted: failed to restore e-stop latch after overtaken clear"
+                    );
+                }
+            }
+            return Err(RemotedError::EstopClearOvertaken);
+        }
+        let (was_engaged, previous_by) = match lease.estop() {
+            EstopState::Clear => (false, None),
+            EstopState::Engaged { by } => (true, Some(by.clone())),
+        };
+        self.cleared_through_seq
+            .fetch_max(seen_seq, Ordering::SeqCst);
+        lease.clear_estop();
+        Ok(ClearOutcome {
+            was_engaged,
+            previous_by,
+            seen_seq,
+        })
     }
 
     /// True from when an engage counts itself in until it counts itself out,
@@ -97,6 +953,38 @@ impl From<Arc<Mutex<ControlLease>>> for EstopLease {
     }
 }
 
+fn serialize_latch_record(record: &EstopLatchRecord) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(record)
+        .map_err(|err| io::Error::other(format!("serialize e-stop latch record: {err}")))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn sanitize_latch_field(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
+fn sanitize_actor(raw: &str) -> String {
+    let cleaned = sanitize_latch_field(raw, MAX_LATCH_ACTOR_BYTES);
+    if cleaned.is_empty() {
+        UNKNOWN_ACTOR.to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Adds one to a count when made and takes it off when dropped.
 struct CountedIn<'a>(&'a AtomicUsize);
 
@@ -121,6 +1009,14 @@ mod tests {
 
     fn lease() -> EstopLease {
         EstopLease::new(Arc::new(Mutex::new(ControlLease::new(1_000_000_000))))
+    }
+
+    fn persisted_lease(path: PathBuf, now_ns: u64) -> EstopLease {
+        EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            path,
+            RemotedClock::fixed(now_ns),
+        )
     }
 
     #[test]
@@ -188,9 +1084,6 @@ mod tests {
 
     #[test]
     fn an_engage_counted_while_holds_waits_for_the_lease_lock_holds() {
-        // The lock-free read has already passed when the engage counts in:
-        // `holds_under_lock` is the part of `holds` that waits for the lock,
-        // so the count must be read again once the lock is taken.
         let l = lease();
         let held = l.lock().unwrap();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -207,7 +1100,6 @@ mod tests {
             std::thread::yield_now();
         }
         let reached = started.load(Ordering::SeqCst);
-        // The reader cannot return before the lock is released.
         let early = rx.try_recv().is_ok();
         let counted = CountedIn::new(&l.engaging);
         drop(held);
@@ -221,5 +1113,385 @@ mod tests {
             Ok(true),
             "an engage counted while holds() waited for the lock was missed"
         );
+    }
+
+    #[test]
+    fn engage_persists_0600_latch_survives_restart_and_clear_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let now_ms = 1_700_000_123_456u64;
+
+        let first = persisted_lease(path.clone(), now_ms * 1_000_000);
+        assert!(!first.holds());
+        assert!(!path.exists());
+
+        first.engage_with_reason("operator-key-01", "belt jam");
+        assert!(first.holds());
+        assert!(path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "latch file must be mode 0600");
+        }
+
+        let raw = std::fs::read(&path).unwrap();
+        let record = EstopLatchRecord::parse_strict(&raw).unwrap();
+        assert_eq!(
+            record,
+            EstopLatchRecord {
+                schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+                engaged_at_unix_ms: now_ms,
+                reason: "belt jam".to_string(),
+                actor: "operator-key-01".to_string(),
+            }
+        );
+
+        // Simulated restart from the same data directory starts engaged.
+        let restarted = persisted_lease(path.clone(), (now_ms + 5000) * 1_000_000);
+        assert!(restarted.holds());
+        assert_eq!(
+            restarted.latched_actor().as_deref(),
+            Some("operator-key-01")
+        );
+        assert_eq!(restarted.engage_seq(), 1);
+
+        // Authorized clear removes the file and clears in-memory state.
+        let cleared = restarted.clear().unwrap();
+        assert!(cleared.was_engaged);
+        assert_eq!(cleared.previous_by.as_deref(), Some("operator-key-01"));
+        assert!(!restarted.holds());
+        assert!(!path.exists());
+        assert!(!clearing_marker_path(&path).exists());
+
+        // Restarting again after clear starts clear.
+        let after_clear = persisted_lease(path, (now_ms + 10_000) * 1_000_000);
+        assert!(!after_clear.holds());
+    }
+
+    #[test]
+    fn corrupt_truncated_wrong_schema_and_wrong_type_latch_files_fail_closed() {
+        let bad_payloads: &[&[u8]] = &[
+            b"",
+            b"{",
+            b"not json at all",
+            br#"{"schema_version":2,"engaged_at_unix_ms":1,"reason":"x","actor":"a"}"#,
+            br#"{"schema_version":1,"engaged_at_unix_ms":1,"reason":"x","actor":""}"#,
+            br#"{"schema_version":1,"engaged_at_unix_ms":1,"reason":"x","actor":"a","extra":true}"#,
+            br#"{"schema_version":1,"engaged_at_unix_ms":1,"reason":"bad\nline","actor":"a"}"#,
+        ];
+
+        for payload in bad_payloads {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("estop.latch");
+            std::fs::write(&path, payload).unwrap();
+            let loaded = persisted_lease(path.clone(), 0);
+            assert!(
+                loaded.holds(),
+                "corrupt payload {:?} must fail closed",
+                String::from_utf8_lossy(payload)
+            );
+            assert_eq!(loaded.latched_actor().as_deref(), Some(CORRUPT_LATCH_ACTOR));
+            // Clearing a corrupt regular file still removes it and clears the latch.
+            let cleared = loaded.clear().unwrap();
+            assert!(cleared.was_engaged);
+            assert!(!loaded.holds());
+            assert!(!path.exists());
+        }
+
+        // Oversized latch file fails closed.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("estop.latch");
+            std::fs::write(&path, vec![b' '; MAX_ESTOP_LATCH_BYTES + 1]).unwrap();
+            let loaded = persisted_lease(path, 0);
+            assert!(loaded.holds(), "oversized latch file must fail closed");
+        }
+
+        // Wrong-type entry (directory at latch path) fails closed on load AND
+        // refuses to clear because unlink fails.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("estop.latch");
+            std::fs::create_dir(&path).unwrap();
+            let loaded = persisted_lease(path.clone(), 0);
+            assert!(loaded.holds(), "directory at latch path must fail closed");
+            assert!(
+                matches!(loaded.clear(), Err(RemotedError::EstopLatchIo(_))),
+                "clear must fail when latch path cannot be unlinked"
+            );
+            assert!(
+                loaded.holds(),
+                "failed unlink must leave e-stop engaged in memory"
+            );
+            assert!(path.is_dir());
+        }
+
+        // Symlink at latch path fails closed on load.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            let valid = serialize_latch_record(&EstopLatchRecord {
+                schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+                engaged_at_unix_ms: 42,
+                reason: "ok".into(),
+                actor: "actor".into(),
+            })
+            .unwrap();
+            std::fs::write(&target, valid).unwrap();
+            let link = dir.path().join("estop.latch");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let loaded = persisted_lease(link, 0);
+            assert!(loaded.holds(), "symlink at latch path must fail closed");
+            assert_eq!(loaded.latched_actor().as_deref(), Some(CORRUPT_LATCH_ACTOR));
+        }
+    }
+
+    #[test]
+    fn incomplete_clear_marker_on_startup_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let clearing = clearing_marker_path(&path);
+        let record = serialize_latch_record(&EstopLatchRecord {
+            schema_version: ESTOP_LATCH_SCHEMA_VERSION,
+            engaged_at_unix_ms: 99,
+            reason: "prior stop".into(),
+            actor: "operator-1".into(),
+        })
+        .unwrap();
+        std::fs::write(&clearing, record).unwrap();
+        assert!(!path.exists());
+        let loaded = persisted_lease(path, 0);
+        assert!(loaded.holds(), "incomplete clear marker must fail closed");
+        assert_eq!(loaded.latched_actor().as_deref(), Some("operator-1"));
+    }
+
+    #[test]
+    fn dir_sync_failure_after_unlink_restores_latch_so_restart_stays_engaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let l = persisted_lease(path.clone(), 1_000_000);
+        l.engage_with_reason("operator-1", "halt");
+        assert!(path.exists());
+
+        let err = l
+            .clear_with_hooks(
+                |_| {},
+                |_| Err(io::Error::other("injected parent dir sync failure")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RemotedError::EstopLatchIo(_)));
+        assert!(l.holds(), "in-memory latch stays engaged");
+        assert!(
+            path.exists(),
+            "latch file must be restored on disk after dir sync failure"
+        );
+
+        let restarted = persisted_lease(path, 2_000_000);
+        assert!(
+            restarted.holds(),
+            "daemon restart after failed dir-sync clear must still start engaged"
+        );
+    }
+
+    #[test]
+    fn concurrent_engage_between_clear_check_and_unlink_preserves_latch_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let l = persisted_lease(path.clone(), 1_000_000);
+        l.engage_with_reason("operator-1", "first");
+        assert!(path.exists());
+
+        let concurrent = l.clone();
+        let err = l
+            .clear_with_hooks(
+                |clearing| {
+                    // During the two-phase clear window, the clearing marker is
+                    // on disk (so a crash fails closed) and a new engage lands.
+                    assert!(
+                        clearing.exists(),
+                        "clearing marker must exist before unlink"
+                    );
+                    let _ = concurrent.engage_in_memory("operator-2");
+                },
+                private_file::sync_parent_dir,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RemotedError::EstopClearOvertaken));
+        assert!(l.holds());
+        assert!(
+            path.exists(),
+            "overtaken clear must roll back clearing marker to estop.latch"
+        );
+        assert!(!clearing_marker_path(&path).exists());
+
+        let restarted = persisted_lease(path, 2_000_000);
+        assert!(
+            restarted.holds(),
+            "daemon restart after overtaken clear must still start engaged"
+        );
+    }
+
+    #[test]
+    fn delayed_persist_after_authorized_clear_does_not_resurrect_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let l = persisted_lease(path.clone(), 1_000_000);
+        let (_, seq1) = l.engage_in_memory("operator-1");
+        let cleared = l.clear().unwrap();
+        assert!(cleared.was_engaged);
+        assert_eq!(cleared.seen_seq, seq1);
+        assert!(!l.holds());
+        assert!(!path.exists());
+
+        // Delayed persistence for seq1 must see cleared_through_seq >= seq1 and no-op.
+        l.persist_engaged("operator-1", "late write", seq1);
+        assert!(!l.holds());
+        assert!(
+            !path.exists(),
+            "late persist must not resurrect cleared latch"
+        );
+    }
+
+    #[test]
+    fn clear_refuses_when_an_engage_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let l = persisted_lease(path.clone(), 1_000_000);
+        l.engage("first");
+        let _pending = CountedIn::new(&l.engaging);
+        assert!(matches!(l.clear(), Err(RemotedError::EstopClearOvertaken)));
+        assert!(l.holds());
+        assert!(
+            path.exists(),
+            "overtaken clear must leave latch file intact"
+        );
+    }
+
+    #[test]
+    fn clear_handles_fifo_symlink_and_oversized_corrupt_latch_without_hanging() {
+        // Oversized corrupt file: fails closed on startup, clears cleanly, and
+        // on simulated dir-sync error restores a small structured fallback record.
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("estop.latch");
+        std::fs::write(&oversized, vec![b'x'; MAX_ESTOP_LATCH_BYTES + 65_536]).unwrap();
+        let lease = persisted_lease(oversized.clone(), 1_000_000);
+        assert!(lease.holds(), "oversized latch must fail closed on startup");
+        let err = lease
+            .clear_with_hooks(
+                |_| {},
+                |_| Err(io::Error::other("simulated dir sync error")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RemotedError::EstopLatchIo(_)));
+        let restored_len = std::fs::metadata(&oversized).unwrap().len();
+        assert!(
+            restored_len <= MAX_ESTOP_LATCH_BYTES as u64,
+            "oversized file must be replaced by bounded fallback record, got {restored_len} bytes"
+        );
+        lease.clear().expect("authorized clear succeeds");
+        assert!(!lease.holds());
+        assert!(!oversized.exists());
+
+        // Unix FIFO and symlink: neither blocks nor follows target during clear.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_path = fifo_dir.path().join("estop.latch");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+            let fifo_lease = persisted_lease(fifo_path.clone(), 2_000_000);
+            assert!(fifo_lease.holds(), "FIFO latch must fail closed on startup");
+            let cleared = fifo_lease
+                .clear()
+                .expect("clearing FIFO latch must not hang");
+            assert!(cleared.was_engaged);
+            assert!(!fifo_lease.holds());
+            assert!(std::fs::symlink_metadata(&fifo_path).is_err());
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let target = sym_dir.path().join("target.txt");
+            std::fs::write(&target, b"do-not-follow").unwrap();
+            let sym_path = sym_dir.path().join("estop.latch");
+            std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+            let sym_lease = persisted_lease(sym_path.clone(), 3_000_000);
+            assert!(
+                sym_lease.holds(),
+                "symlink latch must fail closed on startup"
+            );
+            sym_lease.clear().expect("clearing symlink latch succeeds");
+            assert!(!sym_lease.holds());
+            assert!(std::fs::symlink_metadata(&sym_path).is_err());
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"do-not-follow",
+                "clearing symlink must not alter its target"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coalesced_persist_bounds_blocking_workers_under_repeated_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let lease = persisted_lease(path.clone(), 1_000_000).with_on_persist_for_test({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, wake) = &*release;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(30), |done| !*done)
+                    .unwrap();
+            }
+        });
+        let handle = tokio::runtime::Handle::current();
+
+        // First stop starts the single worker and stalls inside the hook.
+        let (_, seq1) = lease.engage_in_memory("actor-1");
+        lease.schedule_persist("actor-1", "rcp estop", seq1, &handle);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Flood 50 more stops while the single worker is stalled: all coalesce
+        // into one pending slot with ZERO additional blocking tasks spawned.
+        let mut last_seq = seq1;
+        for i in 0..50 {
+            let (_, seq) = lease.engage_in_memory(&format!("actor-{i}"));
+            lease.schedule_persist(&format!("actor-{i}"), "rcp estop", seq, &handle);
+            last_seq = seq;
+        }
+        assert_eq!(
+            lease.persist_worker_spawns_for_test(),
+            1,
+            "repeated stops must coalesce onto a single blocking worker"
+        );
+
+        // Release the hook and verify waiters for every generation resolve Ok.
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lease.wait_for_persist(last_seq),
+        )
+        .await
+        .expect("wait_for_persist finishes")
+        .expect("coalesced persist succeeds");
+        assert!(path.exists());
     }
 }

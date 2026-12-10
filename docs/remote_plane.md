@@ -32,15 +32,16 @@ rcpd or the graph, so confirm the stop on the robot. When rcpd answers,
 `cerulion-remoted` logs a warning whose `graph_acknowledged` field says
 whether a graph node answered the frame within 2 s; an answer does not show
 that motion stopped.
-The engaged state lives in `cerulion-remoted`'s memory and holds while that
-daemon runs. Any exit of the daemon clears it: a crash, a stop or restart of
-`cerulion-netd` (which stops the daemon too) or a restart of the machine.
-After a crash, `cerulion-netd` starts the daemon again, after a wait of at
-least 5 s, only while this machine still serves (a live export or
-`CERULION_NETD_LISTEN`). No verb clears the state or reads it back: while you
-need the e-stop engaged, engage it again after a `cerulion-remoted` restart
-or any reconnect. A verb or rcp tool call that it
-refuses says so in its error. rcpd writes its latch to `<receipts>.estop`, where
+The engaged state is persisted atomically to `<state_root>/remoted/estop.latch`
+(mode `0600`, with file and parent directory sync) and holds across
+`cerulion-remoted` restarts, crashes and machine reboots. If `estop.latch` is
+present at startup in any corrupt, unreadable or non-regular form,
+`cerulion-remoted` logs a warning and starts with the e-stop engaged (fail
+closed). An authorized operator or owner on a non-cloud device clears it with
+the `clear-estop` ops verb, which durably removes `estop.latch` before clearing
+in-memory state and syncs `estop_clear` to `cerulion-rcpd`; if removing or
+syncing the latch file fails, the e-stop stays engaged. A verb or rcp tool call
+that it refuses says so in its error. rcpd writes its latch to `<receipts>.estop`, where
 `<receipts>` is its `--receipts` path (see [E-stop](rcp.md#e-stop)), so that
 latch holds across rcpd restarts until its `estop_clear`, or deleting the
 file and restarting rcpd, clears it. If rcpd cannot write the file, it logs
@@ -77,12 +78,11 @@ line. That latch then refuses the mutating calls rcpd holds when the `estop`
 reaches it and has not yet published;
 an `estop` over the rcp plane closes rcpd's own latch too. Fit the robot
 with a hardwired e-stop and rely on it for any stop that must not depend on
-the network, Cerulion's daemons or a graph node. Only the `cerulion-remoted`
-daemon serves
-`engage-estop`, `restart`, the act verbs (`topic-publish`, `service-call`,
-`topic-snapshot`, `topic-echo-once`) and the `cerulion/rcp/1` plane: a process
-that hosts the remote plane as a library refuses each of those verbs with an
-`unsupported_host` error and serves no rcp plane. An Android app can
+the network, Cerulion's daemons or a graph node. Only the `cerulion-remoted` daemon serves
+`engage-estop`, `clear-estop`, `restart`, the act verbs (`topic-publish`,
+`service-call`, `topic-snapshot`, `topic-echo-once`) and the `cerulion/rcp/1`
+plane: a process that hosts the remote plane as a library refuses each of those
+verbs with an `unsupported_host` error and serves no rcp plane. An Android app can
 host the plane in its own process (see
 [Host the paired remote plane](android.md#host-the-paired-remote-plane)); a
 paired desk reads its catalog, schemas and topics there and cannot publish

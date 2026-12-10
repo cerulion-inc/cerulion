@@ -22,7 +22,7 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
-use crate::caller::CALLER_HEADER;
+use crate::caller::{EstopGeneration, CALLER_HEADER, ESTOP_GEN_HEADER};
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::tools::ToolHost;
@@ -129,6 +129,43 @@ fn caller_from_headers(headers: &hyper::HeaderMap) -> Result<Option<String>, Err
     }
 }
 
+/// The [`ESTOP_GEN_HEADER`] in `context`, if present.
+///
+/// # Errors
+///
+/// `invalid_params` when the header appears more than once or fails
+/// [`EstopGeneration::parse`].
+fn remote_estop_gen(
+    context: &RequestContext<RoleServer>,
+) -> Result<Option<EstopGeneration>, ErrorData> {
+    match context.extensions.get::<hyper::http::request::Parts>() {
+        Some(parts) => estop_gen_from_headers(&parts.headers),
+        None => Ok(None),
+    }
+}
+
+/// The [`ESTOP_GEN_HEADER`] in `headers`; see `remote_estop_gen`.
+fn estop_gen_from_headers(
+    headers: &hyper::HeaderMap,
+) -> Result<Option<EstopGeneration>, ErrorData> {
+    let mut values = headers.get_all(ESTOP_GEN_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let parsed = value
+        .to_str()
+        .ok()
+        .filter(|_| values.next().is_none())
+        .and_then(EstopGeneration::parse);
+    match parsed {
+        Some(generation) => Ok(Some(generation)),
+        None => Err(ErrorData::invalid_params(
+            "the e-stop generation header is repeated or malformed",
+            None,
+        )),
+    }
+}
+
 fn unknown_resource(uri: &str) -> ErrorData {
     ErrorData::resource_not_found("unknown resource", Some(serde_json::json!({ "uri": uri })))
 }
@@ -195,11 +232,18 @@ impl ServerHandler for RcpServer {
         let Some(host) = self.tools.as_ref() else {
             return Err(ErrorData::invalid_params("this server has no tools", None));
         };
+        let caller = remote_caller(&context)?;
+        let estop_gen = remote_estop_gen(&context)?;
         let call = host.call(&request.name, request.arguments);
-        match remote_caller(&context)? {
-            Some(caller) => Ok(crate::caller::scope(caller, call).await.into()),
-            None => Ok(call.await.into()),
-        }
+        let result = match (caller, estop_gen) {
+            (Some(caller), Some(generation)) => {
+                crate::caller::scope(caller, crate::caller::estop_gen_scope(generation, call)).await
+            }
+            (Some(caller), None) => crate::caller::scope(caller, call).await,
+            (None, Some(generation)) => crate::caller::estop_gen_scope(generation, call).await,
+            (None, None) => call.await,
+        };
+        Ok(result.into())
     }
 
     async fn read_resource(

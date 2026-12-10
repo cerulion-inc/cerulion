@@ -291,6 +291,16 @@ impl Opened {
     }
 }
 
+/// High-water marks for epoch-scoped remote e-stop generations from
+/// `cerulion-remoted`, guarded by `ToolHost::remote_gen` (never held across
+/// disk or receipt I/O).
+#[derive(Debug, Default, Clone, Copy)]
+struct RemoteEstopEpoch {
+    epoch: u64,
+    max_engage_seq: u64,
+    cleared_through_seq: u64,
+}
+
 /// The tools, the receipt log, the e-stop latch and the journal.
 pub struct ToolHost {
     tools: Vec<ToolSpec>,
@@ -302,8 +312,13 @@ pub struct ToolHost {
     call_lock: tokio::sync::Mutex<()>,
     /// Who clears the latch.
     estop_clear: EstopClear,
-    /// Held while the latch and its file change together.
+    /// Held while the latch file, intent receipt, and journal urgent queue
+    /// change together. Never blocks a fresh `estop` from closing `latch`.
     latch_io: Mutex<()>,
+    /// Fast in-memory lock for remote generation ordering and immediate latch
+    /// admission. Lock order when both locks are taken is strictly
+    /// `latch_io` then `remote_gen`.
+    remote_gen: Mutex<RemoteEstopEpoch>,
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
@@ -449,6 +464,7 @@ impl ToolHost {
             call_lock: tokio::sync::Mutex::new(()),
             estop_clear: EstopClear::Agent,
             latch_io: Mutex::new(()),
+            remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             engages: AtomicU64::new(0),
             call_epoch,
             next_call: AtomicU64::new(1),
@@ -662,21 +678,81 @@ impl ToolHost {
         }
     }
 
+    /// Fast in-memory e-stop admission that runs before any disk I/O or
+    /// `latch_io` contention. Returns `true` after bumping `engages` and
+    /// closing `latch`, or `false` when a tagged remote engage was already
+    /// superseded by a newer clear in the same epoch.
+    fn admit_estop(&self, remote_gen: Option<crate::caller::EstopGeneration>) -> bool {
+        if let Some(generation) = remote_gen {
+            let mut state = self
+                .remote_gen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.epoch == generation.epoch && generation.seq <= state.cleared_through_seq {
+                return false;
+            }
+            if state.epoch != generation.epoch {
+                *state = RemoteEstopEpoch {
+                    epoch: generation.epoch,
+                    max_engage_seq: generation.seq,
+                    cleared_through_seq: 0,
+                };
+            } else {
+                state.max_engage_seq = state.max_engage_seq.max(generation.seq);
+            }
+            self.engages.fetch_add(1, Ordering::SeqCst);
+            self.latch.store(true, Ordering::SeqCst);
+            true
+        } else {
+            // Count the engage, then close the latch, before anything that can
+            // fail or wait.
+            self.engages.fetch_add(1, Ordering::SeqCst);
+            self.latch.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn superseded_estop_refusal(&self, digest: &str) -> CallToolResult {
+        let receipt = self.receipts.try_record(
+            &crate::caller::current(),
+            ESTOP_TOOL,
+            digest,
+            ReceiptOutcome::Error(String::from("estop_superseded")),
+        );
+        let estopped = self.estopped();
+        if let Err(err) = &receipt {
+            log_receipt_not_written(ESTOP_TOOL, err);
+        }
+        refusal(
+            "estop_superseded",
+            "this e-stop was superseded by a newer clear-estop",
+            receipt.as_ref().ok(),
+            json!({ "estopped": estopped }),
+        )
+    }
+
     async fn estop(&self, args: &JsonObject) -> CallToolResult {
-        // Count the engage, then close the latch, before anything that can
-        // fail or wait.
-        self.engages.fetch_add(1, Ordering::SeqCst);
-        self.latch.store(true, Ordering::SeqCst);
+        let remote_gen = crate::caller::estop_gen();
+        // Close the latch immediately (before waiting on `latch_io`, receipts,
+        // or files) for every untagged or fresh tagged e-stop.
+        let admitted = self.admit_estop(remote_gen);
         let reason = reason_arg(args);
         let clean = json!({ "reason": reason });
         let digest = args_digest(&clean);
+        if !admitted {
+            return self.superseded_estop_refusal(&digest);
+        }
         let call_id = self.next_call_id();
         let frame = Journal::frame(call_id, ESTOP_TOOL, &clean);
-        // `engage_latch` returns with the frame queued and `latch_io`
-        // released; its failed writes are logged after that.
-        let (intent, answer) = self
-            .engage_latch(&reason, &digest, call_id, frame)
-            .log_failures(&self.latch_file);
+        // `engage_latch_io` returns with the frame queued and `latch_io`
+        // released; its failed writes are logged after that. If a matching
+        // clear committed in the gap between `admit_estop` and `latch_io`,
+        // `engage_latch_io` avoids re-latching rcpd.
+        let engaged = match self.engage_latch_io(&reason, &digest, call_id, frame, remote_gen) {
+            Ok(engaged) => engaged,
+            Err(superseded) => return superseded,
+        };
+        let (intent, answer) = engaged.log_failures(&self.latch_file);
         tracing::warn!(reason = %reason, "e-stop engaged");
         let answer = answer.await;
         let (result, graph_error) = match answer {
@@ -706,13 +782,7 @@ impl ToolHost {
         CallToolResult::success(vec![ContentBlock::text(body.to_string())])
     }
 
-    /// The locked half of `estop`, after its lock-free close: inside
-    /// `latch_io`, close the latch again, write the file when it is absent,
-    /// write the `intent` receipt, and queue the e-stop frame on the journal's
-    /// urgent queue. A clear that takes the lock next queues its own frame
-    /// after this one. Writes neither error line itself: a failed file or
-    /// receipt write is returned in the [`Engaged`], with the future that
-    /// waits for the graph's answer.
+    #[cfg(test)]
     fn engage_latch(
         &self,
         reason: &str,
@@ -721,7 +791,57 @@ impl ToolHost {
         frame: String,
     ) -> Engaged<impl std::future::Future<Output = Result<Value, JournalError>> + Send + 'static>
     {
+        self.engage_latch_with_gen(reason, digest, call_id, frame, None)
+            .expect("untagged engage is never superseded")
+    }
+
+    #[cfg(test)]
+    fn engage_latch_with_gen(
+        &self,
+        reason: &str,
+        digest: &str,
+        call_id: u64,
+        frame: String,
+        remote_gen: Option<crate::caller::EstopGeneration>,
+    ) -> Result<
+        Engaged<impl std::future::Future<Output = Result<Value, JournalError>> + Send + 'static>,
+        CallToolResult,
+    > {
+        if !self.admit_estop(remote_gen) {
+            return Err(self.superseded_estop_refusal(digest));
+        }
+        self.engage_latch_io(reason, digest, call_id, frame, remote_gen)
+    }
+
+    /// The locked I/O half of `estop`, after `admit_estop` has already closed
+    /// `latch` without waiting on slow disk writes: inside `latch_io`, re-check
+    /// remote generation supersession (in case a matching clear committed
+    /// before `latch_io` was acquired), re-assert `latch = true`, write the
+    /// file when absent, write the `intent` receipt, and queue the e-stop frame
+    /// on the journal's urgent queue.
+    fn engage_latch_io(
+        &self,
+        reason: &str,
+        digest: &str,
+        call_id: u64,
+        frame: String,
+        remote_gen: Option<crate::caller::EstopGeneration>,
+    ) -> Result<
+        Engaged<impl std::future::Future<Output = Result<Value, JournalError>> + Send + 'static>,
+        CallToolResult,
+    > {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(generation) = remote_gen {
+            let state = self
+                .remote_gen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.epoch == generation.epoch && generation.seq <= state.cleared_through_seq {
+                drop(state);
+                drop(_io);
+                return Err(self.superseded_estop_refusal(digest));
+            }
+        }
         // Closed again under the lock: a clear that opened the latch after
         // the lock-free close has released the lock by now.
         self.latch.store(true, Ordering::SeqCst);
@@ -736,27 +856,39 @@ impl ToolHost {
             digest,
             ReceiptOutcome::Intent,
         );
-        Engaged {
+        Ok(Engaged {
             intent,
             latch_file_error,
             answer: self.journal.urgent(call_id, frame, ESTOP_TIMEOUT),
-        }
+        })
     }
 
     /// The locked half of `estop_clear`: inside `latch_io`, refuse when an
-    /// `estop` was called since `seen` was read from `engages` (receipted
+    /// `estop` was called since `seen` was read from `engages` or when a newer
+    /// remote engage generation in the same epoch already arrived (receipted
     /// `error:estop_overtaken`, nothing changed); otherwise write the `intent`
-    /// receipt, delete the file and open the latch. Writes no error line
-    /// itself: why a receipt was not written is returned in the [`Opened`],
-    /// with the intent and whether the latch was closed, or the refusal.
+    /// receipt, delete the file, re-check under `remote_gen` before advancing
+    /// `cleared_through_seq` and opening `latch` so a concurrent fresh `estop`
+    /// that closed `latch` during slow disk I/O is never opened.
     fn open_latch(&self, digest: &str, seen: u64) -> Opened {
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         let caller = crate::caller::current();
+        let remote_gen = crate::caller::estop_gen();
         let record = |outcome: ReceiptOutcome| {
             self.receipts
                 .try_record(&caller, ESTOP_CLEAR_TOOL, digest, outcome)
         };
-        if self.engages.load(Ordering::SeqCst) != seen {
+        let overtaken_now = || {
+            let state = self
+                .remote_gen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.engages.load(Ordering::SeqCst) != seen
+                || remote_gen.is_some_and(|generation| {
+                    state.epoch == generation.epoch && state.max_engage_seq > generation.seq
+                })
+        };
+        if overtaken_now() {
             let overtaken = record(ReceiptOutcome::Error(String::from("estop_overtaken")));
             return Opened::refused(overtaken, |receipt| {
                 refusal(
@@ -798,7 +930,43 @@ impl ToolHost {
                 });
             }
         }
-        Opened::cleared(intent, self.latch.swap(false, Ordering::SeqCst))
+        let mut state = self
+            .remote_gen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let overtaken_during_io = self.engages.load(Ordering::SeqCst) != seen
+            || remote_gen.is_some_and(|generation| {
+                state.epoch == generation.epoch && state.max_engage_seq > generation.seq
+            });
+        if overtaken_during_io {
+            self.latch.store(true, Ordering::SeqCst);
+            drop(state);
+            // Restore the latch file since an estop arrived while clearing.
+            let _ = write_synced(&self.latch_file, "overtaken during clear\n");
+            let overtaken = record(ReceiptOutcome::Error(String::from("estop_overtaken")));
+            return Opened::refused(overtaken, |receipt| {
+                refusal(
+                    "estop_overtaken",
+                    "an estop engaged after the clear was requested; the e-stop is engaged",
+                    receipt,
+                    json!({ "estopped": self.estopped() }),
+                )
+            });
+        }
+        if let Some(generation) = remote_gen {
+            if state.epoch != generation.epoch {
+                *state = RemoteEstopEpoch {
+                    epoch: generation.epoch,
+                    max_engage_seq: 0,
+                    cleared_through_seq: generation.seq,
+                };
+            } else {
+                state.cleared_through_seq = state.cleared_through_seq.max(generation.seq);
+            }
+        }
+        let was_engaged = self.latch.swap(false, Ordering::SeqCst);
+        drop(state);
+        Opened::cleared(intent, was_engaged)
     }
 
     /// Journal an `estop_clear` frame, latch-gated: an `estop` that closes the
@@ -1113,5 +1281,182 @@ mod tests {
             host.journal_clear(1, frame).await,
             Err(JournalError::Estopped)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_estop_generations_reject_stale_clears_and_stale_engages_and_accept_new_epochs()
+    {
+        use crate::caller::{estop_gen_scope, EstopGeneration};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipts = dir.path().join("log.jsonl");
+        let (host, _latch) = host("remote_gen", &receipts);
+        let epoch1 = 0x1122_3344_5566_7788u64;
+        let epoch2 = 0x8877_6655_4433_2211u64;
+
+        // Newer engage (seq 2) arrives at rcpd BEFORE an older clear (seq 1).
+        let frame = Journal::frame(1, ESTOP_TOOL, &serde_json::json!({}));
+        let _ = host
+            .engage_latch_with_gen(
+                "newer",
+                "d",
+                1,
+                frame,
+                Some(EstopGeneration {
+                    epoch: epoch1,
+                    seq: 2,
+                }),
+            )
+            .expect("engage seq 2 succeeds");
+        assert!(host.estopped());
+        assert!(latch_path(&receipts).exists());
+
+        // Stale clear for seq 1 is refused with estop_overtaken and leaves latch closed.
+        let seen = host.engages.load(Ordering::SeqCst);
+        let stale_clear = estop_gen_scope(
+            EstopGeneration {
+                epoch: epoch1,
+                seq: 1,
+            },
+            async { host.open_latch("d", seen) },
+        )
+        .await;
+        let err = stale_clear.result.expect_err("stale clear must be refused");
+        let body: serde_json::Value =
+            serde_json::from_str(err.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(body["error"]["code"], "estop_overtaken");
+        assert!(host.estopped(), "latch must stay closed");
+        assert!(latch_path(&receipts).exists(), "latch file must stay");
+
+        // Matching clear for seq 2 succeeds.
+        let seen = host.engages.load(Ordering::SeqCst);
+        let ok_clear = estop_gen_scope(
+            EstopGeneration {
+                epoch: epoch1,
+                seq: 2,
+            },
+            async { host.open_latch("d", seen) },
+        )
+        .await;
+        ok_clear.result.expect("matching clear succeeds");
+        assert!(!host.estopped());
+        assert!(!latch_path(&receipts).exists());
+
+        // Stale engage (seq 1 <= cleared_through 2) in the same epoch is rejected.
+        let frame = Journal::frame(2, ESTOP_TOOL, &serde_json::json!({}));
+        let stale_engage = host
+            .engage_latch_with_gen(
+                "stale",
+                "d",
+                2,
+                frame,
+                Some(EstopGeneration {
+                    epoch: epoch1,
+                    seq: 1,
+                }),
+            )
+            .err()
+            .expect("stale engage must be refused");
+        let body: serde_json::Value =
+            serde_json::from_str(stale_engage.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(body["error"]["code"], "estop_superseded");
+        assert!(!host.estopped(), "stale engage must not re-latch rcpd");
+        assert!(!latch_path(&receipts).exists());
+
+        // New daemon epoch (restart) with seq 1 engages cleanly.
+        let frame = Journal::frame(3, ESTOP_TOOL, &serde_json::json!({}));
+        let _ = host
+            .engage_latch_with_gen(
+                "restarted",
+                "d",
+                3,
+                frame,
+                Some(EstopGeneration {
+                    epoch: epoch2,
+                    seq: 1,
+                }),
+            )
+            .expect("new epoch seq 1 succeeds");
+        assert!(host.estopped());
+        assert!(latch_path(&receipts).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_tagged_estop_closes_latch_immediately_while_latch_io_is_held() {
+        use crate::caller::{estop_gen_scope, EstopGeneration};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipts = dir.path().join("log.jsonl");
+        let (host, _latch) = host("fast_tagged_close", &receipts);
+        let host = Arc::new(host);
+        let epoch = 0xaaaa_bbbb_cccc_dddd_u64;
+
+        // First clear generation 1 so seq 1 is superseded while seq 2 is fresh.
+        let seen = host.engages.load(Ordering::SeqCst);
+        let cleared = estop_gen_scope(EstopGeneration { epoch, seq: 1 }, async {
+            host.open_latch("d", seen)
+        })
+        .await;
+        cleared.result.expect("clear seq 1 succeeds");
+        assert!(!host.estopped());
+
+        // Hold `latch_io` on a background OS thread to simulate a slow disk/receipt write.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let host_holder = Arc::clone(&host);
+        let holder_thread = std::thread::spawn(move || {
+            let _io_guard = host_holder.latch_io.lock().expect("lock latch_io");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("holder acquired latch_io");
+
+        // A superseded tagged stop (seq 1 <= cleared_through 1) returns without
+        // waiting on `latch_io` and leaves the latch open.
+        let host_superseded = Arc::clone(&host);
+        let superseded_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move {
+                estop_gen_scope(EstopGeneration { epoch, seq: 1 }, async {
+                    host_superseded.estop(&serde_json::Map::new()).await
+                })
+                .await
+            }),
+        )
+        .await
+        .expect("superseded stop must not block on latch_io")
+        .expect("task joined");
+        assert_eq!(superseded_res.is_error, Some(true));
+        assert!(!host.estopped(), "superseded stop must not close latch");
+
+        // A fresh tagged stop (seq 2 > 1) MUST close the in-memory latch
+        // IMMEDIATELY, even while `latch_io` is still held!
+        let host_fresh = Arc::clone(&host);
+        let fresh_task = tokio::spawn(async move {
+            estop_gen_scope(EstopGeneration { epoch, seq: 2 }, async {
+                host_fresh.estop(&serde_json::Map::new()).await
+            })
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !host.estopped() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fresh tagged estop did not close the latch while latch_io was held"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(host.estopped());
+        let _ = release_tx.send(());
+        holder_thread.join().expect("holder thread joined");
+
+        let fresh_res = tokio::time::timeout(Duration::from_secs(5), fresh_task)
+            .await
+            .expect("fresh estop finishes once latch_io releases")
+            .expect("task joined");
+        assert_ne!(fresh_res.is_error, Some(true));
+        assert!(host.estopped());
+        assert!(latch_path(&receipts).exists());
     }
 }

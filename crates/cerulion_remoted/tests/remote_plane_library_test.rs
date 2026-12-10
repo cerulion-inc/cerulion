@@ -490,6 +490,7 @@ async fn a_library_host_refuses_the_daemon_only_verbs_by_name() {
             ("inventory", serde_json::json!({})),
             ("restart", serde_json::json!({"graph": "demo"})),
             ("engage-estop", serde_json::json!({})),
+            ("clear-estop", serde_json::json!({})),
         ],
     )
     .await;
@@ -515,6 +516,12 @@ async fn a_library_host_refuses_the_daemon_only_verbs_by_name() {
         message.contains("stop through the host's own stop path"),
         "message: {message}"
     );
+    let (kind, message) = remote_error(&results[3]);
+    assert_eq!(kind, "unsupported_host");
+    assert!(
+        message.contains("clear-estop is served only by the cerulion-remoted daemon"),
+        "message: {message}"
+    );
 
     // The authorizer still runs first: an unpaired key is denied, not refused.
     let stranger = disabled_endpoint([STRANGER_SEED; 32]).await;
@@ -524,11 +531,13 @@ async fn a_library_host_refuses_the_daemon_only_verbs_by_name() {
         vec![
             ("restart", serde_json::json!({"graph": "demo"})),
             ("engage-estop", serde_json::json!({})),
+            ("clear-estop", serde_json::json!({})),
         ],
     )
     .await;
     assert_eq!(remote_error(&results[0]).0, "denied");
     assert_eq!(remote_error(&results[1]).0, "denied");
+    assert_eq!(remote_error(&results[2]).0, "denied");
     plane.stop().await;
 
     // Every call is receipted; a refusal is an error outcome with no intent row.
@@ -539,8 +548,10 @@ async fn a_library_host_refuses_the_daemon_only_verbs_by_name() {
             ("inventory".into(), ReceiptOutcome::Ok),
             ("restart".into(), unsupported()),
             ("engage-estop".into(), unsupported()),
+            ("clear-estop".into(), unsupported()),
             ("restart".into(), ReceiptOutcome::Denied),
             ("engage-estop".into(), ReceiptOutcome::Denied),
+            ("clear-estop".into(), ReceiptOutcome::Denied),
         ]
     );
 }
