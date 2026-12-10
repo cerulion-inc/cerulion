@@ -272,6 +272,44 @@ fn inspect_single_latch_path(path: &Path) -> LatchLoadState {
     }
 }
 
+/// Read up to `max_bytes` from `path` only if it is a verified non-symlink
+/// regular file, using `O_NOFOLLOW | O_NONBLOCK` on Unix so a FIFO, symlink,
+/// or oversized corrupt latch file can never hang or exhaust memory during
+/// `clear-estop`.
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Outcome of a successful [`EstopLease::clear`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearOutcome {
@@ -301,6 +339,31 @@ pub enum ClearError {
 #[cfg(any(test, feature = "test-seam"))]
 type PersistHook = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Default)]
+struct PersistCoalescerState {
+    pending: Option<(u64, String, String)>,
+    completed_gen: u64,
+    last_ok_gen: u64,
+    last_error: Option<(u64, String)>,
+    worker_running: bool,
+    worker_spawns: u64,
+}
+
+struct PersistCoalescer {
+    state: Mutex<PersistCoalescerState>,
+    progress: tokio::sync::watch::Sender<u64>,
+}
+
+impl PersistCoalescer {
+    fn new() -> Self {
+        let (progress, _rx) = tokio::sync::watch::channel(0u64);
+        Self {
+            state: Mutex::new(PersistCoalescerState::default()),
+            progress,
+        }
+    }
+}
+
 /// The robot's control lease and the count of e-stop engages waiting for its
 /// lock or holding it, optionally backed by `<data_dir>/estop.latch`. Clones
 /// share all state, so the e-stop verbs, act verbs, `restart` gate, and rcp
@@ -313,6 +376,7 @@ pub struct EstopLease {
     engage_seq: Arc<AtomicU64>,
     cleared_through_seq: Arc<AtomicU64>,
     latch_io: Arc<Mutex<()>>,
+    persister: Arc<PersistCoalescer>,
     latch_file: Option<PathBuf>,
     clock: RemotedClock,
     #[cfg(any(test, feature = "test-seam"))]
@@ -345,6 +409,7 @@ impl EstopLease {
             engage_seq: Arc::new(AtomicU64::new(0)),
             cleared_through_seq: Arc::new(AtomicU64::new(0)),
             latch_io: Arc::new(Mutex::new(())),
+            persister: Arc::new(PersistCoalescer::new()),
             latch_file: None,
             clock: RemotedClock::wall(),
             #[cfg(any(test, feature = "test-seam"))]
@@ -392,6 +457,7 @@ impl EstopLease {
             engage_seq: Arc::new(AtomicU64::new(initial_seq)),
             cleared_through_seq: Arc::new(AtomicU64::new(0)),
             latch_io: Arc::new(Mutex::new(())),
+            persister: Arc::new(PersistCoalescer::new()),
             latch_file: Some(latch_file),
             clock,
             #[cfg(any(test, feature = "test-seam"))]
@@ -476,13 +542,18 @@ impl EstopLease {
     }
 
     /// Durably persist `<data_dir>/estop.latch` for an engage admitted at
-    /// `engage_gen`. If an authorized clear has already committed at or past
-    /// `engage_gen`, this is a no-op so a delayed write never resurrects a
-    /// superseded stop. Any disk error is logged loudly and never clears the
-    /// in-memory e-stop.
-    pub fn persist_engaged(&self, session: &str, reason: &str, engage_gen: u64) {
+    /// `engage_gen`, returning any I/O error after logging it loudly. If an
+    /// authorized clear has already committed at or past `engage_gen`, this is
+    /// a no-op returning `Ok(())` so a delayed write never resurrects a
+    /// superseded stop. Disk failures never clear the in-memory e-stop.
+    pub fn persist_engaged_result(
+        &self,
+        session: &str,
+        reason: &str,
+        engage_gen: u64,
+    ) -> io::Result<()> {
         let Some(path) = &self.latch_file else {
-            return;
+            return Ok(());
         };
         #[cfg(any(test, feature = "test-seam"))]
         if let Some(hook) = &self.on_persist_for_test {
@@ -490,7 +561,7 @@ impl EstopLease {
         }
         let _io = self.latch_io.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_generation_cleared(engage_gen) {
-            return;
+            return Ok(());
         }
         // Re-assert engagement under latch_io so memory and disk stay aligned,
         // and read the effective engager identity (idempotent engage preserves
@@ -498,7 +569,7 @@ impl EstopLease {
         let effective_actor = {
             let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_generation_cleared(engage_gen) {
-                return;
+                return Ok(());
             }
             lease.engage_estop(session);
             match lease.estop() {
@@ -520,6 +591,7 @@ impl EstopLease {
                 // latch is durably written.
                 let clearing = clearing_marker_path(path);
                 let _ = private_file::remove_file_durable(&clearing);
+                Ok(())
             }
             Err(err) => {
                 tracing::error!(
@@ -528,8 +600,176 @@ impl EstopLease {
                     error = %err,
                     "cerulion_remoted: failed to persist e-stop latch file; in-memory e-stop remains ENGAGED"
                 );
+                Err(err)
             }
         }
+    }
+
+    /// Durably persist `<data_dir>/estop.latch` for an engage admitted at
+    /// `engage_gen`. Any disk error is logged loudly and never clears the
+    /// in-memory e-stop.
+    pub fn persist_engaged(&self, session: &str, reason: &str, engage_gen: u64) {
+        let _ = self.persist_engaged_result(session, reason, engage_gen);
+    }
+
+    /// Coalesce background persistence of `<data_dir>/estop.latch` for
+    /// `engage_gen` onto a single blocking worker per `EstopLease`, so repeated
+    /// stops never build an unbounded queue on Tokio's blocking pool while
+    /// downstream delivery to `cerulion-rcpd` proceeds immediately.
+    pub(crate) fn schedule_persist(
+        &self,
+        session: &str,
+        reason: &str,
+        engage_gen: u64,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        if self.latch_file.is_none() {
+            return;
+        }
+        let should_spawn = {
+            let mut state = self
+                .persister
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.completed_gen >= engage_gen && state.last_ok_gen >= engage_gen {
+                return;
+            }
+            if state
+                .pending
+                .as_ref()
+                .is_none_or(|(pending_gen, _, _)| engage_gen >= *pending_gen)
+            {
+                state.pending = Some((engage_gen, session.to_string(), reason.to_string()));
+            }
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                state.worker_spawns = state.worker_spawns.saturating_add(1);
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let lease = self.clone();
+        runtime.spawn_blocking(move || {
+            struct WorkerGuard {
+                persister: Arc<PersistCoalescer>,
+                active_gen: Option<u64>,
+            }
+            impl Drop for WorkerGuard {
+                fn drop(&mut self) {
+                    let mut state = self
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(failed_gen) = self.active_gen.take() {
+                        state.completed_gen = state.completed_gen.max(failed_gen);
+                        state.last_error = Some((
+                            failed_gen,
+                            "e-stop latch persistence worker aborted".to_string(),
+                        ));
+                    }
+                    state.worker_running = false;
+                    let completed = state.completed_gen;
+                    drop(state);
+                    let _ = self.persister.progress.send(completed);
+                }
+            }
+            let mut guard = WorkerGuard {
+                persister: lease.persister.clone(),
+                active_gen: None,
+            };
+            loop {
+                let next = {
+                    let mut state = lease
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match state.pending.take() {
+                        Some(item) => Some(item),
+                        None => {
+                            state.worker_running = false;
+                            None
+                        }
+                    }
+                };
+                let Some((target_gen, actor, reason)) = next else {
+                    guard.active_gen = None;
+                    return;
+                };
+                guard.active_gen = Some(target_gen);
+                let result = lease.persist_engaged_result(&actor, &reason, target_gen);
+                guard.active_gen = None;
+                let completed = {
+                    let mut state = lease
+                        .persister
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.completed_gen = state.completed_gen.max(target_gen);
+                    match result {
+                        Ok(()) => {
+                            state.last_ok_gen = state.last_ok_gen.max(target_gen);
+                        }
+                        Err(err) => {
+                            state.last_error = Some((target_gen, err.to_string()));
+                        }
+                    }
+                    state.completed_gen
+                };
+                let _ = lease.persister.progress.send(completed);
+            }
+        });
+    }
+
+    /// Wait until the coalesced persistence worker has finished covering
+    /// `target_gen`. Returns `Ok(())` when `estop.latch` was durably written
+    /// (or cleanly superseded by an authorized `clear-estop`), or `Err` if
+    /// persisting the latch failed.
+    pub(crate) async fn wait_for_persist(&self, target_gen: u64) -> Result<(), String> {
+        if self.latch_file.is_none() {
+            return Ok(());
+        }
+        let mut rx = self.persister.progress.subscribe();
+        loop {
+            {
+                let state = self
+                    .persister
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.completed_gen >= target_gen {
+                    if state.last_ok_gen >= target_gen || self.is_generation_cleared(target_gen) {
+                        return Ok(());
+                    }
+                    let msg = state
+                        .last_error
+                        .as_ref()
+                        .map(|(_, e)| e.clone())
+                        .unwrap_or_else(|| "e-stop latch persistence failed".to_string());
+                    return Err(msg);
+                }
+            }
+            if rx.changed().await.is_err() {
+                return Err("e-stop latch persistence notifier closed".to_string());
+            }
+        }
+    }
+
+    /// Total number of coalesced persistence workers spawned for this lease.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seam"))]
+    pub fn persist_worker_spawns_for_test(&self) -> u64 {
+        self.persister
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker_spawns
     }
 
     /// Engage the e-stop for `session` using the default reason and persist
@@ -593,19 +833,18 @@ impl EstopLease {
                     )));
                 }
                 Ok(_) => {
-                    // Preserve original bytes when readable as a small regular file.
-                    let preserved = std::fs::read(path)
-                        .ok()
-                        .filter(|b| !b.is_empty() && b.len() <= MAX_ESTOP_LATCH_BYTES)
-                        .unwrap_or(fallback);
+                    // Preserve original bytes only when it is a verified small
+                    // regular file (bounded non-blocking no-follow read); fall
+                    // back to a structured record for FIFOs, symlinks, or
+                    // oversized corrupt entries.
+                    let preserved =
+                        read_bounded_regular_file(path, MAX_ESTOP_LATCH_BYTES).unwrap_or(fallback);
                     std::fs::rename(path, &clearing)?;
                     recovery_bytes = Some(preserved);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     if std::fs::symlink_metadata(&clearing).is_ok() {
-                        let preserved = std::fs::read(&clearing)
-                            .ok()
-                            .filter(|b| !b.is_empty() && b.len() <= MAX_ESTOP_LATCH_BYTES)
+                        let preserved = read_bounded_regular_file(&clearing, MAX_ESTOP_LATCH_BYTES)
                             .unwrap_or(fallback);
                         recovery_bytes = Some(preserved);
                     }
@@ -1140,5 +1379,130 @@ mod tests {
             path.exists(),
             "overtaken clear must leave latch file intact"
         );
+    }
+
+    #[test]
+    fn clear_handles_fifo_symlink_and_oversized_corrupt_latch_without_hanging() {
+        // Oversized corrupt file: fails closed on startup, clears cleanly, and
+        // on simulated dir-sync error restores a small structured fallback record.
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = dir.path().join("estop.latch");
+        std::fs::write(&oversized, vec![b'x'; MAX_ESTOP_LATCH_BYTES + 65_536]).unwrap();
+        let lease = persisted_lease(oversized.clone(), 1_000_000);
+        assert!(lease.holds(), "oversized latch must fail closed on startup");
+        let err = lease
+            .clear_with_hooks(
+                |_| {},
+                |_| Err(io::Error::other("simulated dir sync error")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ClearError::Io(_)));
+        let restored_len = std::fs::metadata(&oversized).unwrap().len();
+        assert!(
+            restored_len <= MAX_ESTOP_LATCH_BYTES as u64,
+            "oversized file must be replaced by bounded fallback record, got {restored_len} bytes"
+        );
+        lease.clear().expect("authorized clear succeeds");
+        assert!(!lease.holds());
+        assert!(!oversized.exists());
+
+        // Unix FIFO and symlink: neither blocks nor follows target during clear.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_path = fifo_dir.path().join("estop.latch");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+            let fifo_lease = persisted_lease(fifo_path.clone(), 2_000_000);
+            assert!(fifo_lease.holds(), "FIFO latch must fail closed on startup");
+            let cleared = fifo_lease
+                .clear()
+                .expect("clearing FIFO latch must not hang");
+            assert!(cleared.was_engaged);
+            assert!(!fifo_lease.holds());
+            assert!(std::fs::symlink_metadata(&fifo_path).is_err());
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let target = sym_dir.path().join("target.txt");
+            std::fs::write(&target, b"do-not-follow").unwrap();
+            let sym_path = sym_dir.path().join("estop.latch");
+            std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+            let sym_lease = persisted_lease(sym_path.clone(), 3_000_000);
+            assert!(
+                sym_lease.holds(),
+                "symlink latch must fail closed on startup"
+            );
+            sym_lease.clear().expect("clearing symlink latch succeeds");
+            assert!(!sym_lease.holds());
+            assert!(std::fs::symlink_metadata(&sym_path).is_err());
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"do-not-follow",
+                "clearing symlink must not alter its target"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coalesced_persist_bounds_blocking_workers_under_repeated_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("estop.latch");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let lease = persisted_lease(path.clone(), 1_000_000).with_on_persist_for_test({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, wake) = &*release;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(30), |done| !*done)
+                    .unwrap();
+            }
+        });
+        let handle = tokio::runtime::Handle::current();
+
+        // First stop starts the single worker and stalls inside the hook.
+        let (_, seq1) = lease.engage_in_memory("actor-1");
+        lease.schedule_persist("actor-1", "rcp estop", seq1, &handle);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !entered.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Flood 50 more stops while the single worker is stalled: all coalesce
+        // into one pending slot with ZERO additional blocking tasks spawned.
+        let mut last_seq = seq1;
+        for i in 0..50 {
+            let (_, seq) = lease.engage_in_memory(&format!("actor-{i}"));
+            lease.schedule_persist(&format!("actor-{i}"), "rcp estop", seq, &handle);
+            last_seq = seq;
+        }
+        assert_eq!(
+            lease.persist_worker_spawns_for_test(),
+            1,
+            "repeated stops must coalesce onto a single blocking worker"
+        );
+
+        // Release the hook and verify waiters for every generation resolve Ok.
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lease.wait_for_persist(last_seq),
+        )
+        .await
+        .expect("wait_for_persist finishes")
+        .expect("coalesced persist succeeds");
+        assert!(path.exists());
     }
 }

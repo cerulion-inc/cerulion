@@ -1225,19 +1225,19 @@ fn format_estop_gen(epoch: u64, seq: u64) -> String {
 }
 
 /// Engage the in-memory e-stop latch on `lease` immediately with zero disk I/O,
-/// spawn background persistence of `<data_dir>/estop.latch`, and return the
-/// `(epoch, seq)` generation so the forwarded `estop` carries its generation
-/// to rcpd without waiting on disk writes or fsyncs.
+/// schedule coalesced persistence of `<data_dir>/estop.latch` on the lease's
+/// single bounded worker, and return the `(epoch, seq)` generation so the
+/// forwarded `estop` reaches rcpd without waiting on disk writes or fsyncs
+/// while the reply waits for persistence before acknowledging success.
 fn engage_estop_for_rcp(lease: &EstopLease, caller: &str) -> (u64, u64) {
     let (_safe, seq) = lease.engage_in_memory(caller);
     tracing::warn!(by = %caller, "cerulion_remoted: e-stop ENGAGED by an rcp estop");
-    if lease.latch_file().is_some() {
-        let lease_for_persist = lease.clone();
-        let caller_owned = caller.to_string();
-        tokio::task::spawn_blocking(move || {
-            lease_for_persist.persist_engaged(&caller_owned, "rcp estop tool call", seq);
-        });
-    }
+    lease.schedule_persist(
+        caller,
+        "rcp estop tool call",
+        seq,
+        &tokio::runtime::Handle::current(),
+    );
     (lease.epoch(), seq)
 }
 
@@ -1992,7 +1992,10 @@ async fn forward(
         return None;
     }
     let head_timeout = upstream.head_timeout;
-    let relay = relay_body(response, upstream, id, is_initialize, class, out);
+    let persist = (class == RcpClass::Estop)
+        .then(|| estop_gen.map(|(_, seq)| (check.plane.lease.clone(), seq)))
+        .flatten();
+    let relay = relay_body(response, upstream, id, is_initialize, class, out, persist);
     if is_initialize {
         if tokio::time::timeout(head_timeout, relay).await.is_err() {
             tracing::warn!("cerulion_remoted: rcpd's initialize result did not finish in time");
@@ -2018,6 +2021,53 @@ fn header_text(response: &Response<Incoming>, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `message` is a successful JSON-RPC `result` (not `isError: true`)
+/// answering `request_id`.
+fn is_success_response(request_id: Option<&Value>, message: &[u8]) -> bool {
+    let Some(expected_id) = request_id else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(message) else {
+        return false;
+    };
+    obj.get("id") == Some(expected_id)
+        && obj
+            .get("result")
+            .is_some_and(|result| result.get("isError") != Some(&Value::Bool(true)))
+}
+
+/// Relay one response message to `out`. When `persist` is present and
+/// `message` is a successful `estop` result, wait for `<data_dir>/estop.latch`
+/// persistence to cover `seq` before forwarding success; if persisting failed,
+/// answer with [`UPSTREAM_CODE`] instead so `remoted` never acknowledges a stop
+/// whose latch is not durable on disk.
+async fn send_relayed_message(
+    out: &Outlet,
+    class: RcpClass,
+    request_id: Option<&Value>,
+    persist: Option<&(EstopLease, u64)>,
+    message: Vec<u8>,
+) -> bool {
+    if let (Some((lease, seq)), true) = (persist, is_success_response(request_id, &message)) {
+        if let Err(err) = lease.wait_for_persist(*seq).await {
+            tracing::error!(
+                error = %err,
+                "cerulion_remoted: refusing to send success reply for rcp estop whose latch failed to persist"
+            );
+            if let Some(id) = request_id.cloned() {
+                out.error(
+                    id,
+                    UPSTREAM_CODE,
+                    "e-stop engaged in memory and forwarded to rcpd, but persisting estop.latch failed",
+                )
+                .await;
+            }
+            return true;
+        }
+    }
+    out.send(class, message).await
+}
+
 /// Relay a response body's JSON-RPC messages to the desk, each under `class`.
 /// Records the protocol version from the initialize result before relaying
 /// it. A body that fails or outgrows the relay bound, or ends without the
@@ -2029,6 +2079,7 @@ async fn relay_body(
     is_initialize: bool,
     class: RcpClass,
     out: Outlet,
+    persist: Option<(EstopLease, u64)>,
 ) {
     let sse = header_text(&response, CONTENT_TYPE.as_str())
         .is_some_and(|ct| ct.starts_with("text/event-stream"));
@@ -2056,7 +2107,9 @@ async fn relay_body(
                     record_protocol(&upstream, request_id.as_ref(), &m);
                 }
                 answered = answered || answers(request_id.as_ref(), &m);
-                if !out.send(class, m).await {
+                if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), m)
+                    .await
+                {
                     return;
                 }
             }
@@ -2084,7 +2137,7 @@ async fn relay_body(
             record_protocol(&upstream, request_id.as_ref(), &whole);
         }
         answered = answered || answers(request_id.as_ref(), &whole);
-        if !out.send(class, whole).await {
+        if !send_relayed_message(&out, class, request_id.as_ref(), persist.as_ref(), whole).await {
             return;
         }
     }
@@ -2144,7 +2197,16 @@ async fn standalone_stream(upstream: Arc<Upstream>, out: Outlet) {
         tracing::debug!(status = %response.status(), "cerulion_remoted: rcpd serves no standalone stream");
         return;
     }
-    relay_body(response, upstream, None, false, RcpClass::Observe, out).await;
+    relay_body(
+        response,
+        upstream,
+        None,
+        false,
+        RcpClass::Observe,
+        out,
+        None,
+    )
+    .await;
 }
 
 async fn delete_session(upstream: &Upstream) {
@@ -5996,5 +6058,201 @@ mod tests {
         assert!(!status.cleared, "overtaken clear must not report cleared");
         within("restored estop task", accept_task).await.unwrap();
         rcpd.shut_down().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcp_estop_reaches_rcpd_immediately_but_waits_for_latch_save_before_replying() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        let latch_path = dir.path().join("estop.latch");
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        )
+        .with_on_persist_for_test({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, wake) = &*release;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, Duration::from_secs(30), |done| !*done)
+                    .unwrap();
+            }
+        });
+        let link = RcpLink {
+            addr: stand_in.addr,
+            token_file: write_token(dir.path(), "token"),
+            limits: RcpLimits::default(),
+        };
+        let plane = Arc::new(RcpPlane::new(link, bare_trust(), lease));
+        let caller = format!("iroh:{}", hex::encode([3u8; 32]));
+        let upstream = Arc::new(Upstream {
+            addr: stand_in.addr,
+            head_timeout: Duration::from_secs(5),
+            token: "token".to_string(),
+            caller: caller.clone(),
+            session_id: Mutex::new(None),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        });
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let out = Outlet {
+            tx,
+            budget: Arc::new(Semaphore::new(64 * 1024)),
+            capacity: 64 * 1024,
+        };
+        let check = Arc::new(SendCheck {
+            plane: plane.clone(),
+            device_key: [3u8; 32],
+            caller: caller.clone(),
+        });
+        let canonical = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": ESTOP_TOOL, "arguments": { "reason": "rcp test" } }
+        }))
+        .unwrap();
+        let message = RcpMessage {
+            class: RcpClass::Estop,
+            method: "tools/call".to_string(),
+            id: Some(json!(7)),
+            canonical,
+        };
+
+        // Engage in memory and schedule coalesced persistence (stalled in hook).
+        let estop_gen = engage_estop_for_rcp(&plane.lease, &caller);
+        until_blocking("coalesced persist hook entered", || {
+            entered.load(Ordering::SeqCst)
+        });
+
+        let (head_in, _head) = watch::channel(());
+        let relay_task = tokio::spawn(forward_and_relay(
+            upstream,
+            message,
+            out,
+            check,
+            None,
+            head_in,
+            Some(estop_gen),
+        ));
+
+        // Downstream delivery reaches rcpd immediately while disk save is stalled.
+        let (seen_kind, _) = within("estop reaches rcpd", stand_in.next()).await;
+        assert_eq!(seen_kind, "tools/call");
+
+        // The caller must NOT receive a success reply before estop.latch is saved.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "rcp estop success reply must wait for estop.latch persistence"
+        );
+        assert!(!latch_path.exists());
+
+        // Unblock disk persistence: latch is written and caller receives success.
+        {
+            let (lock, wake) = &*release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        let outbound = within("caller receives reply", rx.recv())
+            .await
+            .expect("outbound reply");
+        let reply: Value = serde_json::from_slice(&outbound.frame).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert!(reply.get("result").is_some(), "expected result: {reply}");
+        assert!(latch_path.exists(), "estop.latch must exist before reply");
+        within("relay task finishes", relay_task).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcp_estop_returns_error_reply_when_latch_persistence_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        // Put a directory at `estop.latch` so atomic rename fails with EISDIR.
+        let latch_path = dir.path().join("estop.latch");
+        std::fs::create_dir(&latch_path).unwrap();
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path.clone(),
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let link = RcpLink {
+            addr: stand_in.addr,
+            token_file: write_token(dir.path(), "token"),
+            limits: RcpLimits::default(),
+        };
+        let plane = Arc::new(RcpPlane::new(link, bare_trust(), lease));
+        let caller = format!("iroh:{}", hex::encode([4u8; 32]));
+        let upstream = Arc::new(Upstream {
+            addr: stand_in.addr,
+            head_timeout: Duration::from_secs(5),
+            token: "token".to_string(),
+            caller: caller.clone(),
+            session_id: Mutex::new(None),
+            protocol: Mutex::new(None),
+            lost: Notify::new(),
+        });
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let out = Outlet {
+            tx,
+            budget: Arc::new(Semaphore::new(64 * 1024)),
+            capacity: 64 * 1024,
+        };
+        let check = Arc::new(SendCheck {
+            plane: plane.clone(),
+            device_key: [4u8; 32],
+            caller: caller.clone(),
+        });
+        let canonical = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": ESTOP_TOOL, "arguments": { "reason": "fail persist" } }
+        }))
+        .unwrap();
+        let message = RcpMessage {
+            class: RcpClass::Estop,
+            method: "tools/call".to_string(),
+            id: Some(json!(9)),
+            canonical,
+        };
+
+        let estop_gen = engage_estop_for_rcp(&plane.lease, &caller);
+        let (head_in, _head) = watch::channel(());
+        let relay_task = tokio::spawn(forward_and_relay(
+            upstream,
+            message,
+            out,
+            check,
+            None,
+            head_in,
+            Some(estop_gen),
+        ));
+
+        // Downstream delivery still reaches rcpd immediately and memory stays engaged.
+        let (seen_kind, _) = within("estop reaches rcpd", stand_in.next()).await;
+        assert_eq!(seen_kind, "tools/call");
+        assert!(plane.lease.holds());
+
+        // Caller gets an upstream error instead of false durable success.
+        let outbound = within("caller receives error reply", rx.recv())
+            .await
+            .expect("outbound reply");
+        let reply: Value = serde_json::from_slice(&outbound.frame).unwrap();
+        assert_eq!(reply["id"], json!(9));
+        assert_eq!(reply["error"]["code"], json!(UPSTREAM_CODE));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("estop.latch"),
+            "unexpected error reply: {reply}"
+        );
+        within("relay task finishes", relay_task).await.unwrap();
     }
 }
