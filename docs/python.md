@@ -8,7 +8,8 @@ an opaque payload; there is no serialization envelope and no type registry.
 ## Install
 
 Prebuilt `abi3` wheels for Python 3.11, 3.12, and 3.13 (Linux `x86_64`,
-Linux `aarch64`, and macOS `arm64`) are published to PyPI on tagged releases:
+Linux `aarch64`, and macOS `arm64`) are published to PyPI on `python-v*` tagged
+releases:
 
 ```bash
 pip install cerulion
@@ -520,19 +521,26 @@ with RcpClient(
     rcp.clear_estop(reason="area clear")
 ```
 
-- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0)`
+- `RcpClient(base_url, token=None, lease_id=None, fencing_token=None, protocol_version="2025-06-18", timeout=30.0, *, allow_insecure_http=False)`
   connects to `base_url` (an empty path or `/` defaults to `/mcp`; explicit paths
-  such as `/v1/robots/<id>/mcp` are preserved).
+  such as `/v1/robots/<id>/mcp` are preserved). Sending a bearer token or lease
+  credentials over plain `http://` to a non-loopback host raises `ValueError`
+  unless `allow_insecure_http=True` is passed explicitly for a trusted private
+  LAN.
 - `connect()` sends `initialize` and `notifications/initialized`, records
   `Mcp-Session-Id` when returned by the server, and handles both
-  `application/json` and `text/event-stream` SSE responses. `close()` sends
-  `HTTP DELETE` with `Mcp-Session-Id` to terminate the session.
+  `application/json` and `text/event-stream` SSE responses. If a request with a
+  session id receives HTTP `404`, the client clears its session state before
+  raising `RcpTransportError` so the next call re-initializes cleanly. `close()`
+  sends `HTTP DELETE` with `Mcp-Session-Id` to terminate the session.
 - `set_lease(lease_id, fencing_token)` and `clear_lease()` update or remove the
   `x-cerulion-lease-id` and `x-cerulion-fencing-token` request headers.
-- `read_graph()` reads `robot://graph`, `read_state(name)` reads
-  `robot://state/<name>`, `list_tools()` lists advertised tools across pagination
-  cursors, `call_tool(name, args=None)` invokes a tool, `estop(reason=None)`
-  engages the e-stop latch, and `clear_estop(**kwargs)` calls `estop_clear`.
+- `read_graph()` reads `robot://graph` as a JSON object, `read_state(name)`
+  reads `robot://state/<name>` (parsing JSON when valid and returning the raw
+  text string otherwise, such as plain-text `std_msgs/String` values),
+  `list_tools()` lists advertised tools across pagination cursors,
+  `call_tool(name, args=None)` invokes a tool, `estop(reason=None)` engages the
+  e-stop latch, and `clear_estop(**kwargs)` calls `estop_clear`.
 
 RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 

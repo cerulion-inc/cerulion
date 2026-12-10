@@ -7,6 +7,7 @@ works with or without the compiled ``cerulion._native`` extension.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import ssl
 import types
@@ -133,6 +134,17 @@ def _validate_header_value(name: str, value: str) -> str:
     return value
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.rstrip(".").lower()
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        return True
+    addr = normalized.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
+
+
 def _parse_endpoint(base_url: str) -> _Endpoint:
     if not isinstance(base_url, str) or not base_url.strip():
         raise ValueError("base_url must be a non-empty http or https URL")
@@ -146,6 +158,8 @@ def _parse_endpoint(base_url: str) -> _Endpoint:
         port = parts.port
     except ValueError as exc:
         raise ValueError(f"invalid port in base_url: {base_url!r}") from exc
+    if port is None and ":" in parts.hostname:
+        port = 443 if scheme == "https" else 80
     path = parts.path
     if not path or path == "/":
         path = "/mcp"
@@ -370,11 +384,17 @@ class RcpClient:
         protocol_version: str = DEFAULT_PROTOCOL_VERSION,
         timeout: float = DEFAULT_TIMEOUT,
         *,
+        allow_insecure_http: bool = False,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._endpoint = _parse_endpoint(base_url)
         self._base_url = base_url.strip()
+        if not isinstance(allow_insecure_http, bool):
+            raise TypeError("allow_insecure_http must be a bool")
+        self._allow_insecure_http = allow_insecure_http
         self._token = _validate_header_value("token", token) if token is not None else None
+        if self._token is not None:
+            self._require_secure_transport("bearer token")
         self._protocol_version = _validate_header_value("protocol_version", protocol_version)
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
             raise ValueError("timeout must be a positive number")
@@ -431,12 +451,30 @@ class RcpClient:
     def connected(self) -> bool:
         return self._connected
 
+    def _require_secure_transport(self, credential_kind: str) -> None:
+        if (
+            self._endpoint.scheme == "http"
+            and not self._allow_insecure_http
+            and not _is_loopback_host(self._endpoint.host)
+        ):
+            raise ValueError(
+                f"refusing to send {credential_kind} over plain HTTP to non-loopback host "
+                f"{self._endpoint.host!r}; use https:// or pass allow_insecure_http=True"
+            )
+
+    def _reset_session(self) -> None:
+        self._session_id = None
+        self._initialize_result = None
+        self._connected = False
+        self._negotiated_protocol_version = self._protocol_version
+
     def set_lease(self, lease_id: str, fencing_token: int | str) -> None:
         """Attach a control lease and fencing token to subsequent requests."""
         clean_lease = _validate_header_value("lease_id", lease_id)
         if isinstance(fencing_token, bool) or not isinstance(fencing_token, (int, str)):
             raise TypeError("fencing_token must be an int or string")
         clean_token = _validate_header_value("fencing_token", str(fencing_token))
+        self._require_secure_transport("lease credentials")
         self._lease = _Lease(lease_id=clean_lease, fencing_token=clean_token)
 
     def clear_lease(self) -> None:
@@ -469,9 +507,7 @@ class RcpClient:
     def close(self) -> None:
         """Terminate the active MCP session with HTTP DELETE, if one was assigned."""
         session_id = self._session_id
-        self._session_id = None
-        self._initialize_result = None
-        self._connected = False
+        self._reset_session()
         if session_id is None:
             return
         headers = self._base_headers(session_id_override=session_id)
@@ -508,7 +544,14 @@ class RcpClient:
 
     def read_graph(self) -> dict[str, Any]:
         """Read and parse the ``robot://graph`` JSON document."""
-        data = self._read_json_resource(GRAPH_URI)
+        text = self._read_text_resource(GRAPH_URI)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RcpTransportError(
+                f"resources/read for {GRAPH_URI} returned invalid JSON: {exc}",
+                payload=text,
+            ) from exc
         if not isinstance(data, dict):
             raise RcpTransportError(
                 f"{GRAPH_URI} did not return a JSON object", payload=data
@@ -516,10 +559,14 @@ class RcpClient:
         return data
 
     def read_state(self, name: str) -> Any:
-        """Read and parse ``robot://state/{name}``."""
+        """Read ``robot://state/{name}``, parsing JSON when valid or returning raw text."""
         if not isinstance(name, str) or not name.strip():
             raise ValueError("state name must be a non-empty string")
-        return self._read_json_resource(f"{STATE_URI_PREFIX}{name}")
+        text = self._read_text_resource(f"{STATE_URI_PREFIX}{name}")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return all tools advertised by the server (following pagination cursors)."""
@@ -634,6 +681,7 @@ class RcpClient:
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
+        sent_session = SESSION_ID_HEADER in headers
         try:
             conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
             resp = conn.getresponse()
@@ -643,6 +691,8 @@ class RcpClient:
                     self._session_id = sid
             if resp.status < 200 or resp.status >= 300:
                 body = resp.read()
+                if resp.status == 404 and sent_session:
+                    self._reset_session()
                 raise _http_error(resp.status, resp.reason, body)
             media = _media_type(resp.getheader("Content-Type"))
             if media == "text/event-stream":
@@ -685,11 +735,14 @@ class RcpClient:
         headers["Content-Type"] = "application/json"
 
         conn = self._open_connection()
+        sent_session = SESSION_ID_HEADER in headers
         try:
             conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
             resp = conn.getresponse()
             body = resp.read()
             if resp.status < 200 or resp.status >= 300:
+                if resp.status == 404 and sent_session:
+                    self._reset_session()
                 raise _http_error(resp.status, resp.reason, body)
         except RcpError:
             raise
@@ -698,7 +751,7 @@ class RcpClient:
         finally:
             conn.close()
 
-    def _read_json_resource(self, uri: str) -> Any:
+    def _read_text_resource(self, uri: str) -> str:
         self._ensure_connected()
         result = self._rpc_request("resources/read", {"uri": uri})
         if not isinstance(result, dict):
@@ -715,13 +768,7 @@ class RcpClient:
             raise RcpTransportError(
                 f"resources/read for {uri} returned no text content", payload=result
             )
-        try:
-            return json.loads(first["text"])
-        except json.JSONDecodeError as exc:
-            raise RcpTransportError(
-                f"resources/read for {uri} returned invalid JSON: {exc}",
-                payload=first["text"],
-            ) from exc
+        return first["text"]
 
 
 __all__ = [

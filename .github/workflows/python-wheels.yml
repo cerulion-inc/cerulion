@@ -1,12 +1,14 @@
 # Build, smoke-test, and publish prebuilt Python wheels (`cerulion`).
 #
 # `crates/cerulion_py` compiles against PyO3 `abi3-py311`, so each platform leg
-# builds one `cp311-abi3` wheel that runs on CPython 3.11, 3.12, and 3.13.
+# builds one `cp311-abi3` wheel that runs on CPython 3.11, 3.12, and 3.13, plus
+# the `cerulion_py_fixture` interop binary for Rust-to-Python round-trip tests.
 # The smoke-test matrix installs every built wheel into a fresh venv on each
 # supported Python minor version and runs pytest from outside the checkout.
 #
-# PyPI publication uses Trusted Publishing (OIDC) and runs only on `v*` tag
-# pushes or an explicit manual `workflow_dispatch` with `publish=true`.
+# PyPI publication uses Trusted Publishing (OIDC) and runs only on `python-v*`
+# tag pushes (matching `crates/cerulion_py/pyproject.toml` independently of the
+# root workspace `v*` tags) or a manual `workflow_dispatch` with `publish=true`.
 name: Python wheels
 
 on:
@@ -17,7 +19,7 @@ on:
       - "docs/python.md"
   push:
     tags:
-      - "v*"
+      - "python-v*"
   workflow_dispatch:
     inputs:
       publish:
@@ -45,18 +47,24 @@ jobs:
           - label: manylinux-x86_64
             os: ubuntu-22.04
             target: x86_64
+            rust_target: x86_64-unknown-linux-gnu
             manylinux: "2_28"
             artifact: wheel-linux-x86_64
+            fixture_artifact: fixture-linux-x86_64
           - label: manylinux-aarch64
             os: ubuntu-22.04-arm
             target: aarch64
+            rust_target: aarch64-unknown-linux-gnu
             manylinux: "2_28"
             artifact: wheel-linux-aarch64
+            fixture_artifact: fixture-linux-aarch64
           - label: macosx-arm64
             os: macos-15
             target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
             manylinux: "off"
             artifact: wheel-macos-arm64
+            fixture_artifact: fixture-macos-arm64
     env:
       RUSTUP_TOOLCHAIN: "1.95.0"
     steps:
@@ -68,11 +76,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install Rust toolchain (1.95.0)
-        if: runner.os == 'macOS'
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: "1.95.0"
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.rust_target }}
 
       - name: Build wheel with maturin
         uses: PyO3/maturin-action@v1
@@ -83,11 +90,25 @@ jobs:
           rust-toolchain: "1.95.0"
           args: --release --locked --out dist
 
+      - name: Build interop fixture for smoke tests
+        working-directory: crates/cerulion_py
+        env:
+          # Separate target dir avoids root-owned artifacts left by the manylinux container.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fixture-target
+        run: cargo build --release --locked -p cerulion_py_fixtures
+
       - name: Upload built wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: crates/cerulion_py/dist/*.whl
+          if-no-files-found: error
+
+      - name: Upload interop fixture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.fixture_artifact }}
+          path: ${{ runner.temp }}/fixture-target/release/cerulion_py_fixture
           if-no-files-found: error
 
   smoke-test:
@@ -102,12 +123,15 @@ jobs:
           - label: manylinux-x86_64
             os: ubuntu-22.04
             artifact: wheel-linux-x86_64
+            fixture_artifact: fixture-linux-x86_64
           - label: manylinux-aarch64
             os: ubuntu-22.04-arm
             artifact: wheel-linux-aarch64
+            fixture_artifact: fixture-linux-aarch64
           - label: macosx-arm64
             os: macos-15
             artifact: wheel-macos-arm64
+            fixture_artifact: fixture-macos-arm64
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,6 +147,12 @@ jobs:
           name: ${{ matrix.platform.artifact }}
           path: ${{ runner.temp }}/wheels
 
+      - name: Download interop fixture
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.platform.fixture_artifact }}
+          path: ${{ runner.temp }}/fixture
+
       - name: Install wheel in fresh venv and run smoke pytest
         env:
           TESTS_DIR: ${{ github.workspace }}/crates/cerulion_py/tests
@@ -130,6 +160,10 @@ jobs:
           set -euo pipefail
           wheel="$(find "$RUNNER_TEMP/wheels" -maxdepth 1 -name 'cerulion-*.whl' -print -quit)"
           [ -f "$wheel" ] || { echo "wheel missing in $RUNNER_TEMP/wheels" >&2; exit 1; }
+          fixture="$RUNNER_TEMP/fixture/cerulion_py_fixture"
+          [ -f "$fixture" ] || { echo "fixture missing at $fixture" >&2; exit 1; }
+          chmod +x "$fixture"
+          export CERULION_PY_FIXTURE="$fixture"
 
           python -m venv "$RUNNER_TEMP/smoke-venv"
           "$RUNNER_TEMP/smoke-venv/bin/pip" install -q --no-deps "$wheel"
@@ -162,7 +196,7 @@ jobs:
       - build-wheels
       - smoke-test
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/python-v'))
       || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -173,14 +207,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Verify tag matches pyproject version
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/python-v')
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          ver="$(python3 -c 'import tomllib; print(tomllib.load(open("crates/cerulion_py/pyproject.toml", "rb"))["project"]["version"])')"
+          tag="${GITHUB_REF_NAME#python-v}"
+          ver="$(python -c 'import tomllib; print(tomllib.load(open("crates/cerulion_py/pyproject.toml", "rb"))["project"]["version"])')"
           if [ "$tag" != "$ver" ]; then
-            echo "::error::tag v$tag != cerulion_py version $ver"
+            echo "::error::tag python-v$tag != cerulion_py version $ver"
             exit 1
           fi
 

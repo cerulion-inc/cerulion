@@ -30,6 +30,7 @@ from cerulion.rcp import (
     RcpLeaseLockedError,
     RcpRefusalError,
     RcpTransportError,
+    _parse_endpoint,
 )
 
 
@@ -63,6 +64,9 @@ class MockRcpState:
     state_docs: dict[str, Any] = field(
         default_factory=lambda: {"arm": {"joints": [0.1, -0.2, 0.3], "seq": 7}}
     )
+    raw_state_texts: dict[str, str] = field(default_factory=lambda: {"mode": "idle"})
+    valid_session_ids: set[str] | None = None
+    next_session_seq: int = 0
     tools: list[dict[str, Any]] = field(
         default_factory=lambda: [
             {"name": "arm.step", "description": "Step arm", "inputSchema": {"type": "object"}},
@@ -246,7 +250,13 @@ class MockRcpServer:
                     return
 
                 if method == "initialize":
-                    extra = {SESSION_ID_HEADER: state.session_id} if state.session_id else None
+                    if state.valid_session_ids is not None:
+                        state.next_session_seq += 1
+                        assigned = f"sess-{state.next_session_seq}"
+                        state.valid_session_ids.add(assigned)
+                        extra = {SESSION_ID_HEADER: assigned}
+                    else:
+                        extra = {SESSION_ID_HEADER: state.session_id} if state.session_id else None
                     self._send_rpc(
                         {
                             "jsonrpc": "2.0",
@@ -260,6 +270,12 @@ class MockRcpServer:
                         extra_headers=extra,
                     )
                     return
+
+                if state.valid_session_ids is not None:
+                    presented_sid = self.headers.get(SESSION_ID_HEADER)
+                    if presented_sid not in state.valid_session_ids:
+                        self._send_bytes(404, b"session not found", content_type="text/plain")
+                        return
 
                 if method == "resources/read":
                     uri = params.get("uri")
@@ -293,6 +309,23 @@ class MockRcpServer:
                                                 "uri": uri,
                                                 "mimeType": "application/json",
                                                 "text": json.dumps(state.state_docs[name]),
+                                            }
+                                        ]
+                                    },
+                                }
+                            )
+                            return
+                        if name in state.raw_state_texts:
+                            self._send_rpc(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": {
+                                        "contents": [
+                                            {
+                                                "uri": uri,
+                                                "mimeType": "text/plain",
+                                                "text": state.raw_state_texts[name],
                                             }
                                         ]
                                     },
@@ -725,3 +758,97 @@ def test_boundary_validation_rejects_bad_inputs():
         client.call_tool("")
     with pytest.raises(TypeError, match="dict"):
         client.call_tool("arm.step", ["not", "a", "dict"])  # type: ignore[arg-type]
+
+
+def test_read_state_returns_plain_text_when_not_json():
+    state = MockRcpState()
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        assert client.read_state("mode") == "idle"
+        assert client.read_state("arm") == {"joints": [0.1, -0.2, 0.3], "seq": 7}
+
+
+def test_session_404_resets_session_and_recovers_on_next_call():
+    state = MockRcpState(valid_session_ids=set())
+    with MockRcpServer(state) as srv:
+        client = RcpClient(srv.base_url, token="secret-token")
+        client.connect()
+        assert client.session_id == "sess-1"
+        assert client.connected is True
+        assert client.server_info is not None
+
+        # Simulate daemon restart invalidating sess-1.
+        state.valid_session_ids.clear()
+        with pytest.raises(RcpTransportError) as exc_info:
+            client.read_graph()
+        assert exc_info.value.status == 404
+        assert client.connected is False
+        assert client.session_id is None
+        assert client.server_info is None
+        assert client.protocol_version == "2025-06-18"
+
+        # Next call re-initializes cleanly without replaying the earlier failed request.
+        graph = client.read_graph()
+        assert graph["robot"] == "spot_alpha"
+        assert client.session_id == "sess-2"
+        assert client.connected is True
+        client.close()
+
+
+def test_ipv6_bracketed_urls_default_port_and_open_connection():
+    http_ep = _parse_endpoint("http://[::1]/mcp")
+    assert http_ep.host == "::1"
+    assert http_ep.port == 80
+    assert http_ep.target == "/mcp"
+
+    https_ep = _parse_endpoint("https://[2001:db8::1]/mcp")
+    assert https_ep.host == "2001:db8::1"
+    assert https_ep.port == 443
+    assert https_ep.target == "/mcp"
+
+    http_conn = RcpClient("http://[::1]/mcp")._open_connection()
+    assert http_conn.host == "::1"
+    assert http_conn.port == 80
+    http_conn.close()
+
+    https_conn = RcpClient("https://[2001:db8::1]/mcp")._open_connection()
+    assert https_conn.host == "2001:db8::1"
+    assert https_conn.port == 443
+    https_conn.close()
+
+
+def test_insecure_plain_http_credential_guard():
+    for url in (
+        "http://127.0.0.1:7801/mcp",
+        "http://localhost:7801/mcp",
+        "http://[::1]:7801/mcp",
+    ):
+        client = RcpClient(url, token="secret", lease_id="lease-1", fencing_token=1)
+        assert client.lease_id == "lease-1"
+
+    https_client = RcpClient(
+        "https://robot.example.com/mcp",
+        token="secret",
+        lease_id="lease-1",
+        fencing_token=1,
+    )
+    assert https_client.lease_id == "lease-1"
+
+    with pytest.raises(ValueError, match="allow_insecure_http=True"):
+        RcpClient("http://robot.example.com:7801/mcp", token="secret")
+
+    with pytest.raises(ValueError, match="allow_insecure_http=True"):
+        RcpClient("http://10.0.0.5:7801/mcp", lease_id="lease-1", fencing_token=1)
+
+    unauth_remote = RcpClient("http://10.0.0.5:7801/mcp")
+    with pytest.raises(ValueError, match="allow_insecure_http=True"):
+        unauth_remote.set_lease("lease-1", 1)
+
+    opted_in = RcpClient(
+        "http://10.0.0.5:7801/mcp",
+        token="secret",
+        lease_id="lease-1",
+        fencing_token=1,
+        allow_insecure_http=True,
+    )
+    assert opted_in.lease_id == "lease-1"
+
