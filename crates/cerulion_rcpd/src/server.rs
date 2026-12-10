@@ -22,7 +22,10 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::task::AbortHandle;
 
-use crate::caller::{EstopGeneration, CALLER_HEADER, ESTOP_GEN_HEADER};
+use crate::caller::{
+    EstopGeneration, LeaseContext, CALLER_HEADER, ESTOP_GEN_HEADER, FENCING_TOKEN_HEADER,
+    LEASE_ID_HEADER,
+};
 use crate::manifest::StateResource;
 use crate::observer::GraphFeed;
 use crate::tools::ToolHost;
@@ -166,6 +169,91 @@ fn estop_gen_from_headers(
     }
 }
 
+/// The [`LEASE_ID_HEADER`] and [`FENCING_TOKEN_HEADER`] pair in `context`, if
+/// present.
+///
+/// # Errors
+///
+/// `invalid_params` when either header is repeated, malformed, or supplied
+/// without its companion header.
+fn remote_lease(context: &RequestContext<RoleServer>) -> Result<Option<LeaseContext>, ErrorData> {
+    match context.extensions.get::<hyper::http::request::Parts>() {
+        Some(parts) => lease_from_headers(&parts.headers),
+        None => Ok(None),
+    }
+}
+
+/// The control-lease header pair in `headers`; see `remote_lease`.
+fn lease_from_headers(headers: &hyper::HeaderMap) -> Result<Option<LeaseContext>, ErrorData> {
+    let mut id_values = headers.get_all(LEASE_ID_HEADER).iter();
+    let mut token_values = headers.get_all(FENCING_TOKEN_HEADER).iter();
+    let id_first = id_values.next();
+    let token_first = token_values.next();
+    match (id_first, token_first) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(ErrorData::invalid_params(
+            "both x-cerulion-lease-id and x-cerulion-fencing-token headers must be provided together",
+            None,
+        )),
+        (Some(id_val), Some(token_val)) => {
+            if id_values.next().is_some() {
+                return Err(ErrorData::invalid_params(
+                    "the lease id header is repeated",
+                    None,
+                ));
+            }
+            if token_values.next().is_some() {
+                return Err(ErrorData::invalid_params(
+                    "the fencing token header is repeated",
+                    None,
+                ));
+            }
+            let lease_id = id_val
+                .to_str()
+                .ok()
+                .filter(|s| crate::caller::valid_lease_id(s))
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("the lease id header is malformed", None)
+                })?;
+            let fencing_token = token_val
+                .to_str()
+                .ok()
+                .and_then(crate::caller::parse_fencing_token)
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("the fencing token header is malformed", None)
+                })?;
+            Ok(Some(LeaseContext {
+                lease_id: lease_id.to_string(),
+                fencing_token,
+            }))
+        }
+    }
+}
+
+async fn scope_tool_call<F: std::future::Future>(
+    caller: Option<String>,
+    estop_gen: Option<EstopGeneration>,
+    lease: Option<LeaseContext>,
+    fut: F,
+) -> F::Output {
+    let fut = async move {
+        match lease {
+            Some(lease) => crate::caller::lease_scope(lease, fut).await,
+            None => fut.await,
+        }
+    };
+    let fut = async move {
+        match estop_gen {
+            Some(generation) => crate::caller::estop_gen_scope(generation, fut).await,
+            None => fut.await,
+        }
+    };
+    match caller {
+        Some(caller) => crate::caller::scope(caller, fut).await,
+        None => fut.await,
+    }
+}
+
 fn unknown_resource(uri: &str) -> ErrorData {
     ErrorData::resource_not_found("unknown resource", Some(serde_json::json!({ "uri": uri })))
 }
@@ -234,15 +322,14 @@ impl ServerHandler for RcpServer {
         };
         let caller = remote_caller(&context)?;
         let estop_gen = remote_estop_gen(&context)?;
-        let call = host.call(&request.name, request.arguments);
-        let result = match (caller, estop_gen) {
-            (Some(caller), Some(generation)) => {
-                crate::caller::scope(caller, crate::caller::estop_gen_scope(generation, call)).await
-            }
-            (Some(caller), None) => crate::caller::scope(caller, call).await,
-            (None, Some(generation)) => crate::caller::estop_gen_scope(generation, call).await,
-            (None, None) => call.await,
-        };
+        let lease = remote_lease(&context)?;
+        let result = scope_tool_call(
+            caller,
+            estop_gen,
+            lease,
+            host.call(&request.name, request.arguments),
+        )
+        .await;
         Ok(result.into())
     }
 
@@ -427,6 +514,52 @@ mod tests {
             let mut h = hyper::HeaderMap::new();
             h.insert(CALLER_HEADER, HeaderValue::from_str(bad).unwrap());
             assert!(caller_from_headers(&h).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_lease_headers_are_absent_valid_pair_or_refused() {
+        let mut h = hyper::HeaderMap::new();
+        assert_eq!(lease_from_headers(&h).ok(), Some(None));
+
+        // Partial pair is refused.
+        h.insert(LEASE_ID_HEADER, HeaderValue::from_static("lease-1"));
+        assert!(lease_from_headers(&h).is_err());
+
+        // Valid pair is accepted.
+        h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_static("1"));
+        assert_eq!(
+            lease_from_headers(&h).ok(),
+            Some(Some(LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            }))
+        );
+
+        // Duplicate lease id is refused.
+        let mut dup_id = h.clone();
+        dup_id.append(LEASE_ID_HEADER, HeaderValue::from_static("lease-2"));
+        assert!(lease_from_headers(&dup_id).is_err());
+
+        // Duplicate fencing token is refused.
+        let mut dup_tok = h.clone();
+        dup_tok.append(FENCING_TOKEN_HEADER, HeaderValue::from_static("2"));
+        assert!(lease_from_headers(&dup_tok).is_err());
+
+        // Zero or non-numeric fencing token is refused.
+        for bad in ["", "0", "-1", "abc"] {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(LEASE_ID_HEADER, HeaderValue::from_static("lease-1"));
+            h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_str(bad).unwrap());
+            assert!(lease_from_headers(&h).is_err(), "{bad:?}");
+        }
+
+        // Malformed lease id is refused.
+        for bad in ["", "lease 1", "lease/1"] {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(LEASE_ID_HEADER, HeaderValue::from_str(bad).unwrap());
+            h.insert(FENCING_TOKEN_HEADER, HeaderValue::from_static("1"));
+            assert!(lease_from_headers(&h).is_err(), "{bad:?}");
         }
     }
 }

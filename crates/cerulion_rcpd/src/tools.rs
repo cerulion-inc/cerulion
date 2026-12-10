@@ -188,7 +188,20 @@ impl ReceiptSink {
         digest: &str,
         outcome: ReceiptOutcome,
     ) -> Option<Receipt> {
-        match self.try_record(caller, verb, digest, outcome) {
+        self.record_with_fencing_token(caller, verb, digest, outcome, None)
+    }
+
+    /// Append one receipt carrying an optional control-lease `fencing_token`,
+    /// durable before this returns; `None` (logged) when it could not be written.
+    pub fn record_with_fencing_token(
+        &self,
+        caller: &str,
+        verb: &str,
+        digest: &str,
+        outcome: ReceiptOutcome,
+        fencing_token: Option<u64>,
+    ) -> Option<Receipt> {
+        match self.try_record_with_fencing_token(caller, verb, digest, outcome, fencing_token) {
             Ok(receipt) => Some(receipt),
             Err(e) => {
                 log_receipt_not_written(verb, &e);
@@ -206,10 +219,22 @@ impl ReceiptSink {
         digest: &str,
         outcome: ReceiptOutcome,
     ) -> Result<Receipt, CerudError> {
+        self.try_record_with_fencing_token(caller, verb, digest, outcome, None)
+    }
+
+    /// [`ReceiptSink::record_with_fencing_token`] without the log line.
+    fn try_record_with_fencing_token(
+        &self,
+        caller: &str,
+        verb: &str,
+        digest: &str,
+        outcome: ReceiptOutcome,
+        fencing_token: Option<u64>,
+    ) -> Result<Receipt, CerudError> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .record(caller, verb, digest, outcome)
+            .record_with_fencing_token(caller, verb, digest, outcome, fencing_token)
     }
 }
 
@@ -322,6 +347,10 @@ pub struct ToolHost {
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
+    /// Monotonic high-water mark of control-lease fencing tokens accepted for
+    /// mutating calls. Once non-zero, any mutating call carrying a strictly
+    /// smaller token (or omitting lease headers) is refused before `Intent`.
+    max_fencing_token: AtomicU64,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -466,6 +495,7 @@ impl ToolHost {
             latch_io: Mutex::new(()),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             engages: AtomicU64::new(0),
+            max_fencing_token: AtomicU64::new(0),
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
@@ -490,6 +520,12 @@ impl ToolHost {
         self.latch.load(Ordering::SeqCst)
     }
 
+    /// Highest control-lease fencing token accepted by this host for a
+    /// mutating call (0 before any fenced mutating call has been admitted).
+    pub fn max_fencing_token(&self) -> u64 {
+        self.max_fencing_token.load(Ordering::SeqCst)
+    }
+
     /// A fresh `call_id`: the start epoch's 20 bits above a 32-bit counter,
     /// which keeps every id below 2^52, exact as a JSON double.
     fn next_call_id(&self) -> u64 {
@@ -498,8 +534,14 @@ impl ToolHost {
     }
 
     fn record(&self, verb: &str, digest: &str, outcome: ReceiptOutcome) -> Option<Receipt> {
-        self.receipts
-            .record(&crate::caller::current(), verb, digest, outcome)
+        let fencing_token = crate::caller::lease_context().map(|ctx| ctx.fencing_token);
+        self.receipts.record_with_fencing_token(
+            &crate::caller::current(),
+            verb,
+            digest,
+            outcome,
+            fencing_token,
+        )
     }
 
     /// A handle on this host's receipt log for other writers.
@@ -627,10 +669,53 @@ impl ToolHost {
             };
             return refusal("estopped", message, receipt.as_ref(), class);
         }
+        let lease_ctx = crate::caller::lease_context();
+        if mutating {
+            let high_water = self.max_fencing_token.load(Ordering::SeqCst);
+            match &lease_ctx {
+                Some(ctx) if ctx.fencing_token < high_water => {
+                    let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                    return refusal(
+                        "stale_fencing_token",
+                        &format!(
+                            "fencing token {} is stale (current high-water mark is {high_water})",
+                            ctx.fencing_token
+                        ),
+                        receipt.as_ref(),
+                        json!({
+                            "safety_class": spec.safety_class.as_str(),
+                            "fencing_token": ctx.fencing_token,
+                            "current_fencing_token": high_water,
+                        }),
+                    );
+                }
+                None if high_water > 0 => {
+                    let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                    return refusal(
+                        "stale_fencing_token",
+                        &format!(
+                            "missing control-lease fencing token (current high-water mark is {high_water})"
+                        ),
+                        receipt.as_ref(),
+                        json!({
+                            "safety_class": spec.safety_class.as_str(),
+                            "current_fencing_token": high_water,
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
         // A mutating call's intent is on disk before the call is published.
         let intent = if mutating {
             match self.record(name, &digest, ReceiptOutcome::Intent) {
-                Some(receipt) => Some(receipt),
+                Some(receipt) => {
+                    if let Some(ctx) = &lease_ctx {
+                        self.max_fencing_token
+                            .fetch_max(ctx.fencing_token, Ordering::SeqCst);
+                    }
+                    Some(receipt)
+                }
                 None => {
                     return refusal(
                         "receipt_failed",
@@ -1458,5 +1543,169 @@ mod tests {
         assert_ne!(fresh_res.is_error, Some(true));
         assert!(host.estopped());
         assert!(latch_path(&receipts).exists());
+    }
+
+    #[tokio::test]
+    async fn mutating_tools_enforce_monotonic_fencing_token_and_receipt_it() {
+        use crate::caller::{lease_scope, LeaseContext};
+        use crate::manifest::{SafetyClass, ToolSpec};
+        use cerud::receipt::{read_all, ReceiptOutcome};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipts = dir.path().join("fencing_receipts.log");
+        let tag = format!("rcpd_fencing_{}", std::process::id());
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let journal_config = JournalConfig {
+            calls_topic: format!("/{tag}/calls"),
+            results_topic: format!("/{tag}/results"),
+        };
+        let latch = Arc::new(AtomicBool::new(false));
+        let lock = ReceiptLock::acquire(&receipts).expect("lock");
+        let journal =
+            Journal::spawn(mgr, journal_config, Vec::new(), latch.clone()).expect("journal");
+        let tools = vec![
+            ToolSpec {
+                name: "move_arm".to_string(),
+                description: "Move arm".to_string(),
+                safety_class: SafetyClass::Reversible,
+                timeout_ms: 50,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "read_pose".to_string(),
+                description: "Read pose".to_string(),
+                safety_class: SafetyClass::Read,
+                timeout_ms: 50,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        ];
+        let host = ToolHost::open(tools, journal, latch, &receipts, lock).expect("host");
+        assert_eq!(host.max_fencing_token(), 0);
+
+        // 1. Mutating call with fencing_token = 1 advances high-water mark to 1
+        //    (journal times out because no graph answers, which is after Intent).
+        let res1 = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(host.max_fencing_token(), 1);
+        let text1 = format!("{res1:?}");
+        assert!(
+            text1.contains("timeout"),
+            "expected timeout after admission: {text1}"
+        );
+
+        // 2. Advance high-water mark to 2.
+        let _ = lease_scope(
+            LeaseContext {
+                lease_id: "lease-2".to_string(),
+                fencing_token: 2,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(host.max_fencing_token(), 2);
+
+        // 3. Stale fencing_token = 1 is refused BEFORE Intent with stale_fencing_token.
+        let stale = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(stale.is_error, Some(true));
+        let stale_text = format!("{stale:?}");
+        assert!(
+            stale_text.contains("stale_fencing_token"),
+            "expected stale_fencing_token: {stale_text}"
+        );
+
+        // 4. Missing lease headers once high-water mark > 0 is refused for mutating tools.
+        let missing = host.call("move_arm", None).await;
+        assert_eq!(missing.is_error, Some(true));
+        let missing_text = format!("{missing:?}");
+        assert!(
+            missing_text.contains("stale_fencing_token"),
+            "expected stale_fencing_token on missing header: {missing_text}"
+        );
+
+        // 5. Read-only tool is NOT blocked by stale or missing lease headers.
+        let read_res = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            },
+            host.call("read_pose", None),
+        )
+        .await;
+        let read_text = format!("{read_res:?}");
+        assert!(
+            !read_text.contains("stale_fencing_token"),
+            "read-only tool must bypass fencing token check: {read_text}"
+        );
+
+        // 6. E-stop takes priority over stale fencing token.
+        let _ = host.call(ESTOP_TOOL, None).await;
+        let estopped = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        let estopped_json: serde_json::Value = serde_json::from_str(
+            estopped
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .map(|t| t.text.as_str())
+                .expect("text content"),
+        )
+        .expect("json refusal");
+        assert_eq!(
+            estopped_json["error"]["code"], "estopped",
+            "e-stop must win over stale_fencing_token: {estopped_json}"
+        );
+
+        // 7. Audit log verifies cleanly and recorded fencing_token values.
+        let entries = read_all(&receipts).expect("read receipts");
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Intent
+                && r.fencing_token == Some(1)
+        }));
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Intent
+                && r.fencing_token == Some(2)
+        }));
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Denied
+                && r.fencing_token == Some(1)
+        }));
+        crate::audit::verify_log(&receipts).expect("receipt hash chain must verify");
     }
 }

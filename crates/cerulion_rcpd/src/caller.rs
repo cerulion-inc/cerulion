@@ -21,11 +21,52 @@ pub const CALLER_HEADER: &str = "x-cerulion-caller";
 /// and `estop_clear` calls across separate HTTP connections.
 pub const ESTOP_GEN_HEADER: &str = "x-cerulion-estop-gen";
 
+/// The HTTP request header carrying the active control lease identifier
+/// attached by `cerulion-remoted`.
+pub const LEASE_ID_HEADER: &str = "x-cerulion-lease-id";
+
+/// The HTTP request header carrying the monotonic control-lease fencing token
+/// (`>= 1` decimal u64) attached by `cerulion-remoted`.
+pub const FENCING_TOKEN_HEADER: &str = "x-cerulion-fencing-token";
+
 /// The caller a receipt names when no remote caller is in scope.
 pub const DEFAULT_CALLER: &str = crate::tools::CALLER;
 
 /// The longest accepted caller, bytes.
 pub const MAX_CALLER_LEN: usize = 200;
+
+/// The longest accepted control-lease identifier, bytes.
+pub const MAX_LEASE_ID_LEN: usize = 128;
+
+/// Control-lease metadata attached by `cerulion-remoted` on forwarded calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseContext {
+    /// Unique identifier of the active control lease.
+    pub lease_id: String,
+    /// Monotonic fencing token issued when this lease was granted or preempted.
+    pub fencing_token: u64,
+}
+
+/// Whether `lease_id` is 1 to [`MAX_LEASE_ID_LEN`] ASCII bytes from
+/// `[A-Za-z0-9:._-]`.
+#[must_use]
+pub fn valid_lease_id(lease_id: &str) -> bool {
+    !lease_id.is_empty()
+        && lease_id.len() <= MAX_LEASE_ID_LEN
+        && lease_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Parse a strict positive decimal `u64` fencing token (`>= 1`).
+#[must_use]
+pub fn parse_fencing_token(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let token = raw.parse::<u64>().ok()?;
+    (token >= 1).then_some(token)
+}
 
 /// Epoch-scoped e-stop generation attached by `cerulion-remoted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +106,7 @@ impl EstopGeneration {
 tokio::task_local! {
     static CALLER: String;
     static ESTOP_GEN: EstopGeneration;
+    static LEASE_CTX: LeaseContext;
 }
 
 /// Whether `caller` is 1 to [`MAX_CALLER_LEN`] bytes from
@@ -87,9 +129,19 @@ pub async fn estop_gen_scope<F: Future>(generation: EstopGeneration, fut: F) -> 
     ESTOP_GEN.scope(generation, fut).await
 }
 
+/// Run `fut` with `lease` as the remote control-lease context.
+pub async fn lease_scope<F: Future>(lease: LeaseContext, fut: F) -> F::Output {
+    LEASE_CTX.scope(lease, fut).await
+}
+
 /// The remote e-stop generation in scope, if any.
 pub fn estop_gen() -> Option<EstopGeneration> {
     ESTOP_GEN.try_with(|g| *g).ok()
+}
+
+/// The remote control-lease context in scope, if any.
+pub fn lease_context() -> Option<LeaseContext> {
+    LEASE_CTX.try_with(Clone::clone).ok()
 }
 
 /// The remote caller in scope, if any.
@@ -148,5 +200,45 @@ mod tests {
         ] {
             assert_eq!(EstopGeneration::parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lease_id_and_fencing_token_validation_is_strict() {
+        assert!(valid_lease_id("lease-1"));
+        assert!(valid_lease_id("lease:ab_12.3"));
+        assert!(valid_lease_id(&"a".repeat(MAX_LEASE_ID_LEN)));
+        assert!(!valid_lease_id(""));
+        assert!(!valid_lease_id(&"a".repeat(MAX_LEASE_ID_LEN + 1)));
+        for bad in ["lease 1", "lease/1", "lease\n1", "lease;1", "lease\"1"] {
+            assert!(!valid_lease_id(bad), "{bad:?}");
+        }
+
+        assert_eq!(parse_fencing_token("1"), Some(1));
+        assert_eq!(parse_fencing_token("42"), Some(42));
+        assert_eq!(parse_fencing_token(&u64::MAX.to_string()), Some(u64::MAX));
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1a",
+            " 1",
+            "1 ",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_fencing_token(bad), None, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_scope_exposes_context_only_inside_scope() {
+        assert_eq!(lease_context(), None);
+        let ctx = LeaseContext {
+            lease_id: "lease-5".to_string(),
+            fencing_token: 5,
+        };
+        let inside = lease_scope(ctx.clone(), async { lease_context() }).await;
+        assert_eq!(inside, Some(ctx));
+        assert_eq!(lease_context(), None);
     }
 }
