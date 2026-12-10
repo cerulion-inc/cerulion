@@ -62,6 +62,34 @@ revokes it, and an account service may prune a lapsed cloud device from later ep
 Each certificate presented replaces the row's expiry: a renewal extends it, a shorter
 reissue tightens it, and only the key's holder can present.
 
+### Bounded epoch pruning (`access-epoch:v3`) and 24-hour share grants
+
+Signed access-list epochs use `access-epoch:v3` (`version = 2`), which folds two
+monotonic prune-floor fields into the canonical signing payload alongside the active
+revocation lists:
+
+- `min_robot_epoch` (`u32`): incremented by 1 whenever at least one expired revocation
+  entry is pruned from the epoch.
+- `pruned_before_ns` (`u64`): the highest `revoked_at_ns` timestamp among pruned
+  entries.
+
+Non-owner share grants default to a 24-hour lifetime (`DEFAULT_SHARE_GRANT_TTL_NS`)
+and stamp that finite `not_after_ns` onto the robot's durable `StrongChain` access row,
+so a non-owner share grant expires offline after 24 hours without an explicit revocation.
+Online clients automatically renew cached share grants before expiry (default half-life
+window of 12 hours, configurable via `CERULION_GRANT_RENEW_WINDOW_S`).
+
+On the account service, revoked accounts remain in the signed epoch for at least
+24 hours plus 5 minutes of clock skew (`DEFAULT_ACCOUNT_PRUNE_WINDOW_NS`) and revoked
+devices remain for at least 7 days plus 5 minutes (`DEFAULT_DEVICE_PRUNE_WINDOW_NS`).
+Once an entry's retention window passes, pruning removes it from the active list,
+increments `min_robot_epoch`, and advances `pruned_before_ns`. On the robot,
+`TrustStore::apply_epoch` rejects any prune-floor regression (`EpochFloorRegressed`),
+and credential verification rejects any grant or device certificate with
+`issued_at_ns <= pruned_before_ns` (`PrePruneCredential`), keeping the signed epoch
+bounded in size even after hundreds of revocations. Both `v2` (`version = 1`) and
+`v3` (`version = 2`) signed epochs decode and verify cleanly for backward compatibility.
+
 ## Owner self-lockout guard
 
 `POST /v1/robots/{id}/revoke` **REFUSES** (400) revoking the robot's OWN owner

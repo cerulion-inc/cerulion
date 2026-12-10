@@ -86,6 +86,8 @@ fn epoch_oracles_pin_v2_domain_and_both_revocation_lists_in_order() {
                 version: 1,
                 robot: RobotId(fixed(f, "robotHex")),
                 epoch: number(f, "epoch"),
+                min_robot_epoch: 0,
+                pruned_before_ns: 0,
                 revoked_accounts: f["revokedAccountsHex"]
                     .as_array()
                     .unwrap()

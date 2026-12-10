@@ -57,9 +57,10 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use cerulion_pairing::format::{
-    AccountId, PrincipalKind, PublicKey, SignedDeviceCert, SignedIntermediateCert, SignedPayload,
-    FORMAT_VERSION,
+    AccountId, PrincipalKind, PublicKey, RobotId, SignedDeviceCert, SignedGrant,
+    SignedIntermediateCert, SignedPayload, FORMAT_VERSION,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, CliResult};
 use crate::{account_identity, auth, login_cmd, owner_certificate};
@@ -69,6 +70,18 @@ use crate::{account_identity, auth, login_cmd, owner_certificate};
 /// certificate's own lifetime. A window at least as long as the lifetime renews
 /// on every account-touching command.
 pub const RENEW_WINDOW_ENV: &str = "CERULION_DEVICE_CERT_RENEW_WINDOW_S";
+
+/// Env var: how long before a cached share grant's `not_after` it is renewed,
+/// in whole seconds from 60 to 2592000 (thirty days). Unset: half the grant's
+/// own lifetime (12 hours for a 24-hour share grant).
+pub const GRANT_RENEW_WINDOW_ENV: &str = "CERULION_GRANT_RENEW_WINDOW_S";
+
+/// Subdirectory under the Cerulion config directory holding cached cloud-issued
+/// share grant bundles (`<robot_id_b64url>.json`).
+const SHARE_GRANTS_DIR_NAME: &str = "share-grants";
+
+/// Upper bound on share-grant cache files scanned during one background renewal pass.
+const MAX_SHARE_GRANT_FILES: usize = 256;
 
 /// The shortest accepted window: one minute, the length of the renewal's two
 /// requests at [`RENEW_REQUEST_TIMEOUT`] plus margin.
@@ -155,8 +168,8 @@ pub fn is_due_now() -> bool {
     read_cached(&cert_path).is_some_and(|cached| due(&auth_path, &cached, auth::now_unix_ns()))
 }
 
-/// Renew the cached device certificate when it is due, over `session_token`.
-/// Logs the result; never fails, never blocks on a peer.
+/// Renew the cached device certificate and any due cached share grants over
+/// `session_token`. Logs the result; never fails, never blocks on a peer.
 pub fn renew_if_due(session_token: &str) {
     if auth::env_token().as_deref() == Some(session_token) {
         return;
@@ -181,6 +194,7 @@ pub fn renew_if_due(session_token: &str) {
         }
         Err(e) => warn_failed(&e),
     }
+    renew_share_grants_if_due_logged(session_token);
 }
 
 /// [`renew_if_due`] for the automatic account paths: at most one attempt per
@@ -192,7 +206,9 @@ pub fn renew_if_due(session_token: &str) {
 /// mismatch the next account command publishes again.
 pub fn renew_once_within(budget: Duration) {
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
-    if auth::env_token().is_some() || crate::graph_cmd::remote_network_suppressed() || !is_due_now()
+    if auth::env_token().is_some()
+        || crate::graph_cmd::remote_network_suppressed()
+        || !(is_due_now() || has_due_share_grants_now())
     {
         return;
     }
@@ -858,6 +874,421 @@ fn renewal_error(message: &str) -> CliError {
     CliError::Login(format!("device certificate renewal: {message}"))
 }
 
+// ============================================================================
+// Online share-grant renewal (24h share grants, default 12h half-life window)
+// ============================================================================
+
+/// On-disk cached share-grant bundle (`<config>/share-grants/<robot_id>.json`),
+/// matching the JSON response of `GET /v1/robots/{robot_id}/grant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedShareGrant {
+    /// `base64url(RobotId)` for the target robot.
+    pub robot_id: String,
+    /// `base64url(postcard(SignedGrant))`.
+    pub grant: String,
+    /// `base64url(postcard(SignedIntermediateCert))`.
+    pub intermediate: String,
+}
+
+/// What a share-grant renewal pass did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantRenewalOutcome {
+    /// No readable cached share grants exist for the active account.
+    NoGrants,
+    /// No cached share grant is within its renewal window, or backoff is active.
+    NotDue,
+    /// Another process holds the share-grant renewal lock.
+    PeerRenewing,
+    /// Processed due share grants.
+    Processed {
+        /// Number of cached share grants renewed and persisted.
+        renewed: usize,
+        /// Number of due share grants that failed renewal (backoff applied).
+        failed: usize,
+    },
+}
+
+/// Directory holding cached share-grant bundles beside `auth.json`.
+pub fn share_grants_dir(auth_path: &Path) -> PathBuf {
+    auth_path.with_file_name(SHARE_GRANTS_DIR_NAME)
+}
+
+/// Cache file path for one robot's share-grant bundle under the active config dir.
+pub fn share_grant_cache_path(robot_id: &RobotId) -> Option<PathBuf> {
+    let auth_path = auth::auth_json_path()?;
+    Some(share_grants_dir(&auth_path).join(format!("{}.json", URL_SAFE_NO_PAD.encode(robot_id.0))))
+}
+
+fn grant_failure_marker(auth_path: &Path) -> PathBuf {
+    auth_path.with_file_name(".grant-renew.failed")
+}
+
+fn record_grant_failure_at(auth_path: &Path, now_ns: u64) {
+    if let Err(e) = auth::atomic_write_secret(
+        &grant_failure_marker(auth_path),
+        now_ns.to_string().as_bytes(),
+    ) {
+        tracing::debug!(
+            error = %e,
+            "could not record the failed share-grant renewal; the next command may retry at once"
+        );
+    }
+}
+
+fn clear_grant_failure(auth_path: &Path) {
+    match std::fs::remove_file(grant_failure_marker(auth_path)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::debug!(
+            error = %e,
+            "could not clear the recorded share-grant renewal failure; renewal waits out its hour"
+        ),
+    }
+}
+
+fn grant_backing_off(auth_path: &Path, now_ns: u64) -> bool {
+    std::fs::read_to_string(grant_failure_marker(auth_path))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .is_some_and(|failed_at| failed_at <= now_ns && now_ns - failed_at < RETRY_AFTER_FAILURE_NS)
+}
+
+fn grant_window_for(grant: &SignedGrant) -> u64 {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    let env = std::env::var(GRANT_RENEW_WINDOW_ENV).ok();
+    let validity = &grant.grant.validity;
+    let (window, rejected) = renew_window_ns(
+        validity.not_before_ns,
+        validity.not_after_ns,
+        env.as_deref(),
+    );
+    if rejected {
+        WARNED.get_or_init(|| {
+            tracing::warn!(
+                value = ?env.as_deref().unwrap_or_default(),
+                min_s = MIN_RENEW_WINDOW_S,
+                max_s = MAX_RENEW_WINDOW_S,
+                "{GRANT_RENEW_WINDOW_ENV} is not whole seconds within min_s..=max_s; renewing at \
+                 half the grant's lifetime instead"
+            )
+        });
+    }
+    window
+}
+
+struct CachedGrantEntry {
+    path: PathBuf,
+    raw_bytes: Vec<u8>,
+    bundle: CachedShareGrant,
+    grant: SignedGrant,
+}
+
+fn read_cached_grant(path: &Path) -> Option<CachedGrantEntry> {
+    let raw_bytes = read_bounded(path).ok()?;
+    let bundle: CachedShareGrant = serde_json::from_slice(&raw_bytes).ok()?;
+    let grant: SignedGrant = decode(&bundle.grant)?;
+    let expected_robot = URL_SAFE_NO_PAD.encode(grant.grant.robot.0);
+    if bundle.robot_id.trim() != expected_robot {
+        return None;
+    }
+    Some(CachedGrantEntry {
+        path: path.to_path_buf(),
+        raw_bytes,
+        bundle,
+        grant,
+    })
+}
+
+fn discover_cached_grants(auth_path: &Path, account: AccountId) -> Vec<CachedGrantEntry> {
+    let dir = share_grants_dir(auth_path);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .take(MAX_SHARE_GRANT_FILES)
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter_map(|p| read_cached_grant(&p))
+        .filter(|entry| {
+            entry.grant.grant.subject == account
+                && registration_principal(entry.grant.grant.principal_kind).is_some()
+        })
+        .collect()
+}
+
+/// Whether any cached share grant for the active login is due for renewal now,
+/// read locally with no network request.
+pub fn has_due_share_grants_now() -> bool {
+    let Some(auth_path) = auth::auth_json_path() else {
+        return false;
+    };
+    let now_ns = auth::now_unix_ns();
+    if grant_backing_off(&auth_path, now_ns) {
+        return false;
+    }
+    let Some(account) = login_account(&auth_path) else {
+        return false;
+    };
+    discover_cached_grants(&auth_path, account)
+        .iter()
+        .any(|entry| {
+            is_due(
+                entry.grant.grant.validity.not_after_ns,
+                now_ns,
+                grant_window_for(&entry.grant),
+            )
+        })
+}
+
+/// Check a reissued share grant against the cached one at `now_ns` and return
+/// its new `not_after_ns`.
+pub fn check_reissued_grant(
+    cached: &SignedGrant,
+    grant_b64: &str,
+    intermediate_b64: &str,
+    now_ns: u64,
+) -> CliResult<u64> {
+    let refuse = |why: &str| {
+        CliError::Login(format!(
+            "share grant renewal: the reissued grant was refused: {why}"
+        ))
+    };
+    let reissued: SignedGrant = decode(grant_b64).ok_or_else(|| refuse("it does not decode"))?;
+    let issuer: SignedIntermediateCert =
+        decode(intermediate_b64).ok_or_else(|| refuse("its intermediate does not decode"))?;
+    let (old, new) = (&cached.grant, &reissued.grant);
+    if new.version != FORMAT_VERSION || new.validity.not_before_ns >= new.validity.not_after_ns {
+        return Err(refuse("its format or validity interval is invalid"));
+    }
+    if new.subject != old.subject {
+        return Err(refuse("it names a different subject account"));
+    }
+    if new.robot != old.robot {
+        return Err(refuse("it names a different robot"));
+    }
+    if new.principal_kind != old.principal_kind {
+        return Err(refuse("it names a different principal kind"));
+    }
+    if new.delegation_depth != 0 {
+        return Err(refuse("it is not a direct depth-0 grant"));
+    }
+    if new.validity.not_after_ns <= old.validity.not_after_ns {
+        return Err(refuse("it does not outlive the cached grant"));
+    }
+    if new.issuer_key != issuer.cert.intermediate_key {
+        return Err(refuse(
+            "it names an issuer other than the returned intermediate",
+        ));
+    }
+    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&new.issuer_key.0)
+        .map_err(|_| refuse("its issuer key is not a valid ed25519 key"))?;
+    let signature = ed25519_dalek::Signature::from_bytes(&reissued.signature.0);
+    verifying
+        .verify_strict(&new.signing_payload(), &signature)
+        .map_err(|_| refuse("its signature does not verify under its issuer"))?;
+    let parent = &issuer.cert;
+    if parent.version != FORMAT_VERSION
+        || parent.validity.not_before_ns >= parent.validity.not_after_ns
+        || issuer.signatures.is_empty()
+    {
+        return Err(refuse(
+            "its intermediate has an invalid format or validity interval, or no root signature",
+        ));
+    }
+    if !new.validity.contains(now_ns) || !parent.validity.contains(now_ns) {
+        return Err(refuse("it is not valid on this machine's clock"));
+    }
+    Ok(new.validity.not_after_ns)
+}
+
+fn fetch_share_grant(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    session_token: &str,
+    robot_id_b64: &str,
+    principal: &str,
+) -> CliResult<CachedShareGrant> {
+    let url = format!(
+        "{}/v1/robots/{}/grant?principal_kind={}",
+        base.trim_end_matches('/'),
+        robot_id_b64,
+        principal
+    );
+    let resp = client
+        .get(&url)
+        .bearer_auth(session_token)
+        .send()
+        .map_err(|e| {
+            CliError::Login(format!(
+                "share grant renewal: request to {base} failed: {e}"
+            ))
+        })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(CliError::Login(format!(
+            "share grant renewal: account service refused renewal ({status})"
+        )));
+    }
+    resp.json::<CachedShareGrant>().map_err(|e| {
+        CliError::Login(format!(
+            "share grant renewal: could not parse grant response: {e}"
+        ))
+    })
+}
+
+fn publish_share_grant(
+    auth_path: &Path,
+    entry: &CachedGrantEntry,
+    reissued: &CachedShareGrant,
+) -> CliResult<bool> {
+    let encoded = serde_json::to_vec(reissued).map_err(|e| {
+        CliError::Login(format!(
+            "share grant renewal: could not encode grant bundle: {e}"
+        ))
+    })?;
+    if encoded.len() as u64 > MAX_CERT_BYTES {
+        return Err(CliError::Login(
+            "share grant renewal: reissued grant bundle exceeds the cache size limit".into(),
+        ));
+    }
+    auth::with_store_lock(auth_path, || {
+        Ok((|| -> CliResult<bool> {
+            if login_account(auth_path) != Some(entry.grant.grant.subject) {
+                return Ok(false);
+            }
+            match read_cached_grant(&entry.path) {
+                Some(current) if current.raw_bytes == entry.raw_bytes => {}
+                _ => return Ok(false),
+            }
+            auth::atomic_write_secret(&entry.path, &encoded).map_err(|e| {
+                CliError::Login(format!(
+                    "share grant renewal: could not persist {}: {e}",
+                    entry.path.display()
+                ))
+            })?;
+            Ok(true)
+        })())
+    })
+    .map_err(|e| {
+        CliError::Login(format!(
+            "share grant renewal: account store lock failed: {e}"
+        ))
+    })?
+}
+
+/// Renew any due cached share grants for the active login over `session_token`,
+/// using the injected clock `now` (Unix nanoseconds).
+pub fn renew_share_grants_if_due(
+    session_token: &str,
+    now: &dyn Fn() -> u64,
+) -> CliResult<GrantRenewalOutcome> {
+    let Some(auth_path) = auth::auth_json_path() else {
+        return Ok(GrantRenewalOutcome::NoGrants);
+    };
+    let _renewing = match auth::try_hold_grant_renew_lock(&auth_path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return Ok(GrantRenewalOutcome::PeerRenewing);
+        }
+        Err(e) => {
+            return Err(CliError::Login(format!(
+                "share grant renewal: the renewal lock is unavailable: {e}"
+            )));
+        }
+    };
+    let now_ns = now();
+    if grant_backing_off(&auth_path, now_ns) {
+        return Ok(GrantRenewalOutcome::NotDue);
+    }
+    let Some(account) = login_account(&auth_path) else {
+        return Ok(GrantRenewalOutcome::NoGrants);
+    };
+    let entries = discover_cached_grants(&auth_path, account);
+    if entries.is_empty() {
+        return Ok(GrantRenewalOutcome::NoGrants);
+    }
+    let due_entries: Vec<CachedGrantEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            is_due(
+                entry.grant.grant.validity.not_after_ns,
+                now_ns,
+                grant_window_for(&entry.grant),
+            )
+        })
+        .collect();
+    if due_entries.is_empty() {
+        return Ok(GrantRenewalOutcome::NotDue);
+    }
+    let client = login_cmd::http_client_bounded(RENEW_REQUEST_TIMEOUT)?;
+    let base = login_cmd::account_service_base();
+    let mut renewed = 0usize;
+    let mut failed = 0usize;
+    for entry in &due_entries {
+        let Some(principal) = registration_principal(entry.grant.grant.principal_kind) else {
+            continue;
+        };
+        let robot_b64 = &entry.bundle.robot_id;
+        let result = fetch_share_grant(&client, &base, session_token, robot_b64, principal)
+            .and_then(|reissued| {
+                if reissued.robot_id.trim() != robot_b64.trim() {
+                    return Err(CliError::Login(
+                        "share grant renewal: response robot_id does not match request".into(),
+                    ));
+                }
+                check_reissued_grant(&entry.grant, &reissued.grant, &reissued.intermediate, now())?;
+                publish_share_grant(&auth_path, entry, &reissued)
+            });
+        match result {
+            Ok(true) => {
+                renewed += 1;
+                tracing::info!(robot_id = %robot_b64, "renewed cached share grant");
+            }
+            Ok(false) => {
+                tracing::debug!(
+                    robot_id = %robot_b64,
+                    "cached share grant changed while renewal was in flight; skipped write"
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(
+                    robot_id = %robot_b64,
+                    error = %e,
+                    "cached share grant could not be renewed; it stays in use until it expires"
+                );
+            }
+        }
+    }
+    if failed > 0 {
+        record_grant_failure_at(&auth_path, now_ns);
+    } else if renewed > 0 {
+        clear_grant_failure(&auth_path);
+    }
+    Ok(GrantRenewalOutcome::Processed { renewed, failed })
+}
+
+fn renew_share_grants_if_due_logged(session_token: &str) {
+    match renew_share_grants_if_due(session_token, &auth::now_unix_ns) {
+        Ok(GrantRenewalOutcome::PeerRenewing) => tracing::debug!(
+            "another Cerulion process is renewing cached share grants; not renewing here"
+        ),
+        Ok(
+            GrantRenewalOutcome::NoGrants
+            | GrantRenewalOutcome::NotDue
+            | GrantRenewalOutcome::Processed { .. },
+        ) => {}
+        Err(e) => tracing::warn!(
+            error = %e,
+            "cached share grants could not be checked for renewal; existing grants stay in use"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,6 +1622,8 @@ mod tests {
                 "CERULION_NETD_DEVICE_CERT",
                 "CERULION_NETD_DESK_KEY",
                 RENEW_WINDOW_ENV,
+                GRANT_RENEW_WINDOW_ENV,
+                login_cmd::ACCOUNT_SERVICE_ENV,
             ];
             let saved = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
             for key in &keys[1..] {
@@ -1393,5 +1826,213 @@ mod tests {
         clear_failure(&auth_path);
         assert!(!failure_marker(&auth_path).exists());
         assert!(due(&auth_path, &far, 5001));
+    }
+
+    fn share_grant(
+        c: &Chain,
+        robot: RobotId,
+        not_before: u64,
+        not_after: u64,
+        edit: impl FnOnce(&mut cerulion_pairing::format::Grant),
+    ) -> SignedGrant {
+        let mut g = cerulion_pairing::format::Grant {
+            version: FORMAT_VERSION,
+            subject: c.account,
+            robot,
+            scope: Scope {
+                role: cerulion_pairing::format::Role::OPERATOR,
+                caps: Scope::CAP_OBSERVE,
+            },
+            principal_kind: PrincipalKind::Human,
+            delegation_depth: 0,
+            validity: Validity {
+                not_before_ns: not_before,
+                not_after_ns: not_after,
+            },
+            issued_at_ns: not_before,
+            issuer: AccountId([0xEE; 32]),
+            issuer_key: PublicKey(c.issuer.verifying_key().to_bytes()),
+        };
+        edit(&mut g);
+        g.sign(&c.issuer)
+    }
+
+    fn grant_wire(grant: &SignedGrant) -> String {
+        URL_SAFE_NO_PAD.encode(postcard::to_stdvec(grant).unwrap())
+    }
+
+    #[test]
+    fn reissued_share_grant_must_match_subject_robot_and_outlive_cached_grant() {
+        let c = chain();
+        let robot = RobotId([0x55; 32]);
+        let old = share_grant(&c, robot, 1_000, 1_000 + DAY_NS, |_| {});
+        let ok = share_grant(
+            &c,
+            robot,
+            1_000 + DAY_NS / 2,
+            1_000 + 3 * DAY_NS / 2,
+            |_| {},
+        );
+
+        assert_eq!(
+            check_reissued_grant(&old, &grant_wire(&ok), &c.intermediate, 1_000 + DAY_NS / 2)
+                .unwrap(),
+            1_000 + 3 * DAY_NS / 2
+        );
+
+        let refused = |g: SignedGrant, why: &str| {
+            let err =
+                check_reissued_grant(&old, &grant_wire(&g), &c.intermediate, 1_000 + DAY_NS / 2)
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains(why), "{err}");
+        };
+        refused(
+            share_grant(&c, robot, 1_000, 1_000 + DAY_NS, |_| {}),
+            "does not outlive",
+        );
+        refused(
+            share_grant(&c, robot, 1_000 + DAY_NS / 2, 1_000 + 2 * DAY_NS, |g| {
+                g.subject = AccountId([0x0b; 32]);
+            }),
+            "different subject account",
+        );
+        refused(
+            share_grant(
+                &c,
+                RobotId([0x66; 32]),
+                1_000 + DAY_NS / 2,
+                1_000 + 2 * DAY_NS,
+                |_| {},
+            ),
+            "different robot",
+        );
+        refused(
+            share_grant(&c, robot, 1_000 + DAY_NS / 2, 1_000 + 2 * DAY_NS, |g| {
+                g.principal_kind = PrincipalKind::Machine;
+            }),
+            "different principal kind",
+        );
+        refused(
+            share_grant(&c, robot, 1_000 + DAY_NS / 2, 1_000 + 2 * DAY_NS, |g| {
+                g.delegation_depth = 1;
+            }),
+            "direct depth-0 grant",
+        );
+        let mut forged = ok.clone();
+        forged.signature = share_grant(&c, robot, 1_000, 1_000 + 2 * DAY_NS, |_| {}).signature;
+        refused(forged, "signature does not verify");
+    }
+
+    #[test]
+    fn online_share_grant_auto_renews_inside_half_life_window_and_backs_off_on_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let c = chain();
+        let robot = RobotId([0x77; 32]);
+        let robot_b64 = URL_SAFE_NO_PAD.encode(robot.0);
+        let dir = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::at(dir.path());
+        let auth_path = dir.path().join("auth.json");
+        auth::write_to(&auth_path, &login_for(&c.account)).unwrap();
+
+        let t0: u64 = 10_000_000_000_000;
+        let old_grant = share_grant(&c, robot, t0, t0 + DAY_NS, |_| {});
+        let new_grant = share_grant(
+            &c,
+            robot,
+            t0 + 13 * DAY_NS / 24,
+            t0 + 37 * DAY_NS / 24,
+            |_| {},
+        );
+        let initial_bundle = CachedShareGrant {
+            robot_id: robot_b64.clone(),
+            grant: grant_wire(&old_grant),
+            intermediate: c.intermediate.clone(),
+        };
+        let cache_path = share_grant_cache_path(&robot).unwrap();
+        auth::atomic_write_secret(&cache_path, &serde_json::to_vec(&initial_bundle).unwrap())
+            .unwrap();
+
+        // Outside the 12h half-life window (6h elapsed, 18h remaining): NotDue, no HTTP call.
+        let t_early = t0 + 6 * DAY_NS / 24;
+        assert_eq!(
+            renew_share_grants_if_due("sess-tok", &|| t_early).unwrap(),
+            GrantRenewalOutcome::NotDue
+        );
+
+        // Start a loopback HTTP server serving the reissued 24h share grant.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::env::set_var(login_cmd::ACCOUNT_SERVICE_ENV, format!("http://{addr}"));
+        let response_body = serde_json::to_string(&CachedShareGrant {
+            robot_id: robot_b64.clone(),
+            grant: grant_wire(&new_grant),
+            intermediate: c.intermediate.clone(),
+        })
+        .unwrap();
+        let expected_path = format!("/v1/robots/{robot_b64}/grant?principal_kind=human");
+        let server = std::thread::spawn(move || {
+            // Request 1: transient 500 error.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_text.contains(&expected_path), "{req_text}");
+            assert!(
+                req_text.contains("authorization: Bearer sess-tok")
+                    || req_text.contains("Authorization: Bearer sess-tok"),
+                "{req_text}"
+            );
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            drop(stream);
+
+            // Request 2 (after 1h backoff elapses): 200 OK with renewed grant.
+            let (mut stream, _) = listener.accept().unwrap();
+            let n = stream.read(&mut req_buf).unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_text.contains(&expected_path), "{req_text}");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        });
+
+        // Inside the 12h half-life window (13h elapsed, 11h remaining): transient 500 records backoff.
+        let t_due = t0 + 13 * DAY_NS / 24;
+        assert_eq!(
+            renew_share_grants_if_due("sess-tok", &|| t_due).unwrap(),
+            GrantRenewalOutcome::Processed {
+                renewed: 0,
+                failed: 1,
+            }
+        );
+        // Immediate retry inside backoff hour returns NotDue without hitting the network.
+        assert_eq!(
+            renew_share_grants_if_due("sess-tok", &|| t_due + 1_000).unwrap(),
+            GrantRenewalOutcome::NotDue
+        );
+
+        // After the 1h backoff elapses, renewal succeeds and persists the new 24h grant atomically.
+        let t_retry = t_due + RETRY_AFTER_FAILURE_NS;
+        assert_eq!(
+            renew_share_grants_if_due("sess-tok", &|| t_retry).unwrap(),
+            GrantRenewalOutcome::Processed {
+                renewed: 1,
+                failed: 0,
+            }
+        );
+        server.join().unwrap();
+
+        let persisted: CachedShareGrant =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        let decoded_persisted: SignedGrant = decode(&persisted.grant).unwrap();
+        assert_eq!(decoded_persisted, new_grant);
+        assert!(!grant_failure_marker(&auth_path).exists());
     }
 }
