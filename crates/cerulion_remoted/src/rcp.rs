@@ -172,7 +172,7 @@ use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
-use crate::estop_lease::EstopLease;
+use crate::estop_lease::{EstopLease, RcpLeaseHeaders};
 use crate::estop_policy::{after_answer, estop_head_bound, AfterAnswer};
 use crate::trust::{KeyAccess, SharedTrust};
 
@@ -323,6 +323,29 @@ pub const ESTOP_CLEAR_TOOL: &str = "estop_clear";
 /// generation (`<16-hex-epoch>:<decimal-seq>`). Pinned against
 /// `cerulion_rcpd::caller::ESTOP_GEN_HEADER`.
 pub const ESTOP_GEN_HEADER: &str = "x-cerulion-estop-gen";
+
+/// The HTTP header carrying the active control-lease identifier to rcpd.
+/// Pinned against `cerulion_rcpd::caller::LEASE_ID_HEADER`.
+pub const LEASE_ID_HEADER: &str = "x-cerulion-lease-id";
+
+/// The HTTP header carrying the monotonic control-lease fencing token to rcpd.
+/// Pinned against `cerulion_rcpd::caller::FENCING_TOKEN_HEADER`.
+pub const FENCING_TOKEN_HEADER: &str = "x-cerulion-fencing-token";
+
+/// The HTTP header carrying the active control lease's remaining monotonic TTL
+/// in milliseconds to rcpd. Pinned against
+/// `cerulion_rcpd::caller::LEASE_REMAINING_MS_HEADER`.
+pub const LEASE_REMAINING_MS_HEADER: &str = "x-cerulion-lease-remaining-ms";
+
+/// The HTTP header carrying `cerulion-remoted`'s current monotonic fencing
+/// counter when authorizing lease-free mutating calls in default mode. Pinned
+/// against `cerulion_rcpd::caller::LEASE_CLEAR_GEN_HEADER`.
+pub const LEASE_CLEAR_GEN_HEADER: &str = "x-cerulion-lease-clear-gen";
+
+/// The HTTP header indicating that the caller is blocked from mutating tools
+/// while allowing `ToolHost` to serve read-only manifest tools. Pinned against
+/// `cerulion_rcpd::caller::LEASE_BLOCKED_HEADER`.
+pub const LEASE_BLOCKED_HEADER: &str = "x-cerulion-lease-blocked";
 
 /// The longest `reason` string `cerulion-rcpd` accepts on `estop` and
 /// `estop_clear`, in Unicode scalar values. Pinned against
@@ -1285,16 +1308,33 @@ struct SendCheck {
     caller: String,
 }
 
+/// Snapshot of the caller's control-lease state at RCP message intake.
+/// Compared against live state in [`SendCheck::evaluate`] immediately before
+/// sending to `cerulion-rcpd` so a queued mutating call can never outlive its
+/// original lease or inherit a newer lease token (while `ToolHost` still
+/// permits read-only manifest tools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdmittedLease {
+    Active { fencing_token: u64 },
+    Clear { high_water_token: u64 },
+    Blocked { reason: String },
+}
+
 impl SendCheck {
-    /// The reply refusing the message of `class` and `method`, whose canonical
-    /// form is `canonical`, now; `None` when it may be sent.
-    fn refusal(
+    /// Evaluate access, e-stop, and (for `RcpClass::Act`) live control-lease
+    /// headers immediately before sending the HTTP request to `cerulion-rcpd`,
+    /// reconciling live state against `admitted_lease` captured at intake.
+    /// Returns `Err(text)` when the request must be refused before reaching
+    /// `rcpd`, or `Ok(lease_headers)` carrying the fresh send-time control
+    /// lease headers to attach to the outbound request.
+    fn evaluate(
         &self,
         class: RcpClass,
         method: &str,
         canonical: &[u8],
         estop_gen: Option<(u64, u64)>,
-    ) -> Option<String> {
+        admitted_lease: Option<&AdmittedLease>,
+    ) -> Result<Option<RcpLeaseHeaders>, String> {
         if class == RcpClass::Estop {
             if let Some((_, seq)) = estop_gen {
                 if self.plane.lease.is_generation_cleared(seq) {
@@ -1304,27 +1344,70 @@ impl SendCheck {
                         seq,
                         "cerulion_remoted: queued rcp estop dropped because a newer clear-estop committed"
                     );
-                    return Some(ESTOP_SUPERSEDED_REFUSAL.to_string());
+                    return Err(ESTOP_SUPERSEDED_REFUSAL.to_string());
                 }
             }
-            return None;
+            return Ok(None);
         }
         if !matches!(class, RcpClass::Observe | RcpClass::Act) {
-            return None;
+            return Ok(None);
         }
         let allowed = authorize_key(&self.plane.shared, &self.device_key, Some(class));
         if let Err(reason) = allowed {
             tracing::info!(%method, %reason, caller = %self.caller, "cerulion_remoted: queued rcp message denied before it was sent");
-            return Some(format!("denied: {method} needs more access: {reason}"));
+            return Err(format!("denied: {method} needs more access: {reason}"));
         }
         if class == RcpClass::Act {
             let refusal = estop_refusal_of(&self.plane.lease, canonical);
             if let Some(text) = refusal {
                 tracing::info!(%method, caller = %self.caller, "cerulion_remoted: queued rcp tool call refused under the e-stop");
-                return Some(text.to_string());
+                return Err(text.to_string());
             }
+            let lease_session = hex::encode(self.device_key);
+            let live = self.plane.lease.evaluate_rcp_lease_headers(&lease_session);
+            let headers = match (admitted_lease, live) {
+                (
+                    Some(AdmittedLease::Active {
+                        fencing_token: admitted_tok,
+                    }),
+                    RcpLeaseHeaders::Active {
+                        lease_id,
+                        fencing_token,
+                        remaining_ms,
+                    },
+                ) if fencing_token == *admitted_tok => RcpLeaseHeaders::Active {
+                    lease_id,
+                    fencing_token,
+                    remaining_ms,
+                },
+                (Some(AdmittedLease::Active { .. }), RcpLeaseHeaders::Blocked { reason }) => {
+                    RcpLeaseHeaders::Blocked { reason }
+                }
+                (Some(AdmittedLease::Active { .. }), _) => RcpLeaseHeaders::Blocked {
+                    reason: "lease_expired".to_string(),
+                },
+                (
+                    Some(AdmittedLease::Clear {
+                        high_water_token: admitted_gen,
+                    }),
+                    RcpLeaseHeaders::Clear { high_water_token },
+                ) if high_water_token == *admitted_gen => {
+                    RcpLeaseHeaders::Clear { high_water_token }
+                }
+                (Some(AdmittedLease::Clear { .. }), RcpLeaseHeaders::Blocked { reason }) => {
+                    RcpLeaseHeaders::Blocked { reason }
+                }
+                (Some(AdmittedLease::Clear { .. }), _) => RcpLeaseHeaders::Blocked {
+                    reason: "lease_changed".to_string(),
+                },
+                (Some(AdmittedLease::Blocked { reason }), _) => RcpLeaseHeaders::Blocked {
+                    reason: reason.clone(),
+                },
+                (None, live) => live,
+            };
+            return Ok(Some(headers));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1528,9 +1611,12 @@ async fn serve_session(
             continue;
         }
         // The e-stop latch is read and engaged here, after authorization and
-        // before the upstream check and the e-stop bound.
-        let estop_gen = match message.class {
-            RcpClass::Estop => Some(engage_estop_for_rcp(&plane.lease, &caller)),
+        // before the upstream check and the e-stop bound. For Act calls,
+        // capture the caller's admission lease snapshot so `SendCheck` can
+        // reject queued mutating calls whose lease changed or ended before
+        // sending, while `ToolHost` still permits read-only manifest tools.
+        let (estop_gen, admitted_lease) = match message.class {
+            RcpClass::Estop => (Some(engage_estop_for_rcp(&plane.lease, &caller)), None),
             RcpClass::Act => {
                 if let Some(text) = estop_refusal(&plane.lease, &message) {
                     tracing::info!(method = %message.method, %caller, "cerulion_remoted: rcp tool call refused under the e-stop");
@@ -1539,9 +1625,19 @@ async fn serve_session(
                     }
                     continue;
                 }
-                None
+                let lease_session = hex::encode(device_key);
+                let snapshot = match plane.lease.evaluate_rcp_lease_headers(&lease_session) {
+                    RcpLeaseHeaders::Active { fencing_token, .. } => {
+                        AdmittedLease::Active { fencing_token }
+                    }
+                    RcpLeaseHeaders::Clear { high_water_token } => {
+                        AdmittedLease::Clear { high_water_token }
+                    }
+                    RcpLeaseHeaders::Blocked { reason } => AdmittedLease::Blocked { reason },
+                };
+                (None, Some(snapshot))
             }
-            RcpClass::Session | RcpClass::Observe => None,
+            RcpClass::Session | RcpClass::Observe => (None, None),
         };
         let Some(to_forwarder) = &to_forwarder else {
             if let Some(id) = message.id {
@@ -1613,7 +1709,14 @@ async fn serve_session(
             }
         };
         let method = message.method.clone();
-        if hand_off(to_forwarder, &out, message, Some(permit), estop_gen) {
+        if hand_off(
+            to_forwarder,
+            &out,
+            message,
+            Some(permit),
+            estop_gen,
+            admitted_lease,
+        ) {
             match method.as_str() {
                 "initialize" => initialize_seen = true,
                 "notifications/initialized" => initialized = true,
@@ -1649,6 +1752,7 @@ struct Admitted {
     message: RcpMessage,
     permit: Option<OwnedSemaphorePermit>,
     estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 }
 
 /// Hand `message` to the stream's forwarder without waiting; whether it was
@@ -1661,11 +1765,13 @@ fn hand_off(
     message: RcpMessage,
     permit: Option<OwnedSemaphorePermit>,
     estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) -> bool {
     let Err(full) = to_forwarder.try_send(Admitted {
         message,
         permit,
         estop_gen,
+        admitted_lease,
     }) else {
         return true;
     };
@@ -1736,6 +1842,7 @@ async fn forwarder(
         message,
         permit,
         estop_gen,
+        admitted_lease,
     }) = admitted.recv().await
     {
         // The writer has stopped (a revoke closes the connection from it):
@@ -1760,6 +1867,7 @@ async fn forwarder(
                 permit,
                 head_in,
                 estop_gen,
+                admitted_lease,
             ));
             continue;
         }
@@ -1768,7 +1876,7 @@ async fn forwarder(
             let (upstream, out, check) = (upstream.clone(), out.clone(), check.clone());
             tasks.spawn(async move {
                 let _ = tokio::time::timeout(upstream.head_timeout, head.changed()).await;
-                let _ = forward(upstream, message, out, false, check, None, None).await;
+                let _ = forward(upstream, message, out, false, check, None, None, None).await;
                 drop(permit);
             });
             continue;
@@ -1781,6 +1889,7 @@ async fn forwarder(
             out.clone(),
             true,
             check.clone(),
+            None,
             None,
             None,
         )
@@ -1810,6 +1919,7 @@ fn cancelled_request(message: &RcpMessage) -> Option<String> {
     value.pointer("/params/requestId").map(Value::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_and_relay(
     upstream: Arc<Upstream>,
     message: RcpMessage,
@@ -1818,6 +1928,7 @@ async fn forward_and_relay(
     permit: Option<OwnedSemaphorePermit>,
     head_in: watch::Sender<()>,
     estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) {
     if let Some(body) = forward(
         upstream,
@@ -1827,6 +1938,7 @@ async fn forward_and_relay(
         check,
         Some(head_in),
         estop_gen,
+        admitted_lease,
     )
     .await
     {
@@ -1866,13 +1978,16 @@ where
 /// the `initialize` result waits, within [`RcpLimits::head_timeout`]. A
 /// spawned task's replies wait for queue space.
 ///
-/// The connection to rcpd is opened first, then `check` runs, then the
-/// request is sent, so a revoke or an engage that lands during the connect
-/// refuses it with [`DENIED_CODE`] before rcpd sees it. `head_in` is dropped
-/// once the response head is in or the request will not be sent.
+/// The connection to rcpd is opened first, then `check` evaluates access,
+/// e-stop, and live control-lease headers right before the request is built
+/// and sent, so a revoke, engage, or lease state change that lands during
+/// queueing or connect is reflected accurately before rcpd sees the request.
+/// `head_in` is dropped once the response head is in or the request will not
+/// be sent.
 ///
 /// An HTTP 404 to a request that carried the session id answers it with
 /// [`UPSTREAM_CODE`] and notifies the session's `Upstream::lost`.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     upstream: Arc<Upstream>,
     message: RcpMessage,
@@ -1881,6 +1996,7 @@ async fn forward(
     check: Arc<SendCheck>,
     head_in: Option<watch::Sender<()>>,
     estop_gen: Option<(u64, u64)>,
+    admitted_lease: Option<AdmittedLease>,
 ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
     let RcpMessage {
         class,
@@ -1905,31 +2021,51 @@ async fn forward(
     };
     let sent_session = upstream.session_id().is_some();
     let canonical = Bytes::from(canonical);
-    let mut builder = upstream
-        .request(Method::POST, "application/json, text/event-stream")
-        .header(CONTENT_TYPE, "application/json");
-    if let Some((epoch, seq)) = estop_gen {
-        if epoch != 0 {
-            builder = builder.header(ESTOP_GEN_HEADER, format_estop_gen(epoch, seq));
-        }
-    }
-    let request = builder.body(Full::new(canonical.clone()));
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => {
-            fail(format!("cannot build the rcpd request: {e}")).await;
-            return None;
-        }
-    };
     let head = async {
         let mut sender = connect::<Full<Bytes>>(upstream.addr)
             .await
             .map_err(NoHead::Failed)?;
         #[cfg(any(test, feature = "test-seam"))]
         check.plane.after_connect_for_test(id.as_ref()).await;
-        if let Some(text) = check.refusal(class, &method, &canonical, estop_gen) {
-            return Err(NoHead::Refused(text));
+        let lease_headers = check
+            .evaluate(
+                class,
+                &method,
+                &canonical,
+                estop_gen,
+                admitted_lease.as_ref(),
+            )
+            .map_err(NoHead::Refused)?;
+        let mut builder = upstream
+            .request(Method::POST, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json");
+        if let Some((epoch, seq)) = estop_gen {
+            if epoch != 0 {
+                builder = builder.header(ESTOP_GEN_HEADER, format_estop_gen(epoch, seq));
+            }
         }
+        match lease_headers {
+            Some(RcpLeaseHeaders::Active {
+                lease_id,
+                fencing_token,
+                remaining_ms,
+            }) => {
+                builder = builder
+                    .header(LEASE_ID_HEADER, lease_id)
+                    .header(FENCING_TOKEN_HEADER, fencing_token.to_string())
+                    .header(LEASE_REMAINING_MS_HEADER, remaining_ms.to_string());
+            }
+            Some(RcpLeaseHeaders::Clear { high_water_token }) => {
+                builder = builder.header(LEASE_CLEAR_GEN_HEADER, high_water_token.to_string());
+            }
+            Some(RcpLeaseHeaders::Blocked { reason }) => {
+                builder = builder.header(LEASE_BLOCKED_HEADER, reason);
+            }
+            None => {}
+        }
+        let request = builder
+            .body(Full::new(canonical.clone()))
+            .map_err(|e| NoHead::Failed(format!("cannot build the rcpd request: {e}")))?;
         sender
             .send_request(request)
             .await
@@ -6139,6 +6275,7 @@ mod tests {
             None,
             head_in,
             Some(estop_gen),
+            None,
         ));
 
         // Downstream delivery reaches rcpd immediately while disk save is stalled.
@@ -6232,6 +6369,7 @@ mod tests {
             None,
             head_in,
             Some(estop_gen),
+            None,
         ));
 
         // Downstream delivery still reaches rcpd immediately and memory stays engaged.

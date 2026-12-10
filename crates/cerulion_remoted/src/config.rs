@@ -35,6 +35,11 @@ pub const BEACON_FACTS_FILENAME: &str = "beacon_facts.json";
 /// the robot's e-stop is engaged, and removed atomically on an authorized
 /// `clear-estop`. Any present file at startup initializes e-stop engaged.
 pub const ESTOP_LATCH_FILENAME: &str = "estop.latch";
+/// The persisted monotonic control-lease fencing counter file written
+/// atomically with mode 0600 before every new lease grant or preemption so
+/// restarting `cerulion-remoted` never regresses below tokens already accepted
+/// by `cerulion-rcpd`.
+pub const LEASE_FENCING_FILENAME: &str = "lease.fencing";
 
 /// The resolved daemon configuration: where each artifact lives, the relay
 /// posture, and whether the network kill-switch is engaged.

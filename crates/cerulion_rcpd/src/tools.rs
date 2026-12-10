@@ -188,7 +188,20 @@ impl ReceiptSink {
         digest: &str,
         outcome: ReceiptOutcome,
     ) -> Option<Receipt> {
-        match self.try_record(caller, verb, digest, outcome) {
+        self.record_with_fencing_token(caller, verb, digest, outcome, None)
+    }
+
+    /// Append one receipt carrying an optional control-lease `fencing_token`,
+    /// durable before this returns; `None` (logged) when it could not be written.
+    pub fn record_with_fencing_token(
+        &self,
+        caller: &str,
+        verb: &str,
+        digest: &str,
+        outcome: ReceiptOutcome,
+        fencing_token: Option<u64>,
+    ) -> Option<Receipt> {
+        match self.try_record_with_fencing_token(caller, verb, digest, outcome, fencing_token) {
             Ok(receipt) => Some(receipt),
             Err(e) => {
                 log_receipt_not_written(verb, &e);
@@ -206,10 +219,22 @@ impl ReceiptSink {
         digest: &str,
         outcome: ReceiptOutcome,
     ) -> Result<Receipt, CerudError> {
+        self.try_record_with_fencing_token(caller, verb, digest, outcome, None)
+    }
+
+    /// [`ReceiptSink::record_with_fencing_token`] without the log line.
+    fn try_record_with_fencing_token(
+        &self,
+        caller: &str,
+        verb: &str,
+        digest: &str,
+        outcome: ReceiptOutcome,
+        fencing_token: Option<u64>,
+    ) -> Result<Receipt, CerudError> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .record(caller, verb, digest, outcome)
+            .record_with_fencing_token(caller, verb, digest, outcome, fencing_token)
     }
 }
 
@@ -301,6 +326,21 @@ struct RemoteEstopEpoch {
     cleared_through_seq: u64,
 }
 
+/// High-water marks for control-lease fencing tokens accepted by `ToolHost`.
+/// Guarded by `ToolHost::fencing_state` (never held across `.await` or disk I/O).
+#[derive(Debug, Default, Clone, Copy)]
+struct FencingHighWater {
+    /// Highest monotonic fencing token observed on an admitted mutating call
+    /// or lease-free clear generation.
+    max_fencing_token: u64,
+    /// Highest fencing token generation at which lease-free admission ran; any
+    /// delayed `Active` call with `fencing_token <= cleared_through_token` is
+    /// rejected as stale.
+    cleared_through_token: u64,
+}
+
+type CallLockWaitHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The tools, the receipt log, the e-stop latch and the journal.
 pub struct ToolHost {
     tools: Vec<ToolSpec>,
@@ -322,6 +362,14 @@ pub struct ToolHost {
     /// How many times `estop` has been called; a clear refuses when it moved
     /// between the clear's request and the clear taking effect.
     engages: AtomicU64,
+    /// Monotonic high-water marks for control-lease fencing tokens and
+    /// lease-free clear generations accepted for mutating calls.
+    fencing_state: Mutex<FencingHighWater>,
+    /// Optional deterministic monotonic nanosecond clock for queue-TTL tests.
+    /// Production leaves this `None` and reads `std::time::Instant::now()`.
+    lease_clock_ns: Option<Arc<AtomicU64>>,
+    /// Optional test hook fired immediately before awaiting `call_lock`.
+    on_call_lock_wait: Option<CallLockWaitHook>,
     /// The high bits of every `call_id`: the start time's low 20 bits of
     /// milliseconds, so an answer meant for an earlier daemon does not match a
     /// call of this one unless the two started a multiple of about 17 minutes
@@ -466,10 +514,55 @@ impl ToolHost {
             latch_io: Mutex::new(()),
             remote_gen: Mutex::new(RemoteEstopEpoch::default()),
             engages: AtomicU64::new(0),
+            fencing_state: Mutex::new(FencingHighWater::default()),
+            lease_clock_ns: None,
+            on_call_lock_wait: None,
             call_epoch,
             next_call: AtomicU64::new(1),
             _log_lock: lock,
         })
+    }
+
+    /// Inject a deterministic monotonic nanosecond clock for queued-call
+    /// lease TTL tests. Production leaves this unset and uses `Instant`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_lease_clock_for_test(mut self, clock_ns: Arc<AtomicU64>) -> Self {
+        self.lease_clock_ns = Some(clock_ns);
+        self
+    }
+
+    /// Register a test callback fired immediately before a tool call awaits
+    /// `call_lock`, so tests can synchronize queued calls without sleeping.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_on_call_lock_wait_for_test(
+        mut self,
+        hook: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_call_lock_wait = Some(Arc::new(hook));
+        self
+    }
+
+    /// Record the monotonic arrival timestamp for an incoming HTTP tool call.
+    pub(crate) fn stamp_arrival(&self) -> crate::caller::ArrivalTime {
+        match &self.lease_clock_ns {
+            Some(clk) => crate::caller::ArrivalTime::FixedNs(clk.load(Ordering::SeqCst)),
+            None => crate::caller::ArrivalTime::Instant(std::time::Instant::now()),
+        }
+    }
+
+    fn elapsed_since_arrival(&self, arrival: crate::caller::ArrivalTime) -> Duration {
+        match arrival {
+            crate::caller::ArrivalTime::Instant(at) => at.elapsed(),
+            crate::caller::ArrivalTime::FixedNs(start_ns) => {
+                let now_ns = self
+                    .lease_clock_ns
+                    .as_ref()
+                    .map_or(start_ns, |clk| clk.load(Ordering::SeqCst));
+                Duration::from_nanos(now_ns.saturating_sub(start_ns))
+            }
+        }
     }
 
     /// Set who clears the e-stop latch (`limits.estop_clear`). A host built
@@ -490,6 +583,15 @@ impl ToolHost {
         self.latch.load(Ordering::SeqCst)
     }
 
+    /// Highest control-lease fencing token accepted by this host for a
+    /// mutating call (0 before any fenced mutating call has been admitted).
+    pub fn max_fencing_token(&self) -> u64 {
+        self.fencing_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_fencing_token
+    }
+
     /// A fresh `call_id`: the start epoch's 20 bits above a 32-bit counter,
     /// which keeps every id below 2^52, exact as a JSON double.
     fn next_call_id(&self) -> u64 {
@@ -498,8 +600,14 @@ impl ToolHost {
     }
 
     fn record(&self, verb: &str, digest: &str, outcome: ReceiptOutcome) -> Option<Receipt> {
-        self.receipts
-            .record(&crate::caller::current(), verb, digest, outcome)
+        let fencing_token = crate::caller::lease_context().map(|ctx| ctx.fencing_token);
+        self.receipts.record_with_fencing_token(
+            &crate::caller::current(),
+            verb,
+            digest,
+            outcome,
+            fencing_token,
+        )
     }
 
     /// A handle on this host's receipt log for other writers.
@@ -593,6 +701,9 @@ impl ToolHost {
         } else {
             Vec::new()
         };
+        if let Some(hook) = &self.on_call_lock_wait {
+            hook(name);
+        }
         let _serial = self.call_lock.lock().await;
         let call_id = self.next_call_id();
         let frame = Journal::frame(call_id, name, &args_value);
@@ -627,10 +738,139 @@ impl ToolHost {
             };
             return refusal("estopped", message, receipt.as_ref(), class);
         }
+        let lease_directive = crate::caller::lease_directive();
+        if mutating {
+            let state = *self
+                .fencing_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &lease_directive {
+                Some(crate::caller::LeaseDirective::Blocked { reason }) => {
+                    let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                    let code = if reason.starts_with("lease_held") {
+                        "lease_held"
+                    } else if reason == "lease_required" {
+                        "lease_required"
+                    } else if reason == "lease_expired" {
+                        "lease_expired"
+                    } else if reason == "lease_changed" {
+                        "stale_fencing_token"
+                    } else {
+                        "lease_error"
+                    };
+                    return refusal(
+                        code,
+                        &format!("control lease refused mutating tool '{name}': {reason}"),
+                        receipt.as_ref(),
+                        json!({
+                            "safety_class": spec.safety_class.as_str(),
+                            "reason": reason,
+                        }),
+                    );
+                }
+                Some(crate::caller::LeaseDirective::Clear { high_water_token }) => {
+                    if *high_water_token < state.max_fencing_token {
+                        let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                        return refusal(
+                            "stale_fencing_token",
+                            &format!(
+                                "lease-free generation {high_water_token} is stale (current \
+                                 high-water mark is {})",
+                                state.max_fencing_token
+                            ),
+                            receipt.as_ref(),
+                            json!({
+                                "safety_class": spec.safety_class.as_str(),
+                                "current_fencing_token": state.max_fencing_token,
+                            }),
+                        );
+                    }
+                }
+                Some(crate::caller::LeaseDirective::Active(ctx)) => {
+                    if ctx.fencing_token < state.max_fencing_token
+                        || ctx.fencing_token <= state.cleared_through_token
+                    {
+                        let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                        return refusal(
+                            "stale_fencing_token",
+                            &format!(
+                                "fencing token {} is stale (current high-water mark is {})",
+                                ctx.fencing_token, state.max_fencing_token
+                            ),
+                            receipt.as_ref(),
+                            json!({
+                                "safety_class": spec.safety_class.as_str(),
+                                "fencing_token": ctx.fencing_token,
+                                "current_fencing_token": state.max_fencing_token,
+                            }),
+                        );
+                    }
+                    if let (Some(rem_ms), Some(received_at)) = (ctx.remaining_ms, ctx.received_at) {
+                        if self.elapsed_since_arrival(received_at) >= Duration::from_millis(rem_ms)
+                        {
+                            let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                            return refusal(
+                                "lease_expired",
+                                &format!(
+                                    "control lease '{}' (fencing token {}) expired while queued \
+                                     before execution",
+                                    ctx.lease_id, ctx.fencing_token
+                                ),
+                                receipt.as_ref(),
+                                json!({
+                                    "safety_class": spec.safety_class.as_str(),
+                                    "lease_id": ctx.lease_id,
+                                    "fencing_token": ctx.fencing_token,
+                                }),
+                            );
+                        }
+                    }
+                }
+                None if state.max_fencing_token > 0 => {
+                    let receipt = self.record(name, &digest, ReceiptOutcome::Denied);
+                    return refusal(
+                        "stale_fencing_token",
+                        &format!(
+                            "missing control-lease fencing token (current high-water mark is {})",
+                            state.max_fencing_token
+                        ),
+                        receipt.as_ref(),
+                        json!({
+                            "safety_class": spec.safety_class.as_str(),
+                            "current_fencing_token": state.max_fencing_token,
+                        }),
+                    );
+                }
+                None => {}
+            }
+        }
         // A mutating call's intent is on disk before the call is published.
         let intent = if mutating {
             match self.record(name, &digest, ReceiptOutcome::Intent) {
-                Some(receipt) => Some(receipt),
+                Some(receipt) => {
+                    match &lease_directive {
+                        Some(crate::caller::LeaseDirective::Active(ctx)) => {
+                            let mut state = self
+                                .fencing_state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            state.max_fencing_token =
+                                state.max_fencing_token.max(ctx.fencing_token);
+                        }
+                        Some(crate::caller::LeaseDirective::Clear { high_water_token }) => {
+                            let mut state = self
+                                .fencing_state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            state.max_fencing_token =
+                                state.max_fencing_token.max(*high_water_token);
+                            state.cleared_through_token =
+                                state.cleared_through_token.max(*high_water_token);
+                        }
+                        _ => {}
+                    }
+                    Some(receipt)
+                }
                 None => {
                     return refusal(
                         "receipt_failed",
@@ -1458,5 +1698,279 @@ mod tests {
         assert_ne!(fresh_res.is_error, Some(true));
         assert!(host.estopped());
         assert!(latch_path(&receipts).exists());
+    }
+
+    #[tokio::test]
+    async fn mutating_tools_enforce_monotonic_fencing_token_and_receipt_it() {
+        use crate::caller::{lease_scope, LeaseContext};
+        use crate::manifest::{SafetyClass, ToolSpec};
+        use cerud::receipt::{read_all, ReceiptOutcome};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let receipts = dir.path().join("fencing_receipts.log");
+        let tag = format!("rcpd_fencing_{}", std::process::id());
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: tag.clone(),
+                ..Default::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("transport");
+        let journal_config = JournalConfig {
+            calls_topic: format!("/{tag}/calls"),
+            results_topic: format!("/{tag}/results"),
+        };
+        let latch = Arc::new(AtomicBool::new(false));
+        let lock = ReceiptLock::acquire(&receipts).expect("lock");
+        let journal =
+            Journal::spawn(mgr, journal_config, Vec::new(), latch.clone()).expect("journal");
+        let tools = vec![
+            ToolSpec {
+                name: "move_arm".to_string(),
+                description: "Move arm".to_string(),
+                safety_class: SafetyClass::Reversible,
+                timeout_ms: 50,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "read_pose".to_string(),
+                description: "Read pose".to_string(),
+                safety_class: SafetyClass::Read,
+                timeout_ms: 50,
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+        ];
+        let host = ToolHost::open(tools, journal, latch, &receipts, lock).expect("host");
+        assert_eq!(host.max_fencing_token(), 0);
+
+        // 1. Mutating call with fencing_token = 1 advances high-water mark to 1
+        //    (journal times out because no graph answers, which is after Intent).
+        let res1 = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(host.max_fencing_token(), 1);
+        let text1 = format!("{res1:?}");
+        assert!(
+            text1.contains("timeout"),
+            "expected timeout after admission: {text1}"
+        );
+
+        // 2. Advance high-water mark to 2.
+        let _ = lease_scope(
+            LeaseContext {
+                lease_id: "lease-2".to_string(),
+                fencing_token: 2,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(host.max_fencing_token(), 2);
+
+        // 3. Stale fencing_token = 1 is refused BEFORE Intent with stale_fencing_token.
+        let stale = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(stale.is_error, Some(true));
+        let stale_text = format!("{stale:?}");
+        assert!(
+            stale_text.contains("stale_fencing_token"),
+            "expected stale_fencing_token: {stale_text}"
+        );
+
+        // 4. Missing lease headers once high-water mark > 0 is refused for mutating tools.
+        let missing = host.call("move_arm", None).await;
+        assert_eq!(missing.is_error, Some(true));
+        let missing_text = format!("{missing:?}");
+        assert!(
+            missing_text.contains("stale_fencing_token"),
+            "expected stale_fencing_token on missing header: {missing_text}"
+        );
+
+        // 4b. Queued/delayed active call whose remaining_ms has elapsed is refused with
+        //     lease_expired BEFORE Intent.
+        let expired_ctx = LeaseContext {
+            lease_id: "lease-2".to_string(),
+            fencing_token: 2,
+            remaining_ms: Some(10),
+            received_at: std::time::Instant::now()
+                .checked_sub(Duration::from_millis(25))
+                .map(crate::caller::ArrivalTime::Instant),
+        };
+        let expired = lease_scope(expired_ctx, host.call("move_arm", None)).await;
+        assert_eq!(expired.is_error, Some(true));
+        let expired_text = format!("{expired:?}");
+        assert!(
+            expired_text.contains("lease_expired"),
+            "expected lease_expired for queued call past TTL: {expired_text}"
+        );
+
+        // 4c. Blocked directive refuses mutating tools with lease_held, but allows read-only
+        //     manifest tools.
+        let blocked_mut = crate::caller::lease_directive_scope(
+            crate::caller::LeaseDirective::Blocked {
+                reason: "lease_held:deadbeef".to_string(),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert_eq!(blocked_mut.is_error, Some(true));
+        let blocked_mut_text = format!("{blocked_mut:?}");
+        assert!(
+            blocked_mut_text.contains("lease_held") && blocked_mut_text.contains("deadbeef"),
+            "expected lease_held refusal: {blocked_mut_text}"
+        );
+
+        let blocked_read = crate::caller::lease_directive_scope(
+            crate::caller::LeaseDirective::Blocked {
+                reason: "lease_held:deadbeef".to_string(),
+            },
+            host.call("read_pose", None),
+        )
+        .await;
+        let blocked_read_text = format!("{blocked_read:?}");
+        assert!(
+            !blocked_read_text.contains("lease_held"),
+            "read-only manifest tool must succeed even when Blocked: {blocked_read_text}"
+        );
+
+        // 4d. Lease-free Clear directive at current high-water (2) succeeds for mutating tools,
+        //     rejects stale Clear (1), and fences delayed Active calls for token 2.
+        let stale_clear = crate::caller::lease_directive_scope(
+            crate::caller::LeaseDirective::Clear {
+                high_water_token: 1,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert!(
+            format!("{stale_clear:?}").contains("stale_fencing_token"),
+            "stale clear generation must be rejected"
+        );
+
+        let current_clear = crate::caller::lease_directive_scope(
+            crate::caller::LeaseDirective::Clear {
+                high_water_token: 2,
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert!(
+            format!("{current_clear:?}").contains("timeout"),
+            "current clear generation must be admitted after release: {current_clear:?}"
+        );
+
+        let delayed_tok2 = lease_scope(
+            LeaseContext {
+                lease_id: "lease-2".to_string(),
+                fencing_token: 2,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        assert!(
+            format!("{delayed_tok2:?}").contains("stale_fencing_token"),
+            "delayed token 2 call after Clear(2) must be rejected: {delayed_tok2:?}"
+        );
+
+        // 5. Read-only tool is NOT blocked by stale or missing lease headers.
+        let read_res = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("read_pose", None),
+        )
+        .await;
+        let read_text = format!("{read_res:?}");
+        assert!(
+            !read_text.contains("stale_fencing_token"),
+            "read-only tool must bypass fencing token check: {read_text}"
+        );
+
+        // 6. E-stop takes priority over stale fencing token.
+        let _ = host.call(ESTOP_TOOL, None).await;
+        let estopped = lease_scope(
+            LeaseContext {
+                lease_id: "lease-1".to_string(),
+                fencing_token: 1,
+                remaining_ms: Some(5_000),
+                received_at: Some(crate::caller::ArrivalTime::Instant(
+                    std::time::Instant::now(),
+                )),
+            },
+            host.call("move_arm", None),
+        )
+        .await;
+        let estopped_json: serde_json::Value = serde_json::from_str(
+            estopped
+                .content
+                .first()
+                .and_then(|c| c.as_text())
+                .map(|t| t.text.as_str())
+                .expect("text content"),
+        )
+        .expect("json refusal");
+        assert_eq!(
+            estopped_json["error"]["code"], "estopped",
+            "e-stop must win over stale_fencing_token: {estopped_json}"
+        );
+
+        // 7. Audit log verifies cleanly and recorded fencing_token values.
+        let entries = read_all(&receipts).expect("read receipts");
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Intent
+                && r.fencing_token == Some(1)
+        }));
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Intent
+                && r.fencing_token == Some(2)
+        }));
+        assert!(entries.iter().any(|r| {
+            r.verb == "move_arm"
+                && r.outcome == ReceiptOutcome::Denied
+                && r.fencing_token == Some(1)
+        }));
+        crate::audit::verify_log(&receipts).expect("receipt hash chain must verify");
     }
 }

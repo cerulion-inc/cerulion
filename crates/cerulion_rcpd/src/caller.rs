@@ -12,6 +12,7 @@
 //! [`DEFAULT_CALLER`] and the call frame carries no `caller` field.
 
 use std::future::Future;
+use std::time::Instant;
 
 /// The HTTP request header naming the remote caller.
 pub const CALLER_HEADER: &str = "x-cerulion-caller";
@@ -21,11 +22,123 @@ pub const CALLER_HEADER: &str = "x-cerulion-caller";
 /// and `estop_clear` calls across separate HTTP connections.
 pub const ESTOP_GEN_HEADER: &str = "x-cerulion-estop-gen";
 
+/// The HTTP request header carrying the active control lease identifier
+/// attached by `cerulion-remoted`.
+pub const LEASE_ID_HEADER: &str = "x-cerulion-lease-id";
+
+/// The HTTP request header carrying the monotonic control-lease fencing token
+/// (`>= 1` decimal u64) attached by `cerulion-remoted`.
+pub const FENCING_TOKEN_HEADER: &str = "x-cerulion-fencing-token";
+
+/// The HTTP request header carrying the active control lease's remaining
+/// monotonic TTL in milliseconds (`u64`), evaluated by `cerulion-remoted`
+/// immediately before sending the request.
+pub const LEASE_REMAINING_MS_HEADER: &str = "x-cerulion-lease-remaining-ms";
+
+/// The HTTP request header carrying `cerulion-remoted`'s current monotonic
+/// fencing counter (`u64`) when authorizing lease-free mutating calls in
+/// default mode (no active lease and `require_lease == false`).
+pub const LEASE_CLEAR_GEN_HEADER: &str = "x-cerulion-lease-clear-gen";
+
+/// The HTTP request header indicating that the caller is blocked from running
+/// mutating tools (for example, `lease_held:<holder>` or `lease_required`),
+/// while allowing `ToolHost` to continue serving read-only manifest tools.
+pub const LEASE_BLOCKED_HEADER: &str = "x-cerulion-lease-blocked";
+
 /// The caller a receipt names when no remote caller is in scope.
 pub const DEFAULT_CALLER: &str = crate::tools::CALLER;
 
 /// The longest accepted caller, bytes.
 pub const MAX_CALLER_LEN: usize = 200;
+
+/// The longest accepted control-lease identifier, bytes.
+pub const MAX_LEASE_ID_LEN: usize = 128;
+
+/// The longest accepted control-lease blocked reason header, bytes.
+pub const MAX_LEASE_BLOCKED_LEN: usize = 200;
+
+/// Arrival timestamp recorded when `cerulion-rcpd` parsed the request headers.
+/// Production records [`Instant::now`]; deterministic tests inject a
+/// controllable monotonic nanosecond clock on [`crate::tools::ToolHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrivalTime {
+    /// Production monotonic instant.
+    Instant(Instant),
+    /// Deterministic monotonic nanosecond timestamp (tests).
+    FixedNs(u64),
+}
+
+/// Control-lease metadata attached by `cerulion-remoted` on forwarded calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseContext {
+    /// Unique identifier of the active control lease.
+    pub lease_id: String,
+    /// Monotonic fencing token issued when this lease was granted or preempted.
+    pub fencing_token: u64,
+    /// Remaining monotonic TTL in milliseconds measured at send time, if given.
+    pub remaining_ms: Option<u64>,
+    /// Local monotonic arrival timestamp recorded when headers were extracted,
+    /// used to reject calls queued behind `call_lock` past `remaining_ms`.
+    pub received_at: Option<ArrivalTime>,
+}
+
+/// Control-lease admission state carried on a forwarded HTTP request from
+/// `cerulion-remoted` to `cerulion-rcpd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseDirective {
+    /// Caller held an active control lease at send time.
+    Active(LeaseContext),
+    /// No control lease was active at send time and lease-free admission is
+    /// permitted at `high_water_token`.
+    Clear {
+        /// Monotonic fencing counter observed by `cerulion-remoted`.
+        high_water_token: u64,
+    },
+    /// Caller is blocked from mutating tools (`reason` is e.g.
+    /// `lease_held:<holder>` or `lease_required`); read-only manifest tools
+    /// remain permitted.
+    Blocked {
+        /// Sanitized machine-readable refusal reason.
+        reason: String,
+    },
+}
+
+/// Whether `lease_id` is 1 to [`MAX_LEASE_ID_LEN`] ASCII bytes from
+/// `[A-Za-z0-9:._-]`.
+#[must_use]
+pub fn valid_lease_id(lease_id: &str) -> bool {
+    !lease_id.is_empty()
+        && lease_id.len() <= MAX_LEASE_ID_LEN
+        && lease_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+}
+
+/// Parse a strict positive decimal `u64` fencing token (`>= 1`).
+#[must_use]
+pub fn parse_fencing_token(raw: &str) -> Option<u64> {
+    parse_non_negative_u64(raw).filter(|token| *token >= 1)
+}
+
+/// Parse a strict non-negative decimal `u64` (`0..=u64::MAX`).
+#[must_use]
+pub fn parse_non_negative_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// Whether `reason` is 1 to [`MAX_LEASE_BLOCKED_LEN`] ASCII bytes from
+/// `[A-Za-z0-9:._@-]`.
+#[must_use]
+pub fn valid_lease_blocked(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= MAX_LEASE_BLOCKED_LEN
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'@' | b'-'))
+}
 
 /// Epoch-scoped e-stop generation attached by `cerulion-remoted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +178,7 @@ impl EstopGeneration {
 tokio::task_local! {
     static CALLER: String;
     static ESTOP_GEN: EstopGeneration;
+    static LEASE_DIRECTIVE: LeaseDirective;
 }
 
 /// Whether `caller` is 1 to [`MAX_CALLER_LEN`] bytes from
@@ -87,9 +201,32 @@ pub async fn estop_gen_scope<F: Future>(generation: EstopGeneration, fut: F) -> 
     ESTOP_GEN.scope(generation, fut).await
 }
 
+/// Run `fut` with `directive` as the remote control-lease admission directive.
+pub async fn lease_directive_scope<F: Future>(directive: LeaseDirective, fut: F) -> F::Output {
+    LEASE_DIRECTIVE.scope(directive, fut).await
+}
+
+/// Run `fut` with `lease` as the remote active control-lease context.
+pub async fn lease_scope<F: Future>(lease: LeaseContext, fut: F) -> F::Output {
+    lease_directive_scope(LeaseDirective::Active(lease), fut).await
+}
+
 /// The remote e-stop generation in scope, if any.
 pub fn estop_gen() -> Option<EstopGeneration> {
     ESTOP_GEN.try_with(|g| *g).ok()
+}
+
+/// The remote control-lease admission directive in scope, if any.
+pub fn lease_directive() -> Option<LeaseDirective> {
+    LEASE_DIRECTIVE.try_with(Clone::clone).ok()
+}
+
+/// The remote active control-lease context in scope, if any.
+pub fn lease_context() -> Option<LeaseContext> {
+    match lease_directive() {
+        Some(LeaseDirective::Active(ctx)) => Some(ctx),
+        _ => None,
+    }
 }
 
 /// The remote caller in scope, if any.
@@ -148,5 +285,69 @@ mod tests {
         ] {
             assert_eq!(EstopGeneration::parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn lease_id_and_fencing_token_validation_is_strict() {
+        assert!(valid_lease_id("lease-1"));
+        assert!(valid_lease_id("lease:ab_12.3"));
+        assert!(valid_lease_id(&"a".repeat(MAX_LEASE_ID_LEN)));
+        assert!(!valid_lease_id(""));
+        assert!(!valid_lease_id(&"a".repeat(MAX_LEASE_ID_LEN + 1)));
+        for bad in ["lease 1", "lease/1", "lease\n1", "lease;1", "lease\"1"] {
+            assert!(!valid_lease_id(bad), "{bad:?}");
+        }
+
+        assert_eq!(parse_fencing_token("1"), Some(1));
+        assert_eq!(parse_fencing_token("42"), Some(42));
+        assert_eq!(parse_fencing_token(&u64::MAX.to_string()), Some(u64::MAX));
+        for bad in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1a",
+            " 1",
+            "1 ",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_fencing_token(bad), None, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_scope_exposes_context_only_inside_scope() {
+        assert_eq!(lease_context(), None);
+        assert_eq!(lease_directive(), None);
+        let ctx = LeaseContext {
+            lease_id: "lease-5".to_string(),
+            fencing_token: 5,
+            remaining_ms: Some(1_000),
+            received_at: None,
+        };
+        let inside = lease_scope(ctx.clone(), async { lease_context() }).await;
+        assert_eq!(inside, Some(ctx));
+        assert_eq!(lease_context(), None);
+
+        let clear = lease_directive_scope(
+            LeaseDirective::Clear {
+                high_water_token: 3,
+            },
+            async { (lease_directive(), lease_context()) },
+        )
+        .await;
+        assert_eq!(
+            clear,
+            (
+                Some(LeaseDirective::Clear {
+                    high_water_token: 3
+                }),
+                None
+            )
+        );
+        assert!(valid_lease_blocked("lease_held:deadbeef"));
+        assert!(valid_lease_blocked("lease_required"));
+        assert!(!valid_lease_blocked(""));
+        assert!(!valid_lease_blocked("lease held"));
     }
 }

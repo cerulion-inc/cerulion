@@ -108,6 +108,7 @@ use crate::error::RemotedError;
 use crate::estop_lease::EstopLease;
 use crate::estop_policy::{restart_check, RestartCheck};
 use crate::host::OpsHost;
+use crate::lease_verbs::{AcquireLeaseVerb, LeaseStatusVerb, ReleaseLeaseVerb, RenewLeaseVerb};
 use crate::pairing_verbs::{
     ClaimVerb, ClearEstopVerb, CodePairFinishVerb, CodePairStartVerb, EngageEstopVerb, PairVerb,
     PresentGrantVerb, SharedCodePairSessions,
@@ -642,7 +643,7 @@ fn verb_registry(
         .register(Box::new(CodePairFinishVerb::new(
             shared.clone(),
             sessions,
-            clock,
+            clock.clone(),
         )))
         .register(Box::new(crate::robot_settings::CloudAccessVerb::new(
             shared.clone(),
@@ -650,8 +651,10 @@ fn verb_registry(
     match host {
         OpsHost::Daemon { lease, rcpd } => {
             // One `EstopLease` for the plane: the e-stop verbs engage and clear
-            // through it and the act verbs read its count before each send.
-            // With `rcpd`, engage and clear also sync with rcpd.
+            // through it, the control-lease verbs manage exclusive actuation
+            // ownership on it, and the act verbs read both its e-stop count and
+            // control lease before each send. With `rcpd`, engage and clear
+            // also sync with rcpd.
             let engage = EngageEstopVerb::new(lease.clone());
             let clear = ClearEstopVerb::new(lease.clone());
             let (engage, clear) = match rcpd {
@@ -665,7 +668,18 @@ fn verb_registry(
             verbs
                 .register(Box::new(restart))
                 .register(Box::new(engage))
-                .register(Box::new(clear));
+                .register(Box::new(clear))
+                .register(Box::new(AcquireLeaseVerb::new(
+                    lease.clone(),
+                    shared.clone(),
+                    clock.clone(),
+                )))
+                .register(Box::new(RenewLeaseVerb::new(lease.clone(), clock.clone())))
+                .register(Box::new(ReleaseLeaseVerb::new(
+                    lease.clone(),
+                    clock.clone(),
+                )))
+                .register(Box::new(LeaseStatusVerb::new(lease.clone(), clock.clone())));
             crate::act_verbs::register(&mut verbs, lease);
         }
         OpsHost::Embedded => {
@@ -673,6 +687,10 @@ fn verb_registry(
                 .register(Box::new(DaemonOnlyVerb::RESTART))
                 .register(Box::new(DaemonOnlyVerb::ENGAGE_ESTOP))
                 .register(Box::new(DaemonOnlyVerb::CLEAR_ESTOP))
+                .register(Box::new(DaemonOnlyVerb::ACQUIRE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RENEW_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RELEASE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::LEASE_STATUS))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_PUBLISH))
                 .register(Box::new(DaemonOnlyVerb::SERVICE_CALL))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_SNAPSHOT))
@@ -728,6 +746,22 @@ impl DaemonOnlyVerb {
         why: "it clears the daemon's persisted e-stop latch and syncs with rcpd, which \
               this library host does not serve",
     };
+    const ACQUIRE_LEASE: Self = DaemonOnlyVerb {
+        name: verbs::ACQUIRE_LEASE,
+        why: LEASE_WHY,
+    };
+    const RENEW_LEASE: Self = DaemonOnlyVerb {
+        name: verbs::RENEW_LEASE,
+        why: LEASE_WHY,
+    };
+    const RELEASE_LEASE: Self = DaemonOnlyVerb {
+        name: verbs::RELEASE_LEASE,
+        why: LEASE_WHY,
+    };
+    const LEASE_STATUS: Self = DaemonOnlyVerb {
+        name: verbs::LEASE_STATUS,
+        why: LEASE_WHY,
+    };
     const TOPIC_PUBLISH: Self = DaemonOnlyVerb {
         name: crate::act_verbs::TOPIC_PUBLISH,
         why: ACT_WRITE_WHY,
@@ -754,6 +788,9 @@ const ACT_WRITE_WHY: &str = "it sends through the process's transport singleton 
 const ACT_READ_WHY: &str = "it reads through the process's transport singleton and the daemon's \
                             schema directory, not this host's transport and schemas; read the \
                             topic over the wire plane";
+/// Why a library host refuses control-lease verbs.
+const LEASE_WHY: &str = "it manages the daemon's exclusive actuation control lease, which this \
+                         library host does not serve";
 
 impl VerbHandler for DaemonOnlyVerb {
     fn name(&self) -> &'static str {
@@ -836,6 +873,7 @@ mod verb_set_tests {
         // stand-ins must carry the daemon verbs' exact names.
         let daemon = names(OpsHost::daemon());
         let expected = [
+            "acquire-lease",
             "claim",
             "clear-estop",
             "cloud-access",
@@ -843,9 +881,12 @@ mod verb_set_tests {
             "code-pair-start",
             "engage-estop",
             "inventory",
+            "lease-status",
             "log-tail",
             "pair",
             "present-grant",
+            "release-lease",
+            "renew-lease",
             "restart",
             "service-call",
             "topic-echo-once",
