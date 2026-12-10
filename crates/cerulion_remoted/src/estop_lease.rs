@@ -32,7 +32,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockResult};
 
 use cerud::lease::{ControlLease, EstopState, SafeFrame};
@@ -365,6 +365,7 @@ pub struct EstopLease {
     persister: Arc<PersistCoalescer>,
     latch_file: Option<PathBuf>,
     clock: RemotedClock,
+    require_lease: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-seam"))]
     on_persist_for_test: Option<PersistHook>,
 }
@@ -398,6 +399,7 @@ impl EstopLease {
             persister: Arc::new(PersistCoalescer::new()),
             latch_file: None,
             clock: RemotedClock::wall(),
+            require_lease: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-seam"))]
             on_persist_for_test: None,
         }
@@ -446,8 +448,107 @@ impl EstopLease {
             persister: Arc::new(PersistCoalescer::new()),
             latch_file: Some(latch_file),
             clock,
+            require_lease: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-seam"))]
             on_persist_for_test: None,
+        }
+    }
+
+    /// Replace the trusted clock used by control-lease TTL checks and latch
+    /// timestamps.
+    pub fn with_clock(mut self, clock: RemotedClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The trusted clock attached to this lease handle.
+    pub fn clock(&self) -> &RemotedClock {
+        &self.clock
+    }
+
+    /// Current trusted timestamp in nanoseconds since the Unix epoch.
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now_ns()
+    }
+
+    /// Enable or disable strict lease-required mode. When enabled, mutating
+    /// act verbs and RCP tool calls are refused unless the caller holds an
+    /// active control lease even when no other operator holds one.
+    pub fn with_require_lease(self, required: bool) -> Self {
+        self.require_lease.store(required, Ordering::SeqCst);
+        self
+    }
+
+    /// Whether strict lease-required mode is active.
+    pub fn require_lease(&self) -> bool {
+        self.require_lease.load(Ordering::SeqCst)
+    }
+
+    /// Check whether `caller_session` may perform a mutating operation at
+    /// `now_ns` under the shared control lease (callers MUST check e-stop
+    /// first!).
+    ///
+    /// Returns `Ok(Some((lease_id, fencing_token)))` when the caller holds the
+    /// active lease, `Ok(None)` when no lease is active and strict
+    /// `require_lease` mode is off (and no explicit token/lease_id was
+    /// supplied), or `Err(reason)` carrying a machine-readable prefix
+    /// (`lease_held:`, `stale_fencing_token:`, or `lease_required:`).
+    pub fn check_control_lease(
+        &self,
+        caller_session: Option<&str>,
+        provided_token: Option<u64>,
+        provided_lease_id: Option<&str>,
+        now_ns: u64,
+    ) -> Result<Option<(String, u64)>, String> {
+        let guard = self
+            .lease
+            .lock()
+            .map_err(|_| "lease_error: control lease lock is poisoned".to_string())?;
+        let active = guard.active_holder(now_ns);
+        let explicit = provided_token.is_some() || provided_lease_id.is_some();
+        match active {
+            Some(holder) => {
+                if let Some(tok) = provided_token {
+                    if tok != holder.fencing_token {
+                        return Err(format!(
+                            "stale_fencing_token: fencing token {tok} is stale (current fencing token is {})",
+                            holder.fencing_token
+                        ));
+                    }
+                }
+                if let Some(lid) = provided_lease_id {
+                    if lid != holder.lease_id {
+                        return Err(format!(
+                            "stale_fencing_token: lease_id '{lid}' does not match active lease '{}' (fencing_token {})",
+                            holder.lease_id, holder.fencing_token
+                        ));
+                    }
+                }
+                if caller_session != Some(holder.session.as_str()) {
+                    return Err(format!(
+                        "lease_held: control lease is held by '{}' (role {}, fencing_token {})",
+                        holder.session,
+                        holder.role.as_str(),
+                        holder.fencing_token
+                    ));
+                }
+                Ok(Some((holder.lease_id.clone(), holder.fencing_token)))
+            }
+            None => {
+                if explicit {
+                    return Err(format!(
+                        "stale_fencing_token: no active control lease (current fencing token is {})",
+                        guard.fencing_token()
+                    ));
+                }
+                if self.require_lease() {
+                    return Err(
+                        "lease_required: no active control lease; call acquire-lease first"
+                            .to_string(),
+                    );
+                }
+                Ok(None)
+            }
         }
     }
 

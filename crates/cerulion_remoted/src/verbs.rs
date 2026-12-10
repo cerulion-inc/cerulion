@@ -78,3 +78,14 @@ pub const REMOTE_SHELL_POLICY: &str = "remote-shell-policy";
 /// no argument reads it). Owner only, from a non-cloud device. While OFF,
 /// every cloud device of every account is refused on every plane.
 pub const CLOUD_ACCESS: &str = "cloud-access";
+
+// Control lease verbs
+
+/// Acquire (or renew, or preempt as owner) the robot's exclusive control lease.
+pub const ACQUIRE_LEASE: &str = "acquire-lease";
+/// Renew the caller's active control lease before its deadman TTL lapses.
+pub const RENEW_LEASE: &str = "renew-lease";
+/// Release the caller's active control lease.
+pub const RELEASE_LEASE: &str = "release-lease";
+/// Read the current control lease holder, fencing token, and expiry.
+pub const LEASE_STATUS: &str = "lease-status";

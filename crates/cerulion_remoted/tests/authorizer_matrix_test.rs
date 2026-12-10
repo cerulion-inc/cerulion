@@ -1074,6 +1074,96 @@ fn unknown_alpn_is_classified_as_unknown() {
 }
 
 #[test]
+fn control_lease_verbs_follow_the_teleop_and_observe_rows() {
+    let (authz, f) = claimed_authorizer();
+    let owner = caller_for(&f.owner_device_key);
+    let viewer = caller_for(&f.viewer_device_key);
+    let operator = caller_for(&f.operator_device_key);
+    let unpaired = caller_for(&f.unpaired_device_key);
+
+    for verb in [
+        verbs::ACQUIRE_LEASE,
+        verbs::RENEW_LEASE,
+        verbs::RELEASE_LEASE,
+    ] {
+        assert_allow(authz.authorize_verb(&owner, verb), verb);
+        assert_deny(
+            authz.authorize_verb(&viewer, verb),
+            "lacks the requirement",
+            verb,
+        );
+        assert_deny(
+            authz.authorize_verb(&operator, verb),
+            "lacks the requirement",
+            verb,
+        );
+        assert_deny(authz.authorize_verb(&unpaired, verb), "unpaired", verb);
+    }
+
+    assert_allow(
+        authz.authorize_verb(&owner, verbs::LEASE_STATUS),
+        "owner lease-status",
+    );
+    assert_allow(
+        authz.authorize_verb(&viewer, verbs::LEASE_STATUS),
+        "viewer lease-status",
+    );
+    assert_deny(
+        authz.authorize_verb(&operator, verbs::LEASE_STATUS),
+        "lacks the requirement",
+        "operator-no-caps lease-status (CAP_OBSERVE missing)",
+    );
+    assert_deny(
+        authz.authorize_verb(&unpaired, verbs::LEASE_STATUS),
+        "unpaired",
+        "unpaired lease-status",
+    );
+
+    // Role isolated from capability: OPERATOR with CAP_TELEOP passes lease
+    // mutation verbs; VIEWER with CAP_TELEOP is denied on role.
+    let (mut store, mut index, _) = build_claimed();
+    let teleop_operator = establish_via_chain(
+        &mut store,
+        &sk(1),
+        &sk(2),
+        RobotId([5; 32]),
+        AccountId([61; 32]),
+        &sk(61),
+        Scope {
+            role: Role::OPERATOR,
+            caps: Scope::CAP_TELEOP,
+        },
+        "operator-lease",
+    );
+    let teleop_viewer = establish_via_chain(
+        &mut store,
+        &sk(1),
+        &sk(2),
+        RobotId([5; 32]),
+        AccountId([62; 32]),
+        &sk(62),
+        Scope {
+            role: Role::VIEWER,
+            caps: Scope::CAP_TELEOP | Scope::CAP_OBSERVE,
+        },
+        "viewer-lease",
+    );
+    index.bind(teleop_operator, AccountId([61; 32]));
+    index.bind(teleop_viewer, AccountId([62; 32]));
+    let authz = PairingAuthorizer::new(store, index);
+    let teleop_operator = caller_for(&teleop_operator);
+    let teleop_viewer = caller_for(&teleop_viewer);
+    for verb in [
+        verbs::ACQUIRE_LEASE,
+        verbs::RENEW_LEASE,
+        verbs::RELEASE_LEASE,
+    ] {
+        assert_allow(authz.authorize_verb(&teleop_operator, verb), verb);
+        assert_deny(authz.authorize_verb(&teleop_viewer, verb), "role", verb);
+    }
+}
+
+#[test]
 fn ops_verb_name_constants_mirror_cerud_handlers() {
     // Anti-drift: the classification constants MUST match cerud's real handler
     // names, else the authorizer classifies a verb cerud never dispatches.

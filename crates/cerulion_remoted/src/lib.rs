@@ -108,6 +108,7 @@ mod estop_policy;
 pub mod flashback;
 pub mod forward;
 pub mod host;
+pub mod lease_verbs;
 mod local_schema;
 pub mod log_writer;
 pub mod ops;

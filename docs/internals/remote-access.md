@@ -49,7 +49,9 @@ the same entry instead of running the daemon.
   (it engages the daemon's control lease, persists `estop.latch`, sends an
   `estop` to rcpd and asks for an incident capture; a library host has neither
   that lease nor an rcpd link), `clear-estop` (it clears the daemon's persisted
-  e-stop latch and syncs `estop_clear` to rcpd), and the act verbs
+  e-stop latch and syncs `estop_clear` to rcpd), the control-lease verbs
+  `acquire-lease`, `renew-lease`, `release-lease` and `lease-status` (they
+  manage the daemon's exclusive actuation control lease), and the act verbs
   `topic-publish`, `service-call`, `topic-snapshot` and `topic-echo-once` (they
   run on the process's transport singleton and the daemon's schema directory, and
   the two that send are gated by the daemon's e-stop, which a library host does
@@ -534,9 +536,12 @@ ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
 calls a robot service (`service-call`), both refused while the e-stop latch is
-engaged and neither taking the control lease, and with `CAP_OBSERVE` and
-role ≥ VIEWER it reads one message of a topic (`topic-echo-once`) or a camera
-snapshot (`topic-snapshot`).
+engaged or while another operator holds an active control lease (e-stop checked
+first), and with `CAP_OBSERVE` and role ≥ VIEWER it reads one message of a topic
+(`topic-echo-once`), a camera snapshot (`topic-snapshot`), or the control lease
+state (`lease-status`). With `CAP_TELEOP` and role ≥ OPERATOR a desk manages the
+exclusive control lease (`acquire-lease`, `renew-lease`, `release-lease`);
+preempting an active operator lease additionally requires role `OWNER`.
 
 - **The verb → capability table is the sacred security surface** (module docs of
   `authorizer.rs`): bootstrap verbs (`claim`/`pair`/`present-grant`/

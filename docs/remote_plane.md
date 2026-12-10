@@ -79,18 +79,24 @@ reaches it and has not yet published;
 an `estop` over the rcp plane closes rcpd's own latch too. Fit the robot
 with a hardwired e-stop and rely on it for any stop that must not depend on
 the network, Cerulion's daemons or a graph node. Only the `cerulion-remoted` daemon serves
-`engage-estop`, `clear-estop`, `restart`, the act verbs (`topic-publish`,
-`service-call`, `topic-snapshot`, `topic-echo-once`) and the `cerulion/rcp/1`
+`engage-estop`, `clear-estop`, `acquire-lease`, `renew-lease`, `release-lease`,
+`lease-status`, `restart`, the act verbs (`topic-publish`, `service-call`,
+`topic-snapshot`, `topic-echo-once`) and the `cerulion/rcp/1`
 plane: a process that hosts the remote plane as a library refuses each of those
 verbs with an `unsupported_host` error and serves no rcp plane. An Android app can
 host the plane in its own process (see
 [Host the paired remote plane](android.md#host-the-paired-remote-plane)); a
 paired desk reads its catalog, schemas and topics there and cannot publish
 into the app. The public iroh relays an app or a robot uses by default are for
-development only: run your own relays for a robot in service. The `teleop` verb is classified
-(it needs `CAP_TELEOP` and at least the operator role) but has no handler,
-and the daemon does not run the deadman. The deadman and renewal rules below
-are the contract a teleop handler runs under.
+development only: run your own relays for a robot in service. When an operator
+acquires the robot's exclusive control lease with `acquire-lease`, the daemon
+mints a monotonic `fencing_token` and enforces the lease TTL against the robot's
+trusted clock: mutating `topic-publish`, `service-call`, and RCP tool calls from
+any other desk are refused with `lease_held`, while read-only observation and
+`engage-estop` remain available. An owner may preempt an active operator lease
+(`preempt: true`), bumping `fencing_token` so stale commands are refused with
+`stale_fencing_token`. The `teleop` verb is classified (it needs `CAP_TELEOP`
+and at least the operator role) but has no handler.
 
 ## What a desk can do today
 

@@ -191,6 +191,12 @@ mod tests {
         assert!(e.to_string().contains("unknown_verb"), "{e}");
         let e = classify(CerudError::ConnectionClosed);
         assert_eq!(e.exit_code(), EXIT_UNREACHABLE);
+        let e = classify(CerudError::Remote {
+            kind: "lease_error".into(),
+            message: "lease error: lease_held: control lease is held by 'op-a'".into(),
+        });
+        assert_eq!(e.exit_code(), EXIT_REFUSED);
+        assert!(e.to_string().contains("lease_held"), "{e}");
     }
 
     #[test]
