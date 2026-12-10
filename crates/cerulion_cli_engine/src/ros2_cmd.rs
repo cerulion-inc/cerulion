@@ -480,7 +480,14 @@ fn delivery_environment(
                 input_bag: delivery_ambient(REPLAY_INPUT_BAG_CHILD_ENV).map(PathBuf::from),
                 record_out: delivery_ambient(REPLAY_RECORD_OUT_CHILD_ENV).map(PathBuf::from),
             },
-            _ => DeliveryRequest::Replay(log),
+            _ => match delivery_ambient("CERULION_RMW_RESUME_AT") {
+                Some(at) => DeliveryRequest::Resume {
+                    log,
+                    at,
+                    preroll: delivery_ambient("CERULION_RMW_RESUME_PREROLL"),
+                },
+                None => DeliveryRequest::Replay(log),
+            },
         }
     };
     if verb == Ros2NativeVerb::Launch && !matches!(req, DeliveryRequest::Record(_)) {

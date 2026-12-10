@@ -137,12 +137,42 @@ pub(super) fn write_refused(log: &Path, reason: &str) {
 }
 
 fn write_json(log: &Path, value: &serde_json::Value) -> io::Result<()> {
+    let status_path = std::env::var_os(EDIT_STATUS_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    write_json_with_status(log, status_path.as_deref(), value)
+}
+
+fn write_json_with_status(
+    log: &Path,
+    status_path: Option<&Path>,
+    value: &serde_json::Value,
+) -> io::Result<()> {
     let destination = path(log);
-    write_json_to(&destination, value)?;
-    if let Some(status_path) = std::env::var_os(EDIT_STATUS_ENV).filter(|v| !v.is_empty()) {
-        write_json_to(Path::new(&status_path), value)?;
+    let public = write_json_to(&destination, value);
+    let status_value;
+    let private_value = match &public {
+        Ok(()) => value,
+        Err(error) => {
+            let status = match value.get("status").and_then(serde_json::Value::as_str) {
+                Some("refused") => "refused",
+                _ => "capture_failed",
+            };
+            status_value = serde_json::json!({
+                "status": status,
+                "reason": format!("could not write edit replay report: {error}"),
+            });
+            &status_value
+        }
+    };
+    let private = status_path
+        .map(|dest| write_json_to(dest, private_value))
+        .transpose();
+    match (public, private) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Ok(()), Ok(_)) => Ok(()),
     }
-    Ok(())
 }
 
 fn write_json_to(destination: &Path, value: &serde_json::Value) -> io::Result<()> {
@@ -164,4 +194,43 @@ fn write_json_to(destination: &Path, value: &serde_json::Value) -> io::Result<()
         let _ = std::fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_public_report_write_still_delivers_failure_status_to_private_file() {
+        let dir =
+            std::env::temp_dir().join(format!("cerulion-edit-report-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        let status_file = dir.join("status.json");
+        let missing_log = dir.join("missing-parent").join("sample.rdl.mcap");
+
+        assert!(write_json_with_status(
+            &missing_log,
+            Some(&status_file),
+            &serde_json::json!({"status": "complete"}),
+        )
+        .is_err());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).expect("read private status"))
+                .expect("parse private status");
+        assert_eq!(saved["status"], "capture_failed");
+
+        assert!(write_json_with_status(
+            &missing_log,
+            Some(&status_file),
+            &serde_json::json!({"status": "refused", "reason": "bad schema"}),
+        )
+        .is_err());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).expect("read private status"))
+                .expect("parse private status");
+        assert_eq!(saved["status"], "refused");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

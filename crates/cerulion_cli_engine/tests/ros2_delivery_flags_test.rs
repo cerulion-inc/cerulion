@@ -874,6 +874,37 @@ fn flashback_options_reach_only_the_requested_child() {
             assert_eq!(env_value(&p.env, k), Some(v));
         }
     }
+    {
+        let _r = EnvVarGuard::set(REPLAY_CHILD_ENV, log.to_str().unwrap());
+        let _at = EnvVarGuard::set("CERULION_RMW_RESUME_AT", "anchor:2");
+        let _pr = EnvVarGuard::set("CERULION_RMW_RESUME_PREROLL", "4");
+        let p = build_ros2_passthrough_plan_for_host(
+            Ros2NativeVerb::Run,
+            &args(&["pkg", "exe"]),
+            &f.lib_dir,
+            &f.ament_prefix,
+            HostAbi::LINUX_GNU,
+        )
+        .expect("environment-only resume passes through when no delivery flags are given");
+        assert_eq!(env_value(&p.env, REPLAY_CHILD_ENV), log.to_str());
+        assert_eq!(
+            env_value(&p.env, "CERULION_RMW_RESUME_AT"),
+            Some("anchor:2")
+        );
+        assert_eq!(env_value(&p.env, "CERULION_RMW_RESUME_PREROLL"), Some("4"));
+        let _edit = EnvVarGuard::set(REPLAY_MODE_CHILD_ENV, "edit");
+        assert!(usage_err(
+            build_ros2_passthrough_plan_for_host(
+                Ros2NativeVerb::Run,
+                &args(&["pkg", "exe"]),
+                &f.lib_dir,
+                &f.ament_prefix,
+                HostAbi::LINUX_GNU,
+            )
+            .unwrap_err()
+        )
+        .contains("CERULION_RMW_RESUME_AT"));
+    }
 }
 
 #[test]
