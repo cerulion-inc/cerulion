@@ -362,13 +362,240 @@ fn zstd_corrupt_crc_mismatch_and_zip_bomb_are_refused_loudly() {
         BagError::Compression { .. }
     ));
 
-    // 5. Per-chunk cap seam refuses a legitimate chunk larger than the cap.
-    let r_capped = BagReader::from_bytes(valid_bytes);
+    // 5. Per-chunk cap seam refuses a legitimate chunk larger than the cap
+    //    through BOTH user_message_index() and streaming messages().
+    let r_capped = BagReader::from_bytes(valid_bytes.clone());
     r_capped.set_max_decompressed_chunk_bytes_for_test(128);
     assert!(matches!(
         r_capped.user_message_index().unwrap_err(),
         BagError::Compression { .. }
     ));
+    let stream_err = r_capped
+        .messages()
+        .expect("messages iter")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(
+        matches!(stream_err, BagError::Compression { .. }),
+        "expected per-chunk Compression error from messages(), got {stream_err:?}"
+    );
+
+    // 6. Per-bag cap seam refuses streaming messages() across chunks as well.
+    let r_bag_capped = BagReader::from_bytes(valid_bytes);
+    r_bag_capped.set_max_decompressed_bag_bytes_for_test(128);
+    let bag_stream_err = r_bag_capped
+        .messages()
+        .expect("messages iter")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(
+        matches!(bag_stream_err, BagError::Compression { .. }),
+        "expected per-bag Compression error from messages(), got {bag_stream_err:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zstd_trailing_empty_payload_resolves_in_as_recorded_walk_without_panicking() {
+    let dir = std::env::temp_dir().join(format!("cerulion_zstd_empty_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trailing_empty.mcap");
+    let cfg = BagWriterConfig {
+        chunk_max_bytes: 64 * 1024,
+        compression: ChunkCompression::zstd_default(),
+        ..Default::default()
+    };
+    let mut w = BagWriter::create(&path, cfg, &sensor_topics()).expect("create bag");
+    w.write_message("/imu", 0, 100, 100, &[&[1u8, 2, 3, 4]])
+        .expect("write non-empty");
+    // Final user message in the last Zstd chunk has a 0-byte payload so its
+    // FrameSpan offset lands exactly at map_len + decomp.arena.len().
+    w.write_message("/imu", 1, 200, 200, &[&[]])
+        .expect("write empty");
+    w.finalize().expect("finalize");
+
+    let reader = BagReader::open(&path).expect("open bag");
+    let mut walk = reader
+        .user_frames_as_recorded()
+        .expect("start as-recorded walk");
+    let mut payloads = Vec::new();
+    while let Some((ch, span)) = walk.next_user_frame().expect("step walk") {
+        assert_eq!(walk.topic(ch), "/imu");
+        payloads.push(reader.frame(&span).to_vec());
+    }
+    assert_eq!(payloads, vec![vec![1, 2, 3, 4], Vec::new()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn append_footer(out: &mut Vec<u8>, summary_start: u64, summary_offset_start: u64, crc: u32) {
+    out.push(cerulion_bag::record::op::FOOTER);
+    out.extend_from_slice(&20u64.to_le_bytes());
+    out.extend_from_slice(&summary_start.to_le_bytes());
+    out.extend_from_slice(&summary_offset_start.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&cerulion_bag::record::MAGIC);
+}
+
+#[test]
+fn mixed_zstd_then_uncompressed_legacy_v1_bag_walks_and_upgrades_all_frames() {
+    use cerulion_bag::legacy_fixture::{downgrade_frame, v1_descriptor_bytes};
+    use cerulion_bag::{SchemaDescriptor, SCHEMA_ENCODING};
+    use cerulion_core::wire::WireHeader;
+
+    let schema_hash = 0x1122_3344_5566_7788u64;
+    let desc = SchemaDescriptor::new(schema_hash, 24);
+    let v1_desc = v1_descriptor_bytes(&desc);
+
+    let make_v2 = |seq: u32, fill: u8| -> Vec<u8> {
+        let total = WireHeader::SIZE + 24;
+        let mut h = WireHeader::new(schema_hash, seq, 1000 + seq as u64);
+        h.total_size = total as u32;
+        h.offset_table_offset = total as u32;
+        let mut buf = vec![fill; total];
+        buf[..WireHeader::SIZE].copy_from_slice(h.as_bytes());
+        buf
+    };
+
+    let want0 = make_v2(0, 0xAA);
+    let want1 = make_v2(1, 0xBB);
+    let v1_0 = downgrade_frame(&want0);
+    let v1_1 = downgrade_frame(&want1);
+
+    // Build an MCAP file containing a Zstd chunk (holding frame 0) followed by
+    // an uncompressed chunk (holding frame 1), both on the same v1 channel.
+    let mut bag = Vec::new();
+    bag.extend_from_slice(&cerulion_bag::record::MAGIC);
+    cerulion_bag::record::encode_header(&mut bag, cerulion_bag::PROFILE, "mixed_test");
+    cerulion_bag::record::encode_schema(
+        &mut bag,
+        1,
+        "geometry_msgs/Vector3",
+        SCHEMA_ENCODING,
+        &v1_desc,
+    );
+    cerulion_bag::record::encode_channel(&mut bag, 1, 1, "/v3", SCHEMA_ENCODING, &[]);
+
+    // First chunk: Zstd-compressed holding v1_0.
+    let mut chunk1_body = Vec::new();
+    cerulion_bag::record::encode_message_frame(&mut chunk1_body, 1, 0, 1000, 1000, v1_0.len());
+    chunk1_body.extend_from_slice(&v1_0);
+    let chunk1_crc = crc32fast::hash(&chunk1_body);
+    let chunk1_zstd = zstd::bulk::compress(&chunk1_body, 3).expect("compress zstd chunk");
+    let mut chunk1_hdr = Vec::new();
+    cerulion_bag::record::encode_chunk_header(
+        &mut chunk1_hdr,
+        1000,
+        1000,
+        chunk1_body.len() as u64,
+        chunk1_crc,
+        "zstd",
+        chunk1_zstd.len() as u64,
+    );
+    bag.extend_from_slice(&chunk1_hdr);
+    bag.extend_from_slice(&chunk1_zstd);
+
+    // Second chunk: uncompressed holding v1_1.
+    let mut chunk2_body = Vec::new();
+    cerulion_bag::record::encode_message_frame(&mut chunk2_body, 1, 1, 2000, 2000, v1_1.len());
+    chunk2_body.extend_from_slice(&v1_1);
+    let chunk2_crc = crc32fast::hash(&chunk2_body);
+    let mut chunk2_hdr = Vec::new();
+    cerulion_bag::record::encode_chunk_header(
+        &mut chunk2_hdr,
+        2000,
+        2000,
+        chunk2_body.len() as u64,
+        chunk2_crc,
+        "",
+        chunk2_body.len() as u64,
+    );
+    bag.extend_from_slice(&chunk2_hdr);
+    bag.extend_from_slice(&chunk2_body);
+
+    cerulion_bag::record::encode_data_end(&mut bag, 0);
+    let summary_start = bag.len() as u64;
+    cerulion_bag::record::encode_schema(
+        &mut bag,
+        1,
+        "geometry_msgs/Vector3",
+        SCHEMA_ENCODING,
+        &v1_desc,
+    );
+    cerulion_bag::record::encode_channel(&mut bag, 1, 1, "/v3", SCHEMA_ENCODING, &[]);
+    append_footer(&mut bag, summary_start, 0, 0);
+
+    let reader = BagReader::from_bytes(bag);
+    let idx = reader
+        .user_message_index()
+        .expect("mixed Zstd + uncompressed v1 walk succeeds");
+    let spans = idx.get("/v3").expect("/v3 present");
+    assert_eq!(spans.len(), 2);
+    assert_eq!(reader.frame(&spans[0]), want0.as_slice());
+    assert_eq!(reader.frame(&spans[1]), want1.as_slice());
+}
+
+#[test]
+fn nested_uncompressed_chunk_inside_zstd_chunk_is_rejected_cleanly() {
+    // Craft a valid-framed Zstd chunk whose decompressed body contains a
+    // nested uncompressed Chunk record holding a Message.
+    let mut inner_body = Vec::new();
+    cerulion_bag::record::encode_message_frame(&mut inner_body, 1, 0, 100, 100, 4);
+    inner_body.extend_from_slice(b"boom");
+    let inner_crc = crc32fast::hash(&inner_body);
+
+    let mut outer_uncompressed = Vec::new();
+    cerulion_bag::record::encode_chunk_header(
+        &mut outer_uncompressed,
+        100,
+        100,
+        inner_body.len() as u64,
+        inner_crc,
+        "",
+        inner_body.len() as u64,
+    );
+    outer_uncompressed.extend_from_slice(&inner_body);
+
+    let outer_crc = crc32fast::hash(&outer_uncompressed);
+    let outer_zstd = zstd::bulk::compress(&outer_uncompressed, 3).expect("compress outer");
+
+    let mut bag = Vec::new();
+    bag.extend_from_slice(&cerulion_bag::record::MAGIC);
+    cerulion_bag::record::encode_header(&mut bag, cerulion_bag::PROFILE, "nested_chunk_test");
+    cerulion_bag::record::encode_channel(&mut bag, 1, 0, "/nested", "raw", &[]);
+    cerulion_bag::record::encode_chunk_header(
+        &mut bag,
+        100,
+        100,
+        outer_uncompressed.len() as u64,
+        outer_crc,
+        "zstd",
+        outer_zstd.len() as u64,
+    );
+    bag.extend_from_slice(&outer_zstd);
+    cerulion_bag::record::encode_data_end(&mut bag, 0);
+    let summary_start = bag.len() as u64;
+    cerulion_bag::record::encode_channel(&mut bag, 1, 0, "/nested", "raw", &[]);
+    append_footer(&mut bag, summary_start, 0, 0);
+
+    let reader = BagReader::from_bytes(bag);
+    let err = reader.user_message_index().unwrap_err();
+    assert!(
+        matches!(err, BagError::Malformed { .. }),
+        "expected Malformed error for nested chunk in user_message_index, got {err:?}"
+    );
+    assert!(matches!(
+        reader.completeness().expect("completeness"),
+        BagCompleteness::TornTail(BagError::Malformed { .. })
+    ));
+    let stream_err = reader
+        .messages()
+        .expect("messages iter")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(
+        matches!(stream_err, BagError::Malformed { .. }),
+        "expected Malformed error for nested chunk in messages(), got {stream_err:?}"
+    );
 }

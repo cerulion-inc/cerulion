@@ -524,8 +524,9 @@ struct LegacyFrames {
     /// frames are checked against in place: no copy, no arena bytes, not in
     /// `channels`.
     kept: BTreeMap<u16, u64>,
-    /// `(mapped offset, slot)` for every user frame of those channels, in
-    /// mapped-offset order (the walk's file order).
+    /// `(raw span offset, slot)` for every user frame of those channels, sorted
+    /// by raw span offset so binary search works across mixed compressed and
+    /// uncompressed chunks.
     index: Vec<(usize, LegacySlot)>,
     /// The upgraded frames, back to back.
     arena: Vec<u8>,
@@ -940,11 +941,12 @@ impl BagReader {
     /// recorded with the version 1 wire header or an installed hash remap.
     pub fn frame(&self, span: &FrameSpan) -> &[u8] {
         let map_len = self.bytes().len();
-        if span.offset < map_len {
+        if span.offset < map_len || (span.len == 0 && span.offset == map_len) {
             return &self.bytes()[span.offset..span.offset + span.len];
         }
         let decomp_len = self.decompressed_chunks.get().map_or(0, |d| d.arena.len());
-        if span.offset < map_len + decomp_len {
+        let decomp_end = map_len + decomp_len;
+        if span.offset < decomp_end || (span.len == 0 && span.offset == decomp_end) {
             let d = self
                 .decompressed_chunks
                 .get()
@@ -957,7 +959,7 @@ impl BagReader {
             .get()
             .expect("a span past the map comes from the upgraded copy, which is built first")
             .arena;
-        let at = span.offset - map_len - decomp_len;
+        let at = span.offset - decomp_end;
         &arena[at..at + span.len]
     }
 
@@ -1203,6 +1205,7 @@ impl BagReader {
                 }
                 built.index.push((span.offset, LegacySlot::Upgraded(at, n)));
             }
+            built.index.sort_unstable_by_key(|&(offset, _)| offset);
         }
         // The channels whose hash the remap keeps: their frames stay in the
         // map, so each is checked in place, after the copy is built, so a
@@ -1546,6 +1549,11 @@ impl BagReader {
                     });
                 }
                 pos = rec_end;
+                if opcode == crate::record::op::CHUNK {
+                    return Err(BagError::Malformed {
+                        reason: "nested chunk inside a chunk body is invalid".to_string(),
+                    });
+                }
                 let rec = mcap::parse_record(opcode, &body[rec_start..rec_end])?;
                 validate_record(rec, schemas, channels)?;
             }
@@ -1562,6 +1570,8 @@ impl BagReader {
 
         let bytes = self.bytes();
         let max_chunk = self.max_decompressed_chunk_bytes.load(Ordering::Relaxed);
+        let max_bag = self.max_decompressed_bag_bytes.load(Ordering::Relaxed);
+        let mut total_decompressed = 0usize;
         let mut reader = LinearReader::new_with_options(
             LinearReaderOptions::default()
                 .with_record_length_limit(bytes.len().max(max_chunk))
@@ -1610,8 +1620,26 @@ impl BagReader {
                                 }
                                 scan_chunk_body(&data, &mut schemas, &mut channels)?;
                             } else if header.compression == "zstd" {
+                                let expected_len = check_zstd_chunk_size(&header, max_chunk)?;
+                                let new_total = total_decompressed
+                                    .checked_add(expected_len)
+                                    .ok_or_else(|| BagError::Compression {
+                                        reason: format!(
+                                            "total decompressed chunk bytes overflow the \
+                                             {max_bag}-byte limit"
+                                        ),
+                                    })?;
+                                if new_total > max_bag {
+                                    return Err(BagError::Compression {
+                                        reason: format!(
+                                            "total decompressed chunk bytes ({new_total}) exceed \
+                                             the {max_bag}-byte reader limit"
+                                        ),
+                                    });
+                                }
                                 let decompressed =
                                     decompress_zstd_chunk(&header, &data, max_chunk)?;
+                                total_decompressed = new_total;
                                 scan_chunk_body(&decompressed, &mut schemas, &mut channels)?;
                             } else {
                                 return Err(BagError::Compression {
@@ -1790,22 +1818,59 @@ impl BagReader {
             .map(|stats| stats.channel_message_counts))
     }
 
-    /// Inspect the summary's chunk indexes to detect the chunk compression used
-    /// by this bag. Returns [`ChunkCompression::zstd_default`] if any chunk uses
-    /// `"zstd"`, otherwise [`ChunkCompression::None`].
+    /// Inspect the summary's chunk indexes (or top-level chunk headers in the
+    /// data section when chunk indexes are omitted) to detect the chunk
+    /// compression used by this bag. Returns [`ChunkCompression::zstd_default`]
+    /// if any chunk uses `"zstd"`, otherwise [`ChunkCompression::None`].
     pub fn detected_chunk_compression(&self) -> BagResult<ChunkCompression> {
-        let Some(summary) = mcap::Summary::read(&self.data)? else {
+        if let Some(summary) = mcap::Summary::read(&self.data)? {
+            if !summary.chunk_indexes.is_empty() {
+                if summary
+                    .chunk_indexes
+                    .iter()
+                    .any(|ci| ci.compression == "zstd")
+                {
+                    return Ok(ChunkCompression::zstd_default());
+                }
+                return Ok(ChunkCompression::None);
+            }
+        }
+        let Ok(data_end) = self.finalized_data_end() else {
             return Ok(ChunkCompression::None);
         };
-        if summary
-            .chunk_indexes
-            .iter()
-            .any(|ci| ci.compression == "zstd")
-        {
-            Ok(ChunkCompression::zstd_default())
-        } else {
-            Ok(ChunkCompression::None)
+        let section = &self.bytes()[crate::record::MAGIC.len()..data_end];
+        let mut pos = 0usize;
+        while pos + 9 <= section.len() {
+            let opcode = section[pos];
+            let len = u64::from_le_bytes(section[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start
+                .checked_add(len)
+                .ok_or_else(|| BagError::Malformed {
+                    reason: format!("record length {len} at offset {pos} overflows the bag"),
+                })?;
+            if body_end > section.len() {
+                return Err(BagError::Malformed {
+                    reason: format!(
+                        "record (opcode {opcode}) at offset {pos} claims {len} body bytes but \
+                         only {} remain in the data section",
+                        section.len() - body_start
+                    ),
+                });
+            }
+            pos = body_end;
+            if opcode != crate::record::op::CHUNK {
+                continue;
+            }
+            if let mcap::records::Record::Chunk { header, .. } =
+                mcap::parse_record(opcode, &section[body_start..body_end])?
+            {
+                if header.compression == "zstd" {
+                    return Ok(ChunkCompression::zstd_default());
+                }
+            }
         }
+        Ok(ChunkCompression::None)
     }
 
     /// A fresh [`FrameWalker`] over this bag's finalized data section (the
@@ -1887,38 +1952,120 @@ impl BagReader {
         Ok(Some(TraceRingRecord::from_bytes(&arr)))
     }
 
-    /// The channels (from the summary), each with its decoded `cerulion`
-    /// descriptor. Falls back to streaming when the summary is absent
-    /// (truncated bag) — then only channels that carry at least one message
-    /// appear.
+    /// The channels (from the summary, or from data-section Schema and Channel
+    /// declarations when the summary is absent or omits repeated channel
+    /// records), each with its decoded `cerulion` descriptor.
     pub fn channels(&self) -> BagResult<Vec<BagChannel>> {
         if let Some(summary) = mcap::Summary::read(&self.data)? {
-            let mut out: Vec<BagChannel> = Vec::with_capacity(summary.channels.len());
-            for chan in summary.channels.values() {
-                out.push(Self::decode_channel(chan)?);
+            let summary_complete = match summary.stats.as_ref() {
+                Some(stats) => summary.channels.len() as u32 >= stats.channel_count,
+                None => !summary.channels.is_empty(),
+            };
+            if summary_complete {
+                let mut out: Vec<BagChannel> = Vec::with_capacity(summary.channels.len());
+                for chan in summary.channels.values() {
+                    out.push(Self::decode_channel(chan)?);
+                }
+                out.sort_by_key(|c| c.id);
+                return Ok(out);
             }
-            out.sort_by_key(|c| c.id);
-            return Ok(out);
+            return self.scan_channels_from_data_section();
         }
-        // No summary: recover channels from the message stream.
-        let mut seen: std::collections::BTreeMap<u16, BagChannel> =
-            std::collections::BTreeMap::new();
-        let stream = mcap::MessageStream::new_with_options(
-            &self.data,
-            mcap::read::Options::IgnoreEndMagic.into(),
-        )?;
-        for item in stream {
-            match item {
-                Ok(m) => {
-                    if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(m.channel.id)
+        // No summary (summary_start == 0): recover channel declarations from the
+        // data section, including channels with zero messages.
+        self.scan_channels_from_data_section()
+    }
+
+    /// Collect all Schema and Channel declarations from the data section
+    /// (both top-level and inside chunks, including channels with zero
+    /// messages), enforcing bounded Zstd decompression.
+    fn scan_channels_from_data_section(&self) -> BagResult<Vec<BagChannel>> {
+        let mut iter = BoundedMessageIter::new(self, true, None)?;
+        iter.collect_declared_channels()
+    }
+
+    /// Enumerate every top-level Attachment and Metadata record in the
+    /// finalized data section in file order, without assuming that optional
+    /// summary indexes are present or exhaustive.
+    ///
+    /// Chunk payloads are skipped in O(1) via their framing lengths without
+    /// decompressing or reading chunk contents.
+    pub fn data_section_attachments_and_metadata(
+        &self,
+    ) -> BagResult<(Vec<BagAttachment>, Vec<BagMetadata>)> {
+        let data_end = self.finalized_data_end()?;
+        let section = &self.bytes()[crate::record::MAGIC.len()..data_end];
+        let mut attachments = Vec::new();
+        let mut metadata = Vec::new();
+        let mut pos = 0usize;
+        while pos + 9 <= section.len() {
+            let opcode = section[pos];
+            let len = u64::from_le_bytes(section[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start
+                .checked_add(len)
+                .ok_or_else(|| BagError::Malformed {
+                    reason: format!("record length {len} at offset {pos} overflows the bag"),
+                })?;
+            if body_end > section.len() {
+                return Err(BagError::Malformed {
+                    reason: format!(
+                        "record (opcode {opcode}) at offset {pos} claims {len} body bytes but \
+                         only {} remain in the data section",
+                        section.len() - body_start
+                    ),
+                });
+            }
+            pos = body_end;
+            match opcode {
+                crate::record::op::ATTACHMENT => {
+                    let body = &section[body_start..body_end];
+                    if let mcap::records::Record::Attachment { header, data, crc } =
+                        mcap::parse_record(opcode, body)?
                     {
-                        e.insert(Self::decode_channel(&m.channel)?);
+                        if crc != 0 && body.len() >= 4 {
+                            let actual = crc32fast::hash(&body[..body.len() - 4]);
+                            if actual != crc {
+                                return Err(BagError::Malformed {
+                                    reason: format!(
+                                        "attachment '{}' CRC32 mismatch: expected 0x{crc:08x}, \
+                                         got 0x{actual:08x}",
+                                        header.name
+                                    ),
+                                });
+                            }
+                        }
+                        attachments.push(BagAttachment {
+                            name: header.name,
+                            media_type: header.media_type,
+                            log_time: header.log_time,
+                            create_time: header.create_time,
+                            data: data.into_owned(),
+                        });
                     }
                 }
-                Err(_) => break, // torn tail — stop at the last complete record
+                crate::record::op::METADATA => {
+                    if let mcap::records::Record::Metadata(m) =
+                        mcap::parse_record(opcode, &section[body_start..body_end])?
+                    {
+                        metadata.push(BagMetadata {
+                            name: m.name,
+                            metadata: m.metadata,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
-        Ok(seen.into_values().collect())
+        if pos != section.len() {
+            return Err(BagError::Malformed {
+                reason: format!(
+                    "{} byte(s) of residue after the last complete record in the data section",
+                    section.len() - pos
+                ),
+            });
+        }
+        Ok((attachments, metadata))
     }
 
     fn decode_channel(chan: &mcap::Channel<'_>) -> BagResult<BagChannel> {
@@ -1953,8 +2100,7 @@ impl BagReader {
     /// [`recover_messages`](Self::recover_messages) for a possibly-truncated
     /// bag).
     pub fn messages(&self) -> BagResult<impl Iterator<Item = BagResult<BagMessage>> + '_> {
-        Ok(mcap::MessageStream::new(&self.data)?
-            .map(move |r| r.map_err(BagError::from).and_then(|m| self.own_message(m))))
+        BoundedMessageIter::new(self, false, None)
     }
 
     /// STREAM the messages on ONE topic out of a possibly-truncated bag,
@@ -1965,42 +2111,22 @@ impl BagReader {
     /// (`m.data.into_owned()`), so a caller that wants one reserved channel out
     /// of a multi-gigabyte recording pays for the whole bag in resident memory
     /// before it can filter. That is what this exists to avoid: the topic test
-    /// runs against the borrowed `mcap::Message` BEFORE the `BagMessage`
-    /// conversion, so a non-matching payload is never copied at all, and the
-    /// underlying `MessageStream` decompresses one chunk at a time — the peak
-    /// is one chunk plus whatever the caller chooses to keep.
+    /// runs against the borrowed message BEFORE the `BagMessage` conversion, so
+    /// a non-matching payload is never copied at all, and Zstd chunks are
+    /// decompressed one at a time under the reader's bounded memory limits.
     ///
-    /// Same recovery semantics as `recover_messages` (`IgnoreEndMagic`, so a
-    /// crash-truncated tail is readable rather than fatal). The DIFFERENCE is
-    /// who classifies the ending: this yields the mid-stream read error as an
-    /// `Err` ITEM and stops there, leaving the caller to decide what a torn
-    /// tail means for it, because a streaming reader cannot both return a
-    /// summary verdict and stay lazy. A caller that needs
+    /// Same recovery semantics as `recover_messages` (ignoring missing trailing
+    /// magic so a crash-truncated tail is readable rather than fatal). The
+    /// DIFFERENCE is who classifies the ending: this yields the mid-stream read
+    /// error as an `Err` ITEM and stops there, leaving the caller to decide
+    /// what a torn tail means for it, because a streaming reader cannot both
+    /// return a summary verdict and stay lazy. A caller that needs
     /// [`BagCompleteness`] should use `recover_messages`.
     pub fn recover_messages_on_topic<'a>(
         &'a self,
         topic: &'a str,
     ) -> BagResult<impl Iterator<Item = BagResult<BagMessage>> + 'a> {
-        let stream = mcap::MessageStream::new_with_options(
-            &self.data,
-            mcap::read::Options::IgnoreEndMagic.into(),
-        )?;
-        let mut ended = false;
-        Ok(stream.filter_map(move |item| {
-            if ended {
-                return None;
-            }
-            match item {
-                // The topic test rides the BORROWED message, so a payload on
-                // any other channel is skipped without ever being copied.
-                Ok(m) if m.channel.topic == topic => Some(self.own_message(m)),
-                Ok(_) => None,
-                Err(e) => {
-                    ended = true;
-                    Some(Err(BagError::from(e)))
-                }
-            }
-        }))
+        BoundedMessageIter::new(self, true, Some(topic))
     }
 
     /// All complete messages from a possibly-truncated bag, plus how the bag
@@ -2010,19 +2136,16 @@ impl BagReader {
     /// stream end is further classified as
     /// [`Finalized`](BagCompleteness::Finalized) vs
     /// [`TruncatedAtChunkBoundary`](BagCompleteness::TruncatedAtChunkBoundary)
-    /// by fingerprinting the finalization epilogue — the stream alone cannot
-    /// tell them apart. This is the crash-recovery path.
+    /// by fingerprinting the finalization epilogue. This is the crash-recovery
+    /// path.
     pub fn recover_messages(&self) -> BagResult<(Vec<BagMessage>, BagCompleteness)> {
-        let stream = mcap::MessageStream::new_with_options(
-            &self.data,
-            mcap::read::Options::IgnoreEndMagic.into(),
-        )?;
+        let stream = BoundedMessageIter::new(self, true, None)?;
         let mut out = Vec::new();
         for item in stream {
             match item {
-                Ok(m) => out.push(self.own_message(m)?),
+                Ok(m) => out.push(m),
                 Err(e) => {
-                    return Ok((out, BagCompleteness::TornTail(BagError::from(e))));
+                    return Ok((out, BagCompleteness::TornTail(e)));
                 }
             }
         }
@@ -2276,6 +2399,463 @@ fn decompress_zstd_chunk(
     Ok(out)
 }
 
+/// Active chunk buffer held by [`BoundedMessageIter`] while streaming one
+/// chunk's records. Uncompressed chunks borrow directly from the mapped file;
+/// Zstd chunks own one bounded decompressed buffer that is dropped as soon as
+/// the chunk ends.
+enum ActiveChunk<'a> {
+    Uncompressed { buf: &'a [u8], pos: usize },
+    Decompressed { buf: Vec<u8>, pos: usize },
+}
+
+/// Streaming MCAP message iterator over a [`BagReader`] that routes Zstd chunk
+/// decompression through [`decompress_zstd_chunk`] and enforces both the
+/// per-chunk and per-bag decompressed byte ceilings.
+struct BoundedMessageIter<'a> {
+    reader: &'a BagReader,
+    bytes: &'a [u8],
+    pos: usize,
+    ignore_end_magic: bool,
+    topic_filter: Option<&'a str>,
+    max_chunk_bytes: usize,
+    max_bag_bytes: usize,
+    total_decompressed: usize,
+    schemas: std::collections::HashMap<u16, std::sync::Arc<mcap::Schema<'static>>>,
+    channels: std::collections::HashMap<u16, std::sync::Arc<mcap::Channel<'static>>>,
+    active_chunk: Option<ActiveChunk<'a>>,
+    done: bool,
+}
+
+impl<'a> BoundedMessageIter<'a> {
+    fn new(
+        reader: &'a BagReader,
+        ignore_end_magic: bool,
+        topic_filter: Option<&'a str>,
+    ) -> BagResult<Self> {
+        Ok(Self {
+            reader,
+            bytes: reader.bytes(),
+            pos: 0,
+            ignore_end_magic,
+            topic_filter,
+            max_chunk_bytes: reader.max_decompressed_chunk_bytes.load(Ordering::Relaxed),
+            max_bag_bytes: reader.max_decompressed_bag_bytes.load(Ordering::Relaxed),
+            total_decompressed: 0,
+            schemas: std::collections::HashMap::new(),
+            channels: std::collections::HashMap::new(),
+            active_chunk: None,
+            done: false,
+        })
+    }
+
+    /// Consume the data section and return every declared channel (including
+    /// channels with zero messages), sorted by channel id.
+    fn collect_declared_channels(&mut self) -> BagResult<Vec<BagChannel>> {
+        while self.step(true)?.is_some() {}
+        let mut out = Vec::with_capacity(self.channels.len());
+        for chan in self.channels.values() {
+            out.push(BagReader::decode_channel(chan)?);
+        }
+        out.sort_by_key(|c| c.id);
+        Ok(out)
+    }
+
+    fn apply_schema(
+        schemas: &mut std::collections::HashMap<u16, std::sync::Arc<mcap::Schema<'static>>>,
+        header: mcap::records::SchemaHeader,
+        data: std::borrow::Cow<'_, [u8]>,
+    ) -> BagResult<()> {
+        if header.id == 0 {
+            return Err(mcap::McapError::InvalidSchemaId.into());
+        }
+        let schema = mcap::Schema {
+            id: header.id,
+            name: header.name,
+            encoding: header.encoding,
+            data: std::borrow::Cow::Owned(data.into_owned()),
+        };
+        match schemas.get(&schema.id) {
+            Some(seen) if **seen != schema => {
+                Err(mcap::McapError::ConflictingSchemas(schema.name).into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                schemas.insert(schema.id, std::sync::Arc::new(schema));
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_channel(
+        schemas: &std::collections::HashMap<u16, std::sync::Arc<mcap::Schema<'static>>>,
+        channels: &mut std::collections::HashMap<u16, std::sync::Arc<mcap::Channel<'static>>>,
+        chan: mcap::records::Channel,
+    ) -> BagResult<()> {
+        let schema = if chan.schema_id == 0 {
+            None
+        } else {
+            match schemas.get(&chan.schema_id) {
+                Some(s) => Some(std::sync::Arc::clone(s)),
+                None => {
+                    return Err(mcap::McapError::UnknownSchema(chan.topic, chan.schema_id).into());
+                }
+            }
+        };
+        let channel = mcap::Channel {
+            id: chan.id,
+            topic: chan.topic,
+            schema,
+            message_encoding: chan.message_encoding,
+            metadata: chan.metadata,
+        };
+        match channels.get(&channel.id) {
+            Some(seen) if **seen != channel => {
+                Err(mcap::McapError::ConflictingChannels(channel.topic).into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                channels.insert(channel.id, std::sync::Arc::new(channel));
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_message(
+        &self,
+        header: mcap::records::MessageHeader,
+        data: std::borrow::Cow<'_, [u8]>,
+        channels_only: bool,
+    ) -> BagResult<Option<BagMessage>> {
+        let channel = self
+            .channels
+            .get(&header.channel_id)
+            .cloned()
+            .ok_or_else(|| {
+                BagError::from(mcap::McapError::UnknownChannel(
+                    header.sequence,
+                    header.channel_id,
+                ))
+            })?;
+        if channels_only {
+            return Ok(None);
+        }
+        if let Some(filter) = self.topic_filter {
+            if channel.topic != filter {
+                return Ok(None);
+            }
+        }
+        let msg = mcap::Message {
+            channel,
+            sequence: header.sequence,
+            log_time: header.log_time,
+            publish_time: header.publish_time,
+            data,
+        };
+        self.reader.own_message(msg).map(Some)
+    }
+
+    /// Advance until the next yielded message (`Ok(Some(msg))`), clean end of
+    /// stream (`Ok(None)`), or read error (`Err`). When `channels_only` is
+    /// true, messages are skipped without allocating payloads and scanning
+    /// stops at `DataEnd`.
+    fn step(&mut self, channels_only: bool) -> BagResult<Option<BagMessage>> {
+        use mcap::records::Record;
+        if self.done {
+            return Ok(None);
+        }
+        if self.pos == 0 {
+            if self.bytes.len() < crate::record::MAGIC.len()
+                || self.bytes[..crate::record::MAGIC.len()] != crate::record::MAGIC
+            {
+                self.done = true;
+                return Err(mcap::McapError::BadMagic.into());
+            }
+            self.pos = crate::record::MAGIC.len();
+        }
+
+        loop {
+            if let Some(mut chunk) = self.active_chunk.take() {
+                let (buf_len, next_rec) = {
+                    let (buf, pos) = match &mut chunk {
+                        ActiveChunk::Uncompressed { buf, pos } => (*buf, pos),
+                        ActiveChunk::Decompressed { buf, pos } => (buf.as_slice(), pos),
+                    };
+                    if *pos == buf.len() {
+                        (buf.len(), None)
+                    } else if *pos + 9 > buf.len() {
+                        self.done = true;
+                        return Err(BagError::Malformed {
+                            reason: format!(
+                                "{} trailing byte(s) after the last complete record inside a chunk \
+                                 body",
+                                buf.len() - *pos
+                            ),
+                        });
+                    } else {
+                        let opcode = buf[*pos];
+                        let len = u64::from_le_bytes(buf[*pos + 1..*pos + 9].try_into().unwrap())
+                            as usize;
+                        let rec_start = *pos + 9;
+                        let rec_end = rec_start.checked_add(len).ok_or_else(|| {
+                            self.done = true;
+                            BagError::Malformed {
+                                reason: format!("record length {len} inside chunk overflows"),
+                            }
+                        })?;
+                        if rec_end > buf.len() {
+                            self.done = true;
+                            return Err(BagError::Malformed {
+                                reason: format!(
+                                    "record (opcode {opcode}) at chunk offset {} claims {len} \
+                                     bytes but only {} remain",
+                                    *pos,
+                                    buf.len() - rec_start
+                                ),
+                            });
+                        }
+                        *pos = rec_end;
+                        (buf.len(), Some((opcode, rec_start, rec_end)))
+                    }
+                };
+                let _ = buf_len;
+                let Some((opcode, rec_start, rec_end)) = next_rec else {
+                    // Chunk finished; keep `self.active_chunk` as None so its buffer drops.
+                    continue;
+                };
+                if opcode == crate::record::op::CHUNK {
+                    self.done = true;
+                    return Err(BagError::Malformed {
+                        reason: "nested chunk inside a chunk body is invalid".to_string(),
+                    });
+                }
+                let result = {
+                    let buf = match &chunk {
+                        ActiveChunk::Uncompressed { buf, .. } => *buf,
+                        ActiveChunk::Decompressed { buf, .. } => buf.as_slice(),
+                    };
+                    match mcap::parse_record(opcode, &buf[rec_start..rec_end]) {
+                        Ok(Record::Schema { header, data }) => {
+                            Self::apply_schema(&mut self.schemas, header, data).map(|()| None)
+                        }
+                        Ok(Record::Channel(chan)) => {
+                            Self::apply_channel(&self.schemas, &mut self.channels, chan)
+                                .map(|()| None)
+                        }
+                        Ok(Record::Message { header, data }) => {
+                            self.handle_message(header, data, channels_only)
+                        }
+                        Ok(_) => Ok(None),
+                        Err(e) => Err(BagError::from(e)),
+                    }
+                };
+                self.active_chunk = Some(chunk);
+                match result {
+                    Ok(Some(msg)) => return Ok(Some(msg)),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Top-level record in `self.bytes`.
+            if self.pos == self.bytes.len() {
+                self.done = true;
+                if self.ignore_end_magic {
+                    return Ok(None);
+                }
+                return Err(mcap::McapError::BadMagic.into());
+            }
+            if self.pos + crate::record::MAGIC.len() == self.bytes.len()
+                && self.bytes[self.pos..] == crate::record::MAGIC
+            {
+                self.pos = self.bytes.len();
+                self.done = true;
+                return Ok(None);
+            }
+            if self.pos + 9 > self.bytes.len() {
+                self.done = true;
+                return Err(mcap::McapError::UnexpectedEof.into());
+            }
+            let opcode = self.bytes[self.pos];
+            let len = u64::from_le_bytes(self.bytes[self.pos + 1..self.pos + 9].try_into().unwrap())
+                as usize;
+            let body_start = self.pos + 9;
+            let body_end = body_start.checked_add(len).ok_or_else(|| {
+                self.done = true;
+                BagError::Malformed {
+                    reason: format!(
+                        "record length {len} at offset {} overflows the bag",
+                        self.pos
+                    ),
+                }
+            })?;
+            if body_end > self.bytes.len() {
+                self.done = true;
+                return Err(mcap::McapError::UnexpectedEof.into());
+            }
+            self.pos = body_end;
+            let body = &self.bytes[body_start..body_end];
+
+            match mcap::parse_record(opcode, body) {
+                Ok(Record::Schema { header, data }) => {
+                    if let Err(e) = Self::apply_schema(&mut self.schemas, header, data) {
+                        self.done = true;
+                        return Err(e);
+                    }
+                }
+                Ok(Record::Channel(chan)) => {
+                    if let Err(e) = Self::apply_channel(&self.schemas, &mut self.channels, chan) {
+                        self.done = true;
+                        return Err(e);
+                    }
+                }
+                Ok(Record::Message { header, data }) => {
+                    match self.handle_message(header, data, channels_only) {
+                        Ok(Some(msg)) => return Ok(Some(msg)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.done = true;
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(Record::Chunk { header, data }) => {
+                    if header.compression.is_empty() {
+                        if data.len() as u64 != header.uncompressed_size {
+                            self.done = true;
+                            return Err(BagError::Malformed {
+                                reason: format!(
+                                    "uncompressed chunk length {} does not match header \
+                                     uncompressed_size {}",
+                                    data.len(),
+                                    header.uncompressed_size
+                                ),
+                            });
+                        }
+                        if header.uncompressed_crc != 0 {
+                            let actual = crc32fast::hash(&data);
+                            if actual != header.uncompressed_crc {
+                                self.done = true;
+                                return Err(BagError::Malformed {
+                                    reason: format!(
+                                        "chunk CRC32 mismatch: expected 0x{:08x}, got 0x{:08x}",
+                                        header.uncompressed_crc, actual
+                                    ),
+                                });
+                            }
+                        }
+                        let chunk_buf: &'a [u8] = match data {
+                            std::borrow::Cow::Borrowed(b) => b,
+                            std::borrow::Cow::Owned(_) => {
+                                self.done = true;
+                                return Err(BagError::Malformed {
+                                    reason: "uncompressed chunk body is not borrowed from the bag \
+                                             map"
+                                    .to_string(),
+                                });
+                            }
+                        };
+                        self.active_chunk = Some(ActiveChunk::Uncompressed {
+                            buf: chunk_buf,
+                            pos: 0,
+                        });
+                    } else if header.compression == "zstd" {
+                        let expected_len =
+                            match check_zstd_chunk_size(&header, self.max_chunk_bytes) {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    self.done = true;
+                                    return Err(e);
+                                }
+                            };
+                        let new_total = match self.total_decompressed.checked_add(expected_len) {
+                            Some(n) if n <= self.max_bag_bytes => n,
+                            Some(n) => {
+                                self.done = true;
+                                return Err(BagError::Compression {
+                                    reason: format!(
+                                        "total decompressed chunk bytes ({n}) exceed the \
+                                         {}-byte reader limit",
+                                        self.max_bag_bytes
+                                    ),
+                                });
+                            }
+                            None => {
+                                self.done = true;
+                                return Err(BagError::Compression {
+                                    reason: format!(
+                                        "total decompressed chunk bytes overflow the {}-byte limit",
+                                        self.max_bag_bytes
+                                    ),
+                                });
+                            }
+                        };
+                        let decompressed =
+                            match decompress_zstd_chunk(&header, &data, self.max_chunk_bytes) {
+                                Ok(buf) => buf,
+                                Err(e) => {
+                                    self.done = true;
+                                    return Err(e);
+                                }
+                            };
+                        self.total_decompressed = new_total;
+                        self.active_chunk = Some(ActiveChunk::Decompressed {
+                            buf: decompressed,
+                            pos: 0,
+                        });
+                    } else {
+                        self.done = true;
+                        return Err(BagError::Compression {
+                            reason: format!(
+                                "chunk uses unsupported compression '{}'",
+                                header.compression
+                            ),
+                        });
+                    }
+                }
+                Ok(Record::DataEnd(_)) => {
+                    if channels_only {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                }
+                Ok(Record::Footer(_)) => {
+                    self.done = true;
+                    if self.ignore_end_magic {
+                        return Ok(None);
+                    }
+                    if self.pos + crate::record::MAGIC.len() == self.bytes.len()
+                        && self.bytes[self.pos..] == crate::record::MAGIC
+                    {
+                        self.pos = self.bytes.len();
+                        return Ok(None);
+                    }
+                    return Err(mcap::McapError::BadMagic.into());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.done = true;
+                    return Err(BagError::from(e));
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for BoundedMessageIter<'_> {
+    type Item = BagResult<BagMessage>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.step(false) {
+            Ok(Some(msg)) => Some(Ok(msg)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
 /// Where a [`WalkSection`]'s bytes live.
 #[derive(Debug, Clone, Copy)]
 enum SectionSource {
@@ -2442,6 +3022,17 @@ impl<'a> FrameWalker<'a> {
                     return Ok(Some((header.channel_id, payload, span)));
                 }
                 Record::Chunk { header, data } => {
+                    if self.stack.len() > 1 {
+                        return Err(BagError::Malformed {
+                            reason: "nested chunk inside a chunk body is invalid".to_string(),
+                        });
+                    }
+                    let SectionSource::Mapped { file_start } = source else {
+                        return Err(BagError::Malformed {
+                            reason: "nested chunk inside a decompressed chunk body is invalid"
+                                .to_string(),
+                        });
+                    };
                     if header.compression.is_empty() {
                         let chunk_body: &'a [u8] = match data {
                             std::borrow::Cow::Borrowed(b) => b,
@@ -2453,20 +3044,22 @@ impl<'a> FrameWalker<'a> {
                                 });
                             }
                         };
-                        let file_start = chunk_body.as_ptr() as usize - self.map_base;
+                        let chunk_file_start = (chunk_body.as_ptr() as usize)
+                            .checked_sub(self.map_base)
+                            .filter(|&o| o + chunk_body.len() <= self.map_len)
+                            .ok_or_else(|| BagError::Malformed {
+                                reason: "uncompressed chunk body is outside the mapped bag"
+                                    .to_string(),
+                            })?;
                         self.stack.push(WalkSection {
                             buf: chunk_body,
                             pos: 0,
                             name: "chunk body",
-                            source: SectionSource::Mapped { file_start },
+                            source: SectionSource::Mapped {
+                                file_start: chunk_file_start,
+                            },
                         });
                     } else if header.compression == "zstd" {
-                        let SectionSource::Mapped { file_start } = source else {
-                            return Err(BagError::Malformed {
-                                reason: "nested compressed chunk inside a chunk body is invalid"
-                                    .to_string(),
-                            });
-                        };
                         let abs_body_start = file_start + body_start;
                         let chunk_file_end = file_start + body_end;
                         let decomp = self.reader.decompressed_chunks()?;

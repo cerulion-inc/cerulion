@@ -131,18 +131,15 @@ pub fn bag_slice(input: &Path, output: &Path, opts: &SliceOptions) -> CliResult<
             input.display()
         ))
     })?;
-    let attachments = reader.attachments().map_err(|e| {
-        CliError::Validation(format!(
-            "bag slice: cannot read attachments of '{}': {e}",
-            input.display()
-        ))
-    })?;
-    let metadata_records = reader.metadata().map_err(|e| {
-        CliError::Validation(format!(
-            "bag slice: cannot read metadata records of '{}': {e}",
-            input.display()
-        ))
-    })?;
+    let (attachments, metadata_records) =
+        reader
+            .data_section_attachments_and_metadata()
+            .map_err(|e| {
+                CliError::Validation(format!(
+                    "bag slice: cannot read attachments and metadata of '{}': {e}",
+                    input.display()
+                ))
+            })?;
 
     let (kept_channels, kept_topic_set) = select_user_channels(&channels, &opts.topics)?;
     let topics = build_topic_schemas(&kept_channels)?;
@@ -380,6 +377,8 @@ fn write_sliced_contents(
 
     let mut written: u64 = 0;
     let mut skipped: u64 = 0;
+    let mut unupgradable_kept: u64 = 0;
+    let mut prev_passthrough = reader.legacy_passthrough_count();
 
     let messages = reader.messages().map_err(|e| {
         CliError::Validation(format!(
@@ -395,6 +394,10 @@ fn write_sliced_contents(
                 input.display()
             ))
         })?;
+        let now_passthrough = reader.legacy_passthrough_count();
+        let was_passthrough = now_passthrough > prev_passthrough;
+        prev_passthrough = now_passthrough;
+
         if !in_time_window(m.log_time, t0, t1) {
             skipped += 1;
             continue;
@@ -415,6 +418,11 @@ fn write_sliced_contents(
             continue;
         }
 
+        if was_passthrough {
+            unupgradable_kept += 1;
+            continue;
+        }
+
         writer
             .write_message(&m.topic, m.sequence, m.log_time, m.publish_time, &[&m.data])
             .map_err(|e| {
@@ -424,6 +432,16 @@ fn write_sliced_contents(
                 ))
             })?;
         written += 1;
+    }
+
+    if unupgradable_kept > 0 {
+        return Err(CliError::Validation(format!(
+            "bag slice: '{}' holds {unupgradable_kept} kept frame(s) recorded with the 32-byte \
+             wire header that cannot be upgraded (shorter than the header, or declaring a size \
+             past their end). Writing them under a descriptor stating the current header layout \
+             would mislabel their offsets. Nothing was written.",
+            input.display()
+        )));
     }
 
     for a in attachments {
@@ -555,11 +573,17 @@ impl ScratchFile {
     }
 
     fn adopt_permissions_of(&self, reader: &BagReader) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let outcome = reader
             .file()
             .ok_or_else(|| std::io::Error::other("reader has no file handle"))
             .and_then(|f| f.metadata())
-            .and_then(|md| self.file.set_permissions(md.permissions()));
+            .and_then(|src_md| {
+                let dst_md = self.file.metadata()?;
+                let mode = safe_output_mode(src_md.mode(), src_md.gid(), dst_md.gid());
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(mode))
+            });
         if let Err(e) = outcome {
             tracing::warn!(
                 error = %e,
@@ -613,6 +637,20 @@ fn install_no_clobber(scratch: &ScratchFile, output: &Path) -> CliResult<()> {
     }
 }
 
+/// Compute the Unix permission mode for the output file from the source file's
+/// mode and group ownership. When the output file inherits a different group
+/// than the source, strip group permission bits (`0o070`) so the sliced file
+/// never grants access to a different group than could read the source.
+/// Special bits (`setuid`/`setgid`/`sticky`) are never copied.
+fn safe_output_mode(source_mode: u32, source_gid: u32, dest_gid: u32) -> u32 {
+    let base = source_mode & 0o777;
+    if source_gid == dest_gid {
+        base
+    } else {
+        base & !0o070
+    }
+}
+
 fn scratch_nonce() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -624,4 +662,18 @@ fn scratch_nonce() -> u64 {
         ^ (COUNTER
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_output_mode;
+
+    #[test]
+    fn safe_output_mode_preserves_group_bits_only_when_gid_matches() {
+        assert_eq!(safe_output_mode(0o100640, 1000, 1000), 0o640);
+        assert_eq!(safe_output_mode(0o100640, 1000, 2000), 0o600);
+        assert_eq!(safe_output_mode(0o100664, 1000, 2000), 0o604);
+        assert_eq!(safe_output_mode(0o104755, 1000, 1000), 0o755);
+        assert_eq!(safe_output_mode(0o102750, 1000, 2000), 0o700);
+    }
 }

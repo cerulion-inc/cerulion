@@ -313,3 +313,231 @@ fn slice_refuses_invalid_bounds_same_path_existing_output_and_unknown_topic() {
     assert!(err.to_string().contains("reserved"));
     assert!(!reserved_out.exists());
 }
+
+#[test]
+fn slice_reads_channels_from_data_section_when_summary_omits_repeated_channels() {
+    use cerulion_bag::legacy_fixture::{write_upstream_bag_with_options, UpstreamBagOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.mcap");
+    write_multi_topic_bag(&base_path, ChunkCompression::None);
+    let base_bytes = std::fs::read(&base_path).unwrap();
+
+    // Rewrite via upstream mcap writer with Statistics enabled, repeated
+    // Channel/Schema records disabled, and an extra empty declared channel.
+    let empty_topic = TopicSchema {
+        topic: "/empty_declared".into(),
+        schema_name: "std_msgs/Empty".into(),
+        schema_hash: 0xDEAD_BEEF_CAFE_0001,
+        wire_fixed_size: 8,
+    };
+    let upstream_bytes = write_upstream_bag_with_options(
+        &base_bytes,
+        &UpstreamBagOptions {
+            repeat_channels: false,
+            use_attachment_index: true,
+            use_metadata_index: true,
+            use_chunk_index: false,
+            use_statistics: true,
+            zstd: true,
+        },
+        &[empty_topic],
+        &[],
+    );
+    let upstream_path = dir.path().join("no_repeat_channels.mcap");
+    std::fs::write(&upstream_path, &upstream_bytes).unwrap();
+
+    // Slicing without --topics keeps every user message and declared empty channel.
+    let out_all = dir.path().join("sliced_all.mcap");
+    let report = bag_slice(
+        &upstream_path,
+        &out_all,
+        &SliceOptions {
+            t0: Some(300),
+            t1: Some(500),
+            topics: Vec::new(),
+            compression: None,
+        },
+    )
+    .expect("slice without --topics succeeds");
+    // 3 ticks (300, 400, 500) x (3 user + 1 trace) = 12 messages.
+    assert_eq!(report.messages_written, 12);
+    assert!(report.topics_kept.contains(&"/imu".to_string()));
+    assert!(report.topics_kept.contains(&"/empty_declared".to_string()));
+    assert_eq!(report.compression, ChunkCompression::zstd_default());
+
+    // Naming the empty declared channel explicitly in --topics also succeeds.
+    let out_empty = dir.path().join("sliced_empty_topic.mcap");
+    let report_empty = bag_slice(
+        &upstream_path,
+        &out_empty,
+        &SliceOptions {
+            t0: Some(300),
+            t1: Some(500),
+            topics: vec!["/empty_declared".into()],
+            compression: None,
+        },
+    )
+    .expect("slice selecting empty declared channel succeeds");
+    assert_eq!(report_empty.topics_kept, vec!["/empty_declared"]);
+}
+
+#[test]
+fn slice_preserves_unindexed_attachments_and_metadata_from_data_section() {
+    use cerulion_bag::legacy_fixture::{write_upstream_bag_with_options, UpstreamBagOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.mcap");
+    write_multi_topic_bag(&base_path, ChunkCompression::None);
+    let base_bytes = std::fs::read(&base_path).unwrap();
+
+    let mut extra_meta = BTreeMap::new();
+    extra_meta.insert("operator".into(), "field-team".into());
+    let upstream_bytes = write_upstream_bag_with_options(
+        &base_bytes,
+        &UpstreamBagOptions {
+            repeat_channels: true,
+            use_attachment_index: false,
+            use_metadata_index: false,
+            use_chunk_index: true,
+            use_statistics: true,
+            zstd: false,
+        },
+        &[],
+        &[("field_notes", extra_meta)],
+    );
+    let upstream_path = dir.path().join("unindexed.mcap");
+    std::fs::write(&upstream_path, &upstream_bytes).unwrap();
+
+    let output = dir.path().join("sliced_unindexed.mcap");
+    let report = bag_slice(
+        &upstream_path,
+        &output,
+        &SliceOptions {
+            t0: Some(100),
+            t1: Some(300),
+            topics: vec!["/imu".into()],
+            compression: None,
+        },
+    )
+    .expect("slice succeeds with unindexed attachments and metadata");
+
+    assert_eq!(report.attachments_copied, 2);
+    assert_eq!(report.metadata_copied, 2);
+
+    let sliced = BagReader::open(&output).expect("open sliced bag");
+    assert_eq!(
+        sliced
+            .attachment("graph.yaml")
+            .unwrap()
+            .expect("graph.yaml preserved")
+            .data,
+        b"nodes: {}\n"
+    );
+    assert!(sliced.attachment(SCHEMA_DOCS_ATTACHMENT).unwrap().is_some());
+    let metas = sliced.metadata().unwrap();
+    assert_eq!(metas.len(), 2);
+    assert!(metas.iter().any(|m| m.name == "mission_meta"));
+    assert!(metas.iter().any(|m| {
+        m.name == "field_notes"
+            && m.metadata.get("operator").map(String::as_str) == Some("field-team")
+    }));
+}
+
+#[test]
+fn slice_refuses_over_limit_zstd_chunk_without_writing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("valid_zstd.mcap");
+    write_multi_topic_bag(&input, ChunkCompression::zstd_default());
+    let mut bytes = std::fs::read(&input).unwrap();
+
+    // Locate the first Chunk record and forge uncompressed_size to 10 GiB.
+    let mut pos = cerulion_bag::record::MAGIC.len();
+    let chunk_pos = loop {
+        assert!(pos + 9 <= bytes.len());
+        let opcode = bytes[pos];
+        let len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+        if opcode == cerulion_bag::record::op::CHUNK {
+            break pos;
+        }
+        pos += 9 + len;
+    };
+    let hdr = chunk_pos + 9;
+    assert_eq!(&bytes[hdr + 32..hdr + 36], b"zstd");
+    let ten_gib: u64 = 10 * 1024 * 1024 * 1024;
+    bytes[hdr + 16..hdr + 24].copy_from_slice(&ten_gib.to_le_bytes());
+
+    let bomb_path = dir.path().join("bomb_zstd.mcap");
+    std::fs::write(&bomb_path, &bytes).unwrap();
+    let output = dir.path().join("should_not_exist.mcap");
+
+    let err = bag_slice(&bomb_path, &output, &SliceOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeding") || err.to_string().contains("limit"),
+        "expected bounded zstd limit error, got: {err}"
+    );
+    assert!(!output.exists(), "output must not be created on failure");
+}
+
+#[test]
+fn slice_refuses_unupgradable_kept_v1_frame_before_installing_output() {
+    use cerulion_bag::legacy_fixture::downgrade_bag_to_v1_editing;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.mcap");
+    write_multi_topic_bag(&base_path, ChunkCompression::None);
+    let base_bytes = std::fs::read(&base_path).unwrap();
+
+    // Damage the 3rd /imu frame (log_time = 300) so it is shorter than the
+    // 32-byte v1 header and cannot be upgraded.
+    let mut imu_seen = 0u32;
+    let v1_damaged = downgrade_bag_to_v1_editing(&base_bytes, |topic, frame| {
+        if topic == "/imu" {
+            imu_seen += 1;
+            if imu_seen == 3 {
+                frame.truncate(12);
+            }
+        }
+    });
+    let v1_path = dir.path().join("v1_damaged.mcap");
+    std::fs::write(&v1_path, &v1_damaged).unwrap();
+
+    // Slicing a window that INCLUDES the damaged frame (t = 300) must refuse
+    // and write no output file.
+    let bad_out = dir.path().join("bad_v1_slice.mcap");
+    let err = bag_slice(
+        &v1_path,
+        &bad_out,
+        &SliceOptions {
+            t0: Some(200),
+            t1: Some(400),
+            topics: vec!["/imu".into()],
+            compression: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("cannot be upgraded"),
+        "expected un-upgradable v1 refusal, got: {err}"
+    );
+    assert!(!bad_out.exists(), "refused slice must not create output");
+
+    // Slicing a window that EXCLUDES the damaged frame (t in [500, 700])
+    // succeeds cleanly because every kept frame upgrades to the current header.
+    let good_out = dir.path().join("good_v1_slice.mcap");
+    let report = bag_slice(
+        &v1_path,
+        &good_out,
+        &SliceOptions {
+            t0: Some(500),
+            t1: Some(700),
+            topics: vec!["/imu".into()],
+            compression: None,
+        },
+    )
+    .expect("slice excluding damaged v1 frame succeeds");
+    // 3 /imu frames + 3 trace frames = 6 messages.
+    assert_eq!(report.messages_written, 6);
+    let sliced = BagReader::open(&good_out).unwrap();
+    assert!(sliced.legacy_wire_header_topics().unwrap().is_empty());
+}
