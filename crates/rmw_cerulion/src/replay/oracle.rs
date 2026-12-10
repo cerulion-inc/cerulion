@@ -114,15 +114,46 @@ pub(crate) struct WatchdogReport {
     pub waiting_thread: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct BuildIdentity {
+    pub executable_digest: String,
+    pub library_digest: String,
+}
+
+impl From<&super::log::ProcessHeader> for BuildIdentity {
+    fn from(h: &super::log::ProcessHeader) -> Self {
+        Self {
+            executable_digest: h.executable_digest.clone(),
+            library_digest: h.library_digest.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct ResumeVerdict {
+    pub mode: super::flashback::ResumeMode,
+    pub open_k: u64,
+    pub pre_k: u64,
+    pub verify_from_k: Option<u64>,
+    pub anchor_k: Option<u64>,
+    pub recorded_build: BuildIdentity,
+    pub replay_build: BuildIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<super::flashback::WarmupGrade>,
+}
+
 /// The verdict written to `<log>.verdict.json`. Contains no time or pid, so
 /// two replays of one log write byte-identical verdicts when they behave the
 /// same.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Verdict {
     /// `identical`, `diverged`, `input_mismatch`, `log_exhausted_early`,
-    /// `replay_stopped_early`, `watchdog` or `refused`; `running` until the
-    /// replay writes one of those.
+    /// `replay_stopped_early`, `watchdog`, `warmup_unconverged`,
+    /// `warmup_unobserved` or `refused`; `running` until the replay writes one
+    /// of those.
     pub verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) resume: Option<ResumeVerdict>,
     pub process: String,
     pub log: String,
     pub log_complete: bool,
@@ -202,6 +233,11 @@ pub(crate) struct Oracle {
     visited: HashSet<(u32, u64)>,
     live: BTreeMap<u32, LiveSegment>,
     inputs_ok: bool,
+    pub(super) resume_open_k: Option<u64>,
+    pub(super) verify_from_k: Option<u64>,
+    warmup_segments: usize,
+    warmup_outputs: usize,
+    warmup_mismatch: Option<u64>,
     /// Torn log: each recorded thread's last event (its open tail segment).
     tails: HashMap<u32, u64>,
     /// Some live thread has waited.
@@ -285,6 +321,11 @@ impl Oracle {
             visited: HashSet::new(),
             live: BTreeMap::new(),
             inputs_ok: true,
+            resume_open_k: None,
+            verify_from_k: None,
+            warmup_segments: 0,
+            warmup_outputs: 0,
+            warmup_mismatch: None,
             tails,
             any_wait: false,
             culprit: None,
@@ -486,6 +527,21 @@ impl Oracle {
                 outs.truncate(recorded.len());
             }
         }
+        if self.resume_open_k.is_some_and(|open| anchor < open) {
+            if self.verify_from_k.is_some_and(|start| anchor >= start)
+                && (first_visit || !outs.is_empty())
+            {
+                self.warmup_segments += usize::from(first_visit);
+                if outs != recorded {
+                    self.warmup_mismatch =
+                        Some(self.warmup_mismatch.map_or(anchor, |k| k.min(anchor)));
+                } else {
+                    self.warmup_outputs +=
+                        outs.iter().filter(|o| o.has_payload && o.ret == 0).count();
+                }
+            }
+            return;
+        }
         if outs.is_empty() && recorded.is_empty() {
             return;
         }
@@ -531,6 +587,32 @@ impl Oracle {
             recorded_outputs: recorded.len(),
             replayed_outputs: outs.len(),
         });
+    }
+
+    pub(super) fn warmup(&self) -> Option<super::flashback::WarmupGrade> {
+        use super::flashback::WarmupGrade::*;
+        let from = self.verify_from_k?;
+        let open = self.resume_open_k?;
+        let missing = self
+            .anchors
+            .keys()
+            .filter(|key| (from..open).contains(&key.1) && !self.visited.contains(key))
+            .map(|key| key.1)
+            .min();
+        Some(
+            if let Some(k) = self.warmup_mismatch.into_iter().chain(missing).min() {
+                Unconverged {
+                    first_mismatch_k: k,
+                }
+            } else if self.warmup_outputs == 0 {
+                Unobserved
+            } else {
+                ConvergedIdentical {
+                    segments: self.warmup_segments,
+                    outputs: self.warmup_outputs,
+                }
+            },
+        )
     }
 
     /// Close every open segment (replay end).

@@ -160,6 +160,9 @@ pub const VERDICT_SUFFIX: &str = ".verdict.json";
 /// [`EXIT_USAGE`]).
 const DELIVERY_FLAG_USAGE_PREFIX: &str = "delivery-log flag";
 
+#[path = "ros2_resume.rs"]
+mod resume;
+
 /// What the leading delivery flags ask for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryRequest {
@@ -167,11 +170,20 @@ pub enum DeliveryRequest {
     Record(PathBuf),
     /// Replay this log.
     Replay(PathBuf),
+    RecordAnchors {
+        dir: PathBuf,
+        every: OsString,
+    },
+    Resume {
+        log: PathBuf,
+        at: OsString,
+        preroll: Option<OsString>,
+    },
 }
 
 /// Split the LEADING delivery flags (`--record-deliveries <DIR>`,
 /// `--replay-deliveries <LOG>`, either also as `--flag=value`) off `args`.
-/// Everything from the first other token on is returned verbatim, and a path
+/// A resume option after the first other token is a usage error. A path
 /// keeps its bytes as given, UTF-8 or not. Pure: no filesystem or environment
 /// access.
 ///
@@ -183,6 +195,7 @@ pub fn split_delivery_flags(
     args: &[OsString],
 ) -> CliResult<(Option<DeliveryRequest>, Vec<OsString>)> {
     let mut req: Option<DeliveryRequest> = None;
+    let mut options = resume::Options::default();
     let mut i = 0;
     while i < args.len() {
         let Some((flag, inline)) = delivery_flag_token(&args[i]) else {
@@ -196,6 +209,11 @@ pub fn split_delivery_flags(
                 args.get(i).cloned().unwrap_or_default()
             }
         };
+        if matches!(flag, resume::ANCHOR | resume::AT | resume::PREROLL) {
+            options.set(verb, flag, value)?;
+            i += 1;
+            continue;
+        }
         if value.is_empty() || value.as_encoded_bytes().starts_with(b"-") {
             return Err(CliError::Validation(format!(
                 "{DELIVERY_FLAG_USAGE_PREFIX} {flag} needs a value: {}",
@@ -228,7 +246,7 @@ pub fn split_delivery_flags(
         });
         i += 1;
     }
-    Ok((req, args[i..].to_vec()))
+    Ok((options.bind(req, &args[i..])?, args[i..].to_vec()))
 }
 
 /// The delivery flag `token` spells, with its inline `=value` when it has one,
@@ -236,15 +254,21 @@ pub fn split_delivery_flags(
 /// not UTF-8 is still split off whole.
 fn delivery_flag_token(token: &OsStr) -> Option<(&'static str, Option<OsString>)> {
     let bytes = token.as_encoded_bytes();
-    [RECORD_DELIVERIES_FLAG, REPLAY_DELIVERIES_FLAG]
-        .into_iter()
-        .find_map(
-            |flag| match bytes.strip_prefix(flag.as_bytes())?.split_first() {
-                None => Some((flag, None)),
-                Some((b'=', value)) => Some((flag, Some(os_string_from_bytes(value)))),
-                Some(_) => None,
-            },
-        )
+    [
+        RECORD_DELIVERIES_FLAG,
+        REPLAY_DELIVERIES_FLAG,
+        resume::ANCHOR,
+        resume::AT,
+        resume::PREROLL,
+    ]
+    .into_iter()
+    .find_map(
+        |flag| match bytes.strip_prefix(flag.as_bytes())?.split_first() {
+            None => Some((flag, None)),
+            Some((b'=', value)) => Some((flag, Some(os_string_from_bytes(value)))),
+            Some(_) => None,
+        },
+    )
 }
 
 /// The bytes after a delivery flag's `=`, as the argument held them.
@@ -277,7 +301,7 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
     };
     let ambient = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
     match req {
-        DeliveryRequest::Record(dir) => {
+        DeliveryRequest::Record(dir) | DeliveryRequest::RecordAnchors { dir, .. } => {
             if let Some(v) = ambient(REPLAY_CHILD_ENV) {
                 return Err(CliError::Validation(format!(
                     "{DELIVERY_FLAG_USAGE_PREFIX} {RECORD_DELIVERIES_FLAG}: \
@@ -291,7 +315,7 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
                 absolute(dir)?.into_os_string(),
             ))
         }
-        DeliveryRequest::Replay(log) => {
+        DeliveryRequest::Replay(log) | DeliveryRequest::Resume { log, .. } => {
             if let Some(v) = ambient(DELIVERY_LOG_CHILD_ENV) {
                 return Err(CliError::Validation(format!(
                     "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG}: \
@@ -299,6 +323,18 @@ pub fn delivery_child_env(req: &DeliveryRequest) -> CliResult<(String, OsString)
                     cannot record and replay at once; unset it",
                     v.to_string_lossy()
                 )));
+            }
+            if matches!(req, DeliveryRequest::Replay(_)) {
+                for key in ["CERULION_RMW_RESUME_AT", "CERULION_RMW_RESUME_PREROLL"] {
+                    if let Some(v) = ambient(key) {
+                        return Err(CliError::Validation(format!(
+                            "{DELIVERY_FLAG_USAGE_PREFIX} {REPLAY_DELIVERIES_FLAG}: \
+                            {key}={} is set in the environment and conflicts with full-run \
+                            replay; unset it or pass --resume-at",
+                            v.to_string_lossy()
+                        )));
+                    }
+                }
             }
             let log = absolute(log)?;
             if !log.is_file() {
@@ -1536,6 +1572,9 @@ pub fn build_ros2_passthrough_plan_for_host(
     let delivery_env = delivery.as_ref().map(delivery_child_env).transpose()?;
     let mut plan = build_plan_with_adopt_gate(verb, &args, lib_dir, ament_prefix, host)?;
     plan.env.extend(delivery_env);
+    if let Some(req) = delivery {
+        resume::stage(req, &mut plan.env);
+    }
     Ok(plan)
 }
 

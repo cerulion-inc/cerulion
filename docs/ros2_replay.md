@@ -1,6 +1,6 @@
 # Exact replay of a ROS 2 process
 
-`rmw_cerulion` can record what one ROS 2 process consumed, in the order it consumed it, and later replay that process alone against the recording. The replayed process runs its own unmodified code. It gets every message, service request and response and `/clock` tick it got live, in the same order, and nothing else. The rmw checks each callback's outputs against the recording and writes a verdict: `identical`, or the first node, topic and window whose outputs differ although its inputs matched.
+`rmw_cerulion` can record what one ROS 2 process consumed, in the order it consumed it, and later replay that process alone against the recording. A full replay runs the original process from the beginning. It gets every message, service request and response and `/clock` tick it got live, in the same order, and nothing else. The rmw checks each callback's outputs against the recording and writes a verdict: `identical`, or the first node, topic and window whose outputs differ although its inputs matched.
 
 This is the debugging loop it is for: a node misbehaved once in a run you cannot reproduce. Record the run, then replay the node by itself, as often as you like, under a debugger or with extra logging. The replay never waits for wall time: on the test probe, 20 s of ROS time replays in about a second, Python start-up included.
 
@@ -13,7 +13,7 @@ cerulion ros2 run --record-deliveries ./logs my_pkg my_node --ros-args -p use_si
 cerulion ros2 launch --record-deliveries ./logs my_robot bringup.launch.py
 ```
 
-Each process writes `./logs/<exe>-<pid>.rdl.mcap` (for a Python node, `<exe>` is the script's name). An existing file is never overwritten: process ids repeat across containers, so a second process with the same name and pid writes `<exe>-<pid>.1.rdl.mcap`, and so on. The flag must come right after `run` or `launch`; everything after it goes to `ros2` verbatim. The same recording is on for any process started with the variable set, whatever launched it:
+Each process writes `./logs/<exe>-<pid>.rdl.mcap` (for a Python node, `<exe>` is the script's name). An existing file is never overwritten: process ids repeat across containers, so a second process with the same name and pid writes `<exe>-<pid>.1.rdl.mcap`, and so on. Delivery flags precede the package and executable. With `run`, add `--anchor-every <SEC>` to set the interval for registered state hooks. The same recording is on for any process started with the variable set, whatever launched it:
 
 ```bash
 CERULION_RMW_DELIVERY_LOG=./logs RMW_IMPLEMENTATION=rmw_cerulion ros2 run my_pkg my_node
@@ -50,11 +50,36 @@ cerulion ros2 run --replay-deliveries ./logs/my_node-4242.rdl.mcap my_pkg my_nod
 
 or set `CERULION_RMW_REPLAY=<log>` in the environment of that one process, however you start it, together with `RMW_IMPLEMENTATION=rmw_cerulion` as in the recording command above: only `rmw_cerulion` reads the variable, so a process started on another rmw ignores it and runs live on that rmw's own network. `cerulion ros2 launch` has no replay flag, because a replay is one process: replay each process a launch recorded with its own `cerulion ros2 run`, passing the arguments the launch gave it. A different command line is refused, and the refusal prints the recorded command line next to this process's. When the replay starts, `<log>.verdict.json` says `running`; the real verdict replaces it once the log is used up, so stop the process after the file no longer says `running` (Ctrl-C). A replay that crashes or is killed leaves `running`, never an earlier replay's verdict; a replay that cannot write the file (a read-only directory, a full disk) or cannot claim a private namespace slot is refused at `rmw_init`. Nothing else needs to run: no talker, no clock, no robot.
 
+## Resuming after a code edit
+
+To compare a rebuilt node from a point in a recording, give ROS time in seconds or a zero-based anchor number:
+
+```bash
+cerulion ros2 run --record-deliveries ./logs --anchor-every 10 my_pkg my_node
+cerulion ros2 run --replay-deliveries ./logs/my_node-4242.rdl.mcap --resume-at 42.5 --preroll 15 my_pkg my_node
+cerulion ros2 run --replay-deliveries ./logs/my_node-4242.rdl.mcap --resume-at anchor:2 my_pkg my_node
+```
+
+Resume requires a format 2 delivery log. Full replay also reads format 1. Keep the executable name, ROS arguments, ROS distro, bindings era and payload codec the same. The executable and rmw library may be rebuilt or moved. The verdict's `resume` object identifies both builds, the resume mode and the original order key where output comparison opens. An `identical` verdict with this object applies only to that suffix.
+
+**Without state hooks**, the node starts normally. Before pre-roll the rmw serves retained subscription history up to the provisioned depth, parameter and lifecycle requests, recent `/tf`, and the clock ticks those deliveries depend on. It retains ready guards in the same waits so executor wait sets can be rebuilt. The full input stream resumes for the pre-roll (15 seconds by default). The trailing half is the verification window. A match needs at least one comparable published or sent payload; a quiet window cannot establish convergence. Increase `--preroll` if the window is too short for the node's state to settle. A ROS target opens at the wait for the first recorded clock tick at or above that time. An unreadable clock, a target outside the recording or a skipped callback that created an entity or published a state change can prevent resume.
+
+**With state hooks**, the recorder can capture an anchor at a blocking wait when all known executor threads are inside `rmw_wait`. The first eligible wait captures, then the interval defaults to 10 seconds. It uses consumed ROS time when available and elapsed time otherwise. Every node present at the anchor must have saved state for that anchor to be usable. Outstanding service requests disqualify it. A ROS target uses the latest usable anchor before its opening wait; otherwise it uses pre-roll. An explicit anchor needs no `/clock` and refuses if unavailable. Anchor numbers include unusable anchors.
+
+Register after creating the ROS node. Use its fully qualified name. Capture all state needed by future callbacks in portable bytes. Include every field, type and structural count in its shape, including nested types. Timer callbacks report each timer's period and time until its next firing, both in nanoseconds, in a stable order. The rmw lets ready timers drain, checks **all** shapes before invoking any restore, passes each node its saved payload and timer phases, then reads the timers back. A ninth consecutive zero-time wait, a changed shape or a timer that does not match refuses the suffix. Restore and capture callbacks must not spin an executor, send messages or change hook registrations.
+
+- C++17: include [cerulion_ros2_state.hpp](../crates/rmw_cerulion/include/cerulion_ros2_state.hpp). Keep a `cerulion_ros2_state::Registration` alive with the node and destroy it before its context or callbacks go away. Pass a version 1 `StateHooks` table. Capture and timer callbacks return their required count for a null destination, then fill the provided buffer and return the count written. Return a negative count on failure. The restore callback returns true on success. With rclcpp, `timer_phase(timer, phase)` reads a timer for the timer callback. On systems with a separate dynamic loader library, link the application with `-ldl`.
+- Python: add the directory containing [cerulion_ros2_state.py](../crates/rmw_cerulion/python/cerulion_ros2_state.py) to your import path. `Registration(node, shape, capture, restore, timers)` takes a callable returning bytes, a callable accepting `(bytes, phases)` and returning success, and an optional callable returning `(period_ns, until_next_ns)` pairs. Use a context manager or call `close()` before destroying the node. For example, `StateShape.of("Counter").field("total", StateShape.of("i64").finish()).finish()` describes one signed 64-bit field.
+
+Both helpers look up the already loaded rmw library. They require no Cerulion link or preload. Registration stays inactive when the process uses Fast DDS or Cyclone DDS without Cerulion.
+
 ## The verdict
 
 | `verdict` | meaning |
 |---|---|
-| `identical` | every compared output equals the recording, every recorded window was served and every recorded delivery was taken |
+| `identical` | every compared output matches and the scheduled deliveries were replayed. With a `resume` object, this comparison covers the suffix starting at `open_k`. |
+| `warmup_unconverged` | at least one verification segment differed; `resume.warmup.first_mismatch_k` names the earliest one, even if the suffix matched |
+| `warmup_unobserved` | no comparable payload was observed in the verification window |
 | `diverged` | the `culprit` names the first segment whose inputs matched and whose behaviour differs: `node`, `topic`, `window` (the recorded `rmw_wait` it follows), `delivery` (deliveries the thread had taken by then), `what` (`outputs differ`, or a recorded delivery the replay never took) and `output_index` |
 | `input_mismatch` | the replayed process asked for an input in an order the recording does not have (`input_mismatch.what` says which); later differences are inherited, never named as the culprit |
 | `log_exhausted_early` | the replay used up a log that did not close cleanly (the recorded process was killed, or the recorder hit a write error) and matched up to there (see "Files") |
@@ -80,7 +105,7 @@ Replay reproduces the recorded run when all of these hold for the process:
 3. **C3** Random numbers are seeded or absent.
 4. **C4** No callback blocks on work another thread owns. If one does, the watchdog names it. The watchdog also fires, after 5 s, when the thread of the last recorded callback leaves its executor without calling `rmw_wait` again (for example after `spin_until_future_complete`) and the process stays up while another executor thread still waits; that verdict is `watchdog` although the outputs matched. A callback that blocks forever in a process with one executor thread is not named: the verdict stays `running`.
 5. **C5** No input reaches the node outside the rmw: no sockets, devices, files it reads during the run, or shared memory of its own.
-6. **C6** The same binaries, parameters and distro are used.
+6. **C6** Full replay uses the same binaries, parameters and distro. The explicit resume mode above allows a different build and scopes its verdict to a suffix.
 
 The rmw checks what it can and refuses the rest by name. Each refusal reads `ros2 process <command> (nodes <names>): <cause>, not replayable (<detail>)` where a cause applies. At `rmw_init`, before the node runs, a replay refuses:
 
@@ -116,4 +141,4 @@ Service servers and clients are replayed like subscriptions: requests and respon
 
 ## Files
 
-The log is an MCAP file written by Cerulion's bag writer, with four channels: `rdl/process` (the process header first, then node and entity declarations, a `not_replayable` mark, the trailer), `rdl/waits`, `rdl/deliveries` (takes with their payload bodies, graph answers) and `rdl/outputs` (output hashes). A cleanly closed log also carries an `rdl/process.json` attachment. Records reach the file a 1 MiB chunk at a time (and at every `rmw_shutdown`), so a process killed with SIGKILL loses at most its last unflushed chunk; a file torn inside a chunk is read up to its last whole record. The cut can fall between any two records, for example between a take and the outputs of its callback. So in the replay of such a log, each thread's last surviving segment is compared only as far as the log goes (its recorded outputs must be the first ones replayed, and the rest are counted as `outputs_past_log_end`), a take past a thread's last recorded take is served as not taken and a graph query past the recorded answers is answered live (both counted as `inputs_past_log_end`). If everything before the cut matched, the verdict is `log_exhausted_early`. The internals (serving units, the token, the oracle) are in `docs/internals/rmw.md`, section "Delivery log and replay gate".
+The log is an MCAP file written by Cerulion's bag writer, with four channels: `rdl/process` (the process header first, then node and entity declarations, subscription metadata, any state anchors, a `not_replayable` mark and the trailer), `rdl/waits`, `rdl/deliveries` (takes with their payload bodies, graph answers) and `rdl/outputs` (output hashes). A cleanly closed log also carries an `rdl/process.json` attachment. Records reach the file a 1 MiB chunk at a time (and at every `rmw_shutdown`), so a process killed with SIGKILL loses at most its last unflushed chunk; a file torn inside a chunk is read up to its last whole record. The cut can fall between any two records, for example between a take and the outputs of its callback. So in the replay of such a log, each thread's last surviving segment is compared only as far as the log goes (its recorded outputs must be the first ones replayed, and the rest are counted as `outputs_past_log_end`), a take past a thread's last recorded take is served as not taken and a graph query past the recorded answers is answered live (both counted as `inputs_past_log_end`). If everything before the cut matched, the verdict is `log_exhausted_early`. The internals (serving units, the token, the oracle) are in `docs/internals/rmw.md`, section "Delivery log and replay gate".

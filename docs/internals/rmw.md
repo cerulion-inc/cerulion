@@ -1300,6 +1300,24 @@ traffic never reach the host's live `iox2_` namespace. If no slot is free or
 records a `refused` verdict at `start` via `replay::refuse_at_start` and returns
 `RMW_RET_ERROR`.
 
+**Resume.** Format 2 adds process-channel tags 6 (entity metadata) and 7
+(anchor). The reader also accepts format 1 for full replay. An anchor holds
+the last consumed ROS clock, the number of outstanding requests, and each
+registered node's `CERSTATE` v1 envelope and timer phases. Subscription
+metadata carries resolved durability and provisioned depth.
+
+`replay/flashback.rs` plans construction, priming, pre-roll and open windows.
+Thread mapping, delivery indices and verdict window numbers use the original
+waits. Priming retains a whole entity's takes in a retained wait and preserves
+that wait's ready guards. Construction queries keep their recorded order.
+Before the suffix opens, later queries use the last recorded answer at or
+before the current event. A query with no such history reports an input
+mismatch. Neither consumes a suffix answer. The oracle grades only the trailing half
+of pre-roll, and compares the suffix separately. The prefix gate must finish
+before a restore. Known waiters rendezvous before the anchor thread invokes
+callbacks outside rmw locks; the suffix gate opens after shape validation,
+restore, timer readback and client sequence seeding.
+
 **Cost when off.** Every hooked entry point (`rmw_wait`, every take entry, every
 publish, `send_request`/`send_response`, the five graph queries, entity create and
 destroy, `rmw_init`, `rmw_shutdown`, `rmw_create_node`) branches on `Mode::Off`
@@ -1490,6 +1508,7 @@ table stays at 112 (`rmw_absent_export_table_test`).
 | `tests/rmw_slice_ceiling_e2e_test.rs` | The per-type slice ceiling GOVERNS the negotiated iceoryx2 buffer on the rmw path: the oracle is the LOAN VERDICT (an over-ceiling `rmw_publish` fails, an under-ceiling one delivers), which the pre-ceiling blanket would have passed | yes; own binary (`#[traced_test]`) | none |
 | `tests/rmw_wait_pingpong_discriminator_test.rs` | The ping-pong discriminator for the event-driven wait: two wait sets on two threads in the bench's exact shape, spin ON and OFF, per-round wake-mode tally + RTT distribution | yes; `--test-threads=1` and `--nocapture`; the same-core Linux arm is `--ignored` | none |
 | `tests/rmw_wait_spin_test.rs` | `rmw_wait` spin behaviour with the shared spin knob set to `u64::MAX`: the clamped budget keeps zero-timeout waits immediate, mid-wait wakes landing, and no core pinned past the cap | yes; `#[serial]` + `--test-threads=1` (process env) | none |
+| `tests/rmw_flashback_xproc_test.rs` | Separate recording and replay processes, observed shared-memory outputs, state and timer refusal, zero-time drain, C++17 and Python registration against the locally loaded cdylib | yes | clang++, python3, nm; no ROS installation |
 | `src/replay/` unit tests (lib binary) | The delivery log codec (every record round-trips; truncation, trailing bytes, other versions and a hostile id count refused), a finished log reading back in `k` order and complete, a log torn inside a chunk reading every whole record before the tear and incomplete, the serving schedule (take-order splits with guards on the last unit, the `/clock` set rule, timeouts, two threads interleaving by take `k`), the token over two real threads, exhaustion waiting for the last holder, the watchdog firing after 5 s with the holder named, per-entity take serving with out-of-order takes named, a torn log's takes past a thread's last record served as past the end, recorded takes never made left unserved, graph answers, the oracle (identical, `/rosout` excluded, culprit vs inherited, a missing output naming the recorded publisher, construction-time outputs counted, never compared, a torn log's last segment compared only as far as the log goes, a never-waiting thread's outputs unordered after the first wait, an untaken recorded delivery named), both multi-threaded marks, each refusal naming its own cause, the env refusal, identity checks, entity naming | no | none |
 | `tests/rmw_replay_rclpy_probe_test.rs` | `#[ignore]`, real rclpy processes: the probe `mixer` recorded on the clockpub/talker graph replays alone 140/140 `/out` byte-identical and in callback order 5/5 with byte-identical `identical` verdicts; with `MIXER_WALLCLOCK=1` the verdict names node `mixer`, topic `/out`, inputs matched, 2/2 | run by name, one fresh process each (`gate.sh`, Humble) | ROS 2 + staged `.so`, `tests/fixtures/replay_probe/` |
 | `tests/rmw_replay_rclcpp_probe_test.rs` | `#[ignore]`, the stock `demo_nodes_cpp` executables: `listener` recorded under `talker` replays alone with the same `I heard` lines in order and an `identical` verdict; the wall-timer `talker` replayed alone is named at node `talker`, topic `/chatter` | as above | ROS 2 + staged `.so` + `demo_nodes_cpp` |

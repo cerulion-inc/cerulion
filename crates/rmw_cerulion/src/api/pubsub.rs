@@ -1113,6 +1113,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             &data_ref.topic,
             &(*((*node).data as *const runtime::NodeData)).name,
         );
+        crate::replay::on_entity_meta((*ptr).data as usize, 0, 0, data_ref.bridge.schema_hash(), 0);
         ptr
     })
 }
@@ -3013,6 +3014,18 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 (*ptr).data as usize,
                 &data_ref.topic,
                 &node_data.name,
+            );
+            let recorded_depth = if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+                history_request
+            } else {
+                provisioned_depth
+            };
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                durability,
+                recorded_depth,
+                data_ref.bridge.schema_hash(),
+                0,
             );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);

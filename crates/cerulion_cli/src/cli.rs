@@ -869,7 +869,10 @@ pub enum Ros2Action {
     /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`.
     /// `--replay-deliveries <LOG>` replays that one process against its log
     /// and writes `<LOG>.verdict.json` (identical, or the first node, topic
-    /// and window whose outputs diverged). The two exclude each other. See
+    /// and window whose outputs diverged). The two exclude each other.
+    /// With recording, `--anchor-every <SEC>` sets the state hook interval.
+    /// With replay, `--resume-at <ROS_SEC|anchor:N>` compares a suffix.
+    /// `--preroll <SEC>` sets the warmup duration (default 15 seconds). See
     /// docs/ros2_replay.md for what replays exactly and what is refused.
     ///
     /// Exit codes (pre-exec failures only; a successful exec inherits ros2's

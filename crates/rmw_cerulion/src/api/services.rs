@@ -16,6 +16,50 @@ use crate::runtime::{self, ClientData, GraphRegistry, ServiceData};
 use crate::type_bridge::BridgedMessage;
 use crate::type_bridge_cpp::CppBridgedMessage;
 
+type RequestKey = (usize, i64, [u8; 16]);
+static PENDING: std::sync::Mutex<std::collections::BTreeSet<RequestKey>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn in_flight_requests() -> u32 {
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+fn pending(key: RequestKey, open: bool) {
+    if matches!(crate::replay::mode(), crate::replay::Mode::Record(_)) {
+        let mut set = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if open {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+}
+
+fn forget_requests(key: usize) {
+    if matches!(crate::replay::mode(), crate::replay::Mode::Record(_)) {
+        PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(entity, _, _)| *entity != key);
+    }
+}
+
+/// # Safety
+/// `key` must be a valid, aligned, non-null pointer to a live `ClientData`
+/// allocation kept alive by the replay registry for the duration of this call.
+pub(crate) unsafe fn start_sequence_at(key: usize, first: i64) -> bool {
+    let data = &*(key as *const ClientData);
+    runtime::lock_unpoisoned(&data.client).is_some_and(|mut c| {
+        c.start_sequence_at(first);
+        true
+    })
+}
+
 const SERVICE_SLICE_LEN: MaxSliceLen = MaxSliceLen::const_new(4 * 1024 * 1024);
 
 struct ServiceTypeInfo {
@@ -166,6 +210,13 @@ pub unsafe extern "C" fn rmw_create_service(
                 &data_ref.service_name,
                 &(*((*node).data as *const runtime::NodeData)).name,
             );
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                0,
+                0,
+                data_ref.request_bridge.schema_hash(),
+                data_ref.response_bridge.schema_hash(),
+            );
         }
         runtime::notify_graph_change();
         ptr
@@ -187,6 +238,7 @@ pub unsafe extern "C" fn rmw_destroy_service(
             return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
         }
         crate::replay::on_entity_destroyed((*service).data as usize);
+        forget_requests((*service).data as usize);
         // Borrow-first, free-last.
         {
             let data = &*((*service).data as *const ServiceData);
@@ -388,6 +440,14 @@ unsafe fn take_request_live(
             *taken = true;
             let hdr = &mut *request_header;
             hdr.request_id.sequence_number = envelope.sequence;
+            pending(
+                (
+                    (*service).data as usize,
+                    envelope.sequence,
+                    envelope.client_guid,
+                ),
+                true,
+            );
             // rmw_request_id_t.writer_guid is int8_t[16] before Iron and uint8_t[16]
             // from Iron on; the element cast follows the bindings' type.
             hdr.request_id.writer_guid = envelope.client_guid.map(|b| b as _);
@@ -457,13 +517,22 @@ unsafe fn send_response_live(
             return RMW_RET_ERROR;
         };
         crate::replay::capture_output_body(&payload);
-        match server.send_response(&envelope, &payload) {
+        let ret = match server.send_response(&envelope, &payload) {
             Ok(()) => RMW_RET_OK,
             Err(e) => {
                 tracing::error!(service = %data.service_name, error = %e, "send_response failed");
                 RMW_RET_ERROR
             }
-        }
+        };
+        pending(
+            (
+                (*service).data as usize,
+                envelope.sequence,
+                envelope.client_guid,
+            ),
+            false,
+        );
+        ret
     })
 }
 
@@ -597,6 +666,13 @@ pub unsafe extern "C" fn rmw_create_client(
                 &data_ref.service_name,
                 &(*((*node).data as *const runtime::NodeData)).name,
             );
+            crate::replay::on_entity_meta(
+                (*ptr).data as usize,
+                0,
+                0,
+                data_ref.request_bridge.schema_hash(),
+                data_ref.response_bridge.schema_hash(),
+            );
         }
         runtime::notify_graph_change();
         ptr
@@ -618,6 +694,7 @@ pub unsafe extern "C" fn rmw_destroy_client(
             return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
         }
         crate::replay::on_entity_destroyed((*client).data as usize);
+        forget_requests((*client).data as usize);
         // Borrow-first, free-last.
         {
             let data = &*((*client).data as *const ClientData);
@@ -684,6 +761,7 @@ unsafe fn send_request_live(
         crate::replay::capture_output_body(&payload);
         match client_guard.send_request(&payload) {
             Ok(seq) => {
+                pending(((*client).data as usize, seq, data.gid), true);
                 *sequence_id = seq;
                 RMW_RET_OK
             }
@@ -817,6 +895,7 @@ unsafe fn take_response_live(
             *taken = true;
             let hdr = &mut *request_header;
             hdr.request_id.sequence_number = seq;
+            pending(((*client).data as usize, seq, data.gid), false);
             hdr.request_id.writer_guid = data.gid.map(|b| b as _);
             hdr.source_timestamp = 0;
             hdr.received_timestamp = match runtime::runtime() {
