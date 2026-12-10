@@ -48,7 +48,8 @@ use cerulion_pairing::verify::{
 use cerulion_pairing::PairingError;
 
 use crate::clock::RemotedClock;
-use crate::estop_lease::{ClearError, EstopLease};
+use crate::error::RemotedError;
+use crate::estop_lease::EstopLease;
 use crate::flashback::{EstopCaptureAsk, TransportAsk};
 use crate::rcp::RcpdEstop;
 use crate::trust::{SharedTrust, CODE_PAIR_SCOPE};
@@ -754,12 +755,28 @@ impl VerbHandler for EngageEstopVerb {
         self.capture.ask(&caller.id);
         // 4. Persist `<data_dir>/estop.latch` atomically before answering so
         //    crash durability holds once the verb returns, without ever
-        //    delaying step 1 or step 2.
-        self.lease.persist_engaged(&caller.id, reason, engage_gen);
+        //    delaying step 1 or step 2. Report any write failure loudly so
+        //    callers never mistake a memory-only stop for a durable latch.
+        if let Err(err) = self
+            .lease
+            .persist_engaged_result(&caller.id, reason, engage_gen)
+        {
+            let detail = if self.rcpd.is_some() {
+                format!(
+                    "e-stop engaged in memory and forwarded to rcpd, but failed to persist estop.latch: {err}"
+                )
+            } else {
+                format!("e-stop engaged in memory, but failed to persist estop.latch: {err}")
+            };
+            return Err(CerudError::Verb(
+                cerulion_msgio::text::VerbError::Internal(detail).to_classed(),
+            ));
+        }
         Ok(serde_json::json!({
             "engaged": true,
             "by": caller.id,
             "safe_frame": safe.description,
+            "latch_persisted": self.lease.latch_file().is_some(),
         }))
     }
 }
@@ -841,10 +858,10 @@ impl VerbHandler for ClearEstopVerb {
             ));
         }
         let outcome = self.lease.clear().map_err(|err| match err {
-            ClearError::Overtaken => CerudError::Verb(
+            RemotedError::EstopClearOvertaken => CerudError::Verb(
                 cerulion_msgio::text::VerbError::Unavailable(err.to_string()).to_classed(),
             ),
-            ClearError::Poisoned | ClearError::Io(_) => CerudError::Verb(
+            _ => CerudError::Verb(
                 cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
             ),
         })?;

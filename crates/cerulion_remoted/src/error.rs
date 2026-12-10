@@ -86,4 +86,19 @@ pub enum RemotedError {
     /// [`crate::BoundPlane::serve`], the teardown after the stage still ran.
     #[error("{0}")]
     Shutdown(crate::shutdown::ShutdownStageError),
+
+    /// A concurrent e-stop engage arrived while `clear-estop` was running; the
+    /// e-stop remains engaged in memory and on disk.
+    #[error("an e-stop engaged while clear-estop was running; e-stop remains engaged")]
+    EstopClearOvertaken,
+
+    /// An internal mutex protecting the e-stop latch is poisoned; the e-stop
+    /// remains engaged.
+    #[error("e-stop latch lock is poisoned; e-stop remains engaged")]
+    EstopLatchPoisoned,
+
+    /// Removing or fsyncing the persisted e-stop latch file failed; the e-stop
+    /// remains engaged.
+    #[error("failed to remove persisted e-stop latch file; e-stop remains engaged: {0}")]
+    EstopLatchIo(std::io::Error),
 }

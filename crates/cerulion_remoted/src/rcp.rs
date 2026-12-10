@@ -6255,4 +6255,55 @@ mod tests {
         );
         within("relay task finishes", relay_task).await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engage_estop_verb_reports_persist_failure_while_stopping_memory_and_rcpd() {
+        use cerud::transport::CallerIdentity;
+        use cerud::verbs::VerbHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut stand_in = ScriptedRcpd::start(vec![]).await;
+        // Put a directory at `estop.latch` so atomic rename fails with EISDIR.
+        let latch_path = dir.path().join("estop.latch");
+        std::fs::create_dir(&latch_path).unwrap();
+        let lease = EstopLease::open(
+            Arc::new(Mutex::new(ControlLease::new(1_000_000_000))),
+            latch_path,
+            crate::clock::RemotedClock::fixed(1_000_000),
+        );
+        let rcpd = Arc::new(RcpdEstop::new_with_epoch(
+            &RcpLink {
+                addr: stand_in.addr,
+                token_file: write_token(dir.path(), "token"),
+                limits: RcpLimits::default(),
+            },
+            bare_trust(),
+            tokio::runtime::Handle::current(),
+            lease.epoch(),
+        ));
+        let verb = crate::pairing_verbs::EngageEstopVerb::with_capture_ask(
+            lease.clone(),
+            Arc::new(NoCapture),
+        )
+        .with_rcpd_estop(rcpd.clone());
+
+        let err = tokio::task::spawn_blocking(move || {
+            let caller = CallerIdentity::verified(hex::encode([8u8; 32]));
+            verb.execute_with_caller(&caller, &json!({ "reason": "disk full" }))
+        })
+        .await
+        .unwrap()
+        .expect_err("engage-estop must not hide a failed latch save");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("estop.latch"),
+            "error must report failed latch save: {msg}"
+        );
+        // In-memory latch stays engaged and downstream rcpd stop still arrives.
+        assert!(lease.holds(), "in-memory latch must remain engaged");
+        for kind in &attempt()[..3] {
+            assert_eq!(stand_in.next().await.0, *kind);
+        }
+        until_delivered(&rcpd).await;
+    }
 }

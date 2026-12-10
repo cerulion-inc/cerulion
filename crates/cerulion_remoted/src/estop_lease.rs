@@ -39,6 +39,7 @@ use cerud::lease::{ControlLease, EstopState, SafeFrame};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::RemotedClock;
+use crate::error::RemotedError;
 use crate::private_file;
 
 /// Schema version written into and accepted from `estop.latch`.
@@ -319,21 +320,6 @@ pub struct ClearOutcome {
     pub previous_by: Option<String>,
     /// Monotonic engage sequence observed when the clear succeeded.
     pub seen_seq: u64,
-}
-
-/// Failure modes for [`EstopLease::clear`]. Every error leaves the e-stop engaged
-/// in memory and preserves a recoverable engaged marker on disk.
-#[derive(Debug, thiserror::Error)]
-pub enum ClearError {
-    /// A concurrent e-stop engage arrived while the clear was in progress.
-    #[error("an e-stop engaged while clear-estop was running; e-stop remains engaged")]
-    Overtaken,
-    /// An internal mutex protecting the latch state is poisoned.
-    #[error("e-stop latch lock is poisoned; e-stop remains engaged")]
-    Poisoned,
-    /// Removing or fsyncing the persisted latch file failed.
-    #[error("failed to remove persisted e-stop latch file; e-stop remains engaged: {0}")]
-    Io(#[from] io::Error),
 }
 
 #[cfg(any(test, feature = "test-seam"))]
@@ -792,7 +778,7 @@ impl EstopLease {
     /// directory sync fails, or if a concurrent engage overtakes the clear,
     /// `estop.latch` is preserved/restored on disk and in-memory state remains
     /// engaged.
-    pub fn clear(&self) -> Result<ClearOutcome, ClearError> {
+    pub fn clear(&self) -> Result<ClearOutcome, RemotedError> {
         self.clear_with_hooks(|_| {}, private_file::sync_parent_dir)
     }
 
@@ -800,14 +786,17 @@ impl EstopLease {
         &self,
         before_unlink: impl FnOnce(&Path),
         sync_dir: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> Result<ClearOutcome, ClearError> {
+    ) -> Result<ClearOutcome, RemotedError> {
         let seen_seq = self.engage_seq.load(Ordering::SeqCst);
-        let _io = self.latch_io.lock().map_err(|_| ClearError::Poisoned)?;
+        let _io = self
+            .latch_io
+            .lock()
+            .map_err(|_| RemotedError::EstopLatchPoisoned)?;
         if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
-            return Err(ClearError::Overtaken);
+            return Err(RemotedError::EstopClearOvertaken);
         }
         if self.lease.is_poisoned() {
-            return Err(ClearError::Poisoned);
+            return Err(RemotedError::EstopLatchPoisoned);
         }
 
         let mut recovery_bytes: Option<Vec<u8>> = None;
@@ -822,13 +811,13 @@ impl EstopLease {
                 reason: DEFAULT_ENGAGE_REASON.to_string(),
                 actor: sanitize_actor(&current_actor),
             };
-            let fallback = serialize_latch_record(&record)?;
+            let fallback = serialize_latch_record(&record).map_err(RemotedError::EstopLatchIo)?;
 
             // First check that `path` is not a directory and move it to
             // `<latch>.clearing`. Both paths fail closed on startup.
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_dir() => {
-                    return Err(ClearError::Io(io::Error::other(
+                    return Err(RemotedError::EstopLatchIo(io::Error::other(
                         "e-stop latch path is a directory",
                     )));
                 }
@@ -839,7 +828,7 @@ impl EstopLease {
                     // oversized corrupt entries.
                     let preserved =
                         read_bounded_regular_file(path, MAX_ESTOP_LATCH_BYTES).unwrap_or(fallback);
-                    std::fs::rename(path, &clearing)?;
+                    std::fs::rename(path, &clearing).map_err(RemotedError::EstopLatchIo)?;
                     recovery_bytes = Some(preserved);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -849,7 +838,7 @@ impl EstopLease {
                         recovery_bytes = Some(preserved);
                     }
                 }
-                Err(err) => return Err(ClearError::Io(err)),
+                Err(err) => return Err(RemotedError::EstopLatchIo(err)),
             }
 
             // Test seam / pre-unlink overtake check: if an engage arrived
@@ -860,7 +849,7 @@ impl EstopLease {
                 if std::fs::symlink_metadata(&clearing).is_ok() {
                     let _ = std::fs::rename(&clearing, path);
                 }
-                return Err(ClearError::Overtaken);
+                return Err(RemotedError::EstopClearOvertaken);
             }
 
             // Then remove the clearing marker and sync the parent directory.
@@ -870,7 +859,7 @@ impl EstopLease {
                 Err(err) => {
                     // Marker still on disk (fail-closed); best-effort restore active name.
                     let _ = std::fs::rename(&clearing, path);
-                    return Err(ClearError::Io(err));
+                    return Err(RemotedError::EstopLatchIo(err));
                 }
             }
             if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -889,7 +878,7 @@ impl EstopLease {
                                 );
                             }
                         }
-                        return Err(ClearError::Io(err));
+                        return Err(RemotedError::EstopLatchIo(err));
                     }
                 }
             }
@@ -901,13 +890,13 @@ impl EstopLease {
                 if let (Some(path), Some(bytes)) = (&self.latch_file, &recovery_bytes) {
                     let _ = private_file::write_private_atomic(path, bytes);
                 }
-                return Err(ClearError::Poisoned);
+                return Err(RemotedError::EstopLatchPoisoned);
             }
         };
         if self.engage_pending() || self.engage_seq.load(Ordering::SeqCst) != seen_seq {
             drop(lease);
             // An engage arrived during unlink/sync: restore `estop.latch` while
-            // still holding `latch_io` before reporting `Overtaken`.
+            // still holding `latch_io` before reporting `EstopClearOvertaken`.
             if let (Some(path), Some(bytes)) = (&self.latch_file, &recovery_bytes) {
                 if let Err(restore_err) = private_file::write_private_atomic(path, bytes) {
                     tracing::error!(
@@ -917,7 +906,7 @@ impl EstopLease {
                     );
                 }
             }
-            return Err(ClearError::Overtaken);
+            return Err(RemotedError::EstopClearOvertaken);
         }
         let (was_engaged, previous_by) = match lease.estop() {
             EstopState::Clear => (false, None),
@@ -1229,7 +1218,7 @@ mod tests {
             let loaded = persisted_lease(path.clone(), 0);
             assert!(loaded.holds(), "directory at latch path must fail closed");
             assert!(
-                matches!(loaded.clear(), Err(ClearError::Io(_))),
+                matches!(loaded.clear(), Err(RemotedError::EstopLatchIo(_))),
                 "clear must fail when latch path cannot be unlinked"
             );
             assert!(
@@ -1293,7 +1282,7 @@ mod tests {
                 |_| Err(io::Error::other("injected parent dir sync failure")),
             )
             .unwrap_err();
-        assert!(matches!(err, ClearError::Io(_)));
+        assert!(matches!(err, RemotedError::EstopLatchIo(_)));
         assert!(l.holds(), "in-memory latch stays engaged");
         assert!(
             path.exists(),
@@ -1330,7 +1319,7 @@ mod tests {
                 private_file::sync_parent_dir,
             )
             .unwrap_err();
-        assert!(matches!(err, ClearError::Overtaken));
+        assert!(matches!(err, RemotedError::EstopClearOvertaken));
         assert!(l.holds());
         assert!(
             path.exists(),
@@ -1373,7 +1362,7 @@ mod tests {
         let l = persisted_lease(path.clone(), 1_000_000);
         l.engage("first");
         let _pending = CountedIn::new(&l.engaging);
-        assert!(matches!(l.clear(), Err(ClearError::Overtaken)));
+        assert!(matches!(l.clear(), Err(RemotedError::EstopClearOvertaken)));
         assert!(l.holds());
         assert!(
             path.exists(),
@@ -1396,7 +1385,7 @@ mod tests {
                 |_| Err(io::Error::other("simulated dir sync error")),
             )
             .unwrap_err();
-        assert!(matches!(err, ClearError::Io(_)));
+        assert!(matches!(err, RemotedError::EstopLatchIo(_)));
         let restored_len = std::fs::metadata(&oversized).unwrap().len();
         assert!(
             restored_len <= MAX_ESTOP_LATCH_BYTES as u64,
