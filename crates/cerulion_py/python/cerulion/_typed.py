@@ -728,25 +728,29 @@ def _assign_value(message, name, value):
     field = message._field(name)
     if isinstance(field, FieldLayout) and isinstance(field.field_type, dict) and "Nested" in field.field_type:
         nested = message[name]
-        if isinstance(value, Message):
-            value = value.copy()
-        if not isinstance(value, dict):
-            raise _native.EncodeError(f"nested field {name} expects a dict")
-        layout = nested._layout
-        expected = {f.name for f in layout.fixed_fields}
-        missing = expected - set(value)
-        extra = set(value) - expected
-        if missing:
-            raise _native.EncodeError(
-                f"nested field {name}: missing field(s): {', '.join(sorted(missing))}"
-            )
-        if extra:
-            raise _native.EncodeError(
-                f"nested field {name}: extra field(s): {', '.join(sorted(map(str, extra)))}"
-            )
-        for field in layout.fixed_fields:
-            _assign_value(nested, field.name, value[field.name])
-        return
+        try:
+            if isinstance(value, Message):
+                value = value.copy()
+            if not isinstance(value, dict):
+                raise _native.EncodeError(f"nested field {name} expects a dict")
+            layout = nested._layout
+            expected = {f.name for f in layout.fixed_fields}
+            missing = expected - set(value)
+            extra = set(value) - expected
+            if missing:
+                raise _native.EncodeError(
+                    f"nested field {name}: missing field(s): {', '.join(sorted(missing))}"
+                )
+            if extra:
+                raise _native.EncodeError(
+                    f"nested field {name}: extra field(s): {', '.join(sorted(map(str, extra)))}"
+                )
+            for child in layout.fixed_fields:
+                _assign_value(nested, child.name, value[child.name])
+            return
+        finally:
+            nested._detach()
+            del nested
     message[name] = value
 
 

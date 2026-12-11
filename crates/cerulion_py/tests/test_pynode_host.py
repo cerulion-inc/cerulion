@@ -1178,3 +1178,19 @@ def test_node_publish_dict_loan_prefill_and_bad_varlen_in_real_cdylib():
     bad = _run_core(case="loan_bad_varlen")
     assert bad.returncode == 0, bad.stderr
     assert "tick=0 code=0" in bad.stdout
+
+
+def test_node_publish_nested_fixed_retry_in_except_in_real_cdylib():
+    result = subprocess.run(
+        [FIXTURE, "host-pynode", _parity_path("fifo"), "1"],
+        capture_output=True,
+        text=True,
+        env=_parity_env("publish_nested_retry_in_except"),
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    ticks = [line for line in result.stdout.splitlines() if line.startswith("tick=")]
+    assert ticks and " code=0 out=" in ticks[0], result.stdout
+    decoded = _decode("Sample", ticks[0].split(" out=", 1)[1])
+    assert decoded["value"] == 9
+    assert decoded["inner"] == (3,)

@@ -501,9 +501,6 @@ class Param(Generic[P]):
 
     def __set_name__(self, owner, name):
         self.name = name
-        params: "list[Param[Any]]" = list(getattr(owner, "__cerulion_declared_params__", ()))
-        params.append(self)
-        owner.__cerulion_declared_params__ = params
 
     if TYPE_CHECKING:
 
@@ -669,6 +666,15 @@ def _reserved_name(name):
     )
 
 
+def _declared_params(cls):
+    params = []
+    for klass in reversed(cls.__mro__):
+        for attr, value in vars(klass).items():
+            if isinstance(value, Param) and inspect.getattr_static(cls, attr) is value:
+                params.append(value)
+    return params
+
+
 def _event_handlers(cls, inputs, outputs):
     ports = {
         "input": {port.name: port for port in inputs},
@@ -756,7 +762,7 @@ def node(
             if reserved in cls.__dict__:
                 raise TypeError(f"reserved method name: {reserved}")
         ports = list(getattr(cls, "__cerulion_declared_ports__", ()))
-        params = list(getattr(cls, "__cerulion_declared_params__", ()))
+        params = _declared_params(cls)
         seen = set()
         for port in ports:
             if port.name in seen:

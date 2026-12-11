@@ -1394,3 +1394,68 @@ def test_runtime_honors_metaclass_call_init_return_check_and_closes_inputs_after
 
     with pytest.raises(TypeError, match="__init__"):
         cerulion._Runtime(BadInit, _Clocks(), _schema_set())
+
+
+def test_publish_nested_fixed_encoding_error_allows_retry_in_except():
+    schemas = _wire_schemas()
+    retry_exports = []
+
+    @cerulion.node(period_ms=10)
+    class NestedRetry:
+        out = cerulion.output("Outer")
+
+        def tick(self):
+            try:
+                self.publish("out", {"value": 9, "inner": {}})
+            except cerulion.EncodeError:
+                retry_exports.append(tick.loans[0][3].exports)
+                self.publish("out", {"value": 9, "inner": {"x": 3}})
+            else:
+                raise AssertionError("expected EncodeError on missing nested field")
+
+    runtime = cerulion._Runtime(NestedRetry, _Clocks(), schemas)
+    tick = _FakeHostTick(schemas, {"out": "Outer"})
+    runtime.begin_tick(tick, [])
+    runtime.run_tick()
+    touched = runtime.end_tick()
+    assert retry_exports == [0]
+    assert tick.loans[0][3].discarded is True
+    assert len(touched) == 1
+    out_loan = touched[0][1]
+    frame = next(f for _, _, f, loan in tick.loans if loan is out_loan)
+    msg = _commit_fake(schemas, "Outer", frame, out_loan)
+    assert (msg.value, msg.inner.x) == (9, 3)
+
+
+def test_params_collect_multiple_bases_and_skip_shadowed_descriptors():
+    class Gains:
+        gain = cerulion.param(default=1.5)
+
+    class Limits:
+        limit = cerulion.param("u32", default=10, min=1, max=100)
+
+    @cerulion.node(period_ms=10)
+    class Controller(Gains, Limits):
+        def tick(self):
+            pass
+
+    info = json.loads(Controller.__cerulion_info__(_schema_set()))
+    assert [p["name"] for p in info["params"]] == ["limit", "gain"]
+    runtime = cerulion._Runtime(
+        Controller, _Clocks(), _schema_set(), params={"gain": 2.5, "limit": 20}
+    )
+    assert (runtime.instance.gain, runtime.instance.limit) == (2.5, 20)
+
+    @cerulion.node(period_ms=10)
+    class Shadowed(Gains, Limits):
+        gain = 2
+
+        def tick(self):
+            pass
+
+    shadow_info = json.loads(Shadowed.__cerulion_info__(_schema_set()))
+    assert [p["name"] for p in shadow_info["params"]] == ["limit"]
+    shadow_rt = cerulion._Runtime(
+        Shadowed, _Clocks(), _schema_set(), params={"limit": 30}
+    )
+    assert (shadow_rt.instance.gain, shadow_rt.instance.limit) == (2, 30)
