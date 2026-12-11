@@ -94,7 +94,7 @@ else:
                     try:
                         self.loan("out", value=length)
                     except TypeError as error:
-                        if "must be a non-negative int" not in str(error):
+                        if "unknown variable field" not in str(error):
                             raise
                     else:
                         raise RuntimeError(f"loan accepted length {length!r}")

@@ -1,40 +1,163 @@
 //! Local backend selection beneath the shared Python tick and buffer protocol.
 use crate::FrameBacking;
 use cerulion_core::clock::Clock;
-use cerulion_core::graph::node::{AnyPublisher, AnySubscriber, NodeContext as NativeContext};
+use cerulion_core::graph::node::{
+    AnyPublisher, AnySubscriber, NodeContext as NativeContext, ShutdownSignal,
+};
 use cerulion_core::graph::node_plugin_abi as plugin;
 use cerulion_core::node_abi::LoanRequestV1;
+use cerulion_core::scheduler::{
+    BackpressureEvent, ExpectWithinEvent, LivelinessEvent, PromiseWithinEvent,
+};
 use cerulion_core::transport::publisher::RawShmLoan;
 use indexmap::IndexMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) enum Context {
     Native(Box<NativeContext>),
     Plugin(plugin::NodeContext, plugin::HostClient),
 }
+
+pub(crate) enum ContextServices {
+    Native {
+        clock: Arc<dyn Clock>,
+        shutdown: ShutdownSignal,
+        env: Arc<HashMap<String, String>>,
+    },
+    Plugin {
+        clock: Arc<dyn Clock>,
+        shutdown: ShutdownSignal,
+        client: plugin::HostClient,
+    },
+}
+
+impl ContextServices {
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        match self {
+            Self::Native { clock, .. } | Self::Plugin { clock, .. } => clock,
+        }
+    }
+
+    /// The host's monotonic clock, whatever clock is active. The stable
+    /// boundary asks the host for it, so both sides read one clock.
+    pub(crate) fn real_ns(&self) -> u64 {
+        match self {
+            Self::Native { .. } => cerulion_core::clock::real_ns(),
+            Self::Plugin { client, .. } => client.clock_real(),
+        }
+    }
+
+    pub(crate) fn env_opt(&self, key: &str) -> Option<String> {
+        match self {
+            Self::Native { env, .. } => env.get(key).cloned(),
+            Self::Plugin { client, .. } => client.environment(key),
+        }
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        match self {
+            Self::Native { shutdown, .. } => shutdown.request(),
+            Self::Plugin {
+                shutdown, client, ..
+            } => {
+                shutdown.request();
+                client.request_shutdown();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventKind {
+    Backpressure,
+    ExpectWithin,
+    PromiseWithin,
+    Liveliness,
+}
+
+impl EventKind {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "backpressure" => Self::Backpressure,
+            "expect_within" => Self::ExpectWithin,
+            "promise_within" => Self::PromiseWithin,
+            "liveliness" => Self::Liveliness,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Backpressure => "backpressure",
+            Self::ExpectWithin => "expect_within",
+            Self::PromiseWithin => "promise_within",
+            Self::Liveliness => "liveliness",
+        }
+    }
+}
+
+pub(crate) enum Event {
+    Backpressure(BackpressureEvent),
+    ExpectWithin(ExpectWithinEvent),
+    PromiseWithin(PromiseWithinEvent),
+    Liveliness(LivelinessEvent),
+}
+
 impl Context {
+    pub(crate) fn services(&self) -> ContextServices {
+        match self {
+            Self::Native(c) => ContextServices::Native {
+                clock: Arc::clone(c.clock()),
+                shutdown: c.shutdown_signal().clone(),
+                env: c.env_snapshot(),
+            },
+            Self::Plugin(c, client) => ContextServices::Plugin {
+                clock: Arc::clone(c.clock()),
+                shutdown: c.shutdown_signal().clone(),
+                client: plugin::HostClient::share(client),
+            },
+        }
+    }
+
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         match self {
             Self::Native(c) => c.clock(),
             Self::Plugin(c, _) => c.clock(),
         }
     }
+    pub(crate) fn take_event(&mut self, kind: EventKind, name: &str) -> Option<Event> {
+        match (self, kind) {
+            (Self::Native(c), EventKind::Backpressure) => {
+                c.take_backpressure_event(name).map(Event::Backpressure)
+            }
+            (Self::Native(c), EventKind::ExpectWithin) => {
+                c.take_expect_within_event(name).map(Event::ExpectWithin)
+            }
+            (Self::Native(c), EventKind::PromiseWithin) => {
+                c.take_promise_within_event(name).map(Event::PromiseWithin)
+            }
+            (Self::Native(c), EventKind::Liveliness) => {
+                c.take_liveliness_event(name).map(Event::Liveliness)
+            }
+            (Self::Plugin(c, _), EventKind::Backpressure) => {
+                c.take_backpressure_event(name).map(Event::Backpressure)
+            }
+            (Self::Plugin(c, _), EventKind::ExpectWithin) => {
+                c.take_expect_within_event(name).map(Event::ExpectWithin)
+            }
+            (Self::Plugin(c, _), EventKind::PromiseWithin) => {
+                c.take_promise_within_event(name).map(Event::PromiseWithin)
+            }
+            (Self::Plugin(c, _), EventKind::Liveliness) => {
+                c.take_liveliness_event(name).map(Event::Liveliness)
+            }
+        }
+    }
     pub(crate) fn env_str(&self, key: &str, default: &str) -> String {
         match self {
             Self::Native(c) => c.env_str(key, default),
             Self::Plugin(c, _) => c.env_str(key, default),
-        }
-    }
-    pub(crate) fn env_opt(&self, key: &str) -> Option<String> {
-        match self {
-            Self::Native(c) => c.env_opt(key),
-            Self::Plugin(c, _) => c.env_opt(key),
-        }
-    }
-    pub(crate) fn request_shutdown(&self) {
-        match self {
-            Self::Native(c) => c.request_shutdown(),
-            Self::Plugin(c, _) => c.request_shutdown(),
         }
     }
     pub(crate) fn split(&mut self) -> (Publishers<'_>, Subscribers<'_>) {

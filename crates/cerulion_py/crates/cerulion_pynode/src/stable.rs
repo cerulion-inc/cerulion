@@ -1,7 +1,7 @@
 //! Python nodes behind the same checked stable boundary as generated Rust nodes.
-use crate::{backend::Context, Host};
+use crate::{backend::Context, Host, HostError};
 use cerulion_core::codegen::layout::WireLayout;
-use cerulion_core::error::{TransportError, TransportResult};
+use cerulion_core::error::{NodeErrorKind, TransportError, TransportResult};
 use cerulion_core::graph::node::DylibNodeEntry;
 use cerulion_core::graph::node_plugin_abi::{HostClient, NodeContext, PluginNode};
 use cerulion_core::node_abi::{ExternalSourceV1, LoanRequestV1};
@@ -22,23 +22,39 @@ pub struct PythonNode<D: Definition> {
     client: HostClient,
     _definition: PhantomData<D>,
 }
+const NODE_ID: &str = "Python node";
 fn node_error(reason: String) -> TransportError {
     TransportError::NodeError {
-        node_id: "Python node".into(),
+        node_id: NODE_ID.into(),
         reason,
+    }
+}
+fn host_error(error: HostError) -> TransportError {
+    error.into_transport(NODE_ID)
+}
+
+fn merge_callback_result(
+    callback: Result<(), HostError>,
+    host_failure: Option<TransportError>,
+) -> TransportResult<()> {
+    match (callback, host_failure) {
+        (Err(error), Some(host_err)) if error.kind == Some(NodeErrorKind::Fatal) => {
+            Err(TransportError::NodeFailed {
+                node_id: NODE_ID.into(),
+                kind: NodeErrorKind::Fatal,
+                reason: format!("{}; host service also failed: {host_err}", error.reason),
+            })
+        }
+        (Err(error), Some(host_err)) => Err(TransportError::NodeError {
+            node_id: NODE_ID.into(),
+            reason: format!("{host_err}; callback also failed: {}", error.reason),
+        }),
+        (Ok(()), Some(host_err)) => Err(host_err),
+        (callback, None) => callback.map_err(host_error),
     }
 }
 impl<D: Definition> PluginNode for PythonNode<D> {
     fn create(client: HostClient, params: &[u8]) -> TransportResult<Self> {
-        if !params.is_empty() {
-            let values: serde_json::Value =
-                serde_json::from_slice(params).map_err(|e| node_error(e.to_string()))?;
-            if !values.is_object() {
-                return Err(node_error(
-                    "Python node params must be a JSON object".into(),
-                ));
-            }
-        }
         let text = std::str::from_utf8(D::info().strip_suffix(&[0]).unwrap_or(D::info()))
             .map_err(|e| node_error(e.to_string()))?;
         let info =
@@ -67,9 +83,10 @@ impl<D: Definition> PluginNode for PythonNode<D> {
             D::module(),
             D::paths(),
             D::info(),
+            params,
             *count == 0,
         )
-        .map_err(node_error)?;
+        .map_err(host_error)?;
         *count = next_count;
         Ok(Self {
             host,
@@ -81,12 +98,12 @@ impl<D: Definition> PluginNode for PythonNode<D> {
         self.client.flush_deferred()
     }
     fn tick(&mut self) -> TransportResult<()> {
-        let result = self.host.tick().map_err(node_error);
-        self.client.take_failure().map_or(result, Err)
+        let result = self.host.tick();
+        merge_callback_result(result, self.client.take_failure())
     }
     fn shutdown(&mut self) -> TransportResult<()> {
-        let result = self.host.shutdown().map_err(node_error);
-        self.client.take_failure().map_or(result, Err)
+        let result = self.host.shutdown();
+        merge_callback_result(result, self.client.take_failure())
     }
     fn state_shape() -> u64 {
         0
@@ -292,5 +309,19 @@ mod diagnostic_tests {
             cerulion_core::graph::node_plugin_abi::diagnostic_reason(&error),
             expected
         );
+    }
+
+    #[test]
+    fn host_failure_does_not_mask_fatal_python_error() {
+        let fatal = super::HostError {
+            kind: Some(super::NodeErrorKind::Fatal),
+            reason: "fatal callback".into(),
+        };
+        let host_err = super::node_error("host loan busy".into());
+        let merged = super::merge_callback_result(Err(fatal), Some(host_err)).unwrap_err();
+        assert_eq!(merged.node_error_kind(), Some(super::NodeErrorKind::Fatal));
+        let reason = cerulion_core::graph::node_plugin_abi::diagnostic_reason(&merged);
+        assert!(reason.contains("fatal callback"), "{reason}");
+        assert!(reason.contains("host loan busy"), "{reason}");
     }
 }
