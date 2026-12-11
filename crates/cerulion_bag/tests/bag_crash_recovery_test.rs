@@ -825,6 +825,32 @@ fn torn_uncompressed_chunk_rejects_invalid_inner_opcodes_without_panicking() {
         matches!(completeness, C::TornTail(BagError::Malformed { .. })),
         "incomplete nested chunk must report TornTail(Malformed); got {completeness:?}"
     );
+
+    for short_nested_chunk in [
+        &[cerulion_bag::record::op::CHUNK][..],
+        &[cerulion_bag::record::op::CHUNK, 0x20, 0x00, 0x00][..],
+    ] {
+        let r = BagReader::from_bytes(build_torn_bag_with_inner(short_nested_chunk));
+        let (msgs, completeness) = r.recover_messages().unwrap();
+        assert!(msgs.is_empty());
+        assert!(
+            matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+            "nested chunk torn inside header ({} bytes) must report TornTail(Malformed); got {completeness:?}",
+            short_nested_chunk.len()
+        );
+    }
+
+    let short_valid_message = [cerulion_bag::record::op::MESSAGE, 0x20, 0x00, 0x00];
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&short_valid_message));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(
+            &completeness,
+            C::TornTail(BagError::Mcap(msg)) if *msg == mcap::McapError::UnexpectedEof.to_string()
+        ),
+        "valid message opcode torn inside header must report TornTail(UnexpectedEof); got {completeness:?}"
+    );
 }
 
 #[test]

@@ -1530,24 +1530,15 @@ impl BagReader {
             channels: &mut HashMap<u16, Channel>,
         ) -> BagResult<()> {
             let mut pos = 0usize;
-            while pos + 9 <= body.len() {
+            while pos < body.len() {
                 let opcode = body[pos];
-                if opcode == crate::record::op::CHUNK {
-                    return Err(BagError::Malformed {
-                        reason: "nested chunk inside a chunk body is invalid".to_string(),
-                    });
-                }
-                if opcode < 0x80
-                    && !matches!(
-                        opcode,
-                        crate::record::op::SCHEMA
-                            | crate::record::op::CHANNEL
-                            | crate::record::op::MESSAGE
-                    )
-                {
+                validate_chunk_inner_opcode(opcode)?;
+                if pos + 9 > body.len() {
                     return Err(BagError::Malformed {
                         reason: format!(
-                            "record opcode 0x{opcode:02x} is not valid inside a chunk body"
+                            "{} trailing byte(s) after the last complete record inside a chunk \
+                             body",
+                            body.len() - pos
                         ),
                     });
                 }
@@ -1576,14 +1567,6 @@ impl BagReader {
                 }
                 let rec = mcap::parse_record(opcode, &body[rec_start..rec_end])?;
                 validate_record(rec, schemas, channels)?;
-            }
-            if pos != body.len() {
-                return Err(BagError::Malformed {
-                    reason: format!(
-                        "{} trailing byte(s) after the last complete record inside a chunk body",
-                        body.len() - pos
-                    ),
-                });
             }
             Ok(())
         }
@@ -2435,6 +2418,25 @@ enum ActiveChunk<'a> {
     },
 }
 
+fn validate_chunk_inner_opcode(opcode: u8) -> BagResult<()> {
+    if opcode == crate::record::op::CHUNK {
+        return Err(BagError::Malformed {
+            reason: "nested chunk inside a chunk body is invalid".to_string(),
+        });
+    }
+    if opcode < 0x80
+        && !matches!(
+            opcode,
+            crate::record::op::SCHEMA | crate::record::op::CHANNEL | crate::record::op::MESSAGE
+        )
+    {
+        return Err(BagError::Malformed {
+            reason: format!("record opcode 0x{opcode:02x} is not valid inside a chunk body"),
+        });
+    }
+    Ok(())
+}
+
 /// Streaming MCAP message iterator over a [`BagReader`] that routes Zstd chunk
 /// decompression through [`decompress_zstd_chunk`] and enforces both the
 /// per-chunk and per-bag decompressed byte ceilings.
@@ -2617,40 +2619,24 @@ impl<'a> BoundedMessageIter<'a> {
                             return Err(mcap::McapError::UnexpectedEof.into());
                         }
                         (buf.len(), None)
-                    } else if *pos + 9 > buf.len() {
-                        self.done = true;
-                        if declared_len
-                            .is_some_and(|declared| (*pos as u64).saturating_add(9) <= declared)
-                        {
-                            return Err(mcap::McapError::UnexpectedEof.into());
-                        }
-                        return Err(BagError::Malformed {
-                            reason: format!(
-                                "{} trailing byte(s) after the last complete record inside a chunk \
-                                 body",
-                                buf.len() - *pos
-                            ),
-                        });
                     } else {
                         let opcode = buf[*pos];
-                        if opcode == crate::record::op::CHUNK {
+                        if let Err(e) = validate_chunk_inner_opcode(opcode) {
                             self.done = true;
-                            return Err(BagError::Malformed {
-                                reason: "nested chunk inside a chunk body is invalid".to_string(),
-                            });
+                            return Err(e);
                         }
-                        if opcode < 0x80
-                            && !matches!(
-                                opcode,
-                                crate::record::op::SCHEMA
-                                    | crate::record::op::CHANNEL
-                                    | crate::record::op::MESSAGE
-                            )
-                        {
+                        if *pos + 9 > buf.len() {
                             self.done = true;
+                            if declared_len
+                                .is_some_and(|declared| (*pos as u64).saturating_add(9) <= declared)
+                            {
+                                return Err(mcap::McapError::UnexpectedEof.into());
+                            }
                             return Err(BagError::Malformed {
                                 reason: format!(
-                                    "record opcode 0x{opcode:02x} is not valid inside a chunk body"
+                                    "{} trailing byte(s) after the last complete record inside a \
+                                     chunk body",
+                                    buf.len() - *pos
                                 ),
                             });
                         }
