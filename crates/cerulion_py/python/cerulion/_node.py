@@ -1364,11 +1364,26 @@ class _Runtime:
             slots = klass.__dict__.get("__slots__", ())
             if isinstance(slots, str):
                 slots = (slots,)
-            for name in slots:
-                if name in fields or name.startswith("_cer_") or name in ("__dict__", "__weakref__"):
+            prefix = f"_{klass.__name__.lstrip('_')}"
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
                     continue
-                if hasattr(self.instance, name):
-                    snapshot[name] = _token(getattr(self.instance, name))
+                attr = (
+                    f"{prefix}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__") and prefix != "_"
+                    else slot
+                )
+                if attr in fields or attr.startswith("_cer_"):
+                    continue
+                descriptor = klass.__dict__.get(attr)
+                if descriptor is None:
+                    continue
+                try:
+                    value = descriptor.__get__(self.instance, self.cls)
+                except AttributeError:
+                    continue
+                key = attr if attr not in snapshot else f"{klass.__qualname__}.{attr}"
+                snapshot[key] = _token(value)
         return snapshot
 
     def _input_view(self, port, frame):
@@ -1483,15 +1498,9 @@ class _Runtime:
         if self.node_dir is not None:
             _IMPORTS.activate(self.node_dir)
         instance = self.instance
-        values = []
-        for field in self.cls.__cerulion_state_fields__:
-            if field.reconstruct:
-                continue
-            current = getattr(instance, field.name)
-            captured = field._capture(current)
-            if type(current) is set and type(captured) is not set:
-                instance.__dict__[field.name] = captured
-            values.append(captured)
+        captured_fields = [f for f in self.cls.__cerulion_state_fields__ if not f.reconstruct]
+        current_values = [getattr(instance, field.name) for field in captured_fields]
+        values = [field._capture(current) for field, current in zip(captured_fields, current_values)]
         custom = None
         if self.cls.__cerulion_custom_state__:
             custom = instance.capture_state()
@@ -1503,6 +1512,10 @@ class _Runtime:
                 raise TypeError(
                     f"capture_state() must return bytes, got {type(custom).__name__}"
                 )
+        for field, current in zip(captured_fields, current_values):
+            normalized = field._normalize_live(current)
+            if normalized is not current:
+                instance.__dict__[field.name] = normalized
         return values, custom, self._param_change() or self._undeclared_change()
 
     def _undeclared_change(self):
