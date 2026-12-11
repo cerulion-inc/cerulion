@@ -47,7 +47,7 @@ def finding(path, call):
         return "DENY", "use self.now_ns() or self.real_ns(), or set allow_non_deterministic=True"
     if path in WORKER:
         return "DENY", "move background work outside the node, or set allow_non_deterministic=True"
-    if (path in ENTROPY or path.startswith("secrets.")
+    if (path in ENTROPY or (path.startswith("secrets.") and path != "secrets.compare_digest")
             or (path == "numpy.random.default_rng" and not call.args and not call.keywords)
             or (path == "random.Random"
                 and (not call.args and not call.keywords
@@ -215,14 +215,18 @@ class Lint(ast.NodeVisitor):
                 return
             base = self.package[:len(self.package) - node.level + 1]
             module = ".".join((*base, module) if module else base)
-        local = (node.level or module.split(".")[0] not in sys.builtin_module_names) and self.scanner.local(module)
+        can_be_local = bool(node.level) or (
+            bool(module) and module.split(".")[0] not in sys.builtin_module_names
+        )
+        local = can_be_local and self.scanner.local(module)
         for alias in node.names:
             if alias.name == "*":
                 continue
             name = alias.asname or alias.name
             path = f"{module}.{alias.name}" if module else alias.name
-            if local or node.level:
-                self.scanner.local(path)
+            if local or node.level or (can_be_local and self.scanner.local(path)):
+                if local or node.level:
+                    self.scanner.local(path)
                 self.scope.values[name] = UNKNOWN
             else:
                 self.scope.values[name] = frozenset({path})

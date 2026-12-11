@@ -1025,7 +1025,7 @@ pub fn toggle_macro_external_flag(source: &str, enable: bool) -> Result<String, 
             // `parse_node_metadata` reports policy = External
             // post-toggle. Args that aren't policy keys (none today,
             // but defensively kept) pass through unchanged.
-            const POLICY_KEYS: &[&str] = &["period_ms", "sync_window_ms"];
+            const POLICY_KEYS: &[&str] = &["period_ms", "sync_window_ms", "unbounded_sync"];
             let mut p: Vec<String> = parts
                 .into_iter()
                 .filter(|arg| {
@@ -1146,7 +1146,10 @@ pub fn clear_macro_policy_args(source: &str) -> Result<String, String> {
             // ident here. Split on `=` first to handle compact form,
             // then strip surrounding whitespace.
             let head = p.split('=').next().unwrap_or("").trim();
-            !matches!(head, "period_ms" | "sync_window_ms" | "external")
+            !matches!(
+                head,
+                "period_ms" | "sync_window_ms" | "unbounded_sync" | "external"
+            )
         })
         .collect();
     let mut result = String::with_capacity(source.len());
@@ -1399,7 +1402,7 @@ pub fn ensure_macro_policy_hint(source: &str) -> Result<String, String> {
     let paren_close = paren_close
         .ok_or_else(|| "could not find closing `)` for `#[cerulion_node(...)]`".to_string())?;
     let args_str = &source[after_open..paren_close];
-    let known_policy_args = ["period_ms", "sync_window_ms", "external"];
+    let known_policy_args = ["period_ms", "sync_window_ms", "unbounded_sync", "external"];
     // Scope the keyword scan to the macro args only — a comment
     // elsewhere in the file containing one of these keywords (e.g.
     // `// reads from external sensor`) must not be mistaken for an
@@ -3049,6 +3052,32 @@ mod inner {
         assert!(
             is_macro_based(source),
             "module-nested `#[cerulion_node]` struct must still match"
+        );
+    }
+
+    #[test]
+    fn unbounded_sync_is_cleared_by_policy_changes_and_external_toggle() {
+        let source = "#[cerulion_node(unbounded_sync)]\npub struct Pair {\n    #[input(trigger)]\n    a: Vector3,\n    #[input(trigger)]\n    b: Vector3,\n}\n";
+        assert_eq!(
+            set_macro_policy_arg(source, "sync_window_ms = 20").unwrap(),
+            source.replace("unbounded_sync", "sync_window_ms = 20")
+        );
+        assert_eq!(
+            set_macro_policy_arg(source, "period_ms = 50").unwrap(),
+            source.replace("unbounded_sync", "period_ms = 50")
+        );
+        assert_eq!(
+            clear_macro_policy_args(source).unwrap(),
+            source.replace("#[cerulion_node(unbounded_sync)]", "#[cerulion_node]")
+        );
+        assert_eq!(
+            toggle_macro_external_flag(source, true).unwrap(),
+            source.replace("unbounded_sync", "external")
+        );
+        let no_trigger_field = "#[cerulion_node(unbounded_sync)]\npub struct Pair;\n";
+        assert_eq!(
+            ensure_macro_policy_hint(no_trigger_field).unwrap(),
+            no_trigger_field
         );
     }
 }

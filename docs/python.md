@@ -62,7 +62,7 @@ best-effort static AST determinism check on `node.py` and local sibling modules
 before importing user code, refusing (`DENY`) known wall-clock calls (such as
 `time.time`, `time.time_ns`, `time.monotonic`, `time.perf_counter`,
 `datetime.now`, `datetime.utcnow`, `date.today`), unseeded RNG calls (such as
-`random.random`, `random.randint`, `secrets.*`, `uuid.uuid1`, `uuid.uuid4`,
+`random.random`, `random.randint`, `secrets.*` except `secrets.compare_digest`, `uuid.uuid1`, `uuid.uuid4`,
 `os.urandom`, `numpy.random.rand`), and thread/process spawning (`threading`,
 `multiprocessing`, `concurrent.futures`, `os.fork`) unless the node opts in
 with `allow_non_deterministic=True`, and warning (`WARN`) on known live I/O

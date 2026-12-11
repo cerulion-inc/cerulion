@@ -392,4 +392,170 @@ mod tests {
         assert!(err.to_string().contains("multi-statement"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), multi_stmt);
     }
+
+    #[test]
+    fn leaving_external_removes_default_stub_and_refuses_custom_external_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("node.py");
+
+        let scaffolded = concat!(
+            "import cerulion\n",
+            "from cerulion.msgs.std_msgs import Int32\n\n\n",
+            "@cerulion.node(external=True)\n",
+            "class Node:\n",
+            "    out = cerulion.output(Int32)\n\n",
+            "    def external_source(self):\n",
+            "        return cerulion.ExternalSource.host_driven()\n\n",
+            "    def tick(self):\n",
+            "        pass\n",
+        );
+        std::fs::write(&path, scaffolded).unwrap();
+        assert!(request(
+            &path,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::Period { period_ms: 50 }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap());
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("@cerulion.node(period_ms=50)"),
+            "{updated}"
+        );
+        assert!(!updated.contains("external_source"), "{updated}");
+        assert!(updated.contains("def tick(self):"), "{updated}");
+
+        let custom = concat!(
+            "import cerulion\n\n",
+            "@cerulion.node(external=True)\n",
+            "class Node:\n",
+            "    def external_source(self):\n",
+            "        return cerulion.ExternalSource.device_fd(3)\n\n",
+            "    def tick(self):\n",
+            "        pass\n",
+        );
+        std::fs::write(&path, custom).unwrap();
+        let err = request(
+            &path,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::Period { period_ms: 50 }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("external_source"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+    }
+
+    #[test]
+    fn refuses_policy_edits_that_strand_consume_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("node.py");
+
+        let latest = concat!(
+            "import cerulion\n",
+            "@cerulion.node(trigger=\"a\")\n",
+            "class Node:\n",
+            "    a = cerulion.input('std_msgs/Int32', trigger=True, consume=\"latest\")\n",
+            "    b = cerulion.input('std_msgs/Int32')\n",
+            "    def tick(self): pass\n",
+        );
+        std::fs::write(&path, latest).unwrap();
+        for policy in [
+            PythonPolicyEdit::Set(&MacroPolicy::Period { period_ms: 50 }),
+            PythonPolicyEdit::Set(&MacroPolicy::Sync { window_ms: 20 }),
+            PythonPolicyEdit::ClearTrigger,
+        ] {
+            let err = request(
+                &path,
+                PythonNodeEdit {
+                    policy,
+                    ..PythonNodeEdit::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("consume"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), latest);
+        }
+
+        let fifo = latest.replace("consume=\"latest\"", "consume=\"fifo\"");
+        std::fs::write(&path, &fifo).unwrap();
+        let err = request(
+            &path,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::DataTrigger {
+                    input_name: "b".to_string(),
+                }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("consume"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fifo);
+
+        assert!(request(
+            &path,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::Sync { window_ms: 20 }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap());
+        let synced = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            synced.contains("@cerulion.node(sync_window_ms=20)"),
+            "{synced}"
+        );
+        assert!(synced.contains("consume=\"fifo\""), "{synced}");
+    }
+
+    #[test]
+    fn refuses_new_ports_that_shadow_class_body_references() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("node.py");
+
+        let default_ref = concat!(
+            "import cerulion\n",
+            "from cerulion.msgs.std_msgs import Int32\n",
+            "@cerulion.node(period_ms=10)\n",
+            "class Node:\n",
+            "    def tick(self, expected=Int32):\n",
+            "        return expected\n",
+        );
+        std::fs::write(&path, default_ref).unwrap();
+        let err = request(
+            &path,
+            PythonNodeEdit {
+                inputs: &[("std_msgs/Int32".to_string(), "Int32".to_string())],
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shadow"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), default_ref);
+
+        let body_only_ref = concat!(
+            "import cerulion\n",
+            "from cerulion.msgs.std_msgs import Int32\n",
+            "@cerulion.node(period_ms=10)\n",
+            "class Node:\n",
+            "    def tick(self):\n",
+            "        return Int32\n",
+        );
+        std::fs::write(&path, body_only_ref).unwrap();
+        assert!(request(
+            &path,
+            PythonNodeEdit {
+                inputs: &[("std_msgs/Int32".to_string(), "Int32".to_string())],
+                ..PythonNodeEdit::default()
+            },
+        )
+        .unwrap());
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            updated.contains("Int32 = cerulion.input(\"std_msgs/Int32\")"),
+            "{updated}"
+        );
+    }
 }

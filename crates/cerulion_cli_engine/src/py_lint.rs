@@ -8,13 +8,14 @@ use crate::error::{CliError, CliResult};
 use crate::utils::isolated_python;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[serde(deny_unknown_fields, rename_all = "UPPERCASE")]
 enum Severity {
     Deny,
     Warn,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Finding {
     severity: Severity,
     file: String,
@@ -116,6 +117,7 @@ mod tests {
                 "    r.choices([1, 2])\n",
                 "    np.random.default_rng(13)\n",
                 "    np.random.default_rng()\n",
+                "    s.compare_digest(b'a', b'a')\n",
                 "    s.token_bytes(8)\n",
             ),
         )
@@ -143,7 +145,7 @@ mod tests {
                 "22:5: WARN: builtins.open",
                 "24:5: DENY: random.choices",
                 "26:5: DENY: numpy.random.default_rng",
-                "27:5: DENY: secrets.token_bytes",
+                "28:5: DENY: secrets.token_bytes",
             ]
         );
         assert!(findings[0].contains("self.now_ns()"));
@@ -212,11 +214,19 @@ mod tests {
         let ns_dir = tmp.path().join("ns");
         std::fs::create_dir_all(&ns_dir).unwrap();
         std::fs::write(ns_dir.join("sub.py"), "import time\ntime.time()\n").unwrap();
+        let from_ns_dir = tmp.path().join("helpers");
+        std::fs::create_dir_all(&from_ns_dir).unwrap();
+        std::fs::write(
+            from_ns_dir.join("clock.py"),
+            "import time\ntime.perf_counter()\n",
+        )
+        .unwrap();
         let path = tmp.path().join("node.py");
         std::fs::write(
             &path,
             concat!(
                 "import ns.sub\n",
+                "from helpers import clock\n",
                 "try:\n",
                 "    pass\n",
                 "except ValueError as e:\n",
@@ -239,7 +249,11 @@ mod tests {
             "{findings}"
         );
         assert!(
-            findings.contains("node.py:14:5: DENY: time.monotonic"),
+            findings.contains("clock.py:2:1: DENY: time.perf_counter"),
+            "{findings}"
+        );
+        assert!(
+            findings.contains("node.py:15:5: DENY: time.monotonic"),
             "{findings}"
         );
     }

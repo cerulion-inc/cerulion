@@ -182,6 +182,92 @@ def class_bindings(nodes):
             yield from class_bindings(ast.iter_child_nodes(node))
 
 
+def class_body_reads(nodes):
+    reads = set()
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            reads.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(node.decorator_list)
+            if node.returns is not None:
+                stack.append(node.returns)
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+                *(a for a in (node.args.vararg, node.args.kwarg) if a is not None),
+            ):
+                if arg.annotation is not None:
+                    stack.append(arg.annotation)
+        elif isinstance(node, ast.ClassDef):
+            stack.extend(node.decorator_list)
+            stack.extend(node.bases)
+            stack.extend(node.keywords)
+        elif isinstance(node, ast.Lambda):
+            stack.extend(node.args.defaults)
+            stack.extend(d for d in node.args.kw_defaults if d is not None)
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return reads
+
+
+def is_default_external_source_stub(stmt, modules, direct):
+    if not isinstance(stmt, ast.FunctionDef) or stmt.name != "external_source":
+        return False
+    if stmt.decorator_list or stmt.returns is not None:
+        return False
+    args = stmt.args
+    if (
+        args.posonlyargs
+        or args.kwonlyargs
+        or args.vararg
+        or args.kwarg
+        or args.defaults
+        or len(args.args) != 1
+        or args.args[0].annotation is not None
+    ):
+        return False
+    if len(stmt.body) != 1 or not isinstance(stmt.body[0], ast.Return):
+        return False
+    value = stmt.body[0].value
+    if not isinstance(value, ast.Call) or value.args or value.keywords:
+        return False
+    func = value.func
+    if not isinstance(func, ast.Attribute) or func.attr != "host_driven":
+        return False
+    return call_name(func.value, modules, direct) == "ExternalSource"
+
+
+def remove_default_external_source(source, cls, modules, direct):
+    stmts = [
+        stmt for stmt in cls.body if "external_source" in class_bindings([stmt])
+    ]
+    if not stmts:
+        return
+    if len(stmts) != 1 or not is_default_external_source_stub(stmts[0], modules, direct):
+        raise ValueError(
+            "node defines custom external_source; remove or move it before changing the policy away from external=True"
+        )
+    if len(cls.body) <= 1:
+        raise ValueError(
+            "cannot remove external_source because it is the only statement in the class body"
+        )
+    stmt = stmts[0]
+    line_start = source.starts[stmt.lineno - 1]
+    if source.tokens_between(line_start, source.start(stmt)):
+        raise ValueError(
+            "cannot remove external_source from a multi-statement line; edit it by hand"
+        )
+    line_end = source.after_line(stmt)
+    if cls.body.index(stmt) > 0 and stmt.lineno >= 2 and source.lines[stmt.lineno - 2].strip() == "":
+        line_start = source.starts[stmt.lineno - 2]
+    source.edit(line_start, line_end, "")
+
+
 def find_node(tree):
     modules = {"cerulion"}
     direct = {"node": "node"}
@@ -300,11 +386,17 @@ def identify_ports(cls, modules, direct):
         kwargs = args_of(call, f"port '{name}'")
         trigger = kwargs.get("trigger")
         accumulate = kwargs.get("accumulate")
+        consume_kw = kwargs.get("consume")
+        consume = (
+            None
+            if consume_kw is None
+            else literal(consume_kw.value, (str, type(None)), f"{name}.consume")
+        )
         marked = trigger is not None and literal(trigger.value, (bool,), f"{name}.trigger")
         eligible = kind == "input" and (
             accumulate is None or not literal(accumulate.value, (bool,), f"{name}.accumulate")
         )
-        ports[name] = (stmt, call, trigger, marked, eligible)
+        ports[name] = (stmt, call, trigger, marked, eligible, consume)
     return ports
 
 
@@ -364,12 +456,23 @@ def insert_ports(source, cls, ports, bound, by_kind, marked, modules):
         for kind, added in by_kind for name, schema in added
     ]
     if ports:
-        anchor = source.after_line(next(reversed(ports.values()))[0])
+        last_port = next(reversed(ports.values()))[0]
+        anchor = source.after_line(last_port)
+        insert_after = body.index(last_port) + 1
     elif ast.get_docstring(cls, clean=False) is not None:
         anchor = source.after_line(first)
+        insert_after = 1
     else:
         decorations = getattr(first, "decorator_list", [])
         anchor = source.starts[(decorations[0] if decorations else first).lineno - 1]
+        insert_after = 0
+    later_reads = class_body_reads(body[insert_after:])
+    for _, added in by_kind:
+        for name, _ in added:
+            if name in later_reads:
+                raise ValueError(
+                    f"port name '{name}' would shadow an existing reference in the class body; rename the port or edit the class by hand"
+                )
     source.insert_lines(anchor, lines)
 
     extra_imports = imports.pop("", [])
@@ -425,12 +528,33 @@ def modify(source, request):
                 raise ValueError(f"{key} requires at least two non-accumulating inputs")
         elif key is not None:
             new_marked = set()
+        prospective_data_trigger = (
+            value
+            if key == "trigger"
+            else (next(iter(new_marked)) if key is None and len(new_marked) == 1 else None)
+        )
+        prospective_triggers = set(new_marked)
+        if prospective_data_trigger is not None:
+            prospective_triggers.add(prospective_data_trigger)
+        for name, (_, _, _, _, _, consume) in ports.items():
+            if consume is None:
+                continue
+            if name not in prospective_triggers:
+                raise ValueError(
+                    f"input '{name}' sets consume={consume!r}, which only applies to a trigger input; remove consume= before changing the policy"
+                )
+            if consume == "latest" and name != prospective_data_trigger:
+                raise ValueError(
+                    f"input '{name}' sets consume='latest', which only applies to a single data-trigger input; remove or change consume= before switching to {key}"
+                )
+        if desired[0] != "external":
+            remove_default_external_source(source, cls, modules, direct)
 
     edit_policy(source, call, kwargs, nodes, current, desired)
     for name in sorted(marked ^ new_marked):
         if name not in ports:
             continue
-        _, input_call, trigger, _, _ = ports[name]
+        _, input_call, trigger, _, _, _ = ports[name]
         if name not in new_marked:
             source.remove_kwarg(input_call, trigger)
         elif trigger is not None:
