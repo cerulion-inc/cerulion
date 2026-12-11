@@ -35,7 +35,7 @@ use cerulion_core::wire::{
 };
 use indexmap::IndexMap;
 
-use crate::error::{BagError, BagResult};
+use crate::error::{BagError, BagResult, CompressionErrorKind};
 use crate::hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 use crate::record::ChunkCompression;
 use crate::schema::{SchemaDescriptor, RESERVED_PREFIX, SCHEDULER_TRACE_TOPIC, SCHEMA_ENCODING};
@@ -1405,6 +1405,7 @@ impl BagReader {
                 }
                 if header.compression != "zstd" {
                     return Err(BagError::Compression {
+                        kind: CompressionErrorKind::Unsupported,
                         reason: format!(
                             "chunk uses unsupported compression '{}'",
                             header.compression
@@ -1414,6 +1415,7 @@ impl BagReader {
                 let expected_len = check_zstd_chunk_size(&header, max_chunk)?;
                 let new_total = built.arena.len().checked_add(expected_len).ok_or_else(|| {
                     BagError::Compression {
+                        kind: CompressionErrorKind::LimitExceeded,
                         reason: format!(
                             "total decompressed chunk bytes overflow the {max_bag}-byte limit"
                         ),
@@ -1421,6 +1423,7 @@ impl BagReader {
                 })?;
                 if new_total > max_bag {
                     return Err(BagError::Compression {
+                        kind: CompressionErrorKind::LimitExceeded,
                         reason: format!(
                             "total decompressed chunk bytes ({new_total}) exceed the \
                              {max_bag}-byte reader limit"
@@ -1625,6 +1628,7 @@ impl BagReader {
                                 let new_total = total_decompressed
                                     .checked_add(expected_len)
                                     .ok_or_else(|| BagError::Compression {
+                                        kind: CompressionErrorKind::LimitExceeded,
                                         reason: format!(
                                             "total decompressed chunk bytes overflow the \
                                              {max_bag}-byte limit"
@@ -1632,6 +1636,7 @@ impl BagReader {
                                     })?;
                                 if new_total > max_bag {
                                     return Err(BagError::Compression {
+                                        kind: CompressionErrorKind::LimitExceeded,
                                         reason: format!(
                                             "total decompressed chunk bytes ({new_total}) exceed \
                                              the {max_bag}-byte reader limit"
@@ -1644,6 +1649,7 @@ impl BagReader {
                                 scan_chunk_body(&decompressed, &mut schemas, &mut channels)?;
                             } else {
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::Unsupported,
                                     reason: format!(
                                         "chunk uses unsupported compression '{}'",
                                         header.compression
@@ -2348,6 +2354,7 @@ fn check_zstd_chunk_size(
 ) -> BagResult<usize> {
     let expected_len =
         usize::try_from(header.uncompressed_size).map_err(|_| BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
             reason: format!(
                 "zstd chunk claims uncompressed_size {} bytes, exceeding platform address space",
                 header.uncompressed_size
@@ -2355,6 +2362,7 @@ fn check_zstd_chunk_size(
         })?;
     if expected_len > max_chunk_bytes {
         return Err(BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
             reason: format!(
                 "zstd chunk claims uncompressed_size {} bytes, exceeding the {}-byte limit",
                 header.uncompressed_size, max_chunk_bytes
@@ -2375,6 +2383,7 @@ fn decompress_zstd_chunk(
     let mut out = vec![0u8; expected_len];
     let n = zstd::zstd_safe::decompress(out.as_mut_slice(), compressed).map_err(|code| {
         BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!(
                 "zstd chunk decompression failed (claimed uncompressed_size {}): {}",
                 header.uncompressed_size,
@@ -2384,6 +2393,7 @@ fn decompress_zstd_chunk(
     })?;
     if n != expected_len {
         return Err(BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!(
                 "zstd chunk decompressed to {n} bytes, expected {expected_len} from chunk header"
             ),
@@ -2779,6 +2789,7 @@ impl<'a> BoundedMessageIter<'a> {
                             Some(n) => {
                                 self.done = true;
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::LimitExceeded,
                                     reason: format!(
                                         "total decompressed chunk bytes ({n}) exceed the \
                                          {}-byte reader limit",
@@ -2789,6 +2800,7 @@ impl<'a> BoundedMessageIter<'a> {
                             None => {
                                 self.done = true;
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::LimitExceeded,
                                     reason: format!(
                                         "total decompressed chunk bytes overflow the {}-byte limit",
                                         self.max_bag_bytes
@@ -2812,6 +2824,7 @@ impl<'a> BoundedMessageIter<'a> {
                     } else {
                         self.done = true;
                         return Err(BagError::Compression {
+                            kind: CompressionErrorKind::Unsupported,
                             reason: format!(
                                 "chunk uses unsupported compression '{}'",
                                 header.compression
@@ -3090,6 +3103,7 @@ impl<'a> FrameWalker<'a> {
                         });
                     } else {
                         return Err(BagError::Compression {
+                            kind: CompressionErrorKind::Unsupported,
                             reason: format!(
                                 "chunk uses unsupported compression '{}'",
                                 header.compression

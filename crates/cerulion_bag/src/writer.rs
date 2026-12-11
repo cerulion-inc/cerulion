@@ -70,7 +70,7 @@ use std::path::Path;
 use cerulion_core::state_ring::STATE_RECORD_SIZE;
 use cerulion_core::trace_ring::{TraceRingRecord, TRACE_RECORD_SIZE};
 
-use crate::error::{BagError, BagResult};
+use crate::error::{BagError, BagResult, CompressionErrorKind};
 use crate::producers::PRODUCER_RECORD_SIZE;
 use crate::provisioning::ChannelProvisioning;
 use crate::record::{
@@ -186,6 +186,17 @@ impl FileSink {
     /// Create/truncate `path` for writing.
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::from_file(std::fs::File::create(path)?)
+    }
+
+    /// Exclusively create a new file at `path`, failing with
+    /// [`io::ErrorKind::AlreadyExists`] if anything already exists there so an
+    /// existing or memory-mapped recording is never truncated in place.
+    pub fn create_new(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Self::from_file(file)
     }
 
     /// Adopt an ALREADY-OPEN, caller-owned file and write through THAT handle.
@@ -539,6 +550,19 @@ impl BagWriter<FileSink> {
         // invalid config never leaves a stray empty file behind.
         validate_registration(topics, &config.provisioning)?;
         let sink = FileSink::create(path)?;
+        Self::with_sink(sink, config, topics)
+    }
+
+    /// Exclusively create a new bag at `path`, refusing to overwrite or
+    /// truncate an existing file. Validates `topics` and `config.provisioning`
+    /// before touching the filesystem.
+    pub fn create_new(
+        path: impl AsRef<Path>,
+        config: BagWriterConfig,
+        topics: &[TopicSchema],
+    ) -> BagResult<Self> {
+        validate_registration(topics, &config.provisioning)?;
+        let sink = FileSink::create_new(path)?;
         Self::with_sink(sink, config, topics)
     }
 }
@@ -2056,21 +2080,25 @@ fn writev_chunk_records<S: WritevSink>(
 /// `zstdmt` feature unification.
 fn compress_zstd_deterministic(src: &[u8], level: i32, dst: &mut Vec<u8>) -> BagResult<()> {
     let mut compressor = zstd::bulk::Compressor::new(level).map_err(|e| BagError::Compression {
+        kind: CompressionErrorKind::Codec,
         reason: format!("failed to initialize zstd compressor at level {level}: {e}"),
     })?;
     compressor
         .set_parameter(zstd::zstd_safe::CParameter::NbWorkers(0))
         .map_err(|e| BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!("failed to pin zstd single-threaded mode: {e}"),
         })?;
     compressor
         .include_checksum(false)
         .map_err(|e| BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!("failed to configure zstd checksum flag: {e}"),
         })?;
     compressor
         .include_contentsize(true)
         .map_err(|e| BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!("failed to configure zstd content size flag: {e}"),
         })?;
     let bound = zstd::zstd_safe::compress_bound(src.len());
@@ -2078,6 +2106,7 @@ fn compress_zstd_deterministic(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Bag
     let written = compressor
         .compress_to_buffer(src, dst.as_mut_slice())
         .map_err(|e| BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!("zstd chunk compression failed: {e}"),
         })?;
     dst.truncate(written);

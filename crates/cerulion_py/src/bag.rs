@@ -4,7 +4,7 @@
 use crate::errors::{map_bag_err, BagError};
 use cerulion_bag::{
     AdviseCursor, BagCompleteness, BagReader, BagWriter, BagWriterConfig, ChunkCompression,
-    FileSink, TopicSchema, WalkPosition, RESERVED_PREFIX,
+    CompressionErrorKind, FileSink, TopicSchema, WalkPosition, RESERVED_PREFIX,
 };
 use cerulion_core::WireHeader;
 use pyo3::exceptions::PyValueError;
@@ -12,8 +12,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The user messages of an unfinalized bag, read once at open and kept in
 /// file order. The reader has no summary to answer `topics()` from and no
@@ -36,7 +38,7 @@ struct RecoveredMessage {
 
 struct OpenBag {
     reader: BagReader,
-    recovered: Option<Rc<RecoveredBag>>,
+    recovered: Option<RecoveredBag>,
 }
 
 /// The bag a `Bag` and its iterators share; `close()` empties it for all.
@@ -68,8 +70,7 @@ enum Source {
         cursor: AdviseCursor,
     },
     Recovered {
-        recovered: Rc<RecoveredBag>,
-        /// The topics (indices into `recovered.topics`) the filter selected.
+        /// The topics (indices into `open.recovered.topics`) the filter selected.
         selected: Option<HashSet<usize>>,
         next: usize,
     },
@@ -124,19 +125,33 @@ fn header_schema_hash(frame: &[u8]) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
+/// Reader-side refusals (an unsupported wire header, a legacy upgrade cap, an
+/// unsupported compression codec, or a decompressed byte budget hit) are errors
+/// even with `allow_unfinalized`, never crash-recovery prefixes.
+fn is_unrecoverable_reader_error(err: &cerulion_bag::BagError) -> bool {
+    matches!(
+        err,
+        cerulion_bag::BagError::UnsupportedWireHeader { .. }
+            | cerulion_bag::BagError::LegacyUpgrade { .. }
+            | cerulion_bag::BagError::Compression {
+                kind: CompressionErrorKind::LimitExceeded | CompressionErrorKind::Unsupported,
+                ..
+            }
+    )
+}
+
 /// `open_torn` is the open-time scan having found corruption, which a clean
-/// recovery pass does not erase. A channel the reader cannot interpret is an
-/// error here, not a short bag.
+/// recovery pass does not erase. A channel or codec the reader cannot
+/// interpret, or a reader budget limit, is an error here, not a short bag.
 fn recover_user_messages(
     reader: &BagReader,
     open_torn: bool,
 ) -> PyResult<(RecoveredBag, &'static str)> {
     let (messages, verdict) = reader.recover_messages().map_err(map_bag_err)?;
     let completeness = match verdict {
-        BagCompleteness::TornTail(
-            e @ (cerulion_bag::BagError::UnsupportedWireHeader { .. }
-            | cerulion_bag::BagError::LegacyUpgrade { .. }),
-        ) => return Err(map_bag_err(e)),
+        BagCompleteness::TornTail(e) if is_unrecoverable_reader_error(&e) => {
+            return Err(map_bag_err(e));
+        }
         BagCompleteness::TornTail(_) => "torn_tail",
         BagCompleteness::Finalized | BagCompleteness::TruncatedAtChunkBoundary if open_torn => {
             "torn_tail"
@@ -216,7 +231,9 @@ pub fn open_bag(path: &Bound<'_, PyAny>, allow_unfinalized: bool) -> PyResult<Py
                 completeness: "finalized",
             });
         }
-        BagCompleteness::TornTail(e) if !allow_unfinalized => return Err(map_bag_err(e)),
+        BagCompleteness::TornTail(e) if !allow_unfinalized || is_unrecoverable_reader_error(&e) => {
+            return Err(map_bag_err(e));
+        }
         BagCompleteness::TornTail(_) => true,
         BagCompleteness::TruncatedAtChunkBoundary if allow_unfinalized => false,
         _ => {
@@ -236,7 +253,7 @@ pub fn open_bag(path: &Bound<'_, PyAny>, allow_unfinalized: bool) -> PyResult<Py
     Ok(PyBag {
         bag: Rc::new(RefCell::new(Some(OpenBag {
             reader,
-            recovered: Some(Rc::new(recovered)),
+            recovered: Some(recovered),
         }))),
         completeness,
     })
@@ -334,11 +351,7 @@ impl PyBag {
                         .collect::<PyResult<HashSet<usize>>>()
                 })
                 .transpose()?;
-            Source::Recovered {
-                recovered: Rc::clone(recovered),
-                selected,
-                next: 0,
-            }
+            Source::Recovered { selected, next: 0 }
         } else {
             let reader = &open.reader;
             let user_channels: HashMap<u16, String> = reader
@@ -506,11 +519,10 @@ impl BagRecordIter {
                     return Ok(Some((topic, record, log_time)));
                 }
             }
-            Source::Recovered {
-                recovered,
-                selected,
-                next,
-            } => {
+            Source::Recovered { selected, next } => {
+                let Some(recovered) = open.recovered.as_ref() else {
+                    return Ok(None);
+                };
                 while let Some(message) = recovered.messages.get(*next) {
                     *next += 1;
                     if selected
@@ -532,15 +544,76 @@ impl BagRecordIter {
     }
 }
 
+struct StagedReplace {
+    temp: PathBuf,
+    dest: PathBuf,
+}
+
 /// A bag being written. `finalize()` closes it with its summary; `abandon()`
-/// closes it without one and leaves the file as written so far.
+/// closes it without one and leaves the file as written so far (or removes the
+/// staged sibling file when `overwrite=True`, leaving the destination intact).
 #[pyclass(unsendable, name = "BagWriter")]
 pub struct PyBagWriter {
     writer: Option<BagWriter<FileSink>>,
+    staged: Option<StagedReplace>,
     /// The topics the caller registered, with the channel and schema hash a
     /// frame written to them must carry. The reserved `__cerulion/` channels
     /// the writer owns are not here, so no frame reaches them.
     topics: HashMap<String, RegisteredTopic>,
+}
+
+impl Drop for PyBagWriter {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if let Some(staged) = self.staged.take() {
+            let _ = std::fs::remove_file(&staged.temp);
+        }
+    }
+}
+
+static STAGED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn staged_temp_path(dest: &Path, seq: u64) -> PyResult<PathBuf> {
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| BagError::new_err("destination bag path has no file name"))?;
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut name = OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".cerulion-tmp-{}-{seq}", std::process::id()));
+    Ok(parent.join(name))
+}
+
+fn create_staged_writer(
+    dest: PathBuf,
+    config: BagWriterConfig,
+    topics: &[TopicSchema],
+) -> PyResult<(BagWriter<FileSink>, StagedReplace)> {
+    if dest.is_dir() {
+        return Err(BagError::new_err(format!(
+            "cannot overwrite directory {}",
+            dest.display()
+        )));
+    }
+    for _ in 0..64 {
+        let seq = STAGED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = staged_temp_path(&dest, seq)?;
+        match BagWriter::create_new(&temp, config.clone(), topics) {
+            Ok(writer) => return Ok((writer, StagedReplace { temp, dest })),
+            Err(cerulion_bag::BagError::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
+            Err(err) => return Err(map_bag_err(err)),
+        }
+    }
+    Err(BagError::new_err(
+        "could not allocate a unique temporary file beside the destination bag",
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -570,14 +643,18 @@ fn topic_schema(
 /// Create the bag at `path` with `topics` registered up front, each as
 /// `(topic, schema_name, schema_hash, wire_fixed_size)`. `compression` is
 /// `None` (uncompressed chunks) or `"zstd"` at `zstd_level` (default 3).
+/// Refuses an existing path by default (`overwrite=False`); with
+/// `overwrite=True`, writes to a separate sibling file and replaces `path`
+/// atomically on `finalize()`.
 #[pyfunction]
-#[pyo3(signature = (path, topics, chunk_max_bytes=None, compression=None, zstd_level=None))]
+#[pyo3(signature = (path, topics, chunk_max_bytes=None, compression=None, zstd_level=None, overwrite=false))]
 pub fn create_bag(
     path: &Bound<'_, PyAny>,
     topics: Vec<(String, String, u64, u32)>,
     chunk_max_bytes: Option<usize>,
     compression: Option<&str>,
     zstd_level: Option<i32>,
+    overwrite: bool,
 ) -> PyResult<PyBagWriter> {
     let mut config = BagWriterConfig::default();
     if let Some(bytes) = chunk_max_bytes {
@@ -602,7 +679,16 @@ pub fn create_bag(
         .into_iter()
         .map(|(topic, name, hash, size)| topic_schema(topic, name, hash, size))
         .collect();
-    let writer = BagWriter::create(bag_path(path)?, config, &topics).map_err(map_bag_err)?;
+    let dest = bag_path(path)?;
+    let (writer, staged) = if overwrite {
+        let (writer, staged) = create_staged_writer(dest, config, &topics)?;
+        (writer, Some(staged))
+    } else {
+        (
+            BagWriter::create_new(dest, config, &topics).map_err(map_bag_err)?,
+            None,
+        )
+    };
     let registered = topics
         .iter()
         .filter_map(|topic| {
@@ -618,6 +704,7 @@ pub fn create_bag(
         .collect();
     Ok(PyBagWriter {
         writer: Some(writer),
+        staged,
         topics: registered,
     })
 }
@@ -759,15 +846,32 @@ impl PyBagWriter {
     /// once; a failure here leaves it closed.
     fn finalize(&mut self) -> PyResult<()> {
         let writer = self.writer.take().ok_or_else(writer_closed)?;
-        writer.finalize().map_err(map_bag_err)
+        let staged = self.staged.take();
+        if let Err(err) = writer.finalize() {
+            if let Some(staged) = staged {
+                let _ = std::fs::remove_file(&staged.temp);
+            }
+            return Err(map_bag_err(err));
+        }
+        if let Some(staged) = staged {
+            if let Err(err) = std::fs::rename(&staged.temp, &staged.dest) {
+                let _ = std::fs::remove_file(&staged.temp);
+                return Err(map_bag_err(err.into()));
+            }
+        }
+        Ok(())
     }
 
     /// Close the file without a summary, keeping the bytes written so far (a
-    /// bag that opens with `allow_unfinalized`). A closed writer is left
-    /// alone.
+    /// bag that opens with `allow_unfinalized`), or removing the staged file
+    /// when `overwrite=True` so any existing destination stays untouched. A
+    /// closed writer is left alone.
     fn abandon(&mut self) {
         if let Some(writer) = self.writer.take() {
             writer.abandon();
+        }
+        if let Some(staged) = self.staged.take() {
+            let _ = std::fs::remove_file(&staged.temp);
         }
     }
 }

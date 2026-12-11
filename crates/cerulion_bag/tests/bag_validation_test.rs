@@ -1139,10 +1139,12 @@ const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
         "fault_inject_flush_failures_for_test",
         "test seam behind #[cfg] — sets two counters, touches no sink/arena/table",
     ),
-    // --- Constructors: no writer exists yet to poison (4) --------------------
+    // --- Constructors: no writer exists yet to poison (6) --------------------
     ("create", "BagWriter constructor"),
+    ("create_new", "BagWriter constructor"),
     ("with_sink", "BagWriter constructor"),
     ("create", "FileSink constructor — a sink, not a writer"),
+    ("create_new", "FileSink constructor — a sink, not a writer"),
     ("from_file", "FileSink constructor — a sink, not a writer"),
     // --- Read-only (11) ------------------------------------------------------
     ("channel_id", "read-only"),

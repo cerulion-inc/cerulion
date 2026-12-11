@@ -853,7 +853,7 @@ def test_create_bag_accepts_every_topic_form(tmp_path):
         pass
     with cerulion.open_bag(path) as bag:
         assert [t.count for t in bag.topics()] == [0] * 6
-    with cerulion.create_bag(path, topics) as writer:
+    with cerulion.create_bag(path, topics, overwrite=True) as writer:
         writer.write_message("/class", small_frame(0, 1, vector_hash))
         writer.write_message("/dict_class", small_frame(0, 1, vector_hash))
         writer.write_message("/from_info", small_frame(0, 1, HASH_B))
@@ -980,3 +980,107 @@ def test_writer_is_deterministic_and_reads_no_clock(tmp_path):
         return path.read_bytes()
 
     assert write("one.mcap") == write("two.mcap")
+
+
+def test_create_bag_refuses_existing_path_and_overwrites_atomically(fixture_bin, tmp_path):
+    source = tmp_path / "recording.mcap"
+    write_bag(fixture_bin, source)
+    original_bytes = source.read_bytes()
+
+    with cerulion.open_bag(source) as bag:
+        with pytest.raises(cerulion.BagError):
+            cerulion.create_bag(source, FIXTURE_TOPICS)
+        assert source.read_bytes() == original_bytes
+        assert len(list(bag.messages())) == 9
+
+        # Explicit overwrite writes to a separate inode, keeping the open
+        # source mmap valid until finalize swaps the path atomically.
+        with cerulion.create_bag(source, [("/py_bag/b", "py_bag/B", HASH_B, 0)], overwrite=True) as writer:
+            assert source.read_bytes() == original_bytes
+            for topic, record in bag.messages("/py_bag/b"):
+                writer.write_message(topic, record)
+
+    with cerulion.open_bag(source) as replaced:
+        assert [(t.name, t.count) for t in replaced.topics()] == [("/py_bag/b", 3)]
+        assert [r.sequence for _, r in replaced.messages()] == [0, 1, 2]
+
+    before_abort = source.read_bytes()
+    with pytest.raises(RuntimeError, match="abort"):
+        with cerulion.create_bag(source, [("/py_bag/a", "py_bag/A", HASH_A, 0)], overwrite=True) as writer:
+            writer.write_message("/py_bag/a", small_frame(0, 1))
+            raise RuntimeError("abort")
+    assert source.read_bytes() == before_abort
+    assert [p.name for p in tmp_path.iterdir()] == ["recording.mcap"]
+
+    with pytest.raises(TypeError, match="overwrite"):
+        cerulion.create_bag(tmp_path / "bad-flag.mcap", [], overwrite=1)
+
+
+def _zstd_chunk_header_offsets(data):
+    at = 8
+    offsets = []
+    while at + 9 <= len(data):
+        opcode, length = struct.unpack_from("<BQ", data, at)
+        body = at + 9
+        if opcode == 0x06:
+            offsets.append(body)
+        at = body + length
+    return offsets
+
+
+def test_open_bag_allow_unfinalized_propagates_compression_limit_and_unsupported_codec(tmp_path):
+    path = tmp_path / "zstd-two-chunks.mcap"
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)], compression="zstd") as writer:
+        writer.write_message("/t", small_frame(0, 10, body=b"a" * 64))
+        writer.flush()
+        writer.write_message("/t", small_frame(1, 20, body=b"b" * 64))
+    raw = path.read_bytes()
+    chunks = _zstd_chunk_header_offsets(raw)
+    assert len(chunks) == 2
+    second = chunks[1]
+    assert raw[second + 32 : second + 36] == b"zstd"
+
+    # A chunk exceeding the reader's decompressed byte cap must raise BagError
+    # on both open paths instead of returning the earlier chunk as torn_tail.
+    over_limit = bytearray(raw)
+    over_limit[second + 16 : second + 24] = struct.pack("<Q", 300 * 1024 * 1024)
+    over_path = tmp_path / "over-limit.mcap"
+    over_path.write_bytes(bytes(over_limit))
+    with pytest.raises(cerulion.BagError, match="exceeding"):
+        cerulion.open_bag(over_path)
+    with pytest.raises(cerulion.BagError, match="exceeding"):
+        cerulion.open_bag(over_path, allow_unfinalized=True)
+
+    # An unsupported codec is also a reader refusal, not crash recovery.
+    bad_codec = bytearray(raw)
+    bad_codec[second + 32 : second + 36] = b"lz4x"
+    codec_path = tmp_path / "bad-codec.mcap"
+    codec_path.write_bytes(bytes(bad_codec))
+    with pytest.raises(cerulion.BagError, match="unsupported compression"):
+        cerulion.open_bag(codec_path, allow_unfinalized=True)
+
+    # Corrupt compressed payload bytes on the second chunk still recover the first chunk.
+    corrupt = bytearray(raw)
+    corrupt[second + 44] ^= 0xFF
+    corrupt[second + 45] ^= 0x55
+    corrupt_path = tmp_path / "corrupt-zstd.mcap"
+    corrupt_path.write_bytes(bytes(corrupt))
+    with cerulion.open_bag(corrupt_path, allow_unfinalized=True) as bag:
+        assert bag.completeness == "torn_tail"
+        assert [r.sequence for _, r in bag.messages()] == [0]
+
+
+def test_closed_recovered_bag_iterators_do_not_break_after_close(tmp_path):
+    path = recovered_bag(tmp_path, flushed=3)
+    bag = cerulion.open_bag(path, allow_unfinalized=True)
+    active = bag.messages()
+    exhausted = bag.messages("/b")
+    topic, yielded = next(active)
+    assert len(list(exhausted)) == 1
+    bag.close()
+    assert (topic, yielded.raw) == ("/a", small_frame(0, 100, HASH_A))
+    for it in (active, exhausted):
+        with pytest.raises(cerulion.BagError, match="bag is closed"):
+            next(it)
+        with pytest.raises(StopIteration):
+            next(it)

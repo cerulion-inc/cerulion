@@ -373,7 +373,7 @@ class BagWriter:
         return False
 
 
-def create_bag(path, topics=(), *, chunk_max_bytes=None, compression=None):
+def create_bag(path, topics=(), *, chunk_max_bytes=None, compression=None, overwrite=False):
     """Create a bag at ``path`` and return its ``BagWriter``. ``topics`` are
     registered up front, each a ``TopicInfo``, a dict (``topic``, ``schema`` or
     ``schema_name``, ``schema_hash``, ``wire_fixed_size``), or a tuple of
@@ -381,7 +381,14 @@ def create_bag(path, topics=(), *, chunk_max_bytes=None, compression=None):
     ``(topic, schema_name, schema_hash, wire_fixed_size)``; more can follow
     with ``BagWriter.register_topic``. ``chunk_max_bytes`` is the size at which
     a chunk ends by itself; ``compression`` is ``None``, ``"zstd"`` or
-    ``("zstd", level)``."""
+    ``("zstd", level)``.
+
+    By default ``create_bag`` refuses an existing ``path`` so an open or saved
+    recording is never truncated in place. Pass ``overwrite=True`` to write to
+    a separate temporary file beside ``path`` and atomically replace ``path``
+    only when ``finalize()`` succeeds."""
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a bool")
     if isinstance(topics, (str, bytes, dict)):
         raise TypeError("create_bag(): topics is a sequence of topics, not one topic")
     entries = [_topic_entry(entry) for entry in topics]
@@ -398,4 +405,6 @@ def create_bag(path, topics=(), *, chunk_max_bytes=None, compression=None):
         compression, level = compression
     if compression == "none":
         compression = None
-    return BagWriter(_native.create_bag(path, entries, chunk_max_bytes, compression, level))
+    return BagWriter(
+        _native.create_bag(path, entries, chunk_max_bytes, compression, level, overwrite)
+    )
