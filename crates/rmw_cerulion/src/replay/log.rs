@@ -1361,13 +1361,12 @@ mod tests {
         let cut = flushed_len as usize + (full.len() - flushed_len as usize) / 2;
         std::fs::write(&path, &full[..cut]).unwrap();
         let log = LoadedLog::read(&path).unwrap();
-        // Every record of the first chunk; of the torn one, at most the
-        // records that lie wholly before the cut.
         let n = sample_records().len();
         assert!(
-            log.records.len() >= n && log.records.len() < 2 * n,
-            "{} records recovered",
-            log.records.len()
+            log.records.len() > n && log.records.len() < 2 * n,
+            "{} records recovered (expected strictly between {n} and {})",
+            log.records.len(),
+            2 * n
         );
         assert_eq!(
             &log.records[..n].iter().map(Record::k).collect::<Vec<_>>(),
