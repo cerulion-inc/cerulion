@@ -296,6 +296,59 @@ del a
 False 1
 ```
 
+## Waiting on several subscribers and on an event loop
+
+`cerulion.wait_any(subscribers, timeout_ms=None)` blocks (GIL released) until
+one of the subscribers has a frame and returns `(subscriber, frame)`, or
+`None` once `timeout_ms` passes (`0` makes one non-blocking pass). It tries
+the subscribers in the order given, so one that already has a frame wins and
+no other is consumed from; a subscriber listed twice counts once. A subscriber
+that has used its borrow budget does not hide a later subscriber's frame; when
+no subscriber can deliver, its `BorrowLimitExceeded` is raised instead of
+waiting.
+
+`await sub.areceive(timeout_ms=None)` is `receive()` for `asyncio`: the event
+loop waits on the subscriber's descriptor through `loop.add_reader`, with no
+thread and no sleep loop, and the call returns a frame or `None` on timeout.
+One call waits per subscriber at a time: a second raises `RuntimeError`, even
+when a frame is queued. Cancelling the task, a timeout, or an error removes
+the reader and frees the subscriber for the next call.
+
+To wait with your own loop, `sub.fileno()` is the descriptor that reads as
+ready while a wake notification is pending, and `sub.drain_events()` consumes
+the notifications after it fires. A notification can describe a frame already
+taken, so call `try_receive()` to learn whether one is queued. The descriptor
+belongs to the subscriber: never read, write or close it.
+
+```python
+import asyncio
+
+other_topic = "/cerulion_py/docs/other"
+other = session.subscriber(other_topic, depth=4)
+other_pub = session.publisher(other_topic, schema_hash=0xC0DE, max_payload_len=64)
+other_pub.publish(b"from-other")
+ready, frame = cerulion.wait_any([sub, other], timeout_ms=1000)
+print(ready is other, frame.to_bytes())
+frame.release()
+
+
+async def main():
+    pub.publish(b"async")
+    frame = await sub.areceive(1000)
+    print(frame.to_bytes())
+    frame.release()
+    print(await sub.areceive(50))
+
+
+asyncio.run(main())
+```
+
+```text
+True b'from-other'
+b'async'
+None
+```
+
 ## Schemas
 
 Typed publishers and subscribers take a message class with `schema=`: one
@@ -382,15 +435,39 @@ point_frame.release()
 ## Bags
 
 `cerulion.open_bag(path) -> Bag` opens a finalized MCAP bag written by
-`cerulion bag record` (see `docs/bag.md`); `Bag` is a context manager.
+`cerulion bag record` or by `cerulion.create_bag` (see `docs/bag.md`); `Bag`
+is a context manager.
 `topics()` returns `list[TopicInfo(name, schema_name, schema_hash, count)]`
 in bag channel order, excluding reserved `__cerulion/` channels
 (`schema_hash` is `0` for a channel whose schema encoding is not
 `cerulion`). `messages(topics=None)` returns an iterator of
-`(topic, Record)` in log order; `topics` is one topic name or an iterable
+`(topic, Record)` in file order; `topics` is one topic name or an iterable
 of names. `Record` exposes the header attributes `schema_hash`,
-`total_size`, `sequence`, and `timestamp_ns`, plus `raw`, `payload`,
-`to_bytes()`, and `view(schema)`.
+`total_size`, `sequence`, and `timestamp_ns`, plus `log_time_ns` (the MCAP
+`log_time` the recorder stamped), `raw`, `payload`, `to_bytes()`, and
+`view(schema)`.
+
+`messages(topics=None, start_ns=None, end_ns=None)` keeps the records whose
+`log_time` lies in the half-open window `[start_ns, end_ns)`: `start_ns` is
+included and `end_ns` is not, so the windows `[t0, t1)` and `[t1, t2)` never
+repeat or drop a record at `t1`, and `start_ns == end_ns` selects nothing.
+`start_ns > end_ns` raises `ValueError`. An omitted `end_ns` leaves the window
+open, so a record at `2**64 - 1` is read. `metadata()` returns the bag's
+MCAP Metadata records as `(name, {key: value})` and `attachments()` its
+attachments as `(name, media_type, data)`, both in file order and read from
+the data section, so a bag that omits the optional summary indexes still lists
+them.
+
+`open_bag(path, allow_unfinalized=True)` also opens a bag that a crash cut
+short, over the complete messages before the cut, which are read into memory
+once. `bag.completeness` reports `"finalized"`, `"truncated_at_chunk_boundary"`
+(the recording stopped at a record boundary without its summary) or
+`"torn_tail"` (it stopped inside a record or on a bad chunk CRC). Such a bag
+has no summary: `topics()` reports each topic's first-frame schema hash with an
+empty schema name, and `metadata()` and `attachments()` raise `BagError`. A bag
+that cannot be read as recorded, such as a channel at a wire header version
+this build does not support, raises `BagError` at open instead of opening cut
+short.
 
 Bag records are not zero-copy: the reader memory-maps the bag, and each
 record is copied out of the map into owned Python bytes when the iterator
@@ -443,6 +520,88 @@ except cerulion.BagError as e:
 
 ```text
 BagError
+```
+
+`cerulion.create_bag(path, topics, chunk_max_bytes=None, compression=None)`
+returns a `BagWriter` for the same format; it reads no clock, so the same calls
+write the same file. Each topic is a `(topic, schema_class)` or
+`(topic, schema_name, schema_hash)` tuple, a `TopicInfo`, or a dict, and
+`register_topic()` adds more later. `write_message(topic, frame)` takes a
+`Record`, a `Frame` or the frame's bytes. It checks the frame's length and wire
+header, and the frame's `schema_hash` must equal the one its topic was
+registered with, or `BagError` names both hashes. A topic that is unregistered,
+or reserved (`__cerulion/`), raises `BagError` and writes nothing.
+`write_metadata()` and `write_attachment()` add MCAP records, `flush()` ends the
+open chunk so what was written survives a crash, `finalize()` writes the summary
+and `abandon()` closes the file without one. As a context manager the writer
+finalizes on a normal exit and abandons on an exception.
+
+```python
+import pathlib
+import tempfile
+
+topic = "/cerulion_py/docs"
+with tempfile.TemporaryDirectory() as tmp:
+    path = pathlib.Path(tmp) / "docs.mcap"
+    with cerulion.create_bag(path, [(topic, "docs/Opaque", 0xC0DE)]) as writer:
+        for timestamp_ns in (10, 20, 30):
+            pub.publish(b"x", timestamp_ns=timestamp_ns)
+            frame = sub.receive(1000)
+            writer.write_message(topic, frame)
+            frame.release()
+    with cerulion.open_bag(path) as bag:
+        print(bag.completeness)
+        print([record.log_time_ns for _, record in bag.messages(start_ns=10, end_ns=30)])
+        print([record.log_time_ns for _, record in bag.messages(start_ns=30)])
+```
+
+```text
+finalized
+[10, 20]
+[30]
+```
+
+## Transforms (`cerulion.tf`)
+
+`cerulion.tf` is deterministic SE(3) math over the same Rust crate the
+runtime's frame lookups use, so the same inputs give bit-identical `float`
+results on every machine. A `UnitQuaternion(x, y, z, w)` is a rotation with `w`
+the scalar part, and it normalizes its input. A `Transform(translation,
+rotation)` is `T_parent_child`: `apply_point` maps child coordinates to parent
+coordinates, `a_b @ b_c` is `a_c`, and `a_b.inverse()` is `b_a`. Both classes
+are immutable.
+
+Construction and the operations that can overflow or leave their domain raise
+`TfMathError`, with the reason in `.kind`, instead of returning NaN:
+`UnitQuaternion(...)` and `UnitQuaternion.from_array` refuse a NaN or infinite
+component and a quaternion shorter than 1e-12, `Transform(...)` refuses a
+non-finite translation, `Transform.compose` and `Transform.inverse` refuse a
+result whose translation overflows, and `UnitQuaternion.slerp` and
+`Transform.interpolate` refuse a fraction that is NaN or outside `[0, 1]`.
+`apply_point`, `apply_vector` and `UnitQuaternion.rotate` do not check their
+input: a NaN or infinite coordinate gives a NaN or infinite result. `repr` is a
+display form: the constructor normalizes, so it does not promise to rebuild the
+same bits.
+
+```python
+import math
+
+from cerulion.tf import TfMathError, Transform, UnitQuaternion
+
+half = math.sqrt(0.5)
+quarter_turn = UnitQuaternion(0.0, 0.0, half, half)
+parent_child = Transform((1.0, 0.0, 0.0), quarter_turn)
+x, y, z = parent_child.apply_point((1.0, 0.0, 0.0))
+print(f"{x:.6f} {y:.6f} {z:.6f}")
+try:
+    UnitQuaternion(0.0, 0.0, 0.0, 0.0)
+except TfMathError as e:
+    print(e.kind)
+```
+
+```text
+1.000000 1.000000 0.000000
+DegenerateQuaternion
 ```
 
 ## Replay-testing a policy
@@ -578,8 +737,12 @@ Client errors derive from `cerulion.CerulionError`:
   variable string field of a received frame.
 - `SchemaError` - invalid schema documents, unknown schemas, or incompatible
   fixed layouts.
-- `BagError` - bag open or read failures: missing files, non-MCAP files,
-  truncated or unfinalized bags, and malformed records.
+- `BagError` - bag open, read or write failures: missing files, non-MCAP
+  files, truncated or unfinalized bags, unsupported wire header versions,
+  malformed records, and a written frame whose topic is unregistered or
+  reserved or whose `schema_hash` is not the topic's.
+- `TfMathError` - a `cerulion.tf` input the math cannot honour; the reason is
+  in `.kind`.
 
 Invalid arguments raise built-in exceptions instead: `TypeError` for a
 wrong argument type or a non-contiguous or non-byte buffer, `ValueError`

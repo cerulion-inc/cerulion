@@ -1354,6 +1354,7 @@ impl BagReader {
             total_len: self.bytes().len(),
             reader_id: self.reader_id,
             legacy: None,
+            last_user_log_time: 0,
         })
     }
 
@@ -1707,6 +1708,7 @@ impl BagReader {
             total_len: bytes.len(),
             reader_id: self.reader_id,
             legacy,
+            last_user_log_time: 0,
         })
     }
 
@@ -1799,10 +1801,12 @@ impl BagReader {
                 map_base: bytes.as_ptr() as usize,
                 map_len: bytes.len(),
                 end_offset: data_end,
+                last_log_time: 0,
             },
             total_len: bytes.len(),
             reader_id: self.reader_id,
             legacy,
+            last_user_log_time: 0,
         })
     }
 
@@ -2898,6 +2902,7 @@ struct FrameWalker<'a> {
     map_len: usize,
     /// The absolute file offset of the data section's end.
     end_offset: usize,
+    last_log_time: u64,
 }
 
 impl<'a> FrameWalker<'a> {
@@ -2915,6 +2920,7 @@ impl<'a> FrameWalker<'a> {
             map_base,
             map_len,
             end_offset: start + data_section.len(),
+            last_log_time: 0,
         }
     }
 
@@ -3019,6 +3025,7 @@ impl<'a> FrameWalker<'a> {
                             len: payload.len(),
                         },
                     };
+                    self.last_log_time = header.log_time;
                     return Ok(Some((header.channel_id, payload, span)));
                 }
                 Record::Chunk { header, data } => {
@@ -3121,6 +3128,7 @@ pub struct UserFrameWalk<'a> {
     reader_id: u64,
     /// For a version 1 bag: where each of its user frames was upgraded to.
     legacy: Option<&'a LegacyFrames>,
+    last_user_log_time: u64,
 }
 
 impl UserFrameWalk<'_> {
@@ -3141,6 +3149,7 @@ impl UserFrameWalk<'_> {
                             .decompressed_chunks
                             .get()
                             .map_or(0, |d| d.arena.len());
+                        self.last_user_log_time = self.walker.last_log_time;
                         return Ok(Some((
                             channel_id,
                             FrameSpan {
@@ -3168,6 +3177,7 @@ impl UserFrameWalk<'_> {
                     }
                 }
             }
+            self.last_user_log_time = self.walker.last_log_time;
             return Ok(Some((channel_id, span)));
         }
         Ok(None)
@@ -3178,6 +3188,15 @@ impl UserFrameWalk<'_> {
     /// underlying walk validates the mapping before yielding).
     pub fn topic(&self, channel_id: u16) -> &str {
         self.walker.topic(channel_id)
+    }
+
+    /// The MCAP `log_time` (ns) of the frame [`next_user_frame`](Self::next_user_frame)
+    /// yielded last: the time the recorder stamped, which is not the wire
+    /// header's `timestamp_ns`. `0` before the first frame; a skipped reserved
+    /// message does not change it. A walk resumed from a [`WalkPosition`]
+    /// starts again at `0` until its next frame.
+    pub fn last_log_time(&self) -> u64 {
+        self.last_user_log_time
     }
 
     /// The absolute bag offset this walk has read up to — the
@@ -3409,5 +3428,90 @@ mod advise_behind_tests {
             "the sweep left more than a tail uncovered"
         );
         assert!(covered <= (map_len & !(P - 1)));
+    }
+}
+
+#[cfg(test)]
+mod log_time_tests {
+    use super::BagReader;
+    use crate::{BagWriter, BagWriterConfig, TopicSchema, NONDETERMINISM_TOPIC};
+
+    fn topic(name: &str) -> TopicSchema {
+        TopicSchema {
+            topic: name.into(),
+            schema_name: "std_msgs/UInt8".into(),
+            schema_hash: 0xA,
+            wire_fixed_size: 0,
+        }
+    }
+
+    fn temp_bag(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cerulion_reader_log_time_{label}_{}.mcap",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn walk_yields_the_recorded_log_time_across_chunks_and_resumes() {
+        let path = temp_bag("chunks");
+        let mut writer = BagWriter::create(
+            &path,
+            BagWriterConfig::default(),
+            &[topic("/a"), topic("/b")],
+        )
+        .unwrap();
+        let written = [("/a", 500u64, 7u64), ("/b", 100, 8), ("/a", 300, 9)];
+        for (i, (name, log, publish)) in written.into_iter().enumerate() {
+            writer
+                .write_message(name, i as u32, log, publish, &[&[i as u8; 4]])
+                .unwrap();
+            if i == 1 {
+                writer.flush_chunk().unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let mut walk = reader.user_frames().unwrap();
+        assert_eq!(walk.last_log_time(), 0, "no frame yielded yet");
+        let mut seen = Vec::new();
+        while let Some((channel, _span)) = walk.next_user_frame().unwrap() {
+            seen.push((walk.topic(channel).to_string(), walk.last_log_time()));
+            walk = reader.resume_user_frames(walk.into_position()).unwrap();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("/a".to_string(), 500),
+                ("/b".to_string(), 100),
+                ("/a".to_string(), 300)
+            ]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_skipped_reserved_message_does_not_change_the_last_log_time() {
+        let path = temp_bag("reserved");
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &[topic("/a")]).unwrap();
+        writer.write_message("/a", 0, 500, 500, &[&[1; 4]]).unwrap();
+        writer
+            .write_message(NONDETERMINISM_TOPIC, 1, 900, 900, &[&[2; 4]])
+            .unwrap();
+        writer.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let mut walk = reader.user_frames().unwrap();
+        assert!(walk.next_user_frame().unwrap().is_some());
+        assert_eq!(walk.last_log_time(), 500);
+        assert!(walk.next_user_frame().unwrap().is_none());
+        assert_eq!(
+            walk.last_log_time(),
+            500,
+            "the trailing reserved message was skipped"
+        );
+        std::fs::remove_file(&path).ok();
     }
 }

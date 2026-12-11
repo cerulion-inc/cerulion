@@ -6,6 +6,7 @@ import sys
 import pytest
 
 import cerulion
+from cerulion.msgs.geometry_msgs import Vector3
 
 
 VECTOR3_MSG = "float64 x\nfloat64 y\nfloat64 z\n"
@@ -240,3 +241,742 @@ def test_close_invalidates_pending_iterators_but_not_yielded_records(fixture_bin
     with pytest.raises(StopIteration):
         next(records)
     assert (topic, first.raw) == ("/py_bag/a", oracle_frame(HASH_A, 0))
+
+
+FIXTURE_TOPICS = [
+    ("/py_bag/a", "py_bag/A", HASH_A, 0),
+    ("/py_bag/b", "py_bag/B", HASH_B, 0),
+    ("/py_bag/vec", Vector3),
+]
+LOG_A = [2_000_000_000 + sequence * 10_000_000 for sequence in range(5)]
+LOG_B = [2_000_000_000 + sequence * 10_000_000 for sequence in range(3)]
+
+
+def message_fields(path):
+    """The MCAP `(channel_id, sequence, log_time, publish_time)` of every
+    message whose frame sits verbatim in an uncompressed bag, by frame bytes."""
+    data = path.read_bytes()
+
+    def fields(frame):
+        at = data.find(frame)
+        assert at >= 22, "frame not found in the bag bytes"
+        return struct.unpack_from("<HIQQ", data, at - 22)
+
+    return fields
+
+
+def small_frame(sequence, timestamp_ns, schema_hash=HASH_A, body=b"01234567"):
+    total_size = cerulion.WIRE_HEADER_SIZE + len(body)
+    header = struct.pack("<QIIIIQQ", schema_hash, total_size, 0, 0, sequence, timestamp_ns, 0)
+    return header + body
+
+
+def test_record_log_time_defaults_to_the_wire_timestamp():
+    raw = oracle_frame(HASH_A, 2)
+    timestamp = 2_000_000_000 + 2 * 10_000_000
+    assert cerulion.Record(raw).log_time_ns == timestamp
+    assert cerulion.Record(raw, log_time_ns=None).log_time_ns == timestamp
+    assert cerulion.Record(raw, 5).log_time_ns == 5
+    assert cerulion.Record(raw, log_time_ns=0).log_time_ns == 0
+    assert cerulion.Record(raw, (1 << 64) - 1).log_time_ns == (1 << 64) - 1
+    with pytest.raises(ValueError, match="log_time_ns"):
+        cerulion.Record(raw, -1)
+    with pytest.raises(ValueError, match="log_time_ns"):
+        cerulion.Record(raw, 1 << 64)
+    with pytest.raises(TypeError, match="log_time_ns"):
+        cerulion.Record(raw, True)
+    with pytest.raises(TypeError, match="log_time_ns"):
+        cerulion.Record(raw, 1.5)
+
+    class Subclass(cerulion.Record):
+        def __init__(self, raw, extra):
+            super().__init__(raw)
+            self.extra = extra
+
+    assert Subclass(raw, 1).log_time_ns == timestamp
+
+
+def test_bag_reports_completeness_and_the_recorded_log_time(fixture_bin, tmp_path):
+    path = tmp_path / "bag.mcap"
+    write_bag(fixture_bin, path)
+    with cerulion.open_bag(path) as bag:
+        assert bag.completeness == "finalized"
+        records = list(bag.messages())
+        assert [record.log_time_ns for _, record in records] == [
+            LOG_A[0], LOG_B[0], LOG_A[1], LOG_A[2], LOG_B[1], LOG_A[3], LOG_B[2], LOG_A[4],
+            3_000_000_000,
+        ]
+        assert records[-1][1].timestamp_ns == 3_000_000_000
+        assert bag.metadata() == []
+        assert bag.attachments() == []
+    assert bag.completeness == "finalized"
+    with cerulion.open_bag(path, allow_unfinalized=True) as relaxed:
+        assert relaxed.completeness == "finalized"
+        assert [topic.count for topic in relaxed.topics()] == [5, 3, 1]
+        assert relaxed.topics()[0].schema_name == "py_bag/A"
+
+
+def test_messages_keep_the_records_inside_a_half_open_log_time_window(fixture_bin, tmp_path):
+    path = tmp_path / "bag.mcap"
+    write_bag(fixture_bin, path)
+    with cerulion.open_bag(path) as bag:
+
+        def keys(**window):
+            return [(topic, record.sequence) for topic, record in bag.messages(**window)]
+
+        assert keys(start_ns=LOG_A[1], end_ns=LOG_A[3]) == [
+            ("/py_bag/a", 1), ("/py_bag/a", 2), ("/py_bag/b", 1), ("/py_bag/b", 2),
+        ]
+        assert keys(start_ns=LOG_A[1] + 1, end_ns=LOG_A[3] - 1) == [
+            ("/py_bag/a", 2), ("/py_bag/b", 2),
+        ]
+        assert keys(start_ns=LOG_A[2], end_ns=LOG_A[2]) == []
+        assert keys(start_ns=LOG_A[2], end_ns=LOG_A[2] + 1) == [
+            ("/py_bag/a", 2), ("/py_bag/b", 2),
+        ]
+        assert keys(start_ns=3_000_000_000) == [("/py_bag/vec", 0)]
+        assert keys(end_ns=3_000_000_000) == keys()[:-1]
+        assert keys(end_ns=LOG_A[0]) == []
+        assert keys(end_ns=LOG_A[0] + 1) == [("/py_bag/a", 0), ("/py_bag/b", 0)]
+        assert keys(start_ns=3_000_000_001) == []
+        assert keys(start_ns=0, end_ns=(1 << 64) - 1) == keys()
+        assert len(keys()) == 9
+        both = [
+            (topic, record.sequence)
+            for topic, record in bag.messages(
+                ["/py_bag/b", "/py_bag/vec"], start_ns=LOG_B[1], end_ns=3_000_000_001
+            )
+        ]
+        assert both == [("/py_bag/b", 1), ("/py_bag/b", 2), ("/py_bag/vec", 0)]
+        with pytest.raises(ValueError, match="unknown topic"):
+            list(bag.messages("/py_bag/missing", start_ns=0))
+        early = bag.messages(end_ns=LOG_A[1] + 1)
+        late = bag.messages(start_ns=LOG_A[4])
+        assert next(late)[1].sequence == 4
+        assert [record.sequence for _, record in early] == [0, 0, 1, 1]
+        assert len(list(bag.messages(end_ns=LOG_A[1] + 1))) == 4
+
+
+def test_adjacent_windows_neither_repeat_nor_drop_a_boundary_record(fixture_bin, tmp_path):
+    path = tmp_path / "bag.mcap"
+    write_bag(fixture_bin, path)
+    with cerulion.open_bag(path) as bag:
+        everything = [(topic, record.raw) for topic, record in bag.messages()]
+        edges = [0, LOG_A[1], LOG_A[3], 3_000_000_000]
+        pieces = []
+        for start, end in zip(edges, edges[1:] + [None]):
+            pieces.append([(t, r.raw) for t, r in bag.messages(start_ns=start, end_ns=end)])
+        assert [len(piece) for piece in pieces] == [2, 4, 2, 1]
+        assert sorted(sum(pieces, [])) == sorted(everything)
+        assert len({raw for _, raw in sum(pieces, [])}) == len(everything)
+        for edge in edges[1:]:
+            before = {r.log_time_ns for _, r in bag.messages(end_ns=edge)}
+            after = {r.log_time_ns for _, r in bag.messages(start_ns=edge)}
+            assert before.isdisjoint(after) and max(before) < edge <= min(after)
+
+
+def test_a_record_at_the_largest_log_time_is_readable_without_an_end(tmp_path):
+    last = (1 << 64) - 1
+    path = tmp_path / "last.mcap"
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message("/t", small_frame(0, 1), log_time_ns=5)
+        writer.write_message("/t", small_frame(1, 2), log_time_ns=last)
+    cut = tmp_path / "last-unfinalized.mcap"
+    writer = cerulion.create_bag(cut, [("/t", "pkg/T", HASH_A, 0)])
+    writer.write_message("/t", small_frame(0, 1), log_time_ns=5)
+    writer.write_message("/t", small_frame(1, 2), log_time_ns=last)
+    writer.flush()
+    writer.abandon()
+    for bag in (cerulion.open_bag(path), cerulion.open_bag(cut, allow_unfinalized=True)):
+        with bag:
+            assert [r.sequence for _, r in bag.messages()] == [0, 1]
+            assert [r.sequence for _, r in bag.messages(start_ns=last)] == [1]
+            assert [r.sequence for _, r in bag.messages(start_ns=6, end_ns=None)] == [1]
+            assert [r.sequence for _, r in bag.messages(end_ns=last)] == [0]
+            assert [r.sequence for _, r in bag.messages(start_ns=last, end_ns=last)] == []
+
+
+def test_messages_window_arguments_are_validated(fixture_bin, tmp_path):
+    path = tmp_path / "bag.mcap"
+    write_bag(fixture_bin, path)
+    with cerulion.open_bag(path) as bag:
+        with pytest.raises(ValueError, match="after end_ns"):
+            bag.messages(start_ns=10, end_ns=9)
+        with pytest.raises(ValueError, match="start_ns"):
+            bag.messages(start_ns=-1)
+        with pytest.raises(ValueError, match="end_ns"):
+            bag.messages(end_ns=1 << 64)
+        with pytest.raises(TypeError, match="start_ns"):
+            bag.messages(start_ns=1.5)
+        with pytest.raises(TypeError, match="end_ns"):
+            bag.messages(end_ns="9")
+        with pytest.raises(TypeError, match="start_ns"):
+            bag.messages(start_ns=True)
+        with pytest.raises(TypeError):
+            bag.messages(None, 1, 2)
+        assert len(list(bag.messages(start_ns=5, end_ns=5))) == 0
+        with pytest.raises(ValueError):
+            bag._native.messages(None, 10, 9)
+
+
+def test_window_selects_by_log_time_not_file_order(tmp_path):
+    path = tmp_path / "unordered.mcap"
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        for sequence, log_time in enumerate([500, 100, 300, 200]):
+            writer.write_message(
+                "/t", small_frame(sequence, 9), log_time_ns=log_time
+            )
+    with cerulion.open_bag(path) as bag:
+        assert [r.log_time_ns for _, r in bag.messages()] == [500, 100, 300, 200]
+        assert [r.sequence for _, r in bag.messages(start_ns=150, end_ns=350)] == [2, 3]
+        assert [r.sequence for _, r in bag.messages(start_ns=100, end_ns=101)] == [1]
+        assert [r.sequence for _, r in bag.messages(start_ns=100, end_ns=100)] == []
+
+
+def test_bag_metadata_and_attachments_round_trip(tmp_path):
+    path = tmp_path / "meta.mcap"
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_metadata("run", {"robot": "r2", "build": "7"})
+        writer.write_message("/t", small_frame(0, 5))
+        writer.write_attachment("graph.yaml", "text/yaml", b"nodes: []\n")
+        writer.write_attachment("blob", "application/octet-stream", bytearray(b"\x00\x01"),
+                                log_time_ns=7, create_time_ns=8)
+        writer.write_metadata("empty", {})
+    with cerulion.open_bag(path) as bag:
+        assert bag.metadata() == [("run", {"build": "7", "robot": "r2"}), ("empty", {})]
+        assert list(bag.metadata()[0][1]) == ["build", "robot"]
+        assert bag.attachments() == [
+            ("graph.yaml", "text/yaml", b"nodes: []\n"),
+            ("blob", "application/octet-stream", b"\x00\x01"),
+        ]
+        assert all(isinstance(data, bytes) for _, _, data in bag.attachments())
+        assert len(list(bag.messages())) == 1
+    with pytest.raises(cerulion.BagError, match="closed"):
+        bag.metadata()
+    with pytest.raises(cerulion.BagError, match="closed"):
+        bag.attachments()
+    with pytest.raises(cerulion.BagError, match="closed"):
+        bag.messages()
+
+
+def without_optional_summary_indexes(data):
+    summary_start_at = len(data) - 8 - 4 - 8 - 8
+    (summary_start,) = struct.unpack_from("<Q", data, summary_start_at)
+    footer_start = summary_start_at - 9
+    kept = []
+    at = summary_start
+    while at < footer_start:
+        opcode, length = struct.unpack_from("<BQ", data, at)
+        if opcode not in (0x0A, 0x0D, 0x0E):
+            kept.append(data[at : at + 9 + length])
+        at += 9 + length
+    assert at == footer_start
+    footer = struct.pack("<BQQQI", 0x02, 20, summary_start, 0, 0)
+    return data[:summary_start] + b"".join(kept) + footer + data[-8:]
+
+
+def test_metadata_and_attachments_are_read_from_a_bag_without_summary_indexes(tmp_path):
+    path = tmp_path / "indexed.mcap"
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_metadata("run", {"robot": "r2"})
+        writer.write_message("/t", small_frame(0, 5))
+        writer.write_attachment("graph.yaml", "text/yaml", b"nodes: []\n")
+    stripped = tmp_path / "stripped.mcap"
+    stripped.write_bytes(without_optional_summary_indexes(path.read_bytes()))
+    assert stripped.stat().st_size < path.stat().st_size
+    with cerulion.open_bag(stripped) as bag:
+        assert bag.completeness == "finalized"
+        assert bag.metadata() == [("run", {"robot": "r2"})]
+        assert bag.attachments() == [("graph.yaml", "text/yaml", b"nodes: []\n")]
+        assert [t.count for t in bag.topics()] == [1]
+        assert len(list(bag.messages())) == 1
+
+
+def test_create_bag_copy_is_byte_identical_to_the_recorder(fixture_bin, tmp_path):
+    original = tmp_path / "bag.mcap"
+    write_bag(fixture_bin, original)
+    copy = tmp_path / "copy.mcap"
+    with cerulion.open_bag(original) as bag, cerulion.create_bag(copy, FIXTURE_TOPICS) as writer:
+        for topic, record in bag.messages():
+            writer.write_message(topic, record)
+    assert copy.read_bytes() == original.read_bytes()
+    assert writer.closed
+
+    again = tmp_path / "again.mcap"
+    vector_hash = vector3_schemas().schema_hash("geometry_msgs/Vector3")
+    explicit = [
+        ("/py_bag/a", "py_bag/A", HASH_A, 0),
+        ("/py_bag/b", "py_bag/B", HASH_B, 0),
+        ("/py_bag/vec", "geometry_msgs/Vector3", vector_hash, 24),
+    ]
+    with cerulion.open_bag(original) as bag, cerulion.create_bag(again, explicit) as writer:
+        for topic, record in bag.messages():
+            writer.write_message(
+                topic, record.raw, sequence=record.sequence,
+                log_time_ns=record.log_time_ns, publish_time_ns=record.timestamp_ns,
+            )
+    assert again.read_bytes() == original.read_bytes()
+
+
+def test_write_message_defaults_come_from_the_frame_and_never_a_clock(tmp_path):
+    path = tmp_path / "defaults.mcap"
+    frames = [small_frame(7, 1_000, body=bytes([i]) * 8) for i in range(4)]
+    with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message("/t", frames[0])
+        writer.write_message("/t", frames[1], publish_time_ns=4_000)
+        writer.write_message("/t", frames[2], sequence=99, log_time_ns=5_000)
+        writer.write_message(
+            "/t", cerulion.Record(frames[3], 6_000), sequence=3, publish_time_ns=7_000
+        )
+    fields = message_fields(path)
+    channel = fields(frames[0])[0]
+    assert fields(frames[0]) == (channel, 7, 1_000, 1_000)
+    assert fields(frames[1]) == (channel, 7, 4_000, 4_000)
+    assert fields(frames[2]) == (channel, 99, 5_000, 1_000)
+    assert fields(frames[3]) == (channel, 3, 6_000, 7_000)
+    again = tmp_path / "again.mcap"
+    with cerulion.create_bag(again, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message("/t", frames[0])
+        writer.write_message("/t", frames[1], publish_time_ns=4_000)
+        writer.write_message("/t", frames[2], sequence=99, log_time_ns=5_000)
+        writer.write_message(
+            "/t", cerulion.Record(frames[3], 6_000), sequence=3, publish_time_ns=7_000
+        )
+    assert again.read_bytes() == path.read_bytes()
+
+
+def test_write_message_accepts_a_received_frame(session, tmp_path):
+    topic = f"/cerulion_py/bagwrite/{os.getpid()}"
+    sub = session.subscriber(topic, depth=2)
+    pub = session.publisher(topic, HASH_A, max_payload_len=64)
+    pub.publish(b"frame-body", timestamp_ns=1234)
+    frame = sub.receive(5000)
+    assert frame is not None
+    path = tmp_path / "frame.mcap"
+    with cerulion.create_bag(path, [(topic, "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message(topic, frame)
+        writer.write_message(topic, frame.raw)
+        writer.write_message(topic, bytearray(frame.raw))
+    expected = bytes(frame.raw)
+    sequence, timestamp = frame.sequence, frame.timestamp_ns
+    frame.release()
+    with cerulion.open_bag(path) as bag:
+        records = [record for _, record in bag.messages()]
+    assert [record.raw for record in records] == [expected] * 3
+    assert all(record.sequence == sequence for record in records)
+    assert all(record.timestamp_ns == record.log_time_ns == timestamp == 1234 for record in records)
+
+
+def test_write_message_validates_the_frame_and_the_topic(tmp_path):
+    path = tmp_path / "bad.mcap"
+    writer = cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)])
+    good = small_frame(0, 1)
+    with pytest.raises(cerulion.BagError, match="shorter than the 40-byte"):
+        writer.write_message("/t", good[:39])
+    with pytest.raises(cerulion.BagError, match="total_size"):
+        writer.write_message("/t", good + b"\x00")
+    with pytest.raises(cerulion.BagError, match="total_size"):
+        writer.write_message("/t", good[:-1])
+    with pytest.raises(cerulion.BagError, match="not registered"):
+        writer.write_message("/unregistered", good)
+    with pytest.raises(TypeError, match="frame"):
+        writer.write_message("/t", "text")
+    with pytest.raises(TypeError, match="frame"):
+        writer.write_message("/t", 12)
+    with pytest.raises(TypeError, match="single-byte"):
+        writer.write_message("/t", memoryview(good).cast("B").cast("H"))
+    with pytest.raises(TypeError, match="log_time_ns"):
+        writer.write_message("/t", good, log_time_ns=1.5)
+    with pytest.raises(ValueError, match="publish_time_ns"):
+        writer.write_message("/t", good, publish_time_ns=-1)
+    with pytest.raises(OverflowError):
+        writer.write_message("/t", good, sequence=1 << 32)
+    writer.write_message("/t", good)
+    writer.finalize()
+    with cerulion.open_bag(path) as bag:
+        assert len(list(bag.messages())) == 1
+
+
+def write_two_frames(path, before_writes=None):
+    writer = cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)])
+    writer.register_topic("/late", "pkg/Late", HASH_B, 0)
+    if before_writes is not None:
+        before_writes(writer)
+    writer.write_message("/t", small_frame(0, 1, HASH_A))
+    writer.write_message("/late", small_frame(1, 2, HASH_B))
+    writer.finalize()
+
+
+def test_write_message_refuses_a_frame_whose_schema_hash_is_not_the_topics(tmp_path):
+    def refuse(writer):
+        with pytest.raises(cerulion.BagError, match="schema_hash") as refused:
+            writer.write_message("/t", small_frame(0, 1, HASH_B))
+        message = str(refused.value)
+        assert f"0x{HASH_B:016x}" in message and f"0x{HASH_A:016x}" in message
+        with pytest.raises(cerulion.BagError, match="schema_hash"):
+            writer.write_message("/late", small_frame(0, 1, HASH_A))
+        with pytest.raises(cerulion.BagError, match="schema_hash"):
+            writer.write_message("/t", small_frame(0, 1, 0))
+
+    write_two_frames(tmp_path / "refused.mcap", refuse)
+    write_two_frames(tmp_path / "reference.mcap")
+    assert (tmp_path / "refused.mcap").read_bytes() == (tmp_path / "reference.mcap").read_bytes()
+
+
+def test_write_message_refuses_the_reserved_channels(tmp_path):
+    def refuse(writer):
+        for topic in (
+            "__cerulion/nondeterminism",
+            "__cerulion/scheduler_trace",
+            "__cerulion/state",
+            "__cerulion/not_a_channel",
+        ):
+            for schema_hash in (0, HASH_A):
+                with pytest.raises(cerulion.BagError, match="reserved"):
+                    writer.write_message(topic, small_frame(0, 1, schema_hash))
+        with pytest.raises(cerulion.BagError, match="__cerulion/"):
+            writer.register_topic("__cerulion/nondeterminism", "pkg/T", HASH_A, 0)
+        with pytest.raises(cerulion.BagError, match="reserved"):
+            writer.write_message("__cerulion/nondeterminism", small_frame(0, 1, HASH_A))
+
+    write_two_frames(tmp_path / "refused.mcap", refuse)
+    write_two_frames(tmp_path / "reference.mcap")
+    assert (tmp_path / "refused.mcap").read_bytes() == (tmp_path / "reference.mcap").read_bytes()
+    with cerulion.open_bag(tmp_path / "refused.mcap") as bag:
+        assert [topic for topic, _ in bag.messages()] == ["/t", "/late"]
+
+
+def test_writer_lifecycle_and_closed_state(tmp_path):
+    path = tmp_path / "life.mcap"
+    writer = cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)])
+    assert not writer.closed
+    late = writer.register_topic("/late", "pkg/Late", HASH_B, 0)
+    later = writer.register_topic("/later", "pkg/Late", HASH_B, 8)
+    assert isinstance(late, int) and late != later
+    with pytest.raises(cerulion.BagError):
+        writer.register_topic("/late", "pkg/Late", HASH_B, 0)
+    with pytest.raises(cerulion.BagError, match="__cerulion/"):
+        writer.register_topic("__cerulion/mine", "pkg/Late", HASH_B, 0)
+    writer.write_message("/late", small_frame(0, 1, HASH_B))
+    writer.flush()
+    writer.finalize()
+    assert writer.closed
+    for call in (
+        lambda: writer.finalize(),
+        lambda: writer.flush(),
+        lambda: writer.write_message("/t", small_frame(0, 1)),
+        lambda: writer.write_metadata("m", {}),
+        lambda: writer.write_attachment("a", "text/plain", b""),
+        lambda: writer.register_topic("/x", "pkg/X", 1, 0),
+    ):
+        with pytest.raises(cerulion.BagError, match="finalized or abandoned"):
+            call()
+    writer.abandon()
+    with cerulion.open_bag(path) as bag:
+        assert bag.completeness == "finalized"
+        assert {t.name: t.count for t in bag.topics()} == {"/t": 0, "/late": 1, "/later": 0}
+
+
+def test_writer_context_manager_finalizes_or_abandons(tmp_path):
+    ok = tmp_path / "ok.mcap"
+    with cerulion.create_bag(ok, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message("/t", small_frame(0, 1))
+    assert writer.closed
+    with cerulion.open_bag(ok) as bag:
+        assert bag.completeness == "finalized"
+
+    early = tmp_path / "early.mcap"
+    with cerulion.create_bag(early, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+        writer.write_message("/t", small_frame(0, 1))
+        writer.finalize()
+    assert early.read_bytes() == ok.read_bytes(), "an already finalized writer is left alone"
+
+    crashed = tmp_path / "crashed.mcap"
+    with pytest.raises(RuntimeError, match="boom"):
+        with cerulion.create_bag(crashed, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+            writer.write_message("/t", small_frame(0, 1))
+            writer.flush()
+            writer.write_message("/t", small_frame(1, 2))
+            raise RuntimeError("boom")
+    assert writer.closed
+    with pytest.raises(cerulion.BagError, match="not finalized"):
+        cerulion.open_bag(crashed)
+    with cerulion.open_bag(crashed, allow_unfinalized=True) as bag:
+        assert bag.completeness == "truncated_at_chunk_boundary"
+        assert [r.sequence for _, r in bag.messages()] == [0], "only the flushed chunk survives"
+
+
+def recovered_bag(tmp_path, flushed=3):
+    path = tmp_path / "recovered.mcap"
+    writer = cerulion.create_bag(
+        path, [("/a", "pkg/A", HASH_A, 0), ("/b", "pkg/B", HASH_B, 0)]
+    )
+    for sequence in range(flushed):
+        topic, schema_hash = ("/a", HASH_A) if sequence % 2 == 0 else ("/b", HASH_B)
+        writer.write_message(
+            topic, small_frame(sequence, 100 + sequence, schema_hash), log_time_ns=1_000 - sequence
+        )
+        writer.flush()
+    writer.abandon()
+    return path
+
+
+def test_open_bag_allow_unfinalized_reads_a_bag_cut_at_a_chunk_boundary(tmp_path):
+    path = recovered_bag(tmp_path)
+    with pytest.raises(cerulion.BagError, match="not finalized"):
+        cerulion.open_bag(path)
+    with pytest.raises(cerulion.BagError, match="not finalized"):
+        cerulion.open_bag(path, allow_unfinalized=False)
+    with cerulion.open_bag(path, allow_unfinalized=True) as bag:
+        assert bag.completeness == "truncated_at_chunk_boundary"
+        assert bag.topics() == [
+            cerulion.TopicInfo("/a", "", HASH_A, 2),
+            cerulion.TopicInfo("/b", "", HASH_B, 1),
+        ]
+        records = list(bag.messages())
+        assert [(topic, r.sequence, r.log_time_ns) for topic, r in records] == [
+            ("/a", 0, 1_000), ("/b", 1, 999), ("/a", 2, 998),
+        ]
+        assert [r.raw for _, r in records] == [
+            small_frame(0, 100, HASH_A), small_frame(1, 101, HASH_B), small_frame(2, 102, HASH_A),
+        ]
+        assert [r.sequence for _, r in bag.messages("/a")] == [0, 2]
+        assert [r.sequence for _, r in bag.messages(["/b", "/a"])] == [0, 1, 2]
+        assert [r.sequence for _, r in bag.messages(start_ns=999, end_ns=1_000)] == [1]
+        assert [r.sequence for _, r in bag.messages(start_ns=999, end_ns=999)] == []
+        assert [r.sequence for _, r in bag.messages("/a", start_ns=999)] == [0]
+        assert [r.sequence for _, r in bag.messages("/a", end_ns=999)] == [2]
+        with pytest.raises(ValueError, match="unknown topic"):
+            bag.messages("/missing")
+        with pytest.raises(ValueError, match="unknown topic"):
+            bag.messages("__cerulion/scheduler_trace")
+        assert [(t, r.raw) for t, r in bag.messages()] == [(t, r.raw) for t, r in records]
+        first = bag.messages()
+        second = bag.messages("/b")
+        assert next(first)[0] == "/a"
+        assert next(second)[0] == "/b"
+        assert next(first)[0] == "/b"
+        with pytest.raises(cerulion.BagError, match="no summary"):
+            bag.metadata()
+        with pytest.raises(cerulion.BagError, match="no summary"):
+            bag.attachments()
+    assert bag.completeness == "truncated_at_chunk_boundary"
+    with pytest.raises(cerulion.BagError, match="closed"):
+        bag.topics()
+    with pytest.raises(cerulion.BagError, match="bag is closed"):
+        next(first)
+    with pytest.raises(StopIteration):
+        next(first)
+    with pytest.raises(cerulion.BagError, match="bag is closed"):
+        next(second)
+    with pytest.raises(cerulion.BagError, match="closed"):
+        bag.messages()
+
+
+def test_open_bag_allow_unfinalized_reads_a_torn_tail(tmp_path):
+    path = recovered_bag(tmp_path, flushed=4)
+    data = path.read_bytes()
+    last = small_frame(3, 103, HASH_B)
+    cut = data.find(last) + 12
+    assert cut > 12
+    torn = tmp_path / "torn.mcap"
+    torn.write_bytes(data[:cut])
+    with pytest.raises(cerulion.BagError):
+        cerulion.open_bag(torn)
+    with pytest.raises(cerulion.BagError):
+        cerulion.open_bag(torn, allow_unfinalized=False)
+    with cerulion.open_bag(torn, allow_unfinalized=True) as bag:
+        assert bag.completeness == "torn_tail"
+        assert [(t, r.sequence) for t, r in bag.messages()] == [
+            ("/a", 0), ("/b", 1), ("/a", 2),
+        ]
+        assert [t.count for t in bag.topics()] == [2, 1]
+
+    corrupted = bytearray(data)
+    corrupted[data.find(last) + len(last) - 1] ^= 0xFF
+    broken = tmp_path / "corrupt.mcap"
+    broken.write_bytes(bytes(corrupted))
+    with pytest.raises(cerulion.BagError, match="(?i)crc"):
+        cerulion.open_bag(broken)
+    with cerulion.open_bag(broken, allow_unfinalized=True) as bag:
+        assert bag.completeness == "torn_tail"
+        assert [r.sequence for _, r in bag.messages()] == [0, 1, 2]
+
+
+def test_open_bag_allow_unfinalized_refuses_an_unsupported_wire_header_version(tmp_path):
+    data = bytearray(recovered_bag(tmp_path).read_bytes())
+    descriptor = struct.pack("<QIH", HASH_A, 0, cerulion.WIRE_HEADER_VERSION)
+    assert data.count(descriptor) == 1
+    version_at = data.find(descriptor) + 12
+    data[version_at : version_at + 2] = struct.pack("<H", 9)
+    unsupported = tmp_path / "unsupported.mcap"
+    unsupported.write_bytes(bytes(data))
+    with pytest.raises(cerulion.BagError, match="wire header version 9"):
+        cerulion.open_bag(unsupported, allow_unfinalized=True)
+    with pytest.raises(cerulion.BagError, match="not finalized"):
+        cerulion.open_bag(unsupported)
+
+
+def test_open_bag_allow_unfinalized_still_refuses_what_is_not_a_bag(tmp_path):
+    empty = tmp_path / "empty.mcap"
+    empty.write_bytes(b"")
+    garbage = tmp_path / "garbage.mcap"
+    garbage.write_bytes(b"not an mcap bag at all")
+    for path in (empty, garbage, tmp_path / "missing.mcap"):
+        with pytest.raises(cerulion.BagError):
+            cerulion.open_bag(path, allow_unfinalized=True)
+    magic_only = tmp_path / "magic.mcap"
+    magic_only.write_bytes(recovered_bag(tmp_path).read_bytes()[:8])
+    with cerulion.open_bag(magic_only, allow_unfinalized=True) as bag:
+        assert bag.completeness == "truncated_at_chunk_boundary"
+        assert bag.topics() == []
+        assert list(bag.messages()) == []
+        with pytest.raises(ValueError, match="unknown topic"):
+            bag.messages("/a")
+    with pytest.raises(TypeError):
+        cerulion.open_bag(magic_only, True)
+
+
+def test_create_bag_accepts_every_topic_form(tmp_path):
+    vector_hash = cerulion.SchemaSet.builtins().schema_hash("geometry_msgs/Vector3")
+    path = tmp_path / "forms.mcap"
+    info = cerulion.TopicInfo("/from_info", "pkg/Info", HASH_B, 99)
+    topics = [
+        ("/four", "pkg/Four", HASH_A, 8),
+        ("/three", "pkg/Three", HASH_A),
+        ("/class", Vector3),
+        info,
+        {"topic": "/dict_class", "schema": Vector3},
+        {"name": "/dict_name", "schema_name": "pkg/Dict", "schema_hash": HASH_B, "wire_fixed_size": 4},
+    ]
+    with cerulion.create_bag(path, topics):
+        pass
+    with cerulion.open_bag(path) as bag:
+        assert [t.count for t in bag.topics()] == [0] * 6
+    with cerulion.create_bag(path, topics) as writer:
+        writer.write_message("/class", small_frame(0, 1, vector_hash))
+        writer.write_message("/dict_class", small_frame(0, 1, vector_hash))
+        writer.write_message("/from_info", small_frame(0, 1, HASH_B))
+        writer.write_message("/three", small_frame(0, 1, HASH_A))
+        writer.write_message("/four", small_frame(0, 1, HASH_A))
+        writer.write_message("/dict_name", small_frame(0, 1, HASH_B))
+    with cerulion.open_bag(path) as bag:
+        assert {t.name: (t.schema_name, t.schema_hash) for t in bag.topics()} == {
+            "/four": ("pkg/Four", HASH_A),
+            "/three": ("pkg/Three", HASH_A),
+            "/class": ("geometry_msgs/Vector3", vector_hash),
+            "/from_info": ("pkg/Info", HASH_B),
+            "/dict_class": ("geometry_msgs/Vector3", vector_hash),
+            "/dict_name": ("pkg/Dict", HASH_B),
+        }
+    schemas = vector3_schemas()
+    with cerulion.create_bag(tmp_path / "late.mcap") as writer:
+        assert isinstance(writer.register_topic("/v", Vector3), int)
+        assert isinstance(writer.register_topic("/w", "pkg/W", HASH_A), int)
+        assert isinstance(writer.register_topic("/x", "pkg/X", HASH_A, 16), int)
+        writer.write_message("/v", small_frame(0, 1, schemas.schema_hash("geometry_msgs/Vector3")))
+    class_bag = tmp_path / "class.mcap"
+    with cerulion.create_bag(class_bag, [("/v", Vector3)]):
+        pass
+    explicit = tmp_path / "explicit.mcap"
+    with cerulion.create_bag(explicit, [("/v", "geometry_msgs/Vector3", vector_hash, 24)]):
+        pass
+    assert class_bag.read_bytes() == explicit.read_bytes()
+
+
+def test_create_bag_rejects_bad_topics_and_options(tmp_path):
+    path = tmp_path / "rejects.mcap"
+    for topics, error in [
+        ("/not-a-list", TypeError),
+        ({"topic": "/t"}, TypeError),
+        ([("/only",)], TypeError),
+        ([("/t", "pkg/T", HASH_A, 0, 1)], TypeError),
+        ([("/t", "pkg/T")], TypeError),
+        ([("/t", Vector3, HASH_A)], TypeError),
+        ([("/t", Vector3, None, 24)], TypeError),
+        ([("/t", 5, HASH_A)], TypeError),
+        ([(5, "pkg/T", HASH_A)], TypeError),
+        ([("/t", "pkg/T", True)], TypeError),
+        ([("/t", "pkg/T", "hash")], TypeError),
+        ([{"topic": "/t", "schema_name": "pkg/T", "schema_hash": HASH_A, "extra": 1}], TypeError),
+        ([{"schema_name": "pkg/T", "schema_hash": HASH_A}], TypeError),
+        ([42], TypeError),
+        ([("/t", "pkg/T", HASH_A, 0), ("/t", "pkg/T", HASH_A, 0)], cerulion.BagError),
+        ([("__cerulion/own", "pkg/T", HASH_A, 0)], cerulion.BagError),
+        ([("/t", "pkg/T", 1 << 64, 0)], OverflowError),
+        ([("/t", "pkg/T", HASH_A, 1 << 32)], OverflowError),
+    ]:
+        with pytest.raises(error):
+            cerulion.create_bag(path, topics)
+        assert not path.exists(), "a refused topic list leaves no file behind"
+    ok = [("/t", "pkg/T", HASH_A, 0)]
+    for kwargs, error in [
+        ({"chunk_max_bytes": 0}, ValueError),
+        ({"chunk_max_bytes": -5}, ValueError),
+        ({"chunk_max_bytes": 1.5}, TypeError),
+        ({"chunk_max_bytes": True}, TypeError),
+        ({"compression": "gzip"}, ValueError),
+        ({"compression": ("zstd",)}, TypeError),
+        ({"compression": (None, 3)}, ValueError),
+        ({"compression": ("zstd", "high")}, TypeError),
+    ]:
+        with pytest.raises(error):
+            cerulion.create_bag(path, ok, **kwargs)
+    with pytest.raises(TypeError):
+        cerulion.create_bag(path, ok, 4096)
+    with pytest.raises(cerulion.BagError):
+        cerulion.create_bag(tmp_path / "no" / "such" / "dir" / "x.mcap", ok)
+
+
+def test_create_bag_chunking_and_compression_round_trip(tmp_path):
+    frames = [small_frame(i, 10 + i, body=bytes([i]) * 200) for i in range(20)]
+    sizes = {}
+    for label, kwargs in {
+        "plain": {},
+        "tiny-chunks": {"chunk_max_bytes": 64},
+        "none": {"compression": "none"},
+        "zstd": {"compression": "zstd"},
+        "zstd-level": {"compression": ("zstd", 9)},
+        "zstd-chunks": {"compression": "zstd", "chunk_max_bytes": 512},
+    }.items():
+        path = tmp_path / f"{label}.mcap"
+        with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)], **kwargs) as writer:
+            for frame in frames:
+                writer.write_message("/t", frame)
+        sizes[label] = path.stat().st_size
+        with cerulion.open_bag(path) as bag:
+            assert bag.completeness == "finalized", label
+            assert [r.raw for _, r in bag.messages()] == frames, label
+            assert [r.sequence for _, r in bag.messages(start_ns=15, end_ns=18)] == [5, 6, 7], label
+            assert bag.topics()[0].count == 20
+        with cerulion.open_bag(path, allow_unfinalized=True) as bag:
+            assert bag.completeness == "finalized"
+    assert sizes["plain"] == sizes["none"]
+    assert sizes["zstd"] < sizes["plain"] // 2
+    assert sizes["tiny-chunks"] > sizes["plain"]
+    assert (tmp_path / "plain.mcap").read_bytes() == (tmp_path / "none.mcap").read_bytes()
+
+
+def test_abandoned_compressed_bag_recovers_its_flushed_chunks(tmp_path):
+    path = tmp_path / "zstd-abandoned.mcap"
+    writer = cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)], compression="zstd")
+    for sequence in range(3):
+        writer.write_message("/t", small_frame(sequence, sequence))
+        writer.flush()
+    writer.write_message("/t", small_frame(3, 3))
+    writer.abandon()
+    with cerulion.open_bag(path, allow_unfinalized=True) as bag:
+        assert bag.completeness == "truncated_at_chunk_boundary"
+        assert [r.sequence for _, r in bag.messages()] == [0, 1, 2]
+
+
+def test_writer_is_deterministic_and_reads_no_clock(tmp_path):
+    def write(name):
+        path = tmp_path / name
+        with cerulion.create_bag(path, [("/t", "pkg/T", HASH_A, 0)]) as writer:
+            writer.write_metadata("m", {"k": "v"})
+            writer.write_message("/t", small_frame(0, 1))
+            writer.write_attachment("a", "text/plain", b"x")
+        return path.read_bytes()
+
+    assert write("one.mcap") == write("two.mcap")
