@@ -44292,7 +44292,7 @@ mod resim_namespace_tests {
         let file = open();
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .expect("the first lock is free");
-        let lock = SlotLock(file);
+        let lock = SlotLock::exclusive(file);
         let copy = lock.0.try_clone().expect("a second descriptor");
         drop(lock);
         let second = open();

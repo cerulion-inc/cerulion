@@ -974,7 +974,11 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // until the next creator; a re-created publisher joins the same
         // page. Pinned by the survivor test in `rmw_wait_event_test`.
         let mut publisher = publisher;
-        publisher.enable_doorbell_shared(cerulion_core::doorbell::default_namespace().as_str());
+        if !crate::replay::is_replay()
+            || std::env::var_os(cerulion_core::graph_replay::SOCKET_ENV).is_none()
+        {
+            publisher.enable_doorbell_shared(cerulion_core::doorbell::default_namespace().as_str());
+        }
         // The ROS-visible loan gate: a fixed type's plain loan OR the
         // windowed borrow. rclcpp routes `borrow_loaned_message` through
         // the rmw exactly when this is set.

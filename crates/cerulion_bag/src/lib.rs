@@ -48,6 +48,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod catalog;
+pub mod edit_output;
 pub mod error;
 pub mod hash_remap;
 pub mod producers;
