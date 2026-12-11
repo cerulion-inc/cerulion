@@ -704,13 +704,18 @@ def _fill_message(message, layout, values, encoded_values):
             message[field.name] = values[field.name]
 
 
-def _encode_message(schemas, name, values, timestamp_ns):
+def _encode_message(schemas, name, values, timestamp_ns, sequence=0):
     """The complete wire frame for ``values`` in an owned ``bytearray``:
     nested bodies and `publish_frame()` callers need the bytes;
     `Publisher.publish()` encodes straight into its loan instead."""
     layout, values, encoded_values, var_lens = _plan_message(schemas, name, values)
     frame = bytearray(
-        schemas._native.begin_frame(name, var_lens, 0 if timestamp_ns is None else timestamp_ns)
+        schemas._native.begin_frame(
+            name,
+            var_lens,
+            0 if timestamp_ns is None else timestamp_ns,
+            sequence,
+        )
     )
     body = memoryview(frame)[_native.WIRE_HEADER_SIZE:]
     descriptors = _descriptors_from_body(layout, body)

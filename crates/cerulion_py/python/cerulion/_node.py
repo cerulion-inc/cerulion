@@ -23,6 +23,7 @@ from typing import (
 )
 
 from cerulion._events import _EVENT_TYPES
+from cerulion._external import ExternalSource, RawIngress
 from cerulion._native import WIRE_HEADER_SIZE
 from cerulion._state import State
 from cerulion._typed import (
@@ -66,6 +67,35 @@ class NodeContext(Protocol):
 
     def request_shutdown(self) -> None: ...
 
+    def raw_ingress(self) -> RawIngress: ...
+
+
+class _NodeContext:
+    def __init__(self, host: Any, schemas: SchemaSet):
+        self._host = host
+        self._schemas = schemas
+
+    def now_ns(self) -> int:
+        return self._host.now_ns()
+
+    def virt_ns(self) -> int | None:
+        return self._host.virt_ns()
+
+    def ext_ns(self) -> int | None:
+        return self._host.ext_ns()
+
+    def real_ns(self) -> int:
+        return self._host.real_ns()
+
+    def env(self, name: str, default: str | None = None) -> str | None:
+        return self._host.env(name, default)
+
+    def request_shutdown(self) -> None:
+        self._host.request_shutdown()
+
+    def raw_ingress(self) -> RawIngress:
+        return RawIngress(self._host.raw_ingress(), self._schemas, self.now_ns)
+
 
 _HOST_METHODS = (
     "now_ns",
@@ -73,11 +103,12 @@ _HOST_METHODS = (
     "ext_ns",
     "real_ns",
     "request_shutdown",
+    "raw_ingress",
     "env",
     "loan",
     "publish",
 )
-_LIFECYCLE = ("tick", "init", "shutdown")
+_LIFECYCLE = ("tick", "init", "shutdown", "external_source")
 _CUSTOM_STATE_HOOKS = ("capture_state", "restore_state")
 
 
@@ -284,7 +315,7 @@ class _Port:
     def __set_name__(self, owner, name):
         self.owner = owner
         self.name = name
-        ports: "list[Any]" = list(getattr(owner, "__cerulion_declared_ports__", ()))
+        ports: list[_Port] = list(getattr(owner, "__cerulion_declared_ports__", ()))
         ports.append(self)
         owner.__cerulion_declared_ports__ = ports
 
@@ -823,15 +854,18 @@ def param(type=None, /, *, default, min=None, max=None, description=None, **rese
     return Param(param_type, default, min, max, description)
 
 
-def _policy(period_ms, trigger, sync_window_ms, unbounded_sync):
+def _policy(period_ms, trigger, sync_window_ms, unbounded_sync, external):
     _flag("unbounded_sync", unbounded_sync)
-    selected = unbounded_sync + sum(
+    _flag("external", external)
+    selected = unbounded_sync + external + sum(
         value is not None for value in (period_ms, trigger, sync_window_ms)
     )
     if selected > 1:
         raise TypeError("exactly one scheduling policy must be selected")
     if selected == 0:
         return {}
+    if external:
+        return {"external": True}
     if period_ms is not None:
         return {"period_ms": _positive_int("period_ms", period_ms)}
     if trigger is not None:
@@ -972,6 +1006,7 @@ def node(
     trigger=None,
     sync_window_ms=None,
     unbounded_sync=False,
+    external=False,
     tick_within_ms=None,
     throttle_ms=None,
     allow_non_deterministic=False,
@@ -980,13 +1015,14 @@ def node(
     """Declare a node class and its scheduling policy: exactly one of
     ``period_ms``, ``trigger`` (the data-trigger input), ``sync_window_ms`` or
     ``unbounded_sync`` (fire once both or all ``input(trigger=True)`` inputs
-    have a new frame, however long that takes), or a single
-    ``input(trigger=True)``.
+    have a new frame, however long that takes), ``external=True``, or a
+    single ``input(trigger=True)``. An external node must define
+    ``external_source(self) -> ExternalSource`` and cannot have trigger inputs.
 
     ``allow_non_deterministic`` and ``uses_live_io`` are the determinism-check
     flags of a Rust node: they mark the class and change no runtime
     behavior."""
-    policy = _policy(period_ms, trigger, sync_window_ms, unbounded_sync)
+    policy = _policy(period_ms, trigger, sync_window_ms, unbounded_sync, external)
     for name, value in (
         ("tick_within_ms", tick_within_ms),
         ("throttle_ms", throttle_ms),
@@ -1077,6 +1113,21 @@ def node(
                 "cannot combine input(trigger=True) with period_ms: trigger inputs "
                 "define a data-driven policy, which conflicts with a time-driven one"
             )
+        if external and trigger_inputs:
+            raise TypeError("cannot combine input(trigger=True) with external=True")
+        missing = object()
+        source = inspect.getattr_static(cls, "external_source", missing)
+        if external:
+            if not inspect.isfunction(source) or inspect.iscoroutinefunction(source):
+                raise TypeError(
+                    "an external node must define external_source(self) -> ExternalSource"
+                )
+            try:
+                inspect.signature(source).bind(object())
+            except TypeError as error:
+                raise TypeError("external_source must be callable with only self") from error
+        elif source is not missing:
+            raise TypeError("external_source is only valid on an external=True node")
         if "data_trigger" in policy and any(name != trigger for name in trigger_inputs):
             raise TypeError(
                 f"node(trigger={trigger!r}) conflicts with input(trigger=True) on "
@@ -1137,7 +1188,7 @@ def node(
                     "state_fields": [field._spec() for field in state_fields],
                     "custom_state": custom_state,
                     "accumulate_caps": [port.accumulate_cap for port in inputs],
-                    "external": False,
+                    "external": bool(effective_policy.get("external")),
                 },
                 separators=(",", ":"),
             )
@@ -1210,14 +1261,16 @@ def node(
 
         cls.__cerulion_info__ = staticmethod(info)
 
-        def _node_ctx(self) -> Any:
+        def _node_ctx(self) -> NodeContext:
             ctx = self.__dict__.get("_cer_ctx")
             if (
                 ctx is None
                 and _PENDING_BINDING is not None
                 and isinstance(self, _PENDING_BINDING[0])
             ):
-                return _PENDING_BINDING[2]
+                ctx = _PENDING_BINDING[2]
+            if ctx is None:
+                raise RuntimeError("node context is no longer alive")
             return ctx
 
         def now_ns(self):
@@ -1237,6 +1290,9 @@ def node(
 
         def request_shutdown(self):
             return _node_ctx(self).request_shutdown()
+
+        def raw_ingress(self) -> RawIngress:
+            return _node_ctx(self).raw_ingress()
 
         # The output is positional-only, so a variable field named `name` (or
         # any other parameter name) is still reachable as a keyword argument.
@@ -1294,6 +1350,7 @@ def node(
         cls.real_ns = real_ns
         cls.env = env
         cls.request_shutdown = request_shutdown
+        cls.raw_ingress = raw_ingress
         cls.loan = loan
         cls.publish = publish
         return cls
@@ -1304,7 +1361,6 @@ def node(
 class _Runtime:
     def __init__(self, cls, ctx, schemas=None, workspace=None, node_dir=None, params=None):
         self.cls = cls
-        self.ctx = ctx
         self.node_dir = node_dir
         if schemas is None:
             # The set `cerulion.msgs` hands this node's classes from: the
@@ -1314,6 +1370,8 @@ class _Runtime:
             root = workspace or ctx.env("CERULION_WORKSPACE", None)
             schemas = _schemas_for(root) if root else _message_set()
         self.schemas = schemas
+        ctx = _NodeContext(ctx, self.schemas)
+        self.ctx = ctx
         # The host's resolved values over the declared defaults, bound before
         # the class's own `__init__` so that a param reads its run value from
         # the first line of user code while still honoring standard `cls()`.
@@ -1570,6 +1628,17 @@ class _Runtime:
             self.instance.__dict__.clear()
             self.instance.__dict__.update(prev_dict)
             raise
+
+    def external_source(self) -> tuple[str, int]:
+        if not self.cls.__cerulion_policy__.get("external"):
+            raise RuntimeError("node does not declare external=True")
+        if self.node_dir is not None:
+            _IMPORTS.activate(self.node_dir)
+        source = self.instance.external_source()
+        if not isinstance(source, ExternalSource):
+            raise TypeError("external_source() must return an ExternalSource")
+        self.instance._cer_external = source
+        return source.kind, source.fd
 
     def on_event(self, method, kind, fields):
         if self.node_dir is not None:
