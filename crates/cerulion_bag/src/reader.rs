@@ -1532,7 +1532,29 @@ impl BagReader {
             let mut pos = 0usize;
             while pos + 9 <= body.len() {
                 let opcode = body[pos];
-                let len = u64::from_le_bytes(body[pos + 1..pos + 9].try_into().unwrap()) as usize;
+                if opcode == crate::record::op::CHUNK {
+                    return Err(BagError::Malformed {
+                        reason: "nested chunk inside a chunk body is invalid".to_string(),
+                    });
+                }
+                if opcode < 0x80
+                    && !matches!(
+                        opcode,
+                        crate::record::op::SCHEMA
+                            | crate::record::op::CHANNEL
+                            | crate::record::op::MESSAGE
+                    )
+                {
+                    return Err(BagError::Malformed {
+                        reason: format!(
+                            "record opcode 0x{opcode:02x} is not valid inside a chunk body"
+                        ),
+                    });
+                }
+                let len_u64 = u64::from_le_bytes(body[pos + 1..pos + 9].try_into().unwrap());
+                let len = usize::try_from(len_u64).map_err(|_| BagError::Malformed {
+                    reason: format!("record length {len_u64} inside chunk overflows"),
+                })?;
                 let rec_start = pos + 9;
                 let rec_end = rec_start
                     .checked_add(len)
@@ -1549,10 +1571,8 @@ impl BagReader {
                     });
                 }
                 pos = rec_end;
-                if opcode == crate::record::op::CHUNK {
-                    return Err(BagError::Malformed {
-                        reason: "nested chunk inside a chunk body is invalid".to_string(),
-                    });
+                if opcode >= 0x80 {
+                    continue;
                 }
                 let rec = mcap::parse_record(opcode, &body[rec_start..rec_end])?;
                 validate_record(rec, schemas, channels)?;
@@ -2613,8 +2633,35 @@ impl<'a> BoundedMessageIter<'a> {
                         });
                     } else {
                         let opcode = buf[*pos];
-                        let len = u64::from_le_bytes(buf[*pos + 1..*pos + 9].try_into().unwrap())
-                            as usize;
+                        if opcode == crate::record::op::CHUNK {
+                            self.done = true;
+                            return Err(BagError::Malformed {
+                                reason: "nested chunk inside a chunk body is invalid".to_string(),
+                            });
+                        }
+                        if opcode < 0x80
+                            && !matches!(
+                                opcode,
+                                crate::record::op::SCHEMA
+                                    | crate::record::op::CHANNEL
+                                    | crate::record::op::MESSAGE
+                            )
+                        {
+                            self.done = true;
+                            return Err(BagError::Malformed {
+                                reason: format!(
+                                    "record opcode 0x{opcode:02x} is not valid inside a chunk body"
+                                ),
+                            });
+                        }
+                        let len_u64 =
+                            u64::from_le_bytes(buf[*pos + 1..*pos + 9].try_into().unwrap());
+                        let len = usize::try_from(len_u64).map_err(|_| {
+                            self.done = true;
+                            BagError::Malformed {
+                                reason: format!("record length {len_u64} inside chunk overflows"),
+                            }
+                        })?;
                         let rec_start = *pos + 9;
                         let rec_end = rec_start.checked_add(len).ok_or_else(|| {
                             self.done = true;
@@ -2645,11 +2692,9 @@ impl<'a> BoundedMessageIter<'a> {
                     // Chunk finished; keep `self.active_chunk` as None so its buffer drops.
                     continue;
                 };
-                if opcode == crate::record::op::CHUNK {
-                    self.done = true;
-                    return Err(BagError::Malformed {
-                        reason: "nested chunk inside a chunk body is invalid".to_string(),
-                    });
+                if opcode >= 0x80 {
+                    self.active_chunk = Some(chunk);
+                    continue;
                 }
                 let result = {
                     let buf = match &chunk {
@@ -2724,7 +2769,7 @@ impl<'a> BoundedMessageIter<'a> {
                 }
             })?;
             if body_end > self.bytes.len() {
-                if opcode == crate::record::op::CHUNK {
+                if self.ignore_end_magic && opcode == crate::record::op::CHUNK {
                     let avail = &self.bytes[body_start..];
                     if avail.len() >= crate::record::CHUNK_HEADER_LEN {
                         let compression_len = u32::from_le_bytes(avail[28..32].try_into().unwrap());

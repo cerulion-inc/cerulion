@@ -764,6 +764,67 @@ fn torn_uncompressed_chunk_recovers_every_complete_record_before_the_tear() {
     let got_seqs: Vec<u32> = msgs.iter().map(|m| m.sequence).collect();
     assert_eq!(got_seqs, vec![0, 1, 2, 3]);
     assert_eq!(got_seqs, upstream_seqs(boundary_bytes));
+
+    let strict_items: Vec<_> = r.messages().unwrap().collect();
+    assert_eq!(strict_items.len(), 1);
+    assert!(strict_items[0].is_err());
+}
+
+#[test]
+fn torn_uncompressed_chunk_rejects_invalid_inner_opcodes_without_panicking() {
+    use cerulion_bag::BagCompleteness as C;
+    use cerulion_bag::BagError;
+
+    let build_torn_bag_with_inner = |inner: &[u8]| -> Vec<u8> {
+        let mut bag = Vec::new();
+        bag.extend_from_slice(&cerulion_bag::record::MAGIC);
+        cerulion_bag::record::encode_header(&mut bag, cerulion_bag::PROFILE, "invalid_inner_test");
+        cerulion_bag::record::encode_channel(&mut bag, 1, 0, "/a", "raw", &[]);
+        let declared_body_len = (inner.len() + 64) as u64;
+        cerulion_bag::record::encode_chunk_header(
+            &mut bag,
+            10,
+            20,
+            declared_body_len,
+            0,
+            "",
+            declared_body_len,
+        );
+        bag.extend_from_slice(inner);
+        bag
+    };
+
+    let mut bad_attachment = Vec::new();
+    bad_attachment.push(cerulion_bag::record::op::ATTACHMENT);
+    let mut att_body = Vec::new();
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    att_body.extend_from_slice(&0u32.to_le_bytes());
+    att_body.extend_from_slice(&0u32.to_le_bytes());
+    att_body.extend_from_slice(&0u64.to_le_bytes());
+    bad_attachment.extend_from_slice(&(att_body.len() as u64).to_le_bytes());
+    bad_attachment.extend_from_slice(&att_body);
+
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&bad_attachment));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+        "invalid inner attachment must report TornTail(Malformed); got {completeness:?}"
+    );
+
+    let mut partial_nested_chunk = Vec::new();
+    partial_nested_chunk.push(cerulion_bag::record::op::CHUNK);
+    partial_nested_chunk.extend_from_slice(&32u64.to_le_bytes());
+    partial_nested_chunk.extend_from_slice(&[0u8; 4]);
+
+    let r = BagReader::from_bytes(build_torn_bag_with_inner(&partial_nested_chunk));
+    let (msgs, completeness) = r.recover_messages().unwrap();
+    assert!(msgs.is_empty());
+    assert!(
+        matches!(completeness, C::TornTail(BagError::Malformed { .. })),
+        "incomplete nested chunk must report TornTail(Malformed); got {completeness:?}"
+    );
 }
 
 #[test]
