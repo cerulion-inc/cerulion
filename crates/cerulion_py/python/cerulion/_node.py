@@ -6,6 +6,7 @@ import importlib.machinery
 import inspect
 import json
 import math
+import operator
 import os
 import struct
 import sys
@@ -13,6 +14,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
+    Iterator,
     Literal,
     Protocol,
     TypeVar,
@@ -22,6 +24,7 @@ from typing import (
 
 from cerulion._events import _EVENT_TYPES
 from cerulion._native import WIRE_HEADER_SIZE
+from cerulion._state import State
 from cerulion._typed import (
     Message,
     SchemaSet,
@@ -75,6 +78,7 @@ _HOST_METHODS = (
     "publish",
 )
 _LIFECYCLE = ("tick", "init", "shutdown")
+_CUSTOM_STATE_HOOKS = ("capture_state", "restore_state")
 
 
 class _NodeImports:
@@ -272,6 +276,7 @@ class _Port:
             schema, "input" if input_port else "output"
         )
         self.input_port = input_port
+        self.accumulate_cap = kwargs.pop("accumulate_cap", None)
         self.kwargs = kwargs
         self.name = None
         self.owner = None
@@ -279,7 +284,7 @@ class _Port:
     def __set_name__(self, owner, name):
         self.owner = owner
         self.name = name
-        ports = list(getattr(owner, "__cerulion_declared_ports__", ()))
+        ports: "list[Any]" = list(getattr(owner, "__cerulion_declared_ports__", ()))
         ports.append(self)
         owner.__cerulion_declared_ports__ = ports
 
@@ -318,7 +323,7 @@ class Input(_Port, Generic[M]):
         def __get__(self, instance: None, owner: Any = None) -> "Input[M]": ...
         @overload
         def __get__(self, instance: object, owner: Any = None) -> "M | None": ...
-        def __get__(self, instance, owner=None): ...
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
 
 
 class Output(_Port, Generic[M]):
@@ -331,9 +336,163 @@ class Output(_Port, Generic[M]):
         def __get__(self, instance: None, owner: Any = None) -> "Output[M]": ...
         @overload
         def __get__(self, instance: object, owner: Any = None) -> M: ...
-        def __get__(self, instance, owner=None): ...
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
 
 
+class AccumulateInput(_Port, Generic[M]):
+    """An accumulate input: inside ``tick()`` it reads as an ``Accumulated``
+    of every frame that arrived since the node last fired."""
+
+    if TYPE_CHECKING:
+
+        @overload
+        def __get__(self, instance: None, owner: Any = None) -> "AccumulateInput[M]": ...
+        @overload
+        def __get__(self, instance: object, owner: Any = None) -> "Accumulated[M]": ...
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
+
+
+class Accumulated(Generic[M]):
+    """Every frame an ``input(accumulate=True)`` collected since the node last
+    fired, oldest first. Valid inside ``tick()`` only: the views read the
+    frames in place and are detached when the tick ends.
+
+    ``dropped`` counts the frames the cap dropped since the previous fire and
+    ``dropped_total`` all of them since the node started."""
+
+    def __init__(self, name: str, dropped: int, dropped_total: int):
+        self._name = name
+        self._dropped = dropped
+        self._dropped_total = dropped_total
+        self._views: "list[Any]" = []
+        self._raws: "list[Any]" = []
+        self._alive = True
+
+    def _live(self):
+        if not self._alive:
+            raise RuntimeError(
+                f"accumulated input '{self._name}' is only valid inside tick()"
+            )
+
+    def _detach(self):
+        for view in self._views:
+            view._detach()
+        self._views = []
+        self._raws = []
+        self._alive = False
+
+    def __len__(self):
+        self._live()
+        return len(self._views)
+
+    def __bool__(self):
+        self._live()
+        return bool(self._views)
+
+    def __iter__(self) -> "Iterator[M]":
+        self._live()
+
+        def _walk():
+            for index in range(len(self._views)):
+                self._live()
+                yield self._views[index]
+
+        return _walk()
+
+    def __getitem__(self, index: int) -> M:
+        self._live()
+        try:
+            position = operator.index(index)
+        except TypeError:
+            raise TypeError(
+                f"accumulated input '{self._name}' indices must be integers, not "
+                f"{type(index).__name__}"
+            ) from None
+        count = len(self._views)
+        if not -count <= position < count:
+            raise IndexError(
+                f"accumulated input '{self._name}' index {position} out of range for "
+                f"{count} frames"
+            )
+        return self._views[position]
+
+    @property
+    def dropped(self) -> int:
+        self._live()
+        return self._dropped
+
+    @property
+    def dropped_total(self) -> int:
+        self._live()
+        return self._dropped_total
+
+
+_ACCEPTED = (
+    "With accumulate=True the accepted keys are cap=N, backpressure='drop_oldest' "
+    "and expect_within_ms=N."
+)
+_DEFAULT_CAP = 10
+_MAX_CAP = 64
+
+
+def _accumulate_refusal(why):
+    return TypeError(f"{why} {_ACCEPTED}")
+
+
+def _accumulate_cap(cap, trigger, backpressure, depth, consume):
+    """The resolved cap of an accumulate input, refusing every key that does
+    not fit one. Mirrors the checks of `#[input(accumulate)]`."""
+    if trigger:
+        raise _accumulate_refusal(
+            "input(accumulate=True) cannot be combined with trigger=True: a trigger "
+            "input already serves every frame, one fire per frame."
+        )
+    if backpressure == "block":
+        raise _accumulate_refusal(
+            "input(accumulate=True) cannot be combined with backpressure='block': an "
+            "accumulate input drops its oldest frames at the cap, while 'block' paces "
+            "the producer instead."
+        )
+    if isinstance(backpressure, dict):
+        raise _accumulate_refusal(
+            "input(accumulate=True) cannot be combined with backpressure={'sample': N}: "
+            "decimation would drop the frames accumulate keeps."
+        )
+    if depth is not None:
+        raise _accumulate_refusal(
+            "input(accumulate=True) takes cap=N, not depth: the cap is the input's "
+            "queue depth."
+        )
+    if consume is not None:
+        raise _accumulate_refusal(
+            "input(accumulate=True) cannot be combined with consume=...: an accumulate "
+            "input serves every frame since the last fire, so it has no consume mode."
+        )
+    if cap is None:
+        return _DEFAULT_CAP
+    if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= _MAX_CAP:
+        raise ValueError(f"cap must be in 1..={_MAX_CAP} (got {cap}). {_ACCEPTED}")
+    return cap
+
+
+@overload
+def input(
+    schema: "type[M]",
+    *,
+    accumulate: Literal[True],
+    cap: "int | None" = None,
+    expect_within_ms: "int | None" = None,
+    backpressure: 'Literal["drop_oldest"] | None' = None,
+) -> "AccumulateInput[M]": ...
+@overload
+def input(
+    schema: str,
+    *,
+    accumulate: Literal[True],
+    cap: "int | None" = None,
+    expect_within_ms: "int | None" = None,
+    backpressure: 'Literal["drop_oldest"] | None' = None,
+) -> "AccumulateInput[Any]": ...
 @overload
 def input(
     schema: "type[M]",
@@ -362,6 +521,8 @@ def input(
     expect_within_ms=None,
     backpressure=None,
     consume=None,
+    accumulate=False,
+    cap=None,
 ):
     """Declare an input port of message class ``schema`` (from
     ``cerulion.msgs``). A schema name in quotes is the escape hatch for a
@@ -369,11 +530,18 @@ def input(
 
     ``consume`` applies to a trigger input: ``"fifo"`` (the default) fires
     once per queued frame, ``"latest"`` (a data-trigger node only) drains the
-    queue and fires once on the newest frame."""
-    if depth is not None and (
-        isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 64
-    ):
-        raise ValueError("depth must be between 1 and 64")
+    queue and fires once on the newest frame.
+
+    ``accumulate=True`` collects every frame since the node last fired, up to
+    ``cap`` (1 to 64, default 10; the oldest drop first), and reads inside
+    ``tick()`` as a ``cerulion.Accumulated``. It never fires the node."""
+    if not isinstance(accumulate, bool):
+        raise TypeError(f"accumulate must be True or False, got {accumulate!r}")
+    if cap is not None and not accumulate:
+        raise TypeError(
+            "cap applies only to input(accumulate=True). For the queue size of a plain "
+            "input, use depth=N."
+        )
     if not isinstance(trigger, bool):
         raise TypeError(f"trigger must be True or False, got {trigger!r}")
     if expect_within_ms is not None:
@@ -388,6 +556,22 @@ def input(
         raise ValueError(f"unknown backpressure policy: {backpressure}")
     if consume not in (None, "fifo", "latest"):
         raise ValueError(f"consume must be 'fifo' or 'latest', got {consume!r}")
+    if accumulate:
+        cap = _accumulate_cap(cap, trigger, backpressure, depth, consume)
+        return AccumulateInput(
+            schema,
+            input_port=True,
+            accumulate_cap=cap,
+            depth=cap,
+            trigger=False,
+            expect_within_ms=expect_within_ms,
+            backpressure=backpressure,
+            consume=None,
+        )
+    if depth is not None and (
+        isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 64
+    ):
+        raise ValueError("depth must be between 1 and 64")
     return Input(
         schema,
         input_port=True,
@@ -666,6 +850,65 @@ def _reserved_name(name):
     )
 
 
+def _mro_descriptor_kind(value):
+    if isinstance(value, _Port):
+        return "port"
+    if isinstance(value, Param):
+        return "param"
+    if isinstance(value, State):
+        return "state"
+    return None
+
+
+def _check_mro_descriptor_collisions(cls):
+    checked = set()
+    for klass in cls.__mro__:
+        for attr in vars(klass):
+            if attr in checked:
+                continue
+            checked.add(attr)
+            if _mro_descriptor_kind(inspect.getattr_static(cls, attr)) is None:
+                continue
+            kinds = {
+                kind
+                for base in cls.__mro__
+                if attr in vars(base)
+                for kind in (_mro_descriptor_kind(vars(base)[attr]),)
+                if kind is not None
+            }
+            if "state" in kinds and len(kinds) > 1:
+                raise TypeError(
+                    f"state field {attr!r} has the same name as a port or a param"
+                )
+            if kinds == {"port", "param"}:
+                raise TypeError(f"duplicate port or param name: {attr}")
+
+
+def _check_custom_hook(cls, name):
+    raw = inspect.getattr_static(cls, name, None)
+    if raw is None:
+        return False
+    if isinstance(raw, (staticmethod, classmethod, property)):
+        raise TypeError(
+            f"{name}() must be a plain synchronous method, not {type(raw).__name__}"
+        )
+    if not callable(raw):
+        raise TypeError(f"{name}() must be a callable method")
+    if (
+        inspect.iscoroutinefunction(raw)
+        or inspect.isgeneratorfunction(raw)
+        or inspect.isasyncgenfunction(raw)
+    ):
+        raise TypeError(f"{name}() must be a synchronous method, not async or a generator")
+    sig = inspect.signature(raw)
+    sample_args = (object(),) if name == "capture_state" else (object(), b"")
+    try:
+        sig.bind(*sample_args)
+    except TypeError as exc:
+        raise TypeError(f"{name}() has incompatible signature: {exc}") from exc
+    return True
+
+
 def _declared_params(cls):
     params = []
     for klass in reversed(cls.__mro__):
@@ -761,6 +1004,7 @@ def node(
         for reserved in _HOST_METHODS:
             if reserved in cls.__dict__:
                 raise TypeError(f"reserved method name: {reserved}")
+        _check_mro_descriptor_collisions(cls)
         ports = list(getattr(cls, "__cerulion_declared_ports__", ()))
         params = _declared_params(cls)
         seen = set()
@@ -776,10 +1020,57 @@ def node(
             seen.add(declared.name)
             if _reserved_name(declared.name):
                 raise TypeError(f"reserved param name: {declared.name}")
+        # Every class in the MRO, base first, so a field a second base declares
+        # is captured too; a name a subclass redeclares keeps its first place.
+        state_fields = []
+        state_seen = set()
+        for klass in reversed(cls.__mro__):
+            for attr, value in vars(klass).items():
+                if attr in state_seen or not isinstance(value, State):
+                    continue
+                effective = inspect.getattr_static(cls, attr)
+                if isinstance(effective, State):
+                    state_seen.add(attr)
+                    state_fields.append(effective)
+        for field in state_fields:
+            if field.name in seen:
+                raise TypeError(
+                    f"state field {field.name!r} has the same name as a port or a param"
+                )
+            if field.name in _CUSTOM_STATE_HOOKS:
+                raise TypeError(
+                    f"state field name {field.name!r} is reserved for the custom state hooks"
+                )
+            if _reserved_name(field.name):
+                raise TypeError(f"reserved state field name: {field.name}")
+        hooks = [_check_custom_hook(cls, hook) for hook in _CUSTOM_STATE_HOOKS]
+        if hooks[0] != hooks[1]:
+            have, lack = _CUSTOM_STATE_HOOKS if hooks[0] else _CUSTOM_STATE_HOOKS[::-1]
+            raise TypeError(
+                f"{have}() needs {lack}() too: define both or neither, so a resume "
+                "restores what a checkpoint captured"
+            )
+        custom_state = hooks[0]
+        if custom_state:
+            for field in state_fields:
+                if not field.reconstruct:
+                    raise TypeError(
+                        f"state field {field.name!r}: capture_state()/restore_state() own the "
+                        "whole captured state, so a cerulion.state field beside them must be "
+                        "reconstruct=True. Fix: keep the value in the hooks, or drop the hooks"
+                    )
         inputs = [port for port in ports if port.input_port]
         outputs = [port for port in ports if not port.input_port]
         if trigger is not None and trigger not in {port.name for port in inputs}:
             raise TypeError(f"unknown trigger input: {trigger}")
+        if trigger is not None and any(
+            port.name == trigger and port.accumulate_cap is not None for port in inputs
+        ):
+            raise TypeError(
+                f"node(trigger={trigger!r}) names an input(accumulate=True) input, which "
+                "never fires the node. Mark a different input with trigger=True, or use "
+                "period_ms."
+            )
         trigger_inputs = [port.name for port in inputs if port.kwargs["trigger"]]
         if "period_ms" in policy and trigger_inputs:
             raise TypeError(
@@ -806,6 +1097,12 @@ def node(
                 raise TypeError(
                     "no trigger policy: mark an input with trigger=True, or specify "
                     "period_ms or sync_window_ms"
+                    + (
+                        ". An input(accumulate=True) input never fires the node: its "
+                        "frames are collected when the node fires for one of those reasons."
+                        if any(port.accumulate_cap is not None for port in inputs)
+                        else ""
+                    )
                 )
             data_trigger = trigger_inputs[0]
             effective_policy = {"data_trigger": {"input_name": data_trigger}}
@@ -830,6 +1127,22 @@ def node(
         cls.__cerulion_params__ = params
         cls.__cerulion_event_handlers__ = _event_handlers(cls, inputs, outputs)
         cls.__cerulion_lint_flags__ = dict(lint_flags)
+        cls.__cerulion_state_fields__ = state_fields
+        cls.__cerulion_custom_state__ = custom_state
+
+        def host_spec():
+            return json.dumps(
+                {
+                    "class_name": cls.__name__,
+                    "state_fields": [field._spec() for field in state_fields],
+                    "custom_state": custom_state,
+                    "accumulate_caps": [port.accumulate_cap for port in inputs],
+                    "external": False,
+                },
+                separators=(",", ":"),
+            )
+
+        cls.__cerulion_host_spec__ = staticmethod(host_spec)
 
         def info(schemas=None):
             if schemas is None:
@@ -897,7 +1210,7 @@ def node(
 
         cls.__cerulion_info__ = staticmethod(info)
 
-        def _node_ctx(self):
+        def _node_ctx(self) -> Any:
             ctx = self.__dict__.get("_cer_ctx")
             if (
                 ctx is None
@@ -1014,6 +1327,7 @@ class _Runtime:
         finally:
             _PENDING_BINDING = previous
         self.instance._cer_params = values
+        self._resolved_params = dict(values)
         self.instance._cer_ctx = ctx
         self.instance._cer_schemas = self.schemas
         self.instance._cer_output_schemas = {
@@ -1024,10 +1338,70 @@ class _Runtime:
             for port in cls.__cerulion_ports__["outputs"]
         }
         self.instance._cer_make_output = self._make_output
+        for field in cls.__cerulion_state_fields__:
+            if field.name not in self.instance.__dict__:
+                self.instance.__dict__[field.name] = field._make_default()
         if hasattr(self.instance, "init"):
             self.instance.init(ctx)
+        self._plain_at_init = self._plain_attributes()
 
-    def begin_tick(self, tick_handle, frames):
+    def _plain_attributes(self):
+        if self.cls.__cerulion_custom_state__:
+            return {}
+        fields = {field.name for field in self.cls.__cerulion_state_fields__}
+        snapshot = {}
+        immutable = (bool, int, float, str, bytes, type(None))
+
+        def _token(value):
+            if type(value) in immutable:
+                return ("val", type(value), value)
+            return ("id", id(value), type(value))
+
+        for name, value in self.instance.__dict__.items():
+            if name not in fields and not name.startswith("_cer_"):
+                snapshot[name] = _token(value)
+        for klass in self.cls.__mro__:
+            slots = klass.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            prefix = f"_{klass.__name__.lstrip('_')}"
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                attr = (
+                    f"{prefix}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__") and prefix != "_"
+                    else slot
+                )
+                if attr in fields or attr.startswith("_cer_"):
+                    continue
+                descriptor = klass.__dict__.get(attr)
+                if descriptor is None:
+                    continue
+                try:
+                    value = descriptor.__get__(self.instance, self.cls)
+                except AttributeError:
+                    continue
+                key = attr if attr not in snapshot else f"{klass.__qualname__}.{attr}"
+                snapshot[key] = _token(value)
+        return snapshot
+
+    def _input_view(self, port, frame):
+        if frame.schema_hash != self.schemas.schema_hash(port.schema):
+            raise _schema_mismatch(f"schema mismatch on input '{port.name}'")
+        raw = memoryview(frame)
+        resolved = self.schemas._native.resolve_frame_buffer(raw, port.schema)
+        view = _view(
+            raw[WIRE_HEADER_SIZE:],
+            self.schemas.layout(port.schema),
+            self.schemas,
+            resolved.get("variables"),
+            owner=frame,
+            whole_frame=True,
+        )
+        return raw, view
+
+    def begin_tick(self, tick_handle, frames, batches=None):
         if self.node_dir is not None:
             _IMPORTS.activate(self.node_dir)
         inputs = {}
@@ -1035,26 +1409,29 @@ class _Runtime:
         self.instance._cer_outputs = {}
         self.instance._cer_loans = {}
         self.instance._cer_input_views = {}
-        for port, frame in zip(self.cls.__cerulion_ports__["inputs"], frames):
+        # Published before the loop so an abort after a refused frame still
+        # detaches the views built so far.
+        self.instance._cer_inputs = inputs
+        for index, port in enumerate(self.cls.__cerulion_ports__["inputs"]):
+            if port.accumulate_cap is not None:
+                batch = batches[index] if batches is not None and index < len(batches) else None
+                frame_list, dropped, dropped_total = batch if batch is not None else ((), 0, 0)
+                accumulated = Accumulated(port.name, dropped, dropped_total)
+                inputs[port.name] = accumulated
+                for frame in frame_list:
+                    raw, view = self._input_view(port, frame)
+                    accumulated._raws.append(raw)
+                    accumulated._views.append(view)
+                continue
+            if index >= len(frames):
+                continue
+            frame = frames[index]
             if frame is None:
                 inputs[port.name] = None
                 continue
-            if frame.schema_hash != self.schemas.schema_hash(port.schema):
-                raise _schema_mismatch(f"schema mismatch on input '{port.name}'")
-            raw = memoryview(frame)
+            raw, view = self._input_view(port, frame)
             self.instance._cer_input_views[port.name] = raw
-            resolved = self.schemas._native.resolve_frame_buffer(raw, port.schema)
-            payload = raw[WIRE_HEADER_SIZE:]
-            layout = self.schemas.layout(port.schema)
-            inputs[port.name] = _view(
-                payload,
-                layout,
-                self.schemas,
-                resolved.get("variables"),
-                owner=frame,
-                whole_frame=True,
-            )
-        self.instance._cer_inputs = inputs
+            inputs[port.name] = view
 
     def _make_output(self, name, lengths):
         loan = self.instance._cer_tick.loan(name, lengths)
@@ -1116,6 +1493,96 @@ class _Runtime:
         if hasattr(self.instance, "_cer_tick"):
             del self.instance._cer_tick
         return touched
+
+    def checkpoint(self):
+        if self.node_dir is not None:
+            _IMPORTS.activate(self.node_dir)
+        instance = self.instance
+        captured_fields = [f for f in self.cls.__cerulion_state_fields__ if not f.reconstruct]
+        current_values = [getattr(instance, field.name) for field in captured_fields]
+        values = [field._capture(current) for field, current in zip(captured_fields, current_values)]
+        custom = None
+        if self.cls.__cerulion_custom_state__:
+            custom = instance.capture_state()
+            if not isinstance(custom, bytes):
+                if inspect.isawaitable(custom):
+                    close = getattr(custom, "close", None)
+                    if callable(close):
+                        close()
+                raise TypeError(
+                    f"capture_state() must return bytes, got {type(custom).__name__}"
+                )
+        for field, current in zip(captured_fields, current_values):
+            normalized = field._normalize_live(current)
+            if normalized is not current:
+                instance.__dict__[field.name] = normalized
+        return values, custom, self._param_change() or self._undeclared_change()
+
+    def _undeclared_change(self):
+        now = self._plain_attributes()
+        for name in sorted(set(now) | set(self._plain_at_init)):
+            if now.get(name) != self._plain_at_init.get(name):
+                return (
+                    f"attribute '{name}' changed after init, and a capture carries only "
+                    "cerulion.state fields, so a resume would run without it. Fix: "
+                    f"declare '{name}' with cerulion.state(...), or with "
+                    "cerulion.state(..., reconstruct=True) for a handle init rebuilds"
+                )
+        return None
+
+    def _param_change(self):
+        current = self.instance._cer_params
+        for declared in self.cls.__cerulion_params__:
+            was = self._resolved_params[declared.name]
+            now = current[declared.name]
+            if type(was) is not type(now) or was != now:
+                return (
+                    f"param '{declared.name}' changed after the graph set it. A param is "
+                    "fixed for the run and an anchor does not carry it, so a resume would "
+                    "run on the graph's value. Fix: keep a value the node changes in a "
+                    "cerulion.state field, not a cerulion.param"
+                )
+        return None
+
+    def restore(self, values, custom):
+        if self.node_dir is not None:
+            _IMPORTS.activate(self.node_dir)
+        captured = [f for f in self.cls.__cerulion_state_fields__ if not f.reconstruct]
+        if len(values) != len(captured):
+            raise ValueError(
+                f"restore got {len(values)} state values for {len(captured)} captured fields"
+            )
+        has_custom = self.cls.__cerulion_custom_state__
+        if has_custom and not isinstance(custom, bytes):
+            raise TypeError(
+                f"restore needs the bytes capture_state() returned, got {type(custom).__name__}"
+            )
+        if not has_custom and custom is not None:
+            raise ValueError(
+                "restore got custom state bytes for a node without capture_state()/restore_state()"
+            )
+        restored = [field._restore(plain) for field, plain in zip(captured, values)]
+        prev_dict = dict(self.instance.__dict__)
+        try:
+            for field, value in zip(captured, restored):
+                self.instance.__dict__[field.name] = value
+            if has_custom:
+                returned = self.instance.restore_state(custom)
+                if (
+                    inspect.isawaitable(returned)
+                    or inspect.isgenerator(returned)
+                    or inspect.isasyncgen(returned)
+                ):
+                    close = getattr(returned, "close", None)
+                    if callable(close):
+                        close()
+                    raise TypeError(
+                        "restore_state() must be a synchronous method, not async or a generator"
+                    )
+        except BaseException:
+            self.instance.__dict__.clear()
+            self.instance.__dict__.update(prev_dict)
+            raise
 
     def on_event(self, method, kind, fields):
         if self.node_dir is not None:

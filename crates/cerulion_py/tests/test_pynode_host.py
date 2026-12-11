@@ -393,11 +393,15 @@ def test_stable_python_bootstrap_refuses_null_host_and_stale_handles():
     assert api.header.major == 1
     assert api.header.size_bytes == ctypes.sizeof(_NodeApi)
     assert api.header.layout_id != 0
-    assert api.capabilities == api.required == 0
-    assert api.state is None and api.external is None
+    assert api.capabilities == 1
+    assert api.required == 0
+    assert api.state is not None and api.external is None
     raw_metadata = ctypes.string_at(api.metadata.ptr, api.metadata.len)
     assert b"\0" not in raw_metadata
-    assert json.loads(raw_metadata)["retain_process"] is True
+    metadata = json.loads(raw_metadata)
+    assert metadata["retain_process"] is True
+    assert metadata["inline_safe"] is True
+    assert [port["accumulate_cap"] for port in metadata["inputs"]] == [None]
     create = ctypes.CFUNCTYPE(_Status, ctypes.c_void_p, ctypes.c_uint64, _Bytes,
                               ctypes.POINTER(ctypes.c_uint64))(api.create)
     handle = ctypes.c_uint64(999)
@@ -1189,3 +1193,449 @@ def test_node_publish_nested_fixed_retry_in_except_in_real_cdylib():
     decoded = _decode("Sample", ticks[0].split(" out=", 1)[1])
     assert decoded["value"] == 9
     assert decoded["inner"] == (3,)
+
+
+def _run_state(library, script, case=None, env=None):
+    path = (
+        library
+        if os.path.isabs(library)
+        else _parity_path(library)
+    )
+    return subprocess.run(
+        [FIXTURE, "host-pynode-state", path, script],
+        capture_output=True,
+        text=True,
+        env=env or _parity_env(case),
+        timeout=120,
+    )
+
+
+def _state_lines(result):
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout.splitlines()
+
+
+def _steps(lines, prefix):
+    return [line for line in lines if line.startswith(prefix)]
+
+
+def _captures(lines):
+    return [line.split(" hex=")[1] for line in _steps(lines, "capture code=0")]
+
+
+def _ticks(lines, schema):
+    ticks = {}
+    for line in _steps(lines, "tick="):
+        head, body = line.split(" out=")
+        assert " code=0" in head, line
+        ticks.setdefault(int(head.split()[0].removeprefix("tick=")), []).append(
+            _decode(schema, body)
+        )
+    return ticks
+
+
+def _without(echo, *keys):
+    return {key: value for key, value in echo.items() if key not in keys}
+
+
+def _text(value):
+    return struct.pack("<I", len(value)) + value.encode()
+
+
+def _stateful_after_three_ticks():
+    """The canonical bytes of the `stateful` fixture after inputs 0, 100 and
+    200, written field by field from the Rust codec's rules: fixed-width
+    little-endian scalars, a u32 count before each string, byte string, list,
+    map and set, none before a fixed array, map keys and set elements in
+    sorted order, a 0/1 tag before an optional, an ndarray as its C-order
+    elements, and nothing for the reconstruct handle."""
+    return b"".join(
+        [
+            b"\x01",
+            struct.pack("<I", 3),
+            struct.pack("<q", 300),
+            struct.pack("<f", 1.5),
+            struct.pack("<d", 12.0),
+            _text("t3"),
+            struct.pack("<I", 1) + b"\x03",
+            struct.pack("<I3d", 3, 0.0, 100.0, 200.0),
+            struct.pack("<3H", 3, 6, 9),
+            struct.pack("<I", 3) + _text("t3"),
+            struct.pack("<I", 5)
+            + _text("alpha") + struct.pack("<q", 1)
+            + _text("k1") + struct.pack("<q", 0)
+            + _text("k2") + struct.pack("<q", 100)
+            + _text("k3") + struct.pack("<q", 200)
+            + _text("zeta") + struct.pack("<q", 26),
+            struct.pack("<I3H", 3, 1, 2, 4),
+            b"\x01" + struct.pack("<d", 75.0),
+            struct.pack("<4d", 6.0, 6.0, 6.0, 6.0),
+        ]
+    )
+
+
+def test_a_stateless_python_node_has_an_empty_inline_state_boundary():
+    counter = os.path.join(PYNODE_DIR, "release", "libcerulion_pynode_counter" + DYLIB)
+    runs = [
+        _state_lines(
+            _run_state(
+                counter,
+                "tick:1,capture,restore:hex:,restore:hex:00,probe",
+                env=_node_env("counter"),
+            )
+        )
+        for _ in range(2)
+    ]
+    assert runs[0] == runs[1]
+    lines = runs[0]
+    [declared] = _steps(lines, "state_type ")
+    shape = int(declared.split()[1].removeprefix("shape="))
+    assert shape != 0
+    assert declared == f"state_type shape={shape} inline_safe=true"
+    assert _steps(lines, "state shape=") == [f"state shape={shape} inline_safe=true probe=true"]
+    assert _steps(lines, "capture") == ["capture code=0 len=0 hex="]
+    restores = _steps(lines, "restore")
+    assert restores[0] == "restore code=0"
+    assert restores[1].startswith("restore code=1 err=")
+    assert "1 trailing byte(s) after decode" in restores[1]
+    assert _steps(lines, "probe=") == ["probe=true inline_safe=true"]
+
+
+def test_stateful_capture_is_the_hand_written_canonical_encoding():
+    lines = _state_lines(_run_state("stateful", "tick:3,capture"))
+    oracle = _stateful_after_three_ticks()
+    assert _steps(lines, "capture") == [f"capture code=0 len={len(oracle)} hex={oracle.hex()}"]
+    [declared] = _steps(lines, "state_type ")
+    [live] = _steps(lines, "state shape=")
+    assert declared.split()[1] == live.split()[1] != "shape=none"
+    assert live.endswith("inline_safe=true probe=true")
+
+
+def test_a_mid_run_anchor_restores_and_replays_byte_for_byte():
+    lines = _state_lines(
+        _run_state("stateful", "tick:4,capture,tick:3,restore:anchor,rewind:4,tick:3,capture")
+    )
+    straight = _state_lines(_run_state("stateful", "tick:7,capture"))
+    assert _steps(lines, "restore") == ["restore code=0"]
+    live, replay = {}, {}
+    for tick, echoes in _ticks(lines, "StateEcho").items():
+        live[tick] = echoes[0]
+        if len(echoes) > 1:
+            replay[tick] = echoes[1]
+    assert sorted(replay) == [4, 5, 6]
+    for tick in replay:
+        assert _without(replay[tick], "handle_uses") == _without(live[tick], "handle_uses")
+    # The reconstruct handle is the live one: restore neither replaced nor
+    # rewound it, so its use count keeps rising across the resume.
+    assert [live[t]["handle_uses"] for t in range(7)] == [1, 2, 3, 4, 5, 6, 7]
+    assert [replay[t]["handle_uses"] for t in (4, 5, 6)] == [8, 9, 10]
+    assert {echo["handle_id"] for echo in [*live.values(), *replay.values()]} == {1}
+    first, after_replay = _captures(lines)
+    assert _captures(straight) == [after_replay] != [first]
+    assert live[6]["label"] == "t7" and live[6]["count"] == 7
+
+
+def test_a_fresh_instance_resumes_from_another_process_anchor():
+    original = _state_lines(_run_state("stateful", "tick:4,capture,tick:3"))
+    [anchor] = _captures(original)
+    resumed = _state_lines(_run_state("stateful", f"restore:hex:{anchor},rewind:4,tick:3"))
+    assert _steps(resumed, "restore") == ["restore code=0"]
+    live = _ticks(original, "StateEcho")
+    again = _ticks(resumed, "StateEcho")
+    assert sorted(again) == [4, 5, 6]
+    for tick in again:
+        assert _without(again[tick][0], "handle_uses") == _without(live[tick][0], "handle_uses")
+    # The fresh process built its own handle in init; the anchor carries none.
+    assert [again[t][0]["handle_uses"] for t in (4, 5, 6)] == [1, 2, 3]
+
+
+def test_state_above_the_inline_budget_is_refused_whole_without_a_partial_write():
+    result = _run_state("stateful", "tick:1,bounded:65536,capture,bounded:131072", case="big")
+    lines = _state_lines(result)
+    refused, fits = _steps(lines, "bounded")
+    assert refused.startswith("bounded cap=65536 code=1 written=0 err=")
+    assert "the host sink refused the bytes" in refused
+    [capture] = _steps(lines, "capture")
+    length = int(capture.split()[2].removeprefix("len="))
+    assert 70000 < length < 131072
+    assert fits.startswith(f"bounded cap=131072 code=0 written={length} hex=")
+    assert fits.split(" hex=")[1] == capture.split(" hex=")[1]
+
+
+def test_corrupt_anchors_are_refused_and_change_no_state():
+    oracle = _stateful_after_three_ticks()
+    flag_bad = b"\x02" + oracle[1:]
+    option_at = len(oracle) - 32 - 9
+    assert oracle[option_at] == 1
+    option_bad = oracle[:option_at] + b"\x07" + oracle[option_at + 1 :]
+    map_at = oracle.index(_text("alpha")) - 4
+    duplicate_key = (
+        oracle[:map_at]
+        + struct.pack("<I", 2)
+        + _text("k1") + struct.pack("<q", 0)
+        + _text("k1") + struct.pack("<q", 1)
+        + oracle[oracle.index(b"\x03\x00\x00\x00\x01\x00\x02\x00\x04\x00") :]
+    )
+    samples_at = oracle.index(struct.pack("<I3d", 3, 0.0, 100.0, 200.0))
+    count_unjustified = oracle[:samples_at] + struct.pack("<I", 0x7FFFFFFF) + oracle[samples_at + 4 :]
+    variants = {
+        "truncated": oracle[:-1],
+        "trailing": oracle + b"\x00",
+        "invalid bool": flag_bad,
+        "invalid option tag": option_bad,
+        "duplicate map key": duplicate_key,
+        "unjustified count": count_unjustified,
+        # The anchor of a build that declared the grid (3, 3): its extra five
+        # elements are bytes this build's (2, 2) grid never reads.
+        "ndarray shape mismatch": oracle + struct.pack("<5d", 6.0, 6.0, 6.0, 6.0, 6.0),
+    }
+    script = ",".join(
+        ["tick:2", "capture"]
+        + [f"restore:hex:{blob.hex()}" for blob in variants.values()]
+        + ["capture", "tick:1"]
+    )
+    lines = _state_lines(_run_state("stateful", script))
+    restores = _steps(lines, "restore")
+    assert len(restores) == len(variants)
+    expected = {
+        "truncated": "state blob truncated",
+        "trailing": "trailing byte(s) after decode",
+        "invalid bool": "bool",
+        "invalid option tag": "Option",
+        "duplicate map key": "repeats a `BTreeMap` key",
+        "unjustified count": "the count is not justified by the blob",
+        "ndarray shape mismatch": "40 trailing byte(s) after decode",
+    }
+    for (name, needle), line in zip(expected.items(), restores):
+        assert line.startswith("restore code=1 err="), (name, line)
+        assert needle in line, (name, line)
+    before, after = _captures(lines)
+    assert before == after
+    clean = _state_lines(_run_state("stateful", "tick:3,capture"))
+    assert _captures(clean) == [oracle.hex()]
+    assert _ticks(lines, "StateEcho")[2] == _ticks(clean, "StateEcho")[2]
+
+
+def test_a_declaration_whose_state_differs_from_the_baked_host_spec_is_refused_at_init():
+    result = _run_state("stateful", "tick:1", case="stale_spec")
+    assert result.returncode != 0
+    [init] = _steps(result.stdout.splitlines(), "init code=1 err=")
+    assert "node metadata is stale: compiled state_fields " in init
+    assert "run `cerulion node build`" in init
+    assert not _steps(result.stdout.splitlines(), "tick=")
+
+
+def test_a_value_its_type_cannot_hold_fails_the_tick_and_refuses_capture_until_fixed():
+    result = _run_state("stateful", "tick:2,capture,tick:1,capture", case="bad_f32")
+    lines = _state_lines(result)
+    ticks = _steps(lines, "tick=")
+    assert ticks[0].startswith("tick=0 code=0")
+    assert ticks[1].startswith("tick=1 code=1 err=state checkpoint after tick failed")
+    assert (
+        "ValueError: state field 'ratio': 0.1 is not exactly representable as f32"
+    ) in result.stdout
+    assert ticks[2].startswith("tick=2 code=0")
+    captures = _steps(lines, "capture")
+    assert captures[0].startswith("capture code=1 err=")
+    assert "the node's last state checkpoint failed" in captures[0]
+    assert captures[1].startswith("capture code=0")
+
+
+def test_a_param_the_node_changed_refuses_capture_with_the_rust_diagnostic():
+    lines = _state_lines(_run_state("stateful", "tick:2,capture", case="mutate_param"))
+    [capture] = _steps(lines, "capture")
+    assert capture.startswith("capture code=1 err=")
+    assert (
+        "param 'scale' changed after the graph set it. A param is fixed for the run and an "
+        "anchor does not carry it, so a resume would run on the graph's value. Fix: keep a "
+        "value the node changes in a cerulion.state field, not a cerulion.param"
+    ) in capture
+
+
+def test_custom_state_hooks_round_trip_and_leave_the_reconstruct_field():
+    short = struct.pack("<I", 4) + b"abcd"
+    result = _run_state(
+        "custom",
+        f"tick:2,capture,tick:2,restore:anchor,rewind:2,tick:2,restore:hex:{short.hex()},capture",
+    )
+    lines = _state_lines(result)
+    first, last = _captures(lines)
+    assert first == (struct.pack("<I", 14) + struct.pack("<qI", 100, 2) + b"n2").hex()
+    restores = _steps(lines, "restore")
+    assert restores[0] == "restore code=0"
+    assert restores[1].startswith("restore code=1 err=")
+    assert "the Python node refused the restored state" in restores[1]
+    assert "ValueError: custom state needs at least 12 bytes, got 4" in result.stdout
+    pairs = _ticks(lines, "Pair")
+    assert [pair["left"] for pair in pairs[2]] == [300, 300]
+    assert [pair["left"] for pair in pairs[3]] == [600, 600]
+    # The socket counts every send, so the replay shows it was never restored.
+    assert [pair["right"] for pair in pairs[2]] == [3003, 3005]
+    assert [pair["right"] for pair in pairs[3]] == [4004, 4006]
+    assert last == (struct.pack("<I", 14) + struct.pack("<qI", 600, 4) + b"n4").hex()
+
+
+def test_an_accumulated_batch_serves_every_frame_in_arrival_order():
+    lines = _state_lines(_run_state("accumulate", "frames:3,tick:2"))
+    ticks = _ticks(lines, "GatherEcho")
+    assert [ticks[0][0][key] for key in ("count", "first", "last", "sum")] == [3, 0, 2, 3]
+    assert [ticks[1][0][key] for key in ("count", "first", "last", "sum")] == [3, 100, 102, 303]
+    assert [ticks[t][0]["in_order"] for t in (0, 1)] == [1, 1]
+    assert [ticks[t][0]["first_sequence"] for t in (0, 1)] == [0, 100]
+    assert [ticks[t][0]["last_timestamp_ns"] for t in (0, 1)] == [2, 1002]
+    assert [ticks[t][0]["seen"] for t in (0, 1)] == [3, 6]
+
+
+def test_frames_beyond_the_cap_drop_oldest_first_and_count_as_dropped():
+    lines = _state_lines(_run_state("accumulate", "frames:12,tick:1,frames:3,tick:1,frames:0,tick:1"))
+    ticks = _ticks(lines, "GatherEcho")
+    assert [ticks[0][0][key] for key in ("count", "first", "last", "dropped", "dropped_total")] == [
+        8, 4, 11, 4, 4,
+    ]
+    assert [ticks[1][0][key] for key in ("count", "first", "dropped", "dropped_total")] == [
+        3, 100, 0, 4,
+    ]
+    assert [ticks[2][0][key] for key in ("count", "first", "last", "dropped")] == [0, -1, 102, 0]
+
+
+def _accumulate_prefix(seen, last):
+    return struct.pack("<Iq", seen, last)
+
+
+def _accumulate_record(dropped_total, pending, frames):
+    record = struct.pack("<I", 3) + b"inp" + struct.pack("<QQI", dropped_total, pending, len(frames))
+    return record + b"".join(struct.pack("<I", len(frame)) + frame for frame in frames)
+
+
+def _held_values(tail):
+    """The `value` of each held frame in a one-input accumulate tail: after
+    the input count, the name, both drop counters and the frame count, each
+    frame is a u32 length and a whole wire frame (header, then payload)."""
+    import cerulion
+
+    (count,) = struct.unpack_from("<I", tail, 27)
+    at, values = 31, []
+    for _ in range(count):
+        (length,) = struct.unpack_from("<I", tail, at)
+        frame = tail[at + 4 : at + 4 + length]
+        values.append(struct.unpack_from("<q", frame, cerulion.WIRE_HEADER_SIZE)[0])
+        at += 4 + length
+    assert at == len(tail)
+    return values
+
+
+def test_each_python_node_type_folds_its_own_state_shape():
+    counter = os.path.join(PYNODE_DIR, "release", "libcerulion_pynode_counter" + DYLIB)
+    shapes = {
+        _steps(_state_lines(_run_state(counter, "probe", env=_node_env("counter"))), "state shape=")[0].split()[1]
+    }
+    for library in ("stateful", "custom", "accumulate"):
+        [declared] = _steps(_state_lines(_run_state(library, "probe")), "state_type ")
+        shapes.add(declared.split()[1])
+    assert len(shapes) == 4 and "shape=none" not in shapes
+
+
+def test_an_accumulate_anchor_carries_drop_counters_and_held_frames_and_replays():
+    lines = _state_lines(
+        _run_state(
+            "accumulate",
+            "frames:12,tick:1,frames:10,publish,capture,frames:1,tick:1,restore:anchor,rewind:2,tick:1",
+        )
+    )
+    [anchor] = _captures(lines)
+    anchor = bytes.fromhex(anchor)
+    # After tick 0 dropped 4 of 12 frames, 10 more arrived unserved: the cap of 8
+    # keeps 102 to 109, 2 count as dropped since the last fire, 6 in total.
+    head = _accumulate_prefix(8, 11) + struct.pack("<I", 1)
+    assert anchor.startswith(head)
+    tail = anchor[len(head) - 4 :]
+    assert tail[4:31] == struct.pack("<I", 3) + b"inp" + struct.pack("<QQI", 6, 2, 8)
+    assert _held_values(tail) == list(range(102, 110))
+    live, replay = _ticks(lines, "GatherEcho")[2]
+    assert [live[key] for key in ("count", "first", "last", "dropped", "dropped_total")] == [
+        8, 103, 200, 3, 7,
+    ]
+    assert replay == live
+    assert _steps(lines, "restore") == ["restore code=0"]
+
+
+def test_an_accumulate_anchor_carries_user_state_and_held_frames_and_replays():
+    lines = _state_lines(
+        _run_state(
+            "accumulate",
+            "frames:3,tick:2,publish,capture,tick:1,restore:anchor,rewind:3,tick:1",
+        )
+    )
+    [anchor] = _captures(lines)
+    anchor = bytes.fromhex(anchor)
+    head = _accumulate_prefix(6, 102) + struct.pack("<I", 1)
+    assert anchor.startswith(head)
+    tail = anchor[len(head) - 4 :]
+    assert tail[4:31] == struct.pack("<I", 3) + b"inp" + struct.pack("<QQI", 0, 0, 3)
+    assert _held_values(tail) == [200, 201, 202]
+    ticks = _ticks(lines, "GatherEcho")
+    live, replay = ticks[3]
+    assert [live[key] for key in ("count", "first", "last", "seen")] == [6, 200, 302, 12]
+    assert replay == live
+    assert _steps(lines, "restore") == ["restore code=0"]
+
+
+def test_a_corrupt_accumulate_tail_rolls_back_the_user_state_too():
+    lines = _state_lines(_run_state("accumulate", "frames:3,tick:2,capture"))
+    [anchor] = _captures(lines)
+    anchor = bytes.fromhex(anchor)
+    user = _accumulate_prefix(6, 102)
+    assert anchor == user + struct.pack("<I", 1) + _accumulate_record(0, 0, [])
+    bad_hash_frame = struct.pack("<QIIIIQQqii", 0xDEAD, 56, 56, 0, 1, 1, 0, 7, 1, 0)
+    variants = {
+        "wrong input": user + struct.pack("<I", 1) + struct.pack("<I", 3) + b"inq" + anchor[len(user) + 11 :],
+        "above the cap": user + struct.pack("<I", 1) + _accumulate_record(0, 0, [b"\0" * 8] * 9),
+        "truncated tail": anchor[:-1],
+        "trailing byte": anchor + b"\x00",
+        "two inputs": user + struct.pack("<I", 2) + anchor[len(user) + 4 :],
+        "bad frame hash": user + struct.pack("<I", 1) + _accumulate_record(0, 0, [bad_hash_frame]),
+    }
+    script = ",".join(
+        ["frames:3", "tick:3", "capture"]
+        + [f"restore:hex:{blob.hex()}" for blob in variants.values()]
+        + ["capture"]
+    )
+    lines = _state_lines(_run_state("accumulate", script))
+    restores = _steps(lines, "restore")
+    assert len(restores) == len(variants)
+    for (name, _), line in zip(variants.items(), restores):
+        assert line.startswith("restore code=1 err="), (name, line)
+    assert "names input `inq` in its place" in restores[0]
+    assert "above the cap of 8" in restores[1]
+    before, after = _captures(lines)
+    assert before == after
+    assert bytes.fromhex(after).startswith(_accumulate_prefix(9, 202))
+
+
+def test_an_accumulated_batch_and_its_views_end_with_the_tick():
+    escape = _ticks(_state_lines(_run_state("accumulate", "frames:2,tick:2", case="escape")), "GatherEcho")
+    assert [escape[t][0]["refused"] for t in (0, 1)] == [0, 1]
+    retain = _state_lines(_run_state("accumulate", "frames:2,tick:2", case="retain"))
+    ticks = _steps(retain, "tick=")
+    assert ticks[0].startswith("tick=0 code=1 err=retained view of input 'inp' escaped tick()")
+
+
+def test_an_accumulate_library_requires_the_host_capability_and_exports_state():
+    env = _parity_env()
+    metadata = _bootstrap_metadata("parity_accumulate", env)
+    assert metadata["inputs"][0]["accumulate_cap"] == 8
+    assert metadata["inputs"][0]["depth"] == 8
+    assert metadata["inline_safe"] is True and metadata["retain_process"] is True
+    script = """
+import ctypes, runpy, sys
+namespace = runpy.run_path(sys.argv[1])
+library = ctypes.CDLL(sys.argv[2])
+library.cerulion_node_api_v1.restype = ctypes.POINTER(namespace["_NodeApi"])
+api = library.cerulion_node_api_v1().contents
+print(api.capabilities, api.required, api.state is not None, api.external is None)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, __file__, _parity_path("accumulate")],
+        check=True, capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert result.stdout.split() == ["1", "4", "True", "True"]

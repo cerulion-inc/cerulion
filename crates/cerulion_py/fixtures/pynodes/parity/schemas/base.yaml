@@ -53,3 +53,32 @@ schemas:
     fields:
       int64 left: {}
       int64 right: {}
+  StateEcho:
+    fields:
+      uint32 count: {}
+      int64 total: {}
+      float32 ratio: {}
+      float64 gain: {}
+      uint8 flag: {}
+      uint32 handle_id: {}
+      uint32 handle_uses: {}
+      float64 sample_sum: {}
+      uint32 tag_count: {}
+      uint32 id_sum: {}
+      float64 maybe: {}
+      float64 grid_sum: {}
+      uint32 fixed_sum: {}
+      string label: {}
+  GatherEcho:
+    fields:
+      uint32 count: {}
+      uint64 dropped: {}
+      uint64 dropped_total: {}
+      int64 first: {}
+      int64 last: {}
+      int64 sum: {}
+      uint32 seen: {}
+      uint8 in_order: {}
+      uint32 first_sequence: {}
+      uint64 last_timestamp_ns: {}
+      uint8 refused: {}

@@ -154,6 +154,28 @@ impl Context {
             }
         }
     }
+    pub(crate) fn register_accumulate(
+        &mut self,
+        accumulators: &mut plugin::AccumulatorSet,
+        name: &str,
+        cap: usize,
+    ) -> Result<(), String> {
+        match self {
+            Self::Native(_) => Err(format!(
+                "input '{name}' declares accumulate=True, which only the stable node boundary \
+                 serves; load the node library through the cerulion runtime"
+            )),
+            Self::Plugin(c, _) => accumulators
+                .register_dynamic(c, name, cap)
+                .map_err(|error| plugin::diagnostic_reason(&error).into_owned()),
+        }
+    }
+    pub(crate) fn take_failure(&self) -> Option<cerulion_core::error::TransportError> {
+        match self {
+            Self::Native(_) => None,
+            Self::Plugin(_, client) => client.take_failure(),
+        }
+    }
     pub(crate) fn env_str(&self, key: &str, default: &str) -> String {
         match self {
             Self::Native(c) => c.env_str(key, default),
