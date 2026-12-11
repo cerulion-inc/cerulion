@@ -97,6 +97,7 @@ class MockRcpState:
     sse_chunked: bool = False
     sse_stall_before_headers: bool = False
     sse_first_event_delay: float = 0.0
+    ping_reply_delay: float = 0.0
     requests: list[RecordedRequest] = field(default_factory=list)
     release_sse: threading.Event = field(default_factory=threading.Event)
 
@@ -318,6 +319,12 @@ class MockRcpServer:
                 params = payload.get("params") or {}
 
                 if req_id is None:
+                    self._send_bytes(202, b"", content_type="text/plain")
+                    return
+
+                if method is None and "result" in payload:
+                    if state.ping_reply_delay > 0:
+                        state.release_sse.wait(timeout=state.ping_reply_delay)
                     self._send_bytes(202, b"", content_type="text/plain")
                     return
 
@@ -761,20 +768,44 @@ def test_notification_stream_parses_multiline_sse_tracks_event_id_and_closes(mon
         assert responses[0].isclosed()
 
         state.keep_sse_open = False
-        state.sse_stream_body = b"id: evt-3\ndata: " + json.dumps(second).encode()
+        state.sse_stream_body = (
+            b"id: evt-2\ndata: "
+            + json.dumps(second).encode()
+            + b"\n\nid: evt-3\ndata: "
+            + json.dumps(first).encode()
+        )
         resumed = list(client.listen_notifications())
         assert resumed == [second]
+        state.sse_stream_body = b""
+        assert list(client.listen_notifications()) == []
         client.close()
 
     get_requests = [r for r in state.requests if r.method == "GET"]
-    assert len(get_requests) == 2
+    assert len(get_requests) == 3
     assert get_requests[0].headers["accept"] == "text/event-stream"
     assert get_requests[0].headers["authorization"] == "Bearer secret-token"
     assert get_requests[0].headers[PROTOCOL_VERSION_HEADER.lower()] == "2025-06-18"
     assert get_requests[0].headers[SESSION_ID_HEADER.lower()] == "sess-42"
     assert "last-event-id" not in get_requests[0].headers
     assert get_requests[1].headers["last-event-id"] == "evt-1"
+    assert get_requests[2].headers["last-event-id"] == "evt-2"
     assert cerulion.RcpNotification is RcpNotification
+
+
+def test_notification_stream_ping_reply_honors_listener_deadline():
+    ping_frame = b'data: {"jsonrpc":"2.0","id":101,"method":"ping"}\r\n\r\n'
+    state = MockRcpState(
+        keep_sse_open=True,
+        sse_first_event_delay=0.1,
+        ping_reply_delay=2.0,
+        sse_stream_body=ping_frame,
+    )
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token", timeout=5.0) as client:
+        start = time.monotonic()
+        events = list(client.listen_notifications(timeout=0.25))
+        elapsed = time.monotonic() - start
+        assert events == []
+        assert elapsed < 0.6, f"slow ping reply overran listener deadline: {elapsed:.3f}s"
 
 
 def test_notification_stream_handles_server_ping_and_honors_deadline():

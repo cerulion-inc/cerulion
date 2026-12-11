@@ -303,9 +303,6 @@ class _SseNotificationParser:
             self._has_pending_id = True
         return None
 
-    def finish(self) -> RcpNotification | tuple[str, Any] | None:
-        return self._dispatch()
-
     def _dispatch(self) -> RcpNotification | tuple[str, Any] | None:
         data_lines, self._data_lines = self._data_lines, []
         if self._has_pending_id:
@@ -812,18 +809,16 @@ class RcpClient:
                             break
                         raise
                     if not raw_line:
-                        event = parser.finish()
-                        self._last_event_id = parser.last_event_id
-                        if isinstance(event, tuple):
-                            self._rpc_reply(event[1], {})
-                        elif event is not None:
-                            count += 1
-                            yield event
                         break
                     event = parser.feed(raw_line)
                     self._last_event_id = parser.last_event_id
                     if isinstance(event, tuple):
-                        self._rpc_reply(event[1], {})
+                        try:
+                            self._rpc_reply(event[1], {}, deadline=deadline)
+                        except TimeoutError:
+                            if deadline is not None:
+                                break
+                            raise
                     elif event is not None:
                         count += 1
                         yield event
@@ -974,15 +969,41 @@ class RcpClient:
             )
         return message["result"]
 
-    def _rpc_reply(self, req_id: Any, result: dict[str, Any]) -> None:
+    def _rpc_reply(
+        self,
+        req_id: Any,
+        result: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> None:
         encoded = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
         headers = self._base_headers()
         headers["Content-Type"] = "application/json"
+        max_socket_timeout = 86_400.0
         conn = self._open_connection()
         sent_session = SESSION_ID_HEADER in headers
         try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded before ping reply")
+                conn.timeout = min(self._timeout, remaining, max_socket_timeout)
             conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
+            sock = conn.sock
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded during ping reply")
+                if sock is not None:
+                    sock.settimeout(min(self._timeout, remaining, max_socket_timeout))
             resp = conn.getresponse()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded reading ping reply")
+                active_sock = conn.sock or sock
+                if active_sock is not None:
+                    active_sock.settimeout(min(self._timeout, remaining, max_socket_timeout))
             body = resp.read()
             if resp.status < 200 or resp.status >= 300:
                 if resp.status == 404 and sent_session:
@@ -990,6 +1011,10 @@ class RcpClient:
                 raise _http_error(resp.status, resp.reason, body)
         except RcpError:
             raise
+        except TimeoutError:
+            if deadline is not None:
+                raise
+            raise RcpTransportError("RCP reply failed: timed out")
         except (OSError, http.client.HTTPException) as exc:
             raise RcpTransportError(f"RCP reply failed: {exc}") from exc
         finally:
