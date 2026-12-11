@@ -3,27 +3,78 @@
 from __future__ import annotations
 
 import importlib.machinery
+import inspect
 import json
+import math
 import os
+import struct
 import sys
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Literal,
+    Protocol,
+    TypeVar,
+    overload,
+    runtime_checkable,
+)
 
+from cerulion._events import _EVENT_TYPES
 from cerulion._native import WIRE_HEADER_SIZE
 from cerulion._typed import (
     Message,
     SchemaSet,
     _dynamic_descriptor,
+    _fill_message,
     _is_message_type,
+    _plan_loan_fields,
+    _plan_message,
     _schema_mismatch,
     _view,
-    _wire_length,
 )
 
 M = TypeVar("M", bound=Message)
+P = TypeVar("P", bool, int, float, str, covariant=True)
+_PENDING_BINDING = None
 
 
-class NodeContext:
-    """Host context passed to a Python node."""
+@runtime_checkable
+class NodeContext(Protocol):
+    """Host context passed to a Python node's ``init(ctx)``. A decorated node
+    reaches the same calls as ``self.now_ns()``, ``self.env(...)`` and so on.
+
+    ``now_ns()`` is the active clock, the one the scheduler runs on: read it
+    for anything that must replay byte for byte. ``virt_ns()`` and
+    ``ext_ns()`` name one source and are ``None`` unless that source is the
+    active clock. ``real_ns()`` is the host's monotonic clock whatever the
+    active one is: a node whose outputs depend on it does not replay byte for
+    byte."""
+
+    def now_ns(self) -> int: ...
+
+    def virt_ns(self) -> "int | None": ...
+
+    def ext_ns(self) -> "int | None": ...
+
+    def real_ns(self) -> int: ...
+
+    def env(self, name: str, default: "str | None" = None) -> "str | None": ...
+
+    def request_shutdown(self) -> None: ...
+
+
+_HOST_METHODS = (
+    "now_ns",
+    "virt_ns",
+    "ext_ns",
+    "real_ns",
+    "request_shutdown",
+    "env",
+    "loan",
+    "publish",
+)
+_LIFECYCLE = ("tick", "init", "shutdown")
 
 
 class _NodeImports:
@@ -236,7 +287,7 @@ class _Port:
         if instance is None:
             return self
         if self.input_port:
-            if not hasattr(instance, "_cer_inputs"):
+            if not hasattr(instance, "_cer_tick"):
                 raise RuntimeError("input views are only valid inside tick()")
             return instance._cer_inputs.get(self.name)
         if not hasattr(instance, "_cer_tick"):
@@ -246,7 +297,10 @@ class _Port:
             instance._cer_outputs[self.name] = instance._cer_make_output(
                 self.name, [0] * count
             )
-        return instance._cer_outputs[self.name]
+        view = instance._cer_outputs[self.name]
+        if view is None:
+            raise RuntimeError(f"output '{self.name}' was already published this tick")
+        return view
 
     def __set__(self, instance, value):
         if self.input_port:
@@ -288,6 +342,7 @@ def input(
     trigger: bool = False,
     expect_within_ms: "int | None" = None,
     backpressure: Any = None,
+    consume: 'Literal["fifo", "latest"] | None' = None,
 ) -> "Input[M]": ...
 @overload
 def input(
@@ -297,6 +352,7 @@ def input(
     trigger: bool = False,
     expect_within_ms: "int | None" = None,
     backpressure: Any = None,
+    consume: 'Literal["fifo", "latest"] | None' = None,
 ) -> "Input[Any]": ...
 def input(
     schema,
@@ -305,10 +361,15 @@ def input(
     trigger=False,
     expect_within_ms=None,
     backpressure=None,
+    consume=None,
 ):
     """Declare an input port of message class ``schema`` (from
     ``cerulion.msgs``). A schema name in quotes is the escape hatch for a
-    schema that has no class."""
+    schema that has no class.
+
+    ``consume`` applies to a trigger input: ``"fifo"`` (the default) fires
+    once per queued frame, ``"latest"`` (a data-trigger node only) drains the
+    queue and fires once on the newest frame."""
     if depth is not None and (
         isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 64
     ):
@@ -325,6 +386,8 @@ def input(
         and backpressure["sample"] > 0
     ):
         raise ValueError(f"unknown backpressure policy: {backpressure}")
+    if consume not in (None, "fifo", "latest"):
+        raise ValueError(f"consume must be 'fifo' or 'latest', got {consume!r}")
     return Input(
         schema,
         input_port=True,
@@ -332,6 +395,7 @@ def input(
         trigger=trigger,
         expect_within_ms=expect_within_ms,
         backpressure=backpressure,
+        consume=consume,
     )
 
 
@@ -375,8 +439,214 @@ def _positive_int(name, value):
     return value
 
 
-def _policy(period_ms, trigger, sync_window_ms):
-    selected = sum(value is not None for value in (period_ms, trigger, sync_window_ms))
+def _flag(name, value):
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be True or False, got {value!r}")
+    return value
+
+
+_INT_RANGES = {
+    "i8": (-(1 << 7), (1 << 7) - 1),
+    "i16": (-(1 << 15), (1 << 15) - 1),
+    "i32": (-(1 << 31), (1 << 31) - 1),
+    "i64": (-(1 << 63), (1 << 63) - 1),
+    "u8": (0, (1 << 8) - 1),
+    "u16": (0, (1 << 16) - 1),
+    "u32": (0, (1 << 32) - 1),
+    "u64": (0, (1 << 64) - 1),
+}
+_PARAM_TYPES = ("bool", *_INT_RANGES, "f32", "f64", "String")
+_INFERRED_PARAM_TYPES = ((bool, "bool"), (int, "i64"), (float, "f64"), (str, "String"))
+
+
+def _check_param_value(param_type, value, what):
+    if param_type == "bool":
+        if not isinstance(value, bool):
+            raise TypeError(f"{what} of a bool param must be True or False, got {value!r}")
+    elif param_type in _INT_RANGES:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{what} of a {param_type} param must be an int, got {value!r}")
+        low, high = _INT_RANGES[param_type]
+        if not low <= value <= high:
+            raise ValueError(f"{what} {value} does not fit {param_type} ({low} to {high})")
+    elif param_type in ("f32", "f64"):
+        if not isinstance(value, float):
+            hint = f"; write {value}.0" if isinstance(value, int) and not isinstance(value, bool) else ""
+            raise TypeError(
+                f"{what} of a {param_type} param must be a float, got {value!r}{hint}"
+            )
+        if not math.isfinite(value):
+            raise ValueError(f"{what} of a {param_type} param must be finite, got {value!r}")
+        if param_type == "f32":
+            try:
+                struct.pack("<f", value)
+            except OverflowError:
+                raise ValueError(f"{what} {value!r} does not fit f32") from None
+    elif not isinstance(value, str):
+        raise TypeError(f"{what} of a String param must be a str, got {value!r}")
+
+
+class Param(Generic[P]):
+    """A static node parameter: a typed knob fixed at graph load for the whole
+    run. The graph sets it per node under ``params:``; inside the node it
+    reads as a plain value and cannot be assigned."""
+
+    def __init__(self, param_type, default, minimum, maximum, description):
+        self.type = param_type
+        self.default = default
+        self.min = minimum
+        self.max = maximum
+        self.description = description
+        self.name = None
+
+    def __set_name__(self, owner, name):
+        self.name = name
+        params: "list[Param[Any]]" = list(getattr(owner, "__cerulion_declared_params__", ()))
+        params.append(self)
+        owner.__cerulion_declared_params__ = params
+
+    if TYPE_CHECKING:
+
+        @overload
+        def __get__(self, instance: None, owner: Any = None) -> "Param[P]": ...
+        @overload
+        def __get__(self, instance: object, owner: Any = None) -> P: ...
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
+
+    else:
+
+        def __get__(self, instance, owner=None):
+            if instance is None:
+                return self
+            # An instance the host did not build (a unit test's own
+            # `Node()`) reads the declared default.
+            values = instance.__dict__.get("_cer_params")
+            if (
+                values is None
+                and _PENDING_BINDING is not None
+                and isinstance(instance, _PENDING_BINDING[0])
+            ):
+                values = _PENDING_BINDING[1]
+            return self.default if values is None else values[self.name]
+
+    def __set__(self, instance, value):
+        raise AttributeError(
+            f"param {self.name!r} is fixed for the run; set it under the node's "
+            f"params: in the graph"
+        )
+
+    def _spec(self):
+        spec = {"name": self.name, "type": self.type, "default": self.default}
+        for key in ("min", "max", "description"):
+            value = getattr(self, key)
+            if value is not None:
+                spec[key] = value
+        return spec
+
+
+_IntParamType = Literal["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+
+
+@overload
+def param(
+    type: Literal["bool"], /, *, default: bool, description: "str | None" = None
+) -> "Param[bool]": ...
+@overload
+def param(
+    type: _IntParamType,
+    /,
+    *,
+    default: int,
+    min: "int | None" = None,
+    max: "int | None" = None,
+    description: "str | None" = None,
+) -> "Param[int]": ...
+@overload
+def param(
+    type: Literal["f32", "f64"],
+    /,
+    *,
+    default: float,
+    min: "float | None" = None,
+    max: "float | None" = None,
+    description: "str | None" = None,
+) -> "Param[float]": ...
+@overload
+def param(
+    type: Literal["String"], /, *, default: str, description: "str | None" = None
+) -> "Param[str]": ...
+@overload
+def param(*, default: bool, description: "str | None" = None) -> "Param[bool]": ...
+@overload
+def param(
+    *,
+    default: int,
+    min: "int | None" = None,
+    max: "int | None" = None,
+    description: "str | None" = None,
+) -> "Param[int]": ...
+@overload
+def param(
+    *,
+    default: float,
+    min: "float | None" = None,
+    max: "float | None" = None,
+    description: "str | None" = None,
+) -> "Param[float]": ...
+@overload
+def param(*, default: str, description: "str | None" = None) -> "Param[str]": ...
+def param(type=None, /, *, default, min=None, max=None, description=None, **reserved):
+    """Declare a static param of ``type`` (``"bool"``, ``"i8"`` to ``"i64"``,
+    ``"u8"`` to ``"u64"``, ``"f32"``, ``"f64"`` or ``"String"``). Left out,
+    the type follows ``default``: ``bool``, ``i64``, ``f64`` or ``String``.
+    ``min`` and ``max`` are inclusive bounds on a numeric param."""
+    if "live" in reserved:
+        raise TypeError(
+            "param(live=...) is reserved for the live tier and not yet supported; "
+            "remove `live`. A static param is fixed at graph load for the whole run."
+        )
+    if reserved:
+        raise TypeError(f"param() got an unexpected keyword argument {next(iter(reserved))!r}")
+    param_type = type
+    if param_type is None:
+        param_type = next(
+            (name for kind, name in _INFERRED_PARAM_TYPES if isinstance(default, kind)), None
+        )
+        if param_type is None:
+            raise TypeError(
+                f"cannot infer a param type from default {default!r}; pass one of "
+                f"{', '.join(_PARAM_TYPES)}"
+            )
+    elif param_type not in _PARAM_TYPES:
+        raise ValueError(
+            f"unknown param type {param_type!r}; expected one of {', '.join(_PARAM_TYPES)}"
+        )
+    _check_param_value(param_type, default, "default")
+    for label, bound in (("min", min), ("max", max)):
+        if bound is None:
+            continue
+        if param_type in ("bool", "String"):
+            raise TypeError(
+                f"`{label}` is not accepted on a {param_type} param; bounds apply to "
+                f"integer and float params only"
+            )
+        _check_param_value(param_type, bound, label)
+    if min is not None and max is not None and min > max:
+        raise ValueError(f"min {min!r} is greater than max {max!r}")
+    if (min is not None and default < min) or (max is not None and default > max):
+        raise ValueError(
+            f"default {default!r} is outside the bounds min={min!r}, max={max!r}"
+        )
+    if description is not None and not isinstance(description, str):
+        raise TypeError(f"description must be a str, got {description!r}")
+    return Param(param_type, default, min, max, description)
+
+
+def _policy(period_ms, trigger, sync_window_ms, unbounded_sync):
+    _flag("unbounded_sync", unbounded_sync)
+    selected = unbounded_sync + sum(
+        value is not None for value in (period_ms, trigger, sync_window_ms)
+    )
     if selected > 1:
         raise TypeError("exactly one scheduling policy must be selected")
     if selected == 0:
@@ -385,7 +655,66 @@ def _policy(period_ms, trigger, sync_window_ms):
         return {"period_ms": _positive_int("period_ms", period_ms)}
     if trigger is not None:
         return {"data_trigger": {"input_name": trigger}}
+    if unbounded_sync:
+        return {"unbounded_sync": True}
     return {"sync_window_ms": _positive_int("sync_window_ms", sync_window_ms)}
+
+
+def _reserved_name(name):
+    return (
+        name.startswith("__")
+        or name.startswith("_cer_")
+        or name in _HOST_METHODS
+        or name in _LIFECYCLE
+    )
+
+
+def _event_handlers(cls, inputs, outputs):
+    ports = {
+        "input": {port.name: port for port in inputs},
+        "output": {port.name: port for port in outputs},
+    }
+    handlers = []
+    seen = set()
+    for klass in reversed(cls.__mro__):
+        for attr, value in vars(klass).items():
+            if inspect.getattr_static(cls, attr) is not value:
+                continue
+            if isinstance(value, (staticmethod, classmethod)):
+                wrapped = getattr(value, "__func__", None)
+                if hasattr(wrapped, "__cerulion_on_event__"):
+                    raise TypeError(
+                        f"on_event handler {attr!r}: @on_event decorates a plain method, "
+                        f"not {type(value).__name__}"
+                    )
+                continue
+            binding = getattr(value, "__cerulion_on_event__", None)
+            if binding is None:
+                continue
+            where = f"on_event handler {attr!r}"
+            if attr in _LIFECYCLE:
+                raise TypeError(f"{where}: {attr}() cannot be an event handler")
+            port = ports[binding.direction].get(binding.port)
+            if port is None:
+                raise TypeError(f"{where}: {binding.port!r} is not an {binding.direction} of this node")
+            if binding.kind == "expect_within" and port.kwargs["expect_within_ms"] is None:
+                raise TypeError(
+                    f"{where}: input {binding.port!r} declares no expect_within_ms, so "
+                    "it never raises an ExpectWithinEvent"
+                )
+            if binding.kind == "promise_within" and port.kwargs["promise_within_ms"] is None:
+                raise TypeError(
+                    f"{where}: output {binding.port!r} declares no promise_within_ms, so "
+                    "it never raises a PromiseWithinEvent"
+                )
+            if (binding.kind, binding.port) in seen:
+                raise TypeError(
+                    f"{where}: a second {_EVENT_TYPES[binding.kind].__name__} handler for "
+                    f"{binding.direction} {binding.port!r}"
+                )
+            seen.add((binding.kind, binding.port))
+            handlers.append((binding.kind, binding.port, attr))
+    return tuple(handlers)
 
 
 def node(
@@ -393,41 +722,54 @@ def node(
     *,
     trigger=None,
     sync_window_ms=None,
+    unbounded_sync=False,
     tick_within_ms=None,
     throttle_ms=None,
+    allow_non_deterministic=False,
+    uses_live_io=False,
 ):
-    policy = _policy(period_ms, trigger, sync_window_ms)
+    """Declare a node class and its scheduling policy: exactly one of
+    ``period_ms``, ``trigger`` (the data-trigger input), ``sync_window_ms`` or
+    ``unbounded_sync`` (fire once both or all ``input(trigger=True)`` inputs
+    have a new frame, however long that takes), or a single
+    ``input(trigger=True)``.
+
+    ``allow_non_deterministic`` and ``uses_live_io`` are the determinism-check
+    flags of a Rust node: they mark the class and change no runtime
+    behavior."""
+    policy = _policy(period_ms, trigger, sync_window_ms, unbounded_sync)
     for name, value in (
         ("tick_within_ms", tick_within_ms),
         ("throttle_ms", throttle_ms),
     ):
         if value is not None:
             _positive_int(name, value)
+    lint_flags = {
+        "allow_non_deterministic": _flag("allow_non_deterministic", allow_non_deterministic),
+        "uses_live_io": _flag("uses_live_io", uses_live_io),
+    }
 
     def decorate(cls):
         if not callable(cls.__dict__.get("tick")):
             raise TypeError("Python node must define a callable tick method")
-        for reserved in ("now_ns", "request_shutdown", "env", "loan"):
+        for reserved in _HOST_METHODS:
             if reserved in cls.__dict__:
                 raise TypeError(f"reserved method name: {reserved}")
         ports = list(getattr(cls, "__cerulion_declared_ports__", ()))
+        params = list(getattr(cls, "__cerulion_declared_params__", ()))
         seen = set()
         for port in ports:
             if port.name in seen:
                 raise TypeError(f"duplicate port name: {port.name}")
             seen.add(port.name)
-            if port.name.startswith("__"):
+            if _reserved_name(port.name):
                 raise TypeError(f"reserved port name: {port.name}")
-            if port.name.startswith("_cer_") or port.name.startswith("__cerulion") or port.name in (
-                "now_ns",
-                "request_shutdown",
-                "env",
-                "loan",
-                "tick",
-                "init",
-                "shutdown",
-            ):
-                raise TypeError(f"reserved port name: {port.name}")
+        for declared in params:
+            if declared.name in seen:
+                raise TypeError(f"duplicate port or param name: {declared.name}")
+            seen.add(declared.name)
+            if _reserved_name(declared.name):
+                raise TypeError(f"reserved param name: {declared.name}")
         inputs = [port for port in ports if port.input_port]
         outputs = [port for port in ports if not port.input_port]
         if trigger is not None and trigger not in {port.name for port in inputs}:
@@ -443,12 +785,14 @@ def node(
                 f"node(trigger={trigger!r}) conflicts with input(trigger=True) on "
                 f"{', '.join(name for name in trigger_inputs if name != trigger)}"
             )
-        if "sync_window_ms" in policy and len(trigger_inputs) < 2:
-            raise TypeError(
-                "sync_window_ms aligns two or more inputs: mark each one with "
-                "input(trigger=True)"
-            )
+        for aligned in ("sync_window_ms", "unbounded_sync"):
+            if aligned in policy and len(trigger_inputs) < 2:
+                raise TypeError(
+                    f"{aligned} aligns two or more inputs: mark each one with "
+                    "input(trigger=True)"
+                )
         effective_policy = policy
+        data_trigger = trigger
         if not effective_policy:
             if len(trigger_inputs) > 1:
                 raise TypeError("multiple trigger inputs require sync_window_ms")
@@ -457,10 +801,29 @@ def node(
                     "no trigger policy: mark an input with trigger=True, or specify "
                     "period_ms or sync_window_ms"
                 )
-            effective_policy = {"data_trigger": {"input_name": trigger_inputs[0]}}
+            data_trigger = trigger_inputs[0]
+            effective_policy = {"data_trigger": {"input_name": data_trigger}}
+        for port in inputs:
+            consume = port.kwargs["consume"]
+            if consume is None:
+                continue
+            if not port.kwargs["trigger"] and port.name != data_trigger:
+                raise TypeError(
+                    f"input {port.name!r}: consume applies only to a trigger input; "
+                    "mark it with input(trigger=True)"
+                )
+            if consume == "latest" and port.name != data_trigger:
+                raise TypeError(
+                    f"input {port.name!r}: consume='latest' applies only to the trigger "
+                    "input of a data-trigger node; a node aligning several inputs fires "
+                    "once per aligned set"
+                )
 
         cls.__cerulion_ports__ = {"inputs": inputs, "outputs": outputs}
         cls.__cerulion_policy__ = effective_policy
+        cls.__cerulion_params__ = params
+        cls.__cerulion_event_handlers__ = _event_handlers(cls, inputs, outputs)
+        cls.__cerulion_lint_flags__ = dict(lint_flags)
 
         def info(schemas=None):
             if schemas is None:
@@ -479,9 +842,12 @@ def node(
                         "schema_hash": schema_hash,
                     }
                 )
-                if port.kwargs["trigger"]:
+                # The loader accepts `consume` only beside `"trigger":true`,
+                # so a `node(trigger=...)` input that declares one carries
+                # the mark too.
+                if port.kwargs["trigger"] or port.kwargs["consume"] is not None:
                     input_info[-1]["trigger"] = True
-                for key in ("expect_within_ms", "depth", "backpressure"):
+                for key in ("expect_within_ms", "depth", "backpressure", "consume"):
                     value = port.kwargs[key]
                     if value is not None:
                         input_info[-1][key] = value
@@ -519,55 +885,105 @@ def node(
                 document["tick_within_ms"] = tick_within_ms
             if throttle_ms is not None:
                 document["throttle_ms"] = throttle_ms
+            if params:
+                document["params"] = [declared._spec() for declared in params]
             return json.dumps(document, separators=(",", ":"))
 
         cls.__cerulion_info__ = staticmethod(info)
 
+        def _node_ctx(self):
+            ctx = self.__dict__.get("_cer_ctx")
+            if (
+                ctx is None
+                and _PENDING_BINDING is not None
+                and isinstance(self, _PENDING_BINDING[0])
+            ):
+                return _PENDING_BINDING[2]
+            return ctx
+
         def now_ns(self):
-            return self._cer_ctx.now_ns()
+            return _node_ctx(self).now_ns()
+
+        def virt_ns(self):
+            return _node_ctx(self).virt_ns()
+
+        def ext_ns(self):
+            return _node_ctx(self).ext_ns()
+
+        def real_ns(self):
+            return _node_ctx(self).real_ns()
 
         def env(self, name, default=None):
-            return self._cer_ctx.env(name, default)
+            return _node_ctx(self).env(name, default)
 
         def request_shutdown(self):
-            return self._cer_ctx.request_shutdown()
+            return _node_ctx(self).request_shutdown()
 
         # The output is positional-only, so a variable field named `name` (or
-        # any other parameter name) is still reachable as a keyword length.
-        def loan(self, name, /, **variable_lengths):
-            if name not in {port.name for port in outputs}:
+        # any other parameter name) is still reachable as a keyword argument.
+        def loan(self, name, /, **variable_fields):
+            if not hasattr(self, "_cer_tick"):
+                raise RuntimeError("output loans are only valid inside tick()")
+            if name not in self._cer_layouts:
                 raise KeyError(name)
             if name in self._cer_outputs:
                 raise RuntimeError(f"output '{name}' was already touched this tick")
-            for field, length in variable_lengths.items():
-                if isinstance(length, bool) or not isinstance(length, int) or length < 0:
-                    raise TypeError(
-                        f"variable length for '{field}' must be a non-negative int"
-                    )
-            if set(variable_lengths) - {
-                field.name for field in self._cer_layouts[name].variable_fields
-            }:
-                raise TypeError(f"unknown variable field for output '{name}'")
-            # Element counts at the API, wire bytes at the host: a `float64[]`
-            # of three elements reserves 24 bytes, as `Publisher.loan()` does.
-            lengths = [
-                _wire_length(field.field_type, variable_lengths.get(field.name, 0))
-                for field in self._cer_layouts[name].variable_fields
-            ]
-            self._cer_outputs[name] = self._cer_make_output(name, lengths)
-            return self._cer_outputs[name]
+            layout = self._cer_layouts[name]
+            lengths, prefilled = _plan_loan_fields(
+                self._cer_schemas, layout, variable_fields
+            )
+            message = self._cer_make_output(name, lengths)
+            try:
+                for field_name, raw in prefilled.items():
+                    message._write_variable_bytes(layout._variable[field_name], raw)
+            except BaseException:
+                message._detach()
+                del message
+                loan_obj = self._cer_loans.pop(name, None)
+                if loan_obj is not None:
+                    loan_obj.discard()
+                raise
+            self._cer_outputs[name] = message
+            return message
+
+        def publish(self, name, payload, /):
+            if not hasattr(self, "_cer_tick"):
+                raise RuntimeError("output publish is only valid inside tick()")
+            if name not in self._cer_layouts:
+                raise KeyError(name)
+            if name in self._cer_outputs:
+                raise RuntimeError(f"output '{name}' was already touched this tick")
+            layout, values, encoded, var_lens = _plan_message(
+                self._cer_schemas, self._cer_output_schemas[name], payload
+            )
+            message = self._cer_make_output(name, var_lens)
+            try:
+                _fill_message(message, layout, values, encoded)
+            except BaseException:
+                message._detach()
+                del message
+                loan_obj = self._cer_loans.pop(name, None)
+                if loan_obj is not None:
+                    loan_obj.discard()
+                raise
+            message._detach()
+            self._cer_outputs[name] = None
 
         cls.now_ns = now_ns
+        cls.virt_ns = virt_ns
+        cls.ext_ns = ext_ns
+        cls.real_ns = real_ns
         cls.env = env
         cls.request_shutdown = request_shutdown
         cls.loan = loan
+        cls.publish = publish
         return cls
 
     return decorate
 
 
 class _Runtime:
-    def __init__(self, cls, ctx, schemas=None, workspace=None, node_dir=None):
+    def __init__(self, cls, ctx, schemas=None, workspace=None, node_dir=None, params=None):
         self.cls = cls
         self.ctx = ctx
         self.node_dir = node_dir
@@ -579,8 +995,24 @@ class _Runtime:
             root = workspace or ctx.env("CERULION_WORKSPACE", None)
             schemas = _schemas_for(root) if root else _message_set()
         self.schemas = schemas
-        self.instance = cls()
+        # The host's resolved values over the declared defaults, bound before
+        # the class's own `__init__` so that a param reads its run value from
+        # the first line of user code while still honoring standard `cls()`.
+        values = {declared.name: declared.default for declared in cls.__cerulion_params__}
+        values.update(params or {})
+        global _PENDING_BINDING
+        previous = _PENDING_BINDING
+        _PENDING_BINDING = (cls, values, ctx)
+        try:
+            self.instance = cls()
+        finally:
+            _PENDING_BINDING = previous
+        self.instance._cer_params = values
         self.instance._cer_ctx = ctx
+        self.instance._cer_schemas = self.schemas
+        self.instance._cer_output_schemas = {
+            port.name: port.schema for port in cls.__cerulion_ports__["outputs"]
+        }
         self.instance._cer_layouts = {
             port.name: self.schemas.layout(port.schema)
             for port in cls.__cerulion_ports__["outputs"]
@@ -614,6 +1046,7 @@ class _Runtime:
                 self.schemas,
                 resolved.get("variables"),
                 owner=frame,
+                whole_frame=True,
             )
         self.instance._cer_inputs = inputs
 
@@ -677,6 +1110,11 @@ class _Runtime:
         if hasattr(self.instance, "_cer_tick"):
             del self.instance._cer_tick
         return touched
+
+    def on_event(self, method, kind, fields):
+        if self.node_dir is not None:
+            _IMPORTS.activate(self.node_dir)
+        getattr(self.instance, method)(_EVENT_TYPES[kind](**fields))
 
     def shutdown(self):
         # Shutdown runs after every node type in the process has ticked, so

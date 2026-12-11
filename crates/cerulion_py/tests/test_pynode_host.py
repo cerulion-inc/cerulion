@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -722,3 +723,458 @@ def test_unwired_python_outputs_allow_init_and_two_graph_ticks():
         "tick=0 code=0 out=", "tick=1 code=0 out="
     ]
     assert "shutdown code=0" in result.stdout
+
+
+PARITY = os.path.join(os.path.dirname(__file__), "..", "fixtures", "pynodes", "parity")
+SAMPLE_HASH = 2394649507090274483
+
+
+def _parity_env(case=None):
+    env = _node_env("parity")
+    env.pop("CERULION_PYNODE_CASE", None)
+    if case is not None:
+        env["CERULION_PYNODE_CASE"] = case
+    return env
+
+
+def _parity_path(name):
+    return os.path.join(PYNODE_DIR, "release", f"libcerulion_pynode_parity_{name}{DYLIB}")
+
+
+def _run_core(*options, ticks=1, case=None):
+    return subprocess.run(
+        [FIXTURE, "host-pynode", _parity_path("core"), str(ticks), *options],
+        capture_output=True,
+        text=True,
+        env=_parity_env(case),
+        timeout=60,
+    )
+
+
+def _decode(schema, body_hex):
+    """A message body as the harness prints it, read field by field through
+    the parity workspace's layout: the fixed section, then each variable
+    field through its (offset, length) entry after it."""
+    import numpy as np
+
+    import cerulion
+
+    body = bytes.fromhex(body_hex)
+    layout = cerulion.SchemaSet.from_workspace(PARITY).layout(schema)
+    record = np.frombuffer(body, dtype=layout.dtype, count=1)[0]
+    values = {name: record[name].item() for name in layout.dtype.names}
+    for index, field in enumerate(layout.variable_fields):
+        offset, length = struct.unpack_from("<II", body, layout.fixed_size + 8 * index)
+        values[field.name] = body[offset : offset + length].decode()
+    return values
+
+
+def _core_echo(result):
+    assert result.returncode == 0, result.stdout + result.stderr
+    ticks = [line for line in result.stdout.splitlines() if line.startswith("tick=")]
+    assert ticks and all(" code=0 out=" in line for line in ticks), result.stdout
+    return [_decode("CoreEcho", line.split(" out=")[1]) for line in ticks]
+
+
+def _params_of(echo):
+    return {key: echo[key] for key in (
+        "count", "count_at_construction", "gain", "ratio_read", "offset", "enabled", "frozen", "label"
+    )}
+
+
+def test_params_run_with_their_declared_defaults():
+    [echo] = _core_echo(_run_core())
+    # 0.1 as the f32 a Rust `#[param] ratio: f32` field holds.
+    assert _params_of(echo) == {
+        "count": 50, "count_at_construction": 50, "gain": 1.5,
+        "ratio_read": 0.10000000149011612, "offset": -3, "enabled": True,
+        "frozen": 1, "label": "left",
+    }
+
+
+def test_host_params_override_the_defaults_before_any_user_code_runs():
+    params = '{"count": 7, "gain": 2.5, "ratio": 0.5, "offset": 100, "enabled": false, "label": "right"}'
+    [echo] = _core_echo(_run_core("--params", params))
+    assert _params_of(echo) == {
+        "count": 7, "count_at_construction": 7, "gain": 2.5, "ratio_read": 0.5,
+        "offset": 100, "enabled": False, "frozen": 1, "label": "right",
+    }
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ('{"count": 2000}', "node 'Python node': param 'count' = 2000 is outside [1, 1000]"),
+        ('{"count": 0}', "node 'Python node': param 'count' = 0 is outside [1, 1000]"),
+        ('{"offset": 200}', "node 'Python node': param 'offset' expects i8, got integer 200; the value does not fit i8"),
+        ('{"gain": 2}', "node 'Python node': param 'gain' expects f64, got integer 2; a float param takes a float value, for example 2.0"),
+        ('{"enabled": 1}', "node 'Python node': param 'enabled' expects bool, got integer 1"),
+        ('{"gian": 2.0}', "node 'Python node': unknown param 'gian' (did you mean 'gain'?)"),
+    ],
+)
+def test_host_params_outside_the_declaration_refuse_the_node(params, message):
+    result = _run_core("--params", params)
+    assert result.returncode != 0
+    assert "init failed: " in result.stderr
+    assert message in result.stderr
+    assert "tick=" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("options", "clocks"),
+    [
+        (["--virt-ns", "5000"], {"now": 5000, "virt": 5000, "ext": -1, "ctx_now": 5000, "ctx_virt": 5000, "ctx_ext": -1}),
+        (["--ext-ns", "77"], {"now": 77, "virt": -1, "ext": 77, "ctx_now": 77, "ctx_virt": -1, "ctx_ext": 77}),
+    ],
+)
+def test_every_clock_reads_the_hosts_active_source(options, clocks):
+    [echo] = _core_echo(_run_core(*options))
+    assert {key: echo[key] for key in clocks} == clocks
+    assert (echo["real_ok"], echo["ctx_protocol"]) == (1, 1)
+
+
+def test_the_real_clock_names_no_virtual_or_external_source():
+    [echo] = _core_echo(_run_core())
+    assert (echo["virt"], echo["ext"], echo["ctx_virt"], echo["ctx_ext"]) == (-1, -1, -1, -1)
+    assert echo["now"] > 0 and echo["real_ok"] == 1
+
+
+def test_the_harness_takes_one_active_clock():
+    result = _run_core("--virt-ns", "1", "--ext-ns", "2")
+    assert result.returncode != 0
+    assert "--virt-ns and --ext-ns each name the one active clock" in result.stderr
+
+
+def test_an_input_reads_the_wire_header_its_publisher_stamped():
+    echoes = _core_echo(_run_core("--input-stamp", "100,9000", ticks=2))
+    # Sample = int64 value + int32 inner.x padded to 8: a 16-byte body.
+    assert [
+        {key: echo[key] for key in (
+            "schema_hash", "total_size", "sequence", "timestamp_ns", "step_tag",
+            "wire_sequence", "wire_timestamp_ns", "header_type_ok", "value",
+        )}
+        for echo in echoes
+    ] == [
+        {"schema_hash": SAMPLE_HASH, "total_size": 56, "sequence": 100, "timestamp_ns": 9000,
+         "step_tag": 0, "wire_sequence": 100, "wire_timestamp_ns": 9000, "header_type_ok": 1,
+         "value": 0},
+        {"schema_hash": SAMPLE_HASH, "total_size": 56, "sequence": 101, "timestamp_ns": 9001,
+         "step_tag": 0, "wire_sequence": 101, "wire_timestamp_ns": 9001, "header_type_ok": 1,
+         "value": 1},
+    ]
+    assert all((echo["nested_refused"], echo["loan_refused"]) == (1, 1) for echo in echoes)
+
+
+@pytest.mark.parametrize(
+    ("case", "kind", "exception"),
+    [
+        ("logic", 1, "LogicNodeError"),
+        ("invalid_input", 2, "InvalidInputError"),
+        ("fatal", 3, "FatalNodeError"),
+        ("custom", 4, "NodeError"),
+        ("transport", 5, "TransportNodeError"),
+        ("io", 6, "IoNodeError"),
+    ],
+)
+def test_a_typed_node_error_reaches_the_stable_status_with_its_kind(case, kind, exception):
+    result = _run_core(case=case)
+    assert result.returncode == 0, result.stderr
+    [line] = [line for line in result.stdout.splitlines() if line.startswith("tick=")]
+    assert line.startswith(f"tick=0 code=1 kind={kind} err=Traceback (most recent call last):")
+    assert f"cerulion._errors.{exception}: fixture tick {case}" in result.stdout
+    assert result.stdout.rstrip().endswith("shutdown code=0")
+
+
+def test_an_untyped_exception_keeps_its_traceback_and_no_kind():
+    result = _run_core(case="untyped")
+    assert result.returncode == 0, result.stderr
+    assert "tick=0 code=1 err=Traceback (most recent call last):" in result.stdout
+    assert "kind=" not in result.stdout
+    assert "RuntimeError: fixture tick untyped" in result.stdout
+
+
+def test_a_typed_error_from_init_and_shutdown_keeps_its_kind():
+    init = _run_core(case="init_fatal")
+    assert init.returncode != 0
+    [failure] = [line for line in init.stderr.splitlines() if line.startswith("init failed: ")]
+    assert failure.startswith("init failed: kind=3 ")
+    assert "FatalNodeError: fixture init init_fatal" in init.stderr
+    shutdown = _run_core(case="shutdown_io")
+    assert shutdown.returncode != 0
+    assert "shutdown code=1 kind=6 err=" in shutdown.stdout
+    assert "IoNodeError: fixture shutdown shutdown_io" in shutdown.stdout
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--params"], "--params requires a JSON object"),
+        (["--params", "[1]"], "--params: "),
+        (["--virt-ns", "soon"], "--virt-ns: "),
+        (["--input-stamp", "7"], "--input-stamp requires <sequence>,<timestamp_ns>"),
+    ],
+)
+def test_host_pynode_refuses_malformed_parity_options(extra, message):
+    result = _run_core(*extra)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert "node_info=" not in result.stdout
+
+
+def _run_graph(tmp_path, graph, steps, step_ms, nodes, watch, case=None, extra=()):
+    path = tmp_path / "graph.yaml"
+    path.write_text(graph)
+    argv = [FIXTURE, "host-pynode-graph", str(path), str(steps), str(step_ms)]
+    for node_id, library in nodes.items():
+        argv += ["--node", f"{node_id}={_parity_path(library)}"]
+    for topic in watch:
+        argv += ["--watch", topic]
+    return subprocess.run([*argv, *extra], capture_output=True, text=True,
+                          env=_parity_env(case), timeout=120)
+
+
+def _frames(result, topic):
+    """`(step, sequence, body hex)` of every frame the run saw on `topic`."""
+    frames = []
+    for line in result.stdout.splitlines():
+        if not line.startswith("step="):
+            continue
+        fields = dict(part.split("=", 1) for part in line.split(" "))
+        if fields["topic"] == topic:
+            frames.append((int(fields["step"]), int(fields["seq"]), fields["out"]))
+    return frames
+
+
+def _values(result, topic):
+    return [_decode("Sample", body)["value"] for _, _, body in _frames(result, topic)]
+
+
+def _core_graph(prefix, params=""):
+    return f"""prefix: {prefix}
+nodes:
+  - id: fast
+    type: parity_fast
+    outputs:
+      - {{name: out, schema: Sample}}
+  - id: core
+    type: parity_core
+    inputs:
+      - {{name: inp, source: fast/out}}
+    outputs:
+      - {{name: out, schema: CoreEcho}}
+{params}"""
+
+
+def test_graph_params_reach_the_python_node(tmp_path):
+    graph = _core_graph("pgp", "    params: {count: 9, gain: 3.25, label: centre}\n")
+    result = _run_graph(tmp_path, graph, 2, 1, {"fast": "fast", "core": "core"}, ["/pgp/core/out"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    echoes = [_decode("CoreEcho", body) for _, _, body in _frames(result, "/pgp/core/out")]
+    assert echoes and all(
+        (echo["count"], echo["count_at_construction"], echo["gain"], echo["label"]) == (9, 9, 3.25, "centre")
+        for echo in echoes
+    ), result.stdout
+
+
+def test_graph_params_outside_the_declaration_refuse_the_graph(tmp_path):
+    graph = _core_graph("pgr", "    params: {count: 0}\n")
+    result = _run_graph(tmp_path, graph, 2, 1, {"fast": "fast", "core": "core"}, [])
+    assert result.returncode != 0
+    assert "build code=1 err=" in result.stdout
+    assert "node 'core': param 'count' = 0 is outside [1, 1000]" in result.stdout
+    assert "step=" not in result.stdout
+
+
+def test_a_fatal_node_error_stops_only_that_node(tmp_path):
+    result = _run_graph(tmp_path, _core_graph("pgf"), 8, 1, {"fast": "fast", "core": "core"},
+                        ["/pgf/fast/out", "/pgf/core/out"], case="fatal_third")
+    assert result.returncode == 0, result.stdout + result.stderr
+    # The producer publishes on every step; the node published on its first
+    # two ticks, raised FatalNodeError on its third and never ran again.
+    assert _values(result, "/pgf/fast/out") == list(range(1, 9))
+    assert [_decode("CoreEcho", body)["value"] for _, _, body in _frames(result, "/pgf/core/out")] == [1, 2]
+    lines = result.stdout.splitlines()
+    assert "node=fast stopped=false" in lines and "node=core stopped=true" in lines
+    [fatal] = [line for line in lines if line.startswith("fatal=")]
+    assert fatal.startswith("fatal=core err=")
+    assert "FatalNodeError: fixture third tick" in result.stdout
+
+
+def _events_graph(prefix):
+    return f"""prefix: {prefix}
+nodes:
+  - id: slow
+    type: parity_slow
+    outputs:
+      - {{name: out, schema: Sample}}
+  - id: fast
+    type: parity_fast
+    outputs:
+      - {{name: out, schema: Sample}}
+  - id: dut
+    type: parity_events
+    inputs:
+      - {{name: trig, source: slow/out}}
+      - {{name: samp, source: fast/out}}
+      - {{name: live, source: /{prefix}_ext/live}}
+    outputs:
+      - {{name: out, schema: EventLog}}
+"""
+
+
+def _run_events(tmp_path, prefix, case=None):
+    """260 steps of 5 ms: `trig` arrives every 100 ms against a 20 ms window
+    and the node publishes every 100 ms against a 25 ms promise; `samp`
+    arrives every 1 ms against a sample(3) gate; a raw publisher joins
+    `live` at step 10 and leaves at step 120, both seen by the 250 ms
+    liveliness sweep."""
+    result = _run_graph(
+        tmp_path, _events_graph(prefix), 260, 5,
+        {"slow": "slow", "fast": "fast", "dut": "events"}, [f"/{prefix}/dut/out"], case=case,
+        extra=["--attach", f"/{prefix}_ext/live@10", "--detach", f"/{prefix}_ext/live@120"],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    logs = [_decode("EventLog", body) for _, _, body in _frames(result, f"/{prefix}/dut/out")]
+    assert logs, result.stdout
+    return result, logs
+
+
+def _digits(order):
+    return [int(digit) for digit in str(order)] if order else []
+
+
+def _deterministic(result):
+    """The run's lines without the output stamps: a Python node's output
+    `ts` is the host's loan time, which is wall time, not virtual time."""
+    return [" ".join(part for part in line.split(" ") if not part.startswith("ts="))
+            for line in result.stdout.splitlines()]
+
+
+def _dispatched_after(logs, field):
+    """The tick after which the handler counting `field` first ran: the log a
+    tick publishes holds the handler calls of the ticks before it."""
+    return next(log["ticks"] for log in logs if log[field]) - 1
+
+
+def test_every_qos_event_reaches_its_handler_in_declaration_order(tmp_path):
+    result, logs = _run_events(tmp_path, "pev")
+    final = logs[-1]
+    assert final["bad"] == 0, final
+    assert final["bp"] >= 1 and final["expect"] >= 1 and final["promise"] >= 1, final
+    assert (final["alive"], final["lost"]) == (1, 1), final
+    rounds = [_digits(log["last_order"]) for log in logs]
+    # Before the first `trig` frame the input was silent past its window and
+    # the output published nothing: the first round polls expect, then promise.
+    assert rounds[1] == [2, 4], rounds
+    assert all(batch == sorted(set(batch)) for batch in rounds), rounds
+    assert "node=dut stopped=false" in result.stdout.splitlines()
+    again, _ = _run_events(tmp_path, "pev")
+    assert _deterministic(again) == _deterministic(result)
+
+
+def test_a_failed_tick_polls_no_handler(tmp_path):
+    # The sweep sees the joined publisher at 250 ms, between ticks 2 and 3.
+    _, control = _run_events(tmp_path, "pec")
+    assert _dispatched_after(control, "alive") == 3
+    _, logs = _run_events(tmp_path, "pef", case="fail_ticks")
+    final = logs[-1]
+    assert final["failed_mask"] == 1 << 3 | 1 << 4, final
+    assert final["dispatched_mask"] & final["failed_mask"] == 0, final
+    assert _dispatched_after(logs, "alive") == 5
+    assert [log["ticks"] for log in logs if log["ticks"] in (3, 4)] == []
+
+
+def test_a_raising_handler_ends_the_round_and_later_kinds_wait(tmp_path):
+    _, control = _run_events(tmp_path, "pha")
+    result, logs = _run_events(tmp_path, "peh", case="handler_raises")
+    # The expect handler raises in the round the control runs as [2, 4]: the
+    # promise handler is not polled, and its event waits for the next round.
+    assert _digits(control[1]["last_order"]) == [2, 4]
+    assert (logs[1]["last_order"], logs[1]["raise_order"]) == (2, 2), logs[1]
+    assert logs[1]["promise"] == 0 and _digits(logs[2]["last_order"]) == [4], logs[:3]
+    assert logs[-1]["bad"] == 0, logs[-1]
+    assert "node=dut stopped=false" in result.stdout.splitlines()
+
+
+def test_a_fatal_handler_error_stops_the_node(tmp_path):
+    result, _ = _run_events(tmp_path, "pex", case="handler_fatal")
+    lines = result.stdout.splitlines()
+    assert "node=dut stopped=true" in lines
+    assert "node=fast stopped=false" in lines and "node=slow stopped=false" in lines
+    assert "FatalNodeError: fixture handler fatal" in result.stdout
+
+
+def test_consume_latest_fires_once_on_the_newest_frame_and_fifo_on_each(tmp_path):
+    graph = """prefix: pcl
+nodes:
+  - id: fast
+    type: parity_fast
+    outputs:
+      - {name: out, schema: Sample}
+  - id: latest
+    type: parity_latest
+    inputs:
+      - {name: inp, source: fast/out}
+    outputs:
+      - {name: out, schema: Sample}
+  - id: fifo
+    type: parity_fifo
+    inputs:
+      - {name: inp, source: fast/out}
+    outputs:
+      - {name: out, schema: Sample}
+"""
+    result = _run_graph(tmp_path, graph, 4, 5, {"fast": "fast", "latest": "latest", "fifo": "fifo"},
+                        ["/pcl/fast/out", "/pcl/latest/out", "/pcl/fifo/out"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    produced = _frames(result, "/pcl/fast/out")
+    newest = {}
+    for step, _, body in produced:
+        newest[step] = _decode("Sample", body)["value"]
+    assert _values(result, "/pcl/fifo/out") == [_decode("Sample", body)["value"] for _, _, body in produced]
+    assert _values(result, "/pcl/latest/out") == [newest[step] for step in sorted(newest)]
+    assert len(produced) > len(newest), "the producer must burst several frames per step"
+
+
+def test_unbounded_sync_fires_once_per_complete_set(tmp_path):
+    graph = """prefix: pus
+nodes:
+  - id: fast
+    type: parity_fast
+    outputs:
+      - {name: out, schema: Sample}
+  - id: slow
+    type: parity_slow
+    outputs:
+      - {name: out, schema: Sample}
+  - id: pair
+    type: parity_unbounded
+    inputs:
+      - {name: left, source: fast/out}
+      - {name: right, source: slow/out}
+    outputs:
+      - {name: out, schema: Pair}
+"""
+    # 400 ms: the slow producer publishes at 100, 200, 300 and 400 ms, the
+    # fast one every 1 ms.
+    result = _run_graph(tmp_path, graph, 80, 5, {"fast": "fast", "slow": "slow", "pair": "unbounded"},
+                        ["/pus/fast/out", "/pus/slow/out", "/pus/pair/out"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    pairs = [_decode("Pair", body) for _, _, body in _frames(result, "/pus/pair/out")]
+    # Each slow frame completes exactly one set, in order, however many fast
+    # frames arrived; every set takes a newer fast frame than the one before.
+    assert _values(result, "/pus/fast/out") == list(range(1, 401))
+    assert [pair["right"] for pair in pairs] == _values(result, "/pus/slow/out") == [1, 2, 3, 4]
+    lefts = [pair["left"] for pair in pairs]
+    assert lefts == sorted(set(lefts)), pairs
+
+
+def test_node_publish_dict_loan_prefill_and_bad_varlen_in_real_cdylib():
+    params = '{"count": 77, "label": "front"}'
+    for case in ("publish_dict", "publish_retry_in_except", "loan_prefill"):
+        [echo] = _core_echo(_run_core("--params", params, case=case))
+        assert echo["count"] == 77, case
+        assert echo["label"] == "front", case
+    bad = _run_core(case="loan_bad_varlen")
+    assert bad.returncode == 0, bad.stderr
+    assert "tick=0 code=0" in bad.stdout

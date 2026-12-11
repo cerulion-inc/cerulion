@@ -88,7 +88,9 @@ class Record:
         schemas, schema = _schema_arg(schema, schemas, "view()")
         descriptor = schemas._native.resolve_frame_buffer(self.raw, schema)
         layout = schemas.layout(descriptor["schema"])
-        return _view(self.payload, layout, schemas, descriptor["variables"], self)
+        return _view(
+            self.payload, layout, schemas, descriptor["variables"], self, whole_frame=True
+        )
 
 
 class _Messages:

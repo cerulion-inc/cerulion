@@ -1,0 +1,55 @@
+schemas:
+  Inner:
+    fields:
+      int32 x: {}
+  Sample:
+    fields:
+      int64 value: {}
+      Inner inner: {}
+  CoreEcho:
+    fields:
+      uint32 count: {}
+      uint32 count_at_construction: {}
+      float64 gain: {}
+      float32 ratio: {}
+      float64 ratio_read: {}
+      int8 offset: {}
+      bool enabled: {}
+      uint8 frozen: {}
+      int64 now: {}
+      int64 virt: {}
+      int64 ext: {}
+      int64 ctx_now: {}
+      int64 ctx_virt: {}
+      int64 ctx_ext: {}
+      uint8 real_ok: {}
+      uint8 ctx_protocol: {}
+      uint64 schema_hash: {}
+      uint32 total_size: {}
+      uint32 sequence: {}
+      uint64 timestamp_ns: {}
+      uint64 step_tag: {}
+      uint32 wire_sequence: {}
+      uint64 wire_timestamp_ns: {}
+      uint8 header_type_ok: {}
+      uint8 nested_refused: {}
+      uint8 loan_refused: {}
+      int64 value: {}
+      string label: {}
+  EventLog:
+    fields:
+      uint32 ticks: {}
+      uint32 bp: {}
+      uint32 expect: {}
+      uint32 promise: {}
+      uint32 alive: {}
+      uint32 lost: {}
+      uint32 bad: {}
+      uint32 last_order: {}
+      uint32 raise_order: {}
+      uint64 dispatched_mask: {}
+      uint64 failed_mask: {}
+  Pair:
+    fields:
+      int64 left: {}
+      int64 right: {}

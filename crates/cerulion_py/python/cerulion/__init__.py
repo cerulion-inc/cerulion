@@ -55,34 +55,62 @@ if _HAS_NATIVE:
         connect,
     )
     from cerulion._bag import Bag, Record, TopicInfo, open_bag
+    from cerulion._errors import (
+        FatalNodeError,
+        InvalidInputError,
+        IoNodeError,
+        LogicNodeError,
+        NodeError,
+        TransportNodeError,
+    )
+    from cerulion._events import (
+        BackpressureEvent,
+        ExpectWithinEvent,
+        LivelinessEvent,
+        PromiseWithinEvent,
+        on_event,
+    )
     from cerulion._node import (
         Input,
         NodeContext,
         Output,
+        Param,
         input,
         node,
         output,
+        param,
     )
     from cerulion._node import _Runtime as _Runtime
     from cerulion._typed import Layout, Message, SchemaSet
+    from cerulion._wire import WireHeader
 
     __all__ = [
         "DEFAULT_MAX_PAYLOAD_LEN",
         "WIRE_HEADER_SIZE",
         "WIRE_HEADER_VERSION",
+        "BackpressureEvent",
         "Bag",
         "BagError",
         "BorrowLimitExceeded",
         "CerulionError",
         "DecodeError",
         "EncodeError",
+        "ExpectWithinEvent",
+        "FatalNodeError",
         "Frame",
         "Input",
+        "InvalidInputError",
+        "IoNodeError",
         "Layout",
+        "LivelinessEvent",
         "Loan",
+        "LogicNodeError",
         "Message",
         "NodeContext",
+        "NodeError",
         "Output",
+        "Param",
+        "PromiseWithinEvent",
         "Publisher",
         "RcpAuthError",
         "RcpClient",
@@ -100,12 +128,16 @@ if _HAS_NATIVE:
         "Subscriber",
         "TopicInfo",
         "TransportError",
+        "TransportNodeError",
+        "WireHeader",
         "connect",
         "input",
         "msgs",
         "node",
+        "on_event",
         "open_bag",
         "output",
+        "param",
         "rcp",
         "real_ns",
     ]

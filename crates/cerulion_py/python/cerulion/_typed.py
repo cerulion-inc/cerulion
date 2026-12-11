@@ -1174,8 +1174,15 @@ class Message:
                 return
             element = _primitive_element(field.field_type)
             if element is not None:
+                descriptor = self._variables.get(name)
+                if descriptor is None:
+                    raise _native.DecodeError(f"missing resolved variable {name}")
+                shaped = _shaped_array(name, element, value, (descriptor[3],))
                 array = self[name]
-                array[...] = _shaped_array(name, element, value, array.shape)
+                try:
+                    array[...] = shaped
+                finally:
+                    del array
             else:
                 raw = _encode_framed_variable(self._schemas, self._layout, field, value)
                 self._write_variable_bytes(field, raw)
@@ -1215,7 +1222,7 @@ class Message:
         self._check_alive()
         if not self._whole_frame:
             return None
-        return self._owner.raw
+        return getattr(self._owner, "raw", None)
 
     def _forward_values(self):
         self._check_alive()
@@ -1249,6 +1256,22 @@ class Message:
         object.__setattr__(self, "_payload", None)
         object.__setattr__(self, "_owner", None)
         object.__setattr__(self, "_variables", {})
+
+    def wire_header(self):
+        """The wire header of the frame this message was received in: a
+        subscriber frame, a bag record or a node input. A loan or a nested
+        message has none (``ValueError``)."""
+        from cerulion._wire import _message_header
+
+        return _message_header(self)
+
+    def wire_timestamp_ns(self):
+        """The publisher's ``timestamp_ns`` stamp, from ``wire_header()``."""
+        return self.wire_header().timestamp_ns
+
+    def wire_sequence(self):
+        """The publisher's ``sequence`` stamp, from ``wire_header()``."""
+        return self.wire_header().sequence
 
 
 _RESERVED = frozenset(dir(Message)) | _INTERNAL_ATTRS
