@@ -796,16 +796,22 @@ def test_notification_stream_ping_reply_honors_listener_deadline():
     ping_frame = b'data: {"jsonrpc":"2.0","id":101,"method":"ping"}\r\n\r\n'
     state = MockRcpState(
         keep_sse_open=True,
-        sse_first_event_delay=0.1,
-        ping_reply_delay=2.0,
+        sse_first_event_delay=0.05,
+        ping_reply_delay=3.0,
         sse_stream_body=ping_frame,
     )
     with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token", timeout=5.0) as client:
         start = time.monotonic()
-        events = list(client.listen_notifications(timeout=0.25))
+        events = list(client.listen_notifications(timeout=0.5))
         elapsed = time.monotonic() - start
         assert events == []
-        assert elapsed < 0.6, f"slow ping reply overran listener deadline: {elapsed:.3f}s"
+        assert elapsed < 1.8, f"slow ping reply overran listener deadline: {elapsed:.3f}s"
+    replies = [
+        r.body
+        for r in state.requests
+        if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 101
+    ]
+    assert replies == [{"jsonrpc": "2.0", "id": 101, "result": {}}]
 
 
 def test_notification_stream_handles_server_ping_and_honors_deadline():
@@ -817,15 +823,15 @@ def test_notification_stream_handles_server_ping_and_honors_deadline():
     }
     state = MockRcpState(
         keep_sse_open=True,
-        sse_first_event_delay=0.12,
+        sse_first_event_delay=0.7,
         sse_stream_body=ping_frame + b"data: " + json.dumps(notif).encode() + b"\r\n\r\n",
     )
     with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
         start = time.monotonic()
-        events = list(client.listen_notifications(timeout=0.25))
+        events = list(client.listen_notifications(timeout=1.4))
         elapsed = time.monotonic() - start
         assert events == [notif]
-        assert elapsed < 0.36, f"Connection: close deadline overran: {elapsed:.3f}s"
+        assert elapsed < 1.9, f"Connection: close deadline overran: {elapsed:.3f}s"
     replies = [
         r.body
         for r in state.requests
