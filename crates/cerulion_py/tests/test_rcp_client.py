@@ -28,6 +28,7 @@ from cerulion.rcp import (
     RcpError,
     RcpEstopError,
     RcpLeaseLockedError,
+    RcpNotification,
     RcpRefusalError,
     RcpTransportError,
     _parse_endpoint,
@@ -66,6 +67,9 @@ class MockRcpState:
         default_factory=lambda: {"arm": {"joints": [0.1, -0.2, 0.3], "seq": 7}}
     )
     raw_state_texts: dict[str, str] = field(default_factory=lambda: {"mode": "idle"})
+    resource_texts: dict[str, str] = field(
+        default_factory=lambda: {"robot://custom/health": "healthy"}
+    )
     valid_session_ids: set[str] | None = None
     next_session_seq: int = 0
     tools: list[dict[str, Any]] = field(
@@ -80,6 +84,19 @@ class MockRcpState:
         ]
     )
     tool_page_size: int | None = None
+    resource_page_size: int | None = None
+    resource_cursor_loop: bool = False
+    resources: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {"uri": GRAPH_URI, "name": "Robot graph"},
+            {"uri": "robot://state/arm", "name": "arm"},
+            {"uri": "robot://custom/health", "name": "health"},
+        ]
+    )
+    sse_stream_body: bytes | None = None
+    sse_chunked: bool = False
+    sse_stall_before_headers: bool = False
+    sse_first_event_delay: float = 0.0
     requests: list[RecordedRequest] = field(default_factory=list)
     release_sse: threading.Event = field(default_factory=threading.Event)
 
@@ -232,6 +249,60 @@ class MockRcpServer:
                     return
                 self._send_bytes(state.delete_status, b"", content_type="text/plain")
 
+            def do_GET(self) -> None:
+                self._record(b"")
+                if not self._check_auth_and_forced():
+                    return
+                if state.valid_session_ids is not None:
+                    presented_sid = self.headers.get(SESSION_ID_HEADER)
+                    if presented_sid not in state.valid_session_ids:
+                        self._send_bytes(404, b"session not found", content_type="text/plain")
+                        return
+                if state.sse_stall_before_headers:
+                    state.release_sse.wait(timeout=5)
+                    return
+                if state.sse_chunked:
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    body = state.sse_stream_body or b""
+                    try:
+                        if state.sse_first_event_delay > 0:
+                            time.sleep(state.sse_first_event_delay)
+                        if body:
+                            self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n")
+                            self.wfile.flush()
+                        if state.keep_sse_open:
+                            state.release_sse.wait(timeout=5)
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                body = state.sse_stream_body
+                if body is None:
+                    body = (
+                        b": keepalive\n\n"
+                        b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\","
+                        b"\"params\":{\"uri\":\"robot://graph\"}}\n\n"
+                    )
+                try:
+                    if state.sse_first_event_delay > 0:
+                        time.sleep(state.sse_first_event_delay)
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    if state.keep_sse_open:
+                        state.release_sse.wait(timeout=5)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                self.close_connection = True
+
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b""
@@ -334,6 +405,17 @@ class MockRcpServer:
                                 }
                             )
                             return
+                    if isinstance(uri, str) and uri in state.resource_texts:
+                        self._send_rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "contents": [{"uri": uri, "text": state.resource_texts[uri]}]
+                                },
+                            }
+                        )
+                        return
                     self._send_rpc(
                         {
                             "jsonrpc": "2.0",
@@ -345,6 +427,30 @@ class MockRcpServer:
                             },
                         }
                     )
+                    return
+
+                if method == "resources/list":
+                    result: dict[str, Any]
+                    if state.resource_page_size is None:
+                        result = {"resources": state.resources}
+                    else:
+                        cursor = params.get("cursor", "0")
+                        start = int(cursor)
+                        end = start + state.resource_page_size
+                        result = {"resources": state.resources[start:end]}
+                        if end < len(state.resources):
+                            result["nextCursor"] = (
+                                str(start) if state.resource_cursor_loop else str(end)
+                            )
+                    self._send_rpc({"jsonrpc": "2.0", "id": req_id, "result": result})
+                    return
+
+                if method == "ping":
+                    self._send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {}})
+                    return
+
+                if method in ("resources/subscribe", "resources/unsubscribe"):
+                    self._send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {}})
                     return
 
                 if method == "tools/list":
@@ -566,6 +672,212 @@ def test_sse_returns_immediately_when_stream_stays_open():
         assert graph["robot"] == "spot_alpha"
         assert elapsed < 2.0
     assert all(r.path == "/v1/robots/bot-1/mcp" for r in state.requests)
+
+
+def test_resource_methods_ping_and_subscriptions():
+    state = MockRcpState(resource_page_size=2)
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        resources = client.list_resources()
+        assert resources == state.resources
+        assert client.read_resource("robot://custom/health") == "healthy"
+        assert client.ping() == {}
+        client.subscribe_graph()
+        client.unsubscribe_graph()
+        client.subscribe_resource("robot://custom/health")
+        client.unsubscribe_resource("robot://custom/health")
+
+    calls = [r.body for r in state.requests if isinstance(r.body, dict) and "id" in r.body]
+    assert [call["method"] for call in calls if call["method"] == "resources/list"] == [
+        "resources/list",
+        "resources/list",
+    ]
+    assert calls[-5]["method"] == "ping"
+    assert calls[-4] == {
+        "jsonrpc": "2.0",
+        "id": calls[-4]["id"],
+        "method": "resources/subscribe",
+        "params": {"uri": GRAPH_URI},
+    }
+    assert calls[-3]["method"] == "resources/unsubscribe"
+    assert calls[-2]["params"] == {"uri": "robot://custom/health"}
+    assert calls[-1]["method"] == "resources/unsubscribe"
+
+
+def test_list_resources_refuses_cursor_loops():
+    state = MockRcpState(resource_page_size=1, resource_cursor_loop=True)
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        with pytest.raises(RcpTransportError, match="pagination loop"):
+            client.list_resources()
+
+
+def test_notification_stream_parses_multiline_sse_tracks_event_id_and_closes(monkeypatch):
+    first: RcpNotification = {
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/updated",
+        "params": {"uri": GRAPH_URI},
+    }
+    second: RcpNotification = {
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"step": 2},
+    }
+    chunks = ["id: 0\nretry: 1000\ndata:\n\n"]
+    for idx, message in enumerate((first, second), start=1):
+        data = json.dumps(message, indent=2).splitlines()
+        chunks.append(
+            f"id: evt-{idx}\nevent: message\n"
+            + "\n".join(f"data: {line}" for line in data)
+            + "\n\n"
+        )
+    state = MockRcpState(
+        sse_chunked=True,
+        keep_sse_open=True,
+        sse_stream_body=(": heartbeat\n\n" + "".join(chunks)).encode(),
+    )
+    with MockRcpServer(state) as srv:
+        client = RcpClient(srv.base_url, token="secret-token")
+        client.connect()
+        responses = []
+        open_connection = client._open_connection
+
+        def capture_connection():
+            conn = open_connection()
+            orig_getresponse = conn.getresponse
+
+            def wrapped_getresponse(*args, **kwargs):
+                resp = orig_getresponse(*args, **kwargs)
+                responses.append(resp)
+                return resp
+
+            monkeypatch.setattr(conn, "getresponse", wrapped_getresponse)
+            return conn
+
+        monkeypatch.setattr(client, "_open_connection", capture_connection)
+        stream = client.listen_notifications(max_events=2)
+        got_first = next(stream)
+        assert got_first == first
+        assert not responses[0].isclosed()
+        stream.close()
+        assert responses[0].isclosed()
+
+        state.keep_sse_open = False
+        state.sse_stream_body = b"id: evt-3\ndata: " + json.dumps(second).encode()
+        resumed = list(client.listen_notifications())
+        assert resumed == [second]
+        client.close()
+
+    get_requests = [r for r in state.requests if r.method == "GET"]
+    assert len(get_requests) == 2
+    assert get_requests[0].headers["accept"] == "text/event-stream"
+    assert get_requests[0].headers["authorization"] == "Bearer secret-token"
+    assert get_requests[0].headers[PROTOCOL_VERSION_HEADER.lower()] == "2025-06-18"
+    assert get_requests[0].headers[SESSION_ID_HEADER.lower()] == "sess-42"
+    assert "last-event-id" not in get_requests[0].headers
+    assert get_requests[1].headers["last-event-id"] == "evt-1"
+    assert cerulion.RcpNotification is RcpNotification
+
+
+def test_notification_stream_handles_server_ping_and_honors_deadline():
+    ping_frame = b'data: {"jsonrpc":"2.0","id":99,"method":"ping"}\r\n\r\n'
+    notif = {
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/updated",
+        "params": {"uri": GRAPH_URI},
+    }
+    state = MockRcpState(
+        keep_sse_open=True,
+        sse_first_event_delay=0.12,
+        sse_stream_body=ping_frame + b"data: " + json.dumps(notif).encode() + b"\r\n\r\n",
+    )
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        start = time.monotonic()
+        events = list(client.listen_notifications(timeout=0.25))
+        elapsed = time.monotonic() - start
+        assert events == [notif]
+        assert elapsed < 0.36, f"Connection: close deadline overran: {elapsed:.3f}s"
+    replies = [
+        r.body
+        for r in state.requests
+        if r.method == "POST" and isinstance(r.body, dict) and r.body.get("id") == 99
+    ]
+    assert replies == [{"jsonrpc": "2.0", "id": 99, "result": {}}]
+
+
+def test_notification_stream_header_timeout_raises_transport_error():
+    state = MockRcpState(sse_stall_before_headers=True)
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        with pytest.raises(RcpTransportError):
+            list(client.listen_notifications(timeout=0.1))
+
+
+def test_notification_stream_timeout_and_validation():
+    state = MockRcpState(keep_sse_open=True, sse_stream_body=b": heartbeat\n\n")
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        assert list(client.listen_notifications(timeout=0.05)) == []
+        gets_before = sum(1 for r in state.requests if r.method == "GET")
+        assert list(client.listen_notifications(timeout=0)) == []
+        assert list(client.listen_notifications(max_events=0)) == []
+        assert sum(1 for r in state.requests if r.method == "GET") == gets_before
+        for bad_timeout in (-1, True, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="timeout"):
+                list(client.listen_notifications(timeout=bad_timeout))
+        for bad_max in (-1, True):
+            with pytest.raises(ValueError, match="max_events"):
+                list(client.listen_notifications(max_events=bad_max))
+
+    state2 = MockRcpState(sse_stream_body=b"")
+    with MockRcpServer(state2) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        assert list(client.listen_notifications(timeout=1e12)) == []
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_notification_stream_http_errors_only_reset_session_on_404(status: int):
+    state = MockRcpState(valid_session_ids=set())
+    with MockRcpServer(state) as srv:
+        client = RcpClient(srv.base_url, token="secret-token")
+        client.connect()
+        assert client.session_id == "sess-1"
+        if status == 401:
+            state.expected_token = "rotated-token"
+        else:
+            assert state.valid_session_ids is not None
+            state.valid_session_ids.clear()
+        with pytest.raises((RcpAuthError, RcpTransportError)) as exc_info:
+            list(client.listen_notifications(timeout=1))
+        assert exc_info.value.status == status
+        if status == 404:
+            assert client.connected is False
+            assert client.session_id is None
+        else:
+            assert client.connected is True
+            assert client.session_id == "sess-1"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"data: {not json}\n\n",
+        b'data: {"jsonrpc":"2.0","id":1,"method":"bad"}\n\n',
+        b"data: \xff\n\n",
+    ],
+    ids=["malformed-json", "response-not-notification", "invalid-utf8"],
+)
+def test_notification_stream_rejects_malformed_sse(body: bytes):
+    state = MockRcpState(sse_stream_body=body)
+    with MockRcpServer(state) as srv, RcpClient(srv.base_url, token="secret-token") as client:
+        with pytest.raises(RcpTransportError):
+            list(client.listen_notifications())
+
+
+def test_resource_uri_validation():
+    client = RcpClient("http://127.0.0.1:7801")
+    for operation in (
+        client.read_resource,
+        client.subscribe_resource,
+        client.unsubscribe_resource,
+    ):
+        with pytest.raises(ValueError, match="non-empty"):
+            operation("")
 
 
 def test_lease_headers_sent_updated_and_cleared():
