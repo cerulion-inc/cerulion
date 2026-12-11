@@ -582,7 +582,7 @@ fn check_plugin_frame(
     layout: Option<super::plugin_lease::PluginWireLayout>,
 ) -> TransportResult<()> {
     if let Some(layout) = layout {
-        if !layout.accepts(frame, header.total_size)
+        if !layout.accepts_read(frame, header.total_size)
             || frame.as_ptr().align_offset(layout.alignment as usize) != 0
         {
             return Err(TransportError::Deserialization {

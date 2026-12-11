@@ -8434,6 +8434,7 @@ fn health_stamp(
                 (
                     t.to_string(),
                     TopicHealth {
+                        single_observed_writer: None,
                         frames_recorded: 0, // not read by the consumer.
                         frames_lost,
                         gap_events,

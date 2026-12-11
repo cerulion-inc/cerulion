@@ -3781,6 +3781,7 @@ mod tests {
         // side agree on the JSON format + the attachment name (format-lockstep).
         let mut topics = BTreeMap::new();
         let declared = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 10,
             frames_lost: 4,
             gap_events: 2,

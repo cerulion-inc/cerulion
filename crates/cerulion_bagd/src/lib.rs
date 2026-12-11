@@ -5073,6 +5073,10 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
+    /// Hex port identity of the sole observed writer. Omitted when the tap
+    /// saw no frames, was declared multi-writer or observed a second writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_observed_writer: Option<String>,
     /// Frames recorded on this topic (the per-topic count bagd already tracks).
     pub frames_recorded: u64,
     /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
@@ -18690,6 +18694,10 @@ impl Recorder {
                 (
                     t.topic.clone(),
                     TopicHealth {
+                        single_observed_writer: t
+                            .producers
+                            .sole_origin()
+                            .map(|id| format!("{id:032x}")),
                         frames_recorded: t.count,
                         frames_lost: t.gap.frames_lost,
                         gap_events: t.gap.gap_events,
@@ -25580,6 +25588,7 @@ mod unit_tests {
     #[test]
     fn topic_health_fields_are_additive() {
         let healthy = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 100,
             frames_lost: 0,
             gap_events: 0,
@@ -25649,6 +25658,7 @@ mod unit_tests {
 
         // A populated entry carries + round-trips them exactly.
         let populated = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 59010,
             frames_lost: 0,
             gap_events: 0,
@@ -25745,6 +25755,7 @@ mod unit_tests {
         }
 
         let with_labels = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 59_010,
             frames_lost: 0,
             gap_events: 0,

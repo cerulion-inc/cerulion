@@ -518,6 +518,28 @@ fn read_mode_and_borrow_exclusion_preserve_the_native_frame() {
     );
 }
 #[test]
+fn a_fixed_ros_frame_reaches_a_native_callback_unchanged_without_allocation() {
+    let h = Harness::construct_with_inputs(vector_layout(), None, 2, false, "abi/ros_in", None);
+    let mut bridge = h
+        ._manager
+        .create_publisher("abi/ros_in", MaxSliceLen::const_new(64), 0)
+        .unwrap();
+    for sequence in 0..10 {
+        let mut frame = oracle_frame(sequence, 777, [21.0, 22.0, 23.0]);
+        frame[12..16].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(bridge.publish_raw(&frame).unwrap(), 1);
+        let count = CountAllocations::begin();
+        let read = h.receive();
+        inspect(&read, |actual| assert_eq!(actual, frame));
+        h.release(read);
+        let allocations = count.finish();
+        if sequence > 0 {
+            assert_eq!(allocations, 0);
+        }
+    }
+}
+
+#[test]
 fn native_callback_publish_and_receive_add_no_heap_allocation() {
     let h = Harness::new(vector_layout(), None, 2);
     h.publish([1.0, 2.0, 3.0]);
