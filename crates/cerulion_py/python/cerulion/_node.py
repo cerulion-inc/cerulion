@@ -1645,11 +1645,18 @@ class _Runtime:
             _IMPORTS.activate(self.node_dir)
         getattr(self.instance, method)(_EVENT_TYPES[kind](**fields))
 
+    def _release_handles(self):
+        self.instance.__dict__.pop("_cer_external", None)
+        self.instance.__dict__.pop("_cer_make_output", None)
+
     def shutdown(self):
         # Shutdown runs after every node type in the process has ticked, so
         # the active type is whichever ticked last: switch back first, or an
         # import here resolves to that type's helpers.
         if self.node_dir is not None:
             _IMPORTS.activate(self.node_dir)
-        if hasattr(self.instance, "shutdown"):
-            self.instance.shutdown()
+        try:
+            if hasattr(self.instance, "shutdown"):
+                self.instance.shutdown()
+        finally:
+            self._release_handles()

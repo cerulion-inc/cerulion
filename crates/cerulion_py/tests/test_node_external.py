@@ -278,3 +278,78 @@ def test_raw_ingress_create_publisher_and_typed_publish_with_fake_host():
     pub.close()
     with pytest.raises(RuntimeError, match="raw publisher is closed"):
         pub.publish({"x": 0.0, "y": 0.0, "z": 0.0})
+
+
+def test_shutdown_releases_external_source_owner_without_gc():
+    import gc
+    import weakref
+    from cerulion._node import _Runtime
+
+    class _DeviceHandle:
+        def __init__(self, fd: int):
+            self._fd = fd
+            self.closed = False
+
+        def fileno(self) -> int:
+            return self._fd
+
+        def close(self) -> None:
+            self.closed = True
+
+    @cerulion.node(external=True)
+    class Driver:
+        def external_source(self):
+            handle = _DeviceHandle(19)
+            self._weak = weakref.ref(handle)
+            return cerulion.ExternalSource.device_fd(handle)
+
+        def tick(self):
+            pass
+
+    @cerulion.node(external=True)
+    class RaisingShutdownDriver:
+        def external_source(self):
+            handle = _DeviceHandle(21)
+            self._weak = weakref.ref(handle)
+            return cerulion.ExternalSource.device_fd(handle)
+
+        def tick(self):
+            pass
+
+        def shutdown(self):
+            raise RuntimeError("shutdown boom")
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        rt = _Runtime(Driver, None, None, None, None, {})
+        assert rt.external_source() == ("device_fd", 19)
+        assert rt.instance._weak() is not None
+        rt.shutdown()
+        assert rt.instance._weak() is None
+
+        rt2 = _Runtime(RaisingShutdownDriver, None, None, None, None, {})
+        assert rt2.external_source() == ("device_fd", 21)
+        assert rt2.instance._weak() is not None
+        with pytest.raises(RuntimeError, match="shutdown boom"):
+            rt2.shutdown()
+        assert rt2.instance._weak() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    # A handle also owned by user code is not forcibly closed on shutdown.
+    shared = _DeviceHandle(23)
+
+    @cerulion.node(external=True)
+    class SharedOwnerDriver:
+        def external_source(self):
+            return cerulion.ExternalSource.device_fd(shared)
+
+        def tick(self):
+            pass
+
+    rt3 = _Runtime(SharedOwnerDriver, None, None, None, None, {})
+    assert rt3.external_source() == ("device_fd", 23)
+    rt3.shutdown()
+    assert not shared.closed

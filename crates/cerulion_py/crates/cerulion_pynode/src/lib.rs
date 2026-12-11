@@ -857,6 +857,9 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.ctx_active.store(false, Ordering::Release);
         self.raw_ports.close();
+        Python::attach(|py| {
+            let _ = self.runtime.call_method0(py, "_release_handles");
+        });
     }
 }
 

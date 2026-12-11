@@ -161,16 +161,16 @@ impl HostRawPublisher {
         Ok(())
     }
 
-    fn publish_raw(&self, py: Python<'_>, frame: &Bound<'_, PyBytes>) -> PyResult<usize> {
+    fn publish_raw(&self, frame: &Bound<'_, PyBytes>) -> PyResult<usize> {
         let slot = self.slot()?;
         let bytes = frame.as_bytes();
-        py.detach(|| {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            let publisher = guard
-                .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("raw publisher is closed"))?;
-            publisher.publish_raw(bytes).map_err(raw_error)
-        })
+        // Keep the GIL across the non-blocking SHM send so parallel scheduler
+        // levels cannot switch `_NodeImports`'s active directory mid-tick.
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let publisher = guard
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("raw publisher is closed"))?;
+        publisher.publish_raw(bytes).map_err(raw_error)
     }
 
     fn register_egress(&self) -> PyResult<()> {
