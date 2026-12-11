@@ -237,6 +237,9 @@ fn run() -> Result<ExitCode, String> {
     if mode == "write-bag" {
         return cmd_write_bag(&args);
     }
+    if mode == "host-pynode-graph" {
+        return graph::run(&argv[1..]);
+    }
 
     TransportManager::init(TransportConfig {
         node_name: "cerulion_py_fixture".to_string(),
@@ -253,7 +256,6 @@ fn run() -> Result<ExitCode, String> {
         "subscribe-typed" => cmd_subscribe_typed(&mgr, &args),
         "host-pynode" => cmd_host_pynode(&mgr, &argv[1..]),
         "host-pynode-pinned" => pinned::run(&mgr, &argv[1]),
-        "host-pynode-graph" => graph::run(&mgr, &argv[1..]),
         _ => unreachable!("mode already validated"),
     }
 }
