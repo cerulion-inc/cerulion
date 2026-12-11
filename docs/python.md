@@ -359,11 +359,17 @@ is sent.
 Field views handed out inside a `loan()` block (NumPy arrays and raw
 memoryviews over the slot) are block-scoped: if one is still alive when
 the `with` block exits, commit fails, the loan is discarded unsent, and
-`EncodeError` is raised - delete the view or use `.copy()` first. On a
-loan, a `string[]` or nested-message `Type[]` field is exposed as the raw
-pre-framed byte slice, and its `loan(**lengths)` keyword is the framed
-BYTE length; the same fields on `publish()` accept only pre-framed bytes
-(element-wise encoding of `string[]`/`nested[]` is not supported).
+`EncodeError` is raised - delete the view or use `.copy()` first. Both
+`publish()` and writable loans accept structured values for variable nested
+messages (such as `std_msgs/Header`), `string[]`, `string[N]`, `Type[]`, and
+`Type[N]` in addition to pre-framed `bytes`/`bytearray`/`memoryview` buffers.
+On `loan()`, passing an integer keyword reserves element counts for primitive
+arrays and byte counts for other variable fields; passing a structured value
+for a non-primitive variable field (such as `loan(header={...}, name=["a"])`)
+reserves its exact encoded size and prefills the slot. `SchemaSet.encode_body(schema, values)`
+encodes a dict or compatible `Message` into its headerless wire body bytes.
+Schema constants (such as `NavSatStatus.STATUS_FIX`) are exposed as class
+attributes on message classes and typed as `ClassVar` in generated `.pyi` stubs.
 
 ```python
 with point_pub.loan() as point:

@@ -170,15 +170,124 @@ def test_fixed_array_of_strings_publishes_and_decodes(session):
     schemas = cerulion.SchemaSet()
     schemas.add_yaml("schemas:\n  Pair:\n    fields:\n      string[2] names: {}\n      uint8 tag: {}\n")
     pub, sub = _pair(session, schemas, "Pair", "typed-fixed-strings")
-    pub.publish({"names": _strings(b"left", b"right"), "tag": 4})
-    frame = sub.receive(1000)
-    assert frame is not None
-    view = frame.view()
-    assert view.names == ["left", "right"]
-    assert view.tag == 4
-    frame.release()
-    with pytest.raises(cerulion.EncodeError, match="pre-framed bytes"):
-        pub.publish({"names": ["left", "right"], "tag": 4})
+    for value in (_strings(b"left", b"right"), ["left", "right"]):
+        pub.publish({"names": value, "tag": 4})
+        frame = sub.receive(1000)
+        assert frame is not None
+        view = frame.view()
+        assert view.names == ["left", "right"]
+        assert view.tag == 4
+        frame.release()
+    for value in ([], ["left"], ["left", "right", "extra"], "ab", 2):
+        with pytest.raises(cerulion.EncodeError):
+            pub.publish({"names": value, "tag": 4})
+    assert pub.sequence == 2
+
+
+def test_variable_nested_array_uses_canonical_bodies_for_publish_and_loan(session):
+    schemas = cerulion.SchemaSet()
+    schemas.add_yaml(
+        "schemas:\n  Entry:\n    fields:\n      uint8 tag: {}\n"
+        "      string label: {}\n      uint64[] words: {}\n"
+        "  Batch:\n    fields:\n      Entry[2] items: {}\n      Entry child: {}\n"
+    )
+    pub, sub = _pair(session, schemas, "Batch", "typed-counted-nested")
+    entry = {"tag": 7, "label": "é", "words": [9]}
+    entry_body = b"\x07" + struct.pack("<IIII", 17, 2, 24, 8) + "é".encode() + b"\0" * 5
+    entry_body += struct.pack("<Q", 9)
+    items = struct.pack("<I", 2) + (struct.pack("<I", 32) + entry_body) * 2
+    body = struct.pack("<IIII", 16, len(items), 16 + len(items), 32) + items + entry_body
+    assert schemas.encode_body("Entry", entry) == entry_body
+    assert schemas.encode_body("Batch", {"items": [entry, entry], "child": entry}) == body
+
+    pub.publish({"items": [entry, entry], "child": entry})
+    first = sub.receive(1000)
+    assert first is not None
+    assert bytes(first.payload) == body
+    view = first.view()
+    assert schemas.encode_body(type(view), view) == body
+    assert schemas.encode_body("Entry", view.child) == entry_body
+    assert [item.label for item in view.items] == ["é", "é"]
+
+    with pub.loan(items=(view.child, view.items[1]), child=view.child) as loan:
+        assert bytes(loan.items) == items
+        with pytest.raises(cerulion.EncodeError, match="requires 32 bytes"):
+            loan.child = {"tag": 8, "label": "long label", "words": [10]}
+        loan.items = [entry, view.child]
+        loan.child = view.items[0]
+    first.release()
+    second = sub.receive(1000)
+    assert second is not None
+    assert bytes(second.payload) == body
+    second.release()
+
+    for key, value, error in (
+        ("items", [entry], "requires 2 elements"),
+        ("items", [entry, {"tag": 7, "words": [9]}], r"missing field\(s\): label"),
+        ("items", [entry, dict(entry, unexpected=0)], r"extra field\(s\): unexpected"),
+        ("child", entry | {0: None, "unexpected": None}, r"extra field\(s\): 0, unexpected"),
+        ("child", {"label": "é", "words": [9]}, r"missing field\(s\): tag"),
+    ):
+        payload = {"items": [entry, entry], "child": entry}
+        payload[key] = value
+        with pytest.raises(cerulion.EncodeError, match=error):
+            pub.publish(payload)
+    assert pub.sequence == 2
+
+
+def test_fixed_nested_elements_keep_stride_padding_and_bytes_prefill(session):
+    schemas = cerulion.SchemaSet()
+    schemas.add_yaml(
+        "schemas:\n  Cell:\n    fields:\n      uint8 tag: {}\n      uint32 word: {}\n"
+        "  Other:\n    fields:\n      uint8 tag: {}\n      uint32 word: {}\n"
+        "  Packet:\n    fields:\n      Cell[] cells: {}\n      bytes blob: {}\n"
+    )
+    pub, sub = _pair(session, schemas, "Packet", "typed-stride")
+    other, other_sub = _pair(session, schemas, "Other", "typed-stride-other")
+    values = [{"tag": 9, "word": 0x12345678}, {"tag": 3, "word": 5}]
+    packed_cells = struct.pack("<B3xIB3xI", 9, 0x12345678, 3, 5)
+    oracle = struct.pack("<IIII", 16, 16, 32, 3) + packed_cells + b"\0\x80\xff"
+
+    with pytest.raises(TypeError, match="must be an int"):
+        pub.loan(cells=True)
+    with pub.loan(cells=values, blob=memoryview(b"\0\x80\xff")) as loan:
+        assert bytes(loan.cells) == packed_cells
+        assert bytes(loan.blob) == b"\0\x80\xff"
+        loan.cells = tuple(values)
+    first = sub.receive(1000)
+    assert first is not None
+    assert bytes(first.payload) == oracle
+    cells = first.view().cells
+    assert [(cell.tag, cell.word) for cell in cells] == [(9, 0x12345678), (3, 5)]
+
+    other.publish(values[0])
+    foreign = other_sub.receive(1000)
+    assert foreign is not None
+    with pytest.raises(cerulion.EncodeError, match="compatible with 'Cell'"):
+        pub.loan(cells=[foreign.view()], blob=b"\0\x80\xff")
+    foreign.release()
+
+    for bad_cells in (
+        np.array([1, 2, 3], dtype=np.int32),
+        np.array([object()], dtype=object),
+    ):
+        with pytest.raises(cerulion.EncodeError):
+            pub.publish({"cells": bad_cells, "blob": b""})
+
+    empty_schemas = cerulion.SchemaSet()
+    empty_schemas.add_yaml(
+        "schemas:\n  Empty:\n    fields: {}\n  WrapEmpty:\n    fields:\n      Empty[] items: {}\n"
+    )
+    empty_pub, _ = _pair(session, empty_schemas, "WrapEmpty", "typed-empty-elem")
+    with pytest.raises(cerulion.EncodeError, match="zero-byte elements"):
+        empty_pub.publish({"items": [{}]})
+
+    pub.publish({"cells": cells, "blob": bytearray(b"\0\x80\xff")})
+    first.release()
+    second = sub.receive(1000)
+    assert second is not None
+    assert bytes(second.payload) == oracle
+    second.release()
 
 
 def test_fixed_array_inside_a_variable_nested_message_decodes(session):
