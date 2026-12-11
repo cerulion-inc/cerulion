@@ -145,7 +145,17 @@ impl PySchemaSet {
                 let (tag, value) = match &constant.value {
                     ScalarLiteral::Bool(value) => ("bool", value.into_py_any(py)?),
                     ScalarLiteral::Int(value) => ("int", value.into_py_any(py)?),
-                    ScalarLiteral::Float(value) => ("float", value.into_py_any(py)?),
+                    ScalarLiteral::Float(value) => {
+                        let value = if matches!(
+                            constant.field_type,
+                            cerulion_core::dynamic::FieldType::F32
+                        ) {
+                            *value as f32 as f64
+                        } else {
+                            *value
+                        };
+                        ("float", value.into_py_any(py)?)
+                    }
                     ScalarLiteral::Str(value) => ("str", value.into_py_any(py)?),
                 };
                 Ok((constant.name.clone(), tag.to_owned(), value))

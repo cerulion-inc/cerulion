@@ -661,3 +661,69 @@ def test_a_redefined_schema_is_one_bare_candidate_and_the_later_one_wins():
     # A one-byte encoder (the earlier uint8 definition) would leave the
     # high byte of that slot at zero.
     assert body[a_offset + 1] == 0x02
+
+
+def test_nested_cache_distinguishes_same_package_dynamic_arrays(session):
+    from cerulion.msgs.geometry_msgs import Transform, Twist, Wrench
+    from cerulion.msgs.sensor_msgs import MultiDOFJointState
+
+    topic = unique_topic("typed-multidof-cache")
+    pub = session.publisher(topic, schema=MultiDOFJointState, max_payload_len=4096)
+    sub = session.subscriber(topic, schema=MultiDOFJointState)
+    pub.publish(
+        {
+            "header": {"stamp": {"sec": 1, "nanosec": 2}, "frame_id": "base"},
+            "joint_names": ["j0"],
+            "transforms": [
+                {
+                    "translation": {"x": 1.0, "y": 2.0, "z": 3.0},
+                    "rotation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                }
+            ],
+            "twist": [
+                {
+                    "linear": {"x": 4.0, "y": 5.0, "z": 6.0},
+                    "angular": {"x": 0.1, "y": 0.2, "z": 0.3},
+                }
+            ],
+            "wrench": [
+                {
+                    "force": {"x": 7.0, "y": 8.0, "z": 9.0},
+                    "torque": {"x": -1.0, "y": -2.0, "z": -3.0},
+                }
+            ],
+        }
+    )
+    frame = sub.receive(1000)
+    assert frame is not None
+    try:
+        view = frame.view()
+        assert isinstance(view.transforms[0], Transform)
+        assert isinstance(view.twist[0], Twist)
+        assert isinstance(view.wrench[0], Wrench)
+        assert (view.transforms[0].translation.x, view.transforms[0].rotation.w) == (1.0, 1.0)
+        assert (view.twist[0].linear.x, view.twist[0].angular.z) == (4.0, 0.3)
+        assert (view.wrench[0].force.y, view.wrench[0].torque.z) == (8.0, -3.0)
+    finally:
+        frame.release()
+
+
+def test_float32_constant_matches_round_tripped_field(session):
+    schemas = cerulion.SchemaSet()
+    schemas.add_rosmsg(
+        "float32 TARGET=0.1\nfloat64 PRECISE=0.1\nfloat32 f32\nfloat64 f64\n",
+        "const_pkg/Reading",
+    )
+    reading_cls = schemas.message_type("const_pkg/Reading")
+    assert reading_cls.TARGET != reading_cls.PRECISE
+    assert reading_cls.PRECISE == 0.1
+    pub, sub = _pair(session, schemas, "const_pkg/Reading", "typed-f32-const")
+    pub.publish({"f32": reading_cls.TARGET, "f64": reading_cls.PRECISE})
+    frame = sub.receive(1000)
+    assert frame is not None
+    try:
+        view = frame.view()
+        assert view.f32 == reading_cls.TARGET
+        assert view.f64 == reading_cls.PRECISE
+    finally:
+        frame.release()

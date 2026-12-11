@@ -236,7 +236,7 @@ class Layout:
         fixed = field_type.get("fixed")
         cache_key = (
             field_type.get("package"),
-            field_type.get("name"),
+            field_type["schema_name"],
             None if fixed is None else fixed["target_hash"],
         )
         cached = self._nested_cache.get(cache_key)
