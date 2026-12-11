@@ -17,7 +17,7 @@
   <a href="https://discord.gg/dqKFecngPy"><img src="https://img.shields.io/badge/chat-Discord-5865F2.svg" alt="Discord"></a>
 </p>
 
-**Cerulion Runtime is an open-source Rust edge runtime for robot workflows.** [Install the runtime](docs/install.md) or [try ROS 2 Jazzy on Linux with `rmw_cerulion`](#try-it-with-ros-2).
+**Cerulion Runtime is an open-source Rust edge runtime for robot workflows.** [Install the runtime](#install) or [try ROS 2 Jazzy on Linux with `rmw_cerulion`](#try-it-with-ros-2).
 
 Native nodes pass messages through zero-copy shared memory. The runtime can run stock ROS 2 nodes unchanged on Linux (they copy unless they loan messages), record runs, replay supported native recordings against new code, and reach robots on another network. The experimental harness gives models MCP tools to see and move a simulated arm and a record of the arm's calibration.
 
