@@ -69,6 +69,7 @@ pub(super) struct Timeline {
     pub requests: BTreeMap<(EntityId, i64), Request>,
     pub outputs: OutputHistory,
     pub client_guids: BTreeMap<[u8; 16], EntityId>,
+    pub unmapped_local_client_topics: BTreeSet<String>,
     pub split_clock: bool,
 }
 
@@ -191,6 +192,18 @@ impl Timeline {
                     }
                     Event::Input(t)
                 }
+                Record::ClientGuid { k, id, guid } => {
+                    if !by_id.get(&id).is_some_and(|e| e.kind == EntityKind::Client) {
+                        return Err(format!("client GUID at {k} refers to an undeclared client"));
+                    }
+                    if client_guids
+                        .insert(guid, id)
+                        .is_some_and(|other| other != id)
+                    {
+                        return Err("a recorded client GUID names several endpoints".into());
+                    }
+                    continue;
+                }
                 Record::Graph(g) => {
                     graph.insert(g);
                     continue;
@@ -249,6 +262,14 @@ impl Timeline {
                 }
             }
         }
+        let mapped_clients: BTreeSet<EntityId> = client_guids.values().copied().collect();
+        let unmapped_local_client_topics: BTreeSet<String> = sent
+            .keys()
+            .filter(|id| !mapped_clients.contains(id))
+            .filter_map(|id| by_id.get(id))
+            .filter(|e| e.kind == EntityKind::Client)
+            .map(|e| e.topic.clone())
+            .collect();
         let split_clock = clock_threads
             .iter()
             .any(|c| other_threads.iter().any(|t| t != c));
@@ -264,6 +285,7 @@ impl Timeline {
             requests,
             outputs,
             client_guids,
+            unmapped_local_client_topics,
             split_clock,
         })
     }
@@ -441,5 +463,76 @@ mod tests {
                 .at(tl.graph_ceiling(15), GraphQuery::ServerIsAvailable, "/add"),
             Some((0, 0))
         );
+    }
+
+    #[test]
+    fn timeline_maps_client_guid_without_response_take_and_flags_legacy_unmapped_clients() {
+        use crate::replay::log::OutputRec;
+        let guid = [0x42; 16];
+        let base_records = || {
+            vec![
+                Record::Node {
+                    k: 1,
+                    name: "rpc".into(),
+                    namespace: "/cell".into(),
+                },
+                Record::Entity(EntityRec {
+                    k: 2,
+                    id: 0,
+                    kind: EntityKind::Service,
+                    name: "srv:/sum#0".into(),
+                    topic: "/sum".into(),
+                    node: "/cell/rpc".into(),
+                }),
+                Record::Entity(EntityRec {
+                    k: 3,
+                    id: 1,
+                    kind: EntityKind::Client,
+                    name: "cli:/sum#0".into(),
+                    topic: "/sum".into(),
+                    node: "/cell/rpc".into(),
+                }),
+                Record::Output(OutputRec {
+                    k: 5,
+                    thread: 0,
+                    entity: 1,
+                    kind: OutputKind::Request,
+                    ret: RMW_RET_OK,
+                    has_payload: true,
+                    len: 8,
+                    hash: 0x1234,
+                }),
+            ]
+        };
+
+        let mut with_guid = base_records();
+        with_guid.insert(3, Record::ClientGuid { k: 4, id: 1, guid });
+        let tl = Timeline::from_log(LoadedLog {
+            header: dummy_header(),
+            ending: LogEnding::Complete,
+            records: with_guid,
+        })
+        .expect("recorded ClientGuid resolves without response take");
+        assert_eq!(tl.client_guids.get(&guid), Some(&1));
+        assert!(tl.unmapped_local_client_topics.is_empty());
+
+        let legacy = Timeline::from_log(LoadedLog {
+            header: dummy_header(),
+            ending: LogEnding::Complete,
+            records: base_records(),
+        })
+        .expect("legacy log loads");
+        assert!(!legacy.client_guids.contains_key(&guid));
+        assert!(legacy.unmapped_local_client_topics.contains("/sum"));
+
+        let mut idle_client = base_records();
+        idle_client.pop();
+        let idle = Timeline::from_log(LoadedLog {
+            header: dummy_header(),
+            ending: LogEnding::Complete,
+            records: idle_client,
+        })
+        .expect("idle legacy client loads");
+        assert!(idle.unmapped_local_client_topics.is_empty());
     }
 }

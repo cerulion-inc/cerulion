@@ -495,6 +495,8 @@ fn child_rmw_process() {
             "edit-no-feed" => edit_feed(&mut rmw, false),
             "record-rpc" => rpc(&mut rmw, false),
             "edit-rpc" => rpc(&mut rmw, true),
+            "record-rpc-no-response" => rpc_no_response(&mut rmw, false),
+            "edit-rpc-no-response" => rpc_no_response(&mut rmw, true),
             "record-clock-threads" => clock_threads(&mut rmw, false),
             "edit-clock-threads" => clock_threads(&mut rmw, true),
             "record-two-executors" => two_executors(&mut rmw, false),
@@ -1088,6 +1090,129 @@ fn rpc_responses_require_a_matching_live_request_and_capture_the_rpc_envelope() 
         assert_eq!(&message.data[64..72], &value.to_le_bytes());
         assert_eq!(message.log_time, 0);
     }
+}
+
+unsafe fn rpc_no_response(rmw: &mut Rmw, editing: bool) {
+    let node = rmw.node("rpc", c"/cell");
+    let ts = service_ts();
+    let service = rmw_create_service(node, ts, c"/sum".as_ptr(), &qos());
+    let client = rmw_create_client(node, ts, c"/sum".as_ptr(), &qos());
+    assert!(!service.is_null() && !client.is_null());
+    assert_eq!(send(client, 5.0), 1);
+    assert_eq!(wait_rpc(rmw, service, client), (true, false));
+    reply(service, 5.0, 1);
+    if editing {
+        while !INTERRUPTED.load(Ordering::Relaxed) {
+            assert_eq!(wait_rpc(rmw, service, client), (false, false));
+        }
+    }
+    assert_eq!(rmw_destroy_client(node, client), RMW_RET_OK);
+    assert_eq!(rmw_destroy_service(node, service), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn rpc_capture_pairs_request_and_reply_when_recorded_client_never_took_a_response() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-rpc-no-response");
+    let out = fixture.path.join("rpc-no-resp.mcap");
+    fixture.run(
+        "edit-rpc-no-response",
+        &[
+            (REPLAY, &log),
+            (MODE, Path::new("edit")),
+            (RECORD_OUT, &out),
+        ],
+    );
+    let r = report(&log);
+    assert_eq!(r["status"], "complete");
+    assert_eq!(r["output_bag"]["messages"], 2);
+    let reader = cerulion_bag::BagReader::open(&out).unwrap();
+    let (frames, ending) = reader.recover_messages().unwrap();
+    assert!(matches!(ending, cerulion_bag::BagCompleteness::Finalized));
+    assert_eq!(frames.len(), 2);
+    let expected_guid =
+        cerulion_core::transport::service::derive_client_guid("/cell/rpc", "/sum", 0);
+    let hex: String = expected_guid.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(frames[0].topic, "svc/sum/request");
+    assert_eq!(frames[1].topic, format!("svc/sum/reply/{hex}"));
+    assert_eq!(&frames[0].data[40..56], &expected_guid);
+    assert_eq!(&frames[1].data[40..56], &expected_guid);
+    assert_eq!(&frames[0].data[56..64], &1_i64.to_le_bytes());
+    assert_eq!(&frames[1].data[56..64], &1_i64.to_le_bytes());
+    assert_eq!(&frames[0].data[64..72], &5.0_f64.to_le_bytes());
+    assert_eq!(&frames[1].data[64..72], &15.0_f64.to_le_bytes());
+}
+
+fn strip_client_guid_records(src: &Path, dst: &Path) -> usize {
+    const PROCESS_CHANNEL: &str = "rdl/process";
+    const TAG_CLIENT_GUID: u8 = 8;
+
+    let reader = cerulion_bag::BagReader::open(src).unwrap();
+    let (msgs, ending) = reader.recover_messages().unwrap();
+    assert!(matches!(ending, cerulion_bag::BagCompleteness::Finalized));
+    let topics: Vec<cerulion_bag::TopicSchema> = reader
+        .channels()
+        .unwrap()
+        .into_iter()
+        .filter(|c| !c.topic.starts_with("__cerulion/"))
+        .map(|c| cerulion_bag::TopicSchema {
+            topic: c.topic,
+            schema_name: c.schema_name,
+            schema_hash: 0,
+            wire_fixed_size: 0,
+        })
+        .collect();
+    let mut writer =
+        cerulion_bag::BagWriter::create(dst, cerulion_bag::BagWriterConfig::default(), &topics)
+            .unwrap();
+    let mut stripped = 0usize;
+    for m in msgs {
+        if m.topic == PROCESS_CHANNEL && m.data.get(1) == Some(&TAG_CLIENT_GUID) {
+            stripped += 1;
+            continue;
+        }
+        let ch = writer.channel_id(&m.topic).unwrap();
+        writer
+            .write_message(ch, m.sequence, m.log_time, m.publish_time, &[&m.data])
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    stripped
+}
+
+#[test]
+#[serial]
+fn rpc_capture_fails_closed_on_legacy_log_missing_local_client_guid() {
+    let fixture = Fixture::new();
+    let log = fixture.record("record-rpc-no-response");
+    let legacy_log = fixture.path.join("legacy-no-guid.rdl.mcap");
+    assert_eq!(
+        strip_client_guid_records(&log, &legacy_log),
+        1,
+        "expected one ClientGuid record to strip"
+    );
+
+    let out = fixture.path.join("legacy-out.mcap");
+    fixture.run(
+        "edit-rpc-no-response",
+        &[
+            (REPLAY, &legacy_log),
+            (MODE, Path::new("edit")),
+            (RECORD_OUT, &out),
+        ],
+    );
+    let r = report(&legacy_log);
+    assert_eq!(r["status"], "capture_failed");
+    assert_eq!(r["output_bag"]["status"], "failed");
+    assert!(
+        r["output_bag"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot pair captured reply"),
+        "{r}"
+    );
 }
 
 unsafe fn wait_clock_thread(clock: Sub, wait_set: *mut ffi::rmw_wait_set_t) -> bool {

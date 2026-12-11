@@ -681,6 +681,7 @@ pub unsafe extern "C" fn rmw_create_client(
                 data_ref.request_bridge.schema_hash(),
                 data_ref.response_bridge.schema_hash(),
             );
+            crate::replay::on_client_guid((*ptr).data as usize, data_ref.gid);
         }
         runtime::notify_graph_change();
         ptr

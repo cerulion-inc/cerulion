@@ -579,6 +579,16 @@ impl EditSession {
                         .and_then(|id| timeline.by_id.get(id))
                     {
                         rpc.envelope.client_guid = stable_guid(client);
+                    } else if timeline
+                        .unmapped_local_client_topics
+                        .contains(&binding.endpoint.topic)
+                    {
+                        bag.fail(format!(
+                            "cannot pair captured reply on {}: recording has a local client \
+                             without a recorded GUID",
+                            binding.endpoint.topic
+                        ));
+                        return;
                     }
                     rpc.schema.topic =
                         reply_topic(&binding.endpoint.topic, &rpc.envelope.client_guid);

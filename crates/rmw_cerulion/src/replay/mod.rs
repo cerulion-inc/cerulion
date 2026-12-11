@@ -1029,6 +1029,16 @@ pub(crate) fn on_entity_meta(
     }
 }
 
+pub(crate) fn on_client_guid(key: usize, guid: [u8; 16]) {
+    if let Mode::Record(r) = mode() {
+        r.append(Record::ClientGuid {
+            k: 0,
+            id: r.entity_id(key),
+            guid,
+        });
+    }
+}
+
 /// An entity is being destroyed.
 pub(crate) fn on_entity_destroyed(key: usize) {
     let reg = match mode() {
