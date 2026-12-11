@@ -27,6 +27,7 @@
 //! log and replay gate" section of `docs/internals/rmw.md`.
 
 pub(crate) mod detect;
+mod edit;
 pub(crate) mod flashback;
 pub(crate) mod gate;
 pub(crate) mod log;
@@ -45,6 +46,7 @@ use crate::runtime::GuardConditionState;
 
 use crate::api::{services, state_hooks};
 use detect::Detector;
+use edit::{EditRequest, EditSession, GuardRole, RpcFrame, StagedFrame};
 use flashback::{ResumePlan, ResumeRefusal, ResumeRequest, WarmupGrade};
 use gate::{Gate, GraphAnswers, Schedule, TakeQueues, Turn};
 use log::{
@@ -58,6 +60,9 @@ use oracle::{EntityNames, Oracle, Out, Verdict, WatchdogReport, UNKNOWN_ENTITY};
 pub const DELIVERY_LOG_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 /// Replay this process against this delivery log.
 pub const REPLAY_ENV: &str = "CERULION_RMW_REPLAY";
+const REPLAY_MODE_ENV: &str = "CERULION_RMW_REPLAY_MODE";
+const REPLAY_INPUT_BAG_ENV: &str = "CERULION_RMW_REPLAY_INPUT_BAG";
+const REPLAY_RECORD_OUT_ENV: &str = "CERULION_RMW_REPLAY_RECORD_OUT";
 /// The verdict file's suffix, appended to the log path.
 pub const VERDICT_SUFFIX: &str = ".verdict.json";
 
@@ -77,10 +82,37 @@ pub(crate) enum Mode {
     /// Neither variable set: every hook is one branch.
     Off,
     Record(Box<Recorder>),
-    Replay(Box<Player>),
+    Replay(Box<ReplayMode>),
     /// A requested record or replay that cannot run: `rmw_init` refuses with
     /// this message.
     Refused(String),
+}
+
+pub(crate) enum ReplayMode {
+    Verify(Box<Player>),
+    Edit(Box<EditSession>),
+}
+
+impl ReplayMode {
+    /// # Safety
+    /// Follows the `rmw_wait` ABI contract for `arrays`, `events`, and `timeout`.
+    unsafe fn wait(
+        &self,
+        arrays: WaitArrays,
+        events: *mut ffi::rmw_events_t,
+        owner: &AtomicU32,
+        timeout: *const ffi::rmw_time_t,
+    ) -> rmw_ret_t {
+        match self {
+            Self::Verify(p) => p.wait(
+                arrays,
+                events,
+                owner,
+                timeout.as_ref().is_some_and(|t| t.sec == 0 && t.nsec == 0),
+            ),
+            Self::Edit(edit) => edit.wait(arrays, events, owner, timeout),
+        }
+    }
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
@@ -114,6 +146,7 @@ pub(crate) enum Requested {
     Off,
     Record(PathBuf),
     Replay(PathBuf),
+    Edit(EditRequest),
 }
 
 /// Resolve the two variables (an empty value counts as unset).
@@ -134,12 +167,64 @@ pub(crate) fn requested(
     }
 }
 
+fn requested_mode(
+    request: Requested,
+    replay_mode: Option<OsString>,
+    input_bag: Option<OsString>,
+    record_out: Option<OsString>,
+) -> Result<Requested, String> {
+    let input_bag = input_bag.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let record_out = record_out.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let replay_mode = replay_mode.filter(|v| !v.is_empty());
+    if replay_mode
+        .as_deref()
+        .is_some_and(|v| v != "verify" && v != "edit")
+    {
+        return Err(format!("{REPLAY_MODE_ENV} must be edit or verify"));
+    }
+    if replay_mode.as_deref().is_some_and(|v| v == "edit") {
+        let resume_at = std::env::var_os("CERULION_RMW_RESUME_AT").filter(|v| !v.is_empty());
+        let resume_preroll =
+            std::env::var_os("CERULION_RMW_RESUME_PREROLL").filter(|v| !v.is_empty());
+        if resume_at.is_some() || resume_preroll.is_some() {
+            return Err(format!(
+                "{REPLAY_MODE_ENV}=edit cannot be combined with CERULION_RMW_RESUME_AT or CERULION_RMW_RESUME_PREROLL"
+            ));
+        }
+        return match request {
+            Requested::Replay(log) => Ok(Requested::Edit(EditRequest {
+                log,
+                input_bag,
+                record_out,
+            })),
+            _ => Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}")),
+        };
+    }
+    if input_bag.is_some() || record_out.is_some() {
+        return Err(format!(
+            "{REPLAY_INPUT_BAG_ENV} and {REPLAY_RECORD_OUT_ENV} require {REPLAY_MODE_ENV}=edit"
+        ));
+    }
+    if replay_mode.is_some() && !matches!(request, Requested::Replay(_)) {
+        return Err(format!("{REPLAY_MODE_ENV} requires {REPLAY_ENV}"));
+    }
+    Ok(request)
+}
+
 impl Mode {
     fn from_env() -> Mode {
         let req = requested(
             std::env::var_os(DELIVERY_LOG_ENV),
             std::env::var_os(REPLAY_ENV),
-        );
+        )
+        .and_then(|request| {
+            requested_mode(
+                request,
+                std::env::var_os(REPLAY_MODE_ENV),
+                std::env::var_os(REPLAY_INPUT_BAG_ENV),
+                std::env::var_os(REPLAY_RECORD_OUT_ENV),
+            )
+        });
         let req = match req {
             Ok(Requested::Off) => return Mode::Off,
             Ok(r) => r,
@@ -158,11 +243,15 @@ impl Mode {
                 Err(e) => Mode::Refused(e),
             },
             Requested::Replay(file) => match Player::load(&file) {
-                Ok(p) => Mode::Replay(Box::new(p)),
+                Ok(p) => Mode::Replay(Box::new(ReplayMode::Verify(Box::new(p)))),
                 Err(e) => {
                     let _ = write_verdict_file(&file, &refused_verdict(&file, &e));
                     Mode::Refused(e)
                 }
+            },
+            Requested::Edit(request) => match EditSession::start(request) {
+                Ok(edit) => Mode::Replay(Box::new(ReplayMode::Edit(Box::new(edit)))),
+                Err(e) => Mode::Refused(e),
             },
         }
     }
@@ -183,6 +272,8 @@ thread_local! {
     };
     static OUTPUT_ARMED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT_CAPTURE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
+    static FRAME_ARMED: Cell<bool> = const { Cell::new(false) };
+    static FRAME_CAPTURE: RefCell<Option<StagedFrame>> = const { RefCell::new(None) };
     /// Recording: this thread took `/clock` and has not re-entered `rmw_wait`.
     static CLOCK_HELD: Cell<bool> = const { Cell::new(false) };
     /// Recording: this thread's `rmw_wait` returned and it has made no rmw
@@ -284,6 +375,41 @@ pub(crate) fn capture_output_body(body: &[u8]) {
         return;
     }
     OUTPUT_CAPTURE.with(|c| c.set(Some((log::fnv1a(body), body.len() as u32))));
+}
+
+#[inline]
+pub(crate) fn capture_output_frame(frame: &[u8]) {
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            slot.replace(Some(StagedFrame::Publish(frame.to_vec())));
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn capture_service_output(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
+    if !output_capture_armed() {
+        return;
+    }
+    OUTPUT_CAPTURE.with(|slot| slot.set(Some((log::fnv1a(payload), payload.len() as u32))));
+    capture_service_frame(bridge, envelope, payload);
+}
+
+#[inline]
+pub(crate) fn capture_service_frame(
+    bridge: &crate::bridge::AnyBridge,
+    envelope: cerulion_core::transport::service::ServiceEnvelope,
+    payload: &[u8],
+) {
+    if FRAME_ARMED.with(Cell::get) {
+        FRAME_CAPTURE.with(|slot| {
+            slot.replace(RpcFrame::stage(bridge, envelope, payload).map(StagedFrame::Rpc))
+        });
+    }
 }
 
 /// Test seam: run `f` with this thread's output capture armed, as an output
@@ -707,7 +833,10 @@ extern "C" fn at_exit() {
         if let Some(m) = MODE.get() {
             match m {
                 Mode::Record(r) => r.finish(),
-                Mode::Replay(p) => p.finish(),
+                Mode::Replay(p) => match p.as_ref() {
+                    ReplayMode::Verify(p) => p.finish(),
+                    ReplayMode::Edit(edit) => edit.finish(),
+                },
                 _ => {}
             }
         }
@@ -747,8 +876,13 @@ pub(crate) fn on_init() -> Result<(), String> {
 
 pub(crate) fn refuse_at_start(why: &str) {
     if let Mode::Replay(p) = mode() {
-        let mut st = p.lock();
-        p.refuse(&mut st, why.to_string(), "start");
+        match p.as_ref() {
+            ReplayMode::Verify(p) => {
+                let mut st = p.lock();
+                p.refuse(&mut st, why.to_string(), "start");
+            }
+            ReplayMode::Edit(edit) => edit.fail(why),
+        }
     }
 }
 
@@ -756,7 +890,10 @@ pub(crate) fn refuse_at_start(why: &str) {
 pub(crate) fn on_shutdown() {
     match mode() {
         Mode::Record(r) => r.flush(),
-        Mode::Replay(p) => p.write_verdict_if_unwritten(),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.write_verdict_if_unwritten(),
+            ReplayMode::Edit(edit) => edit.finish(),
+        },
         _ => {}
     }
 }
@@ -769,7 +906,10 @@ pub(crate) fn on_node(name: &str, namespace: &str) -> Result<(), String> {
             r.node(name, namespace);
             Ok(())
         }
-        Mode::Replay(p) => p.node(name, namespace),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.node(name, namespace),
+            ReplayMode::Edit(edit) => edit.node(join_node(namespace, name)),
+        },
         _ => Ok(()),
     }
 }
@@ -794,13 +934,70 @@ pub(crate) fn on_node_destroyed(name: &str, namespace: &str) {
     }
 }
 
-/// An entity was created. `key` is its `data` pointer (what `rmw_wait`'s
-/// arrays carry).
-pub(crate) fn on_entity(kind: EntityKind, key: usize, topic: &str, node: &str) {
+pub(crate) fn on_guard(key: usize, owner: Option<(&str, &str)>) {
     match mode() {
-        Mode::Record(r) => r.entity(kind, key, topic, node),
-        Mode::Replay(p) => p.entity(kind, key, topic, node),
+        Mode::Record(r) => {
+            let topic = owner.map(|(name, ns)| join_node(ns, name));
+            r.entity(EntityKind::Guard, key, topic.as_deref().unwrap_or(""), "");
+        }
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(EntityKind::Guard, key, "", "", ""),
+            ReplayMode::Edit(edit) => {
+                let role = match owner {
+                    Some((name, ns)) => GuardRole::NodeGraph(join_node(ns, name)),
+                    None => GuardRole::OpaqueLive,
+                };
+                edit.guard(key, role);
+            }
+        },
         _ => {}
+    }
+}
+
+pub(crate) fn on_endpoint(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+) -> bool {
+    on_endpoint_schema(kind, key, topic, node, None)
+}
+
+pub(crate) fn on_endpoint_schema(
+    kind: EntityKind,
+    key: usize,
+    topic: &str,
+    node: &crate::runtime::NodeData,
+    schema: Option<(&crate::bridge::AnyBridge, bool)>,
+) -> bool {
+    let owner = join_node(&node.namespace, &node.name);
+    match mode() {
+        Mode::Record(r) => r.entity(kind, key, topic, &owner),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.entity(kind, key, topic, &node.name, &owner),
+            ReplayMode::Edit(edit) => return edit.endpoint(kind, key, topic, owner, schema),
+        },
+        _ => {}
+    }
+    true
+}
+
+fn edit_session() -> Option<&'static EditSession> {
+    let Mode::Replay(mode) = MODE.get()? else {
+        return None;
+    };
+    match mode.as_ref() {
+        ReplayMode::Verify(_) => None,
+        ReplayMode::Edit(edit) => Some(edit),
+    }
+}
+
+#[inline]
+pub(crate) fn on_guard_trigger() {
+    if HOOKS_ON.load(Ordering::Relaxed) {
+        if let Some(edit) = edit_session() {
+            edit.wake();
+        }
     }
 }
 
@@ -823,8 +1020,22 @@ pub(crate) fn on_entity_meta(
                 aux_schema_hash,
             });
         }
-        Mode::Replay(p) => p.check_entity_schema(key, schema_hash, aux_schema_hash),
+        Mode::Replay(p) => {
+            if let ReplayMode::Verify(p) = p.as_ref() {
+                p.check_entity_schema(key, schema_hash, aux_schema_hash);
+            }
+        }
         _ => {}
+    }
+}
+
+pub(crate) fn on_client_guid(key: usize, guid: [u8; 16]) {
+    if let Mode::Record(r) = mode() {
+        r.append(Record::ClientGuid {
+            k: 0,
+            id: r.entity_id(key),
+            guid,
+        });
     }
 }
 
@@ -832,7 +1043,10 @@ pub(crate) fn on_entity_meta(
 pub(crate) fn on_entity_destroyed(key: usize) {
     let reg = match mode() {
         Mode::Record(r) => &r.registry,
-        Mode::Replay(p) => &p.registry,
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => &p.registry,
+            ReplayMode::Edit(edit) => return edit.destroyed(key),
+        },
         _ => return,
     };
     reg.lock()
@@ -854,12 +1068,7 @@ pub(crate) unsafe fn wait(
 ) -> rmw_ret_t {
     match mode() {
         Mode::Record(r) => r.wait(arrays, owner, timeout, live),
-        Mode::Replay(p) => p.wait(
-            arrays,
-            events,
-            owner,
-            timeout.as_ref().is_some_and(|t| t.sec == 0 && t.nsec == 0),
-        ),
+        Mode::Replay(p) => p.wait(arrays, events, owner, timeout),
         _ => live(),
     }
 }
@@ -880,7 +1089,10 @@ pub(crate) enum TakeAction<'a> {
 pub(crate) fn take_action(key: usize, kind: TakeKind) -> TakeAction<'static> {
     match mode() {
         Mode::Record(r) => TakeAction::Record(r),
-        Mode::Replay(p) => match p.serve_take(key, kind) {
+        Mode::Replay(p) => match match p.as_ref() {
+            ReplayMode::Verify(p) => p.serve_take(key, kind),
+            ReplayMode::Edit(edit) => edit.take(key, kind),
+        } {
             Ok(rec) => TakeAction::Serve(rec),
             Err(()) => TakeAction::Refuse,
         },
@@ -959,20 +1171,44 @@ impl Recorder {
 /// An output under recording or replay: `live` runs the real send with the
 /// body hash captured.
 pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_ret_t) -> rmw_ret_t {
+    output_impl(key, kind, live, || None)
+}
+
+pub(crate) fn output_request(
+    key: usize,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> i64,
+) -> rmw_ret_t {
+    output_impl(key, OutputKind::Request, live, || Some(sequence()))
+}
+
+fn output_impl(
+    key: usize,
+    kind: OutputKind,
+    live: impl FnOnce() -> rmw_ret_t,
+    sequence: impl FnOnce() -> Option<i64>,
+) -> rmw_ret_t {
     let m = mode();
     if let Mode::Replay(p) = m {
-        if p.refuse_if_resume_output_blocked() {
-            return RMW_RET_ERROR;
+        if let ReplayMode::Verify(p) = p.as_ref() {
+            if p.refuse_if_resume_output_blocked() {
+                return RMW_RET_ERROR;
+            }
         }
     }
     if matches!(m, Mode::Off | Mode::Refused(_)) {
         return live();
+    }
+    let capture_frame = matches!(m, Mode::Replay(p) if matches!(p.as_ref(), ReplayMode::Edit(edit) if edit.capture_enabled()));
+    if capture_frame {
+        FRAME_CAPTURE.with(|slot| slot.replace(None));
     }
     OUTPUT_CAPTURE.with(|c| c.set(None));
     if let Mode::Record(r) = m {
         r.clock_leave(false);
     }
     let ret = {
+        let _frame = capture_frame.then(|| Armed::new(&FRAME_ARMED));
         let _armed = Armed::new(&OUTPUT_ARMED);
         live()
     };
@@ -995,16 +1231,31 @@ pub(crate) fn output(key: usize, kind: OutputKind, live: impl FnOnce() -> rmw_re
             };
             r.append(Record::Output(rec));
         }
-        Mode::Replay(p) => p.output(
-            key,
-            Out {
+        Mode::Replay(p) => {
+            let out = Out {
                 entity: UNKNOWN_ENTITY,
                 hash,
                 len,
                 has_payload,
                 ret,
-            },
-        ),
+            };
+            match p.as_ref() {
+                ReplayMode::Verify(p) => p.output(key, out),
+                ReplayMode::Edit(edit) => {
+                    let staged = if capture_frame {
+                        FRAME_CAPTURE.with(|slot| slot.take())
+                    } else {
+                        None
+                    };
+                    let sequence = if ret == ffi::RMW_RET_OK {
+                        sequence()
+                    } else {
+                        None
+                    };
+                    edit.output(key, kind, out, sequence, staged);
+                }
+            }
+        }
         _ => {}
     }
     ret
@@ -1029,7 +1280,10 @@ pub(crate) fn graph(
             }));
             (ret, answer)
         }
-        Mode::Replay(p) => p.graph(query, name, live),
+        Mode::Replay(p) => match p.as_ref() {
+            ReplayMode::Verify(p) => p.graph(query, name, live),
+            ReplayMode::Edit(edit) => edit.graph(query, name, live),
+        },
         _ => live(),
     }
 }
@@ -1052,6 +1306,15 @@ pub(crate) fn cross_process_graph_allowed() -> bool {
 
 fn cross_process_graph_allowed_in(mode: &Mode) -> bool {
     !matches!(mode, Mode::Replay(_))
+}
+
+pub(crate) fn refuse_edit_serialized_take() -> bool {
+    if let Some(edit) = edit_session() {
+        edit.fail("serialized takes are not supported in edit replay");
+        true
+    } else {
+        false
+    }
 }
 
 /// A serialized take bypasses the bridge, so the delivery log cannot record
@@ -1635,6 +1898,8 @@ pub(crate) struct Player {
     detector: Detector,
     /// The recorded entities by (stable name, owning node).
     rec_by_name: HashMap<(String, String), EntityRec>,
+    /// Whether the recorded entities carry fully qualified owner names (`/ns/name`).
+    fqn_owners: bool,
     /// Recorded bridge schema hashes from format-2 `EntityMeta`, keyed by entity id.
     rec_schemas: HashMap<EntityId, (u64, u64)>,
     rec_nodes: Vec<(String, String)>,
@@ -1833,6 +2098,9 @@ impl Player {
             units = schedule.units.len(),
             "rmw_cerulion: replaying deliveries"
         );
+        let fqn_owners = rec_by_name
+            .values()
+            .any(|e| e.kind != EntityKind::Guard && e.node.starts_with('/'));
         let construction_graph = resume
             .as_ref()
             .map(ResumePlan::construction_graph)
@@ -1850,6 +2118,7 @@ impl Player {
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             rec_by_name,
+            fqn_owners,
             rec_schemas,
             rec_nodes,
             first_attached,
@@ -1937,9 +2206,16 @@ impl Player {
         Err(why)
     }
 
-    fn entity(&self, kind: EntityKind, key: usize, topic: &str, node: &str) {
+    fn entity(&self, kind: EntityKind, key: usize, topic: &str, short_node: &str, fqn_node: &str) {
+        let owner = if kind == EntityKind::Guard {
+            ""
+        } else if self.fqn_owners {
+            fqn_node
+        } else {
+            short_node
+        };
         let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        let ent = reg.add(kind, key, topic, node);
+        let ent = reg.add(kind, key, topic, owner);
         let rec = self
             .rec_by_name
             .get(&(ent.name.clone(), ent.node.clone()))
@@ -2860,7 +3136,10 @@ fn join_node(namespace: &str, name: &str) -> String {
 /// message: an input mismatch (the caller then returns `RMW_RET_ERROR`).
 pub(crate) fn served_decode_failed(what: &str) {
     if let Mode::Replay(p) = mode() {
-        p.decode_failed(what);
+        match p.as_ref() {
+            ReplayMode::Verify(p) => p.decode_failed(what),
+            ReplayMode::Edit(edit) => edit.decode_failed(what),
+        }
     }
 }
 
@@ -2920,7 +3199,11 @@ mod tests {
         let rows = [
             ("off", Mode::Off, true),
             ("record", Mode::Record(Box::new(recorder)), true),
-            ("replay", Mode::Replay(Box::new(player)), false),
+            (
+                "replay",
+                Mode::Replay(Box::new(ReplayMode::Verify(Box::new(player)))),
+                false,
+            ),
             ("refused", Mode::Refused("refused".into()), true),
         ];
         for (name, mode, allowed) in &rows {

@@ -1281,6 +1281,9 @@ class Message:
 _RESERVED = frozenset(dir(Message)) | _INTERNAL_ATTRS
 
 
+_RESERVED = frozenset(dir(Message)) | _INTERNAL_ATTRS
+
+
 def _array_key(field_type):
     if isinstance(field_type, dict):
         for key in ("DynamicArray", "FixedArray"):

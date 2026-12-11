@@ -286,7 +286,7 @@ fn an_rclcpp_wall_clock_read_is_named_as_the_divergence() {
         let v = verdict(&logs[1]);
         assert_eq!(v["verdict"], "diverged", "control {i}: {v:#}");
         let c = &v["culprit"];
-        assert_eq!(c["node"], "mixer", "control {i}: {v:#}");
+        assert_eq!(c["node"], "/mixer", "control {i}: {v:#}");
         assert_eq!(c["topic"], "/out", "control {i}: {v:#}");
         assert!(v["input_mismatch"].is_null(), "inputs matched: {v:#}");
         assert!(

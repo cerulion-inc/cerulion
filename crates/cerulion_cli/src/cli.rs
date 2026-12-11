@@ -851,8 +851,8 @@ pub enum Ros2Action {
     /// `AMENT_PREFIX_PATH` prepend of a minimal ament prefix so ROS 2 can load
     /// `librmw_cerulion.so`, and, when it ships beside the binary, an
     /// `LD_PRELOAD` of the Cerulion heap hook), then exec()s
-    /// `ros2 run <ARGS...>`, replacing this process so stdio, signals and the
-    /// exit code pass through untouched.
+    /// `ros2 run <ARGS...>`. Edit replay supervises `ros2` and its children
+    /// in a separate process group.
     ///
     /// ALL arguments are forwarded to `ros2 run` verbatim, a `--help` after
     /// the verb included: read THIS page with `cerulion help ros2 run`, and
@@ -868,17 +868,23 @@ pub enum Ros2Action {
     /// malloc/free).
     ///
     /// `--record-deliveries <DIR>` records what the process consumed, in the
-    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`.
-    /// `--replay-deliveries <LOG>` replays that one process against its log
-    /// and writes `<LOG>.verdict.json` (identical, or the first node, topic
-    /// and window whose outputs diverged). The two exclude each other.
-    /// With recording, `--anchor-every <SEC>` sets the state hook interval.
-    /// With replay, `--resume-at <ROS_SEC|anchor:N>` compares a suffix.
-    /// `--preroll <SEC>` sets the warmup duration (default 15 seconds). See
-    /// docs/ros2_replay.md for what replays exactly and what is refused.
+    /// order it consumed it, into `<DIR>/<exe>-<pid>.rdl.mcap`. With recording,
+    /// `--anchor-every <SEC>` sets the state hook capture interval.
+    /// `--replay-deliveries <LOG>` verifies that one process and writes
+    /// `<LOG>.verdict.json` (identical, or the first node, topic and window
+    /// whose outputs diverged). Use `--verify` to select that default
+    /// explicitly, or `--resume-at <ROS_SEC|anchor:N>` (with optional
+    /// `--preroll <SEC>`, default 15 seconds) to compare a suffix after a code
+    /// edit. `--edit` lets you change parameters and topology, then writes
+    /// `<LOG>.edit.json`; with `--edit`, `--input-bag <BAG>` can feed added
+    /// subscriptions and `--record-out <OUT.mcap>` saves outputs to a new bag.
+    /// Put these flags before the package and executable. Recording and
+    /// replay exclude each other. See docs/ros2_replay.md.
     ///
-    /// Exit codes (pre-exec failures only; a successful exec inherits ros2's
-    /// own): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
+    /// Exit codes (pre-exec failures for pass-through runs; edit replay returns
+    /// 0 on a complete report, 1 if the report records `refused` or
+    /// `capture_failed` on a zero child exit, and otherwise the child's status
+    /// or 128 + signal): 69 = `librmw_cerulion.so` missing or `--adopt-take` given,
     /// 2 = a refused delivery-log flag, 127 = `ros2` not on PATH, 1 = other.
     /// Unix-only.
     Run {
