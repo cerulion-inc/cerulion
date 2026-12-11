@@ -2059,6 +2059,26 @@ pub enum BagCompressionArg {
     Zstd,
 }
 
+/// Built-in tolerance profile values for `cerulion bag play --resim --verify --tolerance-profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ToleranceProfileArg {
+    /// Strict bit-exact comparison on every topic and field (catches even 1-ULP skew).
+    Strict,
+    /// Cross-architecture profile: float scalar and float array fields allow bounded ULP skew
+    /// while integer, bool, string, bytes, and nested fields stay bit-exact.
+    #[value(name = "cross-arch")]
+    CrossArch,
+}
+
+impl From<ToleranceProfileArg> for cerulion_cli_engine::tolerance::ToleranceProfile {
+    fn from(arg: ToleranceProfileArg) -> Self {
+        match arg {
+            ToleranceProfileArg::Strict => Self::Strict,
+            ToleranceProfileArg::CrossArch => Self::CrossArch,
+        }
+    }
+}
+
 /// The `cerulion bag` verb family: bag as a data source.
 #[derive(Subcommand)]
 pub enum BagAction {
@@ -2183,6 +2203,14 @@ pub enum BagAction {
         /// suggestions) BEFORE any node loads.
         #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
         tolerance: Option<PathBuf>,
+        /// With `--resim --verify`: apply a built-in tolerance profile
+        /// (`strict` or `cross-arch`). `strict` enforces bit-exact equality on
+        /// every field; `cross-arch` applies a bounded IEEE-754 ULP tolerance
+        /// to top-level float scalar and float array fields while keeping
+        /// integers, booleans, strings, bytes, and nested fields bit-exact.
+        /// Mutually exclusive with `--tolerance`.
+        #[arg(long, value_enum, value_name = "PROFILE")]
+        tolerance_profile: Option<ToleranceProfileArg>,
         /// With `--resim`: refuse the re-execution unless EVERY executed node's
         /// state was restored.
         ///

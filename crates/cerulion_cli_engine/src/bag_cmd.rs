@@ -1250,6 +1250,7 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // captures instead".
     let state_rings = read_state_rings(&reader, scan.finalized);
     let ros2 = read_ros2_entries(&reader, scan.finalized);
+    let provenance = read_provenance(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
     out.push_str(&render_coverage_section(&coverage));
     out.push_str(&render_state_coverage_section(&state));
@@ -1258,6 +1259,7 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     out.push_str(&render_producer_labels_section(&labels));
     out.push_str(&render_absorbance_section(&absorbance));
     out.push_str(&render_ros2_entries_section(&ros2));
+    out.push_str(&render_provenance_section(&provenance));
     Ok(out)
 }
 
@@ -1932,6 +1934,78 @@ fn read_absorbance(reader: &BagReader, finalized: bool) -> AbsorbanceReading {
     } else {
         AbsorbanceReading::IndexUnreadable
     }
+}
+
+// ---------------------------------------------------------------------------
+// Recording provenance (`cerulion.provenance` MCAP Metadata record)
+// ---------------------------------------------------------------------------
+
+/// What `bag info` found when looking for the `cerulion.provenance` MCAP
+/// Metadata record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvenanceReading {
+    /// The bag is finalized and carries no `cerulion.provenance` metadata
+    /// record (for example a bag recorded before provenance metadata existed).
+    Absent,
+    /// The bag is not finalized or its metadata index could not be read.
+    IndexUnreadable,
+    /// A `cerulion.provenance` metadata record was read verbatim.
+    Present(std::collections::BTreeMap<String, String>),
+}
+
+/// Read the optional `cerulion.provenance` MCAP Metadata record.
+///
+/// Additive reporting: an unreadable or absent metadata index never fails
+/// `bag info`.
+pub fn read_provenance(reader: &BagReader, finalized: bool) -> ProvenanceReading {
+    if !finalized {
+        return ProvenanceReading::IndexUnreadable;
+    }
+    match reader.metadata_by_name(cerulion_bag::PROVENANCE_METADATA_NAME) {
+        Ok(Some(meta)) => ProvenanceReading::Present(meta.metadata),
+        Ok(None) => ProvenanceReading::Absent,
+        Err(e) => {
+            tracing::debug!(
+                metadata = cerulion_bag::PROVENANCE_METADATA_NAME,
+                error = %e,
+                "bag info: could not read metadata index while looking for provenance"
+            );
+            ProvenanceReading::IndexUnreadable
+        }
+    }
+}
+
+/// Render a [`ProvenanceReading`] as the `provenance:` block of `bag info`.
+///
+/// Silent when `Absent`, `IndexUnreadable`, or empty so pre-provenance bags
+/// keep identical output.
+pub fn render_provenance_section(reading: &ProvenanceReading) -> String {
+    let entries = match reading {
+        ProvenanceReading::Absent | ProvenanceReading::IndexUnreadable => return String::new(),
+        ProvenanceReading::Present(entries) if entries.is_empty() => return String::new(),
+        ProvenanceReading::Present(entries) => entries,
+    };
+    let mut out = String::from("\nprovenance:\n");
+    for &key in cerulion_bag::PROVENANCE_STANDARD_KEYS {
+        if let Some(value) = entries.get(key) {
+            out.push_str(&format!(
+                "  {:<18} {}\n",
+                format!("{key}:"),
+                crate::topic_cmd::sanitize_display(value)
+            ));
+        }
+    }
+    for (key, value) in entries {
+        if cerulion_bag::PROVENANCE_STANDARD_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        out.push_str(&format!(
+            "  {:<18} {}\n",
+            format!("{}:", crate::topic_cmd::sanitize_display(key)),
+            crate::topic_cmd::sanitize_display(value)
+        ));
+    }
+    out
 }
 
 /// Render an [`AbsorbanceReading`] as the ABSORBANCE block of `bag info`. PURE.
@@ -15011,6 +15085,64 @@ mod state_section {
         assert!(
             !bad.contains("complete"),
             "an unreadable manifest may claim nothing: {bad}"
+        );
+    }
+
+    #[test]
+    fn bag_info_renders_provenance_when_present_and_omits_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_path = dir.path().join("plain.mcap");
+        let prov_path = dir.path().join("prov.mcap");
+
+        let topics = vec![cerulion_bag::TopicSchema {
+            topic: "/imu".to_string(),
+            schema_name: "std_msgs/Float64".to_string(),
+            schema_hash: 0x1111,
+            wire_fixed_size: 8,
+        }];
+        let mut w_plain =
+            cerulion_bag::BagWriter::create(&plain_path, Default::default(), &topics).unwrap();
+        w_plain
+            .write_chunk(|c| c.write_message("/imu", 0, 100, 100, &[&[0u8; 8]]))
+            .unwrap();
+        w_plain.finalize().unwrap();
+
+        let plain_out = bag_info(&plain_path, None).unwrap();
+        assert!(
+            !plain_out.contains("provenance:"),
+            "pre-provenance bag must not print a provenance section: {plain_out}"
+        );
+
+        let prov = cerulion_bag::BagProvenance {
+            git_commit: "deadbeef1234567890".to_string(),
+            git_dirty: "false".to_string(),
+            target_arch: "aarch64".to_string(),
+            target_os: "linux".to_string(),
+            binary_sha256: "ab".repeat(32),
+            cerulion_version: "2.1.0".to_string(),
+            extra: std::collections::BTreeMap::new(),
+        };
+        let mut w_prov =
+            cerulion_bag::BagWriter::create(&prov_path, Default::default(), &topics).unwrap();
+        w_prov
+            .write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &prov.to_metadata())
+            .unwrap();
+        w_prov
+            .write_chunk(|c| c.write_message("/imu", 0, 100, 100, &[&[0u8; 8]]))
+            .unwrap();
+        w_prov.finalize().unwrap();
+
+        let prov_out = bag_info(&prov_path, None).unwrap();
+        assert!(prov_out.contains("\nprovenance:\n"), "{prov_out}");
+        assert!(prov_out.contains("cerulion_version:"), "{prov_out}");
+        assert!(prov_out.contains("deadbeef1234567890"), "{prov_out}");
+        assert!(prov_out.contains("aarch64"), "{prov_out}");
+        assert!(prov_out.contains("linux"), "{prov_out}");
+        assert!(prov_out.contains(&"ab".repeat(32)), "{prov_out}");
+        assert_eq!(render_provenance_section(&ProvenanceReading::Absent), "");
+        assert_eq!(
+            render_provenance_section(&ProvenanceReading::IndexUnreadable),
+            ""
         );
     }
 }

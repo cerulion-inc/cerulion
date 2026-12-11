@@ -291,6 +291,19 @@ fn a_manual_request_captures_the_window_that_was_already_held() {
     // READ IT BACK. The frames are the PRE-window ones — published before the
     // request existed, which no ordinary tap could recover.
     let reader = cerulion_bag::BagReader::open(&bags[0]).expect("open the capture");
+    let prov = reader
+        .provenance()
+        .expect("read provenance metadata")
+        .expect("flashback capture must stamp cerulion.provenance");
+    assert_eq!(prov.target_arch, std::env::consts::ARCH);
+    assert_eq!(prov.target_os, std::env::consts::OS);
+    assert_eq!(prov.cerulion_version, env!("CARGO_PKG_VERSION"));
+    assert!(!prov.git_commit.is_empty());
+    assert!(matches!(
+        prov.git_dirty.as_str(),
+        "true" | "false" | "unknown"
+    ));
+    assert_eq!(prov.binary_sha256.len(), 64);
     let (msgs, completeness) = reader.recover_messages().expect("recover_messages");
     assert!(
         completeness.is_finalized(),
@@ -1243,6 +1256,19 @@ fn a_shutdown_mid_capture_still_writes_the_bag_and_answers_the_requester() {
         "a shutdown must WRITE the accepted capture, not abandon it — got {bags:?}"
     );
     let reader = cerulion_bag::BagReader::open(&bags[0]).expect("open the capture");
+    let prov = reader
+        .provenance()
+        .expect("read provenance metadata")
+        .expect("flashback capture must stamp cerulion.provenance");
+    assert_eq!(prov.target_arch, std::env::consts::ARCH);
+    assert_eq!(prov.target_os, std::env::consts::OS);
+    assert_eq!(prov.cerulion_version, env!("CARGO_PKG_VERSION"));
+    assert!(!prov.git_commit.is_empty());
+    assert!(matches!(
+        prov.git_dirty.as_str(),
+        "true" | "false" | "unknown"
+    ));
+    assert_eq!(prov.binary_sha256.len(), 64);
     let (msgs, completeness) = reader.recover_messages().expect("recover_messages");
     assert!(
         completeness.is_finalized(),
@@ -1431,6 +1457,19 @@ fn an_excluded_topic_is_absent_from_the_capture_while_its_sibling_is_carried() {
     let bags = captures(&dir);
     assert_eq!(bags.len(), 1, "exactly one capture, got {bags:?}");
     let reader = cerulion_bag::BagReader::open(&bags[0]).expect("open the capture");
+    let prov = reader
+        .provenance()
+        .expect("read provenance metadata")
+        .expect("flashback capture must stamp cerulion.provenance");
+    assert_eq!(prov.target_arch, std::env::consts::ARCH);
+    assert_eq!(prov.target_os, std::env::consts::OS);
+    assert_eq!(prov.cerulion_version, env!("CARGO_PKG_VERSION"));
+    assert!(!prov.git_commit.is_empty());
+    assert!(matches!(
+        prov.git_dirty.as_str(),
+        "true" | "false" | "unknown"
+    ));
+    assert_eq!(prov.binary_sha256.len(), 64);
     let (msgs, completeness) = reader.recover_messages().expect("recover_messages");
     assert!(completeness.is_finalized(), "{completeness:?}");
 

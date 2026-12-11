@@ -7536,6 +7536,8 @@ impl WriterCore {
             writer.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
         writer.write_schema_catalog(&init.schema_catalog)?;
+        let provenance = cerulion_bag::BagProvenance::current().to_metadata();
+        writer.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &provenance)?;
         tracing::info!(path = %display_bag_path(Some(&init.path), init.display_dir.as_deref()), file_index = 0u32, "bagd opened bag file");
         let ring_rank_bytes = init
             .rings
@@ -8689,6 +8691,8 @@ impl WriterCore {
             next.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
         next.write_schema_catalog(&self.schema_catalog)?;
+        let provenance = cerulion_bag::BagProvenance::current().to_metadata();
+        next.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &provenance)?;
         let prev = std::mem::replace(&mut self.writer, next);
         // An outgoing file carries no
         // marker saying it is an earlier file of a rotated recording. That
