@@ -7,7 +7,7 @@
 //!
 //! | channel | records |
 //! |---|---|
-//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata and anchor records, a `not_replayable` mark, the trailer (last message) |
+//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata, client-guid and anchor records, a `not_replayable` mark, the trailer (last message) |
 //! | [`CH_WAITS`] | every `rmw_wait` return |
 //! | [`CH_DELIVERIES`] | every take (message, request, response) and every graph-query answer |
 //! | [`CH_OUTPUTS`] | every output (publish, request, response) as a 64-bit FNV-1a hash of its payload |
@@ -307,6 +307,11 @@ pub(crate) enum Record {
         schema_hash: u64,
         aux_schema_hash: u64,
     },
+    ClientGuid {
+        k: u64,
+        id: EntityId,
+        guid: [u8; 16],
+    },
     Anchor(AnchorRec),
     NotReplayable {
         k: u64,
@@ -326,6 +331,7 @@ const TAG_NOT_REPLAYABLE: u8 = 4;
 const TAG_TRAILER: u8 = 5;
 const TAG_ENTITY_META: u8 = 6;
 const TAG_ANCHOR: u8 = 7;
+const TAG_CLIENT_GUID: u8 = 8;
 const TAG_WAIT: u8 = 10;
 const TAG_TAKE: u8 = 11;
 const TAG_OUTPUT: u8 = 12;
@@ -339,6 +345,7 @@ impl Record {
             | Record::Node { .. }
             | Record::Entity(_)
             | Record::EntityMeta { .. }
+            | Record::ClientGuid { .. }
             | Record::Anchor(_)
             | Record::NotReplayable { .. }
             | Record::Trailer(_) => 0,
@@ -355,6 +362,7 @@ impl Record {
             Record::Header(_) | Record::Trailer(_) => 0,
             Record::Node { k, .. }
             | Record::EntityMeta { k, .. }
+            | Record::ClientGuid { k, .. }
             | Record::NotReplayable { k, .. } => *k,
             Record::Anchor(a) => a.k,
             Record::Entity(e) => e.k,
@@ -371,6 +379,7 @@ impl Record {
             Record::Header(_) | Record::Trailer(_) => {}
             Record::Node { k, .. }
             | Record::EntityMeta { k, .. }
+            | Record::ClientGuid { k, .. }
             | Record::NotReplayable { k, .. } => *k = key,
             Record::Anchor(a) => a.k = key,
             Record::Entity(e) => e.k = key,
@@ -422,6 +431,12 @@ impl Record {
                 w.u64(*depth);
                 w.u64(*schema_hash);
                 w.u64(*aux_schema_hash);
+            }
+            Record::ClientGuid { k, id, guid } => {
+                w.u8(TAG_CLIENT_GUID);
+                w.u64(*k);
+                w.u32(*id);
+                w.raw(guid);
             }
             Record::Anchor(a) => {
                 w.u8(TAG_ANCHOR);
@@ -547,6 +562,13 @@ impl Record {
                 schema_hash: r.u64()?,
                 aux_schema_hash: r.u64()?,
             },
+            TAG_CLIENT_GUID if version >= 2 => {
+                let k = r.u64()?;
+                let id = r.u32()?;
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(r.raw(16)?);
+                Record::ClientGuid { k, id, guid }
+            }
             TAG_ANCHOR if version >= 2 => {
                 let k = r.u64()?;
                 let thread = r.u32()?;
@@ -1145,6 +1167,11 @@ mod tests {
                 schema_hash: 0x1234_5678,
                 aux_schema_hash: 0x9abc_def0,
             },
+            Record::ClientGuid {
+                k: 0,
+                id: 0,
+                guid: [0x5a; 16],
+            },
             Record::Anchor(AnchorRec {
                 k: 0,
                 thread: 1,
@@ -1220,6 +1247,10 @@ mod tests {
             })
         );
         node[1] = TAG_ANCHOR;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        node[1] = TAG_CLIENT_GUID;
         assert!(Record::decode(&node)
             .unwrap_err()
             .contains("unknown record tag"));
