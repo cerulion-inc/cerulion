@@ -1144,7 +1144,7 @@ const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
     ("create_new", "BagWriter constructor"),
     ("with_sink", "BagWriter constructor"),
     ("create", "FileSink constructor — a sink, not a writer"),
-    ("create_new", "FileSink constructor — a sink, not a writer"),
+    ("create_new", "FileSink constructor, a sink, not a writer"),
     ("from_file", "FileSink constructor — a sink, not a writer"),
     // --- Read-only (11) ------------------------------------------------------
     ("channel_id", "read-only"),
