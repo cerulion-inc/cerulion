@@ -621,6 +621,7 @@ mod tests {
     }
     fn output(k: u64, id: u32) -> Record {
         Record::Output(OutputRec {
+            origin: None,
             k,
             thread: 0,
             entity: id,
@@ -783,6 +784,7 @@ mod tests {
         use TakeKind::Message as M;
         let send = |k, ret| {
             Record::Output(OutputRec {
+                origin: None,
                 k,
                 thread: 0,
                 entity: 3,

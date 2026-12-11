@@ -203,6 +203,13 @@ pub struct ResimSlot {
 
 #[cfg(unix)]
 impl ResimSlot {
+    /// Keep a graph slot locked until the supervisor and its last worker close it.
+    #[must_use]
+    pub fn share_with_workers(mut self) -> Self {
+        self._lock.1 = Release::LastClose;
+        self
+    }
+
     /// The underlying open lock file carrying this slot's exclusive `flock`.
     #[must_use]
     pub fn lock_file(&self) -> &std::fs::File {
@@ -217,11 +224,29 @@ impl ResimSlot {
 /// pinned after this guard drops.
 #[cfg(unix)]
 #[derive(Debug)]
-pub struct SlotLock(pub std::fs::File);
+pub struct SlotLock(pub std::fs::File, Release);
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Release {
+    OwnerDrop,
+    LastClose,
+}
+
+#[cfg(unix)]
+impl SlotLock {
+    /// Wrap an exclusively locked file owned by one process.
+    pub fn exclusive(file: std::fs::File) -> Self {
+        Self(file, Release::OwnerDrop)
+    }
+}
 
 #[cfg(unix)]
 impl Drop for SlotLock {
     fn drop(&mut self) {
+        if self.1 == Release::LastClose {
+            return;
+        }
         if let Err(error) = flock_fd(&self.0, libc::LOCK_UN) {
             tracing::warn!(
                 error = %error,
@@ -320,7 +345,7 @@ pub fn try_lock_existing_slot(
     }
     check_slot_lock_owner(path, meta.uid(), expected_euid)?;
     match flock_fd(&lock, libc::LOCK_EX | libc::LOCK_NB) {
-        Ok(()) => Ok(ExistingLockAttempt::Acquired(SlotLock(lock))),
+        Ok(()) => Ok(ExistingLockAttempt::Acquired(SlotLock::exclusive(lock))),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             Ok(ExistingLockAttempt::HeldByLiveResim)
         }
@@ -684,7 +709,7 @@ fn try_claim_slot_lock(path: &Path, expected_euid: u32) -> Result<ClaimLockAttem
     check_slot_lock_owner(path, meta.uid(), expected_euid)?;
     match flock_fd(&lock, libc::LOCK_EX | libc::LOCK_NB) {
         Ok(()) => Ok(ClaimLockAttempt::Acquired {
-            lock: SlotLock(lock),
+            lock: SlotLock::exclusive(lock),
             created_fresh,
         }),
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

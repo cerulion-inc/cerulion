@@ -397,7 +397,7 @@ unsafe fn publish_serialized_live(
                     .get(cerulion_core::wire::WireHeader::SIZE..)
                     .unwrap_or(&[]),
             );
-            crate::replay::capture_output_frame(bytes);
+            crate::replay::capture_output_frame(bytes, &data.gid, header.sequence);
         }
         match inner.publisher.publish_raw(bytes) {
             Ok(_) => {

@@ -216,6 +216,25 @@ pub fn validate_graph_with(
     config: &GraphConfig,
     options: ValidationOptions<'_>,
 ) -> TransportResult<()> {
+    validate_for_executor(config, options, GraphExecutor::Native)
+}
+
+/// Validate a graph whose callbacks will be driven by the offline ROS replay supervisor.
+pub fn validate_ros2_replay_graph(config: &GraphConfig) -> TransportResult<()> {
+    validate_for_executor(config, ValidationOptions::default(), GraphExecutor::Replay)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphExecutor {
+    Native,
+    Replay,
+}
+
+fn validate_for_executor(
+    config: &GraphConfig,
+    options: ValidationOptions<'_>,
+    executor: GraphExecutor,
+) -> TransportResult<()> {
     if config.nodes.is_empty() {
         return Err(TransportError::GraphError {
             reason: "graph must have at least one node".to_string(),
@@ -273,7 +292,7 @@ pub fn validate_graph_with(
     // `type:` XOR `ros2:` contract for every entry. Runs BEFORE the port /
     // topology checks below so a ros2 entry with ports is refused by name
     // (with a suggested fix) rather than by a downstream "unknown output" message.
-    validate_ros2_entries(config)?;
+    validate_ros2_entries(config, executor)?;
 
     // `multi_publisher_topics` entries must be ABSOLUTE,
     // well-formed, and unique. Derived names embed the node id and cannot
@@ -731,7 +750,7 @@ pub fn validate_graph_with(
 /// `process_groups:` membership is refused in `validate_process_groups` and
 /// `level_assignments:` membership in `validate_graph_with` (each beside the
 /// check it exempts the entry from).
-fn validate_ros2_entries(config: &GraphConfig) -> TransportResult<()> {
+fn validate_ros2_entries(config: &GraphConfig, executor: GraphExecutor) -> TransportResult<()> {
     let reject = |reason: String| Err(TransportError::GraphError { reason });
     for node in &config.nodes {
         let has_type = !node.node_type.is_empty();
@@ -824,7 +843,10 @@ fn validate_ros2_entries(config: &GraphConfig) -> TransportResult<()> {
             }
         }
     }
-    if config.has_ros2_nodes() && config.native_nodes().next().is_none() {
+    if executor == GraphExecutor::Native
+        && config.has_ros2_nodes()
+        && config.native_nodes().next().is_none()
+    {
         return reject(
             "graph declares only `ros2:` entries and no native node — there is nothing for \
              the runtime to schedule; to run a bare launch file on Cerulion transport use \

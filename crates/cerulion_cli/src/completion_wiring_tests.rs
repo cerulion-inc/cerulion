@@ -208,6 +208,11 @@ fn graph_run_completes_the_scaffolded_graph_names() {
     );
     // Prefix filtering is clap's job, but it is the behaviour a user sees.
     assert_eq!(values(&["cerulion", "graph", "run", "per"]), ["perception"]);
+    #[cfg(unix)]
+    assert_eq!(
+        values(&["cerulion", "ros2", "resim", "per"]),
+        ["perception"]
+    );
 }
 
 #[test]
@@ -523,6 +528,8 @@ fn the_wired_completer_inventory_is_exactly_the_declared_set() {
         "cerulion node stage::graph",
         "cerulion node stage::node_type",
         "cerulion rcp::robot",
+        #[cfg(unix)]
+        "cerulion ros2 resim::graph",
         "cerulion service call::robot",
         "cerulion topic pub::robot",
         "cerulion topic snapshot::robot",

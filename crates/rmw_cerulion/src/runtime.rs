@@ -451,8 +451,12 @@ pub fn runtime() -> Result<&'static Runtime, String> {
     };
     let transport = if crate::replay::is_replay() {
         let (transport, slot) =
-            cerulion_core::resim_slots::init_process_resim_transport(transport_config)
-                .map_err(|e| format!("replay transport init failed: {e}"))?;
+            if std::env::var_os(cerulion_core::graph_replay::SOCKET_ENV).is_some() {
+                cerulion_core::graph_replay::join_transport(transport_config)?
+            } else {
+                cerulion_core::resim_slots::init_process_resim_transport(transport_config)
+                    .map_err(|e| format!("replay transport init failed: {e}"))?
+            };
         let prefix = transport.iox_config().global.prefix.to_string();
         tracing::info!(
             slot,
@@ -628,7 +632,7 @@ impl GuardConditionState {
         if let Some(d) = &self.doorbell {
             d.ring();
         }
-        crate::replay::on_guard_trigger();
+        crate::replay::on_guard_trigger(std::ptr::from_ref(self) as usize);
     }
 }
 

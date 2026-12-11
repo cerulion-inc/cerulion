@@ -249,6 +249,12 @@ impl ProducerLabeling {
         self.first_origin
     }
 
+    /// The only observed writer on a single-writer tap, absent before the
+    /// first frame or once the stream needs individual producer labels.
+    pub(crate) fn sole_origin(&self) -> Option<u128> {
+        self.first_origin.filter(|_| !self.labeling)
+    }
+
     /// Put an owed catch-up BACK after a deferred hand-off.
     ///
     /// `or` rather than an assignment, and it cannot mask a newer one: a
@@ -272,6 +278,21 @@ mod producer_labeling_tests {
     const A: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const B: u128 = 0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000;
     const C: u128 = 7;
+
+    #[test]
+    fn only_an_observed_single_writer_has_a_sole_origin() {
+        let mut tap = ProducerLabeling::new(false);
+        assert_eq!(tap.sole_origin(), None);
+        tap.observe(A);
+        tap.observe(A);
+        assert_eq!(tap.sole_origin(), Some(A));
+        tap.observe(B);
+        tap.observe(A);
+        assert_eq!(tap.sole_origin(), None);
+        let mut declared_multi = ProducerLabeling::new(true);
+        declared_multi.observe(A);
+        assert_eq!(declared_multi.sole_origin(), None);
+    }
 
     /// An undeclared topic's FIRST frame records the origin, arms nothing, and
     /// is not labeled — the single-writer steady state, which is most topics.

@@ -1358,6 +1358,7 @@ impl TraceSink for Vec<TraceEntry> {
 #[cfg(unix)]
 struct TraceRingHook {
     producer: crate::trace_ring::TraceRingProducer,
+    output_counts: std::collections::BTreeMap<u32, Arc<std::sync::Mutex<RecordedOutputCounts>>>,
     /// node_id → manifest index (the manifest table's order).
     node_idx: std::collections::HashMap<String, u32>,
     /// Node ids already warned about as missing from the manifest (a
@@ -1378,6 +1379,14 @@ struct TraceRingHook {
     /// the run-exit report prints the two distinctly (fire loss = a
     /// scheduler-trace hole, read-outcome loss = a read-log hole).
     unmapped_read_outcomes: u64,
+}
+
+#[cfg(unix)]
+struct RecordedOutputCounts {
+    before: Box<[u32]>,
+    after: Box<[u32]>,
+    // Several callbacks before the serial merge have no unique attribution.
+    pending: u8,
 }
 
 /// Which record kind an unmapped-node drop was —
@@ -1424,6 +1433,28 @@ impl TraceRingHook {
                 0
             },
         });
+        if !self.output_counts.is_empty() {
+            if let Some(shared) = self.output_counts.get(&idx) {
+                let mut counts = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if std::mem::take(&mut counts.pending) == 1 {
+                    for (port, (&before, &after)) in
+                        counts.before.iter().zip(&counts.after).enumerate()
+                    {
+                        self.producer.push(&crate::trace_ring::TraceRingRecord {
+                            step: entry.step,
+                            fire_time_ns: entry.fire_time_ns,
+                            duration_ns: u64::from(before) | (u64::from(after) << 32),
+                            node_idx: idx,
+                            global_level: port as u32,
+                            record_type: crate::trace_ring::OUTPUT_COMMIT_RECEIPT_KIND,
+                            reserved: 0,
+                        });
+                    }
+                }
+            }
+        }
         // The fire that stopped its node is followed, on the same ring, by
         // its NODE-STOP record, so the stop sits directly after the fire that
         // made it. Pushed only at a stop.
@@ -7398,9 +7429,51 @@ impl Scheduler {
         self.trace_ring = Some(TraceRingHook {
             producer,
             node_idx,
+            output_counts: Default::default(),
             warned_unmapped: std::collections::HashSet::new(),
             unmapped_dropped: 0,
             unmapped_read_outcomes: 0,
+        });
+    }
+
+    /// Wrap only recorded callbacks. A serving node keeps its original callback
+    /// and publishers. Parallel callbacks hand counts to the serial trace writer.
+    #[cfg(unix)]
+    // hot-path-alloc-ok-fn: cold: recording setup allocates callback storage and both counters before step zero
+    pub(crate) fn record_output_counts(
+        &mut self,
+        id: &str,
+        ports: usize,
+        mut sample: impl FnMut(&mut [u32]) -> bool + Send + 'static,
+    ) {
+        let Some(hook) = self.trace_ring.as_mut() else {
+            return;
+        };
+        let (Some(&idx), Some(node)) = (hook.node_idx.get(id), self.nodes.get_mut(id)) else {
+            return;
+        };
+        let mut before = vec![0; ports].into_boxed_slice();
+        if !sample(&mut before) || hook.output_counts.contains_key(&idx) {
+            return;
+        }
+        let counts = Arc::new(std::sync::Mutex::new(RecordedOutputCounts {
+            before,
+            after: vec![0; ports].into_boxed_slice(),
+            pending: 0,
+        }));
+        hook.output_counts.insert(idx, Arc::clone(&counts));
+        let mut run = std::mem::replace(&mut node.callback, Box::new(|| {}));
+        node.callback = Box::new(move || {
+            let mut observed = counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let uncontested = observed.pending == 0;
+            observed.pending = 2;
+            let known = sample(&mut observed.before);
+            run();
+            if uncontested && known && sample(&mut observed.after) {
+                observed.pending = 1;
+            }
         });
     }
 

@@ -1,6 +1,53 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::super::log::{GraphQuery, GraphRec};
+use super::super::gate::GraphAnswers;
+use super::super::log::{GraphQuery, GraphRec, Record};
+use crate::ffi::RMW_RET_OK;
+
+/// The original take on the calling executor owns its callback's observations.
+/// Another executor can enter wait between a take and a graph query.
+pub(super) fn callback_queries(
+    records: &[Record],
+) -> Result<BTreeMap<Option<u64>, GraphAnswers>, String> {
+    let mut answers = BTreeMap::<_, GraphAnswers>::new();
+    let mut owners = BTreeMap::new();
+    let mut startup_threads = HashMap::new();
+    let mut started = false;
+    for record in records {
+        match record {
+            Record::Wait(w) => {
+                owners.remove(&w.thread);
+            }
+            Record::Take(t) if t.taken && t.ret == RMW_RET_OK => {
+                started = true;
+                owners.insert(t.thread, t.k);
+            }
+            Record::Take(t) => {
+                owners.remove(&t.thread);
+            }
+            Record::Graph(g) => {
+                let cause = owners.get(&g.thread).copied();
+                if cause.is_none() {
+                    if started {
+                        continue;
+                    }
+                    if startup_threads
+                        .insert((g.query, &g.name), g.thread)
+                        .is_some_and(|t| t != g.thread)
+                    {
+                        return Err(format!(
+                            "ambiguous startup graph query {:?} on {}",
+                            g.query, g.name
+                        ));
+                    }
+                }
+                answers.entry(cause).or_default().push(g.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(answers)
+}
 
 #[derive(Default)]
 pub(super) struct GraphStateAtK(HashMap<GraphQuery, BTreeMap<String, Vec<Observation>>>);

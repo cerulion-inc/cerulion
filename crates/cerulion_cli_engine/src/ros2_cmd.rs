@@ -177,7 +177,7 @@ pub const VERDICT_SUFFIX: &str = ".verdict.json";
 const DELIVERY_FLAG_USAGE_PREFIX: &str = "delivery-log flag";
 
 #[path = "ros2_resume.rs"]
-mod resume;
+pub(crate) mod resume;
 
 /// What the leading delivery flags ask for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1625,23 +1625,27 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
         ))
     };
     std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
-    match std::fs::read_link(&link) {
-        Ok(existing) if existing == target => return Ok(prefix),
-        Ok(_) => {
-            // Stale link from a different lib dir landing on the same key
-            // (practically unreachable given the hash, but never serve a
-            // wrong target silently) — refresh it.
-            std::fs::remove_file(&link).map_err(stage_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        match symlink(&target, &link) {
+            Ok(()) => return Ok(prefix),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(stage_err(e)),
         }
-        Err(_) => {
-            // Not a symlink: either absent (the common first run) or some
-            // stray regular file — clear the way. A failed remove of an
-            // absent path is fine; symlink creation below reports loudly.
-            let _ = std::fs::remove_file(&link);
+        if !std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            // Publish the replacement in one rename so a concurrent launcher
+            // can never observe a missing link between removal and creation.
+            let nonce =
+                getrandom::u64().map_err(|e| stage_err(std::io::Error::other(e.to_string())))?;
+            let draft = staged_lib.join(format!(".rmw-{nonce:016x}"));
+            symlink(&target, &draft).map_err(stage_err)?;
+            if let Err(e) = std::fs::rename(&draft, &link) {
+                let _ = std::fs::remove_file(&draft);
+                return Err(stage_err(e));
+            }
         }
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).map_err(stage_err)?;
     #[cfg(not(unix))]
     return Err(CliError::Validation(
         "`cerulion ros2` is only supported on Unix platforms (LD_PRELOAD + rmw_cerulion \

@@ -1,6 +1,8 @@
 mod feed;
 mod graph;
+mod graph_recording;
 mod outbag;
+mod participant;
 mod report;
 mod sched;
 mod timeline;
@@ -12,6 +14,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cerulion_bag::TopicSchema;
+use cerulion_core::graph_replay::SOCKET_ENV;
 use cerulion_core::transport::service::{
     derive_client_guid, reply_topic, request_topic, ServiceEnvelope,
 };
@@ -29,6 +32,7 @@ use crate::runtime::GuardConditionState;
 use feed::BagFeed;
 use outbag::{BagStatus, OutBag};
 pub(super) use outbag::{RpcFrame, StagedFrame};
+use participant::{Attachments, GraphWorker, Park, Waiter};
 use report::{Deviation, Fingerprint, Provenance, Report};
 use sched::{decide, Decision, Phase, Sched, Token, World};
 use timeline::{Endpoint, Event, Mailbox, Pos, Timeline};
@@ -57,6 +61,7 @@ struct Binding {
     mailbox: Mailbox,
     feed_latched: Option<bool>,
     output_schema: Option<TopicSchema>,
+    graph_input: Option<feed::FrameLayout>,
     pending_requests: BTreeSet<i64>,
 }
 
@@ -94,6 +99,7 @@ pub(crate) struct EditSession {
     epoch: Mutex<u64>,
     changed: Condvar,
     detector: Detector,
+    worker: Option<GraphWorker>,
 }
 
 fn executable(cmdline: &[String]) -> Result<&[String], String> {
@@ -138,6 +144,14 @@ fn check_identity(recorded: &ProcessHeader, live: &ProcessHeader) -> Result<(), 
 
 impl EditSession {
     pub(super) fn start(request: EditRequest) -> Result<Self, String> {
+        if std::env::var_os(SOCKET_ENV).is_some() {
+            if request.record_out.is_some() || request.input_bag.is_some() {
+                return Err(
+                    "a graph worker cannot read a companion bag or write a process output".into(),
+                );
+            }
+            return Self::load(&request, true);
+        }
         let log_path = &request.log;
         let report = report::path(log_path);
         if [
@@ -154,7 +168,7 @@ impl EditSession {
                     .into(),
             );
         }
-        match Self::load(&request) {
+        match Self::load(&request, false) {
             Ok(edit) => Ok(edit),
             Err(why) => {
                 let reason = format!("rmw_cerulion edit replay refused: {why}");
@@ -164,7 +178,7 @@ impl EditSession {
         }
     }
 
-    fn load(request: &EditRequest) -> Result<Self, String> {
+    fn load(request: &EditRequest, graph: bool) -> Result<Self, String> {
         let path = &request.log;
         if let Some(output) = &request.record_out {
             if [Some(path), request.input_bag.as_ref()]
@@ -175,9 +189,14 @@ impl EditSession {
                 return Err("the output bag aliases an input file".into());
             }
         }
-        let log = LoadedLog::read(path)?;
+        let log = if graph {
+            LoadedLog::read_for_graph(path)?
+        } else {
+            LoadedLog::read(path)?
+        };
         let live = super::live_header();
         check_identity(&log.header, &live)?;
+        let worker = graph.then(|| GraphWorker::connect(&log)).transpose()?;
         let provenance = Provenance::new(&log.header, &live);
         let mut deviations = BTreeSet::new();
         if log.header.cmdline != live.cmdline {
@@ -204,7 +223,7 @@ impl EditSession {
                         None
                     }
                 });
-        let capture = request.record_out.is_some();
+        let capture = request.record_out.is_some() || worker.is_some();
         let report = Report {
             provenance,
             deviations,
@@ -216,9 +235,11 @@ impl EditSession {
                 BagStatus::Disabled
             },
         };
-        report
-            .write(path, "running", None, &timeline.outputs)
-            .map_err(|e| format!("cannot write edit replay report: {e}"))?;
+        if worker.is_none() {
+            report
+                .write(path, "running", None, &timeline.outputs)
+                .map_err(|e| format!("cannot write edit replay report: {e}"))?;
+        }
         let outbag = request
             .record_out
             .as_deref()
@@ -259,6 +280,7 @@ impl EditSession {
             epoch: Mutex::new(0),
             changed: Condvar::new(),
             detector: Detector::default(),
+            worker,
         })
     }
 
@@ -274,6 +296,13 @@ impl EditSession {
         let mut epoch = self.epoch();
         *epoch = epoch.wrapping_add(1);
         self.changed.notify_all();
+    }
+
+    pub(super) fn guard_woke(&self, key: usize) {
+        if let Some(worker) = &self.worker {
+            worker.guard_triggered(key, thread_ix());
+        }
+        self.wake();
     }
 
     pub(super) fn node(&self, name: String) -> Result<(), String> {
@@ -333,7 +362,18 @@ impl EditSession {
             }
             return false;
         }
-        let recorded = st.timeline.endpoints.get(&endpoint).copied();
+        let recorded = if let Some(worker) = &self.worker {
+            match worker.bind(&endpoint, &st, schema) {
+                Ok(id) => id,
+                Err(reason) => {
+                    drop(st);
+                    self.fail(&reason);
+                    return false;
+                }
+            }
+        } else {
+            st.timeline.endpoints.get(&endpoint).copied()
+        };
         let mut mailbox = Mailbox::default();
         let mut feed_latched = None;
         if let Some(id) = recorded {
@@ -384,6 +424,11 @@ impl EditSession {
         } else {
             None
         };
+        let graph_input = if self.worker.is_some() && kind == EntityKind::Subscription {
+            schema.map(|(bridge, _)| feed::FrameLayout::of(bridge))
+        } else {
+            None
+        };
         st.bindings.insert(
             key,
             Binding {
@@ -392,6 +437,7 @@ impl EditSession {
                 mailbox,
                 feed_latched,
                 output_schema,
+                graph_input,
                 pending_requests: BTreeSet::new(),
             },
         );
@@ -402,8 +448,13 @@ impl EditSession {
 
     pub(super) fn destroyed(&self, key: usize) {
         let mut st = self.lock();
-        if let Some(GuardRole::NodeGraph(name)) = st.guards.remove(&key) {
-            st.nodes.remove(&name);
+        if let Some(role) = st.guards.remove(&key) {
+            if let Some(worker) = &self.worker {
+                worker.guard_destroyed(key);
+            }
+            if let GuardRole::NodeGraph(name) = role {
+                st.nodes.remove(&name);
+            }
         }
         if let Some(mut binding) = st.bindings.remove(&key) {
             st.names.remove(&binding.endpoint);
@@ -472,6 +523,17 @@ impl EditSession {
             }
             return Err(());
         }
+        if let Some(worker) = &self.worker {
+            let rec = st.bindings.get_mut(&key).and_then(|b| b.mailbox.take(kind));
+            if rec.is_some() {
+                if let Err(reason) = worker.taken(key, thread) {
+                    drop(st);
+                    self.fail(&reason);
+                    return Err(());
+                }
+            }
+            return Ok(rec);
+        }
         if st.sched.token.is_some_and(|token| token.thread != thread) {
             return Ok(None);
         }
@@ -525,6 +587,14 @@ impl EditSession {
             return;
         }
         let mut st = self.lock();
+        if let Some(worker) = &self.worker {
+            if let Err(reason) = worker.published(st.bindings.get(&key), kind, staged, thread_ix())
+            {
+                drop(st);
+                self.fail(&reason);
+            }
+            return;
+        }
         let fingerprint = Fingerprint {
             hash: out.hash,
             len: out.len,
@@ -611,6 +681,14 @@ impl EditSession {
         name: &str,
         live: impl FnOnce() -> (i32, u64),
     ) -> (i32, u64) {
+        if let Some(worker) = &self.worker {
+            return worker
+                .query(thread_ix(), query, name)
+                .unwrap_or_else(|why| {
+                    self.fail(&why);
+                    (RMW_RET_ERROR, 0)
+                });
+        }
         let mut st = self.lock();
         let ceiling = st.timeline.graph_ceiling(st.cursor.k);
         if let Some(answer) = st.timeline.graph.at(ceiling, query, name) {
@@ -643,6 +721,10 @@ impl EditSession {
     }
 
     pub(super) fn decode_failed(&self, topic: &str) {
+        if self.worker.is_some() {
+            self.fail(&format!("could not decode granted frame on {topic}"));
+            return;
+        }
         self.lock()
             .report
             .deviations
@@ -682,6 +764,11 @@ impl EditSession {
     }
 
     fn finalize(&self, st: &mut State, status: &str) {
+        if let Some(worker) = &self.worker {
+            worker.stopping(st.failure.as_deref());
+            st.sched.phase = Phase::Done;
+            return;
+        }
         for node in st.timeline.nodes.difference(&st.seen_nodes) {
             st.report
                 .deviations
@@ -860,6 +947,120 @@ impl EditSession {
         let thread = thread_ix();
         if let Some(why) = self.detector.on_wait(owner, thread) {
             self.fail(&why);
+        }
+        if let Some(worker) = &self.worker {
+            let mut attached = Attachments::default();
+            let mut other_work = false;
+            {
+                let mut st = self.lock();
+                st.waited_threads.insert(thread);
+                arrays.for_each_slot(|kind, slot| {
+                    let key = *slot as usize;
+                    if kind == EntityKind::Guard {
+                        attached.guards.insert(key);
+                        return;
+                    }
+                    let Some(b) = st.bindings.get(&key) else {
+                        return;
+                    };
+                    if kind == EntityKind::Subscription {
+                        if !participant::housekeeping(&b.endpoint.topic) {
+                            attached.topics.insert(b.endpoint.topic.clone(), key);
+                        }
+                    } else {
+                        other_work = true;
+                    }
+                });
+            }
+            let waiter = Waiter {
+                thread,
+                set: std::ptr::from_ref(owner) as usize,
+            };
+            // TimeSource can enter wait before its callback group has a subscription.
+            // Release its real construction guard so rclcpp can collect the new entity.
+            if attached.topics.is_empty() && !other_work && timeout.is_null() {
+                while worker.starting() {
+                    let epoch = *self.epoch();
+                    let st = self.lock();
+                    let mut ready = BTreeSet::new();
+                    arrays.for_each_slot(|kind, slot| {
+                        let key = *slot as usize;
+                        if kind == EntityKind::Guard && st.consume_guard(key) {
+                            ready.insert(key);
+                        }
+                    });
+                    drop(st);
+                    if !ready.is_empty() {
+                        arrays.for_each_slot(|kind, slot| {
+                            if kind != EntityKind::Guard || !ready.contains(&(*slot as usize)) {
+                                *slot = std::ptr::null_mut();
+                            }
+                        });
+                        return RMW_RET_OK;
+                    }
+                    let guard = self.epoch();
+                    if *guard == epoch {
+                        drop(
+                            self.changed
+                                .wait_timeout(guard, DRAIN_LIMIT)
+                                .unwrap_or_else(|p| p.into_inner()),
+                        );
+                    }
+                }
+            }
+            let result = worker
+                .park(waiter, attached, other_work, !timeout.is_null())
+                .and_then(|park| {
+                    let Park::Grant { grant, key } = park else {
+                        return Ok(None);
+                    };
+                    let mut st = self.lock();
+                    let binding = st.bindings.get_mut(&key).ok_or_else(|| {
+                        format!("graph subscription {} was destroyed", grant.endpoint)
+                    })?;
+                    let layout = binding
+                        .graph_input
+                        .ok_or_else(|| format!("missing input schema on {}", grant.endpoint))?;
+                    let body = layout
+                        .body(&grant.frame)
+                        .map_err(|e| format!("{} on {}", e, grant.endpoint))?;
+                    if binding.mailbox.is_ready() {
+                        return Err(format!("graph mailbox was not empty on {}", grant.endpoint));
+                    }
+                    binding.mailbox.push(TakeRec {
+                        k: grant.id,
+                        thread,
+                        entity: binding.recorded.unwrap_or_default(),
+                        kind: TakeKind::Message,
+                        ret: RMW_RET_OK,
+                        taken: true,
+                        seq: i64::from(grant.sequence),
+                        source_ts: grant.source_ts,
+                        received_ts: grant.received_ts,
+                        guid: grant.writer,
+                        body: body.to_vec(),
+                    });
+                    Ok(Some(key))
+                });
+            return match result {
+                Ok(Some(key)) => {
+                    arrays.for_each_slot(|kind, slot| {
+                        if kind != EntityKind::Subscription || *slot as usize != key {
+                            *slot = std::ptr::null_mut();
+                        }
+                    });
+                    RMW_RET_OK
+                }
+                Ok(None) => {
+                    arrays.null_all();
+                    RMW_RET_TIMEOUT
+                }
+                Err(reason) => {
+                    arrays.null_all();
+                    self.fail(&reason);
+                    RMW_RET_ERROR
+                }
+            };
         }
         let now = Instant::now();
         let deadline = timeout.as_ref().and_then(|t| {
@@ -1122,6 +1323,12 @@ impl EditSession {
         }
         ret
     }
+
+    pub(super) fn retired_wait_set(&self, owner: &AtomicU32) {
+        if let Some(worker) = &self.worker {
+            worker.retired(std::ptr::from_ref(owner) as usize);
+        }
+    }
 }
 
 impl State {
@@ -1192,13 +1399,19 @@ fn same_artifact(a: &Path, b: &Path) -> bool {
     resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b)
 }
 
+const SIGKILL: i32 = 9;
+
 fn request_shutdown() {
+    const SIGINT: i32 = 2;
+    signal_process(SIGINT);
+}
+
+fn signal_process(signal: i32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    const SIGINT: i32 = 2;
-    // SAFETY: sending SIGINT to our own process id triggers normal ROS shutdown.
-    if unsafe { kill(std::process::id() as i32, SIGINT) } != 0 {
+    // SAFETY: the signal is sent only to this replay process.
+    if unsafe { kill(std::process::id() as i32, signal) } != 0 {
         tracing::error!(error = %std::io::Error::last_os_error(), "could not request edit replay shutdown");
     }
 }

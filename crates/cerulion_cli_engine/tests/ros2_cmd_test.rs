@@ -3835,6 +3835,27 @@ fn staging_creates_symlinked_prefix_idempotently() {
     assert_ne!(prefix_b, prefix_a);
 }
 
+#[cfg(unix)]
+#[test]
+fn concurrent_launchers_can_all_open_the_same_new_ament_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = root.path().join("debug");
+    let state = root.path().join("state");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"library").unwrap();
+    let rendezvous = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                rendezvous.wait();
+                let prefix = stage_ament_prefix_under(&state, &lib).unwrap();
+                let link = prefix.join("lib").join(RMW_LIB_FILENAME);
+                assert_eq!(std::fs::read(link).unwrap(), b"library");
+            });
+        }
+    });
+}
+
 /// A stale link (wrong target) is refreshed, never served silently.
 #[cfg(unix)]
 #[test]

@@ -17960,6 +17960,46 @@ impl GraphRuntime {
         self.handles.get(id)
     }
 
+    /// Snapshot an offline participant's committed counts in graph output order.
+    /// An unavailable count cannot establish that a capture tap saw every publish.
+    pub fn replay_output_commits(&self, node: &str, counts: &mut [u32]) -> bool {
+        self.nodes
+            .get(node)
+            .and_then(|entry| entry.lock().ok())
+            .is_some_and(|entry| entry.output_commit_counts(counts))
+    }
+
+    /// Observe actual commit counters across each recorded data-trigger callback.
+    /// Install after the recording ring and before the first scheduler step.
+    #[cfg(unix)]
+    pub fn record_native_output_commits(&mut self) {
+        for node in &self.topology_nodes {
+            if node.outputs.is_empty() || !matches!(node.trigger, TopologyTrigger::Data { .. }) {
+                continue;
+            }
+            if let Some(entry) = self.nodes.get(&node.id).cloned() {
+                self.scheduler
+                    .record_output_counts(&node.id, node.outputs.len(), move |out| {
+                        entry
+                            .lock()
+                            .ok()
+                            .is_some_and(|entry| entry.output_commit_counts(out))
+                    });
+            }
+        }
+    }
+
+    /// Most recent sequence actually handed to a FIFO trigger's node body.
+    /// A trigger pop alone does not advance this cursor.
+    pub fn replay_served_sequence(&self, node: &str, input: &str) -> Option<u32> {
+        let raw = self
+            .service_cursors
+            .get(node)?
+            .get(input)?
+            .load(Ordering::Acquire);
+        u32::try_from(raw.checked_sub(1)?).ok()
+    }
+
     /// Exit-3 widening: every node whose tick suffered a
     /// PANIC-CLASS failure during this runtime's life, in graph order —
     /// `(node_id, first failure reason)`.

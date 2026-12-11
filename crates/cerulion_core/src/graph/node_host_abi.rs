@@ -1099,7 +1099,7 @@ impl HostContext {
         };
         let size = u32::try_from(view.len()).map_err(|_| HostServiceError::InvalidDescriptor)?;
         if view.as_ptr().align_offset(layout.alignment as usize) != 0
-            || !layout.accepts(&view, size)
+            || !layout.accepts_read(&view, size)
         {
             self.leases.cancel(token)?;
             return Err(HostServiceError::InvalidDescriptor);

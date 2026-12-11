@@ -282,6 +282,8 @@ pub mod ros2_cmd;
 // native graph under `cerulion graph run` (v1: spawn/supervise only, no
 // scheduling). Reuses the multi-process supervisor's `ChildGuard`.
 pub mod ros2_graph;
+#[cfg(unix)]
+pub mod ros2_resim;
 // `cerulion ros2 migrate` — rewrite a colcon workspace's C++
 // publish call sites to the upstream loaned-message API where the clang
 // prover (tools/ros2_migrate/, container-built — the Rust tree never links

@@ -25,6 +25,8 @@
 //! its own chunk, so a log torn by SIGKILL still identifies its process. The
 //! same JSON is attached as [`PROCESS_ATTACHMENT`] when the log is finalized.
 
+mod origins;
+
 use std::path::{Path, PathBuf};
 
 use cerulion_bag::{BagCompleteness, BagReader, BagWriter, BagWriterConfig, FileSink, TopicSchema};
@@ -216,7 +218,7 @@ pub(crate) struct TakeRec {
     pub seq: i64,
     pub source_ts: i64,
     pub received_ts: i64,
-    /// The request writer guid (requests and responses; zero for messages).
+    /// The message publisher port or request writer GUID. Older message records store zero.
     pub guid: [u8; 16],
     /// The payload body exactly as the bridge decoded it (the wire header is
     /// not part of it).
@@ -235,6 +237,8 @@ pub(crate) struct OutputRec {
     pub has_payload: bool,
     pub len: u32,
     pub hash: u64,
+    /// The actual transport publisher and transmitted sequence. Legacy outputs lack both.
+    pub origin: Option<([u8; 16], u32)>,
 }
 
 /// One graph-query answer.
@@ -661,6 +665,7 @@ impl Record {
                     has_payload: r.flag()?,
                     len: r.u32()?,
                     hash: r.u64()?,
+                    origin: None,
                 })
             }
             TAG_GRAPH => {
@@ -823,6 +828,7 @@ pub(crate) struct LogWriter {
     failed: Option<String>,
     dropped: u64,
     header_json: Vec<u8>,
+    origins: origins::Origins,
 }
 
 impl LogWriter {
@@ -884,6 +890,7 @@ impl LogWriter {
             failed: None,
             dropped: 0,
             header_json: serde_json::to_vec(header).unwrap_or_default(),
+            origins: origins::Origins::default(),
         };
         w.append(Record::Header(header.clone()));
         w.flush();
@@ -914,6 +921,9 @@ impl LogWriter {
             self.dropped += 1;
             return k;
         };
+        if let Record::Output(out) = &rec {
+            self.origins.observe(out);
+        }
         let ch = rec.channel();
         self.scratch.clear();
         rec.encode(&mut self.scratch);
@@ -954,6 +964,17 @@ impl LogWriter {
     /// Write the trailer, the process attachment and the MCAP summary, and
     /// close the file. Idempotent: a second call does nothing.
     pub(crate) fn finish(&mut self) -> Trailer {
+        let origins = if self.bag.is_some() {
+            match self.origins.encode() {
+                Ok(data) => data,
+                Err(reason) => {
+                    self.fail(format!("cannot encode recorded publish origins: {reason}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let trailer = Trailer {
             complete: self.failed.is_none(),
             dropped: self.dropped,
@@ -970,8 +991,14 @@ impl LogWriter {
         attachment["trailer"] = serde_json::to_value(&trailer).unwrap_or_default();
         let bytes = serde_json::to_vec_pretty(&attachment).unwrap_or_default();
         if let Some(mut bag) = self.bag.take() {
-            let res = bag
-                .write_attachment(PROCESS_ATTACHMENT, "application/json", 0, 0, &bytes)
+            let res = origins
+                .as_deref()
+                .map_or(Ok(()), |data| {
+                    bag.write_attachment(origins::NAME, "application/json", 0, 0, data)
+                })
+                .and_then(|()| {
+                    bag.write_attachment(PROCESS_ATTACHMENT, "application/json", 0, 0, &bytes)
+                })
                 .and_then(|()| bag.finalize());
             if let Err(e) = res {
                 self.bag = None;
@@ -1013,6 +1040,14 @@ impl LoadedLog {
     /// and either ends [`LogEnding::Incomplete`]; a missing or undecodable
     /// header is an error.
     pub(crate) fn read(path: &Path) -> Result<LoadedLog, String> {
+        Self::load(path, false)
+    }
+
+    pub(crate) fn read_for_graph(path: &Path) -> Result<LoadedLog, String> {
+        Self::load(path, true)
+    }
+
+    fn load(path: &Path, graph: bool) -> Result<LoadedLog, String> {
         let reader = BagReader::open(path)
             .map_err(|e| format!("cannot open delivery log {}: {e}", path.display()))?;
         let (messages, completeness) = reader
@@ -1078,6 +1113,9 @@ impl LoadedLog {
                 LogEnding::Incomplete("the log has a trailer but no MCAP summary".to_string())
             }
         };
+        if graph && matches!(ending, LogEnding::Complete) {
+            origins::Origins::load(&reader, &mut records)?;
+        }
         Ok(LoadedLog {
             header,
             records,
@@ -1141,6 +1179,7 @@ mod tests {
                 body: vec![1, 2, 3, 4, 5],
             }),
             Record::Output(OutputRec {
+                origin: None,
                 k: 0,
                 thread: 0,
                 entity: 1,
@@ -1193,6 +1232,60 @@ mod tests {
                 reason: "x".into(),
             },
         ]
+    }
+
+    #[test]
+    fn graph_origin_attachment_preserves_legacy_output_bytes_and_actual_sequence_gaps() {
+        let path = temp_path("origin-attachment");
+        let mut writer = LogWriter::create(&path, &header()).unwrap();
+        for seq in [31, 32, 37] {
+            writer.append(Record::Output(OutputRec {
+                k: 0,
+                thread: 2,
+                entity: 3,
+                kind: OutputKind::Publish,
+                ret: 0,
+                has_payload: true,
+                len: 4,
+                hash: 5,
+                origin: Some(([6; 16], seq)),
+            }));
+        }
+        assert!(writer.finish().complete);
+        let reader = BagReader::open(&path).unwrap();
+        // Handwritten v2 layout: version, tag, k, thread, entity, kind, ret, payload flag, len, hash.
+        for (i, m) in reader
+            .recover_messages_on_topic(CH_OUTPUTS)
+            .unwrap()
+            .enumerate()
+        {
+            let mut v2 = vec![2, 12];
+            v2.extend((i as u64 + 2).to_le_bytes());
+            v2.extend(2u32.to_le_bytes());
+            v2.extend(3u32.to_le_bytes());
+            v2.push(1);
+            v2.extend(0i32.to_le_bytes());
+            v2.push(1);
+            v2.extend(4u32.to_le_bytes());
+            v2.extend(5u64.to_le_bytes());
+            assert_eq!(m.unwrap().data, v2);
+        }
+        let legacy = LoadedLog::read(&path).unwrap();
+        assert!(legacy
+            .records
+            .iter()
+            .all(|r| matches!(r,Record::Output(o) if o.origin.is_none())));
+        let graph = LoadedLog::read_for_graph(&path).unwrap();
+        let ids: Vec<_> = graph
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Output(o) => o.origin,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [([6; 16], 31), ([6; 16], 32), ([6; 16], 37)]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

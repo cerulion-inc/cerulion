@@ -523,6 +523,18 @@ pub(crate) static CASES: &[Case] = &[
         &["topic", "bw", "/camera"],
         "measures local topic bandwidth until Ctrl+C",
     ),
+    #[cfg(unix)]
+    local_no_gate(
+        &["ros2", "resim"],
+        &["ros2", "resim", "pipeline", "--replay-deliveries", "index.yaml", "--input-bag", "inputs.mcap", "--record-out", "edited.mcap", "--schedule", "pinned"],
+        "runs installed participants against a local graph recording",
+    ),
+    #[cfg(unix)]
+    local_no_gate(
+        &["ros2", "resim-worker"],
+        &["ros2", "resim-worker", "graphs/pipeline.yaml", "increment", "inputs.mcap"],
+        "requires its graph supervisor's private socket and inherited lease",
+    ),
     local_no_gate(
         &["ros2", "migrate"],
         &["ros2", "migrate", "--workspace", "ws"],

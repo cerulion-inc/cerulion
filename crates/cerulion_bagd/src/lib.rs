@@ -5073,6 +5073,10 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
+    /// Hex port identity of the sole observed writer. Omitted when the tap
+    /// saw no frames, was declared multi-writer or observed a second writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_observed_writer: Option<String>,
     /// Frames recorded on this topic (the per-topic count bagd already tracks).
     pub frames_recorded: u64,
     /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
@@ -7918,6 +7922,9 @@ impl WriterCore {
         // ring SHM — only these 4 trailing bytes are owned (byte-identical to the
         // materialized path's `rec.reserved = rank | bit`).
         let mut trace_trailing: Vec<[u8; 4]> = Vec::new();
+        let output_receipt = |rec: &[u8; RS]| {
+            rec[32..36] == cerulion_core::trace_ring::OUTPUT_COMMIT_RECEIPT_KIND.to_le_bytes()
+        };
         // The FLASHBACK trace retention is filled from THIS
         // walk, and the placement is the whole of its correctness.
         //
@@ -7945,7 +7952,7 @@ impl WriterCore {
                 let on_ring = u32::from_le_bytes(rec[36..40].try_into().expect("4-byte slice"));
                 let stamped = rank_u32 | (on_ring & TRACE_DISCARD_BIT);
                 trace_trailing.push(stamped.to_le_bytes());
-                if trace_window.is_some() {
+                if trace_window.is_some() && !output_receipt(rec) {
                     let mut decoded = cerulion_core::trace_ring::TraceRingRecord::from_bytes(rec);
                     decoded.reserved = stamped;
                     retained_trace.push(decoded);
@@ -8186,12 +8193,19 @@ impl WriterCore {
                     // bytes into a register — not a payload copy).
                     let ts = u64::from_le_bytes(rec[8..16].try_into().expect("8-byte slice"));
                     let seq = *trace_seq;
-                    *trace_seq = trace_seq.wrapping_add(1);
+                    let receipt = output_receipt(rec);
+                    if !receipt {
+                        *trace_seq = trace_seq.wrapping_add(1);
+                    }
                     let this = trailing_idx;
                     trailing_idx += 1;
                     let write_it = pos >= skip;
                     pos += 1;
                     if !write_it {
+                        continue;
+                    }
+                    if receipt {
+                        scope.write_output_commit_receipt(ts, rec, &trace_trailing[this])?;
                         continue;
                     }
                     // Bytes [0..36] straight from ring SHM (zero-copy) + the
@@ -18690,6 +18704,10 @@ impl Recorder {
                 (
                     t.topic.clone(),
                     TopicHealth {
+                        single_observed_writer: t
+                            .producers
+                            .sole_origin()
+                            .map(|id| format!("{id:032x}")),
                         frames_recorded: t.count,
                         frames_lost: t.gap.frames_lost,
                         gap_events: t.gap.gap_events,
@@ -25580,6 +25598,7 @@ mod unit_tests {
     #[test]
     fn topic_health_fields_are_additive() {
         let healthy = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 100,
             frames_lost: 0,
             gap_events: 0,
@@ -25649,6 +25668,7 @@ mod unit_tests {
 
         // A populated entry carries + round-trips them exactly.
         let populated = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 59010,
             frames_lost: 0,
             gap_events: 0,
@@ -25745,6 +25765,7 @@ mod unit_tests {
         }
 
         let with_labels = TopicHealth {
+            single_observed_writer: None,
             frames_recorded: 59_010,
             frames_lost: 0,
             gap_events: 0,

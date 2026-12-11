@@ -429,11 +429,8 @@ pub struct BagWriter<S: WritevSink = FileSink> {
     /// so a topic the caller declared nothing about carries an EMPTY metadata
     /// map whenever it is registered.
     provisioning: BTreeMap<String, ChannelProvisioning>,
-    /// How many of [`channels`](Self::channels) are the writer's own
-    /// auto-registered reserved channels — read off `reserved_channels()` once,
-    /// so [`register_topic`](Self::register_topic)'s `TooManyChannels` can
-    /// report the same two addends `validate_registration` does without
-    /// re-deriving (or hard-coding) the count.
+    /// Reserved channels registered at construction or on the first output
+    /// receipt. Channel-limit errors distinguish these from user topics.
     reserved_count: usize,
     /// TERMINAL once set — the operation whose write failed.
     ///
@@ -445,6 +442,7 @@ pub struct BagWriter<S: WritevSink = FileSink> {
     /// by every entry point that writes. There is no retry and no reset.
     poisoned: Option<&'static str>,
     scheduler_trace_id: u16,
+    output_commits_id: Option<u16>,
     /// The `__cerulion/state` channel id, resolved once at
     /// construction for the same reason `scheduler_trace_id` is — the length
     /// gate below has to recognise the channel on EVERY `write_message`, and a
@@ -870,6 +868,7 @@ impl<S: WritevSink> BagWriter<S> {
             reserved_count,
             poisoned: None,
             scheduler_trace_id,
+            output_commits_id: None,
             state_id,
             frame_producers_id,
             pos: 0,
@@ -930,12 +929,14 @@ impl<S: WritevSink> BagWriter<S> {
     /// [`write_message`](Self::write_message), and being the sixth of a set
     /// described as five is precisely how it was missed.
     ///
-    /// **Self-guards (8):** [`register_topic`](Self::register_topic),
+    /// **Self-guards:** [`register_topic`](Self::register_topic),
+    /// [`write_output_commit_receipt`](Self::write_output_commit_receipt),
     /// [`write_message`](Self::write_message),
     /// [`write_scheduler_trace`](Self::write_scheduler_trace),
     /// [`write_chunk`](Self::write_chunk), [`flush_chunk`](Self::flush_chunk),
     /// [`write_attachment`](Self::write_attachment),
     /// [`write_schema_catalog`](Self::write_schema_catalog),
+    /// [`write_metadata`](Self::write_metadata),
     /// [`finalize`](Self::finalize).
     ///
     /// **Cannot reach the sink, deliberately unguarded (4):**
@@ -1101,11 +1102,45 @@ impl<S: WritevSink> BagWriter<S> {
     /// registration that would exhaust the `u16` channel- or schema-id space,
     /// with the SAME variants [`create`](BagWriter::create) uses. Reads no clock.
     pub fn register_topic(&mut self, topic: &TopicSchema) -> BagResult<u16> {
+        self.check_poisoned()?;
+        self.register_channel(topic, false)
+    }
+
+    /// Record one host-observed output range without changing the scheduler
+    /// trace or any user frame. The recorder supplies the source rank word.
+    /// Only bags with receipts gain this channel.
+    pub fn write_output_commit_receipt(
+        &mut self,
+        timestamp: u64,
+        record: &[u8; TRACE_RECORD_SIZE as usize],
+        rank_word: &[u8; 4],
+    ) -> BagResult<()> {
+        self.check_poisoned()?;
+        let id = match self.output_commits_id {
+            Some(id) => id,
+            None => {
+                let id = self.register_channel(
+                    &TopicSchema {
+                        topic: crate::OUTPUT_COMMITS_TOPIC.to_owned(),
+                        schema_name: "cerulion/OutputCommitRange".to_owned(),
+                        schema_hash: 0,
+                        wire_fixed_size: TRACE_RECORD_SIZE,
+                    },
+                    true,
+                )?;
+                self.reserved_count += 1;
+                self.output_commits_id = Some(id);
+                id
+            }
+        };
+        self.write_message(id, 0, timestamp, timestamp, &[&record[..36], rank_word])
+    }
+
+    fn register_channel(&mut self, topic: &TopicSchema, framework: bool) -> BagResult<u16> {
         // --- 1. Guards. Every one runs BEFORE any encoding or state change, so
         //        a refused registration leaves the writer byte-for-byte and
         //        table-for-table as it was.
-        self.check_poisoned()?;
-        if topic.topic.starts_with(RESERVED_PREFIX) {
+        if !framework && topic.topic.starts_with(RESERVED_PREFIX) {
             return Err(BagError::ReservedTopicPrefix {
                 topic: topic.topic.clone(),
             });
@@ -1387,9 +1422,11 @@ impl<S: WritevSink> BagWriter<S> {
         let channel_id = self.resolve(target.into())?;
         let payload_total: usize = payload_parts.iter().map(|p| p.len()).sum();
 
-        if channel_id == self.scheduler_trace_id && payload_total != TRACE_RECORD_SIZE as usize {
+        if payload_total != TRACE_RECORD_SIZE as usize
+            && (channel_id == self.scheduler_trace_id || Some(channel_id) == self.output_commits_id)
+        {
             return Err(BagError::BadTraceRecordLen {
-                channel: SCHEDULER_TRACE_TOPIC.to_string(),
+                channel: self.channels[usize::from(channel_id)].topic.clone(),
                 actual: payload_total,
                 expected: TRACE_RECORD_SIZE as usize,
             });

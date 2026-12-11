@@ -398,6 +398,10 @@ fn dispatch(cli: Cli, switch: &network_switch::SwitchEnv) -> ExitCode {
                 write,
                 yes,
             } => ros2_migrate_exit_code(workspace, write, yes),
+            #[cfg(unix)]
+            Ros2Action::Resim { .. } | Ros2Action::ResimWorker { .. } => {
+                unreachable!("handled by graph replay dispatch")
+            }
             Ros2Action::Attach { .. } => unreachable!("guarded by the matches! above"),
         };
     }
@@ -2518,6 +2522,40 @@ fn run(cli: Cli) -> CliResult<()> {
                 unreachable!(
                     "`cerulion ros2 run|launch|migrate` are dispatched in main() before run()"
                 )
+            }
+            #[cfg(unix)]
+            Ros2Action::Resim {
+                graph,
+                replay_deliveries,
+                input_bag,
+                record_out,
+                schedule,
+                resume_at,
+            } => {
+                use cerulion_cli_engine::ros2_resim::{self, Request, Schedule};
+                let ws = cerulion_cli_engine::workspace::CerulionWorkspace::discover(
+                    &std::env::current_dir()?,
+                )?;
+                let running = setup_ctrlc_handler()?;
+                ros2_resim::run(
+                    Request {
+                        root: &ws.root,
+                        graph: &graph,
+                        index: &replay_deliveries,
+                        input_bag: &input_bag,
+                        record_out: &record_out,
+                        schedule: match schedule {
+                            cli::GraphSchedule::Pinned => Schedule::Pinned,
+                            cli::GraphSchedule::Rederive => Schedule::Rederive,
+                        },
+                        resume_at: resume_at.as_deref(),
+                    },
+                    &running,
+                )
+            }
+            #[cfg(unix)]
+            Ros2Action::ResimWorker { graph, id, input } => {
+                cerulion_cli_engine::ros2_resim::native_worker(&graph, &id, &input)
             }
             Ros2Action::Attach {
                 iface,
