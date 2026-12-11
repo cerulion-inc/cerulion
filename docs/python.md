@@ -544,9 +544,18 @@ with RcpClient(
 - `read_graph()` reads `robot://graph` as a JSON object, `read_state(name)`
   reads `robot://state/<name>` (parsing JSON when valid and returning the raw
   text string otherwise, such as plain-text `std_msgs/String` values),
-  `list_tools()` lists advertised tools across pagination cursors,
-  `call_tool(name, args=None)` invokes a tool, `estop(reason=None)` engages the
-  e-stop latch, and `clear_estop(**kwargs)` calls `estop_clear`.
+  `read_resource(uri)` reads any advertised text resource URI,
+  `list_resources()` lists advertised resources across pagination cursors,
+  `ping()` sends the MCP `ping` request, `list_tools()` lists advertised tools
+  across pagination cursors, `call_tool(name, args=None)` invokes a tool,
+  `estop(reason=None)` engages the e-stop latch, and `clear_estop(**kwargs)`
+  calls `estop_clear`.
+- `subscribe_resource(uri)` / `unsubscribe_resource(uri)` (and the
+  `subscribe_graph()` / `unsubscribe_graph()` helpers for `robot://graph`)
+  manage MCP resource subscriptions. `listen_notifications(timeout=None,
+  max_events=None)` streams `RcpNotification` dicts from the session's
+  standalone GET SSE channel, tracking `Last-Event-ID` across calls in the same
+  session and replying to server `ping` requests automatically.
 
 RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 
