@@ -123,6 +123,8 @@ pub struct RecordedOutput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 /// One authorized turn. A worker may have at most one outstanding grant.
 pub struct Grant {
+    /// Original process-local take index, absent for a newly scheduled delivery.
+    pub recorded_take: Option<u64>,
     /// Source timestamp reported to the recorded consumer, or virtual time for a new turn.
     pub source_ts: i64,
     /// Receive timestamp reported to the recorded consumer, or virtual time for a new turn.
@@ -173,12 +175,10 @@ pub enum Command {
 #[derive(Debug, Serialize, Deserialize)]
 /// Observations from a single participant.
 pub enum Event {
-    /// Worker identity and input recording evidence.
+    /// Worker identity. The recording stream follows immediately.
     Hello {
         /// Operating system process ID, used only for admission.
         pid: u32,
-        /// Input evidence for this process.
-        recording: Recording,
     },
     /// Topics attached to a parked executor.
     Parked {
@@ -208,6 +208,11 @@ pub enum Event {
 
 /// Bounds both the serializer and the length advertised before allocating on receipt.
 pub fn send<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+    write_packet(writer, value)?;
+    writer.flush()
+}
+
+fn write_packet<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     struct Packet(Vec<u8>);
     impl Write for Packet {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -228,8 +233,7 @@ pub fn send<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()>
     let mut packet = Packet(Vec::new());
     serde_json::to_writer(&mut packet, value)?;
     writer.write_all(&(packet.0.len() as u32).to_le_bytes())?;
-    writer.write_all(&packet.0)?;
-    writer.flush()
+    writer.write_all(&packet.0)
 }
 
 /// Read exactly one bounded packet or fail on disconnect, truncation or invalid data.
@@ -246,6 +250,106 @@ pub fn recv<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes)?;
     serde_json::from_slice(&bytes).map_err(io::Error::from)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Inventory {
+    cut: Option<RecordedCut>,
+    primed: usize,
+    endpoints: usize,
+    takes: usize,
+    outputs: usize,
+}
+
+/// Send the worker's evidence before it announces parked executors. Each
+/// recorded payload travels as raw bytes, separately from its small metadata.
+pub fn send_registration(writer: &mut impl Write, mut recording: Recording) -> io::Result<()> {
+    send(
+        writer,
+        &Event::Hello {
+            pid: std::process::id(),
+        },
+    )?;
+    let primed = recording
+        .cut
+        .as_mut()
+        .map(|cut| std::mem::take(&mut cut.prime_takes))
+        .unwrap_or_default();
+    let mut writer = io::BufWriter::new(writer);
+    write_packet(
+        &mut writer,
+        &Inventory {
+            cut: recording.cut,
+            primed: primed.len(),
+            endpoints: recording.endpoints.len(),
+            takes: recording.takes.len(),
+            outputs: recording.outputs.len(),
+        },
+    )?;
+    for k in primed {
+        writer.write_all(&k.to_le_bytes())?;
+    }
+    for endpoint in recording.endpoints {
+        write_packet(&mut writer, &endpoint)?;
+    }
+    for mut take in recording.takes {
+        let body = std::mem::take(&mut take.body);
+        if body.len() > MAX_PACKET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("recorded frame exceeds limit on {}", take.topic),
+            ));
+        }
+        write_packet(&mut writer, &take)?;
+        writer.write_all(&(body.len() as u32).to_le_bytes())?;
+        writer.write_all(&body)?;
+    }
+    for output in recording.outputs {
+        write_packet(&mut writer, &output)?;
+    }
+    writer.flush()
+}
+
+/// Read only this worker's registration, leaving the next executor event on
+/// the stream. Collection sizes grow from records received, never from counts.
+pub fn recv_registration(reader: &mut impl Read) -> io::Result<Recording> {
+    let inventory: Inventory = recv(reader)?;
+    let mut recording = Recording {
+        cut: inventory.cut,
+        ..Recording::default()
+    };
+    if inventory.primed != 0 {
+        let cut = recording.cut.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "primed takes have no graph cut")
+        })?;
+        for _ in 0..inventory.primed {
+            let mut bytes = [0; 8];
+            reader.read_exact(&mut bytes)?;
+            cut.prime_takes.push(u64::from_le_bytes(bytes));
+        }
+    }
+    for _ in 0..inventory.endpoints {
+        recording.endpoints.push(recv(reader)?);
+    }
+    for _ in 0..inventory.takes {
+        let mut take: RecordedTake = recv(reader)?;
+        let mut bytes = [0; 4];
+        reader.read_exact(&mut bytes)?;
+        let n = u32::from_le_bytes(bytes) as usize;
+        if n > MAX_PACKET || !take.body.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid recorded frame length or inline payload",
+            ));
+        }
+        take.body.resize(n, 0);
+        reader.read_exact(&mut take.body)?;
+        recording.takes.push(take);
+    }
+    for _ in 0..inventory.outputs {
+        recording.outputs.push(recv(reader)?);
+    }
+    Ok(recording)
 }
 
 /// Connect to the control socket staged for this process.
@@ -324,6 +428,98 @@ pub fn join_transport(config: TransportConfig) -> Result<(Arc<TransportManager>,
 mod tests {
     use super::*;
     use crate::resim_slots::{claim_resim_slot, try_lock_existing_slot, ExistingLockAttempt};
+
+    fn recorded_image(seq: u32, body: Vec<u8>) -> RecordedTake {
+        RecordedTake {
+            source_ts: 37,
+            received_ts: 39,
+            writer_token: None,
+            k: u64::from(seq) + 1,
+            topic: "/image".into(),
+            seq,
+            body,
+            epoch: 41,
+            writer: [11; 16],
+        }
+    }
+
+    #[test]
+    fn registration_streams_more_than_one_control_packets_worth_of_recorded_images() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let producer = std::thread::spawn(move || {
+            // Each of these bytes would take four characters in a JSON array.
+            let takes = (0..17)
+                .map(|seq| recorded_image(seq, vec![200 + seq as u8; 1024 * 1024]))
+                .collect();
+            send_registration(
+                &mut writer,
+                Recording {
+                    cut: Some(RecordedCut {
+                        anchor_k: None,
+                        pre_k: 4,
+                        open_k: 9,
+                        prime_takes: vec![1, 3],
+                        verify_from_k: Some(6),
+                    }),
+                    takes,
+                    ..Recording::default()
+                },
+            )
+            .unwrap();
+            send(
+                &mut writer,
+                &Event::Parked {
+                    topics: vec!["/image".into()],
+                },
+            )
+            .unwrap();
+        });
+        let mut reader = io::BufReader::new(reader);
+        assert!(matches!(
+            recv::<_, Event>(&mut reader).unwrap(),
+            Event::Hello { .. }
+        ));
+        let received = recv_registration(&mut reader).unwrap();
+        assert_eq!(received.cut.unwrap().prime_takes, [1, 3]);
+        assert_eq!(received.takes.len(), 17);
+        for (i, take) in received.takes.iter().enumerate() {
+            assert_eq!((take.seq, take.k), (i as u32, i as u64 + 1));
+            assert_eq!(take.writer, [11; 16]);
+            assert_eq!(take.body.len(), 1024 * 1024);
+            assert!(take.body.iter().all(|b| *b == 200 + i as u8));
+        }
+        assert!(
+            matches!(recv::<_, Event>(&mut reader).unwrap(), Event::Parked { topics } if topics == ["/image"])
+        );
+        producer.join().unwrap();
+    }
+
+    #[test]
+    fn admission_rejects_a_truncated_or_oversized_recorded_body() {
+        let mut packet = Vec::new();
+        send_registration(
+            &mut packet,
+            Recording {
+                takes: vec![recorded_image(3, vec![9, 8, 7])],
+                ..Recording::default()
+            },
+        )
+        .unwrap();
+        let tail = packet.len();
+        let mut short = &packet[..tail - 1];
+        let _: Event = recv(&mut short).unwrap();
+        assert_eq!(
+            recv_registration(&mut short).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        packet[tail - 7..tail - 3].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut oversized = packet.as_slice();
+        let _: Event = recv(&mut oversized).unwrap();
+        assert_eq!(
+            recv_registration(&mut oversized).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn only_an_inherited_locked_description_admits_a_worker_and_the_last_close_releases_it() {

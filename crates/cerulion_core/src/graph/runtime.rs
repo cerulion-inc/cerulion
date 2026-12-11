@@ -17969,6 +17969,26 @@ impl GraphRuntime {
             .is_some_and(|entry| entry.output_commit_counts(counts))
     }
 
+    /// Observe actual commit counters across each recorded data-trigger callback.
+    /// Install after the recording ring and before the first scheduler step.
+    #[cfg(unix)]
+    pub fn record_native_output_commits(&mut self) {
+        for node in &self.topology_nodes {
+            if node.outputs.is_empty() || !matches!(node.trigger, TopologyTrigger::Data { .. }) {
+                continue;
+            }
+            if let Some(entry) = self.nodes.get(&node.id).cloned() {
+                self.scheduler
+                    .record_output_counts(&node.id, node.outputs.len(), move |out| {
+                        entry
+                            .lock()
+                            .ok()
+                            .is_some_and(|entry| entry.output_commit_counts(out))
+                    });
+            }
+        }
+    }
+
     /// Most recent sequence actually handed to a FIFO trigger's node body.
     /// A trigger pop alone does not advance this cursor.
     pub fn replay_served_sequence(&self, node: &str, input: &str) -> Option<u32> {

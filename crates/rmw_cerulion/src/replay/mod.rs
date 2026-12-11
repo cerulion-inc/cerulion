@@ -345,10 +345,18 @@ struct TakeCapture {
 
 /// Called by every take path at the point it has decoded a payload body:
 /// copies the body for the delivery log while a recorded take is in flight on
-/// this thread. One thread-local flag read otherwise.
-#[inline]
+/// this thread. With hooks off, only the process flag is read.
+#[inline(always)]
 pub(crate) fn capture_take_body(body: &[u8], seq: i64, source_ts: i64, origin: u128) {
-    if !HOOKS_ON.load(Ordering::Relaxed) || !TAKE_ARMED.with(Cell::get) {
+    if HOOKS_ON.load(Ordering::Relaxed) {
+        capture_take_with_hooks(body, seq, source_ts, origin);
+    }
+}
+
+// Keep the TLS resolver and the publisher identity out of the disabled branch.
+#[inline(never)]
+fn capture_take_with_hooks(body: &[u8], seq: i64, source_ts: i64, origin: u128) {
+    if !TAKE_ARMED.with(Cell::get) {
         return;
     }
     TAKE_CAPTURE.with(|c| {
@@ -363,10 +371,15 @@ pub(crate) fn capture_take_body(body: &[u8], seq: i64, source_ts: i64, origin: u
 }
 
 /// Whether an output's body hash is wanted on this thread right now (a
-/// recorded or replayed output is in flight). One thread-local flag read.
-#[inline]
+/// recorded or replayed output is in flight). Live calls read the process flag.
+#[inline(always)]
 pub(crate) fn output_capture_armed() -> bool {
-    HOOKS_ON.load(Ordering::Relaxed) && OUTPUT_ARMED.with(Cell::get)
+    HOOKS_ON.load(Ordering::Relaxed) && output_armed_on_thread()
+}
+
+#[inline(never)]
+fn output_armed_on_thread() -> bool {
+    OUTPUT_ARMED.with(Cell::get)
 }
 
 /// Called by every output path with the payload body it is about to send:

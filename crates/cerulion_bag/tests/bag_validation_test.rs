@@ -243,6 +243,44 @@ fn wrong_length_scheduler_trace_payload_is_rejected() {
     std::fs::remove_file(&p).ok();
 }
 
+#[test]
+fn output_receipts_keep_the_rank_stamp_and_refuse_partial_records() {
+    let p = tmp();
+    let mut w = BagWriter::create(&p, BagWriterConfig::default(), &[]).unwrap();
+    let record = cerulion_bag::TraceRingRecord {
+        step: 7,
+        fire_time_ns: 42,
+        duration_ns: 1 << 32,
+        node_idx: 3,
+        global_level: 1,
+        record_type: u32::from_le_bytes(*b"OutC"),
+        reserved: 0,
+    };
+    let bytes = record.as_bytes();
+    let rank = 2_u32.to_le_bytes();
+    w.write_output_commit_receipt(42, &bytes, &rank).unwrap();
+    let id = w.channel_id(cerulion_bag::OUTPUT_COMMITS_TOPIC).unwrap();
+    assert!(matches!(
+        w.write_message(id, 1, 42, 42, &[&bytes[..39]]),
+        Err(BagError::BadTraceRecordLen { channel, actual: 39, expected: 40 })
+            if channel == cerulion_bag::OUTPUT_COMMITS_TOPIC
+    ));
+    w.finalize().unwrap();
+    let data = std::fs::read(&p).unwrap();
+    let messages: Vec<_> = mcap::MessageStream::new(&data)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].channel.topic,
+        cerulion_bag::OUTPUT_COMMITS_TOPIC
+    );
+    assert_eq!(&messages[0].data[..36], &bytes[..36]);
+    assert_eq!(&messages[0].data[36..], &rank);
+    std::fs::remove_file(p).unwrap();
+}
+
 /// The producer-label channel takes EXACTLY one fixed-size record.
 ///
 /// A hand-built `FrameLabel` written through the ordinary `write_message` entry
@@ -943,13 +981,12 @@ fn register_topic_charges_the_schema_id_space_only_for_a_new_identity() {
 /// The poison is produced the way production would: a cold-path `write_bytes`
 /// that accepts part of its buffer and then fails, leaving the sink's byte
 /// stream longer than the writer's `pos`. There is no retry, so each of the
-/// EIGHT guarded entry points is asserted SEPARATELY — they are eight call
-/// sites, and a check missing from any one of them lets that path write at an
+/// guarded entry points is asserted separately. A missing check allows a write at an
 /// offset that does not exist. The set is held complete by
 /// `every_public_writer_entry_point_is_classified_for_the_poison_latch`, which
 /// fails until a new `pub fn` is classified.
 ///
-/// Three of the eight would return `Err` even unguarded, because they end in
+/// Some calls would return `Err` even unguarded, because they end in
 /// (or delegate to) a guarded `flush_chunk`/`write_attachment` — so for those
 /// the oracle is not the return value but the SIDE EFFECT the guard prevents:
 /// `write_chunk` must not invoke the caller's closure, and
@@ -978,6 +1015,14 @@ fn a_poisoned_writer_refuses_every_later_call() {
         .expect_err("the scripted cold-path failure must surface");
     // The fixture really did make partial progress — without this the arm would
     // be proving nothing about a torn file.
+    assert_eq!(w.sink().bytes().len(), durable_prefix + 3);
+
+    assert!(matches!(
+        w.write_output_commit_receipt(10, &[0; 40], &[0; 4]),
+        Err(BagError::Poisoned { .. })
+    ));
+    assert!(w.channel_id(cerulion_bag::OUTPUT_COMMITS_TOPIC).is_none());
+    assert_eq!(w.open_chunk_messages(), 0);
     assert_eq!(w.sink().bytes().len(), durable_prefix + 3);
 
     let payload = [0u8; 1];
@@ -1106,8 +1151,9 @@ fn a_poisoned_writer_refuses_every_later_call() {
 /// `write_message` and `write_scheduler_trace` each appear on two impls, and
 /// keeping both rows means a third copy on a new impl fails this test.
 const WRITER_PUBLIC_SURFACE: &[(&str, &str)] = &[
-    // --- Guarded: reaches the sink, refuses once poisoned (8) ---------------
+    // Guarded entry points refuse writes after a sink failure.
     ("register_topic", "Guarded"),
+    ("write_output_commit_receipt", "Guarded"),
     ("write_message", "Guarded — BagWriter"),
     ("write_scheduler_trace", "Guarded — BagWriter"),
     ("write_chunk", "Guarded"),
@@ -1296,7 +1342,7 @@ fn the_matcher_recognises_every_visibility_and_qualifier_form() {
 
 /// No `pub fn` in `writer.rs` is unclassified for the poison latch.
 ///
-/// The behavioural test above proves the eight guarded entry points refuse. It
+/// The behavioural test above proves the guarded entry points refuse. It
 /// cannot prove the set is COMPLETE, and completeness is where a latch goes wrong:
 /// `write_scheduler_trace` is easy to leave unguarded because it is the sixth member of
 /// a set a reader would count as five, and a hand-maintained prose list is

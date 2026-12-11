@@ -143,8 +143,8 @@ pub enum BagError {
         cap: usize,
     },
 
-    /// A `write_message` for the `__cerulion/scheduler_trace` channel carried a
-    /// payload whose length was not exactly [`crate::TRACE_RECORD_SIZE`].
+    /// A scheduler trace or output receipt carried a payload whose length was
+    /// not exactly [`crate::TRACE_RECORD_SIZE`].
     #[error("scheduler-trace payload on channel {channel:?} is {actual} bytes, expected exactly {expected} (a 40-byte TraceRingRecord)")]
     BadTraceRecordLen {
         /// The channel name.

@@ -1405,13 +1405,16 @@ pub unsafe extern "C" fn rmw_destroy_publisher(
 
 /// Delivery log / replay: hash the body of the frame about to be sent (the
 /// wire header, which carries the wall-clock timestamp, is not part of it).
-/// One thread-local flag read when no recorded or replayed output is in
-/// flight.
-#[inline]
+/// With hooks off, the caller reads only the process flag.
+#[inline(always)]
 fn capture_frame_output(frame: &[u8], writer: &[u8; 16]) {
-    if !crate::replay::output_capture_armed() {
-        return;
+    if crate::replay::output_capture_armed() {
+        capture_armed_frame_output(frame, writer);
     }
+}
+
+#[inline(never)]
+fn capture_armed_frame_output(frame: &[u8], writer: &[u8; 16]) {
     let header = WireHeader::read_from_buf(frame);
     let end = header
         .map(|h| h.total_size as usize)

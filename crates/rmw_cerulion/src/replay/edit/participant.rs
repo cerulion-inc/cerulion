@@ -8,6 +8,7 @@ use std::time::Duration;
 use cerulion_core::graph_replay::{self as wire, Command, Emission, Event, Grant};
 
 use super::super::log::{EntityId, EntityKind, LoadedLog, NodeState, OutputKind, Record};
+use super::super::{gate::GraphAnswers, log::GraphQuery};
 use super::{AnyBridge, Binding, Endpoint, StagedFrame, State};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -21,12 +22,14 @@ enum Turn {
     Queued(Grant),
     Offered {
         id: u64,
+        recorded_take: Option<u64>,
         owner: Waiter,
         key: usize,
         topic: String,
     },
     Taken {
         id: u64,
+        recorded_take: Option<u64>,
         owner: Waiter,
         topic: String,
         outputs: Vec<Emission>,
@@ -44,6 +47,7 @@ pub(super) enum Park {
 
 struct Admissions {
     turn: Turn,
+    queries: BTreeMap<Option<u64>, GraphAnswers>,
     last_grant: Option<u64>,
     sets: BTreeMap<Waiter, Attachments>,
     clock_guards: BTreeMap<usize, Waiter>,
@@ -202,13 +206,16 @@ impl GraphWorker {
             .collect();
         let reader = wire::connect()
             .map_err(|error| format!("cannot connect to graph supervisor: {error}"))?;
-        let writer = reader.try_clone().map_err(|e| e.to_string())?;
+        let mut writer = reader.try_clone().map_err(|e| e.to_string())?;
         writer
             .set_write_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| e.to_string())?;
+        wire::send_registration(&mut writer, recording)
+            .map_err(|e| format!("cannot send graph recording: {e}"))?;
         let control = Arc::new(Control {
             admissions: Mutex::new(Admissions {
                 turn: Turn::Idle,
+                queries: super::graph::callback_queries(&log.records)?,
                 last_grant: None,
                 sets: BTreeMap::new(),
                 clock_guards: BTreeMap::new(),
@@ -216,10 +223,6 @@ impl GraphWorker {
             changed: Condvar::new(),
             channel: Mutex::new(writer),
         });
-        control.send(Event::Hello {
-            pid: std::process::id(),
-            recording,
-        })?;
         let inbound = Arc::clone(&control);
         std::thread::Builder::new()
             .name("graph replay control".into())
@@ -379,6 +382,7 @@ impl GraphWorker {
                     let key = topics[&grant.endpoint];
                     state.turn = Turn::Offered {
                         id: grant.id,
+                        recorded_take: grant.recorded_take,
                         owner,
                         key,
                         topic: grant.endpoint.clone(),
@@ -400,6 +404,36 @@ impl GraphWorker {
     pub(super) fn starting(&self) -> bool {
         let state = self.control.lock();
         state.last_grant.is_none() && matches!(state.turn, Turn::Idle)
+    }
+
+    pub(super) fn query(
+        &self,
+        thread: u32,
+        query: GraphQuery,
+        name: &str,
+    ) -> Result<(i32, u64), String> {
+        let mut state = self.control.lock();
+        let at = match &state.turn {
+            Turn::Taken {
+                recorded_take: Some(k),
+                owner,
+                ..
+            } if owner.thread == thread => Some(*k),
+            Turn::Idle if state.last_grant.is_none() => None,
+            _ => {
+                return Err(format!(
+                    "graph query {query:?} on {name} has no recorded callback"
+                ))
+            }
+        };
+        state
+            .queries
+            .get_mut(&at)
+            .and_then(|answers| answers.next(query, name))
+            .map(|g| (g.ret, g.answer))
+            .ok_or_else(|| {
+                format!("no recorded answer for graph query {query:?} on {name} at {at:?}")
+            })
     }
 
     pub(super) fn guard_triggered(&self, key: usize, thread: u32) {
@@ -440,12 +474,14 @@ impl GraphWorker {
         match std::mem::replace(&mut state.turn, Turn::Idle) {
             Turn::Offered {
                 id,
+                recorded_take,
                 owner,
                 key: granted,
                 topic,
             } if key == granted && thread == owner.thread => {
                 state.turn = Turn::Taken {
                     id,
+                    recorded_take,
                     owner,
                     topic,
                     outputs: Vec::new(),
@@ -540,6 +576,7 @@ mod tests {
                 control: Arc::new(Control {
                     admissions: Mutex::new(Admissions {
                         turn: Turn::Idle,
+                        queries: BTreeMap::new(),
                         last_grant: None,
                         sets: BTreeMap::new(),
                         clock_guards: BTreeMap::new(),
@@ -566,6 +603,7 @@ mod tests {
             .command(
                 Command::Grant(Grant {
                     id: 1,
+                    recorded_take: Some(137),
                     epoch: 42,
                     endpoint: "/plan".into(),
                     sequence: 8,
@@ -596,6 +634,70 @@ mod tests {
             w.control.command(Command::Finish, &mut None).unwrap();
             assert!(matches!(reentry.join().unwrap(), Ok(Park::Finished)));
         });
+    }
+
+    #[test]
+    fn callback_graph_answers_follow_the_original_take_and_calling_executor() {
+        use crate::replay::log::{GraphRec, TakeKind, TakeRec, WaitRec};
+        let query = GraphQuery::CountPublishers;
+        let graph = |k, thread, answer| {
+            Record::Graph(GraphRec {
+                k,
+                thread,
+                query,
+                name: "/samples".into(),
+                ret: 0,
+                answer,
+            })
+        };
+        let take = |k| {
+            Record::Take(TakeRec {
+                k,
+                thread: 19,
+                entity: 1,
+                kind: TakeKind::Message,
+                ret: 0,
+                taken: true,
+                seq: 0,
+                source_ts: 0,
+                received_ts: 0,
+                guid: [0; 16],
+                body: vec![],
+            })
+        };
+        let (w, _rx) = worker();
+        w.control.lock().queries = super::super::graph::callback_queries(&[
+            graph(1, 19, 0),
+            take(115),
+            graph(116, 19, 9),
+            take(137),
+            Record::Wait(WaitRec {
+                k: 138,
+                thread: 4,
+                ret: 0,
+                timeout_ns: -1,
+                attached: vec![],
+                ready: vec![],
+            }),
+            graph(139, 19, 1),
+            graph(140, 19, 2),
+        ])
+        .unwrap();
+        assert_eq!(w.query(1, query, "/samples"), Ok((0, 0)));
+        offer(&w);
+        w.taken(9, WAITER.thread).unwrap();
+        assert!(w.query(4, query, "/samples").is_err());
+        for expected in [1, 2] {
+            assert_eq!(w.query(WAITER.thread, query, "/samples"), Ok((0, expected)));
+        }
+        assert!(w.query(WAITER.thread, query, "/samples").is_err());
+        if let Turn::Taken { recorded_take, .. } = &mut w.control.lock().turn {
+            *recorded_take = None;
+        }
+        assert!(w
+            .query(WAITER.thread, query, "/samples")
+            .unwrap_err()
+            .contains("no recorded callback"));
     }
 
     #[test]
@@ -645,6 +747,7 @@ mod tests {
             assert!(matches!(wire::recv(&mut rx), Ok(Event::Parked { .. })));
             w.control.lock().turn = Turn::Taken {
                 id: 3,
+                recorded_take: Some(317),
                 owner: WAITER,
                 topic: "/clock".into(),
                 outputs: Vec::new(),

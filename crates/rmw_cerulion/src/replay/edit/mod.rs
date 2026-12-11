@@ -681,6 +681,14 @@ impl EditSession {
         name: &str,
         live: impl FnOnce() -> (i32, u64),
     ) -> (i32, u64) {
+        if let Some(worker) = &self.worker {
+            return worker
+                .query(thread_ix(), query, name)
+                .unwrap_or_else(|why| {
+                    self.fail(&why);
+                    (RMW_RET_ERROR, 0)
+                });
+        }
         let mut st = self.lock();
         let ceiling = st.timeline.graph_ceiling(st.cursor.k);
         if let Some(answer) = st.timeline.graph.at(ceiling, query, name) {

@@ -102,3 +102,5 @@ pub use cerulion_core::trace_ring::{TraceRingRecord, TRACE_RECORD_SIZE};
 // `__cerulion/state` channel carries `cerulion_core`'s state records VERBATIM,
 // so the size that gates them comes from the one module that defines the format.
 pub use cerulion_core::state_ring::STATE_RECORD_SIZE;
+/// Host-observed native output commit ranges around individual recorded callbacks.
+pub const OUTPUT_COMMITS_TOPIC: &str = "__cerulion/output_commits";

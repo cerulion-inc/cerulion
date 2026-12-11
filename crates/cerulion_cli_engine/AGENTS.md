@@ -28,6 +28,7 @@ Ports: `graph_cmd::stage_declared_node`.
 - Interrupted waits check running; retry<=MAX_CONSECUTIVE_WAIT_ERRORS, never sleep-retry errors. Foreign SIGINT: child_signals (exec inherits ignore/blocks), self_exe excepted.
 - For `templates.rs` changes, regenerate at repo root:
   `cargo run -p cerulion_cli_engine --example dump_raw_ffi_emit > crates/test_fixtures/test_node_raw_ffi_template_cdylib/src/lib.rs`.
+- Offline ROS graph replay owns its slot through worker exit. Use actual publish frames for managed edges and retain original per-consumer provenance across a cut.
 ## Dependencies
 Binary deps: checkout/exact registry pins; checks: cli dossier §11.
 ## Tests: lib env `test_env::env_lock`
