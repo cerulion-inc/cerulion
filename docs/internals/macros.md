@@ -321,4 +321,5 @@ in a Rust-owned checkpoint image, so capture copies that image and the host
 accumulator records without entering CPython, and restore validates the whole
 anchor before Python state or any accumulator changes. A Python node with an
 `input(accumulate=True)` requires the host's accumulate capability. Python
-nodes advertise no external-source capability.
+nodes that declare `external=True` with `external_source()` also advertise the
+external-source capability through `ExternalApiV1`.

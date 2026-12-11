@@ -1490,14 +1490,24 @@ recorder. A test that needs an identity provisions it with
 
 `node create --lang python` (alias `node new`) emits an embedded-CPython `cdylib`
 and a `node.py` declaration. Python nodes never receive invented ports, reject
-`--raw-ffi`, validate port names as Python identifiers, and refuse every
-`node modify` operation; the author edits `node.py` and rebuilds. `node build`
+`--raw-ffi`, validate port names as Python identifiers, support all five trigger
+policies (`period_ms`, `data_trigger`, `sync_window_ms`, `unbounded_sync`, and
+`external`), and resolve the Cerulion checkout via `CERULION_SOURCE_ROOT` when
+set (validating that the directory contains both `crates/cerulion_core/Cargo.toml`
+with `name = "cerulion_core"` and `crates/cerulion_py/crates/cerulion_pynode/Cargo.toml`
+with `name = "cerulion_pynode"`)
+before falling back to walking up from the CLI binary. `node modify` edits
+`node.py` atomically via `py_modify` (`py_modify.py` invoked under `-I -S -B`),
+preserving comments, encoding, BOM, line endings, and custom code, and leaves
+`node.py` untouched when a combined edit fails or produces a no-op. `node build`
 resolves Python via `CERULION_PYTHON`, `<workspace>/.venv/bin/python`, then
-`python3`, imports `node.py`, and regenerates the baked INFO block before Cargo
-runs. Schema names do not enter `INFO_BYTES` (the runtime parser binds only
-hashes and sizes): they ride a `// CERULION:PORT_SCHEMAS {...}` line inside the
-INFO markers, which `node_metadata::parse_node_metadata` reads and checks against
-the declared ports.
+`python3`, runs the static AST determinism check (`py_lint`, invoking `py_lint.py`
+under `-I -S -B` across `node.py` and local sibling modules before importing user
+code), imports `node.py`, regenerates the baked INFO block (and `HOST_SPEC` when
+declared), and writes workspace message stubs before Cargo runs. Schema names do
+not enter `INFO_BYTES` (the runtime parser binds only hashes and sizes): they
+ride a `// CERULION:PORT_SCHEMAS {...}` line inside the INFO markers, which
+`node_metadata::parse_node_metadata` reads and checks against the declared ports.
 
 ## 14. Verb families: adding a top-level verb
 
