@@ -322,13 +322,14 @@ def test_shutdown_releases_external_source_owner_without_gc():
     was_enabled = gc.isenabled()
     gc.disable()
     try:
-        rt = _Runtime(Driver, None, None, None, None, {})
+        schemas = cerulion.SchemaSet.builtins()
+        rt = _Runtime(Driver, None, schemas, None, None, {})
         assert rt.external_source() == ("device_fd", 19)
         assert rt.instance._weak() is not None
         rt.shutdown()
         assert rt.instance._weak() is None
 
-        rt2 = _Runtime(RaisingShutdownDriver, None, None, None, None, {})
+        rt2 = _Runtime(RaisingShutdownDriver, None, schemas, None, None, {})
         assert rt2.external_source() == ("device_fd", 21)
         assert rt2.instance._weak() is not None
         with pytest.raises(RuntimeError, match="shutdown boom"):
@@ -349,7 +350,7 @@ def test_shutdown_releases_external_source_owner_without_gc():
         def tick(self):
             pass
 
-    rt3 = _Runtime(SharedOwnerDriver, None, None, None, None, {})
+    rt3 = _Runtime(SharedOwnerDriver, None, cerulion.SchemaSet.builtins(), None, None, {})
     assert rt3.external_source() == ("device_fd", 23)
     rt3.shutdown()
     assert not shared.closed
