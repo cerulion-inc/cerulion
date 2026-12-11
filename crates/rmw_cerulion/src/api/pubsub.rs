@@ -1047,6 +1047,21 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // the request).
         // Process-LOCAL only.
         let node_data = &*((*node).data as *const runtime::NodeData);
+        if !crate::replay::on_endpoint_schema(
+            EntityKind::Publisher,
+            (*ptr).data as usize,
+            &data_ref.topic,
+            node_data,
+            Some((
+                &data_ref.bridge,
+                (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+            )),
+        ) {
+            super::unleak_ros_name((*ptr).topic_name);
+            drop(Box::from_raw((*ptr).data as *mut PublisherData));
+            drop(Box::from_raw(ptr));
+            return std::ptr::null_mut();
+        }
         let record = runtime::EndpointRecord {
             node_name: node_data.name.clone(),
             node_namespace: node_data.namespace.clone(),
@@ -1106,13 +1121,6 @@ pub unsafe extern "C" fn rmw_create_publisher(
                 data_ref.bridge.schema_hash(),
             );
         }
-        // Delivery log / replay: the publisher's stable name (`pub:<topic>#n`).
-        crate::replay::on_entity(
-            EntityKind::Publisher,
-            (*ptr).data as usize,
-            &data_ref.topic,
-            &(*((*node).data as *const runtime::NodeData)).name,
-        );
         crate::replay::on_entity_meta((*ptr).data as usize, 0, 0, data_ref.bridge.schema_hash(), 0);
         ptr
     })
@@ -1405,6 +1413,7 @@ fn capture_frame_output(frame: &[u8]) {
         .filter(|&n| (WireHeader::SIZE..=frame.len()).contains(&n))
         .unwrap_or(frame.len());
     crate::replay::capture_output_body(frame.get(WireHeader::SIZE..end).unwrap_or(&[]));
+    crate::replay::capture_output_frame(&frame[..end]);
 }
 
 /// Delivery log / replay: hash the packed encoding of the message struct
@@ -2993,6 +3002,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
             // Endpoint record for rmw_get_subscriptions_info_by_topic
             // — mirrors the publisher side.
             let node_data = &*((*node).data as *const runtime::NodeData);
+            if !crate::replay::on_endpoint_schema(
+                EntityKind::Subscription,
+                (*ptr).data as usize,
+                &data_ref.topic,
+                node_data,
+                Some((
+                    &data_ref.bridge,
+                    (*qos).durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                )),
+            ) {
+                super::unleak_ros_name((*ptr).topic_name);
+                drop(Box::from_raw((*ptr).data as *mut SubscriptionData));
+                drop(Box::from_raw(ptr));
+                return std::ptr::null_mut();
+            }
             let record = runtime::EndpointRecord {
                 node_name: node_data.name.clone(),
                 node_namespace: node_data.namespace.clone(),
@@ -3008,13 +3032,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
             };
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.subscriptions, &data_ref.topic, record);
-            // Delivery log / replay: the stable name (`sub:<topic>#n`).
-            crate::replay::on_entity(
-                EntityKind::Subscription,
-                (*ptr).data as usize,
-                &data_ref.topic,
-                &node_data.name,
-            );
+            drop(graph);
             let recorded_depth = if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
                 history_request
             } else {

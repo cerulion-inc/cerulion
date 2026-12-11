@@ -700,19 +700,19 @@ fn block_strategy(event_wait: bool, degraded: bool) -> BlockStrategy {
 }
 
 pub(crate) fn create_guard_condition_raw() -> *mut ffi::rmw_guard_condition_t {
+    create_guard_condition_raw_with_owner(None)
+}
+
+pub(crate) fn create_guard_condition_raw_with_owner(
+    owner: Option<(&str, &str)>,
+) -> *mut ffi::rmw_guard_condition_t {
     let state = Box::new(GuardConditionState::new());
     let gc = Box::new(ffi::rmw_guard_condition_t {
         implementation_identifier: ffi::implementation_identifier_ptr(),
         data: Box::into_raw(state) as *mut std::os::raw::c_void,
         context: std::ptr::null_mut(),
     });
-    // Delivery log / replay: guards are named `gc#n` in creation order.
-    crate::replay::on_entity(
-        crate::replay::log::EntityKind::Guard,
-        gc.data as usize,
-        "",
-        "",
-    );
+    crate::replay::on_guard(gc.data as usize, owner);
     Box::into_raw(gc)
 }
 

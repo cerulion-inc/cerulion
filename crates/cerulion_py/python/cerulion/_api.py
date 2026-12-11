@@ -31,11 +31,11 @@ from cerulion._typed import (
     SchemaSet,
     _dynamic_descriptor,
     _fill_message,
+    _plan_loan_fields,
     _plan_message,
     _schema_arg,
     _view,
     _view_arguments,
-    _wire_length,
 )
 
 M = TypeVar("M", bound=Message)
@@ -191,10 +191,13 @@ class Publisher:
     def loan(self, payload_len=None, /, **variable_lengths):
         """Take a zero-copy writable SHM loan. A raw publisher takes the
         body byte count (``loan(64)`` or ``loan(payload_len=64)``); a
-        typed publisher takes one keyword per variable field
-        (``loan(values=3)``), so ``payload_len`` is positional-only and a
-        variable field of that name stays reachable. Commit with
-        ``loan.commit()`` (or the ``with`` block's normal exit);
+        typed publisher takes one keyword per variable field.
+        An integer reserves elements for primitive arrays and bytes for
+        other fields. For fields other than primitive arrays, a value such
+        as ``loan(frame_id="cam")`` or ``loan(header={...})`` reserves its
+        encoded length and prefills the slot. ``payload_len`` is
+        positional-only so a variable field of that name stays reachable.
+        Commit with ``loan.commit()`` (or the ``with`` block's normal exit);
         ``discard()`` frees the slot unsent."""
         if self._schema is not None:
             if payload_len is not None:
@@ -204,21 +207,14 @@ class Publisher:
                 )
             self._check_schema_binding()
             layout = self._schemas.layout(self._schema)
-            unknown = set(variable_lengths) - set(field.name for field in layout.variable_fields)
-            if unknown:
-                raise TypeError(f"unknown variable field(s): {', '.join(sorted(unknown))}")
-            lengths = []
-            for field in layout.variable_fields:
-                length = variable_lengths.get(field.name, 0)
-                if isinstance(length, bool) or not isinstance(length, numbers.Integral):
-                    raise TypeError(
-                        f"length for {field.name} must be an int, not {type(length).__name__}"
-                    )
-                length = int(length)
-                if length < 0:
-                    raise ValueError(f"length for {field.name} must be non-negative")
-                lengths.append(_wire_length(field.field_type, length))
+            lengths, prefilled = _plan_loan_fields(self._schemas, layout, variable_lengths)
             loan, message = self._typed_loan(layout, lengths, None)
+            try:
+                for name, raw in prefilled.items():
+                    message._write_variable_bytes(layout._variable[name], raw)
+            except BaseException:
+                loan.discard()
+                raise
             return _TypedLoanContext(loan, message)
         if payload_len is None:
             payload_len = variable_lengths.pop("payload_len", None)

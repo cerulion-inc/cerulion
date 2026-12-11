@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import numbers
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -116,6 +117,7 @@ class SchemaSet:
             except _native.SchemaError:
                 same = False
             if same:
+                _set_message_constants(cls, self, name)
                 kept[name] = cls
         self._classes = kept
 
@@ -140,6 +142,16 @@ class SchemaSet:
 
     def output_meta(self, name):
         return self._native.output_meta(name)
+
+    def encode_body(self, schema: str | type[Message], values: dict | Message) -> bytes:
+        """Encode a complete dict or compatible Message as a headerless wire body."""
+        if isinstance(schema, str):
+            name = schema
+        else:
+            owner, name = _schema_arg(schema, None, "encode_body()")
+            if owner is not self and owner.schema_hash(name) != self.schema_hash(name):
+                raise _schema_mismatch(f"encode_body(): {name!r} has a different schema hash")
+        return _encode_body(self, name, values)
 
     @property
     def warnings(self):
@@ -181,6 +193,7 @@ class Layout:
         self._fixed = {field.name: field for field in self.fixed_fields}
         self._variable = {field.name: field for field in self.variable_fields}
         self._dtype = _UNSET
+        self._nested_cache = {}
 
     @property
     def dtype(self):
@@ -220,13 +233,22 @@ class Layout:
                 "schema set changed after this layout was resolved; open the "
                 "view or layout again"
             )
+        fixed = field_type.get("fixed")
+        cache_key = (
+            field_type.get("package"),
+            field_type["schema_name"],
+            None if fixed is None else fixed["target_hash"],
+        )
+        cached = self._nested_cache.get(cache_key)
+        if cached is not None:
+            return cached
         name = _nested_name(self._schemas, field_type, self.qualified_name)
         target = self._schemas.layout(name)
-        fixed = field_type.get("fixed")
         if fixed is not None and target.schema_hash != fixed["target_hash"]:
             raise _native.SchemaError(
                 f"nested schema {name!r} hash does not match its resolved layout"
             )
+        self._nested_cache[cache_key] = target
         return target
 
 
@@ -270,28 +292,24 @@ def _element_dtype(field_type):
     return None
 
 
-def _wire_length(field_type, count):
+def _primitive_element(field_type):
     if isinstance(field_type, dict) and "DynamicArray" in field_type:
         elem = field_type["DynamicArray"]["element_type"]
         if isinstance(elem, str) and elem in _SCALARS:
-            return count * _SCALARS[elem][1]
-    return count
+            return elem
+    return None
+
+
+def _wire_length(field_type, count):
+    elem = _primitive_element(field_type)
+    return count if elem is None else count * _SCALARS[elem][1]
 
 
 def _dynamic_descriptor(field_type, offset, byte_len):
-    """One descriptor for a variable DynamicArray/String/Bytes field.
-
-    Scalar-element arrays view in place as ``("prim", dtype, offset,
-    count)``; everything else (``string[]``, nested arrays, `bytes`,
-    `string`) is the raw ``("raw", offset, byte_len)`` slice. `elem` may
-    be a dict (nested element type) - `_SCALARS.get` must never see it.
-    """
-    if isinstance(field_type, dict) and "DynamicArray" in field_type:
-        elem = field_type["DynamicArray"]["element_type"]
-        scalar = _SCALARS.get(elem) if isinstance(elem, str) else None
-        dtype = scalar[0] if scalar is not None else None
-        if dtype is not None:
-            return ("prim", dtype, offset, byte_len // np.dtype(dtype).itemsize)
+    elem = _primitive_element(field_type)
+    if elem is not None:
+        dtype, size = _SCALARS[elem]
+        return ("prim", dtype, offset, byte_len // size)
     return ("raw", offset, byte_len)
 
 
@@ -302,7 +320,10 @@ def _string_bytes(name, value):
     """UTF-8 bytes of a string field value: a ``str`` or raw bytes that
     decode as UTF-8 (readers decode every string field)."""
     if isinstance(value, str):
-        return value.encode()
+        try:
+            return value.encode()
+        except UnicodeEncodeError as exc:
+            raise _native.EncodeError(f"string field {name!r}: invalid UTF-8") from exc
     if isinstance(value, _BYTES_LIKE):
         raw = bytes(value)
         try:
@@ -382,9 +403,9 @@ def _scalar_value(name, field_type, value):
 
 
 def _bytes_value(name, value):
-    """Raw bytes of a buffer-protocol value; an int or str is refused, not
-    reinterpreted (``bytes(3)`` would be three NUL bytes)."""
-    if not isinstance(value, (int, str)):
+    # NumPy scalars (including np.bool_, which is not a numbers.Number) expose
+    # the buffer protocol and must not be silently reinterpreted as raw bytes.
+    if not isinstance(value, (numbers.Number, np.bool_, str)):
         try:
             return bytes(memoryview(value))
         except TypeError:
@@ -481,7 +502,7 @@ def _structured_array(name, layout, value, shape):
                     )
                 if extra:
                     raise _native.EncodeError(
-                        f"nested array {name!r}: extra field(s): {', '.join(sorted(extra))}"
+                        f"nested array {name!r}: extra field(s): {', '.join(sorted(map(str, extra)))}"
                     )
             for child in names:
                 column = np.asarray([item[child] for item in items.flat])
@@ -502,60 +523,93 @@ def _structured_array(name, layout, value, shape):
     return result
 
 
-def _takes_pre_framed_bytes(field_type):
-    """True for the variable fields `publish()`/`loan()` accept only as
-    pre-framed wire bytes: a variable nested message, ``string[]``,
-    ``Type[]``, and a fixed array of variable-size elements."""
-    if not isinstance(field_type, dict):
-        return False
-    if "Nested" in field_type or "FixedArray" in field_type:
-        return True
-    if "DynamicArray" in field_type:
-        elem = field_type["DynamicArray"]["element_type"]
-        return not (isinstance(elem, str) and elem in _SCALARS)
-    return False
+def _nested_body(schemas, target, value):
+    if isinstance(value, Mapping) and not isinstance(value, dict):
+        value = dict(value)
+    return _encode_body(schemas, target.qualified_name, value)
 
 
-def _value_wire_length(schemas, field_type, value, parent=None, name=None):
-    if isinstance(field_type, str):
-        if field_type == "String":
-            return len(_string_bytes(name, value))
-        if field_type == "Bytes":
-            return len(_bytes_value(name, value))
-    if isinstance(field_type, dict) and "FixedArray" in field_type:
-        # A fixed array in the variable section has variable-size
-        # elements: like string[]/nested[], it takes pre-framed bytes.
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return len(bytes(value))
-        raise _native.EncodeError(
-            f"fixed array field {name!r} of variable-size elements must be "
-            "given as pre-framed bytes"
-        )
-    if isinstance(field_type, dict) and "DynamicArray" in field_type:
-        elem = field_type["DynamicArray"]["element_type"]
-        if isinstance(elem, str) and elem in _SCALARS:
-            try:
-                length = len(value)
-            except TypeError as exc:
-                raise _native.EncodeError(
-                    "dynamic array value must be a sized sequence"
-                ) from exc
-            return length * _SCALARS[elem][1]
-        # string[] / nested[] carry FRAMED elements; element-wise encoding
-        # is not supported - the value must be pre-framed bytes.
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return len(bytes(value))
-        raise _native.EncodeError(
-            f"dynamic array field {name!r} of {elem} elements must be given "
-            "as pre-framed bytes; element-wise encoding of "
-            "string[]/nested[] is not supported"
-        )
+def _encode_framed_variable(schemas, layout, field, value):
+    name, field_type = field.name, field.field_type
+    if field_type == "String":
+        return _string_bytes(name, value)
+    if field_type == "Bytes":
+        return _bytes_value(name, value)
+    if isinstance(value, _BYTES_LIKE):
+        return bytes(value)
     if isinstance(field_type, dict) and "Nested" in field_type:
-        if not isinstance(value, dict):
-            return len(_bytes_value(name, value))
-        target = schemas.layout(_nested_name(schemas, field_type["Nested"], parent))
-        return len(_encode_message(schemas, target.qualified_name, value, None)) - _native.WIRE_HEADER_SIZE
-    raise _native.EncodeError("cannot determine variable field length")
+        if isinstance(value, (Mapping, Message)):
+            target = layout._resolve_nested(field_type["Nested"])
+            return _nested_body(schemas, target, value)
+        raise _native.EncodeError(
+            f"nested field {name!r} expects a mapping, Message, or a bytes-like object, "
+            f"not {type(value).__name__}"
+        )
+    key = _array_key(field_type)
+    if key is None:
+        return _bytes_value(name, value)
+    if not isinstance(value, Sequence) or isinstance(value, str):
+        raise _native.EncodeError(
+            f"array field {name!r} expects a sequence of elements or a bytes-like object, "
+            f"not {type(value).__name__}"
+        )
+    array = field_type[key]
+    items = list(value)
+    count = len(items)
+    if key == "FixedArray" and count != array["length"]:
+        raise _native.EncodeError(f"field {name!r} requires {array['length']} elements")
+
+    elem = array["element_type"]
+    if elem == "String":
+        target = None
+    elif isinstance(elem, dict) and "Nested" in elem:
+        target = layout._resolve_nested(elem["Nested"])
+    else:
+        raise _native.EncodeError(
+            f"field {name!r} of {elem} elements must be given as pre-framed bytes"
+        )
+
+    # Only variable elements are counted. Fixed elements use the full
+    # padded fixed body as their stride, so zero-byte elements cannot carry a count.
+    counted = target is None or bool(target.variable_fields)
+    if not counted and target.fixed_size == 0 and count:
+        raise _native.EncodeError(f"field {name!r} cannot encode nonempty zero-byte elements")
+    try:
+        out = bytearray(count.to_bytes(4, "little")) if counted else bytearray()
+        for index, item in enumerate(items):
+            raw = (
+                _string_bytes(f"{name}[{index}]", item) if target is None
+                else _nested_body(schemas, target, item)
+            )
+            if counted:
+                out.extend(len(raw).to_bytes(4, "little"))
+            out.extend(raw)
+    except OverflowError as exc:
+        raise _native.EncodeError(f"field {name!r} exceeds the wire size limit") from exc
+    return bytes(out)
+
+
+def _plan_loan_fields(schemas, layout, variable_fields):
+    unknown = set(variable_fields) - layout._variable.keys()
+    if unknown:
+        raise TypeError(f"unknown variable field(s): {', '.join(sorted(unknown))}")
+    var_lens, prefilled = [], {}
+    for field in layout.variable_fields:
+        value = variable_fields.get(field.name, 0)
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError(f"length for {field.name} must be an int, not {type(value).__name__}")
+        if isinstance(value, numbers.Integral):
+            length = int(value)
+            if length < 0:
+                raise ValueError(f"length for {field.name} must be non-negative")
+            var_lens.append(_wire_length(field.field_type, length))
+        elif _primitive_element(field.field_type) is not None:
+            raise TypeError(f"length for {field.name} must be an int, not {type(value).__name__}")
+        else:
+            raw = _encode_framed_variable(schemas, layout, field, value)
+            prefilled[field.name] = raw
+            var_lens.append(len(raw))
+    return var_lens, prefilled
 
 
 def _nested_name(schemas, field_type, parent):
@@ -601,41 +655,40 @@ def _nested_name(schemas, field_type, parent):
 
 
 def _plan_message(schemas, name, values):
-    """Check a `publish()` payload's shape and size its frame: the layout,
-    the values (a `Message` forwards as its raw pre-framed fields), nested
-    dict bodies pre-encoded, and the variable-field wire lengths."""
+    layout = schemas.layout(name)
     if isinstance(values, Message):
+        values._check_alive()
+        if values._layout.schema_hash != layout.schema_hash:
+            raise _native.EncodeError(
+                f"expected a Message compatible with {name!r}, got "
+                f"{values._layout.qualified_name!r}"
+            )
         values = values._forward_values()
     if not isinstance(values, dict):
         raise _native.EncodeError("typed publish expects a dict or Message")
-    layout = schemas.layout(name)
     expected = {field.name for field in layout.fixed_fields + layout.variable_fields}
     missing = expected - set(values)
     extra = set(values) - expected
     if missing:
         raise _native.EncodeError(f"missing field(s): {', '.join(sorted(missing))}")
     if extra:
-        raise _native.EncodeError(f"extra field(s): {', '.join(sorted(extra))}")
+        raise _native.EncodeError(f"extra field(s): {', '.join(sorted(map(str, extra)))}")
     encoded_values = {}
     var_lens = []
     for field in layout.variable_fields:
         value = values[field.name]
-        if isinstance(field.field_type, dict) and "Nested" in field.field_type and isinstance(value, dict):
-            target = schemas.layout(_nested_name(schemas, field.field_type["Nested"], layout.qualified_name))
-            encoded = _encode_message(schemas, target.qualified_name, value, None)
-            encoded_values[field.name] = bytes(encoded[_native.WIRE_HEADER_SIZE:])
-            var_lens.append(len(encoded_values[field.name]))
+        if _primitive_element(field.field_type) is not None:
+            try:
+                length = len(value)
+            except TypeError as exc:
+                raise _native.EncodeError(
+                    "dynamic array value must be a sized sequence"
+                ) from exc
+            var_lens.append(_wire_length(field.field_type, length))
         else:
-            encoded_values[field.name] = value
-            var_lens.append(
-                _value_wire_length(
-                    schemas,
-                    field.field_type,
-                    value,
-                    layout.qualified_name,
-                    field.name,
-                )
-            )
+            raw = _encode_framed_variable(schemas, layout, field, value)
+            encoded_values[field.name] = raw
+            var_lens.append(len(raw))
     return layout, values, encoded_values, var_lens
 
 
@@ -645,7 +698,10 @@ def _fill_message(message, layout, values, encoded_values):
     for field in layout.fixed_fields:
         _assign_value(message, field.name, values[field.name])
     for field in layout.variable_fields:
-        _assign_value(message, field.name, encoded_values[field.name])
+        if field.name in encoded_values:
+            message._write_variable_bytes(field, encoded_values[field.name])
+        else:
+            message[field.name] = values[field.name]
 
 
 def _encode_message(schemas, name, values, timestamp_ns):
@@ -661,6 +717,11 @@ def _encode_message(schemas, name, values, timestamp_ns):
     message = _view(body, layout, schemas, descriptors)
     _fill_message(message, layout, values, encoded_values)
     return frame
+
+
+def _encode_body(schemas, name, values):
+    frame = _encode_message(schemas, name, values, None)
+    return bytes(memoryview(frame)[_native.WIRE_HEADER_SIZE:])
 
 
 def _assign_value(message, name, value):
@@ -681,7 +742,7 @@ def _assign_value(message, name, value):
             )
         if extra:
             raise _native.EncodeError(
-                f"nested field {name}: extra field(s): {', '.join(sorted(extra))}"
+                f"nested field {name}: extra field(s): {', '.join(sorted(map(str, extra)))}"
             )
         for field in layout.fixed_fields:
             _assign_value(nested, field.name, value[field.name])
@@ -751,7 +812,7 @@ def _message_class(schemas, name, schema_hash):
     module = schemas._class_module or "cerulion"
     if schemas._class_module is not None and package:
         module = f"{module}.{_module_name(package)}"
-    return type(
+    cls = type(
         leaf,
         (Message,),
         {
@@ -764,6 +825,32 @@ def _message_class(schemas, name, schema_hash):
             "__cerulion_schemas__": schemas,
         },
     )
+    _set_message_constants(cls, schemas, name)
+    return cls
+
+
+def _class_constants(schemas, name):
+    constants = schemas._native.constants(name)
+    if not constants:
+        return {}
+    layout = schemas.layout(name)
+    return {
+        key: (tag, value) for key, tag, value in constants
+        if not key.startswith("__")
+        and key not in _RESERVED
+        and key not in layout._fixed
+        and key not in layout._variable
+    }
+
+
+def _set_message_constants(cls, schemas, name):
+    constants = _class_constants(schemas, name)
+    for key in getattr(cls, "__cerulion_constant_names__", ()):
+        if key not in constants and key in cls.__dict__:
+            delattr(cls, key)
+    for key, (_, value) in constants.items():
+        setattr(cls, key, value)
+    cls.__cerulion_constant_names__ = frozenset(constants)
 
 
 def _module_name(package):
@@ -1085,60 +1172,23 @@ class Message:
                     name, self._layout, field.field_type, value, ()
                 )
                 return
-            descriptor = self._variables[name]
-            if field.field_type == "String":
-                raw = _string_bytes(name, value)
-                if len(raw) != _byte_len(descriptor):
-                    raise _native.EncodeError(
-                        f"string field {name} requires {_byte_len(descriptor)} bytes"
-                    )
-                self._payload[_offset(descriptor) : _end(descriptor)] = raw
-                return
-            if field.field_type == "Bytes":
-                raw = _bytes_value(name, value)
-                if len(raw) != _byte_len(descriptor):
-                    raise _native.EncodeError(
-                        f"bytes field {name} requires {_byte_len(descriptor)} bytes"
-                    )
-                self._payload[_offset(descriptor) : _end(descriptor)] = raw
-                return
-            if isinstance(field.field_type, dict) and (
-                "Nested" in field.field_type
-                or "FixedArray" in field.field_type
-                or (
-                    "DynamicArray" in field.field_type
-                    and not (
-                        isinstance(
-                            field.field_type["DynamicArray"]["element_type"], str
-                        )
-                        and field.field_type["DynamicArray"]["element_type"] in _SCALARS
-                    )
-                )
-            ):
-                if isinstance(value, dict) and "Nested" in field.field_type:
-                    target = self._layout._resolve_nested(field.field_type["Nested"])
-                    raw = bytes(
-                        _encode_message(
-                            self._schemas, target.qualified_name, value, 0
-                        )[_native.WIRE_HEADER_SIZE :]
-                    )
-                else:
-                    # A variable nested field takes its encoded body; a
-                    # string[]/nested[] array takes pre-framed bytes only
-                    # (element-wise encoding is unsupported). `bytes(3)`
-                    # would be three NUL bytes: refuse non-buffers.
-                    raw = _bytes_value(name, value)
-                if len(raw) != _byte_len(descriptor):
-                    raise _native.EncodeError(
-                        f"field {name} requires {_byte_len(descriptor)} bytes"
-                    )
-                self._payload[_offset(descriptor) : _end(descriptor)] = raw
-                return
-            array = self[name]
-            element = field.field_type["DynamicArray"]["element_type"]
-            array[...] = _shaped_array(name, element, value, array.shape)
+            element = _primitive_element(field.field_type)
+            if element is not None:
+                array = self[name]
+                array[...] = _shaped_array(name, element, value, array.shape)
+            else:
+                raw = _encode_framed_variable(self._schemas, self._layout, field, value)
+                self._write_variable_bytes(field, raw)
         except (ValueError, TypeError) as exc:
             raise _native.EncodeError(str(exc)) from exc
+
+    def _write_variable_bytes(self, field, raw):
+        descriptor = self._variables[field.name]
+        length = _byte_len(descriptor)
+        if len(raw) != length:
+            prefix = f"{field.field_type.lower()} " if field.field_type in ("String", "Bytes") else ""
+            raise _native.EncodeError(f"{prefix}field {field.name} requires {length} bytes")
+        self._payload[_offset(descriptor) : _end(descriptor)] = raw
 
     def __dir__(self):
         return sorted(set(super().__dir__()) | set(self._layout._fixed) | set(self._layout._variable))
@@ -1168,13 +1218,9 @@ class Message:
         return self._owner.raw
 
     def _forward_values(self):
-        """`copy()` shaped for re-encoding: the variable fields that
-        `publish()` and `loan()` take only as pre-framed bytes (``string[]``,
-        ``Type[]``, a variable nested message, a fixed array of variable-size
-        elements) come back as their raw wire bytes, read off this frame's
-        offset table. A nested view reached through a parent's field has no
-        offset table of its own and falls back to `copy()`."""
         self._check_alive()
+        # A walker-resolved child borrows the parent payload and has no offset
+        # table of its own, so forward its decoded values instead.
         if self._resolved_fields is not None:
             return self.copy()
         result = {}
@@ -1184,7 +1230,7 @@ class Message:
             return result
         table = _descriptors_from_body(self._layout, self._payload)
         for field in self._layout.variable_fields:
-            if _takes_pre_framed_bytes(field.field_type):
+            if isinstance(field.field_type, dict) and _primitive_element(field.field_type) is None:
                 descriptor = table[field.name]
                 result[field.name] = bytes(
                     self._payload[_offset(descriptor) : _end(descriptor)]
@@ -1203,6 +1249,9 @@ class Message:
         object.__setattr__(self, "_payload", None)
         object.__setattr__(self, "_owner", None)
         object.__setattr__(self, "_variables", {})
+
+
+_RESERVED = frozenset(dir(Message)) | _INTERNAL_ATTRS
 
 
 def _array_key(field_type):

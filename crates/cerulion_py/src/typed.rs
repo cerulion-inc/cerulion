@@ -4,6 +4,7 @@
 use crate::align::{aligned_for_validation, MAX_FIELD_ALIGN};
 use crate::errors::{map_dynamic_err, EncodeError};
 use crate::frame::Frame;
+use cerulion_core::codegen::ScalarLiteral;
 use cerulion_core::dynamic::{
     parse_rosmsg, DynamicError, FrameValue, FrameValueKind, FrameView, MessageSchema, PrimArray,
     PrimType, SchemaSet,
@@ -128,6 +129,38 @@ impl PySchemaSet {
         self.inner.schema_hash(name).ok_or_else(|| {
             Python::attach(|py| map_dynamic_err(py, DynamicError::UnknownSchema(name.to_string())))
         })
+    }
+
+    fn constants(&self, py: Python<'_>, name: &str) -> PyResult<Vec<(String, String, Py<PyAny>)>> {
+        let schema = self
+            .inner
+            .schemas()
+            .iter()
+            .rfind(|schema| schema.qualified_name() == name)
+            .ok_or_else(|| map_dynamic_err(py, DynamicError::UnknownSchema(name.to_owned())))?;
+        schema
+            .constants
+            .iter()
+            .map(|constant| {
+                let (tag, value) = match &constant.value {
+                    ScalarLiteral::Bool(value) => ("bool", value.into_py_any(py)?),
+                    ScalarLiteral::Int(value) => ("int", value.into_py_any(py)?),
+                    ScalarLiteral::Float(value) => {
+                        let value = if matches!(
+                            constant.field_type,
+                            cerulion_core::dynamic::FieldType::F32
+                        ) {
+                            *value as f32 as f64
+                        } else {
+                            *value
+                        };
+                        ("float", value.into_py_any(py)?)
+                    }
+                    ScalarLiteral::Str(value) => ("str", value.into_py_any(py)?),
+                };
+                Ok((constant.name.clone(), tag.to_owned(), value))
+            })
+            .collect()
     }
 
     fn output_meta(&self, name: &str) -> PyResult<(u64, usize, Option<u32>)> {
