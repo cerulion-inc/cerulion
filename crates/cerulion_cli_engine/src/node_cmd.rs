@@ -1880,10 +1880,14 @@ fn regenerate_info_block_with_host_spec(
     result.push_str(&block);
     let tail = &source[end..];
     if emit_host_spec && !has_host_spec_arg {
-        if let Some(pos) = tail.find("    info: INFO_BYTES\n}") {
-            result.push_str(&tail[..pos]);
-            result.push_str("    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}");
-            result.push_str(&tail[pos + "    info: INFO_BYTES\n}".len()..]);
+        if let Some(rewritten) = wire_host_spec_into_export(tail) {
+            result.push_str(&rewritten);
+        } else if host_spec.is_some() {
+            return Err(CliError::Validation(
+                "cannot wire `host_spec: HOST_SPEC` into `export_node!` in src/lib.rs; \
+                 add `host_spec: HOST_SPEC` to `cerulion_pynode::export_node!`"
+                    .to_string(),
+            ));
         } else {
             result.push_str(tail);
         }
@@ -1891,6 +1895,44 @@ fn regenerate_info_block_with_host_spec(
         result.push_str(tail);
     }
     Ok(result)
+}
+
+fn wire_host_spec_into_export(tail: &str) -> Option<String> {
+    let export_start = tail.find("export_node!")?;
+    let brace_open = tail[export_start..].find('{')? + export_start;
+    let brace_close = tail[brace_open..].find('}')? + brace_open;
+    let body = &tail[brace_open + 1..brace_close];
+    let info_rel = body.find("info:")?;
+    let after_info = &body[info_rel + "info:".len()..];
+    let trimmed_ws = after_info.trim_start_matches([' ', '\t']);
+    let rest_after_ident = trimmed_ws.strip_prefix("INFO_BYTES")?;
+    let ident_end_in_body =
+        info_rel + "info:".len() + (after_info.len() - trimmed_ws.len()) + "INFO_BYTES".len();
+    let after_ident_trimmed = rest_after_ident.trim_start();
+    let (comma_consumed, remaining_after_comma) = match after_ident_trimmed.strip_prefix(',') {
+        Some(rest) => (true, rest),
+        None => (false, after_ident_trimmed),
+    };
+    if !remaining_after_comma.trim().is_empty() {
+        return None;
+    }
+    let line_start = body[..info_rel].rfind('\n').map_or(0, |idx| idx + 1);
+    let indent: String = body[line_start..info_rel]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trailing_comma = if comma_consumed { "," } else { "" };
+    let insert_at = brace_open + 1 + ident_end_in_body;
+    let mut out = String::with_capacity(tail.len() + 32);
+    out.push_str(&tail[..insert_at]);
+    out.push(',');
+    out.push('\n');
+    out.push_str(&indent);
+    out.push_str("host_spec: HOST_SPEC");
+    out.push_str(trailing_comma);
+    out.push('\n');
+    out.push_str(&tail[brace_close..]);
+    Some(out)
 }
 
 /// Why a Python node declaration that carries `publisher_for_every_output` is
@@ -2690,6 +2732,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second, updated);
+
+        let trailing = "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [],\n    info: INFO_BYTES,\n}\n";
+        let upgraded_trailing = regenerate_info_block_with_host_spec(
+            trailing,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert!(upgraded_trailing.contains("    info: INFO_BYTES,\n    host_spec: HOST_SPEC,\n}"));
+
+        let custom = "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\nfn custom() {}\n";
+        assert!(regenerate_info_block_with_host_spec(
+            custom,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .is_err());
     }
 
     #[test]

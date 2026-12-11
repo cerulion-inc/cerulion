@@ -372,15 +372,10 @@ def _norm(node, value, path, restoring):
             _fail(TypeError, f"expected a list, got {_show(value)}{hint}")
         if kind == "array" and len(value) != node.length:
             _fail(ValueError, f"expected exactly {node.length} items, got {len(value)}")
-        out = [
+        return [
             _norm_at(node.element, item, f"{path}[{index}]", restoring)
             for index, item in enumerate(value)
         ]
-        if not restoring and node.element.kind == "set":
-            for index, item in enumerate(value):
-                if type(item) is set:
-                    value[index] = out[index]
-        return out
     if kind == "tuple":
         _exact(value, "a tuple", tuple, "tuple")
         if len(value) != len(node.elements):
@@ -410,24 +405,44 @@ def _norm(node, value, path, restoring):
             ),
             key=lambda pair: pair[0],
         )
-        if not restoring:
-            if node.value.kind == "set":
-                for key, item in plain:
-                    if type(value[key]) is set:
-                        value[key] = item
-            if list(value) != [key for key, _ in plain]:
-                # The canonical encoding sorts the keys and a restore inserts them
-                # in that order: the live dict takes the same order, in place,
-                # keeping its own values.
-                live = sorted(value.items(), key=lambda pair: pair[0])
-                value.clear()
-                value.update(live)
         return dict(plain)
     if kind == "option":
         return None if value is None else _norm(node.element, value, path, restoring)
     if kind == "nd_array":
         return _norm_nd(node, value, restoring)
     raise AssertionError(kind)
+
+
+def _normalize_live(node, value):
+    kind = node.kind
+    if kind == "set":
+        return _OrderedSet(value) if type(value) is set else value
+    if kind in ("list", "array"):
+        for index, item in enumerate(value):
+            updated = _normalize_live(node.element, item)
+            if updated is not item:
+                value[index] = updated
+        return value
+    if kind == "tuple":
+        items = [_normalize_live(item_node, item) for item_node, item in zip(node.elements, value)]
+        if any(new is not old for new, old in zip(items, value)):
+            return tuple(items)
+        return value
+    if kind == "map":
+        for key in list(value):
+            old = value[key]
+            updated = _normalize_live(node.value, old)
+            if updated is not old:
+                value[key] = updated
+        sorted_keys = sorted(value)
+        if list(value) != sorted_keys:
+            live = [(key, value[key]) for key in sorted_keys]
+            value.clear()
+            value.update(live)
+        return value
+    if kind == "option":
+        return None if value is None else _normalize_live(node.element, value)
+    return value
 
 
 def _norm_at(node, value, path, restoring):
@@ -573,6 +588,9 @@ class State(Generic[T]):
 
     def _capture(self, value):
         return _convert(self._node, value, self._label(), False)
+
+    def _normalize_live(self, value):
+        return _normalize_live(self._node, value)
 
     def _restore(self, plain):
         return _convert(self._node, plain, self._label(), True)

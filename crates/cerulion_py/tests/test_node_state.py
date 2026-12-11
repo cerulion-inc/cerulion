@@ -1597,3 +1597,78 @@ def test_undeclared_slots_attribute_change_refuses_capture():
     runtime.instance.hidden = 2
     refusal = runtime.checkpoint()[2]
     assert refusal is not None and "attribute 'hidden' changed after init" in refusal
+
+
+def test_undeclared_private_slot_change_refuses_capture():
+    class PrivateSlotBase:
+        __slots__ = ("__count",)
+
+        def __init__(self):
+            self.__count = 0
+
+        def bump(self):
+            self.__count += 1
+
+    @cerulion.node(period_ms=10)
+    class PrivateSlotNode(PrivateSlotBase):
+        total = cerulion.state("u32")
+
+        def tick(self):
+            pass
+
+    runtime = _runtime(PrivateSlotNode)
+    assert runtime.checkpoint()[2] is None
+    runtime.instance.bump()
+    refusal = runtime.checkpoint()[2]
+    assert refusal is not None and "_PrivateSlotBase__count" in refusal
+
+
+def test_state_declaration_does_not_mutate_shared_default_dict():
+    defaults = {"z": 1, "a": 2, "m": 3}
+    cerulion.state(dict[str, int], defaults)
+    assert list(defaults) == ["z", "a", "m"]
+
+
+def test_nested_sets_in_tuple_and_option_iterate_canonically_after_checkpoint():
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import cerulion
+from cerulion._node import _Runtime
+
+@cerulion.node(period_ms=10)
+class NestedSets:
+    pair = cerulion.state(tuple[set[str], int])
+    maybe = cerulion.state(set[str] | None)
+
+    def tick(self):
+        pass
+
+rt = cerulion._Runtime(NestedSets, None, cerulion.SchemaSet.builtins())
+rt.instance.pair = ({"zeta", "alpha", "mid", "beta", "omega"}, 1)
+rt.instance.maybe = {"zeta", "alpha", "mid", "beta", "omega"}
+values, custom, refusal = rt.checkpoint()
+assert refusal is None
+live_pair = list(rt.instance.pair[0])
+live_maybe = list(rt.instance.maybe)
+rt2 = cerulion._Runtime(NestedSets, None, cerulion.SchemaSet.builtins())
+rt2.restore(values, custom)
+restored_pair = list(rt2.instance.pair[0])
+restored_maybe = list(rt2.instance.maybe)
+print(live_pair, restored_pair, live_maybe, restored_maybe)
+"""
+    outputs = []
+    for seed in ("1", "2"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        outputs.append(res.stdout.strip())
+    expected = " ".join(["['alpha', 'beta', 'mid', 'omega', 'zeta']"] * 4)
+    assert outputs == [expected, expected]

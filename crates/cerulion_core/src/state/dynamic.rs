@@ -460,12 +460,38 @@ fn sort_indices_unique(
     Ok(indices)
 }
 
+/// Maximum total elements allowed across zero-width containers in one state
+/// checkpoint, shared between encoder and decoder so every captured value
+/// restores cleanly while bounding zero-byte amplification.
+const ZERO_WIDTH_ELEMENT_LIMIT: usize = 1024;
+
+fn consume_zero_width_budget(count: usize, budget: &mut usize) -> Result<(), StateError> {
+    if count > *budget {
+        return Err(StateError::CountUnjustified {
+            declared: count,
+            budget: *budget,
+        });
+    }
+    *budget -= count;
+    Ok(())
+}
+
 /// Encode a single runtime value according to `ty` into `out`.
-// hot-path-alloc-ok-fn: sorting dynamic map/set keys allocates an index vector on checkpoint update.
 pub fn encode_value(
     ty: &DynamicType,
     value: &DynamicValue,
     out: &mut dyn StateSink,
+) -> Result<(), StateError> {
+    let mut zero_width_budget = ZERO_WIDTH_ELEMENT_LIMIT;
+    encode_value_bounded(ty, value, out, &mut zero_width_budget)
+}
+
+// hot-path-alloc-ok-fn: sorting dynamic map/set keys allocates an index vector on checkpoint update.
+fn encode_value_bounded(
+    ty: &DynamicType,
+    value: &DynamicValue,
+    out: &mut dyn StateSink,
+    zero_width_budget: &mut usize,
 ) -> Result<(), StateError> {
     match (ty, value) {
         (DynamicType::Bool, DynamicValue::Bool(v)) => v.cer_capture(out),
@@ -486,9 +512,12 @@ pub fn encode_value(
             Ok(())
         }
         (DynamicType::List { element }, DynamicValue::List(items)) => {
+            if element.min_wire_len() == 0 {
+                consume_zero_width_budget(items.len(), zero_width_budget)?;
+            }
             write_len(out, items.len())?;
             for item in items {
-                encode_value(element, item, out)?;
+                encode_value_bounded(element, item, out, zero_width_budget)?;
             }
             Ok(())
         }
@@ -499,8 +528,11 @@ pub fn encode_value(
                     cause: format!("expected {len} element(s), got {}", items.len()),
                 });
             }
+            if *len > 0 && element.min_wire_len() == 0 {
+                consume_zero_width_budget(*len, zero_width_budget)?;
+            }
             for item in items {
-                encode_value(element, item, out)?;
+                encode_value_bounded(element, item, out, zero_width_budget)?;
             }
             Ok(())
         }
@@ -515,8 +547,11 @@ pub fn encode_value(
                     ),
                 });
             }
+            if !elements.is_empty() && ty.min_wire_len() == 0 {
+                consume_zero_width_budget(elements.len(), zero_width_budget)?;
+            }
             for (elem_ty, item) in elements.iter().zip(items.iter()) {
-                encode_value(elem_ty, item, out)?;
+                encode_value_bounded(elem_ty, item, out, zero_width_budget)?;
             }
             Ok(())
         }
@@ -532,8 +567,8 @@ pub fn encode_value(
             write_len(out, order.len())?;
             for idx in order {
                 let (k, v) = &entries[idx];
-                encode_value(key, k, out)?;
-                encode_value(val_ty, v, out)?;
+                encode_value_bounded(key, k, out, zero_width_budget)?;
+                encode_value_bounded(val_ty, v, out, zero_width_budget)?;
             }
             Ok(())
         }
@@ -548,7 +583,7 @@ pub fn encode_value(
             let order = sort_indices_unique(&refs, "BTreeSet")?;
             write_len(out, order.len())?;
             for idx in order {
-                encode_value(element, &items[idx], out)?;
+                encode_value_bounded(element, &items[idx], out, zero_width_budget)?;
             }
             Ok(())
         }
@@ -559,7 +594,7 @@ pub fn encode_value(
             }
             Some(v) => {
                 out.write(&[1])?;
-                encode_value(inner, v, out)
+                encode_value_bounded(inner, v, out, zero_width_budget)
             }
         },
         (DynamicType::NdArray { dtype, shape }, DynamicValue::NdArray(bytes)) => {
@@ -603,7 +638,7 @@ pub fn decode_value(
     ty: &DynamicType,
     src: &mut StateCursor<'_>,
 ) -> Result<DynamicValue, StateError> {
-    let mut zero_width_budget = src.remaining().saturating_add(1024);
+    let mut zero_width_budget = ZERO_WIDTH_ELEMENT_LIMIT;
     decode_value_bounded(ty, src, &mut zero_width_budget)
 }
 
@@ -631,7 +666,13 @@ fn decode_value_bounded(
             Ok(DynamicValue::Bytes(src.take(len)?.to_vec()))
         }
         DynamicType::List { element } => {
-            let len = src.read_element_count()?;
+            let len = if element.min_wire_len() == 0 {
+                let raw = u32::cer_read(src)? as usize;
+                consume_zero_width_budget(raw, zero_width_budget)?;
+                raw
+            } else {
+                src.read_element_count()?
+            };
             let mut items = Vec::with_capacity(len.min(ELEMENT_PREALLOC_CAP));
             for _ in 0..len {
                 items.push(decode_value_bounded(element, src, zero_width_budget)?);
@@ -650,13 +691,7 @@ fn decode_value_bounded(
                     });
                 }
             } else if *len > 0 {
-                if *len > *zero_width_budget {
-                    return Err(StateError::CountUnjustified {
-                        declared: *len,
-                        budget: *zero_width_budget,
-                    });
-                }
-                *zero_width_budget -= *len;
+                consume_zero_width_budget(*len, zero_width_budget)?;
             }
             let mut items = Vec::with_capacity((*len).min(ELEMENT_PREALLOC_CAP));
             for _ in 0..*len {
@@ -666,13 +701,7 @@ fn decode_value_bounded(
         }
         DynamicType::Tuple { elements } => {
             if !elements.is_empty() && ty.min_wire_len() == 0 {
-                if elements.len() > *zero_width_budget {
-                    return Err(StateError::CountUnjustified {
-                        declared: elements.len(),
-                        budget: *zero_width_budget,
-                    });
-                }
-                *zero_width_budget -= elements.len();
+                consume_zero_width_budget(elements.len(), zero_width_budget)?;
             }
             let mut items = Vec::with_capacity(elements.len());
             for element in elements {
@@ -777,8 +806,9 @@ pub fn encode_schema(
             ),
         });
     }
+    let mut zero_width_budget = ZERO_WIDTH_ELEMENT_LIMIT;
     for (field, value) in schema.fields.iter().zip(values.iter()) {
-        encode_value(&field.ty, value, out)?;
+        encode_value_bounded(&field.ty, value, out, &mut zero_width_budget)?;
     }
     Ok(())
 }
@@ -789,7 +819,7 @@ pub fn decode_schema(
     schema: &DynamicSchema,
     src: &mut StateCursor<'_>,
 ) -> Result<Vec<DynamicValue>, StateError> {
-    let mut zero_width_budget = src.remaining().saturating_add(1024);
+    let mut zero_width_budget = ZERO_WIDTH_ELEMENT_LIMIT;
     let mut values = Vec::with_capacity(schema.fields.len());
     for field in &schema.fields {
         values.push(decode_value_bounded(
@@ -1108,5 +1138,38 @@ mod tests {
                 DynamicValue::String("z".into()),
             ])
         );
+
+        let list_of_empty = DynamicType::List {
+            element: Box::new(DynamicType::Array {
+                element: Box::new(DynamicType::I64),
+                len: 0,
+            }),
+        };
+        let five_empty = DynamicValue::List(vec![DynamicValue::Array(vec![]); 5]);
+        let mut sink = VecSink::new();
+        encode_value(&list_of_empty, &five_empty, &mut sink).unwrap();
+        let encoded = sink.into_inner();
+        assert_eq!(encoded.len(), 4);
+        let mut cursor = StateCursor::new(&encoded);
+        assert_eq!(
+            decode_value(&list_of_empty, &mut cursor).unwrap(),
+            five_empty
+        );
+
+        let too_many_empty = DynamicValue::List(vec![
+            DynamicValue::Array(vec![]);
+            ZERO_WIDTH_ELEMENT_LIMIT + 1
+        ]);
+        let mut sink = VecSink::new();
+        assert!(matches!(
+            encode_value(&list_of_empty, &too_many_empty, &mut sink),
+            Err(StateError::CountUnjustified { .. })
+        ));
+        let forged = ((ZERO_WIDTH_ELEMENT_LIMIT + 1) as u32).to_le_bytes();
+        let mut cursor = StateCursor::new(&forged);
+        assert!(matches!(
+            decode_value(&list_of_empty, &mut cursor),
+            Err(StateError::CountUnjustified { .. })
+        ));
     }
 }
