@@ -2404,8 +2404,15 @@ fn decompress_zstd_chunk(
 /// Zstd chunks own one bounded decompressed buffer that is dropped as soon as
 /// the chunk ends.
 enum ActiveChunk<'a> {
-    Uncompressed { buf: &'a [u8], pos: usize },
-    Decompressed { buf: Vec<u8>, pos: usize },
+    Uncompressed {
+        buf: &'a [u8],
+        pos: usize,
+        declared_len: Option<u64>,
+    },
+    Decompressed {
+        buf: Vec<u8>,
+        pos: usize,
+    },
 }
 
 /// Streaming MCAP message iterator over a [`BagReader`] that routes Zstd chunk
@@ -2576,14 +2583,27 @@ impl<'a> BoundedMessageIter<'a> {
         loop {
             if let Some(mut chunk) = self.active_chunk.take() {
                 let (buf_len, next_rec) = {
-                    let (buf, pos) = match &mut chunk {
-                        ActiveChunk::Uncompressed { buf, pos } => (*buf, pos),
-                        ActiveChunk::Decompressed { buf, pos } => (buf.as_slice(), pos),
+                    let (buf, pos, declared_len) = match &mut chunk {
+                        ActiveChunk::Uncompressed {
+                            buf,
+                            pos,
+                            declared_len,
+                        } => (*buf, pos, *declared_len),
+                        ActiveChunk::Decompressed { buf, pos } => (buf.as_slice(), pos, None),
                     };
                     if *pos == buf.len() {
+                        if declared_len.is_some() {
+                            self.done = true;
+                            return Err(mcap::McapError::UnexpectedEof.into());
+                        }
                         (buf.len(), None)
                     } else if *pos + 9 > buf.len() {
                         self.done = true;
+                        if declared_len
+                            .is_some_and(|declared| (*pos as u64).saturating_add(9) <= declared)
+                        {
+                            return Err(mcap::McapError::UnexpectedEof.into());
+                        }
                         return Err(BagError::Malformed {
                             reason: format!(
                                 "{} trailing byte(s) after the last complete record inside a chunk \
@@ -2604,6 +2624,9 @@ impl<'a> BoundedMessageIter<'a> {
                         })?;
                         if rec_end > buf.len() {
                             self.done = true;
+                            if declared_len.is_some_and(|declared| (rec_end as u64) <= declared) {
+                                return Err(mcap::McapError::UnexpectedEof.into());
+                            }
                             return Err(BagError::Malformed {
                                 reason: format!(
                                     "record (opcode {opcode}) at chunk offset {} claims {len} \
@@ -2679,8 +2702,17 @@ impl<'a> BoundedMessageIter<'a> {
                 return Err(mcap::McapError::UnexpectedEof.into());
             }
             let opcode = self.bytes[self.pos];
-            let len = u64::from_le_bytes(self.bytes[self.pos + 1..self.pos + 9].try_into().unwrap())
-                as usize;
+            let len_u64 =
+                u64::from_le_bytes(self.bytes[self.pos + 1..self.pos + 9].try_into().unwrap());
+            let len = usize::try_from(len_u64).map_err(|_| {
+                self.done = true;
+                BagError::Malformed {
+                    reason: format!(
+                        "record length {len_u64} at offset {} overflows the bag",
+                        self.pos
+                    ),
+                }
+            })?;
             let body_start = self.pos + 9;
             let body_end = body_start.checked_add(len).ok_or_else(|| {
                 self.done = true;
@@ -2692,6 +2724,59 @@ impl<'a> BoundedMessageIter<'a> {
                 }
             })?;
             if body_end > self.bytes.len() {
+                if opcode == crate::record::op::CHUNK {
+                    let avail = &self.bytes[body_start..];
+                    if avail.len() >= crate::record::CHUNK_HEADER_LEN {
+                        let compression_len = u32::from_le_bytes(avail[28..32].try_into().unwrap());
+                        if compression_len == 0 {
+                            let uncompressed_size =
+                                u64::from_le_bytes(avail[16..24].try_into().unwrap());
+                            let uncompressed_crc =
+                                u32::from_le_bytes(avail[24..28].try_into().unwrap());
+                            let compressed_size =
+                                u64::from_le_bytes(avail[32..40].try_into().unwrap());
+                            if compressed_size != uncompressed_size {
+                                self.done = true;
+                                return Err(BagError::Malformed {
+                                    reason: format!(
+                                        "uncompressed chunk length {compressed_size} does not \
+                                         match header uncompressed_size {uncompressed_size}"
+                                    ),
+                                });
+                            }
+                            let header_plus_body = (crate::record::CHUNK_HEADER_LEN as u64)
+                                .checked_add(compressed_size);
+                            if header_plus_body.is_none_or(|n| n > len_u64) {
+                                self.done = true;
+                                return Err(mcap::McapError::UnexpectedEoc.into());
+                            }
+                            let records_avail = &avail[crate::record::CHUNK_HEADER_LEN..];
+                            let body_len = usize::try_from(compressed_size)
+                                .map_or(records_avail.len(), |n| n.min(records_avail.len()));
+                            let chunk_buf = &records_avail[..body_len];
+                            if body_len as u64 == compressed_size && uncompressed_crc != 0 {
+                                let actual = crc32fast::hash(chunk_buf);
+                                if actual != uncompressed_crc {
+                                    self.done = true;
+                                    return Err(BagError::Malformed {
+                                        reason: format!(
+                                            "chunk CRC32 mismatch: expected 0x{:08x}, got \
+                                             0x{:08x}",
+                                            uncompressed_crc, actual
+                                        ),
+                                    });
+                                }
+                            }
+                            self.pos = self.bytes.len();
+                            self.active_chunk = Some(ActiveChunk::Uncompressed {
+                                buf: chunk_buf,
+                                pos: 0,
+                                declared_len: Some(compressed_size),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 self.done = true;
                 return Err(mcap::McapError::UnexpectedEof.into());
             }
@@ -2760,6 +2845,7 @@ impl<'a> BoundedMessageIter<'a> {
                         self.active_chunk = Some(ActiveChunk::Uncompressed {
                             buf: chunk_buf,
                             pos: 0,
+                            declared_len: None,
                         });
                     } else if header.compression == "zstd" {
                         let expected_len =
