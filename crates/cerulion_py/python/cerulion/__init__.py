@@ -71,6 +71,7 @@ if _HAS_NATIVE:
         on_event,
     )
     from cerulion._node import (
+        Accumulated,
         Input,
         NodeContext,
         Output,
@@ -81,6 +82,7 @@ if _HAS_NATIVE:
         param,
     )
     from cerulion._node import _Runtime as _Runtime
+    from cerulion._state import Array, NdArray, State, state
     from cerulion._typed import Layout, Message, SchemaSet
     from cerulion._wire import WireHeader
 
@@ -88,6 +90,8 @@ if _HAS_NATIVE:
         "DEFAULT_MAX_PAYLOAD_LEN",
         "WIRE_HEADER_SIZE",
         "WIRE_HEADER_VERSION",
+        "Accumulated",
+        "Array",
         "BackpressureEvent",
         "Bag",
         "BagError",
@@ -106,6 +110,7 @@ if _HAS_NATIVE:
         "Loan",
         "LogicNodeError",
         "Message",
+        "NdArray",
         "NodeContext",
         "NodeError",
         "Output",
@@ -125,6 +130,7 @@ if _HAS_NATIVE:
         "SchemaMismatch",
         "SchemaSet",
         "Session",
+        "State",
         "Subscriber",
         "TopicInfo",
         "TransportError",
@@ -140,6 +146,7 @@ if _HAS_NATIVE:
         "param",
         "rcp",
         "real_ns",
+        "state",
     ]
 else:
     __all__ = [

@@ -1839,6 +1839,15 @@ fn regenerate_info_block_with_port_schemas(
     json: &str,
     port_schemas: Option<&str>,
 ) -> CliResult<String> {
+    regenerate_info_block_with_host_spec(source, json, port_schemas, None)
+}
+
+fn regenerate_info_block_with_host_spec(
+    source: &str,
+    json: &str,
+    port_schemas: Option<&str>,
+    host_spec: Option<&str>,
+) -> CliResult<String> {
     let start_marker = "// CERULION:INFO_START";
     let end_marker = "// CERULION:INFO_END";
     let start = source
@@ -1849,16 +1858,38 @@ fn regenerate_info_block_with_port_schemas(
         .ok_or_else(|| CliError::Validation("missing CERULION:INFO_END marker".to_string()))?;
     let end = start + end_rel + end_marker.len();
     let escaped = json.replace('\\', "\\\\").replace('"', "\\\"");
+    let has_host_spec_arg = source.contains("host_spec: HOST_SPEC");
+    let emit_host_spec = host_spec.is_some() || has_host_spec_arg;
+    let host_spec_line = if emit_host_spec {
+        let spec_escaped = host_spec
+            .unwrap_or("")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        format!("static HOST_SPEC: &[u8] = b\"{spec_escaped}\\0\";\n")
+    } else {
+        String::new()
+    };
     let schemas_line = port_schemas
         .map(|schemas| format!("{PORT_SCHEMAS_MARKER}{schemas}\n"))
         .unwrap_or_default();
     let block = format!(
-        "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{escaped}\\0\";\n{schemas_line}// CERULION:INFO_END"
+        "// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{escaped}\\0\";\n{host_spec_line}{schemas_line}// CERULION:INFO_END"
     );
-    let mut result = String::with_capacity(source.len() + block.len());
+    let mut result = String::with_capacity(source.len() + block.len() + 32);
     result.push_str(&source[..start]);
     result.push_str(&block);
-    result.push_str(&source[end..]);
+    let tail = &source[end..];
+    if emit_host_spec && !has_host_spec_arg {
+        if let Some(pos) = tail.find("    info: INFO_BYTES\n}") {
+            result.push_str(&tail[..pos]);
+            result.push_str("    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}");
+            result.push_str(&tail[pos + "    info: INFO_BYTES\n}".len()..]);
+        } else {
+            result.push_str(tail);
+        }
+    } else {
+        result.push_str(tail);
+    }
     Ok(result)
 }
 
@@ -2017,20 +2048,28 @@ fn python_paths_for_new_node(
 
 fn regenerate_python_info_with(node_dir: &Path, node_type: &str, python: &Path) -> CliResult<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let info_path = node_dir.join(format!(
         ".cerulion_info.{}.{}.json",
         std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
+        seq
     ));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&info_path)
-        .map_err(|error| CliError::BuildFailed {
-            target: node_type.to_string(),
-            reason: format!("python metadata temp file {}: {error}", info_path.display()),
-        })?;
-    drop(file);
+    let host_spec_path = node_dir.join(format!(
+        ".cerulion_host_spec.{}.{}.json",
+        std::process::id(),
+        seq
+    ));
+    for path in [&info_path, &host_spec_path] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| CliError::BuildFailed {
+                target: node_type.to_string(),
+                reason: format!("python metadata temp file {}: {error}", path.display()),
+            })?;
+        drop(file);
+    }
     // The import path the embedded host resolves at run time, so the build
     // imports `node.py` against the same modules the node will: a file beside
     // `node.py` first (the host's node-directory finder outranks every path
@@ -2059,6 +2098,11 @@ classes = [value for value in vars(module).values()
 if len(classes) != 1:
     raise RuntimeError("expected exactly one decorated node class")
 pathlib.Path(sys.argv[1]).write_text(classes[0].__cerulion_info__(), encoding="utf-8")
+host_spec = getattr(classes[0], "__cerulion_host_spec__", None)
+pathlib.Path(sys.argv[2]).write_text(
+    host_spec() if callable(host_spec) else "",
+    encoding="utf-8",
+)
 try:
     from cerulion.msgs._stubs import write_workspace_stubs
 except ImportError:
@@ -2070,10 +2114,12 @@ if write_workspace_stubs is not None:
         print(f"warning: the workspace type stubs were not written: {error}", file=sys.stderr)
 "#;
     let _remove_info = RemoveOnDrop(info_path.clone());
+    let _remove_host_spec = RemoveOnDrop(host_spec_path.clone());
     let output = std::process::Command::new(python)
         .arg("-c")
         .arg(script)
         .arg(&info_path)
+        .arg(&host_spec_path)
         .current_dir(node_dir)
         .env(
             "CERULION_WORKSPACE",
@@ -2147,10 +2193,48 @@ if write_workspace_stubs is not None:
             target: node_type.to_string(),
             reason: format!("python metadata generation produced invalid JSON: {reason}"),
         })?;
+    let host_spec_raw =
+        std::fs::read_to_string(&host_spec_path).map_err(|error| CliError::BuildFailed {
+            target: node_type.to_string(),
+            reason: format!("python host spec generation failed: {error}"),
+        })?;
+    let host_spec_json = if host_spec_raw.trim().is_empty() {
+        None
+    } else {
+        let mut docs =
+            serde_json::Deserializer::from_str(&host_spec_raw).into_iter::<serde_json::Value>();
+        let doc = docs
+            .next()
+            .transpose()
+            .map_err(|error| CliError::BuildFailed {
+                target: node_type.to_string(),
+                reason: format!("python host spec generation produced invalid JSON: {error}"),
+            })?;
+        match (doc, docs.next()) {
+            (Some(val), None) if val.is_object() => Some(serde_json::to_string(&val).map_err(
+                |error| CliError::BuildFailed {
+                    target: node_type.to_string(),
+                    reason: format!("python host spec serialization failed: {error}"),
+                },
+            )?),
+            _ => {
+                return Err(CliError::BuildFailed {
+                    target: node_type.to_string(),
+                    reason:
+                        "python host spec generation produced invalid JSON: expected one object"
+                            .to_string(),
+                });
+            }
+        }
+    };
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
-    let updated =
-        regenerate_info_block_with_port_schemas(&source, &info_json, port_schemas.as_deref())?;
+    let updated = regenerate_info_block_with_host_spec(
+        &source,
+        &info_json,
+        port_schemas.as_deref(),
+        host_spec_json.as_deref(),
+    )?;
     std::fs::write(lib_path, updated)?;
     Ok(())
 }
@@ -2583,6 +2667,29 @@ mod tests {
         let nodes_dir = ws.nodes_dir.clone();
         let cargo_toml = ws.root.join("Cargo.toml");
         (tmp, nodes_dir, cargo_toml)
+    }
+
+    #[test]
+    fn test_regenerate_info_block_bakes_host_spec_and_upgrades_three_arg_export() {
+        let legacy = "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{}\\0\";\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [],\n    info: INFO_BYTES\n}\n";
+        let spec = r#"{"class_name":"S","state_fields":[],"custom_state":false,"accumulate_caps":[],"external":false}"#;
+        let updated = regenerate_info_block_with_host_spec(
+            legacy,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert!(updated.contains("static HOST_SPEC: &[u8] = b\"{\\\"class_name\\\":\\\"S\\\""));
+        assert!(updated.contains("    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}"));
+        let second = regenerate_info_block_with_host_spec(
+            &updated,
+            r#"{"inputs":[],"outputs":[]}"#,
+            None,
+            Some(spec),
+        )
+        .unwrap();
+        assert_eq!(second, updated);
     }
 
     #[test]
@@ -3286,7 +3393,7 @@ mod tests {
                 &[],
             )
             .unwrap(),
-            "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{\\\"inputs\\\":[{\\\"name\\\":\\\"inp\\\",\\\"schema_hash\\\":0}],\\\"outputs\\\":[{\\\"max_slice_len_default\\\":null,\\\"name\\\":\\\"out\\\",\\\"promise_within_ms\\\":null,\\\"schema_hash\\\":0,\\\"wire_fixed_size\\\":null}],\\\"policy\\\":{\\\"period_ms\\\":100}}\\0\";\n// CERULION:PORT_SCHEMAS {\"inputs\":{\"inp\":\"geometry_msgs/Vector3\"},\"outputs\":{\"out\":\"geometry_msgs/Vector3\"}}\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [\n// CERULION:SYSPATH_START\n    \"/workspace/nodes/echo\",\n// CERULION:SYSPATH_END\n    ],\n    info: INFO_BYTES\n}\n"
+            "// SPDX-License-Identifier: AGPL-3.0-only\n// CERULION:INFO_START\nstatic INFO_BYTES: &[u8] = b\"{\\\"inputs\\\":[{\\\"name\\\":\\\"inp\\\",\\\"schema_hash\\\":0}],\\\"outputs\\\":[{\\\"max_slice_len_default\\\":null,\\\"name\\\":\\\"out\\\",\\\"promise_within_ms\\\":null,\\\"schema_hash\\\":0,\\\"wire_fixed_size\\\":null}],\\\"policy\\\":{\\\"period_ms\\\":100}}\\0\";\nstatic HOST_SPEC: &[u8] = b\"\\0\";\n// CERULION:PORT_SCHEMAS {\"inputs\":{\"inp\":\"geometry_msgs/Vector3\"},\"outputs\":{\"out\":\"geometry_msgs/Vector3\"}}\n// CERULION:INFO_END\n\ncerulion_pynode::export_node! {\n    module: \"node\",\n    sys_path: [\n// CERULION:SYSPATH_START\n    \"/workspace/nodes/echo\",\n// CERULION:SYSPATH_END\n    ],\n    info: INFO_BYTES,\n    host_spec: HOST_SPEC\n}\n"
         );
         // A node with no ports carries no schema line, so the block stays the
         // shape `regenerate_info_block` writes for it.

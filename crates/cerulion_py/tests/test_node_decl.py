@@ -531,7 +531,10 @@ def test_fixture_info_bytes_match_python_declarations(monkeypatch):
     fixtures.extend(
         (f"parity_{name}", root / "parity", root / "parity" / "nodes" / name,
          root / "parity" / "nodes" / name)
-        for name in ("core", "events", "fast", "fifo", "latest", "slow", "unbounded")
+        for name in (
+            "core", "events", "fast", "fifo", "latest", "slow", "unbounded",
+            "stateful", "custom", "accumulate",
+        )
     )
     for name, workspace, crate_dir, node_dir in fixtures:
         monkeypatch.setenv("CERULION_WORKSPACE", str(workspace))
@@ -573,6 +576,14 @@ def test_fixture_info_bytes_match_python_declarations(monkeypatch):
         ]
         assert len(classes) == 1
         declared = json.loads(classes[0].__cerulion_info__())
+        # The baked host spec is the declaration's, byte for byte; a library
+        # built without one declares no state and no accumulate input.
+        host_spec = re.search(r'static HOST_SPEC: &\[u8\] = b"((?:\\.|[^"])*)\\0";', source)
+        if host_spec:
+            baked = host_spec.group(1).replace(r"\"", '"').replace(r"\\", "\\")
+            assert baked == classes[0].__cerulion_host_spec__(), name
+        else:
+            assert json.loads(classes[0].__cerulion_host_spec__())["state_fields"] == [], name
         if name == "wrongmeta":
             stale_hash = info["outputs"][0]["schema_hash"]
             info["outputs"][0]["schema_hash"] = declared["outputs"][0]["schema_hash"]

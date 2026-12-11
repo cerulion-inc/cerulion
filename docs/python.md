@@ -65,8 +65,11 @@ declarations resolve against the same workspace used by the graph runtime.
 At run time a Python node resolves schemas against `CERULION_WORKSPACE` when it
 is set, otherwise against the workspace that contains its `nodes/<type>/`
 directory, so `cerulion graph run` works from any subdirectory.
-A Python node exports no state capture or restore: it behaves like a Rust node
-that declares no state, so it starts from `init` on every run.
+A Python node exports the same state boundary as a Rust node. Its
+`cerulion.state(...)` fields, or its `capture_state()` and `restore_state()`
+hooks, are what a Flashback anchor captures and restores; a node that declares
+neither holds no state, like a Rust node that declares none, and starts from
+`init` on every run.
 Its inputs follow the same discipline as a Rust node's: a periodic node reads
 the latest frame of each input on every tick, and a tick with no new frame
 re-reads the last one; a `trigger=True` input is served one frame per fire; a
