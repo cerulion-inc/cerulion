@@ -1408,16 +1408,19 @@ pub unsafe extern "C" fn rmw_destroy_publisher(
 /// One thread-local flag read when no recorded or replayed output is in
 /// flight.
 #[inline]
-fn capture_frame_output(frame: &[u8]) {
+fn capture_frame_output(frame: &[u8], writer: &[u8; 16]) {
     if !crate::replay::output_capture_armed() {
         return;
     }
-    let end = WireHeader::read_from_buf(frame)
+    let header = WireHeader::read_from_buf(frame);
+    let end = header
         .map(|h| h.total_size as usize)
         .filter(|&n| (WireHeader::SIZE..=frame.len()).contains(&n))
         .unwrap_or(frame.len());
     crate::replay::capture_output_body(frame.get(WireHeader::SIZE..end).unwrap_or(&[]));
-    crate::replay::capture_output_frame(&frame[..end]);
+    if let Some(header) = header {
+        crate::replay::capture_output_frame(&frame[..end], writer, header.sequence);
+    }
 }
 
 /// Delivery log / replay: hash the packed encoding of the message struct
@@ -1431,8 +1434,10 @@ unsafe fn capture_struct_output(data: &PublisherData, msg: *const c_void) {
     if !crate::replay::output_capture_armed() {
         return;
     }
-    match data.bridge.flatten(msg, 0, 0) {
-        Ok(frame) => capture_frame_output(&frame),
+    // The publisher lock spans this snapshot and the send that mints the sequence.
+    let sequence = data.sequence.load(Ordering::Relaxed) as u32;
+    match data.bridge.flatten(msg, sequence, 0) {
+        Ok(frame) => capture_frame_output(&frame, &data.gid),
         Err(e) => {
             tracing::warn!(
                 topic = %data.topic,
@@ -1528,7 +1533,7 @@ unsafe fn publish_impl(
                     return RMW_RET_ERROR;
                 }
             }
-            capture_frame_output(&frame);
+            capture_frame_output(&frame, &data.gid);
             match inner.publisher.publish_raw(&frame) {
                 Ok(_recipients) => {
                     // Native history: TRANSIENT_LOCAL
@@ -1640,7 +1645,7 @@ unsafe fn publish_impl(
                     return RMW_RET_ERROR;
                 }
             }
-            capture_frame_output(loan.bytes_mut());
+            capture_frame_output(loan.bytes_mut(), &data.gid);
             match inner.publisher.send_raw_loan(loan) {
                 Ok(_recipients) => {
                     wake_after_send(&mut inner.publisher, &data.topic);
@@ -2237,7 +2242,7 @@ unsafe fn publish_copy_of_slot_struct(
             return RMW_RET_ERROR;
         }
     }
-    capture_frame_output(copy_loan.bytes_mut());
+    capture_frame_output(copy_loan.bytes_mut(), &data.gid);
     match inner.publisher.send_raw_loan(copy_loan) {
         Ok(_recipients) => {
             wake_after_send(&mut inner.publisher, &data.topic);
@@ -2353,7 +2358,7 @@ unsafe fn publish_loaned_impl(
             step_tag: cerulion_core::wire::StepTag::UNTAGGED,
         };
         header.write_to_buf(&mut loan.bytes_mut()[..WireHeader::SIZE]);
-        capture_frame_output(loan.bytes_mut());
+        capture_frame_output(loan.bytes_mut(), &data.gid);
 
         // Native history: no Cerulion-side ring push.
         // `send_raw_loan` retains the frame natively in the iceoryx2
@@ -3209,14 +3214,11 @@ unsafe fn serve_recorded_message(
         }
         *taken = true;
         if !message_info.is_null() {
-            // The live take's fill, from the recorded values, except the
-            // publisher gid: the log does not record it, so its 16 bytes
-            // stay zero.
             let mut info: ffi::rmw_message_info_t = std::mem::zeroed();
             info.source_timestamp = rec.source_ts;
             info.received_timestamp = rec.received_ts;
             super::stamp_sequence_numbers(&mut info, rec.seq as u64);
-            info.publisher_gid.implementation_identifier = ffi::implementation_identifier_ptr();
+            super::stamp_publisher_gid(&mut info, Some(u128::from_le_bytes(rec.guid)));
             info.from_intra_process = false;
             *message_info = info;
         }
@@ -3371,6 +3373,7 @@ unsafe fn take_impl_live(
                 msg.payload(),
                 header.sequence as i64,
                 header.timestamp_ns as i64,
+                origin,
             );
             crate::decode_failure_latch::report_decode_success(
                 &data.decode_failures,
@@ -3764,7 +3767,12 @@ unsafe fn take_adopted(
     let ts = header.timestamp_ns;
     let seq = header.sequence as u64;
     // Delivery log: the body this take decodes (kept only if it is taken).
-    crate::replay::capture_take_body(&owned.payload()[WireHeader::SIZE..], seq as i64, ts as i64);
+    crate::replay::capture_take_body(
+        &owned.payload()[WireHeader::SIZE..],
+        seq as i64,
+        ts as i64,
+        origin,
+    );
 
     // The PRE-WRITE frame gate. Both decodes below walk
     // the type's members writing as they go and bail at the first entry they
@@ -4755,7 +4763,12 @@ unsafe fn take_loaned_impl(
     let ts = header.timestamp_ns;
     let seq = header.sequence as u64;
     // Delivery log: the body this take hands out (kept only if it is taken).
-    crate::replay::capture_take_body(&owned.payload()[WireHeader::SIZE..], seq as i64, ts as i64);
+    crate::replay::capture_take_body(
+        &owned.payload()[WireHeader::SIZE..],
+        seq as i64,
+        ts as i64,
+        origin,
+    );
     let loaned_ptr: *mut c_void = if let Some(copy_shadow) = copy_shadow {
         match serve_forged_copy(data, &mut inner, owned, copy_shadow) {
             Some(ptr) => ptr,

@@ -686,6 +686,7 @@ mod tests {
     }
     fn out(k: u64, entity: EntityId, hash: u64) -> Record {
         Record::Output(OutputRec {
+            origin: None,
             k,
             thread: 0,
             entity,

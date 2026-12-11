@@ -268,10 +268,11 @@ thread_local! {
     static WAITED: Cell<bool> = const { Cell::new(false) };
     static TAKE_ARMED: Cell<bool> = const { Cell::new(false) };
     static TAKE_CAPTURE: RefCell<TakeCapture> = const {
-        RefCell::new(TakeCapture { have: false, seq: 0, source_ts: 0, body: Vec::new() })
+        RefCell::new(TakeCapture { have: false, seq: 0, source_ts: 0, origin: 0, body: Vec::new() })
     };
     static OUTPUT_ARMED: Cell<bool> = const { Cell::new(false) };
     static OUTPUT_CAPTURE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
+    static PUBLISH_ORIGIN: Cell<Option<([u8; 16], u32)>> = const { Cell::new(None) };
     static FRAME_ARMED: Cell<bool> = const { Cell::new(false) };
     static FRAME_CAPTURE: RefCell<Option<StagedFrame>> = const { RefCell::new(None) };
     /// Recording: this thread took `/clock` and has not re-entered `rmw_wait`.
@@ -336,6 +337,7 @@ impl Drop for Armed {
 
 struct TakeCapture {
     have: bool,
+    origin: u128,
     seq: i64,
     source_ts: i64,
     body: Vec<u8>,
@@ -345,13 +347,14 @@ struct TakeCapture {
 /// copies the body for the delivery log while a recorded take is in flight on
 /// this thread. One thread-local flag read otherwise.
 #[inline]
-pub(crate) fn capture_take_body(body: &[u8], seq: i64, source_ts: i64) {
+pub(crate) fn capture_take_body(body: &[u8], seq: i64, source_ts: i64, origin: u128) {
     if !HOOKS_ON.load(Ordering::Relaxed) || !TAKE_ARMED.with(Cell::get) {
         return;
     }
     TAKE_CAPTURE.with(|c| {
         let mut c = c.borrow_mut();
         c.have = true;
+        c.origin = origin;
         c.seq = seq;
         c.source_ts = source_ts;
         c.body.clear();
@@ -378,7 +381,8 @@ pub(crate) fn capture_output_body(body: &[u8]) {
 }
 
 #[inline]
-pub(crate) fn capture_output_frame(frame: &[u8]) {
+pub(crate) fn capture_output_frame(frame: &[u8], writer: &[u8; 16], sequence: u32) {
+    PUBLISH_ORIGIN.with(|slot| slot.set(Some((*writer, sequence))));
     if FRAME_ARMED.with(Cell::get) {
         FRAME_CAPTURE.with(|slot| {
             slot.replace(Some(StagedFrame::Publish(frame.to_vec())));
@@ -992,11 +996,17 @@ fn edit_session() -> Option<&'static EditSession> {
     }
 }
 
+pub(crate) fn retired_wait_set(owner: &AtomicU32) {
+    if let Some(edit) = edit_session() {
+        edit.retired_wait_set(owner);
+    }
+}
+
 #[inline]
-pub(crate) fn on_guard_trigger() {
+pub(crate) fn on_guard_trigger(key: usize) {
     if HOOKS_ON.load(Ordering::Relaxed) {
         if let Some(edit) = edit_session() {
-            edit.wake();
+            edit.guard_woke(key);
         }
     }
 }
@@ -1132,17 +1142,17 @@ impl Recorder {
             self.mark_not_replayable(NotReplayable::MultiThreaded, &d);
         }
         let entity = self.entity_id(key);
-        let (seq, source_ts, body) = TAKE_CAPTURE.with(|c| {
+        let (seq, source_ts, body, origin) = TAKE_CAPTURE.with(|c| {
             let mut c = c.borrow_mut();
             if m.taken && c.have {
-                (c.seq, c.source_ts, std::mem::take(&mut c.body))
+                (c.seq, c.source_ts, std::mem::take(&mut c.body), c.origin)
             } else {
-                (0, 0, Vec::new())
+                (0, 0, Vec::new(), 0)
             }
         });
         let (seq, guid, source_ts) = match m.request {
             Some((s, g, ts)) => (s, g, ts),
-            None => (seq, [0u8; 16], source_ts),
+            None => (seq, crate::gid::publisher_gid(origin), source_ts),
         };
         let rec = TakeRec {
             k: 0,
@@ -1205,6 +1215,7 @@ fn output_impl(
     }
     OUTPUT_CAPTURE.with(|c| c.set(None));
     if let Mode::Record(r) = m {
+        PUBLISH_ORIGIN.with(|slot| slot.set(None));
         r.clock_leave(false);
     }
     let ret = {
@@ -1220,6 +1231,9 @@ fn output_impl(
     match m {
         Mode::Record(r) => {
             let rec = OutputRec {
+                origin: PUBLISH_ORIGIN
+                    .with(Cell::take)
+                    .filter(|_| ret == ffi::RMW_RET_OK),
                 k: 0,
                 thread: thread_ix(),
                 entity: r.entity_id(key),
@@ -3381,7 +3395,7 @@ mod tests {
 
     #[test]
     fn captures_are_inert_unless_armed() {
-        capture_take_body(b"abc", 1, 2);
+        capture_take_body(b"abc", 1, 2, 0);
         TAKE_CAPTURE.with(|c| assert!(!c.borrow().have));
         capture_output_body(b"abc");
         OUTPUT_CAPTURE.with(|c| assert!(c.get().is_none()));

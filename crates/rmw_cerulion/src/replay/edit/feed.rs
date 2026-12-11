@@ -89,6 +89,58 @@ fn frame_parts(frame: &[u8]) -> Option<(WireHeader, &[u8])> {
     ))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FrameLayout {
+    schema_hash: u64,
+    fixed: usize,
+    variable: usize,
+    writable: bool,
+}
+
+impl FrameLayout {
+    pub(super) fn of(bridge: &AnyBridge) -> Self {
+        Self {
+            schema_hash: bridge.schema_hash(),
+            fixed: bridge.layout().fixed_size,
+            variable: bridge.layout().variable_fields.len(),
+            writable: bridge.unwritable_bool_seq().is_none(),
+        }
+    }
+
+    pub(super) fn body(self, frame: &[u8]) -> Result<&[u8], FeedRefusal> {
+        let (header, body) = frame_parts(frame).ok_or(FeedRefusal::Layout)?;
+        if header.schema_hash != self.schema_hash {
+            return Err(FeedRefusal::SchemaMismatch);
+        }
+        let floor = self
+            .variable
+            .checked_mul(OffsetEntry::SIZE)
+            .and_then(|table| self.fixed.checked_add(table))
+            .ok_or(FeedRefusal::Layout)?;
+        if !self.writable
+            || header.offset_table_count as usize != self.variable
+            || (self.variable != 0 && header.offset_table_offset as usize != self.fixed)
+            || body.len() < floor
+            || (self.variable == 0 && body.len() != floor)
+        {
+            return Err(FeedRefusal::Layout);
+        }
+        for raw in body[self.fixed..floor]
+            .as_chunks::<{ OffsetEntry::SIZE }>()
+            .0
+        {
+            let offset = u32::from_le_bytes(raw[..4].try_into().expect("offset")) as usize;
+            let size = u32::from_le_bytes(raw[4..].try_into().expect("size")) as usize;
+            if (size != 0 || offset != 0)
+                && (offset < floor || offset.checked_add(size).is_none_or(|end| end > body.len()))
+            {
+                return Err(FeedRefusal::Layout);
+            }
+        }
+        Ok(body)
+    }
+}
+
 fn source_anchors(timeline: &Timeline) -> Result<Anchors, FeedRefusal> {
     let source: Vec<_> = timeline
         .events
@@ -282,7 +334,7 @@ impl BagFeed {
         if channels.next().is_some() {
             return Err(FeedRefusal::SchemaMismatch);
         }
-        let layout = bridge.layout();
+        let layout = FrameLayout::of(bridge);
         let descriptor = channel
             .descriptor
             .as_ref()
@@ -308,36 +360,10 @@ impl BagFeed {
             return Err(FeedRefusal::NoOverlap);
         }
         for frame in &frames {
-            let Some((header, body)) = frame_parts(self.reader.frame(&frame.span)) else {
-                return Err(FeedRefusal::Layout);
-            };
-            let table_bytes = layout.offset_table_bytes();
-            let floor = layout
-                .fixed_size
-                .checked_add(table_bytes)
-                .ok_or(FeedRefusal::Layout)?;
-            let variable = layout.variable_fields.len();
-            if header.offset_table_count as usize != variable
-                || (variable != 0 && header.offset_table_offset as usize != layout.fixed_size)
-                || body.len() < floor
-                || (variable == 0 && body.len() != floor)
-                || frame.stamp > i64::MAX as u64
-            {
+            if frame.stamp > i64::MAX as u64 {
                 return Err(FeedRefusal::Layout);
             }
-            for raw in body[layout.fixed_size..floor]
-                .as_chunks::<{ OffsetEntry::SIZE }>()
-                .0
-            {
-                let offset = u32::from_le_bytes(raw[..4].try_into().expect("offset")) as usize;
-                let size = u32::from_le_bytes(raw[4..].try_into().expect("size")) as usize;
-                if (size != 0 || offset != 0)
-                    && (offset < floor
-                        || offset.checked_add(size).is_none_or(|end| end > body.len()))
-                {
-                    return Err(FeedRefusal::Layout);
-                }
-            }
+            layout.body(self.reader.frame(&frame.span))?;
         }
         Ok(Some(Selection { frames, latched }))
     }

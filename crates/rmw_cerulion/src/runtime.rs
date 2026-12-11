@@ -632,7 +632,7 @@ impl GuardConditionState {
         if let Some(d) = &self.doorbell {
             d.ring();
         }
-        crate::replay::on_guard_trigger();
+        crate::replay::on_guard_trigger(std::ptr::from_ref(self) as usize);
     }
 }
 
