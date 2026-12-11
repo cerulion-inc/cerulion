@@ -17,14 +17,16 @@
   <a href="https://discord.gg/dqKFecngPy"><img src="https://img.shields.io/badge/chat-Discord-5865F2.svg" alt="Discord"></a>
 </p>
 
-**Cerulion (YC S24) is the harness for physical AI: the tools and the facts about a robot's body that an AI model needs to control it, on an open-source robot runtime.**
+**Cerulion Runtime is an open-source Rust edge runtime for robot workflows.** [Install the runtime](#install) or [try ROS 2 Jazzy on Linux with `rmw_cerulion`](#try-it-with-ros-2).
 
-The harness (experimental) gives your model MCP tools to see and move a simulated arm, plus the arm's calibration record. The runtime gives native nodes zero-copy shared memory, runs stock ROS 2 nodes unchanged (they copy unless they loan messages), records runs, replays native nodes against new code and reaches your robots from another network.
+Native nodes pass messages through zero-copy shared memory. The runtime can run stock ROS 2 nodes unchanged on Linux (they copy unless they loan messages), record runs, replay supported native recordings against new code, and reach robots on another network. The experimental harness gives models MCP tools to see and move a simulated arm and a record of the arm's calibration.
 
-- **Agent builders:** [try the harness](#try-the-harness). Free account, about 4 GB install.
 - **Robot developers:** [record a run, change one constant, replay it](#try-the-runtime). Free account, no robot.
 - **ROS 2 teams:** [run stock nodes on `rmw_cerulion`](#try-it-with-ros-2). Jazzy on Linux, no account.
+- **Agent builders:** [try the harness](#try-the-harness). Free account, about 4 GB install.
 - **Evaluators:** [read the evidence and its limits](#evidence). Nothing to install.
+
+Read the [commercial license options](docs/legal/COMMERCIAL.md) or visit [Cerulion's website](https://cerulion.com).
 
 <p align="center">
   <img src="docs/media/harness-episode.gif" alt="Claude Opus 5.5 moves the simulated arm through the Cerulion harness and sets the bowl on the plate, and the last frame reads Benchmark verdict: solved." width="560">
