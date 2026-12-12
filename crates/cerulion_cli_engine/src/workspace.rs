@@ -235,6 +235,57 @@ pub(crate) fn find_cerulion_root() -> Option<PathBuf> {
     None
 }
 
+const PYNODE_CRATE: &str = "crates/cerulion_py/crates/cerulion_pynode";
+
+pub(crate) fn find_pynode_crate() -> CliResult<PathBuf> {
+    if let Some(value) = std::env::var_os("CERULION_SOURCE_ROOT") {
+        return pynode_crate_override(&value, &std::env::current_dir()?);
+    }
+    let path = find_cerulion_root()
+        .map(|root| root.join(PYNODE_CRATE))
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| {
+            CliError::Validation(
+                "Python nodes need a Cerulion checkout containing cerulion_pynode. Set CERULION_SOURCE_ROOT to the checkout root."
+                    .to_string(),
+            )
+        })?;
+    Ok(path)
+}
+
+fn pynode_crate_override(value: &std::ffi::OsStr, cwd: &Path) -> CliResult<PathBuf> {
+    if value.is_empty() {
+        return Err(CliError::Validation(
+            "CERULION_SOURCE_ROOT is empty; set it to a Cerulion checkout root or unset it"
+                .to_string(),
+        ));
+    }
+    let root = cwd.join(value);
+    for (dir, expected) in [
+        ("crates/cerulion_core", "cerulion_core"),
+        (PYNODE_CRATE, "cerulion_pynode"),
+    ] {
+        let manifest = root.join(dir).join("Cargo.toml");
+        let valid = std::fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|source| source.parse::<toml::Table>().ok())
+            .is_some_and(|table| {
+                table
+                    .get("package")
+                    .and_then(|package| package.get("name"))
+                    .and_then(toml::Value::as_str)
+                    == Some(expected)
+            });
+        if !valid {
+            return Err(CliError::Validation(format!(
+                "invalid CERULION_SOURCE_ROOT: {} must be the {expected} Cargo manifest",
+                manifest.display()
+            )));
+        }
+    }
+    Ok(root.join(PYNODE_CRATE))
+}
+
 /// Tier 1: walk up from the CLI binary's location (see [`find_cerulion_root`]).
 fn exe_walk_up_candidate() -> Option<PathBuf> {
     let exe = match std::env::current_exe() {
@@ -673,6 +724,41 @@ mod tests {
 
         let found = CerulionWorkspace::discover(&sub).unwrap();
         assert_eq!(found.root, ws.root);
+    }
+
+    #[test]
+    fn pynode_source_override_requires_both_named_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("checkout");
+        let pynode = root.join(PYNODE_CRATE);
+        for (dir, name) in [
+            (root.join("crates/cerulion_core"), "cerulion_core"),
+            (pynode.clone(), "cerulion_pynode"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = {name:?}\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            pynode_crate_override(std::ffi::OsStr::new("checkout"), tmp.path()).unwrap(),
+            pynode
+        );
+        assert_eq!(
+            pynode_crate_override(root.as_os_str(), Path::new("/unused")).unwrap(),
+            pynode
+        );
+        for (value, expected) in [("", "empty"), ("missing", "cerulion_core")] {
+            let err = pynode_crate_override(std::ffi::OsStr::new(value), tmp.path()).unwrap_err();
+            assert!(matches!(err, CliError::Validation(ref msg)
+                if msg.contains("CERULION_SOURCE_ROOT") && msg.contains(expected)));
+        }
+        std::fs::write(pynode.join("Cargo.toml"), "[package]\nname = 'wrong'").unwrap();
+        let err = pynode_crate_override(root.as_os_str(), tmp.path()).unwrap_err();
+        assert!(matches!(err, CliError::Validation(ref msg)
+            if msg.contains("CERULION_SOURCE_ROOT") && msg.contains("cerulion_pynode")));
     }
 
     #[test]

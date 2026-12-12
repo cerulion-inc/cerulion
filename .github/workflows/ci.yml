@@ -5696,6 +5696,9 @@ jobs:
       - name: Fixture unit tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo test --timings --locked -p cerulion_py_fixtures
+      - name: PyNode host unit tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
+        run: cargo test --timings --locked -p cerulion_pynode
       - name: Build the interop fixture
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo build --timings --release --locked -p cerulion_py_fixtures

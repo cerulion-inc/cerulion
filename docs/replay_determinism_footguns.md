@@ -494,8 +494,8 @@ only a `--verify` run writes. For a resumed stopped per-set `Sync` node with
 zero reads in the slice, a `--verify` replay on a bag from trace format 8
 refuses before its first step (`read_log_no_coverage`, exit 2), so on such a
 bag a neutral `--resim all` (or `--verify` on a bag below trace format 8) is
-the replay that reaches this rule. A node that
-exports no state shape, such as a Python node, has no checkpoint part on any
+the replay that reaches this rule. A node that exports no state shape (for
+example, a `--raw-ffi` node without `StateApiV1`) has no checkpoint part on any
 trace format, so the recording never states its stop: on a resumed pass where
 it neither fires nor reads in its body, these rules stand it down by name from
 trace format 10 too.

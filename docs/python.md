@@ -57,23 +57,60 @@ cerulion node build counter
 ```
 
 `node build` resolves the interpreter in this order: `$CERULION_PYTHON`,
-`<workspace>/.venv/bin/python`, then `python3` on `PATH`. It imports
-`nodes/counter/node.py`, regenerates the baked metadata block in `src/lib.rs`,
-writes the workspace's message stubs (see [Message classes](#message-classes-cerulionmsgs)),
-and invokes Cargo. The Python process receives `CERULION_WORKSPACE` so schema
-declarations resolve against the same workspace used by the graph runtime.
-At run time a Python node resolves schemas against `CERULION_WORKSPACE` when it
-is set, otherwise against the workspace that contains its `nodes/<type>/`
-directory, so `cerulion graph run` works from any subdirectory.
+`<workspace>/.venv/bin/python`, then `python3` on `PATH`. It first runs a
+best-effort static AST determinism check on `node.py` and local sibling modules
+before importing user code, refusing (`DENY`) known wall-clock calls (such as
+`time.time`, `time.time_ns`, `time.monotonic`, `time.perf_counter`,
+`datetime.now`, `datetime.utcnow`, `date.today`), unseeded RNG calls (such as
+`random.random`, `random.randint`, `secrets.*` except `secrets.compare_digest`, `uuid.uuid1`, `uuid.uuid4`,
+`os.urandom`, `numpy.random.rand`), and thread/process spawning (`threading`,
+`multiprocessing`, `concurrent.futures`, `os.fork`) unless the node opts in
+with `allow_non_deterministic=True`, and warning (`WARN`) on known live I/O
+calls (such as `socket.socket`, `subprocess.run`, `subprocess.Popen`, `open`,
+`os.listdir`, `pathlib.Path.open`, `urllib.request.urlopen`,
+`http.client.HTTPConnection`) unless `uses_live_io=True` or
+`allow_non_deterministic=True` is set. Because the lint is a static AST scan,
+it does not catch star-imports or dynamic indirection such as `getattr`,
+`__import__`, or `importlib.import_module`. It then imports
+`nodes/counter/node.py`, regenerates the baked `INFO_BYTES` and `HOST_SPEC`
+metadata block in `src/lib.rs`, writes the workspace's message stubs (see
+[Message classes](#message-classes-cerulionmsgs)), and invokes Cargo. Set
+`CERULION_SOURCE_ROOT` when running `cerulion node create --lang python` from
+a checkout outside the CLI binary's parent tree. The Python process receives
+`CERULION_WORKSPACE` so schema declarations resolve against the same workspace
+used by the graph runtime. At run time a Python node resolves schemas against
+`CERULION_WORKSPACE` when it is set, otherwise against the workspace that
+contains its `nodes/<type>/` directory, so `cerulion graph run` works from any
+subdirectory.
+
 A Python node exports the same state boundary as a Rust node. Its
-`cerulion.state(...)` fields, or its `capture_state()` and `restore_state()`
-hooks, are what a Flashback anchor captures and restores; a node that declares
-neither holds no state, like a Rust node that declares none, and starts from
-`init` on every run.
+`cerulion.state(...)` fields (`bool`, sized ints, floats, `str`, `bytes`,
+`list`, `tuple`, `dict`, `set`, `Optional`, `cerulion.Array[T, N]`,
+`cerulion.NdArray[dtype, shape]`, and `reconstruct=True`), or its synchronous
+`capture_state() -> bytes` and `restore_state(bytes)` hooks, are what a
+Flashback anchor captures and restores; a node that declares neither holds no
+state, like a Rust node that declares none, and starts from `init` on every
+run. `dict` and `set` state fields keep canonical sorted iteration order across
+processes regardless of `PYTHONHASHSEED`.
+
 Its inputs follow the same discipline as a Rust node's: a periodic node reads
 the latest frame of each input on every tick, and a tick with no new frame
-re-reads the last one; a `trigger=True` input is served one frame per fire; a
-`sync_window_ms` node reads the aligned set the scheduler chose.
+re-reads the last one; a `trigger=True` input is served one frame per fire
+(optionally with `consume="fifo"` or `consume="latest"`); a `sync_window_ms`
+or `unbounded_sync=True` node reads the aligned set the scheduler chose; an
+`input(..., accumulate=True, cap=N)` reads an `Accumulated` batch of every
+frame received since the last fire. Inside `init(ctx)`, `tick()`, and
+`shutdown()`, nodes can read typed `cerulion.param(...)` fields, call injected
+clocks and host services (`self.now_ns()`, `self.virt_ns()`, `self.ext_ns()`,
+`self.real_ns()`, `self.env(...)`, `self.request_shutdown()`; `virt_ns()` and
+`ext_ns()` return `None` unless that clock source is active), inspect wire
+metadata via `msg.wire_header()` (`WireHeader`), `msg.wire_timestamp_ns()`,
+and `msg.wire_sequence()`, raise typed `cerulion.NodeError` subclasses
+(`FatalNodeError`, `InvalidInputError`, `IoNodeError`, `LogicNodeError`,
+`TransportNodeError`) whose error kind crosses the stable boundary, and receive
+runtime events via `@cerulion.on_event(...)` (`LivelinessEvent`,
+`ExpectWithinEvent`, `PromiseWithinEvent`, `BackpressureEvent`).
+
 ROS 2 built-in messages such as `geometry_msgs/*` and `sensor_msgs/*` resolve
 without a `schemas/` entry. A workspace schema with the same qualified name
 overrides the built-in; the built-in messages that embed the overridden one
@@ -94,27 +131,42 @@ modules; a rebuilt node loads them afresh.
 Python node libraries use the same stable boundary as Rust nodes. Build them with Rust 1.95 or newer; their compiler need not match the CLI. Existing node libraries must be rebuilt once with `cerulion node build <node>`.
 
 A Python node must declare exactly one scheduling policy: `period_ms`, one
-`trigger=True` input, or `sync_window_ms` for multiple trigger inputs. The
-`node create --lang python` command (alias `node new`) therefore requires `-T` or `--policy`.
-A `trigger=True` input is refused under `period_ms`, and under `trigger=` unless it
-names that same input; `trigger` must be `True` or `False`.
-A Python node takes `-i` and `-o` repeatedly; a `sync_window_ms` node needs at
-least two `-i` inputs, and each one joins the aligned set (`node modify` does not
-edit Python nodes; edit `node.py` and run `cerulion node build`).
+`trigger=True` input, `sync_window_ms` or `unbounded_sync=True` for multiple
+trigger inputs, or `external=True` for driver nodes. An `external=True` node
+must define a synchronous `external_source(self) -> cerulion.ExternalSource`
+hook (`ExternalSource.device_fd(...)`, `ExternalSource.doorbell_fd(...)`, or
+`ExternalSource.host_driven()`) and may open dynamic ingress topics through
+`ctx.raw_ingress()` (closed automatically when the node shuts down). The
+`node create --lang python` command (alias `node new`) requires `-T` or
+`--policy`. A `trigger=True` input is refused under `period_ms` or
+`external=True`, and under `trigger=` unless it names that same input;
+`trigger` must be `True` or `False`. A Python node takes `-i` and `-o`
+repeatedly; a `sync_window_ms` or `unbounded_sync` node needs at least two `-i`
+inputs, and each one joins the aligned set. `cerulion node modify` updates
+UTF-8 Python nodes in place (ports, trigger policy, and `--no-trigger`)
+atomically while preserving comments and custom code.
 
-The embedded host supports one interpreter per process and serializes Python
-execution through the GIL. Python-created threads and `fork()` are unsupported.
-The host installs no Python signal handlers and never changes the process's
-SIGINT disposition; graph shutdown stays with the runtime. Build one host
-cdylib per CPython minor.
-This path is intended for control and
-integration nodes, not kHz loops: every tick crosses into the interpreter.
+Inherent runtime boundaries compared to Rust nodes:
+- **Single embedded CPython interpreter and GIL**: the host supports one
+  interpreter per process and serializes Python execution through the GIL.
+  Python-created threads and `fork()` are unsupported. The host installs no
+  Python signal handlers and never changes the process's SIGINT disposition;
+  graph shutdown stays with the runtime. Build one host cdylib per CPython
+  minor. This path is intended for control and integration nodes, not kHz
+  loops, because every tick crosses into the interpreter.
+- **Rust toolchain required for `cerulion_pynode`**: building a Python node
+  `cdylib` invokes Cargo with Rust 1.95 or newer to compile the embedding shim.
+- **Standalone client transport scope**: `cerulion.connect()` uses local-host
+  iceoryx2 shared memory; cross-host Zenoh bridging runs through `cerulion-netd`,
+  QUIC operations leases live in `cerulion_remoted`, and `RcpClient` speaks MCP
+  to `cerulion_rcpd`.
 
 An output is loaned on first touch (`self.out`) and committed at the end of
-the tick. A variable-length output is loaned explicitly with its lengths as
-element counts: `self.loan("out", name=5, samples=3)` reserves five characters
-and three doubles. A node that marks one input `trigger=True` and names no
-other policy is a data-trigger node on that input:
+the tick, or sent directly with `self.publish("out", {...})`. A variable-length
+output is loaned explicitly with its lengths as element counts:
+`self.loan("out", name=5, samples=3)` reserves five characters and three
+doubles. A node that marks one input `trigger=True` and names no other policy
+is a data-trigger node on that input:
 
 ```python
 import cerulion
@@ -133,6 +185,27 @@ print(Relay.__cerulion_policy__)
 
 ```text
 {'data_trigger': {'input_name': 'cmd'}}
+```
+
+```python
+import json
+
+@cerulion.node(period_ms=20)
+class Integrator:
+    gain = cerulion.param("f64", default=1.0)
+    samples = cerulion.input(Int32, accumulate=True, cap=8)
+    total = cerulion.state("i64", default=0)
+
+    def tick(self):
+        for sample in self.samples:
+            self.total += sample.data
+
+spec = json.loads(Integrator.__cerulion_host_spec__())
+print(spec["class_name"], spec["accumulate_caps"], spec["state_fields"][0]["name"])
+```
+
+```text
+Integrator [8] total
 ```
 
 ## Message classes (`cerulion.msgs`)

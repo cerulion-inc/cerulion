@@ -1379,12 +1379,19 @@ fn run(cli: Cli) -> CliResult<()> {
                             _ => None,
                         });
                     // Computed before `resolved_policy` moves into the engine call.
-                    let build_note = node_create_build_note(
-                        &node_type,
-                        resolved_policy.as_ref(),
-                        trigger_name.is_some(),
-                        raw_ffi,
-                    );
+                    // Python nodes always require an explicit policy and all
+                    // sync inputs up front, so they build as written without a
+                    // Rust `#[input(trigger)]` build note.
+                    let build_note = if matches!(lang, NodeLanguage::Python) {
+                        None
+                    } else {
+                        node_create_build_note(
+                            &node_type,
+                            resolved_policy.as_ref(),
+                            trigger_name.is_some(),
+                            raw_ffi,
+                        )
+                    };
                     let options = node_cmd::NodeCreateOptions {
                         outputs,
                         inputs: combined_inputs,
@@ -1419,6 +1426,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     trigger_input,
                     output,
                     policy,
+                    no_trigger,
                 } => {
                     // Same raw-vec length check as Create. With
                     // `num_args = 2` on the args, each valid invocation
@@ -1450,17 +1458,18 @@ fn run(cli: Cli) -> CliResult<()> {
                     // ambiguous/unknown names error with the node
                     // source untouched. The engine re-resolves as the
                     // enforcement backstop (idempotent, free).
+                    let python = ws.nodes_dir.join(&node_type).join("node.py").is_file();
                     let regular_inputs: Vec<(String, String)> = if input.is_empty() {
                         vec![]
                     } else {
                         let (schema, name) = parse_port_args(&input);
-                        vec![(resolve_and_report(&ws.schemas_dir, &schema, true)?, name)]
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
                     };
                     let trigger_inputs: Vec<(String, String)> = if trigger_input.is_empty() {
                         vec![]
                     } else {
                         let (schema, name) = parse_port_args(&trigger_input);
-                        vec![(resolve_and_report(&ws.schemas_dir, &schema, true)?, name)]
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
                     };
                     let explicit_policy = match policy.as_deref() {
                         Some(spec) => Some(parse_policy_spec(spec)?),
@@ -1500,6 +1509,47 @@ fn run(cli: Cli) -> CliResult<()> {
                         }
                         (None, None) => None,
                     };
+                    let outputs: Vec<(String, String)> = if output.is_empty() {
+                        vec![]
+                    } else {
+                        let (schema, name) = parse_port_args(&output);
+                        vec![(resolve_and_report(&ws.schemas_dir, &schema, !python)?, name)]
+                    };
+                    let python_policy = match effective_policy.as_ref() {
+                        Some(spec) => node_cmd::PythonPolicyEdit::Set(spec),
+                        None if no_trigger => node_cmd::PythonPolicyEdit::ClearTrigger,
+                        None => node_cmd::PythonPolicyEdit::Keep,
+                    };
+                    let inputs = trigger_inputs
+                        .iter()
+                        .chain(&regular_inputs)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if let Some(changed) = node_cmd::node_modify_python(
+                        &ws.nodes_dir,
+                        &node_type,
+                        node_cmd::PythonNodeEdit {
+                            inputs: &inputs,
+                            outputs: &outputs,
+                            policy: python_policy,
+                        },
+                    )? {
+                        if changed {
+                            println!("Modified Python node '{}'", node_type);
+                        } else if !inputs.is_empty()
+                            || !outputs.is_empty()
+                            || policy.is_some()
+                            || no_trigger
+                        {
+                            println!("Python node '{}' is unchanged", node_type);
+                        }
+                        return Ok(());
+                    }
+                    if no_trigger {
+                        return Err(cerulion_cli_engine::error::CliError::Validation(
+                            "--no-trigger applies to Python nodes".to_string(),
+                        ));
+                    }
                     // For `data_trigger=NAME` the named input must be
                     // declared somewhere reachable: this call (`-i` /
                     // `-T`) or a prior modify.
@@ -1525,15 +1575,12 @@ fn run(cli: Cli) -> CliResult<()> {
                             }
                         }
                     }
-                    if !output.is_empty() {
-                        let (schema, name) = parse_port_args(&output);
-                        // Same resolve-and-report as the input arms.
-                        let schema = resolve_and_report(&ws.schemas_dir, &schema, true)?;
+                    for (schema, name) in &outputs {
                         node_cmd::node_modify_add_port(
                             &ws.nodes_dir,
                             &node_type,
-                            &name,
-                            Some(&schema),
+                            name,
+                            Some(schema),
                             true,
                             false,
                         )?;
@@ -3854,6 +3901,7 @@ fn node_create_build_note(
 /// Accepted forms:
 /// - `period_ms=N` → `Period { period_ms: N }`
 /// - `sync_window_ms=N` → `Sync { window_ms: N }`
+/// - `unbounded_sync` → `UnboundedSync`
 /// - `external` → `External`
 /// - `data_trigger=NAME` or `trigger=NAME` → `DataTrigger { input_name: NAME }`
 ///
@@ -3868,6 +3916,9 @@ fn parse_policy_spec(spec: &str) -> CliResult<cerulion_core::MacroPolicy> {
     let trimmed = spec.trim();
     if trimmed.eq_ignore_ascii_case("external") {
         return Ok(MacroPolicy::External);
+    }
+    if trimmed.eq_ignore_ascii_case("unbounded_sync") {
+        return Ok(MacroPolicy::UnboundedSync);
     }
     let (key, value) = match trimmed.split_once('=') {
         Some((k, v)) => (k.trim(), Some(v.trim())),
@@ -3922,7 +3973,7 @@ fn parse_policy_spec(spec: &str) -> CliResult<cerulion_core::MacroPolicy> {
         }),
         other => Err(CliError::Validation(format!(
             "unknown policy spec `{other}`. Accepted: \
-             `period_ms=N`, `sync_window_ms=N`, `external`, \
+             `period_ms=N`, `sync_window_ms=N`, `unbounded_sync`, `external`, \
              `data_trigger=NAME` (or `trigger=NAME`)"
         ))),
     }
@@ -4751,6 +4802,15 @@ mod parse_policy_spec_tests {
             err.to_string().contains("unknown policy spec"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn unbounded_sync_keyword_round_trips() {
+        assert_eq!(
+            parse_policy_spec("unbounded_sync").unwrap(),
+            MacroPolicy::UnboundedSync
+        );
+        assert!(parse_policy_spec("unbounded_sync=2").is_err());
     }
 
     #[test]

@@ -1171,7 +1171,7 @@ pub enum NodeAction {
         #[arg(short = 'T', long = "trigger-input", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         trigger_input: Vec<String>,
         /// Trigger policy. SPEC is one of `period_ms=N`, `sync_window_ms=N`,
-        /// `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
+        /// `unbounded_sync`, `external`, `data_trigger=NAME` (or `trigger=NAME`). N must be
         /// greater than 0, and a bare `period_ms` (no `=N`) is rejected.
         ///
         /// `period_ms=N` fires the node every N milliseconds.
@@ -1187,12 +1187,12 @@ pub enum NodeAction {
         /// `cerulion graph run` refuses to run: replace it with a device `Fd`
         /// or a `Blocking` source first.
         ///
-        /// `sync_window_ms=N` fires the node when every `#[input(trigger)]`
-        /// input has received a message within an N ms window. It needs two or
-        /// more trigger inputs, which one `node create` call cannot write:
-        /// after creating the node, add the inputs with
-        /// `cerulion node modify <TYPE> -i SCHEMA NAME` and mark each input to
-        /// align as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
+        /// `sync_window_ms=N` aligns inputs within N milliseconds.
+        /// `unbounded_sync` aligns a complete set with no time bound. Both
+        /// need at least two trigger inputs. For Python, repeat
+        /// `-i SCHEMA NAME` to declare them at creation. For Rust, add the
+        /// inputs with `cerulion node modify <TYPE> -i SCHEMA NAME` and
+        /// mark them as `#[input(trigger)]` in `nodes/<TYPE>/src/lib.rs`.
         ///
         /// When `--policy` is omitted: with `-T`, the node is data-triggered on
         /// that input. With no `-T` and no `-i`, the command is refused, because
@@ -1232,7 +1232,7 @@ pub enum NodeAction {
         #[arg(short = 'o', long = "output", num_args = 2, value_names = ["SCHEMA", "NAME"])]
         output: Vec<String>,
         /// Set the trigger policy. SPEC is one of `period_ms=N`,
-        /// `sync_window_ms=N`, `external`, `data_trigger=NAME` (or
+        /// `sync_window_ms=N`, `unbounded_sync`, `external`, `data_trigger=NAME` (or
         /// `trigger=NAME`). N must be greater than 0, and a bare `period_ms`
         /// (no `=N`) is rejected.
         ///
@@ -1247,6 +1247,10 @@ pub enum NodeAction {
         /// or `-T`.
         #[arg(long, value_name = "SPEC")]
         policy: Option<String>,
+        /// Clear input triggers on a Python node. Data and sync nodes switch
+        /// to a 100 ms period.
+        #[arg(long, conflicts_with_all = ["policy", "trigger_input"])]
+        no_trigger: bool,
     },
     /// Build a node crate
     Build {

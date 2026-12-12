@@ -181,8 +181,7 @@ def test_cli_python_node_build_info_and_graph_run(tmp_path, build_dir):
     )
     assert rejected.returncode != 0
     assert (
-        "Python nodes need a trigger policy: pass -T SCHEMA NAME or "
-        "--policy period_ms=N (Python nodes cannot be modified after creation)"
+        "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy SPEC"
         in rejected.stderr
     )
     assert not (workspace / "nodes" / "echo").exists()
@@ -596,3 +595,215 @@ nodes:
     )
     lib_source = (workspace / "nodes" / "relay" / "src" / "lib.rs").read_text()
     assert f'\\"schema_hash\\":{check.stdout.strip()}' in lib_source
+
+
+def test_cli_python_node_modify_lint_policies_and_state(tmp_path, build_dir):
+    env = os.environ.copy()
+    env[BUILD_DIR_ENV] = str(build_dir)
+    env.pop("CERULION_PYTHON", None)
+    env.pop("CERULION_PY_PATH", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("DYLD_LIBRARY_PATH", None)
+    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
+    env["CERULION_LOGIN_GATE"] = "off"
+    _run(CLI, "workspace", "create", "ws", cwd=tmp_path, env=env)
+    workspace = tmp_path / "ws"
+
+    bad_root_env = dict(env, CERULION_SOURCE_ROOT=str(tmp_path / "no-such-checkout"))
+    bad_root = _run(
+        CLI,
+        "node",
+        "create",
+        "--lang",
+        "python",
+        "bad_root",
+        "-o",
+        "std_msgs/Int32",
+        "out",
+        "--policy",
+        "period_ms=10",
+        cwd=workspace,
+        env=bad_root_env,
+        check=False,
+    )
+    assert bad_root.returncode != 0
+    assert "CERULION_SOURCE_ROOT" in bad_root.stderr
+    assert not (workspace / "nodes" / "bad_root").exists()
+
+    repo_root = Path(__file__).resolve().parents[3]
+    good_root_env = dict(env, CERULION_SOURCE_ROOT=str(repo_root))
+    created_sync = _run(
+        CLI,
+        "node",
+        "create",
+        "--lang",
+        "python",
+        "sync_pair",
+        "-i",
+        "std_msgs/Int32",
+        "a",
+        "-i",
+        "std_msgs/Int32",
+        "b",
+        "--policy",
+        "unbounded_sync",
+        cwd=workspace,
+        env=good_root_env,
+    )
+    assert "#[input(trigger)]" not in created_sync.stderr
+    sync_source = (workspace / "nodes" / "sync_pair" / "node.py").read_text()
+    assert "@cerulion.node(unbounded_sync=True)" in sync_source
+    assert "a = cerulion.input(Int32, trigger=True)" in sync_source
+    assert "b = cerulion.input(Int32, trigger=True)" in sync_source
+
+    _run(CLI, "node", "modify", "sync_pair", "--no-trigger", cwd=workspace, env=env)
+    cleared_sync = (workspace / "nodes" / "sync_pair" / "node.py").read_text()
+    assert "@cerulion.node(period_ms=100)" in cleared_sync
+    assert "trigger=True" not in cleared_sync
+
+    _run(
+        CLI,
+        "node",
+        "create",
+        "--lang",
+        "python",
+        "ext_drv",
+        "-o",
+        "std_msgs/Int32",
+        "out",
+        "--policy",
+        "external",
+        cwd=workspace,
+        env=env,
+    )
+    ext_source = (workspace / "nodes" / "ext_drv" / "node.py").read_text()
+    assert "@cerulion.node(external=True)" in ext_source
+    assert "def external_source(self):" in ext_source
+
+    _run(
+        CLI,
+        "node",
+        "create",
+        "--lang",
+        "python",
+        "stateful_cli",
+        "-i",
+        "std_msgs/Int32",
+        "inp",
+        "-o",
+        "std_msgs/Int32",
+        "out",
+        "--policy",
+        "period_ms=50",
+        cwd=workspace,
+        env=env,
+    )
+    node_py = workspace / "nodes" / "stateful_cli" / "node.py"
+    original = "# preserve this header comment\n" + node_py.read_text()
+    node_py.write_text(original)
+
+    _run(
+        CLI,
+        "node",
+        "modify",
+        "stateful_cli",
+        "-T",
+        "std_msgs/Int32",
+        "cmd",
+        "-i",
+        "std_msgs/Int32",
+        "aux",
+        "-o",
+        "std_msgs/Int32",
+        "dbg",
+        cwd=workspace,
+        env=env,
+    )
+    modified = node_py.read_text()
+    assert modified.startswith("# preserve this header comment\n")
+    assert '@cerulion.node(trigger="cmd")' in modified
+    assert "cmd = cerulion.input(Int32, trigger=True)" in modified
+    assert "aux = cerulion.input(Int32)" in modified
+    assert "dbg = cerulion.output(Int32)" in modified
+
+    dup = _run(
+        CLI,
+        "node",
+        "modify",
+        "stateful_cli",
+        "-i",
+        "std_msgs/Int32",
+        "aux",
+        "-o",
+        "std_msgs/Int32",
+        "extra",
+        cwd=workspace,
+        env=env,
+        check=False,
+    )
+    assert dup.returncode != 0
+    assert "aux" in dup.stderr
+    assert node_py.read_text() == modified
+
+    sentinel = workspace / "nodes" / "stateful_cli" / "imported.sentinel"
+    node_py.write_text(
+        "import pathlib\n"
+        "import time\n"
+        "import cerulion\n"
+        "from cerulion.msgs.std_msgs import Int32\n"
+        f"pathlib.Path({str(sentinel)!r}).write_text('ran')\n"
+        "\n"
+        '@cerulion.node(trigger="cmd")\n'
+        "class Node:\n"
+        "    inp = cerulion.input(Int32)\n"
+        "    cmd = cerulion.input(Int32, trigger=True)\n"
+        "    aux = cerulion.input(Int32)\n"
+        "    out = cerulion.output(Int32)\n"
+        "    dbg = cerulion.output(Int32)\n"
+        "    total = cerulion.state('u32', default=7)\n"
+        "\n"
+        "    def tick(self):\n"
+        "        _ = time.time_ns()\n"
+    )
+    lint_denied = _run(
+        CLI,
+        "node",
+        "build",
+        "stateful_cli",
+        cwd=workspace,
+        env=env,
+        check=False,
+    )
+    assert lint_denied.returncode != 0
+    assert "DENY" in lint_denied.stderr and "time.time_ns" in lint_denied.stderr
+    assert not sentinel.exists(), "AST lint must reject before importing node.py"
+
+    node_py.write_text(
+        "# preserve this header comment\n"
+        "import cerulion\n"
+        "from cerulion.msgs.std_msgs import Int32\n"
+        "\n"
+        '@cerulion.node(trigger="cmd")\n'
+        "class Node:\n"
+        "    inp = cerulion.input(Int32)\n"
+        "    cmd = cerulion.input(Int32, trigger=True)\n"
+        "    aux = cerulion.input(Int32)\n"
+        "    out = cerulion.output(Int32)\n"
+        "    dbg = cerulion.output(Int32)\n"
+        '    total = cerulion.state("u32", default=7)\n'
+        "\n"
+        "    def tick(self):\n"
+        "        self.total += 1\n"
+        "        self.out.data = self.total\n"
+    )
+    built = _node_build("stateful_cli", cwd=workspace, env=env)
+    assert built.returncode == 0, built.stderr
+    lib_source = (workspace / "nodes" / "stateful_cli" / "src" / "lib.rs").read_text()
+    assert "static HOST_SPEC: &[u8] =" in lib_source
+    assert r'\"name\":\"total\"' in lib_source
+    assert "host_spec: HOST_SPEC" in lib_source
+
+    info = _run(CLI, "node", "info", "stateful_cli", cwd=workspace, env=env)
+    assert "Policy: trigger:cmd\n" in info.stdout
+    assert "  aux (std_msgs/Int32)\n" in info.stdout
+    assert "  dbg (std_msgs/Int32)\n" in info.stdout

@@ -8,11 +8,12 @@ use cerulion_core::graph::node::{BackpressurePolicy, MacroPolicy};
 
 use crate::error::{CliError, CliResult};
 use crate::node_metadata::{parse_node_metadata, NodeMetadata, PortDef, PORT_SCHEMAS_MARKER};
-use crate::schema_cmd;
+pub use crate::py_modify::{PythonNodeEdit, PythonPolicyEdit};
 use crate::system_deps;
 use crate::templates;
 use crate::utils;
 use crate::workspace_lock::WorkspaceLock;
+use crate::{py_modify, schema_cmd};
 
 fn acquire_workspace_lock(dir: &Path) -> CliResult<(WorkspaceLock, std::path::PathBuf)> {
     let root = dir.parent().ok_or_else(|| {
@@ -49,34 +50,10 @@ fn acquire_workspace_lock(dir: &Path) -> CliResult<(WorkspaceLock, std::path::Pa
 fn python_trigger_inputs(policy: Option<&MacroPolicy>, inputs: &[(String, String)]) -> Vec<String> {
     match policy {
         Some(MacroPolicy::DataTrigger { input_name }) => vec![input_name.clone()],
-        Some(MacroPolicy::Sync { .. }) => inputs.iter().map(|(name, _)| name.clone()).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn python_policy(policy: Option<&MacroPolicy>) -> CliResult<(serde_json::Value, String)> {
-    match policy {
-        Some(MacroPolicy::Period { period_ms }) => Ok((
-            serde_json::json!({ "period_ms": period_ms }),
-            format!("period_ms={period_ms}"),
-        )),
-        Some(MacroPolicy::DataTrigger { input_name }) => Ok((
-            serde_json::json!({ "data_trigger": { "input_name": input_name } }),
-            format!("trigger={input_name:?}"),
-        )),
-        Some(MacroPolicy::Sync { window_ms }) => Ok((
-            serde_json::json!({ "sync_window_ms": window_ms }),
-            format!("sync_window_ms={window_ms}"),
-        )),
-        Some(MacroPolicy::External) | Some(MacroPolicy::UnboundedSync) => {
-            Err(CliError::Validation(
-                "Python node policy is not supported by the Python decorator".to_string(),
-            ))
+        Some(MacroPolicy::Sync { .. } | MacroPolicy::UnboundedSync) => {
+            inputs.iter().map(|(name, _)| name.clone()).collect()
         }
-        None => Err(CliError::Validation(
-            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
-                .to_string(),
-        )),
+        _ => Vec::new(),
     }
 }
 
@@ -186,7 +163,7 @@ pub fn node_create_with_options(
             }),
             None => {
                 return Err(CliError::Validation(
-                    "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
+                    "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy SPEC"
                         .to_string(),
                 ));
             }
@@ -194,15 +171,6 @@ pub fn node_create_with_options(
     } else {
         policy
     };
-    if options.language == NodeLanguage::Python
-        && matches!(policy, Some(cerulion_core::MacroPolicy::Sync { .. }))
-        && options.inputs.len() < 2
-    {
-        return Err(CliError::Validation(
-            "a sync_window_ms Python node aligns two or more inputs: repeat `-i SCHEMA NAME` for each"
-                .to_string(),
-        ));
-    }
 
     if policy.is_none() && options.inputs.is_empty() && options.trigger.is_none() {
         return Err(CliError::Validation(
@@ -256,6 +224,16 @@ pub fn node_create_with_options(
         }
     }
     if options.language == NodeLanguage::Python {
+        let sync_policy = match policy {
+            Some(MacroPolicy::Sync { .. }) => Some("sync_window_ms"),
+            Some(MacroPolicy::UnboundedSync) => Some("unbounded_sync"),
+            _ => None,
+        };
+        if let Some(key) = sync_policy.filter(|_| options.inputs.len() < 2) {
+            return Err(CliError::Validation(format!(
+                "a {key} Python node aligns two or more inputs: repeat `-i SCHEMA NAME` for each"
+            )));
+        }
         for (_, name) in options.inputs.iter().chain(options.outputs.iter()) {
             utils::validate_python_identifier(name)?;
         }
@@ -266,6 +244,12 @@ pub fn node_create_with_options(
                     "trigger '{name}' does not name an input port"
                 )));
             }
+        }
+        if options.trigger.is_some() && !matches!(policy, Some(MacroPolicy::DataTrigger { .. })) {
+            return Err(CliError::Validation(
+                "-T declares a data-trigger input and conflicts with this Python node policy"
+                    .to_string(),
+            ));
         }
         if let Some(MacroPolicy::DataTrigger { input_name }) = policy.as_ref() {
             if !options.inputs.iter().any(|(_, input)| input == input_name) {
@@ -279,14 +263,6 @@ pub fn node_create_with_options(
                 )));
             }
         }
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (_, name) in options.inputs.iter().chain(options.outputs.iter()) {
-            if !seen.insert(name.as_str()) {
-                return Err(CliError::Validation(format!(
-                    "duplicate port name '{name}': a Python node's inputs and outputs share one namespace"
-                )));
-            }
-        }
     }
 
     let node_dir = nodes_dir.join(node_type);
@@ -295,11 +271,6 @@ pub fn node_create_with_options(
             node_type: node_type.to_string(),
         });
     }
-    let python_paths = if options.language == NodeLanguage::Python {
-        Some(python_paths_for_new_node(&node_dir, node_type)?)
-    } else {
-        None
-    };
 
     let inputs = options.inputs.clone();
     let outputs = options.outputs.clone();
@@ -355,11 +326,6 @@ pub fn node_create_with_options(
     }
 
     let python = options.language == NodeLanguage::Python;
-    let python_policy = if python {
-        Some(python_policy(policy.as_ref())?)
-    } else {
-        None
-    };
     let python_inputs = metadata
         .inputs
         .iter()
@@ -386,24 +352,12 @@ pub fn node_create_with_options(
             Ok((port.name.clone(), schema))
         })
         .collect::<CliResult<Vec<(String, String)>>>()?;
-    let python_pynode_path = if python {
-        let base = crate::workspace::find_cerulion_root().ok_or_else(|| {
-            CliError::Validation(
-                "Python nodes need a Cerulion checkout: cerulion_pynode is not published to a registry"
-                    .to_string(),
-            )
-        })?;
-        let path = base.join("crates/cerulion_py/crates/cerulion_pynode");
-        if !path.is_dir() {
-            return Err(CliError::Validation(format!(
-                "Python nodes need cerulion_pynode at {}",
-                path.display()
-            )));
-        }
-        Some(path)
-    } else {
-        None
-    };
+    let python_pynode_path = python
+        .then(crate::workspace::find_pynode_crate)
+        .transpose()?;
+    let python_paths = python
+        .then(|| python_paths_for_new_node(&node_dir, node_type))
+        .transpose()?;
 
     let src_dir = node_dir.join("src");
     std::fs::create_dir_all(&src_dir)?;
@@ -432,14 +386,14 @@ pub fn node_create_with_options(
 
     // Generate lib.rs — macro template by default, raw FFI with --raw-ffi
     let lib_source = if python {
-        let (python_policy_json, _) = python_policy.as_ref().ok_or_else(|| {
-            CliError::Validation("Python node policy was not prepared".to_string())
-        })?;
+        let policy = policy.as_ref().expect("Python policy validated above");
+        let python_policy_json =
+            serde_json::json!(cerulion_core::graph::node::PolicyJson::from(policy));
         templates::generate_python_lib_rs(
             &python_node_dir,
             &python_inputs,
             &python_outputs,
-            python_policy_json,
+            &python_policy_json,
             &python_paths
                 .as_ref()
                 .expect("Python paths prepared above")
@@ -455,9 +409,6 @@ pub fn node_create_with_options(
     };
     std::fs::write(src_dir.join("lib.rs"), lib_source)?;
     if python {
-        let (_, python_policy_expr) = python_policy.as_ref().ok_or_else(|| {
-            CliError::Validation("Python node policy was not prepared".to_string())
-        })?;
         std::fs::write(
             node_dir.join("build.rs"),
             templates::generate_python_build_rs(
@@ -472,7 +423,7 @@ pub fn node_create_with_options(
             templates::generate_python_node_py(
                 &python_inputs,
                 &python_outputs,
-                python_policy_expr,
+                policy.as_ref().expect("Python policy validated above"),
                 &python_trigger_inputs(policy.as_ref(), &python_inputs),
             ),
         )?;
@@ -591,24 +542,46 @@ pub fn node_delete(
     Ok(())
 }
 
-fn refuse_python_node_modify(node_dir: &Path, node_type: &str) -> CliResult<()> {
-    if node_dir.join("node.py").is_file() {
-        return Err(CliError::Validation(format!(
-            "node '{node_type}' is a Python node; edit nodes/{node_type}/node.py and run `cerulion node build {node_type}`"
-        )));
+/// Apply one Python transaction. Returns `None` for Rust nodes, or whether
+/// the Python source changed.
+pub fn node_modify_python(
+    nodes_dir: &Path,
+    node_type: &str,
+    edit: PythonNodeEdit<'_>,
+) -> CliResult<Option<bool>> {
+    utils::validate_node_type(node_type)?;
+    if !nodes_dir.join(node_type).join("node.py").is_file() {
+        return Ok(None);
     }
-    Ok(())
+    let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
+    let node_dir = nodes_dir.join(node_type);
+    if !node_dir.join("node.py").is_file() {
+        return Ok(None);
+    }
+    modify_python_node(&nodes_dir, &node_dir, edit).map(Some)
+}
+
+fn modify_python_node(
+    nodes_dir: &Path,
+    node_dir: &Path,
+    edit: PythonNodeEdit<'_>,
+) -> CliResult<bool> {
+    py_modify::edit_file(
+        &resolve_python(node_dir),
+        &node_dir.join("node.py"),
+        &workspace_schemas_dir(nodes_dir),
+        edit,
+    )
 }
 
 /// Add input or output port to a node.
 ///
-/// Reads the current ports from `nodes/<type>/src/lib.rs` via
-/// `parse_node_metadata`, checks for duplicates, then mutates the
-/// source: for macro nodes splices a new `#[input]`/`#[output]`
+/// For Python nodes (`nodes/<type>/node.py`), edits `node.py` in place
+/// without disturbing unrelated lines or comments. For Rust macro nodes
+/// (`nodes/<type>/src/lib.rs`), splices a new `#[input]`/`#[output]`
 /// field into the struct via `templates::inject_macro_field`; for
 /// raw-FFI nodes regenerates the `INFO_BYTES` JSON. The user's
-/// hand-edited tick body, comments, and other struct fields
-/// (e.g. `tick_count: u32`) are preserved untouched.
+/// hand-edited tick body, comments, and other fields are preserved.
 ///
 /// `is_trigger` (when adding an input) designates the new field
 /// as the data trigger (`#[input(trigger)]`) AND clears any
@@ -643,7 +616,31 @@ pub fn node_modify_add_port(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        let schema = schema.ok_or_else(|| {
+            CliError::Validation(format!(
+                "Python nodes require a schema for port '{port_name}'"
+            ))
+        })?;
+        let port = [(schema.to_string(), port_name.to_string())];
+        let policy = MacroPolicy::DataTrigger {
+            input_name: port_name.to_string(),
+        };
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                inputs: if is_output { &[] } else { &port },
+                outputs: if is_output { &port } else { &[] },
+                policy: if is_trigger {
+                    PythonPolicyEdit::Set(&policy)
+                } else {
+                    PythonPolicyEdit::Keep
+                },
+            },
+        )
+        .map(|_| ());
+    }
 
     // Resolve the schema argument BEFORE reading or writing
     // any source, so a bare built-in name (`Vector3`) splices a
@@ -797,14 +794,11 @@ pub fn node_modify_add_port(
     Ok(())
 }
 
-/// Clear the data trigger on a macro node.
+/// Clear the data trigger on a Rust macro or Python node.
 ///
-/// Removes `#[input(trigger)]` from any input field (the trigger
-/// field becomes a regular `#[input]`) AND inserts
-/// `period_ms = 100` into the `#[cerulion_node(...)]` macro args
-/// so the node has a valid trigger-policy hint after the change.
-/// Raw-FFI nodes don't have a `trigger` concept; calling on a
-/// raw-FFI source returns a descriptive error.
+/// Removes `#[input(trigger)]` (or `trigger=True` in `node.py`) and falls
+/// back to `period_ms = 100` so the node keeps a valid policy. Raw-FFI
+/// nodes do not have a trigger attribute and return a descriptive error.
 pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult<()> {
     let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
     let node_dir = nodes_dir.join(node_type);
@@ -813,7 +807,17 @@ pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::ClearTrigger,
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
     if !templates::is_macro_based(&source) {
@@ -830,20 +834,14 @@ pub fn node_modify_clear_trigger(nodes_dir: &Path, node_type: &str) -> CliResult
 }
 
 /// Enable/disable the `external` (self-triggering ingress/driver)
-/// policy on a node.
+/// policy on a Rust macro or Python node.
 ///
-/// For macro nodes this toggles the `external` token in the
-/// `#[cerulion_node(...)]` attribute via
-/// `templates::toggle_macro_external_flag`. Raw-FFI nodes have no
-/// equivalent macro arg; calling on a raw-FFI source returns a
-/// descriptive error rather than silently no-op'ing.
+/// For Rust macro nodes this toggles `external` in `#[cerulion_node(...)]`;
+/// for Python nodes it updates `@cerulion.node(...)` in `node.py`. Raw-FFI
+/// nodes have no equivalent attribute and return an error.
 ///
-/// Enabling `external` here (i.e. `node modify --policy external`)
-/// only flips the macro token — it deliberately does NOT inject the
-/// required `external_source()` method (unlike `node create`, which
-/// scaffolds a `HostDriven` stub). The macro then emits a hard
-/// compile error naming exactly what to add, so the user chooses the
-/// real source (`ExternalSource::Fd`/`Blocking`/`HostDriven`).
+/// Enabling `external` here flips only the policy marker and does not
+/// inject `external_source()`, so the author chooses the real source.
 pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> CliResult<()> {
     let (_lock, nodes_dir) = acquire_workspace_lock(nodes_dir)?;
     let node_dir = nodes_dir.join(node_type);
@@ -852,7 +850,21 @@ pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> 
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: if ext {
+                    PythonPolicyEdit::Set(&MacroPolicy::External)
+                } else {
+                    PythonPolicyEdit::DisableExternal
+                },
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
 
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
@@ -872,20 +884,18 @@ pub fn node_modify_ext_trigger(nodes_dir: &Path, node_type: &str, ext: bool) -> 
     Ok(())
 }
 
-/// Set the trigger policy on a macro node by mutating the
-/// `#[cerulion_node(...)]` argument list. The supplied `policy`
-/// determines the resulting macro args:
+/// Set the trigger policy on a Rust macro or Python node.
 ///
-/// - `Period { period_ms }` → `period_ms = N` (strips other policy keys)
-/// - `Sync { window_ms }` → `sync_window_ms = N` (strips other policy keys)
-/// - `External` → `external` (strips other policy keys)
-/// - `DataTrigger { input_name }` is rejected here — DataTrigger is
-///   carried by `#[input(trigger)]` on the input field, not by a
-///   node-level macro arg. Callers handle DataTrigger at the
-///   `node_modify_add_port(... is_trigger=true)` site.
+/// - `Period { period_ms }` → `period_ms = N`
+/// - `Sync { window_ms }` → `sync_window_ms = N`
+/// - `UnboundedSync` → `unbounded_sync`
+/// - `External` → `external`
+/// - `DataTrigger { input_name }` is applied directly for Python nodes;
+///   for Rust macro nodes it is rejected here because `#[input(trigger)]`
+///   lives on the field (handled via `node_modify_add_port` or
+///   `node_modify_promote_input_to_trigger`).
 ///
-/// Raw-FFI nodes are not supported; the caller errors with a
-/// descriptive message when this is invoked on raw-FFI source.
+/// Raw-FFI nodes return a descriptive error.
 pub fn node_modify_set_policy(
     nodes_dir: &Path,
     node_type: &str,
@@ -899,7 +909,17 @@ pub fn node_modify_set_policy(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(policy),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let lib_path = node_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&lib_path)?;
     if !templates::is_macro_based(&source) {
@@ -950,12 +970,10 @@ pub fn node_modify_set_sync(nodes_dir: &Path, node_type: &str, window_ms: u64) -
     )
 }
 
-/// Promote an existing `#[input] NAME: T` field on the node to
-/// `#[input(trigger)] NAME: T`, AND clear any conflicting
-/// node-level policy args. The input must already exist.
+/// Promote an existing input on a Rust macro or Python node to be the
+/// data trigger and clear any conflicting node-level policy args.
 ///
-/// Errors if the named input doesn't exist or if the node is
-/// raw-FFI (no field-attribute path).
+/// Errors if the named input does not exist or if the node is raw-FFI.
 pub fn node_modify_promote_input_to_trigger(
     nodes_dir: &Path,
     node_type: &str,
@@ -968,7 +986,19 @@ pub fn node_modify_promote_input_to_trigger(
             node_type: node_type.to_string(),
         });
     }
-    refuse_python_node_modify(&node_dir, node_type)?;
+    if node_dir.join("node.py").is_file() {
+        return modify_python_node(
+            &nodes_dir,
+            &node_dir,
+            PythonNodeEdit {
+                policy: PythonPolicyEdit::Set(&MacroPolicy::DataTrigger {
+                    input_name: input_name.to_string(),
+                }),
+                ..PythonNodeEdit::default()
+            },
+        )
+        .map(|_| ());
+    }
     let metadata = parse_node_metadata(&node_dir)?;
     let input_exists = metadata.inputs.iter().any(|p| p.name == input_name);
     if !input_exists {
@@ -1394,6 +1424,7 @@ fn build_node(
         // Cargo runs; a build takes minutes and writes nothing the lock guards.
         let (_lock, _) = acquire_workspace_lock(&nodes_dir)?;
         let python = resolve_python(&node_dir);
+        crate::py_lint::check(&python, &node_dir.join("node.py"), node_type)?;
         regenerate_python_info_with(&node_dir, node_type, &python)?;
         let paths = query_python_paths(&python).map_err(|reason| CliError::BuildFailed {
             target: node_type.to_string(),
@@ -2965,7 +2996,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy period_ms=N (Python nodes cannot be modified after creation)"
+            "Python nodes need a trigger policy: pass -T SCHEMA NAME or --policy SPEC"
         );
         assert!(!nodes_dir.join("missing_policy").exists());
     }
@@ -3032,7 +3063,12 @@ mod tests {
             ("kw".to_string(), "pkg/class".to_string()),
             ("deep".to_string(), "a/b/C".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &outputs, "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert!(source.contains("    inp = cerulion.input(\"pkg/Q\\\"uo\\\\te\\nd\")\n"));
         assert!(source.contains("from cerulion.msgs.pkg import Plain\n"));
         assert!(source.contains("    out = cerulion.output(Plain)\n"));
@@ -3052,7 +3088,12 @@ mod tests {
             ("out".to_string(), "std_msgs/Header".to_string()),
             ("raw".to_string(), "Reading".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &outputs, "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert_eq!(
             source.split("\n\n\n").next().unwrap(),
             "import cerulion\n\
@@ -3078,7 +3119,12 @@ mod tests {
             ("d".to_string(), "Reading".to_string()),
             ("e".to_string(), "std_msgs/Int32".to_string()),
         ];
-        let source = templates::generate_python_node_py(&inputs, &[], "period_ms=1", &[]);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[],
+        );
         assert_eq!(
             source.split("\n\n\n").next().unwrap(),
             "import cerulion\n\
@@ -3166,24 +3212,80 @@ mod tests {
     }
 
     #[test]
-    fn python_prerequisite_failure_creates_no_directory() {
+    fn python_sync_and_external_policies_emit_their_declarations() {
         let (_tmp, nodes_dir, cargo_toml) = setup_workspace();
-        let options = NodeCreateOptions {
-            language: NodeLanguage::Python,
-            ..NodeCreateOptions::default()
-        };
-        let err = node_create_with_options(
-            &nodes_dir,
-            &cargo_toml,
-            "unsupported",
-            Some(MacroPolicy::External),
-            &options,
-        )
-        .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("Python node policy is not supported by the Python decorator"));
-        assert!(!nodes_dir.join("unsupported").exists());
+        let port = |name: &str| ("geometry_msgs/Vector3".to_string(), name.to_string());
+        for (node, policy, decorator, inputs) in [
+            (
+                "bounded",
+                MacroPolicy::Sync { window_ms: 25 },
+                "sync_window_ms=25",
+                vec![port("left"), port("right")],
+            ),
+            (
+                "unbounded",
+                MacroPolicy::UnboundedSync,
+                "unbounded_sync=True",
+                vec![port("left"), port("right")],
+            ),
+            (
+                "ingress",
+                MacroPolicy::External,
+                "external=True",
+                vec![port("left")],
+            ),
+        ] {
+            let external = matches!(policy, MacroPolicy::External);
+            let options = NodeCreateOptions {
+                inputs,
+                language: NodeLanguage::Python,
+                ..NodeCreateOptions::default()
+            };
+            node_create_with_options(
+                &nodes_dir,
+                &cargo_toml,
+                node,
+                Some(policy.clone()),
+                &options,
+            )
+            .unwrap();
+            let dir = nodes_dir.join(node);
+            let source = std::fs::read_to_string(dir.join("node.py")).unwrap();
+            assert!(source.contains(&format!("@cerulion.node({decorator})")));
+            assert_eq!(
+                source.matches("trigger=True").count(),
+                if external { 0 } else { 2 }
+            );
+            assert_eq!(
+                source.contains("def external_source(self):\n        return cerulion.ExternalSource.host_driven()"),
+                external
+            );
+            assert_eq!(parse_node_metadata(&dir).unwrap().policy, Some(policy));
+        }
+        for (policy, trigger, expected) in [
+            (
+                MacroPolicy::UnboundedSync,
+                None,
+                "aligns two or more inputs",
+            ),
+            (
+                MacroPolicy::External,
+                Some("left".to_string()),
+                "-T declares a data-trigger input",
+            ),
+        ] {
+            let options = NodeCreateOptions {
+                inputs: vec![port("left")],
+                trigger,
+                language: NodeLanguage::Python,
+                ..NodeCreateOptions::default()
+            };
+            let err =
+                node_create_with_options(&nodes_dir, &cargo_toml, "bad", Some(policy), &options)
+                    .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!nodes_dir.join("bad").exists());
+        }
     }
 
     #[test]
@@ -3208,57 +3310,93 @@ mod tests {
     }
 
     #[test]
-    fn python_node_refuses_every_modify_verb() {
-        let (_tmp, nodes_dir, cargo_toml) = setup_workspace();
-        let options = NodeCreateOptions {
-            language: NodeLanguage::Python,
-            inputs: vec![("geometry_msgs/Vector3".to_string(), "inp".to_string())],
-            outputs: vec![("geometry_msgs/Vector3".to_string(), "out".to_string())],
-            ..NodeCreateOptions::default()
-        };
-        node_create_with_options(
-            &nodes_dir,
-            &cargo_toml,
-            "python_node",
-            Some(MacroPolicy::Period { period_ms: 1 }),
-            &options,
-        )
-        .unwrap();
-        let lib_path = nodes_dir.join("python_node/src/lib.rs");
-        let py_path = nodes_dir.join("python_node/node.py");
-        let expected = "node 'python_node' is a Python node; edit nodes/python_node/node.py and run `cerulion node build python_node`";
-        let verbs: [Box<dyn Fn() -> CliResult<()> + '_>; 7] = [
-            Box::new(|| {
-                node_modify_add_port(
-                    &nodes_dir,
-                    "python_node",
-                    "extra",
-                    Some("geometry_msgs/Vector3"),
-                    true,
-                    false,
-                )
-            }),
-            Box::new(|| node_modify_clear_trigger(&nodes_dir, "python_node")),
-            Box::new(|| node_modify_ext_trigger(&nodes_dir, "python_node", true)),
-            Box::new(|| {
-                node_modify_set_policy(
-                    &nodes_dir,
-                    "python_node",
-                    &MacroPolicy::Period { period_ms: 2 },
-                )
-            }),
-            Box::new(|| node_modify_set_period(&nodes_dir, "python_node", 2)),
-            Box::new(|| node_modify_set_sync(&nodes_dir, "python_node", 2)),
-            Box::new(|| node_modify_promote_input_to_trigger(&nodes_dir, "python_node", "inp")),
-        ];
-        for modify in verbs {
-            let lib_before = std::fs::read(&lib_path).unwrap();
-            let py_before = std::fs::read(&py_path).unwrap();
-            let err = modify().unwrap_err();
-            assert_eq!(err.to_string(), expected);
-            assert_eq!(std::fs::read(&lib_path).unwrap(), lib_before);
-            assert_eq!(std::fs::read(&py_path).unwrap(), py_before);
+    fn python_modify_applies_ports_and_policy_as_one_transaction() {
+        let (_tmp, nodes_dir, _) = setup_workspace();
+        let node_dir = nodes_dir.join("python_node");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let py_path = node_dir.join("node.py");
+        let original = b"import cerulion\n@cerulion.node(period_ms=20)\nclass Node:\n    def tick(self): pass\n";
+        std::fs::write(&py_path, original).unwrap();
+        let inputs = [("Vector3".to_string(), "reading".to_string())];
+        let outputs = [("Vector3".to_string(), "result".to_string())];
+        let duplicate = [("Vector3".to_string(), "reading".to_string())];
+        let sync = MacroPolicy::UnboundedSync;
+        for (outputs, policy, expected) in [
+            (&duplicate[..], PythonPolicyEdit::Keep, "already exists"),
+            (&outputs[..], PythonPolicyEdit::Set(&sync), "at least two"),
+        ] {
+            let err = node_modify_python(
+                &nodes_dir,
+                "python_node",
+                PythonNodeEdit {
+                    inputs: &inputs,
+                    outputs,
+                    policy,
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(std::fs::read(&py_path).unwrap(), original);
         }
+        assert_eq!(
+            node_modify_python(
+                &nodes_dir,
+                "python_node",
+                PythonNodeEdit {
+                    inputs: &inputs,
+                    outputs: &outputs,
+                    policy: PythonPolicyEdit::Set(&MacroPolicy::DataTrigger {
+                        input_name: "reading".to_string(),
+                    }),
+                },
+            )
+            .unwrap(),
+            Some(true)
+        );
+        let after = std::fs::read_to_string(&py_path).unwrap();
+        assert!(after.contains("from cerulion.msgs.geometry_msgs import Vector3"));
+        assert!(after.contains("@cerulion.node(trigger=\"reading\")"));
+        assert!(after.contains("reading = cerulion.input(Vector3, trigger=True)"));
+        assert!(after.contains("result = cerulion.output(Vector3)"));
+        assert!(after.ends_with("    def tick(self): pass\n"));
+        assert_eq!(std::fs::read_dir(&node_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn denied_python_build_never_imports_the_node_or_spawns_cargo() {
+        let (_tmp, nodes_dir, _) = setup_workspace();
+        let node_dir = nodes_dir.join("probe");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        let sentinel = b"import time as t\nopen('was_imported', 'w').close()\n";
+        let path = node_dir.join("node.py");
+        let mut source = sentinel.to_vec();
+        source.extend(b"t.time_ns()\n");
+        std::fs::write(&path, &source).unwrap();
+        let err = node_build_with_progress(
+            nodes_dir.parent().unwrap(),
+            "probe",
+            false,
+            &mut |_| {},
+            &mut |_| panic!("Cargo must not be reached"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CliError::BuildFailed { .. }));
+        assert!(
+            err.to_string().contains("node.py:3:1: DENY: time.time_ns"),
+            "{err}"
+        );
+        assert!(!node_dir.join("was_imported").exists());
+
+        std::fs::write(path, sentinel).unwrap();
+        let err =
+            regenerate_python_info_with(&node_dir, "probe", Path::new("python3")).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("expected exactly one decorated node class"));
+        assert!(
+            node_dir.join("was_imported").exists(),
+            "the metadata import must trip the sentinel"
+        );
     }
 
     /// Writes a `/bin/sh` stub running `body` at `path`, and returns once it
@@ -3468,7 +3606,7 @@ mod tests {
         .unwrap()
         .contains("CERULION:PORT_SCHEMAS"));
         assert_eq!(
-            templates::generate_python_node_py(&inputs, &outputs, "period_ms=100", &[]),
+            templates::generate_python_node_py(&inputs, &outputs, &MacroPolicy::Period { period_ms: 100 }, &[]),
             "import cerulion\nfrom cerulion.msgs.geometry_msgs import Vector3\n\n\n@cerulion.node(period_ms=100)\nclass Node:\n    inp = cerulion.input(Vector3)\n    out = cerulion.output(Vector3)\n\n    def tick(self):\n        msg = self.inp\n        if msg is None:  # no frame received yet\n            return\n        out = self.out  # first touch loans the output; it is committed at tick end\n        # copy fields here, e.g. out.x = msg.x\n"
         );
     }
@@ -3492,8 +3630,12 @@ mod tests {
         ];
         let triggers = python_trigger_inputs(Some(&MacroPolicy::Sync { window_ms: 10 }), &inputs);
         assert_eq!(triggers, vec!["left".to_string(), "right".to_string()]);
-        let source =
-            templates::generate_python_node_py(&inputs, &[], "sync_window_ms=10", &triggers);
+        let source = templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Sync { window_ms: 10 },
+            &triggers,
+        );
         assert!(source.contains("left = cerulion.input(Probe, trigger=True)"));
         assert!(source.contains("right = cerulion.input(Probe, trigger=True)"));
         assert_eq!(
@@ -3515,7 +3657,9 @@ mod tests {
         let source = templates::generate_python_node_py(
             &inputs,
             &outputs,
-            "trigger=\"triggered\"",
+            &MacroPolicy::DataTrigger {
+                input_name: "triggered".to_string(),
+            },
             &["triggered".to_string()],
         );
         assert!(source.contains("from cerulion.msgs import Probe\n"));
@@ -3523,18 +3667,27 @@ mod tests {
         assert!(source.contains("triggered = cerulion.input(Probe, trigger=True)"));
         assert!(source.contains("first = cerulion.output(Probe)"));
         assert!(source.contains("second = cerulion.output(Probe)"));
-        assert!(
-            templates::generate_python_node_py(&[], &[], "period_ms=1", &[])
-                .contains("        return\n")
-        );
-        assert!(
-            templates::generate_python_node_py(&inputs, &[], "period_ms=1", &[])
-                .contains("msg = self.left")
-        );
-        assert!(
-            templates::generate_python_node_py(&[], &outputs, "period_ms=1", &[])
-                .contains("out = self.first")
-        );
+        assert!(templates::generate_python_node_py(
+            &[],
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("        return\n"));
+        assert!(templates::generate_python_node_py(
+            &inputs,
+            &[],
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("msg = self.left"));
+        assert!(templates::generate_python_node_py(
+            &[],
+            &outputs,
+            &MacroPolicy::Period { period_ms: 1 },
+            &[]
+        )
+        .contains("out = self.first"));
     }
 
     #[test]
