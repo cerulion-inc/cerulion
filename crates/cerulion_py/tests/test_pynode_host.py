@@ -1031,9 +1031,9 @@ nodes:
 def _run_events(tmp_path, prefix, case=None):
     """260 steps of 5 ms: `trig` arrives every 100 ms against a 20 ms window
     and the node publishes every 100 ms against a 25 ms promise; `samp`
-    arrives every 1 ms against a sample(3) gate; a raw publisher joins
-    `live` at step 10 and leaves at step 120, both seen by the 250 ms
-    liveliness sweep."""
+    arrives every 1 ms against a 150 ms sample gate on the shared virtual
+    clock; a raw publisher joins `live` at step 10 and leaves at step 120,
+    both seen by the 250 ms liveliness sweep."""
     result = _run_graph(
         tmp_path, _events_graph(prefix), 260, 5,
         {"slow": "slow", "fast": "fast", "dut": "events"}, [f"/{prefix}/dut/out"], case=case,
@@ -1047,13 +1047,6 @@ def _run_events(tmp_path, prefix, case=None):
 
 def _digits(order):
     return [int(digit) for digit in str(order)] if order else []
-
-
-def _deterministic(result):
-    """The run's lines without the output stamps: a Python node's output
-    `ts` is the host's loan time, which is wall time, not virtual time."""
-    return [" ".join(part for part in line.split(" ") if not part.startswith("ts="))
-            for line in result.stdout.splitlines()]
 
 
 def _dispatched_after(logs, field):
@@ -1075,7 +1068,7 @@ def test_every_qos_event_reaches_its_handler_in_declaration_order(tmp_path):
     assert all(batch == sorted(set(batch)) for batch in rounds), rounds
     assert "node=dut stopped=false" in result.stdout.splitlines()
     again, _ = _run_events(tmp_path, "pev")
-    assert _deterministic(again) == _deterministic(result)
+    assert again.stdout == result.stdout
 
 
 def test_a_failed_tick_polls_no_handler(tmp_path):
@@ -1093,11 +1086,13 @@ def test_a_failed_tick_polls_no_handler(tmp_path):
 def test_a_raising_handler_ends_the_round_and_later_kinds_wait(tmp_path):
     _, control = _run_events(tmp_path, "pha")
     result, logs = _run_events(tmp_path, "peh", case="handler_raises")
-    # The expect handler raises in the round the control runs as [2, 4]: the
-    # promise handler is not polled, and its event waits for the next round.
-    assert _digits(control[1]["last_order"]) == [2, 4]
-    assert (logs[1]["last_order"], logs[1]["raise_order"]) == (2, 2), logs[1]
-    assert logs[1]["promise"] == 0 and _digits(logs[2]["last_order"]) == [4], logs[:3]
+    # The expect handler raises after tick 3, which the control polls as [2, 3, 4]:
+    # neither liveliness (which has no new transition on the next tick) nor promise
+    # is polled, and both wait for the following tick's poll.
+    assert _digits(control[3]["last_order"]) == [2, 3, 4], control[3]
+    assert (logs[3]["last_order"], logs[3]["raise_order"]) == (2, 2), logs[3]
+    assert logs[3]["alive"] == 0 and logs[3]["promise"] == control[3]["promise"] - 1, logs[3]
+    assert logs[4]["alive"] == 1 and _digits(logs[4]["last_order"]) == [1, 2, 3, 4], logs[3:5]
     assert logs[-1]["bad"] == 0, logs[-1]
     assert "node=dut stopped=false" in result.stdout.splitlines()
 

@@ -9,7 +9,7 @@ CASE = os.environ.get("CERULION_PYNODE_CASE", "")
 @cerulion.node(trigger="trig")
 class Events:
     trig = cerulion.input(Sample, expect_within_ms=20)
-    samp = cerulion.input(Sample, backpressure={"sample": 3})
+    samp = cerulion.input(Sample, backpressure={"sample": 150})
     live = cerulion.input(Sample)
     out = cerulion.output(EventLog, promise_within_ms=25)
 
@@ -56,7 +56,7 @@ class Events:
         self.record(
             1,
             event.input_name == "samp"
-            and event.policy == {"sample": 3}
+            and event.policy == {"sample": 150}
             and event.count_total >= 1
             and event.dropped >= 1
             and event.buffer_capacity >= 1,
@@ -72,7 +72,7 @@ class Events:
             and event.elapsed_ms > 20
             and event.count_total >= 1,
         )
-        if CASE == "handler_raises" and not self.raised:
+        if CASE == "handler_raises" and not self.raised and self.ticks == 3:
             self.raised = True
             self.raise_order = self.last_order
             raise cerulion.LogicNodeError("fixture handler failure")
