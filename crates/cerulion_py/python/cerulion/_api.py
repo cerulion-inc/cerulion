@@ -5,6 +5,7 @@ that delegate to the native objects and add iteration / context-manager
 / NumPy conveniences.
 """
 
+import numbers
 import threading
 import weakref
 from typing import Any, TypeVar, overload
@@ -339,12 +340,27 @@ class _TypedLoanContext:
         return False
 
 
+_U64_MAX = (1 << 64) - 1
+
+
+def _timeout_ms(timeout_ms):
+    if timeout_ms is None:
+        return None
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, numbers.Integral):
+        raise TypeError(f"timeout_ms must be an int or None, not {type(timeout_ms).__name__}")
+    timeout_ms = int(timeout_ms)
+    if not 0 <= timeout_ms <= _U64_MAX:
+        raise ValueError(f"timeout_ms must be in [0, 2**64), got {timeout_ms}")
+    return timeout_ms
+
+
 class Subscriber:
     def __init__(self, native, schemas=None, schema=None):
         self._native = native
         self._schemas = schemas
         self._schema = schema
         self._next_prev = None
+        self._areceiving = False
 
     @property
     def topic(self):
@@ -369,6 +385,74 @@ class Subscriber:
         native = self._native.receive(timeout_ms)
         return None if native is None else self._frame(native)
 
+    def fileno(self):
+        """The subscriber's wake file descriptor: readable while a wake
+        notification is pending, so ``selectors``, ``select`` and
+        ``loop.add_reader`` can wait on it. After it fires call
+        ``drain_events()``, then ``try_receive()``. It belongs to the
+        subscriber: never read, write or close it. Raises ``TransportError``
+        when the descriptor is not valid."""
+        return self._native.fileno()
+
+    def drain_events(self):
+        """Consume the pending wake notifications, so ``fileno()`` stops
+        reading as ready. A notification can describe a frame already taken:
+        ``try_receive()`` says whether one is queued. Raises
+        ``TransportError`` when they cannot be drained."""
+        self._native.drain_events()
+
+    async def areceive(self, timeout_ms=None):
+        """``receive()`` for ``asyncio``: wait up to ``timeout_ms`` (None =
+        forever) for the next frame and return it, or ``None`` on timeout.
+
+        The event loop thread waits on ``fileno()`` through
+        ``loop.add_reader``: no thread, no sleep loop. One call waits per
+        subscriber at a time (a second raises ``RuntimeError``, even when a
+        frame is queued), and
+        ``fileno()`` must not be registered with the loop by anything else
+        meanwhile. A drain failure raises ``TransportError``. Cancelling the
+        task or a timeout removes the reader."""
+        import asyncio
+
+        timeout_ms = _timeout_ms(timeout_ms)
+        if self._areceiving:
+            raise RuntimeError("another areceive() is already waiting on this subscriber")
+        frame = self.try_receive()
+        if frame is not None or timeout_ms == 0:
+            return frame
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout_ms is None else loop.time() + timeout_ms / 1000
+        fd = self.fileno()
+        woken = asyncio.Event()
+        self._areceiving = True
+        registered = False
+        try:
+            loop.add_reader(fd, woken.set)
+            registered = True
+            while True:
+                frame = self.try_receive()
+                if frame is not None:
+                    return frame
+                remaining = None if deadline is None else deadline - loop.time()
+                if remaining is not None and remaining <= 0:
+                    return None
+                try:
+                    # Not `wait_for`: before Python 3.12 it can return a
+                    # finished wait and swallow a cancellation that arrived
+                    # with it.
+                    async with asyncio.timeout(remaining):
+                        await woken.wait()
+                except TimeoutError:
+                    return self.try_receive()
+                self.drain_events()
+                woken.clear()
+        finally:
+            try:
+                if registered:
+                    loop.remove_reader(fd)
+            finally:
+                self._areceiving = False
+
     def _frame(self, native):
         frame = Frame(native)
         frame._typed = (self._schemas, self._schema) if self._schema is not None else None
@@ -392,6 +476,31 @@ def _advance(subscriber, prev_ref):
         prev.release()
     frame = subscriber.receive(None)
     return frame, None if frame is None else weakref.ref(frame)
+
+
+def wait_any(subscribers, timeout_ms=None):
+    """Wait for a frame on any of ``subscribers``: ``(subscriber, frame)``, or
+    ``None`` once ``timeout_ms`` passes (None = forever, 0 = one non-blocking
+    pass, no subscribers = ``None`` at once).
+
+    Each subscriber is tried in the order given first, so one that already has
+    a frame wins and no other is consumed from. Otherwise one ``poll(2)`` over
+    every subscriber's wake descriptor parks the call with the GIL released,
+    and the order is tried again. A subscriber listed twice counts once."""
+    if isinstance(subscribers, Subscriber):
+        raise TypeError("wait_any() takes a sequence of subscribers, not one subscriber")
+    subscribers = list(subscribers)
+    for subscriber in subscribers:
+        if not isinstance(subscriber, Subscriber):
+            raise TypeError(
+                f"wait_any() takes Subscribers, not {type(subscriber).__name__}"
+            )
+    hit = _native.wait_any([subscriber._native for subscriber in subscribers], _timeout_ms(timeout_ms))
+    if hit is None:
+        return None
+    index, native = hit
+    subscriber = subscribers[index]
+    return subscriber, subscriber._frame(native)
 
 
 class _FrameIterator:

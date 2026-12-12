@@ -9,6 +9,7 @@
 
 use cerulion_core::dynamic::{DynamicError, WalkError};
 use cerulion_core::TransportError as CerTransportError;
+use cerulion_tf::TfMathError as CerTfMathError;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::types::PyAnyMethods;
@@ -67,6 +68,12 @@ create_exception!(
     BagError,
     CerulionError,
     "A recording bag could not be opened or read."
+);
+create_exception!(
+    cerulion,
+    TfMathError,
+    CerulionError,
+    "An SE(3) transform operation refused its input."
 );
 
 /// Map a core [`CerTransportError`] onto the Python exception hierarchy.
@@ -127,6 +134,23 @@ pub(crate) fn map_transport_err(e: CerTransportError) -> PyErr {
         // generic TransportError bucket.
         _ => TransportError::new_err(msg),
     }
+}
+
+pub(crate) fn map_tf_err(py: Python<'_>, error: CerTfMathError) -> PyErr {
+    let kind = match error {
+        CerTfMathError::NonFiniteQuaternion => "NonFiniteQuaternion",
+        CerTfMathError::DegenerateQuaternion { .. } => "DegenerateQuaternion",
+        CerTfMathError::NonFiniteTranslation => "NonFiniteTranslation",
+        CerTfMathError::FractionNotANumber => "FractionNotANumber",
+        CerTfMathError::FractionOutOfRange { .. } => "FractionOutOfRange",
+    };
+    let err = py
+        .get_type::<TfMathError>()
+        .call1((error.to_string(),))
+        .expect("constructing a native exception cannot fail");
+    err.setattr("kind", kind)
+        .expect("setting a native exception kind cannot fail");
+    PyErr::from_value(err)
 }
 
 /// Map every [`cerulion_bag::BagError`] onto Python `BagError`.

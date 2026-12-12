@@ -385,6 +385,7 @@ version = "0.1.0"
 dependencies = [
  "cerulion_bag",
  "cerulion_core",
+ "cerulion_tf",
  "libc",
  "native_ros2_messages",
  "pyo3",
@@ -415,6 +416,13 @@ dependencies = [
  "pyo3-build-config",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "cerulion_tf"
+version = "2.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

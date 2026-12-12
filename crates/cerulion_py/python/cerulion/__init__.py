@@ -36,6 +36,7 @@ try:
         ReleasedFrame,
         SchemaError,
         SchemaMismatch,
+        TfMathError,
         TransportError,
         real_ns,
     )
@@ -45,7 +46,7 @@ except ModuleNotFoundError as _native_exc:
     _HAS_NATIVE = False
 
 if _HAS_NATIVE:
-    from cerulion import msgs
+    from cerulion import msgs, tf
     from cerulion._api import (
         DEFAULT_MAX_PAYLOAD_LEN,
         Frame,
@@ -54,8 +55,9 @@ if _HAS_NATIVE:
         Session,
         Subscriber,
         connect,
+        wait_any,
     )
-    from cerulion._bag import Bag, Record, TopicInfo, open_bag
+    from cerulion._bag import Bag, BagWriter, Record, TopicInfo, create_bag, open_bag
     from cerulion._errors import (
         FatalNodeError,
         InvalidInputError,
@@ -101,6 +103,7 @@ if _HAS_NATIVE:
         "BackpressureEvent",
         "Bag",
         "BagError",
+        "BagWriter",
         "BorrowLimitExceeded",
         "CerulionError",
         "DecodeError",
@@ -142,11 +145,13 @@ if _HAS_NATIVE:
         "Session",
         "State",
         "Subscriber",
+        "TfMathError",
         "TopicInfo",
         "TransportError",
         "TransportNodeError",
         "WireHeader",
         "connect",
+        "create_bag",
         "input",
         "msgs",
         "node",
@@ -157,6 +162,8 @@ if _HAS_NATIVE:
         "rcp",
         "real_ns",
         "state",
+        "tf",
+        "wait_any",
     ]
 else:
     __all__ = [

@@ -35,7 +35,7 @@ use cerulion_core::wire::{
 };
 use indexmap::IndexMap;
 
-use crate::error::{BagError, BagResult};
+use crate::error::{BagError, BagResult, CompressionErrorKind};
 use crate::hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 use crate::record::ChunkCompression;
 use crate::schema::{SchemaDescriptor, RESERVED_PREFIX, SCHEDULER_TRACE_TOPIC, SCHEMA_ENCODING};
@@ -1354,6 +1354,7 @@ impl BagReader {
             total_len: self.bytes().len(),
             reader_id: self.reader_id,
             legacy: None,
+            last_user_log_time: 0,
         })
     }
 
@@ -1404,6 +1405,7 @@ impl BagReader {
                 }
                 if header.compression != "zstd" {
                     return Err(BagError::Compression {
+                        kind: CompressionErrorKind::Unsupported,
                         reason: format!(
                             "chunk uses unsupported compression '{}'",
                             header.compression
@@ -1413,6 +1415,7 @@ impl BagReader {
                 let expected_len = check_zstd_chunk_size(&header, max_chunk)?;
                 let new_total = built.arena.len().checked_add(expected_len).ok_or_else(|| {
                     BagError::Compression {
+                        kind: CompressionErrorKind::LimitExceeded,
                         reason: format!(
                             "total decompressed chunk bytes overflow the {max_bag}-byte limit"
                         ),
@@ -1420,6 +1423,7 @@ impl BagReader {
                 })?;
                 if new_total > max_bag {
                     return Err(BagError::Compression {
+                        kind: CompressionErrorKind::LimitExceeded,
                         reason: format!(
                             "total decompressed chunk bytes ({new_total}) exceed the \
                              {max_bag}-byte reader limit"
@@ -1627,6 +1631,7 @@ impl BagReader {
                                 let new_total = total_decompressed
                                     .checked_add(expected_len)
                                     .ok_or_else(|| BagError::Compression {
+                                        kind: CompressionErrorKind::LimitExceeded,
                                         reason: format!(
                                             "total decompressed chunk bytes overflow the \
                                              {max_bag}-byte limit"
@@ -1634,6 +1639,7 @@ impl BagReader {
                                     })?;
                                 if new_total > max_bag {
                                     return Err(BagError::Compression {
+                                        kind: CompressionErrorKind::LimitExceeded,
                                         reason: format!(
                                             "total decompressed chunk bytes ({new_total}) exceed \
                                              the {max_bag}-byte reader limit"
@@ -1646,6 +1652,7 @@ impl BagReader {
                                 scan_chunk_body(&decompressed, &mut schemas, &mut channels)?;
                             } else {
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::Unsupported,
                                     reason: format!(
                                         "chunk uses unsupported compression '{}'",
                                         header.compression
@@ -1710,6 +1717,7 @@ impl BagReader {
             total_len: bytes.len(),
             reader_id: self.reader_id,
             legacy,
+            last_user_log_time: 0,
         })
     }
 
@@ -1802,10 +1810,12 @@ impl BagReader {
                 map_base: bytes.as_ptr() as usize,
                 map_len: bytes.len(),
                 end_offset: data_end,
+                last_log_time: 0,
             },
             total_len: bytes.len(),
             reader_id: self.reader_id,
             legacy,
+            last_user_log_time: 0,
         })
     }
 
@@ -2347,6 +2357,7 @@ fn check_zstd_chunk_size(
 ) -> BagResult<usize> {
     let expected_len =
         usize::try_from(header.uncompressed_size).map_err(|_| BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
             reason: format!(
                 "zstd chunk claims uncompressed_size {} bytes, exceeding platform address space",
                 header.uncompressed_size
@@ -2354,6 +2365,7 @@ fn check_zstd_chunk_size(
         })?;
     if expected_len > max_chunk_bytes {
         return Err(BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
             reason: format!(
                 "zstd chunk claims uncompressed_size {} bytes, exceeding the {}-byte limit",
                 header.uncompressed_size, max_chunk_bytes
@@ -2374,6 +2386,7 @@ fn decompress_zstd_chunk(
     let mut out = vec![0u8; expected_len];
     let n = zstd::zstd_safe::decompress(out.as_mut_slice(), compressed).map_err(|code| {
         BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!(
                 "zstd chunk decompression failed (claimed uncompressed_size {}): {}",
                 header.uncompressed_size,
@@ -2383,6 +2396,7 @@ fn decompress_zstd_chunk(
     })?;
     if n != expected_len {
         return Err(BagError::Compression {
+            kind: CompressionErrorKind::Codec,
             reason: format!(
                 "zstd chunk decompressed to {n} bytes, expected {expected_len} from chunk header"
             ),
@@ -2892,6 +2906,7 @@ impl<'a> BoundedMessageIter<'a> {
                             Some(n) => {
                                 self.done = true;
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::LimitExceeded,
                                     reason: format!(
                                         "total decompressed chunk bytes ({n}) exceed the \
                                          {}-byte reader limit",
@@ -2902,6 +2917,7 @@ impl<'a> BoundedMessageIter<'a> {
                             None => {
                                 self.done = true;
                                 return Err(BagError::Compression {
+                                    kind: CompressionErrorKind::LimitExceeded,
                                     reason: format!(
                                         "total decompressed chunk bytes overflow the {}-byte limit",
                                         self.max_bag_bytes
@@ -2925,6 +2941,7 @@ impl<'a> BoundedMessageIter<'a> {
                     } else {
                         self.done = true;
                         return Err(BagError::Compression {
+                            kind: CompressionErrorKind::Unsupported,
                             reason: format!(
                                 "chunk uses unsupported compression '{}'",
                                 header.compression
@@ -3015,6 +3032,7 @@ struct FrameWalker<'a> {
     map_len: usize,
     /// The absolute file offset of the data section's end.
     end_offset: usize,
+    last_log_time: u64,
 }
 
 impl<'a> FrameWalker<'a> {
@@ -3032,6 +3050,7 @@ impl<'a> FrameWalker<'a> {
             map_base,
             map_len,
             end_offset: start + data_section.len(),
+            last_log_time: 0,
         }
     }
 
@@ -3136,6 +3155,7 @@ impl<'a> FrameWalker<'a> {
                             len: payload.len(),
                         },
                     };
+                    self.last_log_time = header.log_time;
                     return Ok(Some((header.channel_id, payload, span)));
                 }
                 Record::Chunk { header, data } => {
@@ -3200,6 +3220,7 @@ impl<'a> FrameWalker<'a> {
                         });
                     } else {
                         return Err(BagError::Compression {
+                            kind: CompressionErrorKind::Unsupported,
                             reason: format!(
                                 "chunk uses unsupported compression '{}'",
                                 header.compression
@@ -3238,6 +3259,7 @@ pub struct UserFrameWalk<'a> {
     reader_id: u64,
     /// For a version 1 bag: where each of its user frames was upgraded to.
     legacy: Option<&'a LegacyFrames>,
+    last_user_log_time: u64,
 }
 
 impl UserFrameWalk<'_> {
@@ -3258,6 +3280,7 @@ impl UserFrameWalk<'_> {
                             .decompressed_chunks
                             .get()
                             .map_or(0, |d| d.arena.len());
+                        self.last_user_log_time = self.walker.last_log_time;
                         return Ok(Some((
                             channel_id,
                             FrameSpan {
@@ -3285,6 +3308,7 @@ impl UserFrameWalk<'_> {
                     }
                 }
             }
+            self.last_user_log_time = self.walker.last_log_time;
             return Ok(Some((channel_id, span)));
         }
         Ok(None)
@@ -3295,6 +3319,15 @@ impl UserFrameWalk<'_> {
     /// underlying walk validates the mapping before yielding).
     pub fn topic(&self, channel_id: u16) -> &str {
         self.walker.topic(channel_id)
+    }
+
+    /// The MCAP `log_time` (ns) of the frame [`next_user_frame`](Self::next_user_frame)
+    /// yielded last: the time the recorder stamped, which is not the wire
+    /// header's `timestamp_ns`. `0` before the first frame; a skipped reserved
+    /// message does not change it. A walk resumed from a [`WalkPosition`]
+    /// starts again at `0` until its next frame.
+    pub fn last_log_time(&self) -> u64 {
+        self.last_user_log_time
     }
 
     /// The absolute bag offset this walk has read up to — the
@@ -3526,5 +3559,90 @@ mod advise_behind_tests {
             "the sweep left more than a tail uncovered"
         );
         assert!(covered <= (map_len & !(P - 1)));
+    }
+}
+
+#[cfg(test)]
+mod log_time_tests {
+    use super::BagReader;
+    use crate::{BagWriter, BagWriterConfig, TopicSchema, NONDETERMINISM_TOPIC};
+
+    fn topic(name: &str) -> TopicSchema {
+        TopicSchema {
+            topic: name.into(),
+            schema_name: "std_msgs/UInt8".into(),
+            schema_hash: 0xA,
+            wire_fixed_size: 0,
+        }
+    }
+
+    fn temp_bag(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cerulion_reader_log_time_{label}_{}.mcap",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn walk_yields_the_recorded_log_time_across_chunks_and_resumes() {
+        let path = temp_bag("chunks");
+        let mut writer = BagWriter::create(
+            &path,
+            BagWriterConfig::default(),
+            &[topic("/a"), topic("/b")],
+        )
+        .unwrap();
+        let written = [("/a", 500u64, 7u64), ("/b", 100, 8), ("/a", 300, 9)];
+        for (i, (name, log, publish)) in written.into_iter().enumerate() {
+            writer
+                .write_message(name, i as u32, log, publish, &[&[i as u8; 4]])
+                .unwrap();
+            if i == 1 {
+                writer.flush_chunk().unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let mut walk = reader.user_frames().unwrap();
+        assert_eq!(walk.last_log_time(), 0, "no frame yielded yet");
+        let mut seen = Vec::new();
+        while let Some((channel, _span)) = walk.next_user_frame().unwrap() {
+            seen.push((walk.topic(channel).to_string(), walk.last_log_time()));
+            walk = reader.resume_user_frames(walk.into_position()).unwrap();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("/a".to_string(), 500),
+                ("/b".to_string(), 100),
+                ("/a".to_string(), 300)
+            ]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_skipped_reserved_message_does_not_change_the_last_log_time() {
+        let path = temp_bag("reserved");
+        let mut writer =
+            BagWriter::create(&path, BagWriterConfig::default(), &[topic("/a")]).unwrap();
+        writer.write_message("/a", 0, 500, 500, &[&[1; 4]]).unwrap();
+        writer
+            .write_message(NONDETERMINISM_TOPIC, 1, 900, 900, &[&[2; 4]])
+            .unwrap();
+        writer.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let mut walk = reader.user_frames().unwrap();
+        assert!(walk.next_user_frame().unwrap().is_some());
+        assert_eq!(walk.last_log_time(), 500);
+        assert!(walk.next_user_frame().unwrap().is_none());
+        assert_eq!(
+            walk.last_log_time(),
+            500,
+            "the trailing reserved message was skipped"
+        );
+        std::fs::remove_file(&path).ok();
     }
 }
