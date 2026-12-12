@@ -146,9 +146,7 @@ impl<D: Definition> PluginNode for PythonNode<D> {
         true
     }
     fn external_source(&mut self) -> TransportResult<ExternalSourceV1> {
-        Err(node_error(
-            "Python node does not declare an external source".into(),
-        ))
+        self.host.external_source().map_err(node_error)
     }
 }
 impl<D: Definition> Drop for PythonNode<D> {
@@ -176,6 +174,14 @@ pub(crate) fn loan_request(layout: &WireLayout, hash: u64) -> Result<LoanRequest
         variable_count: count,
         alignment: cerulion_core::shm_runtime::FRAME_ALIGN as u32,
     })
+}
+
+#[doc(hidden)]
+pub fn is_external(info: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(info.strip_suffix(&[0]).unwrap_or(info))
+        .ok()
+        .and_then(|info| info["policy"]["external"].as_bool())
+        == Some(true)
 }
 
 /// Cold wire facts are resolved by the same canonical layout hash as init;
@@ -299,6 +305,15 @@ macro_rules! export_stable_node {
             shape: __cer_python_shape, capture: __cer_python_capture, restore: __cer_python_restore,
             inline_safe: __cer_python_inline, probe: __cer_python_probe,
         };
+        unsafe extern "C" fn __cer_python_external(handle: $crate::cerulion_core::node_abi::NodeHandle, output: *mut $crate::cerulion_core::node_abi::ExternalSourceV1) -> $crate::cerulion_core::node_abi::Status {
+            // SAFETY (U12): the ABI caller supplies synchronous output storage;
+            // the shared export adapter checks the pointer before writing.
+            unsafe { __cer_python_nodes().external(handle, output) }
+        }
+        static __CER_PYTHON_EXTERNAL: $crate::cerulion_core::node_abi::ExternalApiV1 = $crate::cerulion_core::node_abi::ExternalApiV1 {
+            header: $crate::cerulion_core::node_abi::TableHeaderV1::for_type::<$crate::cerulion_core::node_abi::ExternalApiV1>(),
+            describe: __cer_python_external,
+        };
         fn __cer_python_api() -> *const $crate::cerulion_core::node_abi::NodeApiV1 {
             static API: ::std::sync::OnceLock<&'static $crate::cerulion_core::node_abi::NodeApiV1> = ::std::sync::OnceLock::new();
             static METADATA: ::std::sync::OnceLock<::std::result::Result<::std::ffi::CString, ::std::string::String>> = ::std::sync::OnceLock::new();
@@ -311,14 +326,19 @@ macro_rules! export_stable_node {
                         // diagnostic. No schema lookup may panic bootstrap.
                         Err(_) => $info.strip_suffix(&[0]).unwrap_or($info),
                     };
+                    let (external_cap, external) = if $crate::stable::is_external($info) {
+                        ($crate::cerulion_core::node_abi::capability::EXTERNAL, &__CER_PYTHON_EXTERNAL as *const _)
+                    } else {
+                        (0, ::std::ptr::null())
+                    };
                     // hot-path-alloc-ok: one immutable table per loaded Python library.
                     ::std::boxed::Box::leak(::std::boxed::Box::new($crate::cerulion_core::node_abi::NodeApiV1 {
                         header: $crate::cerulion_core::node_abi::TableHeaderV1::for_type::<$crate::cerulion_core::node_abi::NodeApiV1>(),
                         metadata: $crate::cerulion_core::node_abi::Bytes { ptr: bytes.as_ptr(), len: bytes.len() as u64 },
                         required_host_capabilities: $crate::stable::required_capabilities::<__CerPythonDefinition>(),
-                        capabilities: $crate::cerulion_core::node_abi::capability::STATE,
+                        capabilities: $crate::cerulion_core::node_abi::capability::STATE | external_cap,
                         create: __cer_python_create, tick: __cer_python_tick, shutdown: __cer_python_shutdown, destroy: __cer_python_destroy,
-                        copy_error: __cer_python_error, query_extension: __cer_python_extension, state: &__CER_PYTHON_STATE, external: ::std::ptr::null(),
+                        copy_error: __cer_python_error, query_extension: __cer_python_extension, state: &__CER_PYTHON_STATE, external,
                     }))
                 }) as *const _
             }) {

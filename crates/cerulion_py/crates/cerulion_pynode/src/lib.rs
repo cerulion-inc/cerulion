@@ -28,6 +28,7 @@ use cerulion_core::graph::node::{
 use cerulion_core::graph::params::{
     params_from_json, resolve_params, ParamSpec, ParamType, ParamValue, ParamValues,
 };
+use cerulion_core::node_abi::{external, ExternalSourceV1};
 use cerulion_core::scheduler::{LivelinessCause, LivelinessState};
 use cerulion_core::state::StateError;
 use cerulion_core::transport::subscriber::RawInputView;
@@ -51,11 +52,14 @@ use std::sync::{Once, OnceLock};
 pub use cerulion_core;
 
 mod backend;
+mod raw_ingress;
 pub mod stable;
 mod state;
 
 #[doc(hidden)]
 pub use state::HostSpec;
+
+use raw_ingress::{HostRawIngress, HostRawPublisher, RawPorts};
 
 fn builtin_schemas() -> Vec<MessageSchema> {
     native_ros2_messages::BUILTIN_MSGS
@@ -195,6 +199,7 @@ fn python_failure(error: PyErr) -> HostError {
 struct HostCtx {
     active: Arc<AtomicBool>,
     services: ContextServices,
+    raw_ports: raw_ingress::PortAccess,
 }
 
 impl HostCtx {
@@ -231,6 +236,13 @@ impl HostCtx {
 
     fn request_shutdown(&self) -> PyResult<()> {
         self.with_services(ContextServices::request_shutdown)
+    }
+
+    fn raw_ingress(&self) -> PyResult<HostRawIngress> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err("node context is no longer alive"));
+        }
+        raw_ingress::open_ingress(&self.raw_ports)
     }
 }
 
@@ -678,6 +690,8 @@ fn install_host_module(py: Python<'_>) -> PyResult<()> {
     module.add_class::<HostCtx>()?;
     module.add_class::<HostTick>()?;
     module.add_class::<HostFrame>()?;
+    module.add_class::<HostRawIngress>()?;
+    module.add_class::<HostRawPublisher>()?;
     py.import("sys")?
         .getattr("modules")?
         .set_item("cerulion_pynode._host", module)?;
@@ -784,6 +798,8 @@ fn initialize_python() -> Result<(), String> {
 pub struct Host {
     ctx: Box<NodeContext>,
     ctx_active: Arc<AtomicBool>,
+    raw_ports: RawPorts,
+    external: Option<Result<ExternalSourceV1, String>>,
     runtime: Py<PyAny>,
     schemas: Rc<SchemaSet>,
     input_names: Vec<String>,
@@ -830,15 +846,20 @@ impl Drop for CtxActiveGuard<'_> {
     }
 }
 
-// SAFETY: Hosts are only entered while CPython's process-wide GIL is held.
-// The ABI map may move a Host between callers, but no Host state is accessed
-// concurrently; the embedded interpreter and NodeContext remain serialized by
-// that GIL invariant.
+// SAFETY: Hosts are entered under CPython's process-wide GIL for all Python
+// callbacks and interpreter state, while `raw_ports` is internally synchronized
+// by a `Mutex` so `Host::drop` can close raw publishers without holding the
+// GIL. The ABI map may move a Host between callers, and no unsynchronized Host
+// state is accessed concurrently.
 unsafe impl Send for Host {}
 
 impl Drop for Host {
     fn drop(&mut self) {
         self.ctx_active.store(false, Ordering::Release);
+        self.raw_ports.close();
+        Python::attach(|py| {
+            let _ = self.runtime.call_method0(py, "_release_handles");
+        });
     }
 }
 
@@ -1244,6 +1265,7 @@ impl Host {
     fn bind_host_spec(
         class: &Bound<'_, PyAny>,
         spec: &HostSpec,
+        info: &[u8],
         module_name: &str,
         inputs: &[String],
         ctx: &mut NodeContext,
@@ -1260,10 +1282,10 @@ impl Host {
         let declared = HostSpec::parse(declared.as_bytes(), module_name)
             .map_err(|error| format!("invalid Python host spec: {error}"))?;
         spec.check_declaration(&declared, inputs.len())?;
-        if spec.external() {
+        if spec.external() != crate::stable::is_external(info) {
             return Err(
-                "this cerulion_pynode does not host external Python nodes; rebuild the node with \
-                 a matching cerulion"
+                "node metadata is stale: baked host spec external flag disagrees with baked info; \
+                 rebuild the node with `cerulion node build`"
                     .into(),
             );
         }
@@ -1327,6 +1349,7 @@ impl Host {
             let accumulate_caps = Self::bind_host_spec(
                 &classes[0].1,
                 &spec,
+                info,
                 module_name,
                 &metadata.input_names,
                 &mut ctx,
@@ -1340,11 +1363,13 @@ impl Host {
                 active: &ctx_active,
                 armed: true,
             };
+            let raw_ports = RawPorts::new(ctx.raw_ingress());
             let host_ctx = Py::new(
                 py,
                 HostCtx {
                     active: Arc::clone(&ctx_active),
                     services: ctx.services(),
+                    raw_ports: raw_ports.access(),
                 },
             )
             .map_err(python_error)?;
@@ -1376,6 +1401,8 @@ impl Host {
             let mut host = Self {
                 ctx,
                 ctx_active: Arc::clone(&ctx_active),
+                raw_ports,
+                external: None,
                 runtime,
                 schemas: Rc::new(schemas),
                 input_names: metadata.input_names,
@@ -1931,7 +1958,42 @@ impl Host {
         })
     }
 
+    /// Query and cache the node's source once. A doorbell fd is handed off
+    /// exactly once by the Python callback, even if the ABI is queried again.
+    pub fn external_source(&mut self) -> Result<ExternalSourceV1, String> {
+        if !self.ctx_active.load(Ordering::Acquire) {
+            return Err("node context is no longer alive".into());
+        }
+        self.external
+            .get_or_insert_with(|| {
+                let (kind, fd) = Python::attach(|py| {
+                    self.runtime
+                        .call_method0(py, "external_source")
+                        .and_then(|source| source.extract::<(String, i32)>(py))
+                        .map_err(python_error)
+                })?;
+                let (kind, flags) = match kind.as_str() {
+                    "device_fd" if fd >= 0 => (external::DEVICE_FD, 0),
+                    "doorbell_fd" if fd >= 0 => (
+                        external::DOORBELL_FD,
+                        external::HOST_CLOSES | external::RETAIN_PROCESS,
+                    ),
+                    "host_driven" if fd == -1 => (external::HOST_DRIVEN, 0),
+                    _ => return Err("invalid external source kind or fd".into()),
+                };
+                Ok(ExternalSourceV1 {
+                    kind,
+                    flags,
+                    fd: i64::from(fd),
+                })
+            })
+            .clone()
+    }
+
     pub fn shutdown(&mut self) -> Result<(), HostError> {
+        if !self.ctx_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let result = Python::attach(|py| {
             self.runtime
                 .call_method0(py, "shutdown")
@@ -1939,6 +2001,7 @@ impl Host {
             Ok(())
         });
         self.ctx_active.store(false, Ordering::Release);
+        self.raw_ports.close();
         result
     }
 }

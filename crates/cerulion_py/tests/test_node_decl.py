@@ -910,7 +910,7 @@ def test_every_clock_reaches_the_node_through_its_context():
 
     node = cerulion._Runtime(Clocked, _Clocks(), _schema_set()).instance
     assert (node.now_ns(), node.virt_ns(), node.ext_ns(), node.real_ns()) == (7, 7, None, 11)
-    assert isinstance(_Clocks(), cerulion.NodeContext)
+    assert isinstance(node._cer_ctx, cerulion.NodeContext)
     assert not isinstance(object(), cerulion.NodeContext)
 
 

@@ -16,6 +16,7 @@
 // extension module; its unit tests run here (see `align.rs`).
 #[path = "../../src/align.rs"]
 mod align;
+mod external;
 mod graph;
 mod pinned;
 mod state;
@@ -130,9 +131,17 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
         .map(|(m, r)| (m.as_str(), r))
         .unwrap_or(("", &[]));
     match mode {
-        "publish" | "subscribe" | "publish-typed" | "subscribe-typed" | "host-pynode"
-        | "write-bag" | "publish-hold" | "host-pynode-pinned" | "host-pynode-graph"
-        | "host-pynode-state" => {}
+        "publish"
+        | "subscribe"
+        | "publish-typed"
+        | "subscribe-typed"
+        | "host-pynode"
+        | "write-bag"
+        | "publish-hold"
+        | "host-pynode-pinned"
+        | "host-pynode-graph"
+        | "host-pynode-state"
+        | "host-pynode-external" => {}
         _ => return Err(format!("unknown mode '{mode}'\n{USAGE}")),
     }
     if mode == "host-pynode-pinned" {
@@ -146,8 +155,12 @@ fn parse_cli(argv: &[String]) -> Result<(&str, Args), String> {
             },
         ));
     }
-    if mode == "host-pynode-graph" {
-        graph::parse(rest)?;
+    if mode == "host-pynode-graph" || mode == "host-pynode-external" {
+        if mode == "host-pynode-graph" {
+            graph::parse(rest)?;
+        } else {
+            external::parse(rest)?;
+        }
         return Ok((
             mode,
             Args {
@@ -268,6 +281,7 @@ fn run() -> Result<ExitCode, String> {
         "host-pynode" => cmd_host_pynode(&mgr, &argv[1..]),
         "host-pynode-pinned" => pinned::run(&mgr, &argv[1]),
         "host-pynode-state" => state::run(&mgr, &argv[1..]),
+        "host-pynode-external" => external::run(&mgr, &argv[1..]),
         _ => unreachable!("mode already validated"),
     }
 }

@@ -120,6 +120,13 @@ impl Context {
         }
     }
 
+    pub(crate) fn raw_ingress(&self) -> Option<plugin::RawIngress> {
+        match self {
+            Self::Native(c) => c.raw_ingress().ok(),
+            Self::Plugin(c, _) => c.raw_ingress().ok(),
+        }
+    }
+
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         match self {
             Self::Native(c) => c.clock(),

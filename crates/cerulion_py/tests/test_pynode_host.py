@@ -1,10 +1,12 @@
 import ctypes
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
 import sysconfig
+import time
 
 import pytest
 
@@ -1639,3 +1641,133 @@ print(api.capabilities, api.required, api.state is not None, api.external is Non
         check=True, capture_output=True, text=True, env=env, timeout=60,
     )
     assert result.stdout.split() == ["1", "4", "True", "True"]
+
+
+def _run_external(tmp_path, case, pipe=None, ring=b""):
+    assert FIXTURE is not None
+    prefix = f"py-external-{case}"
+    graph = tmp_path / "external.yaml"
+    graph.write_text(f"""prefix: {prefix}
+nodes:
+  - id: ext
+    type: parity_external
+    outputs:
+      - {{name: out, schema: geometry_msgs/Vector3}}
+""")
+    env = _parity_env(case)
+    topic = f"/{prefix}/ext/out"
+    if case in ("raw", "raw_init_fail"):
+        topic = f"/{prefix}/ingress"
+        env["CERULION_TEST_RAW_TOPIC"] = topic
+    argv = [FIXTURE, "host-pynode-external", _parity_path("external"), str(graph), case, topic]
+    if pipe is None:
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+
+    read_fd, write_fd = pipe
+    env["CERULION_TEST_EXTERNAL_FD"] = str(read_fd)
+    env["CERULION_LIVE_SPIN_US"] = "0"
+    env["CERULION_MONITOR_WAIT"] = "0"
+    with subprocess.Popen(
+        argv, env=env, pass_fds=(read_fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        assert child.stdout is not None
+        ready = b""
+        deadline = time.monotonic() + 30
+        try:
+            while b"waitset_ready\n" not in ready:
+                remaining = max(deadline - time.monotonic(), 0)
+                if not select.select([child.stdout], [], [], remaining)[0]:
+                    raise TimeoutError("fixture did not attach its WaitSet")
+                chunk = os.read(child.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                ready += chunk
+            else:
+                assert os.write(write_fd, ring) == len(ring)
+            out, err = child.communicate(timeout=30)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    return subprocess.CompletedProcess(argv, child.returncode, (ready + out).decode(), err.decode())
+
+
+def _external_frames(result, source):
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    lines = result.stdout.splitlines()
+    assert lines[:3] == ["external capability=true table=true", f"source={source}", f"source={source}"]
+    return [bytes.fromhex(line.split(" raw=")[1]) for line in lines if line.startswith("step=0 raw=")]
+
+
+def test_nonexternal_python_table_has_no_external_extension():
+    assert FIXTURE is not None
+    result = subprocess.run(
+        [FIXTURE, "host-pynode-external", _parity_path("core"), "-", "table", "-"],
+        env=_parity_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert result.stdout.splitlines() == ["external capability=false table=false"]
+
+
+def test_python_host_driven_source_delivers_on_graph_trigger(tmp_path):
+    result = _run_external(tmp_path, "host")
+    [frame] = _external_frames(result, "host_driven")
+    assert struct.unpack_from("<ddd", frame, 40) == (1.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("case", "source", "ring", "value"),
+    [("device", "device_fd", b"\x27", 39.0), ("doorbell", "doorbell_fd", b"\x27\x31", 1.0)],
+)
+def test_python_fd_source_wakes_the_real_live_waitset(tmp_path, case, source, ring, value):
+    read_fd, write_fd = os.pipe()
+    try:
+        result = _run_external(tmp_path, case, (read_fd, write_fd), ring)
+    finally:
+        os.close(write_fd)
+        os.close(read_fd)
+    [frame] = _external_frames(result, source)
+    assert struct.unpack_from("<ddd", frame, 40) == (value, 0.0, 0.0)
+    assert "waitset_ready" in result.stdout
+    assert "step=1 raw=" not in result.stdout
+
+
+def test_python_raw_ingress_delivers_exact_frames_and_closes_at_shutdown(tmp_path):
+    result = _run_external(tmp_path, "raw")
+    frames = _external_frames(result, "host_driven")
+
+    def wire(seq, ts, values):
+        return struct.pack("<QIIIIQQddd", 15293913555552287199, 64, 64, 0, seq, ts, 0, *values)
+
+    assert frames == [
+        wire(41, 97, (1.0, 2.0, 3.0)),
+        wire(73, 101, (-4.0, 5.0, 6.0)),
+        wire(42, 1_000_000, (7.0, 8.0, 9.0)),
+    ]
+    assert "shutdown_raw_published=1" in result.stdout
+    assert "raw_publishers_after_shutdown=0" in result.stdout
+    assert "shutdown_publishers_after_shutdown=0" in result.stdout
+    assert "escaped_handles_refused=true" in result.stdout
+
+
+def test_python_raw_ingress_closes_publishers_when_init_fails(tmp_path):
+    result = _run_external(tmp_path, "raw_init_fail")
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    assert "raw_publishers_after_init_failure=0" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [("negative", "fd must be in"), ("invalid", "must return an ExternalSource")],
+)
+def test_invalid_external_source_refuses_live_graph_launch(tmp_path, case, message):
+    result = _run_external(tmp_path, case)
+    assert result.returncode != 0
+    assert result.stdout.splitlines()[:3] == [
+        "external capability=true table=true", "source=none", "source=none",
+    ]
+    assert message in result.stderr
+    assert "external" in result.stderr.lower() and "launch" in result.stderr.lower()

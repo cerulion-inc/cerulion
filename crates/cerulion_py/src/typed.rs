@@ -217,11 +217,13 @@ impl PySchemaSet {
         self.resolve_frame_bytes(py, bytes, name)
     }
 
+    #[pyo3(signature = (name, var_lens, timestamp_ns, sequence=0))]
     fn begin_frame(
         &self,
         name: &str,
         var_lens: Vec<usize>,
         timestamp_ns: u64,
+        sequence: u32,
     ) -> PyResult<Vec<u8>> {
         let layout = self
             .inner
@@ -239,9 +241,10 @@ impl PySchemaSet {
         // then shift the frame to the front (offsets are payload-relative).
         let mut frame = vec![0; total + MAX_FIELD_ALIGN];
         let start = frame.as_ptr().align_offset(MAX_FIELD_ALIGN);
-        encoder
+        let mut cursor = encoder
             .begin(&mut frame[start..start + total], &var_lens, timestamp_ns)
             .map_err(|e| Python::attach(|py| map_dynamic_err(py, e)))?;
+        cursor.set_sequence(sequence);
         frame.drain(..start);
         frame.truncate(total);
         Ok(frame)

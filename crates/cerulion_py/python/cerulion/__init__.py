@@ -71,6 +71,11 @@ if _HAS_NATIVE:
         PromiseWithinEvent,
         on_event,
     )
+    from cerulion._external import (
+        ExternalSource as ExternalSource,
+        RawIngress as RawIngress,
+        RawPublisher as RawPublisher,
+    )
     from cerulion._node import (
         Accumulated,
         Input,
@@ -101,6 +106,7 @@ if _HAS_NATIVE:
         "DecodeError",
         "EncodeError",
         "ExpectWithinEvent",
+        "ExternalSource",
         "FatalNodeError",
         "Frame",
         "Input",
@@ -118,6 +124,8 @@ if _HAS_NATIVE:
         "Param",
         "PromiseWithinEvent",
         "Publisher",
+        "RawIngress",
+        "RawPublisher",
         "RcpAuthError",
         "RcpClient",
         "RcpError",
