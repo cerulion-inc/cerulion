@@ -65,8 +65,11 @@ declarations resolve against the same workspace used by the graph runtime.
 At run time a Python node resolves schemas against `CERULION_WORKSPACE` when it
 is set, otherwise against the workspace that contains its `nodes/<type>/`
 directory, so `cerulion graph run` works from any subdirectory.
-A Python node exports no state capture or restore: it behaves like a Rust node
-that declares no state, so it starts from `init` on every run.
+A Python node exports the same state boundary as a Rust node. Its
+`cerulion.state(...)` fields, or its `capture_state()` and `restore_state()`
+hooks, are what a Flashback anchor captures and restores; a node that declares
+neither holds no state, like a Rust node that declares none, and starts from
+`init` on every run.
 Its inputs follow the same discipline as a Rust node's: a periodic node reads
 the latest frame of each input on every tick, and a tick with no new frame
 re-reads the last one; a `trigger=True` input is served one frame per fire; a
@@ -703,9 +706,18 @@ with RcpClient(
 - `read_graph()` reads `robot://graph` as a JSON object, `read_state(name)`
   reads `robot://state/<name>` (parsing JSON when valid and returning the raw
   text string otherwise, such as plain-text `std_msgs/String` values),
-  `list_tools()` lists advertised tools across pagination cursors,
-  `call_tool(name, args=None)` invokes a tool, `estop(reason=None)` engages the
-  e-stop latch, and `clear_estop(**kwargs)` calls `estop_clear`.
+  `read_resource(uri)` reads any advertised text resource URI,
+  `list_resources()` lists advertised resources across pagination cursors,
+  `ping()` sends the MCP `ping` request, `list_tools()` lists advertised tools
+  across pagination cursors, `call_tool(name, args=None)` invokes a tool,
+  `estop(reason=None)` engages the e-stop latch, and `clear_estop(**kwargs)`
+  calls `estop_clear`.
+- `subscribe_resource(uri)` / `unsubscribe_resource(uri)` (and the
+  `subscribe_graph()` / `unsubscribe_graph()` helpers for `robot://graph`)
+  manage MCP resource subscriptions. `listen_notifications(timeout=None,
+  max_events=None)` streams `RcpNotification` dicts from the session's
+  standalone GET SSE channel, tracking `Last-Event-ID` across calls in the same
+  session and replying to server `ping` requests automatically.
 
 RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 

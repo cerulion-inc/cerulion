@@ -5710,7 +5710,7 @@ jobs:
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: |
           set -eu
-          for manifest in fixtures/pynodes/*/Cargo.toml fixtures/pynodes/shared/nodes/*/Cargo.toml; do
+          for manifest in fixtures/pynodes/*/Cargo.toml fixtures/pynodes/shared/nodes/*/Cargo.toml fixtures/pynodes/parity/nodes/*/Cargo.toml; do
             CARGO_TARGET_DIR="$PWD/target/pynodes" cargo build --timings --release --manifest-path "$manifest"
           done
           cd ../..

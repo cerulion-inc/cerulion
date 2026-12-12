@@ -134,12 +134,14 @@ pub fn generate_python_lib_rs(
         "// SPDX-License-Identifier: AGPL-3.0-only
 // CERULION:INFO_START
 static INFO_BYTES: &[u8] = b\"{escaped}\\0\";
+static HOST_SPEC: &[u8] = b\"\\0\";
 {schemas_line}// CERULION:INFO_END
 
 cerulion_pynode::export_node! {{
     module: \"node\",
 {sys_path},
-    info: INFO_BYTES
+    info: INFO_BYTES,
+    host_spec: HOST_SPEC
 }}
 ",
         escaped = info_text.replace('\\', "\\\\").replace('"', "\\\""),

@@ -14,7 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-cerulion_core = { path = "../../cerulion_core" }
+cerulion_core = { path = "../../cerulion_core", features = ["test-helpers"] }
 cerulion_bag = { path = "../../cerulion_bag" }
 native_ros2_messages = { path = "../../native_ros2_messages" }
 indexmap = "=2.14.0"

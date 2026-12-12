@@ -316,4 +316,9 @@ loan until released; dynamic variable frames use the explicit adaptive spill
 callback. The host supplies sequence and clock stamps. Python metadata requires
 process retention because CPython caches node-local pyclass code and retained
 memoryviews may still hold leases after a failed tick. Python nodes advertise
-no state or external-source capability and restart from init.
+the state capability: each callback leaves its `cerulion.state` fields encoded
+in a Rust-owned checkpoint image, so capture copies that image and the host
+accumulator records without entering CPython, and restore validates the whole
+anchor before Python state or any accumulator changes. A Python node with an
+`input(accumulate=True)` requires the host's accumulate capability. Python
+nodes advertise no external-source capability.
