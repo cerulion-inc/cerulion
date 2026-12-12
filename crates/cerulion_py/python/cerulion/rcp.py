@@ -9,10 +9,13 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import math
 import ssl
+import time
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, NotRequired, Self, TypedDict
 from urllib.parse import urlsplit
 
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
@@ -108,6 +111,14 @@ class RcpEstopError(RcpRefusalError):
 
 class RcpTransportError(RcpError):
     """HTTP, socket, timeout, SSE framing, or JSON protocol error."""
+
+
+class RcpNotification(TypedDict):
+    """A decoded MCP JSON-RPC notification."""
+
+    jsonrpc: str
+    method: str
+    params: NotRequired[dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -266,6 +277,67 @@ def _parse_sse_data_payload(data_lines: list[str]) -> Any:
         raise RcpTransportError(f"invalid JSON in SSE event: {exc}", payload=raw) from exc
 
 
+class _SseNotificationParser:
+    def __init__(self, last_event_id: str | None = None) -> None:
+        self._data_lines: list[str] = []
+        self.last_event_id: str | None = last_event_id
+        self._pending_id: str | None = None
+        self._has_pending_id = False
+
+    def feed(self, raw_line: bytes) -> RcpNotification | tuple[str, Any] | None:
+        try:
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError as exc:
+            raise RcpTransportError("invalid UTF-8 in SSE event") from exc
+        if not line:
+            return self._dispatch()
+        if line.startswith(":"):
+            return None
+        field, sep, value = line.partition(":")
+        if sep and value.startswith(" "):
+            value = value[1:]
+        if field == "data":
+            self._data_lines.append(value)
+        elif field == "id" and "\x00" not in value:
+            self._pending_id = value
+            self._has_pending_id = True
+        return None
+
+    def _dispatch(self) -> RcpNotification | tuple[str, Any] | None:
+        data_lines, self._data_lines = self._data_lines, []
+        if self._has_pending_id:
+            self.last_event_id = self._pending_id
+            self._pending_id = None
+            self._has_pending_id = False
+        message = _parse_sse_data_payload(data_lines)
+        if message is None:
+            return None
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            raise RcpTransportError(
+                "unexpected JSON-RPC notification shape in SSE", payload=message
+            )
+        method = message.get("method")
+        if "id" in message:
+            if method == "ping":
+                return ("ping", message["id"])
+            raise RcpTransportError(
+                "unexpected JSON-RPC notification shape in SSE", payload=message
+            )
+        if not isinstance(method, str) or not method:
+            raise RcpTransportError(
+                "unexpected JSON-RPC notification shape in SSE", payload=message
+            )
+        notification: RcpNotification = {"jsonrpc": "2.0", "method": method}
+        if "params" in message:
+            params = message["params"]
+            if not isinstance(params, dict):
+                raise RcpTransportError(
+                    "unexpected JSON-RPC notification shape in SSE", payload=message
+                )
+            notification["params"] = params
+        return notification
+
+
 def _read_sse_response(
     response: http.client.HTTPResponse,
     expected_id: int,
@@ -408,6 +480,7 @@ class RcpClient:
             self.set_lease(lease_id, fencing_token)
 
         self._session_id: str | None = None
+        self._last_event_id: str | None = None
         self._negotiated_protocol_version: str = self._protocol_version
         self._initialize_result: dict[str, Any] | None = None
         self._connected = False
@@ -464,6 +537,7 @@ class RcpClient:
 
     def _reset_session(self) -> None:
         self._session_id = None
+        self._last_event_id = None
         self._initialize_result = None
         self._connected = False
         self._negotiated_protocol_version = self._protocol_version
@@ -569,6 +643,42 @@ class RcpClient:
         except json.JSONDecodeError:
             return text
 
+    def read_resource(self, uri: str) -> str:
+        """Read the text contents of any advertised resource URI."""
+        if not isinstance(uri, str) or not uri.strip():
+            raise ValueError("resource URI must be a non-empty string")
+        return self._read_text_resource(uri)
+
+    def list_resources(self) -> list[dict[str, Any]]:
+        """Return all resources advertised by the server, following cursors."""
+        self._ensure_connected()
+        resources: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            params: dict[str, Any] | None = {"cursor": cursor} if cursor is not None else None
+            result = self._rpc_request("resources/list", params)
+            if not isinstance(result, dict):
+                raise RcpTransportError(
+                    "resources/list returned a non-object result", payload=result
+                )
+            page = result.get("resources")
+            if not isinstance(page, list):
+                raise RcpTransportError(
+                    "resources/list result missing resources list", payload=result
+                )
+            resources.extend(page)
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                raise RcpTransportError(
+                    f"resources/list pagination loop on cursor {next_cursor!r}"
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return resources
+
     def list_tools(self) -> list[dict[str, Any]]:
         """Return all tools advertised by the server (following pagination cursors)."""
         self._ensure_connected()
@@ -592,6 +702,138 @@ class RcpClient:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
         return tools
+
+    def ping(self) -> dict[str, Any]:
+        """Send the MCP ``ping`` request."""
+        self._ensure_connected()
+        result = self._rpc_request("ping")
+        if not isinstance(result, dict):
+            raise RcpTransportError("ping returned a non-object result", payload=result)
+        return result
+
+    def subscribe_resource(self, uri: str) -> None:
+        """Subscribe to updates for a resource URI."""
+        if not isinstance(uri, str) or not uri.strip():
+            raise ValueError("resource URI must be a non-empty string")
+        self._ensure_connected()
+        self._rpc_request("resources/subscribe", {"uri": uri})
+
+    def unsubscribe_resource(self, uri: str) -> None:
+        """Unsubscribe from updates for a resource URI."""
+        if not isinstance(uri, str) or not uri.strip():
+            raise ValueError("resource URI must be a non-empty string")
+        self._ensure_connected()
+        self._rpc_request("resources/unsubscribe", {"uri": uri})
+
+    def subscribe_graph(self) -> None:
+        """Subscribe to updates for ``robot://graph``."""
+        self.subscribe_resource(GRAPH_URI)
+
+    def unsubscribe_graph(self) -> None:
+        """Unsubscribe from updates for ``robot://graph``."""
+        self.unsubscribe_resource(GRAPH_URI)
+
+    def listen_notifications(
+        self,
+        *,
+        timeout: float | None = None,
+        max_events: int | None = None,
+    ) -> Iterator[RcpNotification]:
+        """Yield MCP notifications from the session's standalone SSE stream.
+
+        When ``timeout`` is ``None``, each socket read uses the client's
+        configured ``timeout`` rather than blocking indefinitely. Only one
+        listener should be open per session at a time; ``Last-Event-ID`` is
+        tracked across calls within a session so the server can replay missed
+        events when resuming.
+        """
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("timeout must be a finite non-negative number or None")
+        if max_events is not None and (
+            isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0
+        ):
+            raise ValueError("max_events must be a non-negative integer or None")
+
+        def stream() -> Iterator[RcpNotification]:
+            if max_events == 0 or timeout == 0:
+                return
+            self._ensure_connected()
+            max_socket_timeout = 86_400.0
+            deadline = time.monotonic() + float(timeout) if timeout is not None else None
+            conn = self._open_connection()
+            response: http.client.HTTPResponse | None = None
+            sent_session = self._session_id is not None
+            reading_stream = False
+            try:
+                headers = self._base_headers()
+                headers["Accept"] = "text/event-stream"
+                if self._last_event_id is not None:
+                    headers["Last-Event-ID"] = self._last_event_id
+                if timeout is not None:
+                    conn.timeout = min(self._timeout, float(timeout), max_socket_timeout)
+                conn.request("GET", self._endpoint.target, headers=headers)
+                sock = conn.sock
+                response = conn.getresponse()
+                if response.status < 200 or response.status >= 300:
+                    body = response.read()
+                    if response.status == 404 and sent_session:
+                        self._reset_session()
+                    raise _http_error(response.status, response.reason, body)
+                if _media_type(response.getheader("Content-Type")) != "text/event-stream":
+                    body = response.read()
+                    raise RcpTransportError(
+                        "notification stream response is not text/event-stream",
+                        status=response.status,
+                        payload=body.decode("utf-8", errors="replace"),
+                    )
+                reading_stream = True
+                parser = _SseNotificationParser(last_event_id=self._last_event_id)
+                count = 0
+                while max_events is None or count < max_events:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        active_sock = conn.sock or sock
+                        if active_sock is not None:
+                            active_sock.settimeout(min(remaining, max_socket_timeout))
+                    try:
+                        raw_line = response.readline()
+                    except TimeoutError:
+                        if deadline is not None:
+                            break
+                        raise
+                    if not raw_line:
+                        break
+                    event = parser.feed(raw_line)
+                    self._last_event_id = parser.last_event_id
+                    if isinstance(event, tuple):
+                        try:
+                            self._rpc_reply(event[1], {}, deadline=deadline)
+                        except TimeoutError:
+                            if deadline is not None:
+                                break
+                            raise
+                    elif event is not None:
+                        count += 1
+                        yield event
+            except RcpError:
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                if isinstance(exc, TimeoutError) and reading_stream and deadline is not None:
+                    return
+                raise RcpTransportError(f"RCP notification stream failed: {exc}") from exc
+            finally:
+                if response is not None:
+                    response.close()
+                conn.close()
+
+        return stream()
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> Any:
         """Invoke a tool by name and return its parsed result payload."""
@@ -727,6 +969,57 @@ class RcpClient:
             )
         return message["result"]
 
+    def _rpc_reply(
+        self,
+        req_id: Any,
+        result: dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        encoded = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
+        headers = self._base_headers()
+        headers["Content-Type"] = "application/json"
+        max_socket_timeout = 86_400.0
+        conn = self._open_connection()
+        sent_session = SESSION_ID_HEADER in headers
+        try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded before ping reply")
+                conn.timeout = min(self._timeout, remaining, max_socket_timeout)
+            conn.request("POST", self._endpoint.target, body=encoded, headers=headers)
+            sock = conn.sock
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded during ping reply")
+                if sock is not None:
+                    sock.settimeout(min(self._timeout, remaining, max_socket_timeout))
+            resp = conn.getresponse()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("listener deadline exceeded reading ping reply")
+                active_sock = conn.sock or sock
+                if active_sock is not None:
+                    active_sock.settimeout(min(self._timeout, remaining, max_socket_timeout))
+            body = resp.read()
+            if resp.status < 200 or resp.status >= 300:
+                if resp.status == 404 and sent_session:
+                    self._reset_session()
+                raise _http_error(resp.status, resp.reason, body)
+        except RcpError:
+            raise
+        except TimeoutError:
+            if deadline is not None:
+                raise
+            raise RcpTransportError("RCP reply failed: timed out")
+        except (OSError, http.client.HTTPException) as exc:
+            raise RcpTransportError(f"RCP reply failed: {exc}") from exc
+        finally:
+            conn.close()
+
     def _rpc_notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
@@ -788,6 +1081,7 @@ __all__ = [
     "RcpError",
     "RcpEstopError",
     "RcpLeaseLockedError",
+    "RcpNotification",
     "RcpRefusalError",
     "RcpTransportError",
 ]

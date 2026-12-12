@@ -628,6 +628,7 @@ impl GuardConditionState {
         if let Some(d) = &self.doorbell {
             d.ring();
         }
+        crate::replay::on_guard_trigger();
     }
 }
 

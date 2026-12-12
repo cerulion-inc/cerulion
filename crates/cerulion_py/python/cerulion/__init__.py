@@ -14,6 +14,7 @@ from cerulion.rcp import (
     RcpError,
     RcpEstopError,
     RcpLeaseLockedError,
+    RcpNotification,
     RcpRefusalError,
     RcpTransportError,
 )
@@ -130,6 +131,7 @@ if _HAS_NATIVE:
         "RcpError",
         "RcpEstopError",
         "RcpLeaseLockedError",
+        "RcpNotification",
         "RcpRefusalError",
         "RcpTransportError",
         "Record",
@@ -163,6 +165,7 @@ else:
         "RcpError",
         "RcpEstopError",
         "RcpLeaseLockedError",
+        "RcpNotification",
         "RcpRefusalError",
         "RcpTransportError",
         "rcp",

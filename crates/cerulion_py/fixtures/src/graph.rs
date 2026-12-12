@@ -10,12 +10,13 @@
 //! `node=<id> stopped=<bool>` per node and `fatal=<id> err=<reason>` per
 //! fatal stop.
 
-use cerulion_core::clock::VirtualClock;
+use cerulion_core::clock::{Clock, VirtualClock};
 use cerulion_core::graph::node::{DylibNodeEntry, NodeEntry};
 use cerulion_core::graph::{parse_graph, GraphRuntime};
 use cerulion_core::transport::publisher::CerulionPublisher;
 use cerulion_core::transport::TransportManager;
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
+use cerulion_core::TransportConfig;
 use indexmap::IndexMap;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -87,8 +88,16 @@ pub(crate) fn parse(argv: &[String]) -> Result<GraphArgs<'_>, String> {
     Ok(args)
 }
 
-pub(crate) fn run(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, String> {
+pub(crate) fn run(argv: &[String]) -> Result<ExitCode, String> {
     let args = parse(argv)?;
+    let clock = Arc::new(VirtualClock::new());
+    TransportManager::init(TransportConfig {
+        node_name: "cerulion_py_fixture".to_string(),
+        clock: Arc::clone(&clock) as Arc<dyn Clock>,
+        ..Default::default()
+    })
+    .map_err(|error| error.to_string())?;
+    let mgr = TransportManager::get().map_err(|error| error.to_string())?;
     let yaml =
         std::fs::read_to_string(args.graph).map_err(|error| format!("{}: {error}", args.graph))?;
     let config = parse_graph(&yaml).map_err(|error| error.to_string())?;
@@ -99,14 +108,13 @@ pub(crate) fn run(mgr: &TransportManager, argv: &[String]) -> Result<ExitCode, S
             DylibNodeEntry::load(std::path::Path::new(path)).map_err(|error| error.to_string())?;
         factories.insert((*id).to_string(), Box::new(entry));
     }
-    let mut runtime =
-        match GraphRuntime::build(config, factories, mgr, Arc::new(VirtualClock::new())) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                println!("build code=1 err={error}");
-                return Ok(ExitCode::FAILURE);
-            }
-        };
+    let mut runtime = match GraphRuntime::build(config, factories, &mgr, clock) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            println!("build code=1 err={error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     let mut watched = Vec::with_capacity(args.watch.len());
     for topic in &args.watch {
         watched.push((

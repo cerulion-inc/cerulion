@@ -1087,8 +1087,10 @@ fn ros2_exit_code(
     if let Some(notice) = ros2_cmd::delivery_notice(&plan) {
         eprintln!("{notice}");
     }
-    // exec() returns ONLY on failure — on success this process IS ros2 now.
-    let err = ros2_cmd::exec_ros2(&plan);
+    let err = match ros2_cmd::run_ros2(&plan) {
+        Ok(code) => return ExitCode::from(code),
+        Err(err) => err,
+    };
     let code = ros2_cmd::classify(&err);
     if code == ros2_cmd::EXIT_ROS2_NOT_FOUND {
         eprintln!(
