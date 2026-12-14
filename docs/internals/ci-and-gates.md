@@ -66,7 +66,7 @@ unless every part succeeded: a part that failed, was cancelled, was skipped or w
 reds `Lint`, and a cancelled run reds it rather than skipping it.
 `the_lint_aggregator_fails_unless_every_part_succeeded` in `ci_test_coverage_test` runs that
 check over each shape, and the required-context rules judge every job a required job needs,
-so the parts are held to them too. Jobs that `needs: [lint]` wait for all three parts.
+so the parts are held to them too. Jobs that `needs: [lint]` wait for all four parts.
 
 `lint-clippy` has a 45-minute limit covering runner setup, cache restore, compilation, clippy,
 and the cache save (restore-only under the default save policy below; the save runs when
@@ -572,24 +572,25 @@ and the first condition that reaches `fromJSON('')` is an expression error that 
 The cache prune and save carry the `code` term too, because `runner.os` in their key would
 name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
 it as a conjunct of those two gates. `test-macos-core-0` saves the `macOS` namespace on `main`;
-`test-linux` shard 0 saves the `Linux` namespace on `main`; the parallel `crate-linux-*` and
+`test-linux-core-0` saves the `Linux` namespace on `main`; the parallel `crate-linux-*` and
 `crate-macos-*` parts restore from the warm shard namespaces (`cargo-Linux-main-`,
-`cargo-macOS-main-`, `cargo-macOS-shard1-main-`, `cargo-macOS-shard2-main-`).
+`cargo-Linux-shard1-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`,
+`cargo-macOS-shard2-main-`).
 
 `tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
 `ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
-`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-trybuild`
-and `crate-macos-trybuild`) under `Crate tests` so they do not extend the `cerulion_core`
-shard wall clock.
+`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`,
+`crate-macos-node-macro-ui`, and `crate-macos-node-macro-cdylib`) under `Crate tests` so they
+do not extend the `cerulion_core` shard wall clock.
 
-Each `test-linux` shard builds the `cerulion_core` test binaries it runs: the shard step
-compiles exactly the quarter `tools/scripts/ci_test_shard.sh` assigns to it and then runs
+Each `test-linux-core-*` shard builds the `cerulion_core` test binaries it runs: the shard step
+compiles exactly the eighth `tools/scripts/ci_test_shard.sh` assigns to it and then runs
 what it built. There is no shared archive of test binaries and no job that builds one.
 
 `netd-owner-pair-transition-repeat` runs `cerulion_netd`'s owner pair serving transition
 test 20 times in a row on one runner, on every event but a merge-queue batch, with every
 step past the checkout gated on `cerulion_netd`'s selection; it reports no required context,
-and the `cerulion_netd` step of `test-linux` shard 3 is the one a merge waits for.
+and `Crate tests (ubuntu-latest)` (`crate-linux-netd`) is the one a merge waits for.
 
 ### Build once per shard (`tools/scripts/ci_built_tests.py`)
 
@@ -650,11 +651,11 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   binaries a later step still runs, libraries (`.so`, `.so.N`, `.dylib`, `.dll`, `.rlib`, `.a`)
   and cargo's `.rmeta` and `.d` files.
 
-Multi-package parallel crate jobs (`crate-linux-iroh`, `crate-macos-iroh`,
-`crate-linux-misc`, `crate-macos-misc`) use `ci_built_tests.py`: a single
-`Build this shard's package tests once and run their doctests` step compiles
-the group's packages once, each package step runs through `run`, and the job
-ends with `audit`. `lint-gates` runs `check-workflow .github/workflows/ci.yml`.
+Multi-package parallel crate jobs (`crate-linux-iroh-other`, `crate-macos-iroh-other`,
+`crate-linux-misc-a`, `crate-linux-misc-b`, `crate-macos-small-a`, `crate-macos-small-b`,
+`crate-macos-misc-a`, `crate-macos-misc-b1`, `crate-macos-misc-b2`) use `ci_built_tests.py`:
+a single build step compiles each group's packages once, each package step runs through `run`,
+and the job ends with `audit`. `lint-gates` runs `check-workflow .github/workflows/ci.yml`.
 
 * **Groups.** One unified build changes some packages' features: a package's tests link a
   shared crate with the union of what every package of the group enables. The unions in
@@ -1201,7 +1202,7 @@ and the target trim's self-test, before the checker reads the real files.
 | `tools/scripts/check_citation_release.sh` | citation version, calendar, and release-date window validation | n/a |
 | `crates/cerulion_cli_engine/tests/workspace_lints_manifest_test.rs` | every member inherits the one lint table; the table's levels | no |
 | `crates/cerulion_cli_engine/tests/library_print_ban_test.rs` | every library crate carries the print ban | no |
-| `crates/cerulion_cli_engine/tests/ci_test_coverage_test.rs` | every package runs in a blocking job; the shard partition is total and disjoint; each sharded job's legs run each package's shard step exactly once, and the jobs that run the shard are exactly `test-linux` and `test-macos`; a `ci_test_shard.sh` line credits its package and each `--with` package; the script's `--with` arms (each selection, the order of two extras, an empty own shard, the archive filterset, every refusal) on a synthetic checkout under `bash` and `/bin/bash`; each workflow `--with` line names every test file of its packages; each `binary_id` in `.config/nextest.toml` names a real test file; a step gated on a changed-path selection still runs on the change that selects only its own package. A selection condition counts only where it is GROUNDED: the job `needs:` the classifier, the classifier declares the output, and that declaration is exactly `${{ steps.<id>.outputs.<name> }}` naming a step of it that can set an output OF THAT NAME: a `run:` step whose script writes `<name>=` into `$GITHUB_OUTPUT`, or a `uses:` step, whose action's outputs are not in the file to read. A literal value, an expression carrying another operand, a step that writes no output, and a step that writes some other output's name each ground nothing; the `changes` job probes its resolved base, with a refusal that fails the job, ahead of the diff that lists the changed paths; and a step in a `container:` job whose `run:` script uses a bash-only construct (`pipefail`, another `set -o` option, or the `[[ ... ]]` conditional, never a POSIX class `[[:...]]`) declares `shell: bash`, because a container step with no `shell:` runs the image's `/bin/sh`, which is dash on the ROS base images. The walk prints the count of container `run:` steps it judged and fails on zero. And a job whose name reports a required status context skips on no event its workflow triggers on, the steps that split its work by event together admit every such event, it carries `!cancelled()` (or, as the `Lint` aggregator does, `always()`) whenever it lists `needs:`, and its workflow triggers on no event outside the allowed set. Every job a required job needs, transitively, is held to the same rules; the `Lint` aggregator's check is run over every result its parts can carry; and a job-level `always()` sits only on a job that checks out nothing, runs no cargo and carries `timeout-minutes` of at most 5. The required names are read from `tools/ci/required_contexts.txt`, and `tools/ci/required_parts.txt` equals, both ways, the jobs each required aggregate (a job reporting a required context under a job-level `always()`) needs, read strictly row by row, and no part may be a matrix job, report a name built from an expression, or carry a job condition or `needs:`. The classifier itself, run on hand-written rows per path and per event, answers the harness rule: a harness-only change selects no package on a pull request and on a merge group, and a harness path beside any other selects every package; the `harness` job carries no `needs:`, no job or step condition and no matrix | no |
+| `crates/cerulion_cli_engine/tests/ci_test_coverage_test.rs` | every package runs in a blocking job; the shard partition is total and disjoint; each sharded job's legs run each package's shard step exactly once, and the jobs that run the shard are exactly `test-linux` and `test-macos`; a `ci_test_shard.sh` line credits its package and each `--with` package; the script's `--with` arms (each selection, the order of two extras, an empty own shard, the archive filterset, every refusal) on a synthetic checkout under `bash` and `/bin/bash`; each workflow `--with` line names every test file of its packages; each `binary_id` in `.config/nextest.toml` names a real test file; a step gated on a changed-path selection still runs on the change that selects only its own package. A selection condition counts only where it is GROUNDED: the job `needs:` the classifier, the classifier declares the output, and that declaration is exactly `${{ steps.<id>.outputs.<name> }}` naming a step of it that can set an output OF THAT NAME: a `run:` step whose script writes `<name>=` into `$GITHUB_OUTPUT`, or a `uses:` step, whose action's outputs are not in the file to read. A literal value, an expression carrying another operand, a step that writes no output, and a step that writes some other output's name each ground nothing; the `changes` job probes its resolved base, with a refusal that fails the job, ahead of the diff that lists the changed paths; and a step in a `container:` job whose `run:` script uses a bash-only construct (`pipefail`, another `set -o` option, or the `[[ ... ]]` conditional, never a POSIX class `[[:...]]`) declares `shell: bash`, because a container step with no `shell:` runs the image's `/bin/sh`, which is dash on the ROS base images. The walk prints the count of container `run:` steps it judged and fails on zero. And a job whose name reports a required status context skips on no event its workflow triggers on, the steps that split its work by event together admit every such event, it carries `!cancelled()` (or, as the `Lint` aggregator does, `always()`) whenever it lists `needs:`, and its workflow triggers on no event outside the allowed set. Every job a required job needs, transitively, is held to the same rules; the `Lint` aggregator's check is run over every result its parts can carry; and a job-level `always()` sits only on a job that checks out nothing, runs no cargo and carries `timeout-minutes` of at most 5. The required names are read from `tools/ci/required_contexts.txt`, and `tools/ci/required_parts.txt` equals, both ways, the expanded jobs each required aggregate (a job reporting a required context under a job-level `always()`) needs, read strictly row by row, including integer-sharded matrix parts, and no part may report an unexpanded expression name outside its shard matrix or carry a job condition outside `!cancelled()`. The classifier itself, run on hand-written rows per path and per event, answers the harness rule: a harness-only change selects no package on a pull request and on a merge group, and a harness path beside any other selects every package; the `harness` job carries no `needs:`, no job or step condition and no matrix | no |
 | `crates/cerulion_cli_engine/tests/ci_doc_pin_walk_test.rs` | the `# doc-pin:` markers in `ci.yml` equal, both ways, the shared-root reads derived from every workspace member's `tests/*.rs` and `src/**/*.rs`: a string literal rooted at `docs`, `tools`, `.github`, `benches`, `examples` or `harness`, or a root markdown file name, that the surrounding code opens or joins as a path, never one it only names, writes, or joins onto its own crate directory. A `src/` read is attributed to the library test binary (`<package>::<package>`). A path assembled at run time, or reached through a helper in the crate's library, is NOT seen: that is a stated limitation, and `cerulion_core::serial_discipline_test`'s shell-script reads are the known case | no |
 | `crates/cerulion_core/tests/tracing_field_discipline_test.rs` | no interpolated log message; no near-spelled field name | no |
 | `crates/cerulion_core/tests/serial_discipline_test.rs` | nextest fence membership equals its declared inventory both ways; every singleton-creating file is fenced; no executing doctest reaches the singleton | no |
