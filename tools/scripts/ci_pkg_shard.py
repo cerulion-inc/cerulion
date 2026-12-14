@@ -29,11 +29,12 @@ disjointly AND that every excluded test is run explicitly in another job on the
 same OS.
 
 Usage:
-  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] [--lib-anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --split-test <test> <k>/<n> [--anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --core-prereqs <k>/<n>
-  ci_pkg_shard.py --pkg-prereqs <pkg> <k>/<n> [--exclude t1,t2]
+  ci_pkg_shard.py --pkg-prereqs <pkg> (<k>/<n> | --only <test>) [--exclude t1,t2] [--anchor p[:f],...]
   ci_pkg_shard.py --waiver-prereqs
   ci_pkg_shard.py --run-waivers
   ci_pkg_shard.py --exec-only <pkg> <exe> [args...]
@@ -179,9 +180,9 @@ def package_targets(pkg, manifest_dir=None, meta=None):
     tests = {}
     for t in p.get("targets", []):
         kinds = set(t.get("kind", []))
-        if "lib" in kinds or "rlib" in kinds:
+        if ("lib" in kinds or "rlib" in kinds) and t.get("test", True):
             has_lib = True
-        if "bin" in kinds:
+        if "bin" in kinds and t.get("test", True):
             has_bins = True
         if "test" in kinds:
             w = max(
@@ -256,7 +257,20 @@ def _qualify_features_for_multi_pkg(pkg, cargo_flags, extra_pkgs, extra_feats):
     return out
 
 
-def build_commands(cargo_flags, libtest_args, run_lib, run_bins, run_doc, selected_tests, pkg=None, anchor_pkgs=(), anchor_feats=()):
+def build_commands(
+    cargo_flags,
+    libtest_args,
+    run_lib,
+    run_bins,
+    run_doc,
+    selected_tests,
+    pkg=None,
+    anchor_pkgs=(),
+    anchor_feats=(),
+    lib_anchor_pkgs=None,
+    lib_anchor_feats=None,
+    force_exec_filter=False,
+):
     """Build list of (cmd, needs_exec_filter) tuples for this shard."""
     eff_flags = (
         _qualify_features_for_multi_pkg(pkg, cargo_flags, anchor_pkgs, anchor_feats)
@@ -265,26 +279,61 @@ def build_commands(cargo_flags, libtest_args, run_lib, run_bins, run_doc, select
     )
     has_extra_pkg = bool(pkg and any(p != pkg for p in anchor_pkgs))
 
+    use_split_lib = (
+        lib_anchor_pkgs is not None
+        and (list(lib_anchor_pkgs) != list(anchor_pkgs) or list(lib_anchor_feats or ()) != list(anchor_feats))
+    )
+    if use_split_lib:
+        la_pkgs = list(lib_anchor_pkgs)
+        la_feats = list(lib_anchor_feats or ())
+        lib_flags = (
+            _qualify_features_for_multi_pkg(pkg, cargo_flags, la_pkgs, la_feats)
+            if pkg and (la_pkgs or la_feats)
+            else list(cargo_flags)
+        )
+        has_lib_extra = bool(pkg and any(p != pkg for p in la_pkgs))
+    else:
+        lib_flags = eff_flags
+        has_lib_extra = has_extra_pkg
+
     cmds = []
-    target_flags = []
-    if run_lib:
-        target_flags.append("--lib")
-    if run_bins:
-        target_flags.append("--bins")
-    for name in selected_tests:
-        target_flags += ["--test", name]
-    if target_flags:
-        cmd = ["cargo", "test", *eff_flags, *target_flags]
+    if use_split_lib and (run_lib or run_bins) and selected_tests:
+        test_flags = []
+        for name in selected_tests:
+            test_flags += ["--test", name]
+        cmd_t = ["cargo", "test", *eff_flags, *test_flags]
         if libtest_args:
-            cmd += ["--", *libtest_args]
-        # Only --lib / --bins can match an anchor package's targets.
-        cmds.append((cmd, has_extra_pkg and (run_lib or run_bins)))
+            cmd_t += ["--", *libtest_args]
+        cmds.append((cmd_t, force_exec_filter))
+
+        unit_flags = []
+        if run_lib:
+            unit_flags.append("--lib")
+        if run_bins:
+            unit_flags.append("--bins")
+        cmd_u = ["cargo", "test", *lib_flags, *unit_flags]
+        if libtest_args:
+            cmd_u += ["--", *libtest_args]
+        cmds.append((cmd_u, has_lib_extra or force_exec_filter))
+    else:
+        target_flags = []
+        if run_lib:
+            target_flags.append("--lib")
+        if run_bins:
+            target_flags.append("--bins")
+        for name in selected_tests:
+            target_flags += ["--test", name]
+        if target_flags:
+            use_flags = lib_flags if (use_split_lib and (run_lib or run_bins)) else eff_flags
+            extra_here = has_lib_extra if (use_split_lib and (run_lib or run_bins)) else has_extra_pkg
+            cmd = ["cargo", "test", *use_flags, *target_flags]
+            if libtest_args:
+                cmd += ["--", *libtest_args]
+            # Only --lib / --bins can match an anchor package's targets.
+            cmds.append((cmd, (extra_here and (run_lib or run_bins)) or force_exec_filter))
     if run_doc and "--no-run" not in cargo_flags:
-        # Doctests run with the target package only unless anchor has 0 doctests;
-        # pass target package + non-doc-heavy anchors via --exec-only filter so
-        # rustdoc reuses the unified compiled library artifacts without rebuilding.
-        doc_flags = [f for f in eff_flags if f != "--no-fail-fast"]
-        cmds.append((["cargo", "test", *doc_flags, "--doc"], has_extra_pkg))
+        doc_flags = [f for f in lib_flags if f != "--no-fail-fast"]
+        cmds.append((["cargo", "test", *doc_flags, "--doc"], has_lib_extra or force_exec_filter))
     return cmds
 
 
@@ -328,13 +377,17 @@ def run_exec_only(target_pkg, exe_argv):
         with open(counter_path, "a", encoding="utf-8") as fh:
             fh.write("1\n")
     env = dict(os.environ)
+    extra_env_raw = env.get("CI_PKG_SHARD_EXEC_ENV", "")
+    if extra_env_raw:
+        for k, v in json.loads(extra_env_raw).items():
+            env[k] = v
     dyld = env.get("CI_PKG_SHARD_DYLD_FALLBACK", "")
     if dyld and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
         env["DYLD_FALLBACK_LIBRARY_PATH"] = dyld
     os.execve(exe_argv[0], exe_argv, env)
 
 
-def _run_cmd_list(pkg, cmd_pairs, min_exec_when_filtered=1):
+def _run_cmd_list(pkg, cmd_pairs, min_exec_when_filtered=1, test_env=None):
     self_path = os.path.abspath(__file__)
     host_env_key = None
     dyld_val = ""
@@ -355,6 +408,8 @@ def _run_cmd_list(pkg, cmd_pairs, min_exec_when_filtered=1):
             env = dict(os.environ)
             env[host_env_key] = f"{sys.executable} -B {self_path} --exec-only {pkg}"
             env["CI_PKG_SHARD_EXEC_COUNT"] = cnt_path
+            if test_env:
+                env["CI_PKG_SHARD_EXEC_ENV"] = json.dumps(test_env)
             if dyld_val:
                 env["CI_PKG_SHARD_DYLD_FALLBACK"] = dyld_val
             rc = subprocess.run(cmd, env=env).returncode
@@ -372,6 +427,82 @@ def _run_cmd_list(pkg, cmd_pairs, min_exec_when_filtered=1):
             except OSError:
                 pass
     return 0
+
+
+def _build_and_find_test_exe(build_cmd, target_name):
+    """Run `cargo test --no-run --message-format=json-render-diagnostics` and return exe path."""
+    cmd = [*build_cmd, "--message-format=json-render-diagnostics"]
+    print("+", " ".join(cmd), flush=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    exe = None
+    for line in proc.stdout:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("reason") == "compiler-artifact":
+            tgt = msg.get("target") or {}
+            if tgt.get("name") == target_name and "test" in (tgt.get("kind") or []):
+                if msg.get("executable"):
+                    exe = msg["executable"]
+    rc = proc.wait()
+    if rc != 0:
+        return rc, None
+    if not exe or not os.path.isfile(exe):
+        die(f"did not find built test executable for {target_name!r}")
+    return 0, exe
+
+
+def _parse_libtest_list(text):
+    """Parse `<exe> --list --format terse` stdout into sorted test names."""
+    names = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.endswith(": test"):
+            names.append(s[: -len(": test")])
+    return sorted(set(names))
+
+
+def run_split_test(test_name, spec, cargo_flags, libtest_args, pkg, anchor_pkgs=(), anchor_feats=(), test_env=None):
+    """Compile `test_name` once and run deterministic slice `k/n` of its individual tests."""
+    k, n = parse_shard(spec)
+    meta = cargo_metadata_no_deps()
+    pkg_dirs = {p["name"]: os.path.dirname(p["manifest_path"]) for p in meta.get("packages", [])}
+    _, _, weighted = package_targets(pkg, meta=meta)
+    known = {name for name, _ in weighted}
+    if test_name not in known:
+        die(f"--split-test names unknown test target {test_name!r} in {pkg}")
+    eff_flags = (
+        _qualify_features_for_multi_pkg(pkg, cargo_flags, anchor_pkgs, anchor_feats)
+        if (anchor_pkgs or anchor_feats)
+        else list(cargo_flags)
+    )
+    build_cmd = ["cargo", "test", *eff_flags, "--test", test_name, "--no-run"]
+    rc, exe = _build_and_find_test_exe(build_cmd, test_name)
+    if rc != 0:
+        return rc
+    env = dict(os.environ)
+    env["CARGO_MANIFEST_DIR"] = pkg_dirs[pkg]
+    env["CARGO_PKG_NAME"] = pkg
+    dyld = _macos_dyld_fallback()
+    if dyld and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = dyld
+    if test_env:
+        env.update(test_env)
+    list_out = subprocess.check_output([exe, "--list", "--format", "terse"], env=env, text=True)
+    all_names = _parse_libtest_list(list_out)
+    if len(all_names) < n:
+        die(f"--split-test {test_name} found only {len(all_names)} test(s), expected >= {n}")
+    selected = [name for idx, name in enumerate(all_names) if idx % n == k]
+    print(
+        f"ci_pkg_shard: --split-test {pkg}::{test_name} {k}/{n}: running {len(selected)}/{len(all_names)} tests",
+        flush=True,
+    )
+    run_cmd = [exe, "--exact", *selected, *libtest_args]
+    return subprocess.run(run_cmd, env=env, cwd=pkg_dirs[pkg]).returncode
 
 
 def _test_fixture_pkgs(meta):
@@ -436,6 +567,15 @@ def _collect_src_quoted_fixtures(pkg_dir, fixtures):
     return {c for c in fixtures if f'"{c}"' in txt or f"'{c}'" in txt}
 
 
+def _references_cerulion_bin(txt):
+    return (
+        "CARGO_BIN_EXE_cerulion" in txt
+        or 'join("cerulion")' in txt
+        or 'built_binary("cerulion")' in txt
+        or 'format!("cerulion{}"' in txt
+    )
+
+
 def detect_core_prereqs(shard_test_names, k, repo_root, meta):
     """Return packages to build for a cerulion_core shard (excluding upstream_waivers_test)."""
     fixtures, _ = _test_fixture_pkgs(meta)
@@ -447,11 +587,7 @@ def detect_core_prereqs(shard_test_names, k, repo_root, meta):
     needed = {c for c in fixtures if c in txt}
     if k == 0:
         needed |= _collect_src_quoted_fixtures(pkg_dir, fixtures)
-    if (
-        "CARGO_BIN_EXE_cerulion" in txt
-        or 'join("cerulion")' in txt
-        or 'built_binary("cerulion")' in txt
-    ):
+    if _references_cerulion_bin(txt):
         needed.add("cerulion_cli")
     return sorted(needed)
 
@@ -473,38 +609,43 @@ def run_core_prereqs(spec):
     print(f"ci_pkg_shard: core-prereqs {k}/{n}: {len(pkgs)} package(s): {pkgs}", flush=True)
     if not pkgs:
         return 0
-    # Include `-p cerulion_core --lib --test doc_inventory_discipline_test` so
-    # Cargo resolves cerulion_core's [dev-dependencies] (proc-macro2/span-locations,
-    # cc/parallel, syn/fold, mio/default) in this build: 0/437 feature diffs against
-    # both the restored main cache and the nextest invocation that follows.
-    cmd = [
-        "cargo",
-        "build",
-        "--timings",
-        "--locked",
-        "-p",
-        "cerulion_core",
-        "--lib",
-        "--test",
-        "doc_inventory_discipline_test",
-    ]
-    for p in pkgs:
-        cmd += ["-p", p]
-    if "cerulion_cli" in pkgs:
-        cmd += ["--bin", "cerulion"]
-    print("+", " ".join(cmd), flush=True)
-    return subprocess.run(cmd).returncode
+    fixture_pkgs = [p for p in pkgs if p != "cerulion_cli"]
+    need_cli = "cerulion_cli" in pkgs
+    if fixture_pkgs:
+        # Include `-p cerulion_core --lib --test doc_inventory_discipline_test` so
+        # Cargo resolves cerulion_core's [dev-dependencies] in this build:
+        # 0/437 feature diffs against both the restored main cache and nextest.
+        cmd = [
+            "cargo",
+            "build",
+            "--timings",
+            "--locked",
+            "-p",
+            "cerulion_core",
+            "--lib",
+            "--test",
+            "doc_inventory_discipline_test",
+        ]
+        for p in fixture_pkgs:
+            cmd += ["-p", p]
+        print("+", " ".join(cmd), flush=True)
+        rc = subprocess.run(cmd).returncode
+        if rc != 0:
+            return rc
+    if need_cli:
+        # Build cerulion_cli in its own invocation so its features never shift
+        # cerulion_core's nextest build (0 third-party misses on main cache).
+        cli_cmd = ["cargo", "build", "--timings", "--locked", "-p", "cerulion_cli", "--bin", "cerulion"]
+        print("+", " ".join(cli_cmd), flush=True)
+        return subprocess.run(cli_cmd).returncode
+    return 0
 
 
 def _shard_extra_prereq_bins(pkg, txt):
     """Return list of (crate_name, bin_name) spawned by `txt` for `pkg`."""
     bins = []
     if pkg == "cerulion_cli_engine":
-        if (
-            "CARGO_BIN_EXE_cerulion" in txt
-            or 'join("cerulion")' in txt
-            or 'built_binary("cerulion")' in txt
-        ):
+        if _references_cerulion_bin(txt):
             bins.append(("cerulion_cli", "cerulion"))
         if "cerulion-wsd" in txt or "cerulion_wsd" in txt:
             bins.append(("cerulion_wsd", "cerulion-wsd"))
@@ -512,33 +653,41 @@ def _shard_extra_prereq_bins(pkg, txt):
             bins.append(("cerulion_netd", "cerulion-netd"))
     elif pkg == "cerulion_netd":
         bins.append(("cerulion_netd", "cerulion-netd"))
-        if (
-            "CARGO_BIN_EXE_cerulion" in txt
-            or 'join("cerulion")' in txt
-            or 'built_binary("cerulion")' in txt
-        ):
+        if _references_cerulion_bin(txt):
             bins.append(("cerulion_cli", "cerulion"))
         if "cerulion-remoted" in txt or "cerulion_remoted" in txt:
             bins.append(("cerulion_remoted", "cerulion-remoted"))
     return bins
 
 
-def run_pkg_prereqs(pkg, spec, exclude=()):
-    """Build exact, feature-unified prerequisites for one shard of `pkg` in a single cargo build."""
-    k, n = parse_shard(spec)
+def run_pkg_prereqs(pkg, spec, exclude=(), anchor_pkgs=(), anchor_feats=(), only_tests=None):
+    """Build exact, feature-unified prerequisites for one shard (or --only test) of `pkg`."""
     meta = cargo_metadata_no_deps()
     pkg_dirs = {p["name"]: os.path.dirname(p["manifest_path"]) for p in meta.get("packages", [])}
     if pkg not in pkg_dirs:
         die(f"unknown package {pkg!r}")
     fixtures, has_default = _test_fixture_pkgs(meta)
     has_lib, has_bins, weighted = package_targets(pkg, meta=meta)
-    run_lib, run_bins, _, sel = shard_targets(has_lib, has_bins, weighted, k, n, exclude=exclude)
+    if only_tests is not None:
+        known = {name for name, _ in weighted}
+        missing = [t for t in only_tests if t not in known]
+        if missing:
+            die(f"--pkg-prereqs --only names unknown test(s) in {pkg}: {', '.join(missing)}")
+        run_lib = run_bins = False
+        sel = list(only_tests)
+        label = f"--only {','.join(sel)}"
+    else:
+        k, n = parse_shard(spec)
+        run_lib, run_bins, _, sel = shard_targets(has_lib, has_bins, weighted, k, n, exclude=exclude)
+        label = f"{k}/{n}"
+
     txt = _read_concat(_collect_test_sources(pkg_dirs[pkg], sel))
     needed_fixtures = {c for c in fixtures if c in txt}
     if run_lib or run_bins:
         needed_fixtures |= _collect_src_quoted_fixtures(pkg_dirs[pkg], fixtures)
     shard_fixtures = sorted(needed_fixtures)
 
+    cmds = []
     if pkg == "cerulion_cli":
         pkgs = ["cerulion_cli", "cerulion_netd", *shard_fixtures]
         feats = [f"{p}/default" for p in pkgs if p != "cerulion_netd" and has_default.get(p)]
@@ -547,106 +696,94 @@ def run_pkg_prereqs(pkg, spec, exclude=()):
         for p in pkgs:
             cmd += ["-p", p]
         cmd += ["--features", ",".join(feats)]
-    elif pkg == "cerulion_cli_engine":
+        cmds.append(cmd)
+    elif pkg in ("cerulion_cli_engine", "cerulion_netd"):
         extra_bins = _shard_extra_prereq_bins(pkg, txt)
         if not extra_bins and not shard_fixtures:
-            print(f"ci_pkg_shard: pkg-prereqs {pkg} {k}/{n}: no external binaries or fixtures needed", flush=True)
+            print(f"ci_pkg_shard: pkg-prereqs {pkg} {label}: no external binaries or fixtures needed", flush=True)
             return 0
-        # Anchor with cerulion_cli_engine + cerulion_netd/wan + a shard test target
-        # so feature resolution matches both shard1 cache and anchored cargo test (0/542 diffs).
-        pkgs = ["cerulion_cli_engine", "cerulion_netd"]
-        for bp, _ in extra_bins:
-            if bp not in pkgs:
-                pkgs.append(bp)
-        for fx in shard_fixtures:
-            if fx not in pkgs:
-                pkgs.append(fx)
-        cmd = ["cargo", "build", "--timings", "--locked"]
-        for p in pkgs:
-            cmd += ["-p", p]
-        cmd += ["--features", "cerulion_netd/wan"]
-        for _, bname in extra_bins:
-            cmd += ["--bin", bname]
-        if shard_fixtures:
-            cmd.append("--lib")
-        if sel:
-            cmd += ["--test", sel[0]]
-        elif not shard_fixtures:
-            cmd.append("--lib")
-    elif pkg == "cerulion_netd":
-        extra_bins = _shard_extra_prereq_bins(pkg, txt)
-        pkgs = ["cerulion_netd", "cerulion_cli_engine"]
-        for bp, _ in extra_bins:
-            if bp not in pkgs:
-                pkgs.append(bp)
-        for fx in shard_fixtures:
-            if fx not in pkgs:
-                pkgs.append(fx)
-        cmd = ["cargo", "build", "--timings", "--locked"]
-        for p in pkgs:
-            cmd += ["-p", p]
-        cmd += ["--features", "cerulion_netd/wan"]
-        for _, bname in extra_bins:
-            cmd += ["--bin", bname]
-        if shard_fixtures:
-            cmd.append("--lib")
-        if sel:
-            cmd += ["--test", sel[0]]
-        elif not shard_fixtures:
-            cmd.append("--lib")
+        # Keep non-anchor binaries (cerulion, cerulion-wsd, cerulion-remoted) in
+        # their own tiny cargo build so they never shift the shard's feature set.
+        anchor_set = {pkg, *anchor_pkgs}
+        in_anchor_bins = [(bp, bn) for bp, bn in extra_bins if bp in anchor_set]
+        separate_bins = [(bp, bn) for bp, bn in extra_bins if bp not in anchor_set]
+
+        if in_anchor_bins or shard_fixtures:
+            pkgs = [pkg]
+            for ap in anchor_pkgs:
+                if ap not in pkgs:
+                    pkgs.append(ap)
+            for fx in shard_fixtures:
+                if fx not in pkgs:
+                    pkgs.append(fx)
+            feats = list(anchor_feats)
+            if pkg == "cerulion_netd" and "cerulion_netd/wan" not in feats:
+                feats.append("cerulion_netd/wan")
+            cmd = ["cargo", "build", "--timings", "--locked"]
+            for p in pkgs:
+                cmd += ["-p", p]
+            if feats:
+                cmd += ["--features", ",".join(feats)]
+            for _, bname in in_anchor_bins:
+                cmd += ["--bin", bname]
+            if shard_fixtures:
+                cmd.append("--lib")
+            if sel:
+                cmd += ["--test", sel[0]]
+            elif not shard_fixtures:
+                cmd.append("--lib")
+            cmds.append(cmd)
+
+        for bp, bname in separate_bins:
+            cmds.append(["cargo", "build", "--timings", "--locked", "-p", bp, "--bin", bname])
     elif pkg == "cerulion_bagd":
         if "cerulion-netd" not in txt and "cerulion_netd" not in txt:
-            print(f"ci_pkg_shard: pkg-prereqs {pkg} {k}/{n}: no external binaries needed", flush=True)
+            print(f"ci_pkg_shard: pkg-prereqs {pkg} {label}: no external binaries needed", flush=True)
             return 0
-        cmd = [
-            "cargo",
-            "build",
-            "--timings",
-            "--locked",
-            "--no-default-features",
-            "-p",
-            "cerulion_netd",
-            "-p",
-            "cerulion_bagd",
-            "--bin",
-            "cerulion-netd",
-            "--features",
-            "cerulion_core/test-helpers,cerulion_bag/test-helpers,cerulion_bagd/test-helpers",
-        ]
+        pkgs = ["cerulion_netd"]
+        for ap in anchor_pkgs:
+            if ap not in pkgs:
+                pkgs.append(ap)
+        cmd = ["cargo", "build", "--timings", "--locked"]
+        for p in pkgs:
+            cmd += ["-p", p]
+        if anchor_feats:
+            cmd += ["--features", ",".join(anchor_feats)]
+        cmd += ["--bin", "cerulion-netd"]
+        cmds.append(cmd)
     elif pkg == "cerulion_vizd":
         if "cerulion-netd" not in txt and "cerulion_netd" not in txt:
-            print(f"ci_pkg_shard: pkg-prereqs {pkg} {k}/{n}: no external binaries needed", flush=True)
+            print(f"ci_pkg_shard: pkg-prereqs {pkg} {label}: no external binaries needed", flush=True)
             return 0
-        # Include cerulion_vizd/default + one test target so feature resolution
-        # matches both shard2 cache and `cargo test -p cerulion_vizd` (0/721 diffs).
-        cmd = [
-            "cargo",
-            "build",
-            "--timings",
-            "--locked",
-            "--no-default-features",
-            "-p",
-            "cerulion_vizd",
-            "-p",
-            "cerulion_netd",
-            "--features",
-            "cerulion_vizd/default,cerulion_netd/wan",
-            "--bin",
-            "cerulion-netd",
-        ]
+        pkgs = ["cerulion_vizd", "cerulion_netd"]
+        for ap in anchor_pkgs:
+            if ap not in pkgs:
+                pkgs.append(ap)
+        feats = list(anchor_feats)
+        if "cerulion_netd/wan" not in feats:
+            feats.append("cerulion_netd/wan")
+        cmd = ["cargo", "build", "--timings", "--locked"]
+        for p in pkgs:
+            cmd += ["-p", p]
+        cmd += ["--features", ",".join(feats), "--bin", "cerulion-netd"]
         if sel:
             cmd += ["--test", sel[0]]
         else:
             cmd.append("--lib")
+        cmds.append(cmd)
     else:
         die(f"--pkg-prereqs does not support package {pkg!r}")
 
     print(
-        f"ci_pkg_shard: pkg-prereqs {pkg} {k}/{n}: tests={len(sel)} fixtures={len(shard_fixtures)}",
+        f"ci_pkg_shard: pkg-prereqs {pkg} {label}: tests={len(sel)} fixtures={len(shard_fixtures)} cmds={len(cmds)}",
         flush=True,
     )
-    print("+", " ".join(cmd), flush=True)
-    return subprocess.run(cmd).returncode
+    for cmd in cmds:
+        print("+", " ".join(cmd), flush=True)
+        rc = subprocess.run(cmd).returncode
+        if rc != 0:
+            return rc
+    return 0
 
 
 def _waiver_args():
@@ -686,32 +823,28 @@ def run_waiver_prereqs(run_test=False):
         "upstream_waivers_test",
         "--no-run",
     ]
-    print("+", " ".join(build_cmd), flush=True)
-    rc = subprocess.run(build_cmd).returncode
+    if not run_test:
+        print("+", " ".join(build_cmd), flush=True)
+        rc = subprocess.run(build_cmd).returncode
+        if rc == 0:
+            print(f"built {total} waived test binaries + upstream_waivers_test for the gate", flush=True)
+        return rc
+    # Build once and execute the prebuilt upstream_waivers_test binary directly
+    # so zero crates recompile in a second cargo invocation.
+    rc, exe = _build_and_find_test_exe(build_cmd, "upstream_waivers_test")
     if rc != 0:
         return rc
-    print(f"built {total} waived test binaries + upstream_waivers_test for the gate", flush=True)
-    if not run_test:
-        return 0
-    # Pass the exact same 3 `-p` packages so Cargo reuses 100% of the build step's units (0 recompiles).
-    run_cmd = [
-        "cargo",
-        "test",
-        "--timings",
-        "--locked",
-        "-p",
-        "cerulion_core",
-        "-p",
-        "cerulion_cli_engine",
-        "-p",
-        "cerulion_cli",
-        "--test",
-        "upstream_waivers_test",
-        "--",
-        "--test-threads=1",
-    ]
+    print(f"built {total} waived test binaries + upstream_waivers_test; running {exe}", flush=True)
+    core_dir = os.path.join(os.getcwd(), "crates", "cerulion_core")
+    env = dict(os.environ)
+    env["CARGO_MANIFEST_DIR"] = core_dir
+    env["CARGO_PKG_NAME"] = "cerulion_core"
+    dyld = _macos_dyld_fallback()
+    if dyld and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = dyld
+    run_cmd = [exe, "--test-threads=1"]
     print("+", " ".join(run_cmd), flush=True)
-    return subprocess.run(run_cmd).returncode
+    return subprocess.run(run_cmd, env=env, cwd=core_dir).returncode
 
 
 def run_prep(kind):
@@ -763,6 +896,7 @@ def check_workflow_text(text):
     cur_os = "unknown"
     cur_matrix_shards = None
     groups = {}
+    split_groups = {}
     explicit_tests = {}
     for lineno, line in enumerate(text.splitlines(), 1):
         m_job = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
@@ -789,14 +923,16 @@ def check_workflow_text(text):
             continue
         if "ci_pkg_shard.py" in line and "--shard" in line:
             m = re.search(
-                r"ci_pkg_shard\.py\s+--shard\s+(\d+|\$\{\{\s*matrix\.shard\s*\}\})/(\d+)(?:\s+--exclude\s+([A-Za-z0-9_,-]+))?(?:\s+--anchor\s+[A-Za-z0-9_,:/-]+)?\s+--\s+(cargo test\b[^\n]*)",
+                r"ci_pkg_shard\.py\s+--shard\s+(\d+|\$\{\{\s*matrix\.shard\s*\}\})/(\d+)((?:\s+--(?:exclude|anchor|lib-anchor|test-env)\s+[A-Za-z0-9_,:/=-]+)*)\s+--\s+(cargo test\b[^\n]*)",
                 line,
             )
             if not m:
                 problems.append(f"L{lineno}: malformed ci_pkg_shard.py invocation: {line.strip()}")
                 continue
             raw_k, n = m.group(1), int(m.group(2))
-            excl = tuple(sorted(set(x for x in (m.group(3) or "").split(",") if x)))
+            opts_str = m.group(3) or ""
+            m_excl = re.search(r"--exclude\s+([A-Za-z0-9_,-]+)", opts_str)
+            excl = tuple(sorted(set(x for x in (m_excl.group(1) if m_excl else "").split(",") if x)))
             rest = m.group(4)
             m_pkg = re.search(r"(?:-p|--package)\s+([A-Za-z0-9_-]+)", rest)
             if not m_pkg:
@@ -812,16 +948,41 @@ def check_workflow_text(text):
                 ks = cur_matrix_shards
             for k in ks:
                 groups.setdefault((cur_os, pkg), []).append((k, n, excl, cur_job, lineno))
-        elif "ci_pkg_shard.py" in line and "--only" in line:
+        elif "ci_pkg_shard.py" in line and "--split-test" in line:
             m = re.search(
-                r"ci_pkg_shard\.py\s+--only\s+([A-Za-z0-9_,-]+)(?:\s+--anchor\s+[A-Za-z0-9_,:/-]+)?\s+--\s+(cargo test\b[^\n]*)",
+                r"ci_pkg_shard\.py\s+--split-test\s+([A-Za-z0-9_-]+)\s+(\d+|\$\{\{\s*matrix\.shard\s*\}\})/(\d+)((?:\s+--(?:anchor|test-env)\s+[A-Za-z0-9_,:/=-]+)*)\s+--\s+(cargo test\b[^\n]*)",
+                line,
+            )
+            if not m:
+                problems.append(f"L{lineno}: malformed ci_pkg_shard.py --split-test invocation: {line.strip()}")
+                continue
+            tname, raw_k, n = m.group(1), m.group(2), int(m.group(3))
+            rest = m.group(5)
+            m_pkg = re.search(r"(?:-p|--package)\s+([A-Za-z0-9_-]+)", rest)
+            if not m_pkg:
+                problems.append(f"L{lineno}: missing -p <pkg> in {rest}")
+                continue
+            pkg = m_pkg.group(1)
+            if raw_k.isdigit():
+                ks = [int(raw_k)]
+            else:
+                if not cur_matrix_shards:
+                    problems.append(f"L{lineno}: matrix.shard used without integer `shard: [...]` matrix in job {cur_job}")
+                    continue
+                ks = cur_matrix_shards
+            for k in ks:
+                split_groups.setdefault((cur_os, pkg, tname), []).append((k, n, cur_job, lineno))
+            explicit_tests.setdefault((cur_os, pkg), set()).add(tname)
+        elif "ci_pkg_shard.py" in line and "--only" in line and "--pkg-prereqs" not in line:
+            m = re.search(
+                r"ci_pkg_shard\.py\s+--only\s+([A-Za-z0-9_,-]+)((?:\s+--(?:anchor|test-env)\s+[A-Za-z0-9_,:/=-]+)*)\s+--\s+(cargo test\b[^\n]*)",
                 line,
             )
             if not m:
                 problems.append(f"L{lineno}: malformed ci_pkg_shard.py --only invocation: {line.strip()}")
                 continue
             only_names = [x for x in m.group(1).split(",") if x]
-            rest = m.group(2)
+            rest = m.group(3)
             m_pkg = re.search(r"(?:-p|--package)\s+([A-Za-z0-9_-]+)", rest)
             if not m_pkg:
                 problems.append(f"L{lineno}: missing -p <pkg> in {rest}")
@@ -835,6 +996,17 @@ def check_workflow_text(text):
                 pkg = m_pkg.group(1)
                 for t in re.findall(r"--test\s+([A-Za-z0-9_-]+)", line):
                     explicit_tests.setdefault((cur_os, pkg), set()).add(t)
+
+    for (os_bucket, pkg, tname), entries in sorted(split_groups.items()):
+        counts = {n for _, n, _, _ in entries}
+        if len(counts) != 1:
+            problems.append(f"{os_bucket}/{pkg}::{tname}: mismatched --split-test counts {sorted(counts)}")
+            continue
+        n = next(iter(counts))
+        seen = sorted(k for k, _, _, _ in entries)
+        want = list(range(n))
+        if seen != want:
+            problems.append(f"{os_bucket}/{pkg}::{tname}: --split-test indices {seen} != expected {want}")
 
     for (os_bucket, pkg), entries in sorted(groups.items()):
         counts = {n for _, n, _, _, _ in entries}
@@ -857,9 +1029,9 @@ def check_workflow_text(text):
         missing = [t for t in excl if t not in covered]
         if missing:
             problems.append(
-                f"{os_bucket}/{pkg}: excluded test(s) {missing} not run by any --only or --test step on {os_bucket}"
+                f"{os_bucket}/{pkg}: excluded test(s) {missing} not run by any --only, --split-test, or --test step on {os_bucket}"
             )
-    return problems, len(groups)
+    return problems, len(groups) + len(split_groups)
 
 
 def self_test():
@@ -1044,11 +1216,103 @@ def self_test():
         check("exec_only_run_out", r_run.stdout.strip(), "ran_ok")
         check("exec_only_run_cnt", open(cnt_file).read().strip(), "1")
 
+    # Verify format!("cerulion{}" triggers cerulion_cli prereq detection (netd wan_plane_iroh_test)
+    check(
+        "format_cerulion_netd_prereq",
+        _shard_extra_prereq_bins("cerulion_netd", 'dir.join(format!("cerulion{}", EXE_SUFFIX))'),
+        [("cerulion_netd", "cerulion-netd"), ("cerulion_cli", "cerulion")],
+    )
+    check(
+        "format_cerulion_cli_engine_prereq",
+        _shard_extra_prereq_bins("cerulion_cli_engine", 'dir.join(format!("cerulion{}", EXE_SUFFIX))'),
+        [("cerulion_cli", "cerulion")],
+    )
+    check(
+        "parse_libtest_list",
+        _parse_libtest_list("b: test\na: test\nc: benchmark\na: test\n"),
+        ["a", "b"],
+    )
+    # Verify --split-test workflow checking (valid + incomplete)
+    split_good = """jobs:
+  a:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [0, 1]
+    steps:
+      - run: python3 -B tools/scripts/ci_pkg_shard.py --shard ${{ matrix.shard }}/2 --exclude big_e2e -- cargo test -p foo
+  b:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [0, 1]
+    steps:
+      - run: python3 -B tools/scripts/ci_pkg_shard.py --split-test big_e2e ${{ matrix.shard }}/2 --anchor bar:wan -- cargo test -p foo -- --test-threads=1
+"""
+    sp, sng = check_workflow_text(split_good)
+    check("split_good_probs", sp, [])
+    check("split_good_groups", sng, 2)
+    split_bad = split_good.replace("shard: [0, 1]\n    steps:\n      - run: python3 -B tools/scripts/ci_pkg_shard.py --split-test", "shard: [0]\n    steps:\n      - run: python3 -B tools/scripts/ci_pkg_shard.py --split-test")
+    spb, _ = check_workflow_text(split_bad)
+    check("split_bad_detected", len(spb), 1)
+    # Verify --lib-anchor separates --lib from --test
+    cmds_split_lib = build_commands(
+        cflags, largs, True, False, True, ["a_test"],
+        pkg="cerulion_netd",
+        anchor_pkgs=["cerulion_cli_engine", "cerulion_bag"],
+        anchor_feats=[],
+        lib_anchor_pkgs=["cerulion_bag"],
+        lib_anchor_feats=[],
+    )
+    check("cmds_split_lib_count", len(cmds_split_lib), 3)
+    check("cmds_split_lib_test_no_lib", "--lib" not in cmds_split_lib[0][0] and "-p" in cmds_split_lib[0][0], True)
+    check("cmds_split_lib_unit_no_eng", "cerulion_cli_engine" not in cmds_split_lib[1][0] and "--lib" in cmds_split_lib[1][0], True)
+
     if fails:
         for f in fails:
             print(f"FAIL: {f}", file=sys.stderr)
         sys.exit(1)
     print("ci_pkg_shard --self-test: OK")
+
+
+def _parse_test_env(spec):
+    out = {}
+    for item in (spec or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            die(f"invalid --test-env {item!r}; expected KEY=VAL")
+        k, v = item.split("=", 1)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            die(f"invalid --test-env key {k!r}")
+        out[k] = v
+    return out
+
+
+def _parse_common_opts(argv, start_idx, allow_exclude=False, allow_lib_anchor=False):
+    exclude = []
+    anchor_pkgs, anchor_feats = [], []
+    lib_anchor_pkgs, lib_anchor_feats = None, None
+    test_env = {}
+    idx = start_idx
+    while idx < len(argv) and argv[idx] != "--":
+        flag = argv[idx]
+        if allow_exclude and flag == "--exclude" and idx + 1 < len(argv):
+            exclude = parse_name_list(argv[idx + 1])
+            idx += 2
+        elif flag == "--anchor" and idx + 1 < len(argv):
+            anchor_pkgs, anchor_feats = parse_anchor_list(argv[idx + 1])
+            idx += 2
+        elif allow_lib_anchor and flag == "--lib-anchor" and idx + 1 < len(argv):
+            lib_anchor_pkgs, lib_anchor_feats = parse_anchor_list(argv[idx + 1])
+            idx += 2
+        elif flag == "--test-env" and idx + 1 < len(argv):
+            test_env.update(_parse_test_env(argv[idx + 1]))
+            idx += 2
+        else:
+            die(f"unexpected argument {flag!r} before `--`")
+    return idx, exclude, anchor_pkgs, anchor_feats, lib_anchor_pkgs, lib_anchor_feats, test_env
 
 
 def main(argv):
@@ -1064,18 +1328,35 @@ def main(argv):
             for p in problems:
                 print(f"::error::{p}", file=sys.stderr)
             return 1
-        print(f"ci_pkg_shard --check-workflow: {ngrps} sharded package group(s), 0 complaint(s)")
+        print(f"ci_pkg_shard --check-workflow: {ngrps} sharded package/test group(s), 0 complaint(s)")
         return 0
     if len(argv) == 2 and argv[0] == "--core-prereqs":
         return run_core_prereqs(argv[1])
     if len(argv) >= 3 and argv[0] == "--pkg-prereqs":
-        pkg, spec = argv[1], argv[2]
+        pkg = argv[1]
+        spec = None
+        only_tests = None
+        idx = 2
+        if idx + 1 < len(argv) and argv[idx] == "--only":
+            only_tests = parse_name_list(argv[idx + 1])
+            idx += 2
+        else:
+            spec = argv[idx]
+            idx += 1
         exclude = []
-        if len(argv) == 5 and argv[3] == "--exclude":
-            exclude = parse_name_list(argv[4])
-        elif len(argv) != 3:
-            die("usage: ci_pkg_shard.py --pkg-prereqs <pkg> <k>/<n> [--exclude <t1,t2>]")
-        return run_pkg_prereqs(pkg, spec, exclude=exclude)
+        anchor_pkgs, anchor_feats = [], []
+        while idx < len(argv):
+            if argv[idx] == "--exclude" and idx + 1 < len(argv):
+                exclude = parse_name_list(argv[idx + 1])
+                idx += 2
+            elif argv[idx] == "--anchor" and idx + 1 < len(argv):
+                anchor_pkgs, anchor_feats = parse_anchor_list(argv[idx + 1])
+                idx += 2
+            else:
+                die(f"unexpected argument {argv[idx]!r} in --pkg-prereqs")
+        return run_pkg_prereqs(
+            pkg, spec, exclude=exclude, anchor_pkgs=anchor_pkgs, anchor_feats=anchor_feats, only_tests=only_tests
+        )
     if argv == ["--waiver-prereqs"]:
         return run_waiver_prereqs(run_test=False)
     if argv == ["--run-waivers"]:
@@ -1083,13 +1364,11 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "--prep" and argv[1] in ("linux", "macos"):
         return run_prep(argv[1])
     if len(argv) >= 4 and argv[0] == "--run-pkg":
-        anchor_pkgs, anchor_feats = [], []
-        idx = 1
-        if idx + 1 < len(argv) and argv[idx] == "--anchor":
-            anchor_pkgs, anchor_feats = parse_anchor_list(argv[idx + 1])
-            idx += 2
+        idx, _, anchor_pkgs, anchor_feats, lib_anchor_pkgs, lib_anchor_feats, test_env = _parse_common_opts(
+            argv, 1, allow_exclude=False, allow_lib_anchor=True
+        )
         if idx >= len(argv) or argv[idx] != "--":
-            die("expected `-- cargo test ...` after --run-pkg / --anchor")
+            die("expected `-- cargo test ...` after --run-pkg options")
         pkg, cargo_flags, libtest_args = split_cargo_cmd(argv[idx + 1 :])
         has_lib, has_bins, weighted = package_targets(pkg)
         all_tests = [name for name, _ in weighted]
@@ -1103,18 +1382,27 @@ def main(argv):
             pkg=pkg,
             anchor_pkgs=anchor_pkgs,
             anchor_feats=anchor_feats,
+            lib_anchor_pkgs=lib_anchor_pkgs,
+            lib_anchor_feats=lib_anchor_feats,
+            force_exec_filter=bool(test_env),
         )
         print(f"ci_pkg_shard: --run-pkg {pkg} (lib={has_lib} bins={has_bins} tests={len(all_tests)} anchors={anchor_pkgs})", flush=True)
-        return _run_cmd_list(pkg, cmds)
+        return _run_cmd_list(pkg, cmds, test_env=test_env)
+    if len(argv) >= 5 and argv[0] == "--split-test":
+        test_name, spec = argv[1], argv[2]
+        idx, _, anchor_pkgs, anchor_feats, _, _, test_env = _parse_common_opts(argv, 3)
+        if idx >= len(argv) or argv[idx] != "--":
+            die("expected `-- cargo test ...` after --split-test options")
+        pkg, cargo_flags, libtest_args = split_cargo_cmd(argv[idx + 1 :])
+        return run_split_test(
+            test_name, spec, cargo_flags, libtest_args, pkg,
+            anchor_pkgs=anchor_pkgs, anchor_feats=anchor_feats, test_env=test_env,
+        )
     if len(argv) >= 4 and argv[0] == "--only":
         only_names = parse_name_list(argv[1])
-        anchor_pkgs, anchor_feats = [], []
-        idx = 2
-        if idx + 1 < len(argv) and argv[idx] == "--anchor":
-            anchor_pkgs, anchor_feats = parse_anchor_list(argv[idx + 1])
-            idx += 2
+        idx, _, anchor_pkgs, anchor_feats, _, _, test_env = _parse_common_opts(argv, 2)
         if idx >= len(argv) or argv[idx] != "--":
-            die("expected `-- cargo test ...` after --only / --anchor")
+            die("expected `-- cargo test ...` after --only options")
         pkg, cargo_flags, libtest_args = split_cargo_cmd(argv[idx + 1 :])
         _, _, weighted = package_targets(pkg)
         known = {name for name, _ in weighted}
@@ -1131,37 +1419,21 @@ def main(argv):
             pkg=pkg,
             anchor_pkgs=anchor_pkgs,
             anchor_feats=anchor_feats,
+            force_exec_filter=bool(test_env),
         )
         print(f"ci_pkg_shard: {pkg} --only {','.join(only_names)} anchors={anchor_pkgs}", flush=True)
-        return _run_cmd_list(pkg, cmds)
+        return _run_cmd_list(pkg, cmds, test_env=test_env)
     if len(argv) >= 4 and argv[0] == "--shard":
         k, n = parse_shard(argv[1])
-        exclude = []
-        anchor_pkgs, anchor_feats = [], []
-        idx = 2
-        while idx < len(argv) and argv[idx] != "--":
-            if argv[idx] == "--exclude" and idx + 1 < len(argv):
-                exclude = parse_name_list(argv[idx + 1])
-                idx += 2
-            elif argv[idx] == "--anchor" and idx + 1 < len(argv):
-                anchor_pkgs, anchor_feats = parse_anchor_list(argv[idx + 1])
-                idx += 2
-            else:
-                die(f"unexpected argument {argv[idx]!r} before `--`")
+        idx, exclude, anchor_pkgs, anchor_feats, lib_anchor_pkgs, lib_anchor_feats, test_env = _parse_common_opts(
+            argv, 2, allow_exclude=True, allow_lib_anchor=True
+        )
         if idx >= len(argv) or argv[idx] != "--":
-            die("expected `-- cargo test ...` after --shard / --exclude / --anchor")
+            die("expected `-- cargo test ...` after --shard options")
         pkg, cargo_flags, libtest_args = split_cargo_cmd(argv[idx + 1 :])
         meta = cargo_metadata_no_deps()
         has_lib, has_bins, weighted = package_targets(pkg, meta=meta)
         rl, rb, rd, sel = shard_targets(has_lib, has_bins, weighted, k, n, exclude=exclude)
-        # Keep shard feature resolution identical to --pkg-prereqs when extra
-        # binary prereq packages were built for this shard.
-        if pkg in ("cerulion_cli_engine", "cerulion_netd") and anchor_pkgs:
-            pkg_dirs = {p["name"]: os.path.dirname(p["manifest_path"]) for p in meta.get("packages", [])}
-            txt = _read_concat(_collect_test_sources(pkg_dirs[pkg], sel))
-            for bp, _ in _shard_extra_prereq_bins(pkg, txt):
-                if bp != pkg and bp not in anchor_pkgs:
-                    anchor_pkgs.append(bp)
         cmds = build_commands(
             cargo_flags,
             libtest_args,
@@ -1172,6 +1444,9 @@ def main(argv):
             pkg=pkg,
             anchor_pkgs=anchor_pkgs,
             anchor_feats=anchor_feats,
+            lib_anchor_pkgs=lib_anchor_pkgs,
+            lib_anchor_feats=lib_anchor_feats,
+            force_exec_filter=bool(test_env),
         )
         print(
             f"ci_pkg_shard: {pkg} shard {k}/{n}: lib={rl} bins={rb} doc={rd} tests={len(sel)}/{len(weighted) - len(exclude)} (excluded={len(exclude)} anchors={anchor_pkgs})",
@@ -1180,8 +1455,8 @@ def main(argv):
         if not cmds:
             print(f"ci_pkg_shard: {pkg} shard {k}/{n}: no targets in this shard", flush=True)
             return 0
-        return _run_cmd_list(pkg, cmds)
-    die("usage: ci_pkg_shard.py (--self-test | --check-workflow <file> | --core-prereqs <k>/<n> | --pkg-prereqs <pkg> <k>/<n> [--exclude t1,t2] | --waiver-prereqs | --run-waivers | --prep linux|macos | --run-pkg [--anchor ...] -- cargo test ... | --only <t1,t2> [--anchor ...] -- cargo test ... | --shard <k>/<n> [--exclude <t1,t2>] [--anchor ...] -- cargo test ...)")
+        return _run_cmd_list(pkg, cmds, test_env=test_env)
+    die("usage: ci_pkg_shard.py (--self-test | --check-workflow <file> | --core-prereqs <k>/<n> | --pkg-prereqs <pkg> (<k>/<n>|--only <t>) [...] | --waiver-prereqs | --run-waivers | --prep linux|macos | --run-pkg [...] -- cargo test ... | --split-test <t> <k>/<n> [...] -- cargo test ... | --only <t1,t2> [...] -- cargo test ... | --shard <k>/<n> [...] -- cargo test ...)")
 
 
 if __name__ == "__main__":

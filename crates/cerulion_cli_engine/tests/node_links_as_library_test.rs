@@ -43,17 +43,15 @@
 //! that target directory and runs `cargo clean -p` on both crates first, so
 //! every library it inspects was built by this run.
 //!
-//! Each build is `cargo build --workspace` with one of the two crates
-//! excluded. The other crates then resolve with the features of a plain
-//! `cargo build --workspace`, which CI runs before this test, so only
-//! workspace crates compile: the two fixtures, any workspace binary CI's Linux
-//! test job has deleted from `target/debug/deps` to reclaim disk, and any
-//! workspace cdylib an earlier step rebuilt under the same file name with other
-//! features. A `-p` build of the app alone resolves its dependencies' features
-//! differently and compiles over a hundred of them again, and a `--lib` build gives the workspace's cdylib
-//! members a different profile and compiles those again. Excluding the node
-//! leaves it built only as the app's dependency, without its default features;
-//! excluding the app builds the node with them.
+//! Each build compiles only the fixture under test, anchored with `-p cerulion_cli`
+//! (a bin-only crate whose features unify with CI's main cache without compiling
+//! any library target of its own). Building only the fixture instead of the whole
+//! workspace keeps this test fast on every PR touching `cerulion_core` while still
+//! matching CI's restored dependency features so zero third-party crates recompile:
+//! only the fixture under test and any stale crate it directly depends on build.
+//! Building the app fixture leaves the node built only as the app's dependency,
+//! without its default features (`cdylib` off); building the node fixture builds
+//! it with its default features (`cdylib` on).
 //!
 //! CI runs this test through the build-once runner
 //! (`tools/scripts/ci_built_tests.py`), whose audit fails the job on any unit
@@ -506,10 +504,22 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     }
 
     // The app side: the node as a library, its exports compiled out.
+    // Anchoring with `-p cerulion_cli` (bin-only, no `[lib]` target) matches CI's
+    // restored dependency features while compiling only the app fixture.
     let built = run_ok(
         cargo(
             Some("node-links app"),
-            &["build", "--locked", "--workspace", "--exclude", NODE],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                APP,
+                "-p",
+                "cerulion_cli",
+                "--bin",
+                APP,
+                "--lib",
+            ],
         ),
         "cargo build the app fixture",
     );
@@ -539,7 +549,15 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     let built = run_ok(
         cargo(
             Some("node-links node"),
-            &["build", "--locked", "--workspace", "--exclude", APP],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                NODE,
+                "-p",
+                "cerulion_cli",
+                "--lib",
+            ],
         ),
         "cargo build the node fixture",
     );
