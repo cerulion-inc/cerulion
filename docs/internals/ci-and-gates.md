@@ -537,19 +537,24 @@ serialisation fence below. The split across runners is legal because each VM has
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
-(`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, and `cerulion_vizd`)
-split across jobs by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by
-source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`, and optional
+(`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, `cerulion_vizd`,
+and macOS `rmw_cerulion`) split across matrix jobs by `tools/scripts/ci_pkg_shard.py`
+(deterministic greedy LPT bin-packing by measured weight or source size over `tests/*.rs`,
+with shard 0 running `--lib`, `--bins`, and `--doc`, `--pkg-prereqs` building each shard's
+exact feature-unified prerequisites in a single Cargo invocation, and optional
 `--exclude`/`--only` isolation for single heavy-dependency e2e tests).
+`upstream_waivers_test` runs in its own parallel `test-linux-core-waivers` and
+`test-macos-core-waivers` jobs (`--waiver-prereqs`) while its owning `cerulion_core` shard
+excludes it with `-E not(binary(=upstream_waivers_test))`.
 `lint-gates` runs `ci_pkg_shard.py --self-test` and `ci_pkg_shard.py --check-workflow .github/workflows/ci.yml`
 to prove every sharded package covers `0..count-1` completely and disjointly and that every
 excluded test runs explicitly on the same OS.
-`Viz tests (vizd, ubuntu-latest)` aggregates `viz-vizd-0` through `viz-vizd-2`, and
-`Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and `demos-go2-tests`.
-`examples` shares a single `CARGO_TARGET_DIR` (`target/examples-check`) across all seven
-standalone example checks so `cerulion_core`, `iceoryx2`, and `zenoh` compile once instead of
-seven times. Linux jobs background non-blocking runner disk cleanup so compilation starts
-immediately. `lint-clippy`, `docs`, and `netd-wan` keep `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+`Viz tests (vizd, ubuntu-latest)` aggregates the four `viz-vizd-shard` matrix legs,
+`Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and `demos-go2-tests`, and
+`Examples (cargo check)` aggregates `examples-part-0` and `examples-part-1` over shared
+`target` caches falling back to `cargo-Linux-main-`. Linux jobs background non-blocking runner
+disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts immediately. `lint-clippy`,
+`docs`, `examples-part-*`, and `netd-wan` keep `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 to match `cargo-Linux-main-` so fallback cache restores reuse compiled build scripts and
 dependency artifacts.
 

@@ -7202,14 +7202,26 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
                 .iter()
                 .find(|(job, _)| *job == need)
                 .unwrap_or_else(|| panic!("`{id}` needs `{need}`, which ci.yml does not define"));
-            let part = job_reported_name(&need, need_block);
-            assert!(
-                !part.contains("${{")
-                    && !need_block.lines().any(|l| l.starts_with("    strategy:")),
-                "`{need}` is a matrix job or reports a name built from an expression \
-                 ({part}): GitHub renders its name per run, and this walk cannot derive \
-                 the names the parts list would have to carry"
-            );
+            let part_template = job_reported_name(&need, need_block);
+            let is_matrix = need_block.lines().any(|l| l.starts_with("    strategy:"));
+            let expanded_parts: Vec<String> = if part_template.contains("${{") || is_matrix {
+                let parts = name_parts(&part_template).unwrap_or_else(|| {
+                    panic!("`{need}` has an unclosed placeholder in name `{part_template}`")
+                });
+                let legs = job_matrix_legs(need_block);
+                let expanded = names_the_matrix_expands(&parts, &legs).unwrap_or_else(|hole| {
+                    panic!(
+                        "`{need}` reports `{part_template}` with unexpandable placeholder {hole}"
+                    )
+                });
+                assert!(
+                    !is_matrix || expanded.len() > 1 || legs.values().all(|v| v.len() == 1),
+                    "`{need}` is a matrix job whose name `{part_template}` does not expand per leg"
+                );
+                expanded
+            } else {
+                vec![part_template]
+            };
             // A part that can skip reds its aggregate (the check reads `skipped`
             // as a failure), while the watchdog reads a skipped part as no
             // failure, so its cancel waits for the aggregate to report. Parts
@@ -7228,7 +7240,9 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
                  that can skip and red `{context}` with no part failure, so the cancel \
                  waits for `{context}` to report"
             );
-            want.insert((part, context.clone()));
+            for part in expanded_parts {
+                want.insert((part, context.clone()));
+            }
         }
     }
     assert!(

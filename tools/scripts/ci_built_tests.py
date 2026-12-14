@@ -345,8 +345,8 @@ def workflow_complaints(text):
     follows `code` and whose every build step carries the gate too."""
     out = []
     for job, steps in sorted(job_blocks(text).items()):
-        legs = re.search(r'shard: \[([\d, ]+)\]', '\n'.join(steps)) or re.search(
-            r'shard: \[([\d, ]+)\]', text.split(f'  {job}:', 1)[1])
+        head = re.search(rf'^  {re.escape(job)}:[ \t]*\r?$(.*?)^    steps:', text, re.M | re.S)
+        legs = re.search(r'shard: \[([\d, ]+)\]', head.group(1) if head else '')
         legs = [int(x) for x in legs.group(1).split(',')] if legs else [0]
         built, ran, seen_build = {l: {} for l in legs}, {l: {} for l in legs}, False
         audits = [i for i, st in enumerate(steps) if 'ci_built_tests.py audit' in st]
@@ -757,6 +757,25 @@ def self_test():
         run: python3 ci_built_tests.py audit --floor 3
 """)
     check('wiring: a consistent job', workflow_complaints(good), [])
+    non_matrix_before_matrix = """jobs:
+  solo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: python3 ci_built_tests.py build --group g +a
+      - name: a
+        run: python3 ci_built_tests.py run -- cargo test -p a
+      - name: Audit
+        run: python3 ci_built_tests.py audit
+  later:
+    strategy:
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: noop
+        run: echo ok
+"""
+    check('wiring: non-matrix job ignores later job matrix', workflow_complaints(non_matrix_before_matrix), [])
     for spelling in ('--package a', '--locked -p a'):
         check(f'wiring: the runner\'s spelling `{spelling}` reads as `-p a`',
               workflow_complaints(good.replace('run -- cargo test -p a', f'run -- cargo test {spelling}')), [])
