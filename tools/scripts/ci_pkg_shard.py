@@ -249,6 +249,117 @@ def detect_core_prereqs(shard_test_names, k, repo_root, meta):
     return sorted(needed), need_netd
 
 
+CLI_LEAN_PKGS = [
+    "cerulion_cli",
+    "test_node_error_kind_cdylib",
+    "test_node_hang_cdylib",
+    "test_node_macro_clockprobe_cdylib",
+    "test_node_macro_data_trigger_cdylib",
+    "test_node_macro_param_cdylib",
+    "test_node_macro_period_cdylib",
+    "test_node_macro_period_input_cdylib",
+    "test_node_macro_period_panic_cdylib",
+    "test_node_macro_period_perturbed_cdylib",
+    "test_node_macro_trigger_block_cdylib",
+    "test_node_nondeterministic_cdylib",
+    "test_node_start_order_cons_cdylib",
+    "test_node_start_order_prod_cdylib",
+]
+
+CLI_ENGINE_LEAN_PKGS = [
+    "cerulion_cli",
+    "cerulion_bagd",
+    "cerulion_wsd",
+    "test_node_failing_cdylib",
+    "test_node_hang_cdylib",
+    "test_node_links_host_app",
+    "test_node_links_timer",
+    "test_node_macro_cdylib",
+    "test_node_macro_data_trigger_cdylib",
+    "test_node_macro_external_cdylib",
+    "test_node_macro_period_cdylib",
+    "test_node_nondeterministic_cdylib",
+    "test_node_start_order_cons_cdylib",
+    "test_node_start_order_prod_cdylib",
+]
+
+
+def run_build_pkgs(pkgs, lean_netd=True):
+    cmd = ["cargo", "build", "--timings", "--locked"]
+    for p in pkgs:
+        cmd += ["-p", p]
+    print("+", " ".join(cmd), flush=True)
+    rc = subprocess.run(cmd).returncode
+    if rc != 0:
+        return rc
+    if lean_netd:
+        cmd2 = ["cargo", "build", "--timings", "--locked", "-p", "cerulion_netd", "--no-default-features"]
+        print("+", " ".join(cmd2), flush=True)
+        return subprocess.run(cmd2).returncode
+    return 0
+
+
+def run_waiver_prereqs():
+    inv_path = os.path.join(os.getcwd(), "crates", "cerulion_core", "tests", "upstream_waivers_test.rs")
+    text = open(inv_path, encoding="utf-8").read()
+    blocks = []
+    for const in ("WAIVED_2034", "WAIVED_2034_BINARIES"):
+        m = re.search(rf"^const {const}:.*?^\];", text, re.M | re.S)
+        if m:
+            blocks.append(m.group(0))
+    body = "\n".join(blocks)
+    waiver_args = []
+    total = 0
+    for crate in ("cerulion_core", "cerulion_cli_engine", "cerulion_cli"):
+        names = sorted(set(re.findall(rf'"crates/{crate}/tests/([a-z0-9_]+)\.rs"', body)))
+        if not names:
+            die(f"derived no waived test binaries for {crate}")
+        total += len(names)
+        print(f"derived {len(names)} waived test binaries for {crate}", flush=True)
+        waiver_args += ["-p", crate]
+        for t in names:
+            waiver_args += ["--test", t]
+    if total < 10:
+        die(f"derived only {total} waived test binaries across crates, expected at least 10")
+    cmd = ["cargo", "test", "--timings", "--locked", *waiver_args, "--no-run"]
+    print("+", " ".join(cmd), flush=True)
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        print(f"built {total} waived test binaries for the gate", flush=True)
+    return rc
+
+
+def run_prep(kind):
+    runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+    out_dir = os.path.join(runner_temp, "cargo-timings")
+    os.makedirs(out_dir, exist_ok=True)
+    if kind == "macos":
+        info = subprocess.check_output(
+            ["bash", "-c", "uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize"],
+            text=True,
+        )
+        open(os.path.join(out_dir, "runner.txt"), "w").write(info)
+        print(info, end="", flush=True)
+        subprocess.run(["sudo", "sysctl", "-w", "kern.maxfiles=131072", "kern.maxfilesperproc=65536"], check=True)
+        subprocess.run(["sudo", "launchctl", "limit", "maxfiles", "65536", "131072"], check=False)
+    else:
+        info = subprocess.check_output(
+            ["bash", "-c", "uname -m; nproc; lscpu | grep -m1 'Model name' || true; grep MemTotal /proc/meminfo"],
+            text=True,
+        )
+        open(os.path.join(out_dir, "runner.txt"), "w").write(info)
+        print(info, end="", flush=True)
+        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+            subprocess.Popen(
+                ["sudo", "bash", "-c", "rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    return 0
+
+
 def run_core_prereqs(spec):
     k, n = parse_shard(spec)
     repo_root = os.getcwd()
@@ -530,6 +641,14 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[0] == "--core-prereqs":
         return run_core_prereqs(argv[1])
+    if argv == ["--cli-prereqs"]:
+        return run_build_pkgs(CLI_LEAN_PKGS, lean_netd=True)
+    if argv == ["--cli-engine-prereqs"]:
+        return run_build_pkgs(CLI_ENGINE_LEAN_PKGS, lean_netd=True)
+    if argv == ["--waiver-prereqs"]:
+        return run_waiver_prereqs()
+    if len(argv) == 2 and argv[0] == "--prep" and argv[1] in ("linux", "macos"):
+        return run_prep(argv[1])
     if len(argv) >= 4 and argv[0] == "--only" and argv[2] == "--":
         only_names = parse_name_list(argv[1])
         pkg, cargo_flags, libtest_args = split_cargo_cmd(argv[3:])
