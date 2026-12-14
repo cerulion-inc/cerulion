@@ -10,35 +10,57 @@
 # then rather than when the aggregate ends. The workflow walk in
 # crates/cerulion_cli_engine/tests/ci_test_coverage_test.rs holds these rows
 # equal to the aggregates' `needs` in `ci.yml`, both ways.
-Crate tests (macos-latest, bagd 0/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, bagd 1/2 & rmw)|Crate tests (macos-latest)
-Crate tests (macos-latest, cli 0/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, cli 1/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, cli_engine 0/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, cli_engine 1/2)|Crate tests (macos-latest)
+Crate tests (macos-latest, bagd 0/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, bagd 1/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, bagd 2/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli 0/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli 1/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli 2/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli_engine 0/4)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli_engine 1/4)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli_engine 2/4)|Crate tests (macos-latest)
+Crate tests (macos-latest, cli_engine 3/4)|Crate tests (macos-latest)
 Crate tests (macos-latest, installer)|Crate tests (macos-latest)
-Crate tests (macos-latest, iroh crates)|Crate tests (macos-latest)
-Crate tests (macos-latest, macro trybuild)|Crate tests (macos-latest)
-Crate tests (macos-latest, misc crates)|Crate tests (macos-latest)
-Crate tests (macos-latest, netd 0/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, netd 1/2)|Crate tests (macos-latest)
+Crate tests (macos-latest, iroh accountd & link)|Crate tests (macos-latest)
+Crate tests (macos-latest, iroh remoted)|Crate tests (macos-latest)
+Crate tests (macos-latest, misc identity & hygiene)|Crate tests (macos-latest)
+Crate tests (macos-latest, misc runtime & dds)|Crate tests (macos-latest)
+Crate tests (macos-latest, netd 0/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, netd 1/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, netd 2/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, node_macro_ui)|Crate tests (macos-latest)
+Crate tests (macos-latest, rmw)|Crate tests (macos-latest)
+Crate tests (macos-latest, small crates)|Crate tests (macos-latest)
+Crate tests (macos-latest, test_node_macro_cdylib)|Crate tests (macos-latest)
 Crate tests (macos-latest, umbrella)|Crate tests (macos-latest)
-Crate tests (macos-latest, viz 0/2)|Crate tests (macos-latest)
-Crate tests (macos-latest, viz 1/2)|Crate tests (macos-latest)
-Crate tests (ubuntu-latest, bagd)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, cli 0/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, cli 1/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, cli_engine 0/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, cli_engine 1/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, iroh crates)|Crate tests (ubuntu-latest)
+Crate tests (macos-latest, viz lib & cli-viz)|Crate tests (macos-latest)
+Crate tests (macos-latest, vizd 0/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, vizd 1/3)|Crate tests (macos-latest)
+Crate tests (macos-latest, vizd 2/3)|Crate tests (macos-latest)
+Crate tests (ubuntu-latest, android & heaphook)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, bagd 0/2)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, bagd 1/2)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli 0/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli 1/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli 2/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli heavy & tui)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli_engine 0/4)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli_engine 1/4)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli_engine 2/4)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, cli_engine 3/4)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, iroh accountd & link)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, iroh remoted)|Crate tests (ubuntu-latest)
 Crate tests (ubuntu-latest, macro trybuild)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, misc crates)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, netd 0/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, netd 1/2)|Crate tests (ubuntu-latest)
-Crate tests (ubuntu-latest, rmw & android)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, misc identity & hygiene)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, misc runtime & dds)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, netd 0/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, netd 1/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, netd 2/3)|Crate tests (ubuntu-latest)
+Crate tests (ubuntu-latest, rmw & bag)|Crate tests (ubuntu-latest)
 Crate tests (ubuntu-latest, umbrella)|Crate tests (ubuntu-latest)
 Demo workspace (examples/go2, clippy)|Demo workspace (examples/go2)
 Demo workspace (examples/go2, tests)|Demo workspace (examples/go2)
+Lint (clippy extra)|Lint
 Lint (clippy)|Lint
 Lint (fmt)|Lint
 Lint (gates)|Lint
@@ -47,11 +69,23 @@ Period park (aarch64 Linux, park off)|Period park (aarch64 Linux)
 Period park (aarch64 Linux, park on)|Period park (aarch64 Linux)
 Period park (x86_64 Linux, clippy)|Period park (x86_64 Linux)
 Period park (x86_64 Linux, tests)|Period park (x86_64 Linux)
-Test (macOS) core 0 of 6|Test (macOS) shard 0
-Test (macOS) core 1 of 6|Test (macOS) shard 1
-Test (macOS) core 2 of 6|Test (macOS) shard 2
-Test (macOS) core 3 of 6|Test (macOS) shard 0
-Test (macOS) core 4 of 6|Test (macOS) shard 1
-Test (macOS) core 5 of 6|Test (macOS) shard 2
-Viz tests (vizd 0/2, ubuntu-latest)|Viz tests (vizd, ubuntu-latest)
-Viz tests (vizd 1/2, ubuntu-latest)|Viz tests (vizd, ubuntu-latest)
+Test (Linux) core 0 of 8|Test (Linux) shard 0
+Test (Linux) core 1 of 8|Test (Linux) shard 1
+Test (Linux) core 2 of 8|Test (Linux) shard 2
+Test (Linux) core 3 of 8|Test (Linux) shard 3
+Test (Linux) core 4 of 8|Test (Linux) shard 0
+Test (Linux) core 5 of 8|Test (Linux) shard 1
+Test (Linux) core 6 of 8|Test (Linux) shard 2
+Test (Linux) core 7 of 8|Test (Linux) shard 3
+Test (macOS) core 0 of 9|Test (macOS) shard 0
+Test (macOS) core 1 of 9|Test (macOS) shard 1
+Test (macOS) core 2 of 9|Test (macOS) shard 2
+Test (macOS) core 3 of 9|Test (macOS) shard 0
+Test (macOS) core 4 of 9|Test (macOS) shard 1
+Test (macOS) core 5 of 9|Test (macOS) shard 2
+Test (macOS) core 6 of 9|Test (macOS) shard 0
+Test (macOS) core 7 of 9|Test (macOS) shard 1
+Test (macOS) core 8 of 9|Test (macOS) shard 2
+Viz tests (vizd 0/3, ubuntu-latest)|Viz tests (vizd, ubuntu-latest)
+Viz tests (vizd 1/3, ubuntu-latest)|Viz tests (vizd, ubuntu-latest)
+Viz tests (vizd 2/3, ubuntu-latest)|Viz tests (vizd, ubuntu-latest)

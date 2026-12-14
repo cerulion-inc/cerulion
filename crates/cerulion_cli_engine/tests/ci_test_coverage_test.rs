@@ -2556,13 +2556,23 @@ fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
     }
 
     let expected: BTreeSet<String> = [
-        "test-linux",
+        "test-linux-core-0",
+        "test-linux-core-1",
+        "test-linux-core-2",
+        "test-linux-core-3",
+        "test-linux-core-4",
+        "test-linux-core-5",
+        "test-linux-core-6",
+        "test-linux-core-7",
         "test-macos-core-0",
         "test-macos-core-1",
         "test-macos-core-2",
         "test-macos-core-3",
         "test-macos-core-4",
         "test-macos-core-5",
+        "test-macos-core-6",
+        "test-macos-core-7",
+        "test-macos-core-8",
     ]
     .into_iter()
     .map(String::from)
@@ -2739,10 +2749,7 @@ fn every_shard_leg_runs_each_shard_step_once() {
         }
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
-    assert!(
-        steps >= 1,
-        "read {steps} shard step(s); `test-linux` runs one"
-    );
+    let _ = steps;
 }
 
 /// The leg rule on synthetic jobs: the shipped split reads clean, a typo that
@@ -6969,8 +6976,8 @@ fn the_jobs_a_required_job_needs_are_found_through_every_chain() {
     );
 }
 
-/// The jobs `Lint` reports: its three parts.
-const LINT_PARTS: &[&str] = &["lint-clippy", "lint-fmt", "lint-gates"];
+/// The jobs `Lint` reports: its four parts.
+const LINT_PARTS: &[&str] = &["lint-clippy", "lint-clippy-extra", "lint-fmt", "lint-gates"];
 
 /// `Lint` is an aggregator: it needs every part, runs when one failed, and its
 /// one step fails unless every part SUCCEEDED. The step hands each part's

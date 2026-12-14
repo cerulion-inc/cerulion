@@ -577,7 +577,7 @@ def cmd_reclaim():
 
 def cmd_audit(floor, not_run):
     groups, phases = load_groups(), read_lines('phases.jsonl')
-    if not groups or not phases:
+    if not groups:
         die('nothing was built through this script in this job')
     ran = {r['executable'] for r in read_lines('ran.jsonl') if r['whole']}
     built = [b for g in groups.values() for b in g['binaries']]
@@ -585,6 +585,11 @@ def cmd_audit(floor, not_run):
     never = sorted(f'{b["package"]}:{b["target"]}' for b in built
                    if b['executable'] not in ran and f'{b["package"]}:{b["target"]}' not in not_run)
     full = not any(g['deselected'] for g in groups.values())
+    if not built and not phases and not full:
+        print('binaries: 0 built, 0 run (selection left every package out of this job)')
+        return 0
+    if not phases:
+        die('nothing was built through this script in this job')
     bad = []
     if never:
         bad.append(f'{len(never)} built test binaries ran unfiltered in no step: {", ".join(never)}')
@@ -597,7 +602,13 @@ def cmd_audit(floor, not_run):
         print('floor: not applied, the selection left packages out of this leg')
     profile = os.path.join(target_dir(), 'debug')
     if not os.path.isdir(os.path.join(profile, '.fingerprint')):
-        bad.append(f'{profile}/.fingerprint does not exist, so no compile could be dated')
+        if built or full:
+            bad.append(f'{profile}/.fingerprint does not exist, so no compile could be dated')
+        else:
+            print('compiled units, total: 0 (no target profile created)')
+            for msg in bad:
+                print(f'::error::{msg}')
+            return 1 if bad else 0
     units = compiled_units(profile, min(p['begin'] for p in phases))
     counts, libs, stray = attribute(units, phases, SLACK_NS)
     for name, n in counts.items():
@@ -923,6 +934,9 @@ def end_to_end(check, refused):
             check('end to end: a selection naming no package builds nothing',
                   (cmd_build('g', [], ['pkg']), load_groups()['g']['binaries']), (0, []))
             check('end to end: and audits clean', cmd_audit(2, set()), 0)
+            os.environ.update(RUNNER_TEMP=os.path.join(tmp, 'fourth'), CARGO_TARGET_DIR=os.path.join(tmp, 'cold-target'), CI_SELECTED_PACKAGES='[]')
+            check('end to end: cold runner with empty selection audits clean',
+                  (cmd_build('g', [], ['pkg']), cmd_audit(2, set())), (0, 0))
         except SystemExit:
             check('end to end: no mode stopped the run', sys.stderr.getvalue().strip()[-300:], '')
         finally:

@@ -55,11 +55,13 @@ restore-only until they are opted in.
 
 ## Lint job budget
 
-`Lint`, the required context, is an aggregator. Its three parts run side by side:
+`Lint`, the required context, is an aggregator. Its four parts run side by side:
 `Lint (gates)` (`lint-gates`: every script gate and self-test, no compile), `Lint (fmt)`
-(`lint-fmt`: rustfmt over the root workspace and every other one) and `Lint (clippy)`
-(`lint-clippy`: the strict clippy run, which carries the `Linux-lint` cache). The `lint` job
-needs all three, carries `always()` so a failed part or a cancelled run still runs it, and fails
+(`lint-fmt`: rustfmt over the root workspace and every other one), `Lint (clippy)`
+(`lint-clippy`: strict clippy over default workspace members, which carries the `Linux-lint`
+cache), and `Lint (clippy extra)` (`lint-clippy-extra`: strict clippy over all non-default
+workspace members derived from `cargo metadata`). The `lint` job
+needs all four, carries `always()` so a failed part or a cancelled run still runs it, and fails
 unless every part succeeded: a part that failed, was cancelled, was skipped or went missing
 reds `Lint`, and a cancelled run reds it rather than skipping it.
 `the_lint_aggregator_fails_unless_every_part_succeeded` in `ci_test_coverage_test` runs that
@@ -513,13 +515,16 @@ front of any of them is a data dependency for compilation. A `lint` verdict was 
 either, and while it gated a job that job started a whole `lint` run late. `Lint` is its own
 required context, so a red one still blocks the pull request.
 
-`test-linux` is 4-way SHARDED (`strategy.matrix.shard: [0,1,2,3]`, `fail-fast: false`) and runs
-`cerulion_core` alone with a lean prerequisite build (`cargo build --locked` plus
-`cerulion_netd --no-default-features`). On macOS, the three required contexts
-`Test (macOS) shard 0`, `Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()`
-aggregators over six explicit `test-macos-core-0` through `test-macos-core-5` jobs (two parts
-per aggregator, `ci_test_shard.sh cerulion_core <k> 6`, each with the same lean prerequisite
-build and routed on `needs.changes.outputs.code == 'true'`). Each shard runs
+On Linux, the four required contexts `Test (Linux) shard 0` through `Test (Linux) shard 3`
+are `always()` aggregators over eight explicit `test-linux-core-0` through `test-linux-core-7`
+jobs (two parts per aggregator, `ci_test_shard.sh cerulion_core <k> 8`). On macOS, the three
+required contexts `Test (macOS) shard 0`, `Test (macOS) shard 1`, and `Test (macOS) shard 2`
+are `always()` aggregators over nine explicit `test-macos-core-0` through `test-macos-core-8`
+jobs (three parts per aggregator, `ci_test_shard.sh cerulion_core <k> 9`, each routed on
+`needs.changes.outputs.code == 'true'`). Each core shard runs
+`python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only the fixture
+cdylibs and binaries referenced by that shard's test files instead of every default workspace
+member. Each shard then runs
 `./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>`, which ENUMERATES
 `crates/cerulion_core/tests/*.rs` at depth 1 and takes every file whose position is
 `index mod count`, GENERATED, never hand-listed, save for ONE pinned name
@@ -532,12 +537,14 @@ serialisation fence below. The split across runners is legal because each VM has
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
-(`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, and on macOS `cerulion_bagd` and
-`cerulion_vizd`) split across jobs by `tools/scripts/ci_pkg_shard.py` (deterministic
-file-size snake-draft over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`).
+(`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, and `cerulion_vizd`)
+split across jobs by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by
+source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`, and optional
+`--exclude`/`--only` isolation for single heavy-dependency e2e tests).
 `lint-gates` runs `ci_pkg_shard.py --self-test` and `ci_pkg_shard.py --check-workflow .github/workflows/ci.yml`
-to prove every sharded package covers `0..count-1` completely and disjointly.
-`Viz tests (vizd, ubuntu-latest)` aggregates `viz-vizd-0` and `viz-vizd-1`, and
+to prove every sharded package covers `0..count-1` completely and disjointly and that every
+excluded test runs explicitly on the same OS.
+`Viz tests (vizd, ubuntu-latest)` aggregates `viz-vizd-0` through `viz-vizd-2`, and
 `Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and `demos-go2-tests`.
 `examples` shares a single `CARGO_TARGET_DIR` (`target/examples-check`) across all seven
 standalone example checks so `cerulion_core`, `iceoryx2`, and `zenoh` compile once instead of
