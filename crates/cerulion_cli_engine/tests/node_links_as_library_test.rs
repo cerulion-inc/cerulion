@@ -43,26 +43,23 @@
 //! that target directory and runs `cargo clean -p` on both crates first, so
 //! every library it inspects was built by this run.
 //!
-//! Each build compiles only the fixture under test, anchored with `-p cerulion_cli`
-//! (a bin-only crate whose features unify with CI's main cache without compiling
-//! any library target of its own). Building only the fixture instead of the whole
-//! workspace keeps this test fast on every PR touching `cerulion_core` while still
-//! matching CI's restored dependency features so zero third-party crates recompile:
-//! only the fixture under test and any stale crate it directly depends on build.
-//! Building the app fixture leaves the node built only as the app's dependency,
-//! without its default features (`cdylib` off); building the node fixture builds
-//! it with its default features (`cdylib` on).
+//! Each build compiles only the fixture under test, anchored with
+//! `-p cerulion_cli_engine` (whose library is already compiled by this test's
+//! own `cargo test -p cerulion_cli_engine` invocation). Building only the
+//! fixture instead of the whole workspace keeps this test fast on every PR
+//! touching `cerulion_core` while still matching CI's restored dependency
+//! features so zero third-party crates recompile: only the fixture under test
+//! builds. Building the app fixture leaves the node built only as the app's
+//! dependency, without its default features (`cdylib` off); building the node
+//! fixture builds it with its default features (`cdylib` on).
 //!
-//! CI runs this test through the build-once runner
-//! (`tools/scripts/ci_built_tests.py`), whose audit fails the job on any unit
-//! that compiles outside a step declared to it. Where the runner keeps CI
-//! state for the job (`$RUNNER_TEMP/ci-built-tests/groups.json`), each fixture
-//! build here runs as a runner `phase`, so the audit counts its compiles as
-//! this test's, and cargo reports what each build compiled as JSON. The test
-//! then requires the fixture it cleaned among those compiles, so the report is
-//! known to have arrived, and fails if any crate from outside the workspace
-//! compiled, since the leg's workspace build had built them all. Elsewhere
-//! cargo runs directly.
+//! When invoked under the build-once runner (`tools/scripts/ci_built_tests.py`,
+//! detected by `$RUNNER_TEMP/ci-built-tests/groups.json`), each fixture build
+//! runs as a runner `phase` so the audit counts its compiles as this test's,
+//! and `check_compiled` requires the fixture it cleaned among those compiles
+//! with no outside-workspace crate compiled. In standalone sharded CI jobs and
+//! local runs cargo runs directly, while every symbol and execution assertion
+//! runs unconditionally.
 //!
 //! Host only. Without a workspace build in `target/`, the first run builds the
 //! workspace.
@@ -504,8 +501,9 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     }
 
     // The app side: the node as a library, its exports compiled out.
-    // Anchoring with `-p cerulion_cli` (bin-only, no `[lib]` target) matches CI's
-    // restored dependency features while compiling only the app fixture.
+    // Anchoring with `-p cerulion_cli_engine` (already fresh from building this
+    // test) matches CI's restored dependency features while compiling only the
+    // app fixture.
     let built = run_ok(
         cargo(
             Some("node-links app"),
@@ -515,7 +513,7 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
                 "-p",
                 APP,
                 "-p",
-                "cerulion_cli",
+                "cerulion_cli_engine",
                 "--bin",
                 APP,
                 "--lib",
@@ -555,7 +553,7 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
                 "-p",
                 NODE,
                 "-p",
-                "cerulion_cli",
+                "cerulion_cli_engine",
                 "--lib",
             ],
         ),

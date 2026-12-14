@@ -538,25 +538,28 @@ serialisation fence below. The split across runners is legal because each VM has
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
 (`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, `cerulion_vizd`,
-and macOS `rmw_cerulion`) split across matrix jobs by `tools/scripts/ci_pkg_shard.py`
-(deterministic greedy LPT bin-packing by measured weight or source size over `tests/*.rs`,
-with shard 0 running `--lib`, `--bins`, and `--doc`, `--pkg-prereqs` building each shard's
-exact feature-unified prerequisites in a single Cargo invocation, and optional
-`--exclude`/`--only` isolation for single heavy-dependency e2e tests).
+`cerulion_remoted`, and macOS `rmw_cerulion` and `cerulion_viz`) split across matrix jobs
+by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by measured weight
+or source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`,
+`--pkg-prereqs` and `--sync-prereqs` building each shard's exact feature-unified
+prerequisites in a single Cargo invocation, `--anchor`/`--lib-anchor` aligning feature
+graphs to the restored cache, `--run-tests-only` running every `tests/*.rs` binary of a
+test-only crate, and optional `--exclude`/`--only`/`--split-test` isolation for single
+heavy-dependency e2e tests).
 `upstream_waivers_test` runs in its own parallel `test-linux-core-waivers` and
-`test-macos-core-waivers` jobs (`--waiver-prereqs`) while its owning `cerulion_core` shard
+`test-macos-core-waivers` jobs (`--run-waivers`) while its owning `cerulion_core` shard
 excludes it with `-E not(binary(=upstream_waivers_test))`.
 `lint-gates` runs `ci_pkg_shard.py --self-test` and `ci_pkg_shard.py --check-workflow .github/workflows/ci.yml`
-to prove every sharded package covers `0..count-1` completely and disjointly and that every
-excluded test runs explicitly on the same OS.
-`Viz tests (vizd, ubuntu-latest)` aggregates the four `viz-vizd-shard` matrix legs,
-`Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and `demos-go2-tests`, and
-`Examples (cargo check)` aggregates `examples-part-0` and `examples-part-1` over shared
-`target` caches falling back to `cargo-Linux-main-`. Linux jobs background non-blocking runner
-disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts immediately. `lint-clippy`,
-`docs`, `examples-part-*`, and `netd-wan` keep `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
-to match `cargo-Linux-main-` so fallback cache restores reuse compiled build scripts and
-dependency artifacts.
+to prove every sharded package and `--split-test` group covers `0..count-1` completely and
+disjointly and that every excluded test runs explicitly on the same OS.
+`Viz tests (vizd, ubuntu-latest)` aggregates four `viz-vizd-shard` and three `viz-vizd-e2e`
+matrix legs, `Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and
+`demos-go2-tests`, and `Examples (cargo check)` aggregates four `examples-part-*` legs over
+shared `target` caches falling back to `cargo-Linux-main-`. Linux jobs background
+non-blocking runner disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts
+immediately. `lint-clippy`, `docs`, `examples-part-*`, and `netd-wan` keep
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only` to match `cargo-Linux-main-` so fallback cache
+restores reuse compiled build scripts and dependency artifacts.
 
 Every `test-macos-core-*` job takes its RUNNER from the classifier:
 `runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}`.
