@@ -368,13 +368,16 @@ def workflow_complaints(text):
         for st in steps:
             if 'ci_built_tests.py build' in st:
                 seen_build = True
-                for leg, arm in re.findall(r'^\s+(\d+)\) (.*?);;', st, re.M | re.S):
+                arms = re.findall(r'^\s+(\d+)\) (.*?);;', st, re.M | re.S)
+                if not arms and legs == [0]:
+                    arms = [('0', st)]
+                for leg, arm in arms:
                     for cmd in re.findall(r'ci_built_tests\.py build (.*)', arm):
                         toks = cmd.split()
                         feats = [f for i, t in enumerate(toks) if t == '--features'
                                  for f in toks[i + 1].replace(',', ' ').split()]
-                        for t in toks:
-                            if (not t.startswith('-') and toks[toks.index(t) - 1] not in ('--group', '--features')):
+                        for idx, t in enumerate(toks):
+                            if (not t.startswith('-') and (idx == 0 or toks[idx - 1] not in ('--group', '--features'))):
                                 built[int(leg)][t.lstrip('+')] = (t.startswith('+'), feats)
             for line in st.splitlines():
                 if re.search(r'\bcargo (test|build|nextest|check)\b', line) and not re.match(r'\s+- name:', line) \

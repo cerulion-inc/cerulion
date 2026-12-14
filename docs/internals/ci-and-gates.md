@@ -45,9 +45,13 @@ switch restores on aarch64 Linux. The steps run when the path classifier
 selects `rmw_cerulion`. This is the only job that runs clippy on Linux aarch64,
 where `c_char` is `u8` rather than `i8`, so an `as` cast between `c_char` and
 `u8` lints there and nowhere else. Both legs are required contexts (see
-`tools/ci/required_contexts.txt`). Its cache namespaces are `period-park-X64`
-and `period-park-ARM64`; the default save policy is restore-only until they are
-opted in.
+`tools/ci/required_contexts.txt`) and report as `always()` aggregators over
+parallel clippy and test parts (`period-park-x86-clippy` and
+`period-park-x86-tests` on x86_64; `period-park-aarch64-clippy`,
+`period-park-aarch64-on`, and `period-park-aarch64-off` on aarch64). Their
+cache namespaces are `period-park-X64` and `period-park-ARM64`; the x86_64
+parts fall through to `cargo-Linux-main-`, and the default save policy is
+restore-only until they are opted in.
 
 ## Lint job budget
 
@@ -499,112 +503,72 @@ routes to Linux are that job itself, under its own names.
 
 `lint` gates the four push-only jobs that depend on it (`fuzz`, `miri`, `test-latency` and
 `cli-e2e-latency`), which no pull request and no queued batch runs: their `if:` carries no
-status function, so a red `lint` skips them and saves their runner minutes. `python-client`
-also lists it, but carries `!cancelled()` because it needs `changes`, so it runs through a red
-`lint` and the dependency only orders it; it reports no required context. No job that reports
-a required context waits for `lint`. `docs` and `netd-wan` list no `needs:` at all and start at once;
-`test-linux`, `test-macos`, `crate-tests` and `viz-tests` list `changes` and nothing else, so
-they start after the classifier, which is a checkout and a path classification, about a
-minute, and no build. No REBUILD waits on `lint`: each job builds what it runs, so nothing in
+status function, so a red `lint` skips them and saves their runner minutes. No pull-request job
+waits for `lint`: `python-client` depends only on `changes`, `docs` and `netd-wan` list no
+`needs:` at all and start at once, and `test-linux`, the `test-macos-core-*` jobs, the
+`crate-linux-*` and `crate-macos-*` parts, and the `viz-vizd-*` parts list `changes` and
+nothing else, so they start after the classifier, which is a checkout and a path classification,
+about a minute, and no build. No REBUILD waits on `lint`: each job builds what it runs, so nothing in
 front of any of them is a data dependency for compilation. A `lint` verdict was never one
 either, and while it gated a job that job started a whole `lint` run late. `Lint` is its own
 required context, so a red one still blocks the pull request.
 
-`test-linux` is 4-way SHARDED (`strategy.matrix.shard: [0,1,2,3]`) and `test-macos` is
-3-way (`[0,1,2]`); both `fail-fast: false`. The macOS count is set from per-step
-measurement: under the earlier 2-way split the legs ran 28.3 and 46.0 min with a cache hit
-on the default-branch run 35666419690, so one leg set the wall of the whole workflow while
-the other idled, and the skew turns over when the cache misses (the pinned trybuild tail
-costs 6 min with a cache hit and is the largest single step of a cold leg, so a hand tilt
-tuned on the cache-hit column is wrong on a miss; the cache-miss measurement of that split
-was taken but its run id was not kept, so its numbers are not cited). A third leg divides
-the variable work by 3 while the fixed per-leg cost (`cargo build --workspace`, toolchain,
-nextest install) is paid once more, which is better in both cache states: a longest leg
-PROJECTED from those per-step costs at 26.6 min warm; the eight default-branch runs of
-2026-09-27 put the observed macOS shard walls at 29 to 44 min, cache state not recorded. Each leg
-runs `./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>`, which ENUMERATES
+`test-linux` is 4-way SHARDED (`strategy.matrix.shard: [0,1,2,3]`, `fail-fast: false`) and runs
+`cerulion_core` alone with a lean prerequisite build (`cargo build --locked` plus
+`cerulion_netd --no-default-features`). On macOS, the three required contexts
+`Test (macOS) shard 0`, `Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()`
+aggregators over six explicit `test-macos-core-0` through `test-macos-core-5` jobs (two parts
+per aggregator, `ci_test_shard.sh cerulion_core <k> 6`, each with the same lean prerequisite
+build and routed on `needs.changes.outputs.code == 'true'`). Each shard runs
+`./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>`, which ENUMERATES
 `crates/cerulion_core/tests/*.rs` at depth 1 and takes every file whose position is
 `index mod count`, GENERATED, never hand-listed, save for ONE pinned name
-(`macro_compile_fail_test`, held out of the rotation so the other files keep their shards
-(see `PINNED_TEST` in that script); it lands on `PINNED_SHARD % count`, shard 2 of 4 on
-Linux, shard 2 of 3 on macOS, and `--check` proves the pin; the blocking trybuild suite it
-held runs as the `node_macro_ui` package on that same shard), and execs `cargo nextest run --profile ci`
-(install via `tools/scripts/install_nextest.sh`). It does NOT pass `--test-threads=1`; see the
+(`macro_compile_fail_test`, held out of the rotation so the other files keep their shards;
+see `PINNED_TEST` in that script; it lands on `PINNED_SHARD % count`, and `--check` proves
+the pin), and execs `cargo nextest run --profile ci` (installed via
+`tools/scripts/install_nextest.sh`). It does NOT pass `--test-threads=1`; see the
 serialisation fence below. The split across runners is legal because each VM has its own
-`/dev/shm`.
-`--lib` and the doctests ride shard 0; the non-core packages are distributed across the
-shards (one per shard on Linux; a hand-balanced 3-way tilt on macOS), with the iroh-tree
-packages kept together so that large tree compiles once. On macOS, shard 2 also carries the
-six viz steps (`cerulion_viz`, `go2_tf`, the serial `cerulion-vizd` suite and the three
-OpenH264 steps) beside the trybuild suite, which is why it takes the lightest package set;
-there is NO macOS `viz-tests` leg. Every shard of both jobs has a cache key of its own: shard 0
-`cargo-<os>-<scope>-<lock hash>`, shard k above 0 `cargo-<os>-shard<k>-<scope>-<lock hash>`,
-starting from shard 0's archive until it has one. Shards above 0 save only when the cache save
-policy below names their namespaces, which the default does not. Each sharded job's `shard:` matrix is held to the count its shard step passes by
-`ci_test_coverage_test.rs`.
+`/dev/shm`. `--lib` and the doctests ride shard 0.
 
-`test-macos` takes its RUNNER from the classifier:
+The non-core workspace packages run in parallel under the required aggregators
+`Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
+(`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, and on macOS `cerulion_bagd` and
+`cerulion_vizd`) split across jobs by `tools/scripts/ci_pkg_shard.py` (deterministic
+file-size snake-draft over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`).
+`lint-gates` runs `ci_pkg_shard.py --self-test` and `ci_pkg_shard.py --check-workflow .github/workflows/ci.yml`
+to prove every sharded package covers `0..count-1` completely and disjointly.
+`Viz tests (vizd, ubuntu-latest)` aggregates `viz-vizd-0` and `viz-vizd-1`, and
+`Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and `demos-go2-tests`.
+`examples` shares a single `CARGO_TARGET_DIR` (`target/examples-check`) across all seven
+standalone example checks so `cerulion_core`, `iceoryx2`, and `zenoh` compile once instead of
+seven times. Linux jobs background non-blocking runner disk cleanup so compilation starts
+immediately. `lint-clippy`, `docs`, and `netd-wan` keep `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+to match `cargo-Linux-main-` so fallback cache restores reuse compiled build scripts and
+dependency artifacts.
+
+Every `test-macos-core-*` job takes its RUNNER from the classifier:
 `runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}`.
-Where `code` is `true` every leg runs on macOS with every step its own conditions select: that
-is every run that selects every package (every `push` and `workflow_dispatch` run, every
-`merge_group` run that selects every package, every run under `CI_SELECTION=off`) and every
-narrowed run whose change reaches a package. A change that reaches no package (`code=false`, which the classifier only
-reports beside `pkgs=[]`) runs all three legs on `ubuntu-latest` with every step but the
+Where `code` is `true` every leg runs on macOS with every step its own conditions select.
+A change that reaches no package (`code=false`, which the classifier only
+reports beside `pkgs=[]`) runs those legs on `ubuntu-latest` with every step but the
 selection markers skipped: each step carries `needs.changes.outputs.code == 'true'` as a
 top-level `&&` term, or a per-package gate, so no toolchain install, cache restore, build,
-test run or build-once audit runs, and each leg still reports its own
-`Test (macOS) shard <n>` context. A FAILED classifier leaves every output empty: the
-expression picks Linux, every `code` gate is false, and the first condition that reaches
-`fromJSON('')` is an expression error that fails its step. Every leg reaches one: the
-selection markers carry no leg selector to short-circuit ahead of it, so every leg reds. `routed_job_complaints` in `ci_test_coverage_test.rs`
-holds the job to that shape: the one routing spelling, a gate on every step and at least one
-marker. The cache prune and save carry the `code` term too, because `runner.os` in their key
-would name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py`
-admits it as a conjunct of those two gates. `crate-tests` is NOT routed: its two legs share
-their steps, and four of them (the development-issuer check, `cerulion_node_abi`,
-`cerulion_hygiene` and the umbrella crate) run on every pull request on both legs, so a
-`code` gate on them would stop them on the Linux leg as well.
+or test run runs, and the three aggregators still report `Test (macOS) shard <n>`. A FAILED
+classifier leaves every output empty: the expression picks Linux, every `code` gate is false,
+and the first condition that reaches `fromJSON('')` is an expression error that fails its step.
+`routed_job_complaints` in `ci_test_coverage_test.rs` holds each routed job to that shape.
+The cache prune and save carry the `code` term too, because `runner.os` in their key would
+name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
+it as a conjunct of those two gates. `test-macos-core-0` saves the `macOS` namespace on `main`;
+`test-linux` shard 0 saves the `Linux` namespace on `main`; the parallel `crate-linux-*` and
+`crate-macos-*` parts restore from the warm shard namespaces (`cargo-Linux-main-`,
+`cargo-macOS-main-`, `cargo-macOS-shard1-main-`, `cargo-macOS-shard2-main-`).
 
-`--with <package>` adds another package's integration tests to the same nextest invocation:
-`-p <package> --test <name>` for each of its `tests/*.rs` at depth 1. Shard 2 of both lanes
-runs its shard in a step of its own (`if: matrix.shard == 2`, beside the `code` gate in
-`test-macos`, so the coverage walk sees the leg) that passes
-`--with node_macro_ui --with test_node_macro_cdylib`, so the `#[cerulion_node]` diagnostics
-suite and the node context helper suite build in the shard's cargo invocation and their
-trybuild tests run beside the core tests. nextest starts tests by priority, then in binary
-order, and its queue does not start a test past the one at its head, where a test that claims
-every slot waits for every running test to end; so `.config/nextest.toml` gives the timing
-tests that claim every slot priority 100 and the two suites' test binaries 99 (at the default
-priority they sort after every `cerulion_core` binary and would start last), in a `trybuild`
-test group of one slot: the suites share `target/tests/trybuild`, and each re-checks its
-fixtures when the other has run there since, so at the same time they took several times as
-long as one after the other. On the other shards the timing tests run first, each alone, which
-costs no slot they would not have waited for anyway.
-Cargo applies `--lib` and each `--test` to every package one command selects, so the
-script refuses `--with` on shard 0, which carries `--lib`, and an extra package that holds
-a test attribute, a doctest source or a test target outside `tests/*.rs` (see `check_extra`
-in the script), or a `tests/*.rs` named like one of `cerulion_core`'s; each suite's
-compile-pass programs are binaries of its package, which cargo builds for an integration
-test even when targets are named. `node_macro_ui`'s dev-dependencies ask for
-`test-helpers` on `cerulion_core` and `native_ros2_messages` and `test_node_macro_cdylib`'s
-for `trybuild` alone, all of which `cerulion_core`'s own test build already turns on, so
-every unit the shard compiles for the core tests keeps its features (the shard-2 unit
-graphs at both counts, with and without the two packages, agree on every unit they share).
-`test_node_macro_cdylib`'s programs build in every build of that package that does not
-filter its targets too, so a build without dev-dependencies, the workspace build among
-them, compiles them without `cerulion_core`'s `test-helpers`. Cargo copies a cdylib into
-`target/debug` only when the command asks for its library, as `cargo build -p` and
-`--workspace` do, not when it builds the library as a dependency of a test; so during a
-shard run the fixture the core tests load from there is the one the leg's workspace build
-left. The
-selection is read for each package on its own and the script prints a `selection:` line
-for each package it leaves out. In CI every selection that names a package names
-`cerulion_core`, which observes the whole tree, so the step sees `[]` (every package skips)
-or `cerulion_core` with or without each extra; a selection of an extra alone, which the
-script's hand table pins, would run that extra and none of the core files. `--list` applies the same selection and
-prints the argument list the run would hand nextest, which is how to check a change to the
-step without running it. The coverage walk credits each `--with` package on the line; the
-package has no step or selection marker of its own in either job.
+`tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
+`ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
+`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-trybuild`
+and `crate-macos-trybuild`) under `Crate tests` so they do not extend the `cerulion_core`
+shard wall clock.
 
 Each `test-linux` shard builds the `cerulion_core` test binaries it runs: the shard step
 compiles exactly the quarter `tools/scripts/ci_test_shard.sh` assigns to it and then runs
@@ -674,12 +638,11 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   binaries a later step still runs, libraries (`.so`, `.so.N`, `.dylib`, `.dll`, `.rlib`, `.a`)
   and cargo's `.rmeta` and `.d` files.
 
-Every `test-linux` and `test-macos` leg uses it: the step `Build this shard's package tests
-once and run their doctests` builds the leg's packages, every package step runs through
-`run`, and the leg ends with the audit. `cerulion_core` keeps its own build in its shard step,
-unchanged, and the `--with` packages build there too: they are in no group and have no
-`run` step, so the audit, which dates every compile, attributes theirs to
-`phase cerulion_core`. A `lint-gates` step runs `check-workflow .github/workflows/ci.yml`.
+Multi-package parallel crate jobs (`crate-linux-iroh`, `crate-macos-iroh`,
+`crate-linux-misc`, `crate-macos-misc`) use `ci_built_tests.py`: a single
+`Build this shard's package tests once and run their doctests` step compiles
+the group's packages once, each package step runs through `run`, and the job
+ends with `audit`. `lint-gates` runs `check-workflow .github/workflows/ci.yml`.
 
 * **Groups.** One unified build changes some packages' features: a package's tests link a
   shared crate with the union of what every package of the group enables. The unions in
@@ -1018,15 +981,16 @@ ends. `tools/scripts/ci_queue_watchdog.sh` finds the run as the one `ci.yml` run
 `merge_group` and the batch's head commit, then once a minute reads its jobs and cancels it
 when a job named in `tools/ci/required_contexts.txt` ends `failure`, `timed_out` or
 `cancelled`. A part of a required context counts the same way: `tools/ci/required_parts.txt`
-lists each job a required aggregate needs as `<part job name>|<required context>` (today the
-three `Lint (...)` jobs of `Lint`), and since `Lint` fails unless every part succeeded but
-reports only once the slowest part ends, a failed `Lint (gates)` or `Lint (fmt)` cancels the
-run when it ends rather than when `Lint (clippy)` does. `ci_test_coverage_test` holds that file
+lists each job a required aggregate needs as `<part job name>|<required context>` (the
+parts of `Lint`, `Test (macOS) shard 0..2`, `Crate tests`, `Viz tests`, `Period park`, and
+`Demo workspace`), and since each aggregate fails unless every part succeeded but
+reports only once the slowest part ends, a failed part cancels the
+run when it ends rather than when the slowest sibling does. `ci_test_coverage_test` holds that file
 equal, both ways, to the `needs` of every `ci.yml` job that reports a required context under a
 job-level `always()`. It refuses a matrix part, or one whose name comes from an expression,
-since GitHub renders such a name per run and no row could carry it, and a part with a job
-condition or `needs:`, which can skip: a skipped part reds its aggregate while the watchdog
-reads it as no failure. Once no job is left running it reads the run as well, and stops when
+since GitHub renders such a name per run and no row could carry it, and any part whose job
+condition or `needs:` could skip (only unconditioned parts or parts carrying
+`if: ${{ !cancelled() }}` with `needs: [changes]` are admitted). Once no job is left running it reads the run as well, and stops when
 the run has completed: one jobs read a minute while jobs run, from the job token's hourly
 budget that every job of the repository shares. A failed job that is not required, and a
 skipped required one,
@@ -1234,6 +1198,7 @@ and the target trim's self-test, before the checker reads the real files.
 | `tools/scripts/check_pr_title.sh --self-test` | the title/branch oracle table | n/a |
 | `tools/scripts/check_agents_md.sh` | context-file budgets, shims, banned tokens | n/a |
 | `tools/scripts/ci_built_tests.py --self-test` | the build-once runner: the selection rule against the classifier's list (a longer name never matches a shorter one), the `cargo test` command line it accepts and the ones it refuses, which prebuilt binaries a selection runs and in what order, the environment replay (a cargo `[env]` key without `force` yields to the step's own value), the macOS library path in cargo's order, the attribution of compiled units to declared build steps, the wiring check over a hand-written job and nine broken ones, and the modes end to end over a fake cargo: the recording runs no test and a doctest that reaches the runner runs (and fails the build when it fails), a run gets cargo's env and working directory, fail-fast, a missing feature refused, the reclaim keep set (shared libraries kept whatever their mode), a selection naming no package auditing clean, comma feature lists compared as sets, and the audit's refusals (an unrun binary, a binary run only under a filter or `--ignored`, a floor, an unknown `--not-run`, a unit compiled after every step, a floor that is no number) | n/a |
+| `tools/scripts/ci_pkg_shard.py --self-test` | deterministic total-and-disjoint package test sharding by file size and workflow shard-coverage checks (`--check-workflow`) | n/a |
 | `tools/scripts/ci_selected_packages.py --self-test` | the reverse CARGO-DEPENDENCY closure of a set of touched packages, over hand-built metadata documents and over this workspace, with normal, build and dev edges followed, a renamed dependency keyed by its package name, and an unknown name refused. A document that is not an object carrying `packages` (a list), `workspace_members` (a list) and `version` is refused with exit 2 and one line naming the field, in every mode including `--all`, so no caller reads an empty selection as the answer. It does NOT prove that the selected set is everything a change can break: see below | n/a |
 | `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; `--live-check`, run in `router-shadow`, pins shapes the real tree keeps. The run ends on a case-count floor | n/a |
 | `tools/scripts/ci_router_escapes.py --self-test` | hand-written nextest and libtest logs and TSV extracts: a failure in a skipped binary is an escape and in a selected one is caught, a failure that passed on a rerun at the same head or that a flake issue names (by binary, target or failing test) is a flake and nothing else is, a retry that passed is no failure, a library that failed to compile is an escape only when no selected binary builds it, a failure no binary owns is unplaced, a skipped binary with no verdict is unverified, and two runs give the same document | n/a |
