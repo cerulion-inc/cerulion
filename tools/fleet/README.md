@@ -495,8 +495,9 @@ The optional [sequence adapter](release_sequence.py) requires Python 3.9 or
 newer. It checks five completed local CI releases in order:
 `reference`, `submitted`, `proposal`, `rollback`
 and `restored`. Each folder uses the `fleet verify --release` layout.
-Only the submitted stage must return a blocked report. CLI errors, timeouts
-and unresolved runs cannot stand in for a completed rejection.
+Only the submitted stage must return a blocked report. Every stage must
+cover all assigned jobs without release-wide errors. A changed inventory,
+CLI error, timeout or unresolved run cannot stand in for a completed rejection.
 
 Use a trusted process outside the evidence tree. At collection, retain a
 `Stage` per label containing the increasing CI ordinal, actual run and build,

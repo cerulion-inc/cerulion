@@ -811,6 +811,14 @@ def refuse(exits):
 check({job:17})
 refuse(None)
 refuse({job:3})
+# A release inventory mismatch blocks before the CLI checks any jobs.
+# Even with a matching producer digest, that is not a completed rejection.
+inventory=folder/'inventory.json'
+original=inventory.read_bytes()
+inventory.write_bytes(original+b'\n')
+refuse(None)
+inventory.write_bytes(original)
+check({job:17})
 for key in ['receipt.json','exit.json','request.json']:
     path=attempt/key
     saved=path.read_bytes()
@@ -864,7 +872,8 @@ fn an_archived_restoration_does_not_certify_the_active_workspace() {
 import json,shutil,subprocess,sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from release_sequence import STAGES, fingerprint, review_workspace, prepare_recovery
+from release_sequence import (STAGES, Stage, _verify, _closed_failures, fingerprint,
+                              review_workspace, prepare_recovery)
 root=Path("evidence")
 pins={}
 for ordinal,label in enumerate(STAGES):
@@ -887,6 +896,26 @@ def refuse(**kwargs):
     raise AssertionError("mismatched active files accepted")
 note=review()
 assert "west" in note and "Active" in note
+# A completed run with only a public sample discrepancy is reviewable.
+# A release-wide input mismatch is not, even if the CLI emits job rows too.
+baseline=root/"reference"
+criteria=json.loads(Path("policy/reference.json").read_bytes())
+criteria["cases"][0]["fields"]["samples"]=[0,1]
+alternate=Path("alternate.json")
+alternate.write_text(json.dumps(criteria))
+pin=Stage(**pins["reference"])
+checked=_verify(sys.argv[2],baseline,alternate,"submitted",pin)
+assert checked["checks"][0]["mismatches"]==["report.samples"]
+_closed_failures(baseline,criteria,checked,None)
+criteria["files"]["fixture.py"]=fingerprint(baseline)
+alternate.write_text(json.dumps(criteria))
+try:
+    _verify(sys.argv[2],baseline,alternate,"submitted",pin)
+except ValueError as exc:
+    assert "incomplete coverage" in str(exc)
+else:
+    raise AssertionError("global input mismatch accepted as a report discrepancy")
+assert fingerprint(baseline)==pin.digest
 spare=Path("policy/spare.json")
 spare.touch()
 refuse()

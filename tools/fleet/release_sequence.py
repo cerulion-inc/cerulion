@@ -57,11 +57,14 @@ def _verify(cli, folder, requirements, stage, pin):
     if (doc["version"] != 1 or doc["ok"] is not passed
             or (doc["run_id"], doc["build_id"]) != (pin.run_id, pin.build_id)):
         raise ValueError(f"{stage}: wrong run, build or verdict")
-    if passed:
-        if (doc["errors"] or len(doc["checks"]) != len(pin.jobs)
-                or any(row["mismatches"] for row in doc["checks"])):
-            raise ValueError(f"{stage}: incomplete coverage")
-    elif not doc["errors"] and not any(row["mismatches"] for row in doc["checks"]):
+    # A release-wide error can block verification before the first job.
+    # Only a complete per-job comparison can establish a submitted rejection.
+    if doc["errors"] or len(doc["checks"]) != len(pin.jobs):
+        raise ValueError(f"{stage}: incomplete coverage")
+    mismatches = any(row["mismatches"] for row in doc["checks"])
+    if passed and mismatches:
+        raise ValueError(f"{stage}: unexpected discrepancies")
+    if not passed and not mismatches:
         raise ValueError("submitted: no rejection evidence")
     return doc
 
@@ -74,13 +77,6 @@ def _closed_failures(folder, ci, report, expected):
         expected = {}
     if not isinstance(expected, dict):
         raise ValueError("Expected a mapping of supervised exits")
-    # A discrepancy solely in public report values is for the project to assess.
-    failed = [row for row in report["checks"]
-              if any(not key.startswith("report.") for key in row["mismatches"])]
-    if not failed and not expected:
-        return
-    if report["errors"]:
-        raise ValueError("Unexpected submitted failure set")
 
     def read(path):
         return json.loads(path.read_bytes(), object_pairs_hook=unique)
@@ -91,7 +87,10 @@ def _closed_failures(folder, ci, report, expected):
     if len(receipts) != len(cases) or len(report["checks"]) != len(cases):
         raise ValueError("Incomplete submitted coverage")
     pending = dict(expected)
-    for row in failed:
+    for row in report["checks"]:
+        # The project assesses public report values after coverage is checked.
+        if all(key.startswith("report.") for key in row["mismatches"]):
+            continue
         target = {k: row[k] for k in ("unit", "model", "firmware")}
         job = cases[tuple(target.values())]
         attempt = root / job
