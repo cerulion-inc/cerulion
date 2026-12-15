@@ -605,9 +605,11 @@ cerulion fleet test --run-id "$RUN_ID" --build-id "$BUILD_ID" \
 ```
 
 The command above supports coverage checks with a CI-supplied build ID.
-It does **not** save an input manifest. For a release, use `--inputs` on the CI runner.
+It does **not** save the manifest needed by `fleet verify`, Studio release
+checks or `fleet diff`. For a release, use `--inputs` on the CI runner.
 Keep the external build SHA256 as an explicit declared file alongside
-the public inputs and use a pinned runtime identity.
+the public inputs and use a pinned runtime identity. See the
+[CI handoff recipe](../tools/fleet/README.md#release-handoff-from-ci).
 
 ```sh
 cerulion fleet test --inputs inputs.json --runtime-id "$RUNTIME_ID" \
@@ -891,7 +893,7 @@ shipment remains held. Exit 1 means hold; 2 means invalid or unreadable
 evidence, including incomplete qualifications. Inspect the original CI
 records before trying again. Require a fresh check at the point of use.
 
-Prepare the register
+[Prepare the register](../tools/fleet/README.md#receiving-multiple-releases)
 in trusted CI. The checker enforces the supplied order, run and job pins,
 declared build relationships and file hashes. It does not authenticate
 the register, infer execution order from clocks, establish application
@@ -1059,7 +1061,7 @@ with `run_id`, `build_id` and `ok`, plus these lists of differences:
   arrays; an empty side means that side did not record labels. An empty list
   of rows means no differences among the recorded sequences. An omitted
   list means no matching passing cases recorded labels on either side.
-  Unreported behavior is unknown. See the JSON adapter
+  Unreported behavior is unknown. See the [JSON adapter](../tools/fleet/README.md#adapt-a-test-that-writes-a-json-report)
   for `run_json_test` and opt-in recording on v2 receipts.
 
 Exit 0 means the saved candidate verified. Exit 1 includes a report for a
