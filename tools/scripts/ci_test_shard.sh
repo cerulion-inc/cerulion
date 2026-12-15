@@ -279,7 +279,7 @@ shard_members() {
 shard_args() {
     _pkg=$1; _dir=$2; _index=$3; _count=$4
     printf -- '-p\n%s\n' "$_pkg"
-    # `--lib` rides shard 0 (see header) unless CI_TEST_SHARD_NO_LIB=1 moves it to another shard.
+    # `--lib` rides shard 0 (see header) unless CI_TEST_SHARD_NO_LIB=1 moves it to a dedicated sibling job.
     if [ "$_index" -eq 0 ] && [ "${CI_TEST_SHARD_NO_LIB:-0}" != "1" ]; then
         printf -- '--lib\n'
     fi

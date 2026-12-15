@@ -538,7 +538,7 @@ serialisation fence below. The split across runners is legal because each VM has
 `/dev/shm`. On Linux `--lib` and the doctests ride shard 0; on macOS `--lib` and the
 doctests run in the dedicated `test-macos-core-lib` job (inside `Test (macOS) shard 0`,
 building only the single `src/` fixture `test_node_cdylib`) while `test-macos-core-0`
-sets `CI_TEST_SHARD_NO_LIB=1` so every macOS core leg finishes under 10 minutes.
+sets `CI_TEST_SHARD_NO_LIB=1` so the macOS core legs stay balanced.
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages

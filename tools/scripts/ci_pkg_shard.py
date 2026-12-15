@@ -88,22 +88,11 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_vizd", "account_viz_loopback_test"): 110_000,
 }
 
-# Packages whose --lib (test) unit-test binary or doctests are expensive to
-# compile/run when they appear only as a feature anchor for a different crate.
-HEAVY_UNIT_ANCHORS = frozenset({
-    "cerulion_cli_engine",
-    "cerulion_netd",
-    "rmw_cerulion",
-    "cerulion_bagd",
-    "cerulion_remoted",
-    "cerulion_vizd",
-    "cerulion_core",
-})
-
-# Smallest integration test in cerulion_cli_engine used only as a
-# `cargo build --test` sentinel to activate cerulion_cli_engine's
-# [dev-dependencies] in the feature graph without compiling its --lib (test).
+# Smallest integration tests in cerulion_cli_engine and cerulion_cli used only
+# as `cargo build --test` sentinels to activate those anchor crates'
+# [dev-dependencies] in the feature graph without executing them.
 CLI_ENGINE_DEV_DEP_SENTINEL = "account_identity_test"
+CLI_DEV_DEP_SENTINEL = "scaffold_dir_test"
 
 
 def die(msg):
@@ -730,6 +719,9 @@ def _shard_extra_prereq_bins(pkg, txt):
             bins.append(("cerulion_cli", "cerulion"))
         if _references_spawned_bin(txt, "cerulion-remoted"):
             bins.append(("cerulion_remoted", "cerulion-remoted"))
+    elif pkg == "cerulion_connectd":
+        if _references_cerulion_bin(txt):
+            bins.append(("cerulion_cli", "cerulion"))
     elif pkg in ("cerulion_bagd", "cerulion_vizd"):
         if "cerulion-netd" in txt or "cerulion_netd" in txt:
             bins.append(("cerulion_netd", "cerulion-netd"))
@@ -824,9 +816,10 @@ def _test_exec_env(pkg, pkg_dir, test_env=None):
     env = dict(os.environ)
     env["CARGO_MANIFEST_DIR"] = pkg_dir
     env["CARGO_PKG_NAME"] = pkg
-    # Mirror .cargo/config.toml [env] defaults when executing compiled test
-    # binaries directly without a cargo test wrapper.
-    env.setdefault("CERULION_LOGIN_GATE", "off")
+    # Mirror Cargo's runtime environment and .cargo/config.toml [env] entries
+    # when executing compiled test binaries directly without a cargo wrapper.
+    env["CERULION_LOGIN_GATE"] = "off"
+    env.setdefault("IOX2_LOG_LEVEL", "error")
     env.setdefault("RUST_LOG", "warn")
     env.setdefault("CARGO", shutil.which("cargo") or "cargo")
     dyld = _macos_dyld_fallback()
@@ -835,23 +828,6 @@ def _test_exec_env(pkg, pkg_dir, test_env=None):
     if test_env:
         env.update(test_env)
     return env
-
-
-def _filter_unit_pkgs_and_feats(pkg, pkgs, feats, shard_fixtures):
-    """Drop heavy anchor packages and fixture cdylibs from --lib/--doc builds."""
-    fix_set = set(shard_fixtures)
-    unit_pkgs = [
-        p for p in pkgs
-        if p == pkg or (p not in HEAVY_UNIT_ANCHORS and p not in fix_set)
-    ]
-    unit_set = set(unit_pkgs)
-    unit_feats = [
-        f for f in feats
-        if "/" not in f
-        or f.split("/", 1)[0] in unit_set
-        or f == "cerulion_core/test-helpers"
-    ]
-    return unit_pkgs, unit_feats
 
 
 def run_build_and_run_targets(
@@ -961,17 +937,24 @@ def run_build_and_run_targets(
             build_cmd.append("--lib")
         for t in sel:
             build_cmd += ["--test", t]
-        # When cerulion_cli_engine is in the build (either as a macOS-shard1
-        # feature anchor or as `pkg` on a 0-integration-test shard like
+        # When cerulion_cli_engine or cerulion_cli is in the build as a cache
+        # feature anchor (or as `pkg` on a 0-integration-test shard like
         # cli_engine 0/7), add one tiny integration test target so Cargo
-        # activates cerulion_cli_engine's [dev-dependencies] up front and
-        # matches the restored cache and subsequent --lib build with zero 3p misses.
+        # activates its [dev-dependencies] up front and matches the restored
+        # cache and subsequent --lib build without duplicate recompiles.
         if (
             "cerulion_cli_engine" in pkgs
             and (pkg != "cerulion_cli_engine" or not sel)
             and CLI_ENGINE_DEV_DEP_SENTINEL not in sel
         ):
             build_cmd += ["--test", CLI_ENGINE_DEV_DEP_SENTINEL]
+        elif (
+            "cerulion_cli" in pkgs
+            and pkg != "cerulion_cli"
+            and "cerulion_cli_engine" not in pkgs
+            and CLI_DEV_DEP_SENTINEL not in sel
+        ):
+            build_cmd += ["--test", CLI_DEV_DEP_SENTINEL]
         rc, test_exes, _, _ = _build_and_collect_test_exes(
             build_cmd, pkg_dirs[pkg], want_tests=sel
         )
@@ -1008,17 +991,8 @@ def run_build_and_run_targets(
                         return rc
                     overall_rc = rc
 
-    unit_pkgs, unit_feats = _filter_unit_pkgs_and_feats(pkg, pkgs, feats, shard_fixtures)
-    unit_pkg_flags = ["--timings", "--locked"]
-    if no_default_features:
-        unit_pkg_flags.append("--no-default-features")
-    for p in unit_pkgs:
-        unit_pkg_flags += ["-p", p]
-    if unit_feats:
-        unit_pkg_flags += ["--features", ",".join(unit_feats)]
-
     if run_lib or run_bins:
-        unit_cmd = ["cargo", "test", "--no-run", *unit_pkg_flags]
+        unit_cmd = ["cargo", "test", "--no-run", *base_pkg_flags]
         if run_lib:
             unit_cmd.append("--lib")
         if run_bins:
@@ -1037,8 +1011,8 @@ def run_build_and_run_targets(
                 overall_rc = rc
 
     if run_doc and "--no-run" not in cargo_flags:
-        doc_cmd = ["cargo", "test", *unit_pkg_flags, "--doc"]
-        has_extra = any(p != pkg for p in unit_pkgs)
+        doc_cmd = ["cargo", "test", *base_pkg_flags, "--doc"]
+        has_extra = any(p != pkg for p in pkgs)
         rc = _run_cmd_list(pkg, [(doc_cmd, has_extra or bool(test_env))], test_env=test_env)
         if rc != 0:
             return rc
@@ -1713,16 +1687,22 @@ def self_test():
     check("cmds_split_lib_count", len(cmds_split_lib), 3)
     check("cmds_split_lib_test_no_lib", "--lib" not in cmds_split_lib[0][0] and "-p" in cmds_split_lib[0][0], True)
     check("cmds_split_lib_unit_no_eng", "cerulion_cli_engine" not in cmds_split_lib[1][0] and "--lib" in cmds_split_lib[1][0], True)
-    up, uf = _filter_unit_pkgs_and_feats(
-        "cerulion_netd",
-        ["cerulion_netd", "cerulion_cli_engine", "cerulion_bag", "cerulion_cli_tui", "test_node_cdylib"],
-        ["cerulion_netd/wan", "cerulion_cli_engine/default", "cerulion_core/test-helpers"],
-        ["test_node_cdylib"],
+    check(
+        "connectd_cerulion_prereq",
+        _shard_extra_prereq_bins("cerulion_connectd", 'dir.join("cerulion")'),
+        [("cerulion_cli", "cerulion")],
     )
-    check("filter_unit_pkgs", up, ["cerulion_netd", "cerulion_bag", "cerulion_cli_tui"])
-    check("filter_unit_feats", uf, ["cerulion_netd/wan", "cerulion_core/test-helpers"])
-    exec_env = _test_exec_env("cerulion_netd", "/tmp/pkg")
-    check("exec_env_login_gate", exec_env.get("CERULION_LOGIN_GATE") is not None, True)
+    prev_gate = os.environ.get("CERULION_LOGIN_GATE")
+    os.environ["CERULION_LOGIN_GATE"] = "on"
+    try:
+        exec_env = _test_exec_env("cerulion_netd", "/tmp/pkg")
+    finally:
+        if prev_gate is None:
+            os.environ.pop("CERULION_LOGIN_GATE", None)
+        else:
+            os.environ["CERULION_LOGIN_GATE"] = prev_gate
+    check("exec_env_login_gate_forced", exec_env.get("CERULION_LOGIN_GATE"), "off")
+    check("exec_env_iox2_log", exec_env.get("IOX2_LOG_LEVEL") is not None, True)
     check("exec_env_rust_log", exec_env.get("RUST_LOG") is not None, True)
     check("exec_env_cargo", bool(exec_env.get("CARGO")), True)
 
