@@ -38,8 +38,10 @@
 # the pin exists and the bar for adding a second name are at `PINNED_TEST`
 # below; `--check` proves the pin landed where it says it did.
 #
-# `--lib` (the package's own unit tests) rides shard 0. It is a single target,
-# it is cheap, and it has to go somewhere exactly once.
+# `--lib` (the package's own unit tests) rides shard 0 by default (unless
+# `CI_TEST_SHARD_NO_LIB=1` moves `--lib` to a dedicated sibling job under the
+# same required context). It is a single target, and it has to go somewhere
+# exactly once.
 #
 # OTHER PACKAGES' TESTS RIDE THE SAME INVOCATION with `--with <package>`. A
 # package step that runs after this one adds its whole time to the leg, while

@@ -29,11 +29,11 @@ disjointly AND that every excluded test is run explicitly in another job on the
 same OS.
 
 Usage:
-  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] [--lib-anchor p[:f],...] [--sync-prereqs] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --split-test <test> <k>/<n> [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] [--lib-anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --split-test <test> <k>/<n> [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --run-tests-only [--anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --core-prereqs <k>/<n>
   ci_pkg_shard.py --pkg-prereqs <pkg> (<k>/<n> | --only <test>) [--exclude t1,t2] [--anchor p[:f],...]
   ci_pkg_shard.py --waiver-prereqs
@@ -47,14 +47,15 @@ Usage:
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
 LIB_BIN_BIAS_BYTES = 450_000
 LIB_WEIGHT_OVERRIDES = {
-    "cerulion_vizd": 350_000,
-    "cerulion_cli_engine": 1_200_000,
+    "cerulion_vizd": 250_000,
+    "cerulion_cli_engine": 1_500_000,
 }
 
 # Measured slow test binaries whose wall-clock runtime far exceeds what file
@@ -66,11 +67,43 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_cli", "read_identity_oracle_test"): 4_000_000,
     ("cerulion_cli_engine", "node_links_as_library_test"): 4_000_000,
     ("cerulion_cli_engine", "replay_engine_test"): 4_000_000,
+    ("cerulion_cli_engine", "ci_doc_pin_walk_test"): 650_000,
+    ("cerulion_cli_engine", "topic_observer_iox2_test"): 450_000,
+    ("cerulion_cli_engine", "offline_credentials_e2e_test"): 350_000,
+    ("cerulion_cli_engine", "ci_test_coverage_test"): 120_000,
     ("cerulion_netd", "wan_plane_iroh_test"): 2_500_000,
     ("cerulion_netd", "daemon_e2e_test"): 900_000,
     ("cerulion_netd", "automatic_serving_test"): 900_000,
+    ("cerulion_netd", "catalog_events_e2e_test"): 850_000,
+    ("cerulion_netd", "client_e2e_test"): 200_000,
+    ("cerulion_netd", "egress_plane_iox2_test"): 180_000,
     ("cerulion_vizd", "vizd_e2e_test"): 2_500_000,
+    ("cerulion_vizd", "recovery_order_test"): 500_000,
+    ("cerulion_vizd", "live_backlog_test"): 330_000,
+    ("cerulion_vizd", "source_isolation_test"): 260_000,
+    ("cerulion_vizd", "live_only_history_test"): 170_000,
+    ("cerulion_vizd", "wake_drain_e2e_test"): 160_000,
+    ("cerulion_vizd", "catalog_events_e2e_test"): 150_000,
+    ("cerulion_vizd", "poll_period_test"): 120_000,
+    ("cerulion_vizd", "account_viz_loopback_test"): 110_000,
 }
+
+# Packages whose --lib (test) unit-test binary or doctests are expensive to
+# compile/run when they appear only as a feature anchor for a different crate.
+HEAVY_UNIT_ANCHORS = frozenset({
+    "cerulion_cli_engine",
+    "cerulion_netd",
+    "rmw_cerulion",
+    "cerulion_bagd",
+    "cerulion_remoted",
+    "cerulion_vizd",
+    "cerulion_core",
+})
+
+# Smallest integration test in cerulion_cli_engine used only as a
+# `cargo build --test` sentinel to activate cerulion_cli_engine's
+# [dev-dependencies] in the feature graph without compiling its --lib (test).
+CLI_ENGINE_DEV_DEP_SENTINEL = "account_identity_test"
 
 
 def die(msg):
@@ -620,9 +653,10 @@ def detect_core_prereqs(shard_test_names, k, repo_root, meta, n=None):
     txt = _read_concat(_collect_test_sources(pkg_dir, active_tests, skip_release_only=True))
 
     needed = {c for c in fixtures if c in txt}
-    # macOS 9-way runs cerulion_core --lib on shard 6 (core 0 sets CI_TEST_SHARD_NO_LIB=1);
-    # Linux 8-way (and default) runs --lib on shard 0.
-    runs_lib = (k == 6) if n == 9 else (k == 0)
+    # macOS 9-way runs cerulion_core --lib and --doc in a dedicated
+    # test-macos-core-lib job (core 0 sets CI_TEST_SHARD_NO_LIB=1); Linux 8-way
+    # (and default) runs --lib on shard 0.
+    runs_lib = False if n == 9 else (k == 0)
     if runs_lib:
         needed |= _collect_src_quoted_fixtures(pkg_dir, fixtures)
     if _references_cerulion_bin(txt):
@@ -790,12 +824,34 @@ def _test_exec_env(pkg, pkg_dir, test_env=None):
     env = dict(os.environ)
     env["CARGO_MANIFEST_DIR"] = pkg_dir
     env["CARGO_PKG_NAME"] = pkg
+    # Mirror .cargo/config.toml [env] defaults when executing compiled test
+    # binaries directly without a cargo test wrapper.
+    env.setdefault("CERULION_LOGIN_GATE", "off")
+    env.setdefault("RUST_LOG", "warn")
+    env.setdefault("CARGO", shutil.which("cargo") or "cargo")
     dyld = _macos_dyld_fallback()
     if dyld and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
         env["DYLD_FALLBACK_LIBRARY_PATH"] = dyld
     if test_env:
         env.update(test_env)
     return env
+
+
+def _filter_unit_pkgs_and_feats(pkg, pkgs, feats, shard_fixtures):
+    """Drop heavy anchor packages and fixture cdylibs from --lib/--doc builds."""
+    fix_set = set(shard_fixtures)
+    unit_pkgs = [
+        p for p in pkgs
+        if p == pkg or (p not in HEAVY_UNIT_ANCHORS and p not in fix_set)
+    ]
+    unit_set = set(unit_pkgs)
+    unit_feats = [
+        f for f in feats
+        if "/" not in f
+        or f.split("/", 1)[0] in unit_set
+        or f == "cerulion_core/test-helpers"
+    ]
+    return unit_pkgs, unit_feats
 
 
 def run_build_and_run_targets(
@@ -905,6 +961,17 @@ def run_build_and_run_targets(
             build_cmd.append("--lib")
         for t in sel:
             build_cmd += ["--test", t]
+        # When cerulion_cli_engine is in the build (either as a macOS-shard1
+        # feature anchor or as `pkg` on a 0-integration-test shard like
+        # cli_engine 0/7), add one tiny integration test target so Cargo
+        # activates cerulion_cli_engine's [dev-dependencies] up front and
+        # matches the restored cache and subsequent --lib build with zero 3p misses.
+        if (
+            "cerulion_cli_engine" in pkgs
+            and (pkg != "cerulion_cli_engine" or not sel)
+            and CLI_ENGINE_DEV_DEP_SENTINEL not in sel
+        ):
+            build_cmd += ["--test", CLI_ENGINE_DEV_DEP_SENTINEL]
         rc, test_exes, _, _ = _build_and_collect_test_exes(
             build_cmd, pkg_dirs[pkg], want_tests=sel
         )
@@ -941,8 +1008,17 @@ def run_build_and_run_targets(
                         return rc
                     overall_rc = rc
 
+    unit_pkgs, unit_feats = _filter_unit_pkgs_and_feats(pkg, pkgs, feats, shard_fixtures)
+    unit_pkg_flags = ["--timings", "--locked"]
+    if no_default_features:
+        unit_pkg_flags.append("--no-default-features")
+    for p in unit_pkgs:
+        unit_pkg_flags += ["-p", p]
+    if unit_feats:
+        unit_pkg_flags += ["--features", ",".join(unit_feats)]
+
     if run_lib or run_bins:
-        unit_cmd = ["cargo", "test", "--no-run", *base_pkg_flags]
+        unit_cmd = ["cargo", "test", "--no-run", *unit_pkg_flags]
         if run_lib:
             unit_cmd.append("--lib")
         if run_bins:
@@ -961,8 +1037,8 @@ def run_build_and_run_targets(
                 overall_rc = rc
 
     if run_doc and "--no-run" not in cargo_flags:
-        doc_cmd = ["cargo", "test", *base_pkg_flags, "--doc"]
-        has_extra = any(p != pkg for p in pkgs)
+        doc_cmd = ["cargo", "test", *unit_pkg_flags, "--doc"]
+        has_extra = any(p != pkg for p in unit_pkgs)
         rc = _run_cmd_list(pkg, [(doc_cmd, has_extra or bool(test_env))], test_env=test_env)
         if rc != 0:
             return rc
@@ -1146,43 +1222,30 @@ def run_waiver_prereqs(run_test=False):
         if rc == 0:
             print(f"built {total} waived test binaries + upstream_waivers_test for the gate", flush=True)
         return rc
-    # Build cerulion_core + cerulion_cli (41 binaries + upstream_waivers_test)
-    # first so their feature graph matches cargo-*-main with 0 third-party
-    # misses, then build the 1 cerulion_cli_engine waived binary separately.
-    main_args = []
-    for crate in ("cerulion_core", "cerulion_cli"):
-        main_args += ["-p", crate]
+    # Build all waived binaries across cerulion_core, cerulion_cli_engine, and
+    # cerulion_cli plus upstream_waivers_test in ONE cargo invocation so
+    # cerulion_core and third-party crates never compile twice.
+    waiver_args = []
+    for crate in ("cerulion_core", "cerulion_cli_engine", "cerulion_cli"):
+        waiver_args += ["-p", crate]
         for t in by_crate[crate]:
-            main_args += ["--test", t]
-    build_main_cmd = [
+            waiver_args += ["--test", t]
+    build_all_cmd = [
         "cargo",
         "test",
         "--timings",
         "--locked",
-        *main_args,
+        *waiver_args,
         "--test",
         "upstream_waivers_test",
         "--no-run",
     ]
-    rc, exe = _build_and_find_test_exe(build_main_cmd, "upstream_waivers_test")
-    if rc != 0:
-        return rc
-    eng_cmd = ["cargo", "test", "--timings", "--locked", "-p", "cerulion_cli_engine"]
-    for t in by_crate["cerulion_cli_engine"]:
-        eng_cmd += ["--test", t]
-    eng_cmd.append("--no-run")
-    print("+", " ".join(eng_cmd), flush=True)
-    rc = subprocess.run(eng_cmd).returncode
+    rc, exe = _build_and_find_test_exe(build_all_cmd, "upstream_waivers_test")
     if rc != 0:
         return rc
     print(f"built {total} waived test binaries + upstream_waivers_test; running {exe}", flush=True)
     core_dir = os.path.join(os.getcwd(), "crates", "cerulion_core")
-    env = dict(os.environ)
-    env["CARGO_MANIFEST_DIR"] = core_dir
-    env["CARGO_PKG_NAME"] = "cerulion_core"
-    dyld = _macos_dyld_fallback()
-    if dyld and "DYLD_FALLBACK_LIBRARY_PATH" not in env:
-        env["DYLD_FALLBACK_LIBRARY_PATH"] = dyld
+    env = _test_exec_env("cerulion_core", core_dir)
     run_cmd = [exe, "--test-threads=1"]
     print("+", " ".join(run_cmd), flush=True)
     return subprocess.run(run_cmd, env=env, cwd=core_dir).returncode
@@ -1650,6 +1713,18 @@ def self_test():
     check("cmds_split_lib_count", len(cmds_split_lib), 3)
     check("cmds_split_lib_test_no_lib", "--lib" not in cmds_split_lib[0][0] and "-p" in cmds_split_lib[0][0], True)
     check("cmds_split_lib_unit_no_eng", "cerulion_cli_engine" not in cmds_split_lib[1][0] and "--lib" in cmds_split_lib[1][0], True)
+    up, uf = _filter_unit_pkgs_and_feats(
+        "cerulion_netd",
+        ["cerulion_netd", "cerulion_cli_engine", "cerulion_bag", "cerulion_cli_tui", "test_node_cdylib"],
+        ["cerulion_netd/wan", "cerulion_cli_engine/default", "cerulion_core/test-helpers"],
+        ["test_node_cdylib"],
+    )
+    check("filter_unit_pkgs", up, ["cerulion_netd", "cerulion_bag", "cerulion_cli_tui"])
+    check("filter_unit_feats", uf, ["cerulion_netd/wan", "cerulion_core/test-helpers"])
+    exec_env = _test_exec_env("cerulion_netd", "/tmp/pkg")
+    check("exec_env_login_gate", exec_env.get("CERULION_LOGIN_GATE") is not None, True)
+    check("exec_env_rust_log", exec_env.get("RUST_LOG") is not None, True)
+    check("exec_env_cargo", bool(exec_env.get("CARGO")), True)
 
     if fails:
         for f in fails:

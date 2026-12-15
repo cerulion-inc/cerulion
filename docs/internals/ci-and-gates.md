@@ -520,9 +520,10 @@ are `always()` aggregators over eight explicit `test-linux-core-0` through `test
 jobs plus `test-linux-core-waivers` (`ci_test_shard.sh cerulion_core <k> 8`; shard 1 carries
 the waiver part). On macOS, the three required contexts `Test (macOS) shard 0`,
 `Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over nine
-explicit `test-macos-core-0` through `test-macos-core-8` jobs plus `test-macos-core-waivers`
-(`ci_test_shard.sh cerulion_core <k> 9`, three core shards per aggregator with shard 1 also
-carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
+explicit `test-macos-core-0` through `test-macos-core-8` jobs plus `test-macos-core-lib`
+and `test-macos-core-waivers`
+(`ci_test_shard.sh cerulion_core <k> 9`, three core shards per aggregator with shard 0
+also carrying `test-macos-core-lib` and shard 1 also carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
 shard runs `python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only
 the fixture cdylibs and binaries referenced by that shard's test files instead of every
 default workspace member. Each shard then runs
@@ -535,8 +536,9 @@ the pin), and execs `cargo nextest run --profile ci` (installed via
 `tools/scripts/install_nextest.sh`). It does NOT pass `--test-threads=1`; see the
 serialisation fence below. The split across runners is legal because each VM has its own
 `/dev/shm`. On Linux `--lib` and the doctests ride shard 0; on macOS `--lib` and the
-doctests ride `test-macos-core-6` (still inside `Test (macOS) shard 0`) while
-`test-macos-core-0` sets `CI_TEST_SHARD_NO_LIB=1` so shard 0 skips compiling `--lib` and balances under 10 minutes.
+doctests run in the dedicated `test-macos-core-lib` job (inside `Test (macOS) shard 0`,
+building only the single `src/` fixture `test_node_cdylib`) while `test-macos-core-0`
+sets `CI_TEST_SHARD_NO_LIB=1` so every macOS core leg finishes under 10 minutes.
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
