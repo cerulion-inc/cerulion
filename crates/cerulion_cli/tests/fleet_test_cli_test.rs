@@ -1057,3 +1057,47 @@ run_json_test([sys.executable, 'vendor.py', sys.argv[1]],
         }
     }
 }
+
+#[test]
+fn explicit_logs_cannot_occupy_the_attempt_namespace() {
+    let dir = workspace();
+    let root = dir.path();
+    for logs in ["qualification", "qualification/operator-logs"] {
+        let out = command(root)
+            .env("ROS_LOG_DIR", logs)
+            .args(["--unit", "west"])
+            .args(TEST)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ROS_LOG_DIR outside --out"));
+        assert!(!root.join("qualification").exists());
+        assert!(!root.join("calls").exists());
+    }
+    run(root, &["--unit", "west"], TEST, 1);
+    run(root, &["--resume"], TEST, 0);
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "west\neast\n"
+    );
+}
+
+#[test]
+fn a_missing_count_does_not_erase_observed_identity() {
+    let dir = workspace();
+    let root = dir.path();
+    let script="from cerulion_fleet import record; record(unit='east',model='rotary',firmware='2',status='unverified',commands=None)";
+    run(
+        root,
+        &["--unit", "west"],
+        &["--", "python3", "-c", script],
+        1,
+    );
+    let result = read(&root.join("qualification/fleet-results.json"));
+    let job = &result["receipts"][0];
+    assert_eq!(job["observed_unit"], "east");
+    assert_eq!(job["observed_model"], "rotary");
+    assert_eq!(job["observed_firmware"], "2");
+    assert_eq!(job["status"], "unverified");
+    assert!(job["commands"].is_null());
+}

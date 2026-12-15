@@ -32,7 +32,19 @@ fn collect_run(root: &Path, run: &str) -> PathBuf {
 }
 
 fn collect_attempt(root: &Path, run: &str, fail: bool) -> PathBuf {
-    fs::write(root.join("fleet.json"), r#"{"version":2,"pairs":[{"unit":"west","model":"arm","firmware":"1","expect":"pass","expected_decisions":["hold"]}]}"#).unwrap();
+    collect_with_pin(root, run, fail, false)
+}
+
+fn collect_with_pin(root: &Path, run: &str, fail: bool, ci_only: bool) -> PathBuf {
+    let mut pair = json!({"unit":"west","model":"arm","firmware":"1","expect":"pass"});
+    if !ci_only {
+        pair["expected_decisions"] = json!(["hold"]);
+    }
+    fs::write(
+        root.join("fleet.json"),
+        serde_json::to_vec_pretty(&json!({"version":2,"pairs":[pair]})).unwrap(),
+    )
+    .unwrap();
     fs::write(root.join("inputs.json"), r#"["fixture.py"]"#).unwrap();
     fs::write(
         root.join("fixture.py"),
@@ -76,7 +88,7 @@ record(unit='west', model='arm', firmware='1', status='pass', commands=2, decisi
     // Freeze the collector's freshly issued build and digests before edits.
     // The expected fields, identity, count and session come from outside the archive.
     let identity = read(&q.join("command.json"));
-    let ci = json!({
+    let mut ci = json!({
         "version":1, "run_id":run, "build_id":read(&q.join("fleet-run.json"))["build_id"],
         "inventory_sha256":identity["inventory"], "files":identity["files"],
         "unit_field":"serial","model_field":"kind","firmware_field":"revision",
@@ -84,6 +96,9 @@ record(unit='west', model='arm', firmware='1', status='pass', commands=2, decisi
         "cases":[{"job":job,"unit":"west","model":"arm","firmware":"1","commands":2,
                   "fields":{"samples":[-1,1],"config":{"active":true}}}]
     });
+    if ci_only {
+        ci["cases"][0]["fields"]["labels"] = json!(["hold"]);
+    }
     fs::write(root.join("ci.json"), ci.to_string()).unwrap();
     q.join(job)
 }
@@ -126,6 +141,88 @@ fn verify(root: &Path, code: i32, args: &[&str]) -> String {
     let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
     assert!(!output.contains("private-value"), "{output}");
     output
+}
+
+#[test]
+fn independent_typed_decisions_bind_results_receipts_and_report_without_inventory_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job = collect_with_pin(root, "one", false, true);
+    let path = root.join("ci.json");
+    let ci = read(&path);
+    verify(root, 0, &["--json"]);
+    for invalid in [json!(true), json!([1]), json!([]), json!(["two words"])] {
+        let mut edited = ci.clone();
+        edited["cases"][0]["fields"]["labels"] = invalid;
+        fs::write(&path, edited.to_string()).unwrap();
+        verify(root, 2, &["--json"]);
+    }
+    let mut changed = ci.clone();
+    changed["cases"][0]["fields"]["labels"] = json!(["private-value"]);
+    fs::write(&path, changed.to_string()).unwrap();
+    let out = verify(root, 1, &["--json"]);
+    for field in [
+        "report.labels",
+        "result.json",
+        "receipt.json",
+        "fleet-results.json",
+    ] {
+        assert!(out.contains(field), "{out}");
+    }
+    fs::write(&path, ci.to_string()).unwrap();
+    let result = job.join("result.json");
+    let mut edited = read(&result);
+    edited["decisions"] = json!(["private-value"]);
+    fs::write(result, edited.to_string()).unwrap();
+    assert!(verify(root, 1, &["--json"]).contains("result.json"));
+}
+
+#[test]
+fn verification_requires_external_pins_and_accepts_literal_unix_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job = collect(root);
+    let ci = root.join("ci.json");
+    let original = read(&ci);
+    for (digest, code) in [
+        ("a".repeat(63), 2),
+        ("A".repeat(64), 2),
+        ("a".repeat(64), 1),
+    ] {
+        let mut edited = original.clone();
+        edited["files"]["fixture.py"] = json!(digest);
+        fs::write(&ci, edited.to_string()).unwrap();
+        verify(root, code, &["--json"]);
+    }
+    fs::write(&ci, original.to_string()).unwrap();
+    let embedded = job.join("ros-logs/pins.json");
+    fs::copy(&ci, &embedded).unwrap();
+    // APFS rejects invalid UTF-8 before the CLI can open the file.
+    let basename: &[u8] = if cfg!(target_os = "macos") {
+        b"ci-\xc3\xa9.json"
+    } else {
+        b"ci-\xff.json"
+    };
+    let literal = root.join(std::ffi::OsStr::from_bytes(basename));
+    fs::rename(&ci, &literal).unwrap();
+    for (path, code) in [(&embedded, 2), (&literal, 0)] {
+        let out = cli(root)
+            .args([
+                "verify",
+                "--qualification",
+                "qualification",
+                "--inputs",
+                "inputs.json",
+                "--json",
+                "--requirements",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout.is_empty(), code == 2);
+    }
 }
 
 #[test]
@@ -409,6 +506,15 @@ fn delivery_preserves_the_hold_and_selects_only_verified_originals() {
         fs::rename(job.join(&report), archive.join("reports").join(report)).unwrap();
         fs::rename(work.join("fleet.json"), archive.join("inventory.json")).unwrap();
         fs::rename(work.join("qualification"), archive.join("qualification")).unwrap();
+        if stage == "reference" {
+            let logs = archive
+                .join("qualification")
+                .join(job.file_name().unwrap())
+                .join("ros-logs");
+            fs::create_dir(logs.join("a")).unwrap();
+            fs::create_dir(logs.join("b")).unwrap();
+            fs::write(logs.join("b/Ec"), "same bytes").unwrap();
+        }
         for file in ["inputs.json", "fixture.py"] {
             fs::rename(work.join(file), archive.join("inputs").join(file)).unwrap();
         }
@@ -510,6 +616,23 @@ shutil.copytree('vault','broken')
         result
     };
     assert_eq!(run(0, &[])["delivery_ok"], true);
+    // Under the old name-first framing, a/ + b/Ec and a/Eb/ + a/c
+    // had identical bytes: the directory-end tag could start a name.
+    let job = fs::read_to_string(root.join("reference/ledger")).unwrap();
+    let logs = root
+        .join("delivery/reference/qualification")
+        .join(job)
+        .join("ros-logs");
+    fs::rename(logs.join("b/Ec"), logs.join("a/c")).unwrap();
+    fs::rename(logs.join("b"), logs.join("a/Eb")).unwrap();
+    let held = run(1, &[]);
+    assert_eq!(held["delivery_ok"], false);
+    assert_eq!(
+        held["stages"][0]["issues"],
+        json!(["Export bytes or members differ from CI"])
+    );
+    fs::rename(logs.join("a/Eb"), logs.join("b")).unwrap();
+    fs::rename(logs.join("a/c"), logs.join("b/Ec")).unwrap();
     let active = [
         "--active-inputs",
         "app",
@@ -749,4 +872,106 @@ fn prepare_requires_complete_independent_events_and_omits_logs() {
         .status()
         .unwrap()
         .success());
+}
+
+#[test]
+fn a_changed_cycle_reports_replacements_decision_positions_and_unscored_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let setup = Command::new("python3")
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("CERULION_NETWORK", "off")
+        .args(["-I", "-B", "-c", r#"
+import json, runpy, shutil, subprocess, sys
+from pathlib import Path
+stage = runpy.run_path(sys.argv[2])['delivery_stage']
+def save(path, data):
+    path.write_text(json.dumps(data))
+def read(path):
+    return json.loads(path.read_bytes())
+stages = []
+for ordinal, name in enumerate(['reference','proposal','rollback','restored']):
+    new = ordinal % 2 == 1
+    labels = ['go','go','hold'] if new else ['hold','go']
+    units = ['west','east','north' if new else 'south']
+    work = Path(name)
+    (work/'reports').mkdir(parents=True)
+    save(work/'fleet.json',dict(version=2,pairs=[
+        dict(unit=u,model='arm',firmware='1',expect='pass') for u in units]))
+    save(work/'inputs.json',['policy.json'])
+    save(work/'policy.json',labels)
+    subprocess.run([sys.argv[1],'fleet','test','--run-id',name,'--inputs','inputs.json',
+        '--runtime-id','fixture','--','python3','-c',"""
+from cerulion_fleet import record
+import json, os
+from pathlib import Path
+job, unit = os.environ['FLEET_JOB'], os.environ['FLEET_UNIT']
+Path(unit).write_text(job)
+report = dict(session=job,serial=unit,kind='arm',revision='1',sample=10)
+if unit=='west':
+    report['labels'] = json.loads(Path('policy.json').read_bytes())
+Path('reports',job+'.json').write_text(json.dumps(report))
+record(unit=unit, model='arm', firmware='1', status='pass', commands=1, decisions=report.get('labels'))
+"""],cwd=work,check=True)
+    export = Path('runs',name)
+    (export/'inputs').mkdir(parents=True)
+    for f in ['inputs.json','policy.json']:
+        (work/f).rename(export/'inputs'/f)
+    (work/'fleet.json').rename(export/'inventory.json')
+    for f in ['qualification','reports']:
+        (work/f).rename(export/f)
+    q = export/'qualification'
+    manifest = read(q/'command.json')
+    ci = dict(version=1,run_id=name,build_id=read(q/'fleet-run.json')['build_id'],
+        inventory_sha256=manifest['inventory'],files=manifest['files'],
+        session_field='session',unit_field='serial',model_field='kind',
+        firmware_field='revision',decisions_field='labels',cases=[
+        dict(unit=u,model='arm',firmware='1',job=(work/u).read_text(),commands=1,
+             fields=dict(sample=10,**({'labels':labels} if u=='west' else {}))) for u in units])
+    stages.append(stage(name, ordinal, export, ci, same_build_as=[None,None,'reference','proposal'][ordinal]))
+save(Path('register.json'),dict(version=1,stages=stages))
+shutil.copytree('runs/restored/inputs','app')
+shutil.copyfile('runs/restored/inventory.json','approved.json')
+"#])
+        .arg(env!("CARGO_BIN_EXE_cerulion"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fleet/ci_record.py"))
+        .output().unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let args = [
+        "receive",
+        "--delivery",
+        "runs",
+        "--register",
+        "register.json",
+        "--active-inputs",
+        "app",
+        "--active-inventory",
+        "approved.json",
+    ];
+    let json = cli(root).args(args).arg("--json").output().unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        report["cycle"],
+        json!({
+            "changed_inputs":["policy.json"],"added":["north/arm/1"],"removed":["south/arm/1"],
+            "retained":["east/arm/1","west/arm/1"],"changed_decisions":{"west/arm/1":[1,3]},
+            "unscored":["east/arm/1"]
+        })
+    );
+    let out = cli(root).args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for row in [
+        "    policy.json",
+        "| north/arm/1 | proposal only | n/a |",
+        "| south/arm/1 | rollback only | n/a |",
+        "| east/arm/1 | retained | not comparable |",
+        "| west/arm/1 | retained | 1, 3 |",
+    ] {
+        assert!(text.lines().any(|line| line == row), "{text}");
+    }
 }

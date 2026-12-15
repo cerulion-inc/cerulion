@@ -243,6 +243,38 @@ fn recovery_joins_all_three_runs_by_case_and_requires_the_exact_verified_build()
         &["west", "east", "north", "added"],
         &["routes.json"],
     );
+    let args = [
+        "diff",
+        "--baseline",
+        "old",
+        "--candidate",
+        "new",
+        "--recovery",
+        "again",
+    ];
+    let out = cli(root).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "old -> new (blocked)",
+        "Recovery again: restored",
+        "reported commands: unknown",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    for json in [false, true] {
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut cmd = cli(root);
+        cmd.args(args).stdout(std::os::fd::OwnedFd::from(writer));
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Cannot write fleet verdict"));
+    }
     let partial = handoff(root, "new", "again", 0);
     let rows = &partial["recovery"]["cases"];
     assert_eq!(rows[1]["candidate"]["state"], "unverified");
