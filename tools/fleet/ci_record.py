@@ -63,7 +63,7 @@ def delivery_stage(name, ordinal, export, requirements, *, same_build_as=None):
     if (not re.fullmatch("[a-z0-9_-]{1,64}", name) or type(ordinal) is not int
             or not 0 <= ordinal < 2**64):
         raise ValueError("Invalid stage name or ordinal")
-    tree = sha256()
+    tree = sha256(b"cerulion-fleet-tree-v2\0")
 
     def visit(folder, depth):
         if folder.is_symlink() or not folder.is_dir() or depth > 64:
@@ -71,9 +71,9 @@ def delivery_stage(name, ordinal, export, requirements, *, same_build_as=None):
         for path in sorted(folder.iterdir(), key=lambda p: p.name):
             if path.is_symlink() or path.name == ".in-progress":
                 raise ValueError("Linked or incomplete export")
-            tree.update(path.name.encode("utf-8") + b"\0")
+            name = path.name.encode("utf-8") + b"\0"
             if path.is_dir():
-                tree.update(b"D")
+                tree.update(b"D" + name)
                 visit(path, depth + 1)
                 tree.update(b"E")
             elif path.is_file() and path.stat().st_nlink == 1:
@@ -81,7 +81,7 @@ def delivery_stage(name, ordinal, export, requirements, *, same_build_as=None):
                 with path.open("rb") as stream:
                     for block in iter(lambda: stream.read(1024 * 1024), b""):
                         digest.update(block)
-                tree.update(b"F" + digest.digest())
+                tree.update(b"F" + name + digest.digest())
             else:
                 raise ValueError("Expected ordinary export files")
 

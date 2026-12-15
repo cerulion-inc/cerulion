@@ -3,7 +3,7 @@
 
 use super::{named_file, Register};
 use crate::error::{CliError::Validation, CliResult};
-use crate::fleet::verify::{check_inputs, release_inventory_error};
+use crate::fleet::verify::{check_inputs, release_inventory_error, Requirements};
 use crate::fleet::{Inventory, Object};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -112,17 +112,27 @@ impl fmt::Display for Summary {
 
 type Profiles = BTreeMap<String, Option<Vec<String>>>;
 
-fn profiles(stage: &Path) -> CliResult<Profiles> {
+fn profiles(stage: &Path, ci: &Requirements) -> CliResult<Profiles> {
     let bytes = named_file(&stage.join("inventory.json"))?.1;
     let Object(inv): Object<Inventory> =
         serde_json::from_slice(&bytes).map_err(|_| Validation("Invalid cycle inventory".into()))?;
     let mut out = Profiles::new();
+    let mut pins = BTreeMap::new();
+    for Object(case) in &ci.cases {
+        if let Some(labels) = case.pinned_decisions(ci)? {
+            pins.insert(
+                format!("{}/{}/{}", case.unit, case.model, case.firmware),
+                labels,
+            );
+        }
+    }
     for Object(p) in inv.pairs {
         let unit = p
             .unit
             .ok_or_else(|| Validation("Expected unit identities".into()))?;
         let name = format!("{unit}/{}/{}", p.model, p.firmware);
-        if out.insert(name, p.expected_decisions).is_some() {
+        let labels = p.expected_decisions.or_else(|| pins.remove(&name));
+        if out.insert(name, labels).is_some() {
             return Err(Validation("Ambiguous profile key".into()));
         }
     }
@@ -164,8 +174,8 @@ pub(super) fn compare(
             "Active input list differs from restoration".into(),
         ));
     }
-    let prior = profiles(&delivery.join("reference"))?;
-    let next = profiles(&delivery.join("restored"))?;
+    let prior = profiles(&delivery.join("reference"), reference)?;
+    let next = profiles(&delivery.join("restored"), restored)?;
     let mut changed_inputs = Vec::new();
     for key in reference.files.keys().chain(
         restored

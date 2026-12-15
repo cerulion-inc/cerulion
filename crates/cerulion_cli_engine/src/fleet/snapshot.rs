@@ -127,10 +127,11 @@ pub(super) fn committed(dir: &File) -> CliResult<()> {
 }
 
 // Call with a single validated component. Hash and parse the same opened bytes.
-pub(super) fn regular(dir: &File, name: &str) -> CliResult<File> {
+pub(super) fn regular(dir: &File, name: impl AsRef<std::ffi::OsStr>) -> CliResult<File> {
+    let name = name.as_ref();
     let invalid = || {
         Validation(format!(
-            "Expected a regular snapshot file without links: {name}"
+            "Expected a regular snapshot file without links: {name:?}"
         ))
     };
     let info = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| invalid())?;
@@ -145,7 +146,7 @@ pub(super) fn regular(dir: &File, name: &str) -> CliResult<File> {
     Ok(file)
 }
 
-pub(super) fn member(dir: &File, name: &str) -> CliResult<Vec<u8>> {
+pub(super) fn member(dir: &File, name: impl AsRef<std::ffi::OsStr>) -> CliResult<Vec<u8>> {
     let mut file = regular(dir, name)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;

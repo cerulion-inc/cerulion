@@ -87,11 +87,39 @@ struct Case {
     fields: Fields,
 }
 
+impl Case {
+    fn pinned_decisions(&self, ci: &Requirements) -> CliResult<Option<Vec<String>>> {
+        let Some(pin) = ci
+            .decisions_field
+            .as_ref()
+            .and_then(|key| self.fields.get(key))
+        else {
+            return Ok(None);
+        };
+        let invalid = || Validation("Expected a CI decision array of public labels".into());
+        let Public::List(values) = pin else {
+            return Err(invalid());
+        };
+        let labels = values
+            .iter()
+            .map(|v| match v {
+                Public::Text(label) => Ok(label.clone()),
+                _ => Err(invalid()),
+            })
+            .collect::<CliResult<Vec<_>>>()?;
+        super::validate_labels(&labels, true)?;
+        Ok(Some(labels))
+    }
+}
+
 impl Requirements {
     fn validate(&self) -> CliResult<()> {
         identifier("required run ID", &self.run_id)?;
         build_id(&self.build_id)?;
         build_id(&self.inventory_sha256)?;
+        for digest in self.files.values() {
+            build_id(digest).map_err(|_| Validation("Invalid CI file SHA256 digest".into()))?;
+        }
         let public = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$").unwrap();
         let mut mapped = BTreeSet::new();
         for name in [
@@ -128,9 +156,10 @@ impl Requirements {
                 || !jobs.insert(&c.job)
                 || !keys.insert((&c.unit, &c.model, &c.firmware))
                 || c.fields.is_empty()
-                || c.fields
-                    .keys()
-                    .any(|k| !public.is_match(k) || mapped.contains(k))
+                || c.fields.keys().any(|k| {
+                    !public.is_match(k)
+                        || (mapped.contains(k) && Some(k) != self.decisions_field.as_ref())
+                })
             {
                 return Err(Validation(
                     "Require unique cases and job IDs, and separate public fields".into(),
@@ -209,10 +238,7 @@ fn named_file(path: &Path) -> CliResult<(File, Vec<u8>)> {
     } else {
         parent
     })?;
-    let bytes = member(
-        &dir,
-        path.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?,
-    )?;
+    let bytes = member(&dir, path.file_name().ok_or_else(bad)?)?;
     Ok((dir, bytes))
 }
 
@@ -380,7 +406,9 @@ impl Case {
             check(key, &text(value));
         }
         for (key, value) in &self.fields {
-            check(key, value);
+            if Some(key) != ci.decisions_field.as_ref() {
+                check(key, value);
+            }
         }
         match (&ci.decisions_field, &pair.expected_decisions) {
             (Some(key), Some(labels)) => {
@@ -475,6 +503,15 @@ pub fn verify(
     inventory: Option<&Path>,
     reports: Option<&Path>,
 ) -> CliResult<Verification> {
+    let pins = requirements.canonicalize()?;
+    for folder in [Some(qualification), reports].into_iter().flatten() {
+        if pins.starts_with(folder.canonicalize()?) {
+            return Err(Validation(
+                "Select trusted CI requirements outside qualification and report directories"
+                    .into(),
+            ));
+        }
+    }
     verify_files(
         qualification,
         inputs,
@@ -533,7 +570,7 @@ fn verify_files(
 ) -> CliResult<Verification> {
     let root = directory(qualification)?;
     committed(&root)?;
-    let saved = snapshot(&root).map_err(|_| {
+    let mut saved = snapshot(&root).map_err(|_| {
         Validation(
             "Invalid local v2 --inputs snapshot. Check run, build, inventory and receipts.".into(),
         )
@@ -601,12 +638,26 @@ fn verify_files(
         }
     }
     let mut checks = Vec::new();
-    for check in &saved.report.checks {
-        let p = &check.pair;
+    for check in &mut saved.report.checks {
+        let p = &mut check.pair;
         let unit = p.unit.as_ref().expect("validated v2 inventory");
         let case = cases
             .remove(&(unit, &p.model, &p.firmware))
             .ok_or_else(|| Validation(format!("Missing CI case for unit {unit}")))?;
+        // Bind all four documents to the same independent decision sequence.
+        // Never derive it from the receipt or an arbitrary list in the report.
+        if let Some(labels) = case.pinned_decisions(ci)? {
+            if !matches!(p.expect, Expect::Pass)
+                || p.expected_decisions
+                    .as_ref()
+                    .is_some_and(|expected| expected != &labels)
+            {
+                return Err(Validation(
+                    "CI decision labels conflict with inventory".into(),
+                ));
+            }
+            p.expected_decisions = Some(labels);
+        }
         let mut errors = Vec::new();
         let mut locations = BTreeMap::new();
         let receipt = receipts.get(&(&p.unit, &p.model, &p.firmware));
