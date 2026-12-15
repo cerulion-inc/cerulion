@@ -712,6 +712,57 @@ pub(crate) static CASES: &[Case] = &[
         },
     },
     Case {
+        verb: &["fleet", "collector-id"],
+        argv: &["fleet", "collector-id"],
+        expect: Expect::Runs { code: 0, says: "collector" },
+    },
+    Case {
+        verb: &["fleet", "fingerprint"],
+        argv: &["fleet", "fingerprint", "--inputs", "absent-list", "--runtime-id", "test", "--", "never-run"],
+        expect: Expect::Runs { code: 2, says: "Cannot fingerprint fleet inputs" },
+    },
+    Case {
+        verb: &["fleet", "test"],
+        argv: &["fleet", "test", "--run-id", "run-1", "--build-id",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--", "python3", "-m", "unittest"],
+        expect: Expect::LocalNoGate("requires a trusted test fixture and new output directory"),
+    },
+    Case {
+        verb: &["fleet", "prepare"],
+        argv: &["fleet", "prepare", "--plan", "absent-plan", "--source", "absent-source", "--output", "unused-output"],
+        expect: Expect::Runs { code: 2, says: "Cannot prepare fleet release" },
+    },
+    Case {
+        verb: &["fleet", "seal"],
+        argv: &["fleet", "seal", "--exports", "absent-exports", "--approvals", "absent-approvals", "--output", "unused-register"],
+        expect: Expect::Runs { code: 2, says: "Cannot seal fleet exports" },
+    },
+    Case {
+        verb: &["fleet", "receive"],
+        argv: &["fleet", "receive", "--delivery", "absent-delivery", "--register", "absent-register"],
+        expect: Expect::Runs { code: 2, says: "Cannot check delivery" },
+    },
+    Case {
+        verb: &["fleet", "verify"],
+        argv: &["fleet", "verify", "--qualification", "absent-run", "--inputs", "absent-list", "--requirements", "absent-requirements"],
+        expect: Expect::Runs { code: 2, says: "Cannot verify fleet evidence" },
+    },
+    Case {
+        verb: &["fleet", "diff"],
+        argv: &["fleet", "diff", "--baseline", "absent-baseline", "--candidate", "absent-candidate", "--json"],
+        expect: Expect::Runs { code: 2, says: "Cannot compare fleet snapshots" },
+    },
+    Case {
+        verb: &["fleet", "check"],
+        argv: &["fleet", "check", "--inventory", "fleet.json", "--evidence", "fleet-results.json",
+            "--run-id", "run-1", "--build-id", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+        expect: Expect::Runs {
+            code: 1,
+            says: "Cannot read fleet.json",
+        },
+    },
+    Case {
         verb: &["ros"],
         argv: &["ros", "attach"],
         expect: Expect::Runs {

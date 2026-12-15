@@ -4609,6 +4609,7 @@ jobs:
             cargo-Linux-main-
       - name: Build exact unified CLI fixtures and netd
         run: python3 -B tools/scripts/ci_pkg_shard.py --pkg-prereqs cerulion_cli ${{ matrix.shard }}/3 --exclude viz_verb_e2e_test,packaged_harness_install_test,plain_run_resim_e2e_test,read_identity_oracle_test
+      # doc-pin: cerulion_cli::fleet_verify_cli_test reads tools
       # doc-pin: cerulion_cli::graph_run_validate_gate_e2e_test reads docs
       - name: CLI binary tests (shard ${{ matrix.shard }} of 3)
         run: python3 -B tools/scripts/ci_pkg_shard.py --shard ${{ matrix.shard }}/3 --exclude viz_verb_e2e_test,packaged_harness_install_test,plain_run_resim_e2e_test,read_identity_oracle_test -- cargo test --timings -p cerulion_cli --no-fail-fast

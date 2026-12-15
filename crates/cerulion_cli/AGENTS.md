@@ -22,6 +22,8 @@ Parsing, dispatch and exit codes only. Read `crates/cerulion_cli_engine/AGENTS.m
 - New top-level verb: a `src/families/` module + a `FAMILIES` entry, not a `Commands` variant (cli.md §14)
 - Create verbs (`node|graph|schema create`) complete nothing.
 
+- Fleet rules and tests: docs/internals/fleet.md.
+
 ## Tests
 - `network_gateway_e2e_test`: local switches/egress exclusion, independent open TCP peer, local and allowed delivery.
 - Wiring tests are binary-crate unit tests (no lib target): `cargo test -p cerulion_cli --bin cerulion`.

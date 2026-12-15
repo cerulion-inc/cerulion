@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet prepare`, `fleet seal`, `fleet receive`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -591,6 +591,539 @@ there, one copy per version. Any other folder runs in place, and is copied the s
 write to it.
 A robot pinned under the name `bench` is reached with `cerulion rcp --eid HEX`, because `cerulion rcp bench` is
 this verb.
+
+### `cerulion fleet test` (experimental)
+
+On Unix with Python 3, run a trusted test command for each required version 2
+case. Use independent, isolated CI fixtures only. Do not target hardware.
+The CLI includes the collector and preserves the test's existing Python
+search paths and ROS middleware. No separate helper installation is required.
+
+```sh
+cerulion fleet test --run-id "$RUN_ID" --build-id "$BUILD_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+The command above supports coverage checks with a CI-supplied build ID.
+It does **not** save the manifest needed by `fleet verify`, Studio release
+checks or `fleet diff`. For a release, use `--inputs` on the CI runner.
+Keep the external build SHA256 as an explicit declared file alongside
+the public inputs and use a pinned runtime identity. See the
+[CI handoff recipe](../tools/fleet/README.md#release-handoff-from-ci).
+
+```sh
+cerulion fleet test --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+Use a nonempty JSON array such as `["test_cell.py", "fixtures/policy.txt"]`.
+Name each regular source or fixture file once, relative to the list. Do not
+include secrets, hidden paths, links, directories, globs or parent traversal.
+The runner neither scans the workspace nor executes entries from the list.
+It hashes the inventory bytes, file names and contents, runtime ID, exact
+test arguments and embedded collector with SHA256. It prints the build and
+run IDs. With `--inputs`, omit `--run-id` to generate one on a fresh run
+or load the saved one on `--resume`. Keep the same mode when resuming.
+
+Run `cerulion fleet collector-id` on the **same CLI build** used for testing.
+It prints a JSON object with the `collector` SHA256 from the embedded Python
+source. Compare it to `command.json` for a local `--inputs` run. This is
+neither the executable hash nor proof of the origin of a saved run.
+
+To pin an approved source tree before a run, use `fleet fingerprint` with
+the same public input list, inventory, runtime ID and literal test arguments:
+
+```sh
+cerulion fleet fingerprint --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+On Unix with Python 3, this prints JSON containing `build_id` and `manifest`
+(the contents expected in `command.json`). It never runs the test or opens an
+existing qualification. Compare both fields against the later run in CI.
+Pin the result independently, using a trusted checkout and the same CLI.
+The fingerprint hashes inventory bytes without checking the inventory's
+meaning. It cannot establish runtime identity, test success or approval.
+
+Keep the declared inputs immutable during testing. The runner checks them
+again before publishing. It cannot attest to the runtime or detect a change
+in an undeclared dependency. Derive the external CI digest from the full
+tested dependency set before adding it to the local manifest.
+
+With `--inputs`, even a change to the file status timestamp (`ctime`) during
+testing blocks publication, including when the content hashes still match.
+On a fresh host bind mount, metadata can change after files appear. Stage
+stable copies of the inventory, input list and declared files on the CI
+runner's local filesystem before qualification. Run the tests against those
+copies. If the runner reports metadata drift, inspect the inputs and start
+a fresh run in a new output directory.
+
+Pass the executable and arguments after `--`. The runner never reads a
+command from the workspace. Each invocation gets `FLEET_UNIT`, `FLEET_MODEL`
+and `FLEET_FIRMWARE` to select its fixture. After checking delivery, record
+one observation from the test itself:
+
+```python
+from cerulion_fleet import record
+
+record(unit=device.serial, model=device.model, firmware=device.version,
+       status="pass", commands=len(trace.requests))
+```
+
+Do not copy the requested identity into the observation. For a withdrawal,
+verify the exact refusal and record `refuse` with zero commands. A nonzero
+process exit or missing observation leaves the case unverified.
+
+Cases run one at a time by default. For independent, isolated simulated CI
+stations, pass `--jobs N` before `--` to run up to N different units at once
+(1 to 32). Cases for the same unit always run in inventory order, one at a
+time. The test must isolate its own ROS traffic, files and other resources.
+The runner does not change ROS domains or middleware.
+
+If `ROS_LOG_DIR` is unset or empty, the runner creates a separate `ros-logs`
+directory inside each attempt and passes its absolute path to the command.
+This keeps concurrent ROS launches from sharing a `latest` link. If you
+set `ROS_LOG_DIR` yourself, choose a path outside `--out`. The runner rejects
+paths inside the snapshot before starting a test so that operator logs cannot
+be mistaken for unresolved attempts on resume. Your test must then
+isolate logs for each concurrent launch.
+
+Each case has a deadline of 300 seconds. Set `--timeout-seconds N` before `--`
+to choose a whole number from 1 to 86400. Keep child processes in the test's
+process group. On timeout the runner sends SIGTERM to that group, then
+SIGKILL after a short grace period. It logs the timeout and records exit 124
+and an unverified case even if the test wrote a passing result.
+
+The defaults are `--inventory fleet.json` and `--out qualification`, relative
+to the working directory. Fresh runs require a new directory. The runner
+saves `fleet.json`, `fleet-run.json`, `fleet-results.json` and per-job logs.
+Keep the entire directory. The runner saves each job's `receipt.json` before
+reusing its slot. Each invocation appends new receipts in inventory order,
+regardless of finish order. Pending successes in the public snapshot are
+`unverified`. After checking a private copy and rechecking declared inputs,
+the runner atomically replaces `fleet-results.json` with the checked results.
+An abrupt stop can leave the aggregate incomplete.
+The runner checks the whole inventory even if you select a subset with repeated
+`--unit NAME` flags. Only complete coverage exits 0.
+
+* If the only gaps are cases that never started, repeat the original command
+  with `--resume` before `--` and without `--unit`. The inventory bytes, run ID,
+  build ID and test command must match. Verified cases do not run again.
+* A failed or unverified case stops further tests on that unit. Independent
+  units continue. Failed, unverified and unresolved attempts block resume.
+  An interruption also blocks resume, even during the final check.
+  Inspect the job's `test.log`, correct the problem and start a fresh run
+  with a new run ID and output directory.
+
+### `cerulion fleet check` (experimental)
+
+Check the qualification results for one run and build offline:
+
+```sh
+cerulion fleet check --inventory fleet.json --evidence fleet-results.json \
+    --run-id "$RUN_ID" --build-id "$BUILD_ID" --json
+```
+
+Keep the reviewed inventory in version control, independent of driver profiles.
+Have a trusted runner assign a fresh run ID before launch and compute the build
+ID from all tested inputs. Supply those IDs independently of the receipts.
+Use read-only snapshots. The runner must authenticate them and check each
+job's delivered report and exact outcome before assigning a status.
+
+The checker refuses a sibling `.in-progress` marker beside either file,
+including a broken link. Check the original job logs and reconcile unfinished
+attempts before acting on an unverified result or a missing receipt in a copy.
+
+Use the same integer `version` in the inventory and evidence. The report
+uses that version. The checker never upgrades a snapshot.
+
+* **Version 1 is model-only.** Each case covers a unique combination of
+  `model` and `firmware`. It cannot establish which physical units were tested.
+  Do not include `unit` or `observed_unit`.
+* **Version 2 checks individual units.** Each inventory entry, receipt and
+  output check also requires `unit`. Each receipt must include `observed_unit`.
+  The combination of `unit`, `model` and `firmware` identifies a case. One
+  unit can have separate cases for different firmware versions.
+
+For example, if `west` and `east` share a model and firmware, a passing job
+for `east` still leaves `west` missing. If a job for `west` observes `east`,
+check the runner's unit selection and rerun the case for `west`. Do not
+relabel the receipt. Only an `unverified` job can have a null observation,
+and it never establishes coverage.
+
+Both files are JSON objects. Except for the optional decision fields below,
+all fields for the selected version are required.
+The checker rejects extra fields and duplicate keys. Identifiers,
+including firmware, are strings of 1 to 128 ASCII letters, digits, dots,
+underscores or hyphens. A build ID is a SHA256 digest in 64 lowercase hex digits.
+
+* The inventory has a nonempty `pairs` array. Each object names a unique
+  case and sets `expect` to `pass` or `refuse`.
+* Evidence has a `receipts` array of qualification jobs. Each object contains
+  a unique `job`, `run_id`, `build_id`, `model`, `firmware`, `observed_model`,
+  `observed_firmware`, `status` and `commands`, plus the unit fields for
+  version 2. Keep fault injections separate.
+
+The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
+and `fail`. The collector writes JSON `null` for `unverified`: the number
+of commands is unknown. Older unverified records can contain an integer,
+including zero. Ignore that count. A lost response can follow an executed
+command. Reconcile the endpoint trace before considering a fresh attempt,
+even when a separate failure or an identity mismatch takes precedence.
+Only a verified refusal establishes that the fixture reported no commands.
+
+For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
+require an ordered list of public decision labels. A passing v2 receipt
+can record `decisions` even without a reference. Both lists use 1 to 64 labels
+matching `[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}`. A required list must match
+exactly. Missing, extra or changed labels fail that job and report the
+one-based positions. For example, `["ok", "review"]` does not match
+`["review", "ok"]`. Neither field applies to a refusal.
+
+Keep the approved list outside editable test expectations. Do not generate
+it from the run being checked. Match the sample order and independently
+verify the sample inputs. This check cannot detect substituted inputs that
+produce the same decisions. Older readers reject the new fields.
+
+Every case needs at least one receipt. All jobs must match the run, build and
+observed identity. A supported pair requires `pass` with at least one command.
+A withdrawn pair requires `refuse` with zero commands. A verified refusal
+confirms withdrawal. It does not indicate support. A `fail` or `unverified`
+job blocks coverage even when another job passes.
+
+Omit `--json` for a human report. JSON includes `version`, `ok`, `run_id`,
+`build_id`, `checks` in inventory order and global `errors` such as unknown
+pairs or repeated jobs. Each check reports the case identity, expectation,
+`reason` and a `state` of `verified`, `missing`, `unverified` or `failed`.
+It does not repeat the decision lists.
+Exit 0 means every check verified with no errors. Exit 1 means incomplete or
+invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
+
+The result describes the named snapshot only. It does not establish the current
+workspace state or authorize motion. The checker never runs workspace commands,
+contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet prepare` (experimental)
+
+On Linux or macOS, prepare one closed run for **project review**:
+
+```sh
+cerulion fleet prepare --plan protected/proposal --source finished/proposal --output review/proposal
+```
+
+Before launching, save the output of `fleet fingerprint` on the approved
+tree as `fingerprint.json` in a new protected plan directory. Use identical
+inventory, inputs, runtime, collector and test command for collection.
+Choose a fresh run ID in CI and pass it to `fleet test --run-id` with
+`--inputs`. In the same plan, provide `expected.json` in the CI requirements
+format under `fleet verify` below, **omitting** `files`, `inventory_sha256`, `build_id` and each
+case's `job`. Keep the run ID, report mappings and independently approved
+cases. Never derive these from the run under review.
+
+The trusted fixture records two JSON objects under `events/` in that plan:
+
+- `<job>.start`: `run_id`, `job`, `unit`, `model`, `firmware`, `start`.
+- `<job>.end`: `run_id`, `job`, `end`, `exit`.
+
+Use the same increasing integer clock per job. Require a zero process exit
+and exactly one pair per approved target. Protect these events against writes
+from tested code. The source needs `inputs/`, `inventory.json`,
+`qualification/` and `reports/`, as in `fleet verify --release`. Keep only
+approved fields in vendor reports.
+Freeze both trees and use a separate, private CI output parent.
+
+On success the new output contains `release/` without logs and a separate
+`ci.json` for the project gate. Exit 2 means preparation failed. Existing
+outputs are never replaced. CI must authenticate the plan, check application
+semantics and endpoint traces, and explicitly approve the resulting record
+before sealing. Only the release directory belongs in the public export.
+
+### `cerulion fleet seal` (experimental)
+
+On Linux or macOS, run this **in trusted producer CI before transport**:
+
+```sh
+cerulion fleet seal --exports staged/runs --approvals protected/passed \
+    --output protected/register.json
+```
+
+Use a closed public export per stage in `staged/runs/{reference,proposal,rollback,restored}`.
+Each must satisfy [release verification](#cerulion-fleet-verify-experimental).
+Separately, the trusted project gate writes exactly four files in
+`protected/passed`: `reference.json`, `proposal.json`, `rollback.json`,
+`restored.json`. Each is one independently approved record:
+
+| Field | Required value |
+| --- | --- |
+| `version` | 1 |
+| `stage` | Filename stem, matching the approved stage |
+| `ordinal` | Unsigned integer assigned in execution order, strictly increasing |
+| `project_passed` | Boolean true, only after independent application and trace checks |
+| `requirements` | The complete, independent `fleet verify` CI requirements object, including job assignments |
+
+Protect and authenticate the **whole record** for this order. Supply it from
+the trusted CI job, never from delivered materials. The CLI cannot infer
+application approval, detect replay of an entire old order and its approvals,
+or authenticate the producer. Keep inputs immutable and the output directory
+private. The command checks every release, unique runs and jobs, and matching
+builds and input lists for rollback/reference and restored/proposal. It creates
+one new register outside both directories without replacement. The register
+includes expected public fields; keep it separate from exports. Exit 0 on
+success, 2 on refusal. This neither starts tests nor authorizes deployment.
+Use `fleet receive` with both active paths to check the staged application.
+
+Tree digests use the same tagged encoding in the CLI and the Python
+producer. Older experimental register digests are incompatible. Regenerate
+the register in trusted producer CI from the original approved exports,
+never from the delivery.
+
+### `cerulion fleet receive` (experimental)
+
+On Unix, check an immutable delivery of completed, passing CI releases. Each
+stage is one `fleet verify --release` directory. Use a producer register
+from independent trusted storage, never one generated from received files.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json --json
+cerulion fleet receive --delivery delivery --register trusted/register.json --vault originals --json
+```
+
+Start without a vault. A valid release under the wrong name is held even
+if its build matches. A verified `delivered_stage` identifies its source.
+For mismatched public report fields, follow the report path relative to the
+received stage. If both values are lists, the first eight differing positions
+are numbered from 1. The report contents stay out of the handoff.
+To review a recovery, point to separate original exports by stage. Only
+failed stages can select originals. The command never moves files or runs
+tests. Keep `delivery_ok` (original shipment) distinct from `selection_ok`
+(exact set chosen). Exit 0 means the selection verified, even if the
+shipment remains held. Exit 1 means hold; 2 means invalid or unreadable
+evidence, including incomplete qualifications. Inspect the original CI
+records before trying again. Require a fresh check at the point of use.
+
+[Prepare the register](../tools/fleet/README.md#receiving-multiple-releases)
+in trusted CI. The checker enforces the supplied order, run and job pins,
+declared build relationships and file hashes. It does not authenticate
+the register, infer execution order from clocks, establish application
+correctness, inspect a live workspace or authorize deployment.
+
+To check a maintenance cycle, supply **both** active paths instead of a
+vault. Use a separate immutable staging directory containing only
+`inputs.json` and the declared application files. Keep the staged inventory
+and trusted register outside that directory and outside the delivery.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json \
+  --active-inputs app --active-inventory approved.json --json
+```
+
+The register must list exactly `reference`, `proposal`, `rollback` and
+`restored` in order. Require `same_build_as` on the last two stages only:
+`reference` for rollback and `proposal` for restoration. Supply the original
+approved reference and three new runs. Each stage must pass independently.
+The checker also compares the input lists byte for byte for each build pair.
+A stale or incomplete active copy exits 2. For changed file contents, the
+diagnostic states whether the file matches the verified reference and
+rollback at the same path. A matching previous inventory is also identified.
+This identifies matching bytes only, not the cause or the state of other
+files. A held delivery has no cycle summary.
+
+On success, `cycle` compares the proposal with the rollback. It lists
+changed declared inputs and added, removed and retained unit/model/firmware
+profiles. A firmware change removes one profile and adds another.
+For retained profiles, the comparison uses the decision labels approved for
+those two runs. Matching builds can have different labels in their CI records.
+`changed_decisions` lists differing positions starting at 1, including
+length changes. `unscored` lists profiles without comparable decision labels.
+Omit `--json` to save the successful cycle as a Markdown attachment. It
+includes the stage runs and builds, the fallback profiles, and a table of
+decision changes. Preserve the exit code and keep errors separate. Never
+use a previous attachment to approve a new delivery.
+
+Position comparisons require the same sample order and meaning. Verify
+physical identity, measurements and application behavior in the project
+gate. The record covers those staged files, not a running installation.
+
+### `cerulion fleet verify` (experimental)
+
+For a release handoff on Unix use a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --release release --requirements trusted/ci.json --json
+```
+
+The release directory must contain exactly `inventory.json` (the order used
+for this release), `qualification/` (the complete local v2 run), `inputs/`
+(`inputs.json` and only its declared files, retaining relative paths) and
+`reports/` (one `<job>.json` per job). Put CI metadata elsewhere. Select
+requirements from outside the release. Directory separation is not proof
+of authenticity. Use immutable evidence and independently trusted CI storage.
+
+This mode always checks both inventories. Do not combine it with individual
+path flags other than `--requirements`. JSON also includes `run_id` and
+`build_id` of the inspected snapshot, including on a blocked report. A
+different release inventory blocks before evaluating per-unit observations;
+`checks` is then empty. A passing report only verifies the supplied evidence.
+It does not check a live workspace or authorize deployment.
+
+On Unix, reconcile one immutable version 2 `fleet test --inputs` directory
+with its public JSON reports and a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --qualification qualification --inputs inputs.json \
+  --requirements ci.json --reports reports --json
+```
+
+When a release includes a second inventory outside the qualification folder,
+also pass `--inventory inventory.json`. Both copies must match the independent
+CI digest byte for byte. On a release digest mismatch, a readable v2 inventory
+can identify up to eight missing approved unit, model and firmware targets.
+Matching targets alone do not prove the inventory is intact.
+Without this flag only the qualification inventory
+is checked. Verification does not cover unlisted release metadata.
+
+Use the archived input list and its declared public files. Put only the
+`<job>.json` reports in `reports`. Omit `--reports` if each report is in its
+own job directory. Keep logs in the collector's normal locations. Use
+regular files without links. Do not resume or change the run during verification.
+
+Keep `ci.json` outside the qualification and report directories and outside
+the release. Replace the placeholders below with
+the trusted runner's values. Pin the approved inventory bytes and each
+declared input with lowercase SHA256. Use the run and build IDs recorded
+by trusted CI at collection, including the build's command, collector and
+runtime identity. Retain the collector's `FLEET_JOB` assignment for each
+case independently at launch. Never infer the pins or expected observations
+from the evidence under review.
+
+```json
+{
+  "version": 1,
+  "run_id": "<run>",
+  "build_id": "<build>",
+  "inventory_sha256": "<inventory digest>",
+  "files": {"test_cell.py": "<file digest>"},
+  "session_field": "session",
+  "unit_field": "serial",
+  "model_field": "family",
+  "firmware_field": "revision",
+  "decisions_field": "labels",
+  "cases": [{
+    "unit": "west", "model": "arm", "firmware": "1",
+    "job": "<32 lowercase hex digits>", "commands": 2,
+    "fields": {"station": "left", "samples": [-1, 1]}
+  }]
+}
+```
+
+* Include exactly one case per inventory triple. Pin its command count and a
+  nonempty set of additional public report fields. Map distinct top-level
+  keys for the job session and observed identity. All selected names match
+  `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Use `decisions_field` for ordered labels
+  pinned by `expected_decisions` in the inventory. For a passing case without
+  an inventory reference, name the report field in `decisions_field` and
+  pin its labels independently in the case's `fields`, for example
+  `"labels": ["hold"]`. Both pins must agree when supplied. Omit the
+  mapping when no labels are recorded.
+* Use JSON strings, booleans, null, signed or unsigned 64-bit integers,
+  arrays and objects. Decimal numbers, duplicate keys and extra job records
+  are invalid. Array order and types matter. Unselected vendor keys are
+  parsed but their values are not compared.
+* Verification checks the build identity, declared bytes, inventory, each
+  request, zero process exit, result, both receipts and the vendor report.
+  It rejects unresolved or repeated attempts. It never executes archived
+  code, reads logs, signs in or sends telemetry. CI still authenticates the
+  artifacts and checks application rules and undeclared dependencies.
+
+Omit `--json` for text. JSON version 1 returns `ok`, global `errors` and
+inventory-ordered `checks` with unit, model, firmware and `mismatches` naming
+files or public fields, without observation values. Exit 0 means verified.
+Exit 1 means blocked with a report. Exit 2 means invalid or unreadable
+inputs, with a diagnostic on stderr and no verdict. On a mismatch inspect
+the named evidence and correct the source before a fresh run.
+
+### `cerulion fleet diff` (experimental)
+
+Compare two saved version 2 `fleet test --inputs` directories on Unix.
+Choose a baseline that verified every case. The runs must have distinct run
+IDs, even when their build IDs match. Copying a directory preserves its run ID.
+
+```sh
+cerulion fleet diff --baseline last-good --candidate qualification --json
+```
+
+Keep both directories immutable. The command reads only `fleet-run.json`,
+`command.json`, `fleet.json` and `fleet-results.json` in each directory. It
+checks the saved build digest, exact inventory bytes and receipt identities,
+then applies the same rules as `fleet check`. It never opens the listed source
+paths, runs tests or executes a saved command.
+
+Omit `--json` for text. JSON version 1 includes `baseline` and `candidate`
+with `run_id`, `build_id` and `ok`, plus these lists of differences:
+
+* `files`: each declared `path` and its `change` (`added`, `removed` or
+  `modified`), sorted by path.
+* `changed`: names of other inputs whose digests differ: `inventory`,
+  `runtime`, `command` or `collector`.
+* `cases`: only changed states, keyed by `unit`, `model` and `firmware`.
+  `before` and `after` distinguish `verified` (passed with commands) from
+  `verified_refusal` (refused without commands). `absent` means the
+  inventory omitted the case. `missing` means it required the case but had
+  no receipt. A recorded failure counts even if the test process exited 0.
+* Optional `decision_changes`: ordered public labels reported by cases
+  verified as passing on both sides, keyed by unit, model and firmware.
+  These can change even if `cases` is empty. A row has `before` and `after`
+  arrays; an empty side means that side did not record labels. An empty list
+  of rows means no differences among the recorded sequences. An omitted
+  list means no matching passing cases recorded labels on either side.
+  Unreported behavior is unknown. See the [JSON adapter](../tools/fleet/README.md#adapt-a-test-that-writes-a-json-report)
+  for `run_json_test` and opt-in recording on v2 receipts.
+
+Exit 0 means the saved candidate verified. Exit 1 includes a report for a
+blocked candidate. Exit 2 gives a diagnostic without a report for an invalid
+comparison, including an unresolved `.in-progress` marker, linked files,
+inconsistent identities or a blocked baseline. Runs using an external
+`--build-id` lack the required input manifest.
+
+On a fresh mount, the same file names and bytes can have new timestamps,
+permissions or owners. These metadata changes alone do not appear in
+`files`. An absolute mount path in the test arguments can change `command`
+even when the source bytes match. Rebuilt artifacts can also contain changed
+paths or timestamps in their bytes and appear as modified.
+
+Differences describe saved evidence only. They do not establish a cause,
+authenticate artifacts, verify current edits or authorize deployment.
+
+#### Hand off a recovery
+
+After a rejected candidate, add a third saved run to check whether it
+verified the exact baseline build:
+
+```sh
+cerulion fleet diff --baseline last-good --candidate rejected --recovery recovered
+```
+
+The report shows the expected unit, model and firmware for each case and
+the observations and command counts reported in all three runs. A zero
+count is a receipt claim, not proof that a device stayed still. Check
+independent device traces for actual activity.
+
+With `--json`, the usual comparison still describes the candidate. The
+additional `recovery` object includes its run and build IDs, `ok` for its
+own checks, `matches_baseline` for exact build equality, and `restored`
+for both plus matching recorded decisions. A missing or changed sequence
+blocks restoration even on an identical build. Its `files`, `changed` and
+optional `decision_changes` compare recovery to baseline. Its
+`cases` cover all three inventories. Each case has a `baseline`,
+`candidate` and `recovery` entry with the expectation, state and receipt.
+A null entry means absent from that inventory. A null receipt means
+missing evidence. An unverified receipt has null `reported_commands`.
+
+In this mode exit 0 requires `restored`. Exit 1 reports a different build,
+decision mismatch or blocked recovery. Exit 2 produces no comparison for invalid inputs,
+including a passing candidate, repeated run or job IDs, or more than one
+receipt per case in a run. Distinct IDs distinguish the saved attempts;
+they do not prove when tests ran or authorize a release.
 
 ### `cerulion doctor`
 

@@ -217,6 +217,8 @@ const MARKER_VERB: &str = " reads ";
 /// duplicated row cannot hide either of them behind a length that still adds up.
 #[allow(clippy::type_complexity)]
 const HAND_SCANNED_DOC_PINS: &[(&str, &str, &[&str], &[&str])] = &[
+    // Fleet delivery tests load the CI record helper from tools/fleet.
+    ("cerulion_cli", "fleet_verify_cli_test", &["tools"], &[]),
     // The user-facing reference page, joined onto the repository root.
     (
         "cerulion_cli",
