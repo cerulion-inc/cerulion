@@ -729,6 +729,16 @@ pub(crate) static CASES: &[Case] = &[
         expect: Expect::LocalNoGate("requires a trusted test fixture and new output directory"),
     },
     Case {
+        verb: &["fleet", "seal"],
+        argv: &["fleet", "seal", "--exports", "absent-exports", "--approvals", "absent-approvals", "--output", "unused-register"],
+        expect: Expect::Runs { code: 2, says: "Cannot seal fleet exports" },
+    },
+    Case {
+        verb: &["fleet", "receive"],
+        argv: &["fleet", "receive", "--delivery", "absent-delivery", "--register", "absent-register"],
+        expect: Expect::Runs { code: 2, says: "Cannot check delivery" },
+    },
+    Case {
         verb: &["fleet", "verify"],
         argv: &["fleet", "verify", "--qualification", "absent-run", "--inputs", "absent-list", "--requirements", "absent-requirements"],
         expect: Expect::Runs { code: 2, says: "Cannot verify fleet evidence" },

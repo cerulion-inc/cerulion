@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet diff`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet seal`, `fleet receive`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -797,6 +797,105 @@ invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
 The result describes the named snapshot only. It does not establish the current
 workspace state or authorize motion. The checker never runs workspace commands,
 contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet seal` (experimental)
+
+On Linux or macOS, run this **in trusted producer CI before transport**:
+
+```sh
+cerulion fleet seal --exports staged/runs --approvals protected/passed \
+    --output protected/register.json
+```
+
+Use a closed public export per stage in `staged/runs/{reference,proposal,rollback,restored}`.
+Each must satisfy [release verification](#cerulion-fleet-verify-experimental).
+Separately, the trusted project gate writes exactly four files in
+`protected/passed`: `reference.json`, `proposal.json`, `rollback.json`,
+`restored.json`. Each is one independently approved record:
+
+| Field | Required value |
+| --- | --- |
+| `version` | 1 |
+| `stage` | Filename stem, matching the approved stage |
+| `ordinal` | Unsigned integer assigned in execution order, strictly increasing |
+| `project_passed` | Boolean true, only after independent application and trace checks |
+| `requirements` | The complete, independent `fleet verify` CI requirements object, including job assignments |
+
+Protect and authenticate the **whole record** for this order. Supply it from
+the trusted CI job, never from delivered materials. The CLI cannot infer
+application approval, detect replay of an entire old order and its approvals,
+or authenticate the producer. Keep inputs immutable and the output directory
+private. The command checks every release, unique runs and jobs, and matching
+builds and input lists for rollback/reference and restored/proposal. It creates
+one new register outside both directories without replacement. The register
+includes expected public fields; keep it separate from exports. Exit 0 on
+success, 2 on refusal. This neither starts tests nor authorizes deployment.
+Use `fleet receive` with both active paths to check the staged application.
+
+### `cerulion fleet receive` (experimental)
+
+On Unix, check an immutable delivery of completed, passing CI releases. Each
+stage is one `fleet verify --release` directory. Use a producer register
+from independent trusted storage, never one generated from received files.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json --json
+cerulion fleet receive --delivery delivery --register trusted/register.json --vault originals --json
+```
+
+Start without a vault. A valid release under the wrong name is held even
+if its build matches. A verified `delivered_stage` identifies its source.
+For mismatched public report fields, follow the report path relative to the
+received stage. If both values are lists, the first eight differing positions
+are numbered from 1. The report contents stay out of the handoff.
+To review a recovery, point to separate original exports by stage. Only
+failed stages can select originals. The command never moves files or runs
+tests. Keep `delivery_ok` (original shipment) distinct from `selection_ok`
+(exact set chosen). Exit 0 means the selection verified, even if the
+shipment remains held. Exit 1 means hold; 2 means invalid or unreadable
+evidence, including incomplete qualifications. Inspect the original CI
+records before trying again. Require a fresh check at the point of use.
+
+Prepare the register
+in trusted CI. The checker enforces the supplied order, run and job pins,
+declared build relationships and file hashes. It does not authenticate
+the register, infer execution order from clocks, establish application
+correctness, inspect a live workspace or authorize deployment.
+
+To check a maintenance cycle, supply **both** active paths instead of a
+vault. Use a separate immutable staging directory containing only
+`inputs.json` and the declared application files. Keep the staged inventory
+and trusted register outside that directory and outside the delivery.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json \
+  --active-inputs app --active-inventory approved.json --json
+```
+
+The register must list exactly `reference`, `proposal`, `rollback` and
+`restored` in order. Require `same_build_as` on the last two stages only:
+`reference` for rollback and `proposal` for restoration. Supply the original
+approved reference and three new runs. Each stage must pass independently.
+The checker also compares the input lists byte for byte for each build pair.
+A stale or incomplete active copy exits 2. For changed file contents, the
+diagnostic states whether the file matches the verified reference and
+rollback at the same path. A matching previous inventory is also identified.
+This identifies matching bytes only, not the cause or the state of other
+files. A held delivery has no cycle summary.
+
+On success, `cycle` lists changed declared inputs and the added, removed and
+retained unit/model/firmware profiles relative to the reference. A firmware
+change removes one profile and adds another. For retained profiles,
+`changed_decisions` lists differing positions starting at 1, including
+length changes. `unscored` lists profiles without comparable decision labels.
+Omit `--json` to save the successful cycle as a Markdown attachment. It
+includes the stage runs and builds, the fallback profiles, and a table of
+decision changes. Preserve the exit code and keep errors separate. Never
+use a previous attachment to approve a new delivery.
+
+Position comparisons require the same sample order and meaning. Verify
+physical identity, measurements and application behavior in the project
+gate. The record covers those staged files, not a running installation.
 
 ### `cerulion fleet verify` (experimental)
 
