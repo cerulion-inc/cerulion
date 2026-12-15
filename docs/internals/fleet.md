@@ -5,7 +5,9 @@ Read with the experimental commands in [the user API](../user-api.md).
 ## cerulion_cli
 
 - `fleet check` is offline, exempt from telemetry and login. `fleet_check_cli_test` pins model-only v1 and per-unit v2 JSON, human output and exit codes.
+- `fleet diff` compares saved local v2 runs offline. `fleet_diff_cli_test` pins changed cases and names, blocked reports (1) and invalid comparisons without reports (2).
 - Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
+- Only `fleet diff --recovery` adds a third run. Keep receipt claims distinct from device traces and the recovery verdict distinct from candidate coverage.
 - `fleet fingerprint` uses the same declared inputs as collection. It must never execute the supplied argv or create a qualification.
 - Keep `fleet collector-id` offline and bound to the exact source sent to Python.
 - `fleet test` runs only explicit argv after `--`. Keep the collector embedded and isolated, the checker pinned to the same binary, and ROS import paths available to the test. Bound each process group, checkpoint each receipt before reusing its slot and refuse unresolved attempts. Only explicit `--jobs` can overlap independent units. Serialize each unit and append receipts in inventory order. `fleet_test_cli_test` covers concurrency, deadlines and interruption.
@@ -17,4 +19,6 @@ Read with the experimental commands in [the user API](../user-api.md).
 - `fleet::collector` owns the embedded Python sources, their isolated launcher and the collector digest. Hosts pass the checker executable explicitly. The CLI uses exec to preserve signal handling and exit status.
 
 - `fleet::check` reads only the named snapshots. Match versions exactly. V1 keys on model and firmware, v2 also requires unit. Preserve inventory order and let any bad job block coverage, including a reused job across units.
+- `fleet::diff` shares the checker. Verify both saved identities against the collector's canonical JSON. Read only fixed regular snapshot files, never declared paths or commands.
+- A recovery must verify the baseline build in a distinct run. Join by expected unit, model and firmware. Never turn an unverified command count into evidence of zero commands.
 - An unverified unit can have a completed job awaiting validation. Direct operators to inspect the log and reconcile attempts before deciding on another run.

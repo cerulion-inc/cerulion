@@ -10,6 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, path::Path};
 
 pub mod collector;
+#[cfg(unix)]
+pub mod diff;
+#[cfg(unix)]
+mod snapshot;
 
 // Derived structs also accept positional arrays. Require JSON objects without
 // first collecting into a map, which would silently overwrite duplicate keys.

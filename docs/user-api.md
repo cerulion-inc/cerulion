@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -800,6 +800,89 @@ invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
 The result describes the named snapshot only. It does not establish the current
 workspace state or authorize motion. The checker never runs workspace commands,
 contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet diff` (experimental)
+
+Compare two saved version 2 `fleet test --inputs` directories on Unix.
+Choose a baseline that verified every case. The runs must have distinct run
+IDs, even when their build IDs match. Copying a directory preserves its run ID.
+
+```sh
+cerulion fleet diff --baseline last-good --candidate qualification --json
+```
+
+Keep both directories immutable. The command reads only `fleet-run.json`,
+`command.json`, `fleet.json` and `fleet-results.json` in each directory. It
+checks the saved build digest, exact inventory bytes and receipt identities,
+then applies the same rules as `fleet check`. It never opens the listed source
+paths, runs tests or executes a saved command.
+
+Omit `--json` for text. JSON version 1 includes `baseline` and `candidate`
+with `run_id`, `build_id` and `ok`, plus these lists of differences:
+
+* `files`: each declared `path` and its `change` (`added`, `removed` or
+  `modified`), sorted by path.
+* `changed`: names of other inputs whose digests differ: `inventory`,
+  `runtime`, `command` or `collector`.
+* `cases`: only changed states, keyed by `unit`, `model` and `firmware`.
+  `before` and `after` distinguish `verified` (passed with commands) from
+  `verified_refusal` (refused without commands). `absent` means the
+  inventory omitted the case. `missing` means it required the case but had
+  no receipt. A recorded failure counts even if the test process exited 0.
+* Optional `decision_changes`: ordered public labels reported by cases
+  verified as passing on both sides, keyed by unit, model and firmware.
+  These can change even if `cases` is empty. A row has `before` and `after`
+  arrays; an empty side means that side did not record labels. An empty list
+  of rows means no differences among the recorded sequences. An omitted
+  list means no matching passing cases recorded labels on either side.
+  Unreported behavior is unknown. See the JSON adapter
+  for `run_json_test` and opt-in recording on v2 receipts.
+
+Exit 0 means the saved candidate verified. Exit 1 includes a report for a
+blocked candidate. Exit 2 gives a diagnostic without a report for an invalid
+comparison, including an unresolved `.in-progress` marker, linked files,
+inconsistent identities or a blocked baseline. Runs using an external
+`--build-id` lack the required input manifest.
+
+On a fresh mount, the same file names and bytes can have new timestamps,
+permissions or owners. These metadata changes alone do not appear in
+`files`. An absolute mount path in the test arguments can change `command`
+even when the source bytes match. Rebuilt artifacts can also contain changed
+paths or timestamps in their bytes and appear as modified.
+
+Differences describe saved evidence only. They do not establish a cause,
+authenticate artifacts, verify current edits or authorize deployment.
+
+#### Hand off a recovery
+
+After a rejected candidate, add a third saved run to check whether it
+verified the exact baseline build:
+
+```sh
+cerulion fleet diff --baseline last-good --candidate rejected --recovery recovered
+```
+
+The report shows the expected unit, model and firmware for each case and
+the observations and command counts reported in all three runs. A zero
+count is a receipt claim, not proof that a device stayed still. Check
+independent device traces for actual activity.
+
+With `--json`, the usual comparison still describes the candidate. The
+additional `recovery` object includes its run and build IDs, `ok` for its
+own checks, `matches_baseline` for exact build equality, and `restored`
+for both plus matching recorded decisions. A missing or changed sequence
+blocks restoration even on an identical build. Its `files`, `changed` and
+optional `decision_changes` compare recovery to baseline. Its
+`cases` cover all three inventories. Each case has a `baseline`,
+`candidate` and `recovery` entry with the expectation, state and receipt.
+A null entry means absent from that inventory. A null receipt means
+missing evidence. An unverified receipt has null `reported_commands`.
+
+In this mode exit 0 requires `restored`. Exit 1 reports a different build,
+decision mismatch or blocked recovery. Exit 2 produces no comparison for invalid inputs,
+including a passing candidate, repeated run or job IDs, or more than one
+receipt per case in a run. Distinct IDs distinguish the saved attempts;
+they do not prove when tests ran or authorize a release.
 
 ### `cerulion doctor`
 
