@@ -498,12 +498,25 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     }
 
     // The app side: the node as a library, its exports compiled out.
-    // Building only the app fixture avoids recompiling unrelated workspace
-    // crates (such as cerulion_cli_engine and cerulion_netd).
+    // Anchoring `-p cerulion_cli_engine --test node_links_as_library_test`
+    // matches the test binary's already-built Cargo feature graph so only the
+    // cleaned fixture packages recompile.
     let built = run_ok(
         cargo(
             Some("node-links app"),
-            &["build", "--locked", "-p", APP, "--bin", APP, "--lib"],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                APP,
+                "-p",
+                "cerulion_cli_engine",
+                "--bin",
+                APP,
+                "--lib",
+                "--test",
+                "node_links_as_library_test",
+            ],
         ),
         "cargo build the app fixture",
     );
@@ -533,7 +546,17 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
     let built = run_ok(
         cargo(
             Some("node-links node"),
-            &["build", "--locked", "-p", NODE, "--lib"],
+            &[
+                "build",
+                "--locked",
+                "-p",
+                NODE,
+                "-p",
+                "cerulion_cli_engine",
+                "--lib",
+                "--test",
+                "node_links_as_library_test",
+            ],
         ),
         "cargo build the node fixture",
     );

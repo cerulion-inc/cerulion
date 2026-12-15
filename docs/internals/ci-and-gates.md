@@ -545,7 +545,8 @@ The non-core workspace packages run in parallel under the required aggregators
 (`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, `cerulion_vizd`,
 and macOS `rmw_cerulion`) split across matrix jobs
 by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by measured weight
-or source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`,
+or source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc` unless
+a package separates unit tests with `--no-lib` and `--units-only`,
 `--pkg-prereqs` and `--sync-prereqs` or `--build-and-run` building each shard's exact
 feature-unified prerequisites in a single Cargo invocation, `--anchor`/`--lib-anchor`
 aligning feature graphs to the restored cache, `--run-tests-only` running every `tests/*.rs`
@@ -565,8 +566,7 @@ non-blocking runner disk cleanup via `ci_pkg_shard.py --prep linux` so compilati
 immediately. `lint-clippy`, `docs`, `examples-part`, and `netd-wan` keep
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` to match `cargo-Linux-main-` so fallback cache
 restores reuse compiled build scripts and dependency artifacts. After cache restore, the
-macOS Rust test jobs (`test-macos-core-*` and `crate-macos-*` except the Rust-free
-`crate-macos-installer`), `test-linux-core-0`, and
+macOS Rust test jobs (`test-macos-core-*` and `crate-macos-*`), `test-linux-core-0`, and
 `viz-vizd-shard` run `tools/scripts/ci_restore_git_mtime.py` in strict exact mode: when
 `<target>/.ci-cache-base-sha` names a commit in local history, files byte-identical to that
 commit receive the base commit's timestamp while changed, dirty, renamed, and symlinked paths
@@ -597,8 +597,8 @@ warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
 
 `tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
 `ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
-`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`
-and `crate-macos-macros-ui`) under `Crate tests` so they
+`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`,
+`crate-macos-node-macro-ui`, and `crate-macos-node-macro-cdylib`) under `Crate tests` so they
 do not extend the `cerulion_core` shard wall clock.
 
 Each `test-linux-core-*` shard builds the `cerulion_core` test binaries it runs: the shard step

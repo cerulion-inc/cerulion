@@ -79,6 +79,7 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_cli_engine", "node_links_as_library_test"): 4_000_000,
     ("cerulion_cli_engine", "replay_engine_test"): 4_000_000,
     ("cerulion_cli_engine", "ci_doc_pin_walk_test"): 650_000,
+    ("cerulion_cli_engine", "topic_type_iox2_test"): 480_000,
     ("cerulion_cli_engine", "topic_observer_iox2_test"): 450_000,
     ("cerulion_cli_engine", "offline_credentials_e2e_test"): 350_000,
     ("cerulion_cli_engine", "ci_test_coverage_test"): 120_000,
@@ -112,6 +113,13 @@ SPLIT_TEST_HEAVY_NAMES = {
     ("cerulion_cli", "read_identity_oracle_test"): [
         "the_harness_workspace_builds_every_node_type",
         "every_mutant_of_the_candidate_is_caught",
+    ],
+    ("cerulion_netd", "wan_plane_iroh_test"): [
+        "owner_pair::controller::transition::unreachable_transition_retires_every_pin_and_allows_a_second_robot",
+        "automatic_cli::automatic_paired_cli_delivers_frames_and_selected_sources_never_collide",
+        "authenticated_supervisor::expired_session_supervisor_delivers_from_saved_trust_and_warns_once",
+        "authenticated_supervisor::paired_supervisor_delivers_remote_oracle_payload_and_releases_canonical_ingress",
+        "owner_pair::controller::transition::many_stalled_restorations_finish_within_one_budget_and_notify_every_holder",
     ],
 }
 
