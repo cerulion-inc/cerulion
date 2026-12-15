@@ -771,6 +771,322 @@ shutil.copytree('vault','broken')
 }
 
 #[test]
+fn a_missing_report_alone_cannot_explain_a_rejected_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job = collect_attempt(root, "submitted", true);
+    assert_eq!(read(&job.join("receipt.json"))["status"], "unverified");
+    fs::create_dir(root.join("reports")).unwrap();
+    let output = Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+from pathlib import Path
+import json,sys
+sys.path.insert(0,sys.argv[1])
+from release_sequence import _closed_failures, _verify, Stage, fingerprint
+folder=Path('export')
+folder.mkdir()
+(folder/'inputs').mkdir()
+for name in ['inputs.json','fixture.py']:
+    Path(name).rename(folder/'inputs'/name)
+for name in ['qualification','reports']:
+    Path(name).rename(folder/name)
+Path('fleet.json').rename(folder/'inventory.json')
+ci=Path('ci.json')
+doc=json.loads(ci.read_bytes())
+job=doc['cases'][0]['job']
+attempt=folder/'qualification'/job
+def check(exits):
+    pin=Stage(1,doc['run_id'],doc['build_id'],(job,),fingerprint(folder))
+    report=_verify(sys.argv[2],folder,ci,'submitted',pin)
+    _closed_failures(folder,doc,report,exits)
+def refuse(exits):
+    try: check(exits)
+    except (ValueError,OSError): return
+    raise AssertionError("incomplete failure generated a note")
+check({job:17})
+refuse(None)
+refuse({job:3})
+# A release inventory mismatch blocks before the CLI checks any jobs.
+# Even with a matching producer digest, that is not a completed rejection.
+inventory=folder/'inventory.json'
+original=inventory.read_bytes()
+inventory.write_bytes(original+b'\n')
+refuse(None)
+inventory.write_bytes(original)
+check({job:17})
+for key in ['receipt.json','exit.json','request.json']:
+    path=attempt/key
+    saved=path.read_bytes()
+    path.unlink()
+    refuse({job:17})
+    path.write_bytes(saved)
+(attempt/'exit.json').write_text('124')
+refuse({job:124})
+"#,
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fleet"))
+        .arg(env!("CARGO_BIN_EXE_cerulion"))
+        .env("CERULION_NETWORK", "off")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn an_archived_restoration_does_not_certify_the_active_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let evidence = root.join("evidence");
+    let policy = root.join("policy");
+    fs::create_dir_all(&policy).unwrap();
+    for label in ["reference", "submitted", "proposal", "rollback", "restored"] {
+        let folder = evidence.join(label);
+        fs::create_dir_all(&folder).unwrap();
+        let job = collect_attempt(&folder, label, label == "submitted");
+        let reports = folder.join("reports");
+        fs::create_dir(&reports).unwrap();
+        if label != "submitted" {
+            let name = format!("{}.json", job.file_name().unwrap().to_str().unwrap());
+            fs::rename(job.join(&name), reports.join(name)).unwrap();
+        }
+        fs::rename(folder.join("ci.json"), policy.join(format!("{label}.json"))).unwrap();
+        fs::remove_file(folder.join("ledger")).unwrap();
+        fs::rename(folder.join("fleet.json"), folder.join("inventory.json")).unwrap();
+        fs::create_dir(folder.join("inputs")).unwrap();
+        for name in ["fixture.py", "inputs.json"] {
+            fs::rename(folder.join(name), folder.join("inputs").join(name)).unwrap();
+        }
+    }
+    let output = Command::new("python3")
+        .current_dir(root)
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+import json,shutil,subprocess,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from release_sequence import (STAGES, Stage, _verify, _closed_failures, fingerprint,
+                              review_workspace, prepare_recovery)
+root=Path("evidence")
+pins={}
+for ordinal,label in enumerate(STAGES):
+    ci=json.loads(Path("policy",label+".json").read_bytes())
+    pins[label]=dict(ordinal=ordinal,run_id=label,build_id=ci["build_id"],
+                     jobs=[ci["cases"][0]["job"]],digest=fingerprint(root/label))
+record=Path("pins.json")
+record.write_text(json.dumps(pins))
+app=Path("app")
+inventory=Path("active.json")
+shutil.copytree(root/"restored/inputs",app)
+shutil.copyfile(root/"restored/inventory.json",inventory)
+def review(callback=lambda *_:True,tree=app,targets=inventory):
+    return review_workspace(root,"policy",record,active_inputs=tree,active_inventory=targets,
+                            check_project=callback,cli=sys.argv[2],
+                            submitted_exits={pins["submitted"]["jobs"][0]:17})
+def refuse(**kwargs):
+    try: review(**kwargs)
+    except (ValueError,OSError): return
+    raise AssertionError("mismatched active files accepted")
+note=review()
+assert "west" in note and "Active" in note
+# A completed run with only a public sample discrepancy is reviewable.
+# A release-wide input mismatch is not, even if the CLI emits job rows too.
+baseline=root/"reference"
+criteria=json.loads(Path("policy/reference.json").read_bytes())
+criteria["cases"][0]["fields"]["samples"]=[0,1]
+alternate=Path("alternate.json")
+alternate.write_text(json.dumps(criteria))
+pin=Stage(**pins["reference"])
+checked=_verify(sys.argv[2],baseline,alternate,"submitted",pin)
+assert checked["checks"][0]["mismatches"]==["report.samples"]
+_closed_failures(baseline,criteria,checked,None)
+criteria["files"]["fixture.py"]=fingerprint(baseline)
+alternate.write_text(json.dumps(criteria))
+try:
+    _verify(sys.argv[2],baseline,alternate,"submitted",pin)
+except ValueError as exc:
+    assert "incomplete coverage" in str(exc)
+else:
+    raise AssertionError("global input mismatch accepted as a report discrepancy")
+assert fingerprint(baseline)==pin.digest
+spare=Path("policy/spare.json")
+spare.touch()
+refuse()
+spare.unlink()
+proposal=root/"proposal"
+orphan=proposal/"qualification/orphan"
+def add_directory(*_):
+    orphan.mkdir()
+    return True
+refuse(callback=add_directory)
+assert orphan.is_dir()
+orphan.rmdir()
+report=next((proposal/"reports").glob("*.json"))
+lock=proposal/"qualification/.lock"
+for path,data in [(report,json.dumps(dict(json.loads(report.read_bytes()),extra=True)).encode()),
+                  (lock,b"unexpected")]:
+    old=path.read_bytes()
+    path.write_bytes(data)
+    pins["proposal"]["digest"]=fingerprint(proposal)
+    record.write_text(json.dumps(pins))
+    refuse()
+    path.write_bytes(old)
+    pins["proposal"]["digest"]=fingerprint(proposal)
+    record.write_text(json.dumps(pins))
+assert review()==note
+refuse(tree=root/"restored/inputs")
+refuse(targets=root/"restored/inventory.json")
+refuse(callback=lambda *_:False)
+extra=app/"extra"
+extra.touch()
+refuse()
+extra.unlink()
+code=app/"fixture.py"
+saved=code.read_bytes()
+code.unlink()
+refuse()
+code.symlink_to((root/"restored/inputs/fixture.py").resolve())
+refuse()
+code.unlink()
+code.write_bytes(saved)
+def change(*_):
+    code.write_bytes(b"changed")
+    return True
+refuse(callback=change)
+code.write_bytes(saved)
+code.write_bytes(b"private-source")
+extra=app/"private-name"
+extra.touch()
+inventory.write_text(json.dumps({"version":2,"pairs":[{"unit":"private-name"}]}))
+try:
+    review()
+except ValueError as exc:
+    assert "fixture.py" in str(exc) and "west" in str(exc) and "private" not in str(exc)
+else:
+    raise AssertionError("changed file and missing target accepted")
+code.write_bytes(saved)
+extra.unlink()
+inventory.write_bytes(b"not JSON")
+refuse()
+inventory.write_bytes(b"{}")
+refuse()
+site=Path("site")
+site.mkdir()
+shutil.copytree(app,site/"app")
+shutil.copytree(root,site/"runs")
+shutil.copyfile(inventory,site/"inventory.json")
+(site/"app/fixture.py").write_text("stale")
+dest=Path("new")
+def prepare(callback):
+    return prepare_recovery(site,dest,"policy",record,evidence="runs",
+                            active_inputs="app",active_inventory="inventory.json",
+                            check_project=callback,cli=sys.argv[2],
+                            submitted_exits={pins["submitted"]["jobs"][0]:17})
+def block(callback):
+    try: prepare(callback)
+    except (ValueError,OSError): return
+    raise AssertionError("unverified recovery copy")
+source=fingerprint(site)
+readonly=[site/"app/fixture.py",site/"inventory.json",site/"app",site]
+for path in readonly:
+    path.chmod(0o555 if path.is_dir() else 0o444)
+block(lambda *_:False)
+assert not dest.exists()
+def alter(folder,results):
+    (folder.parent/"extra").touch()
+    return True
+block(alter)
+assert not dest.exists()
+result=prepare(lambda *_:True)
+assert sorted(result["changes"])==["app/fixture.py","inventory.json"]
+assert (dest/"app/fixture.py").read_bytes()==saved
+assert fingerprint(site)==source
+for path in reversed(readonly):
+    assert not path.stat().st_mode & 0o222
+    path.chmod(0o700 if path.is_dir() else 0o600)
+good=fingerprint(dest)
+block(lambda *_:True)
+assert fingerprint(dest)==good
+
+# A completed negative observation with a successful process exit is not
+# an interrupted launch. Collect a fresh submission with its own job ledger.
+submitted=root/"submitted"
+submitted.rename("early-exit")
+submitted.mkdir()
+shutil.copyfile(root/"reference/inventory.json",submitted/"inventory.json")
+inputs=submitted/"inputs"
+inputs.mkdir()
+(inputs/"inputs.json").write_text('["fixture.py"]')
+(submitted/"reports").mkdir()
+(inputs/"fixture.py").write_text("""
+from cerulion_fleet import record
+from pathlib import Path
+import os,json
+job=os.environ["FLEET_JOB"]
+Path("../../../ledger").write_text(job)
+report=dict(session=job,serial="west",kind="arm",revision="1",samples=[0,1],labels=["hold"])
+Path("../reports",job+".json").write_text(json.dumps(report))
+record(unit="west",model="arm",firmware="1",status="fail",commands=1)
+""")
+cmd=[sys.argv[2],"fleet","test","--inputs","inputs.json","--runtime-id","test",
+     "--run-id","observed","--inventory","../inventory.json","--out","../qualification",
+     "--",sys.executable,"-B","fixture.py"]
+assert subprocess.run(cmd,cwd=inputs,timeout=30).returncode==1
+job=Path("ledger").read_text()
+q=submitted/"qualification"
+manifest=json.loads((q/"command.json").read_bytes())
+build=json.loads((q/"fleet-run.json").read_bytes())["build_id"]
+ci=dict(version=1,run_id="observed",build_id=build,files=manifest["files"],
+        inventory_sha256=manifest["inventory"],session_field="session",unit_field="serial",
+        model_field="kind",firmware_field="revision",decisions_field="labels",
+        cases=[dict(job=job,unit="west",model="arm",firmware="1",commands=2,fields=dict(samples=[-1,1]))])
+Path("policy/submitted.json").write_text(json.dumps(ci))
+pins["submitted"].update(run_id="observed",jobs=[job],build_id=build)
+def observed(exits=None):
+    pins["submitted"]["digest"]=fingerprint(submitted)
+    record.write_text(json.dumps(pins))
+    return review_workspace(root,"policy",record,active_inputs=dest/"app",
+                            active_inventory=dest/"inventory.json",cli=sys.argv[2],
+                            submitted_exits=exits,check_project=confirm)
+reviews=[]
+def confirm(folder,results):
+    reviews.append(folder)
+    return "report.samples" in results["submitted"]["checks"][0]["mismatches"]
+assert "west" in observed() and reviews==[root]
+def reject(exits=None):
+    try: observed(exits)
+    except (OSError,ValueError): return
+    raise AssertionError("incomplete or inconsistent observation accepted")
+reject({job:17})
+vendor=submitted/"reports"/(job+".json")
+for path,key,value in [(vendor,"session","stale"),(vendor,"serial","east"),
+                       (q/job/"receipt.json","commands",True),(q/job/"result.json","commands",2),
+                       (q/job/"request.json","unit","east")]:
+    original=path.read_bytes()
+    path.unlink()
+    reject()
+    path.write_text(json.dumps(dict(json.loads(original),**{key:value})))
+    reject()
+    path.write_bytes(original)
+assert reviews==[root]
+"#,
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/fleet"))
+        .arg(env!("CARGO_BIN_EXE_cerulion"))
+        .env("CERULION_NETWORK", "off")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_requires_complete_independent_events_and_omits_logs() {
     let tmp = tempfile::tempdir().unwrap();
