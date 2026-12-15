@@ -885,7 +885,7 @@ fn a_changed_cycle_reports_replacements_decision_positions_and_unscored_units() 
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("CERULION_NETWORK", "off")
         .args(["-I", "-B", "-c", r#"
-import json, runpy, shutil, subprocess, sys
+import json, os, runpy, shutil, subprocess, sys
 from pathlib import Path
 stage = runpy.run_path(sys.argv[2])['delivery_stage']
 def save(path, data):
@@ -893,16 +893,24 @@ def save(path, data):
 def read(path):
     return json.loads(path.read_bytes())
 stages = []
+# CI pins each run's observations separately, even for identical builds.
+# Reference and restoration agree; proposal and rollback differ at 2 and 3.
+observations = {
+    'reference': ([1,2], ['hold','go']),
+    'proposal': ([1,2,0], ['go','go','hold']),
+    'rollback': ([2,1], ['go','hold']),
+    'restored': ([0,1], ['hold','go']),
+}
 for ordinal, name in enumerate(['reference','proposal','rollback','restored']):
     new = ordinal % 2 == 1
-    labels = ['go','go','hold'] if new else ['hold','go']
+    samples, labels = observations[name]
     units = ['west','east','north' if new else 'south']
     work = Path(name)
     (work/'reports').mkdir(parents=True)
     save(work/'fleet.json',dict(version=2,pairs=[
         dict(unit=u,model='arm',firmware='1',expect='pass') for u in units]))
     save(work/'inputs.json',['policy.json'])
-    save(work/'policy.json',labels)
+    save(work/'policy.json',1 if new else 2)
     subprocess.run([sys.argv[1],'fleet','test','--run-id',name,'--inputs','inputs.json',
         '--runtime-id','fixture','--','python3','-c',"""
 from cerulion_fleet import record
@@ -912,10 +920,11 @@ job, unit = os.environ['FLEET_JOB'], os.environ['FLEET_UNIT']
 Path(unit).write_text(job)
 report = dict(session=job,serial=unit,kind='arm',revision='1',sample=10)
 if unit=='west':
-    report['labels'] = json.loads(Path('policy.json').read_bytes())
+    threshold = json.loads(Path('policy.json').read_bytes())
+    report['labels'] = ['go' if x >= threshold else 'hold' for x in json.loads(os.environ['TEST_SAMPLES'])]
 Path('reports',job+'.json').write_text(json.dumps(report))
 record(unit=unit, model='arm', firmware='1', status='pass', commands=1, decisions=report.get('labels'))
-"""],cwd=work,check=True)
+"""],cwd=work,check=True,env=dict(os.environ,TEST_SAMPLES=json.dumps(samples)))
     export = Path('runs',name)
     (export/'inputs').mkdir(parents=True)
     for f in ['inputs.json','policy.json']:
@@ -958,7 +967,7 @@ shutil.copyfile('runs/restored/inventory.json','approved.json')
         report["cycle"],
         json!({
             "changed_inputs":["policy.json"],"added":["north/arm/1"],"removed":["south/arm/1"],
-            "retained":["east/arm/1","west/arm/1"],"changed_decisions":{"west/arm/1":[1,3]},
+            "retained":["east/arm/1","west/arm/1"],"changed_decisions":{"west/arm/1":[2,3]},
             "unscored":["east/arm/1"]
         })
     );
@@ -967,10 +976,11 @@ shutil.copyfile('runs/restored/inventory.json','approved.json')
     let text = String::from_utf8(out.stdout).unwrap();
     for row in [
         "    policy.json",
+        "### Proposal compared with rollback",
         "| north/arm/1 | proposal only | n/a |",
         "| south/arm/1 | rollback only | n/a |",
         "| east/arm/1 | retained | not comparable |",
-        "| west/arm/1 | retained | 1, 3 |",
+        "| west/arm/1 | retained | 2, 3 |",
     ] {
         assert!(text.lines().any(|line| line == row), "{text}");
     }
