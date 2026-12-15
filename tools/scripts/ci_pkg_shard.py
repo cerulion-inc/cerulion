@@ -1106,7 +1106,10 @@ def run_build_and_run_targets(
         ):
             unit_cmd += ["--test", CLI_DEV_DEP_SENTINEL]
         rc, _, lib_exes, bin_exes = _build_and_collect_test_exes(
-            unit_cmd, pkg_dirs[pkg], want_lib=run_lib, want_bins=run_bins
+            unit_cmd,
+            pkg_dirs[pkg],
+            want_lib=run_lib,
+            want_bins=bool(run_bins and pkg_own_test_bins),
         )
         if rc != 0:
             return rc

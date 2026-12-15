@@ -597,8 +597,9 @@ warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
 
 `tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
 `ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
-`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`,
-`crate-macos-node-macro-ui`, and `crate-macos-node-macro-cdylib`) under `Crate tests` so they
+`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-node-macro-ui`,
+`crate-linux-node-macro-cdylib`, `crate-macos-node-macro-ui`, and
+`crate-macos-node-macro-cdylib`) under `Crate tests` so they
 do not extend the `cerulion_core` shard wall clock.
 
 Each `test-linux-core-*` shard builds the `cerulion_core` test binaries it runs: the shard step
