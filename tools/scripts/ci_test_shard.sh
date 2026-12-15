@@ -1011,6 +1011,9 @@ Install the pinned version with:  ./tools/scripts/install_nextest.sh
 # sibling — the DEFAULT iceoryx2 namespace, and the wall-clock latency gates —
 # is fenced by name in `.config/nextest.toml`, and that membership is gated by
 # `cerulion_core/tests/serial_discipline_test.rs`.
+if [ "${CI_WS_DEBUG0:-0}" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
+    set -- --config profile.dev.package.cerulion_core.debug=0 --config profile.dev.package.native_ros2_messages.debug=0 "$@"
+fi
 set -x
 # CI_TEST_SHARD_EXTRA is a caller-supplied ARGUMENT LIST, so the word
 # splitting shellcheck warns about is the whole mechanism; quoting it would

@@ -34,7 +34,7 @@ Usage:
   ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --run-tests-only [--anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--no-lib] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --units-only [--anchor p[:f],...] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --units-only [--anchor p[:f],...] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --core-prereqs <k>/<n>
   ci_pkg_shard.py --pkg-prereqs <pkg> (<k>/<n> | --only <test>) [--exclude t1,t2] [--anchor p[:f],...]
   ci_pkg_shard.py --waiver-prereqs
@@ -55,9 +55,53 @@ import tempfile
 
 LIB_BIN_BIAS_BYTES = 450_000
 LIB_WEIGHT_OVERRIDES = {
-    "cerulion_vizd": 830_000,
     "cerulion_cli_engine": 1_500_000,
 }
+
+# Workspace packages that drop DWARF line tables when CI_WS_DEBUG0=1 (macOS PR
+# runs). Per-package profile overrides leave all third-party crates untouched so
+# restored Cargo caches remain 100% warm while workspace compile+link runs ~21%
+# faster on 3-core runners.
+WS_DEBUG0_PKGS = (
+    "cerulion",
+    "cerulion-wire",
+    "cerulion_accountd",
+    "cerulion_android_remote",
+    "cerulion_bag",
+    "cerulion_bagd",
+    "cerulion_cli",
+    "cerulion_cli_engine",
+    "cerulion_cli_tui",
+    "cerulion_connectd",
+    "cerulion_core",
+    "cerulion_dds",
+    "cerulion_discovery",
+    "cerulion_hygiene",
+    "cerulion_macros",
+    "cerulion_msgio",
+    "cerulion_netd",
+    "cerulion_node_abi",
+    "cerulion_pairing",
+    "cerulion_rcpd",
+    "cerulion_remoted",
+    "cerulion_viz",
+    "cerulion_vizd",
+    "cerulion_wireclient",
+    "cerulion_wsd",
+    "native_ros2_messages",
+    "node_macro_ui",
+    "rmw_cerulion",
+    "test_node_macro_cdylib",
+)
+
+
+def _ws_debug0_flags():
+    if os.environ.get("CI_WS_DEBUG0") != "1" or sys.platform != "darwin":
+        return []
+    out = []
+    for p in WS_DEBUG0_PKGS:
+        out += ["--config", f"profile.dev.package.{p}.debug=0"]
+    return out
 
 # Measured slow test binaries whose wall-clock runtime far exceeds what file
 # size alone predicts (e.g., spawning cargo or multi-daemon e2e harnesses).
@@ -439,7 +483,10 @@ def _run_cmd_list(pkg, cmd_pairs, min_exec_when_filtered=1, test_env=None):
     self_path = os.path.abspath(__file__)
     host_env_key = None
     dyld_val = ""
+    ws_cfg = _ws_debug0_flags()
     for cmd, needs_filter in cmd_pairs:
+        if ws_cfg and cmd[:1] == ["cargo"] and len(cmd) >= 2 and "--config" not in cmd:
+            cmd = [*cmd[:2], *ws_cfg, *cmd[2:]]
         print("+", " ".join(cmd), flush=True)
         if not needs_filter:
             rc = subprocess.run(cmd).returncode
@@ -528,7 +575,7 @@ def run_split_test(test_name, spec, cargo_flags, libtest_args, pkg, anchor_pkgs=
         if (anchor_pkgs or anchor_feats)
         else list(cargo_flags)
     )
-    build_cmd = ["cargo", "test", *eff_flags, "--test", test_name, "--no-run"]
+    build_cmd = ["cargo", "test", *_ws_debug0_flags(), *eff_flags, "--test", test_name, "--no-run"]
     rc, exe = _build_and_find_test_exe(build_cmd, test_name)
     if rc != 0:
         return rc
@@ -691,6 +738,7 @@ def run_core_prereqs(spec):
         cmd = [
             "cargo",
             "build",
+            *_ws_debug0_flags(),
             "--timings",
             "--locked",
             "-p",
@@ -708,7 +756,7 @@ def run_core_prereqs(spec):
     if need_cli:
         # Build cerulion_cli in its own invocation so its features never shift
         # cerulion_core's nextest build (0 third-party misses on main cache).
-        cli_cmd = ["cargo", "build", "--timings", "--locked", "-p", "cerulion_cli", "--bin", "cerulion"]
+        cli_cmd = ["cargo", "build", *_ws_debug0_flags(), "--timings", "--locked", "-p", "cerulion_cli", "--bin", "cerulion"]
         print("+", " ".join(cli_cmd), flush=True)
         return subprocess.run(cli_cmd).returncode
     return 0
@@ -933,7 +981,8 @@ def run_build_and_run_targets(
         if bname not in built_bins:
             built_bins.append(bname)
 
-    base_pkg_flags = ["--timings", "--locked"]
+    ws_cfg = _ws_debug0_flags()
+    base_pkg_flags = [*ws_cfg, "--timings", "--locked"]
     if no_default_features:
         base_pkg_flags.append("--no-default-features")
     for p in pkgs:
@@ -941,11 +990,21 @@ def run_build_and_run_targets(
     if feats:
         base_pkg_flags += ["--features", ",".join(feats)]
 
+    unit_pkgs = [p for p in pkgs if p not in shard_fixtures]
+    unit_feats = [f for f in feats if f.split("/", 1)[0] not in shard_fixtures]
+    unit_pkg_flags = [*ws_cfg, "--timings", "--locked"]
+    if no_default_features:
+        unit_pkg_flags.append("--no-default-features")
+    for p in unit_pkgs:
+        unit_pkg_flags += ["-p", p]
+    if unit_feats:
+        unit_pkg_flags += ["--features", ",".join(unit_feats)]
+
     no_fail_fast = "--no-fail-fast" in cargo_flags
     env = _test_exec_env(pkg, pkg_dirs[pkg], test_env=test_env)
     overall_rc = 0
 
-    if (not units_only and (sel or built_bins)) or shard_fixtures:
+    if (not units_only and sel) or shard_fixtures:
         build_cmd = ["cargo", "build", *base_pkg_flags]
         if not units_only:
             for bname in built_bins:
@@ -1009,7 +1068,7 @@ def run_build_and_run_targets(
                     overall_rc = rc
 
     if run_lib or run_bins:
-        unit_cmd = ["cargo", "test", "--no-run", *base_pkg_flags]
+        unit_cmd = ["cargo", "test", "--no-run", *unit_pkg_flags]
         if run_lib:
             unit_cmd.append("--lib")
         if run_bins:
@@ -1019,9 +1078,9 @@ def run_build_and_run_targets(
         # [dev-dependencies]; keep the same sentinel test in unit_cmd so the
         # feature graph stays identical to the initial build.
         if (
-            "cerulion_cli" in pkgs
+            "cerulion_cli" in unit_pkgs
             and pkg != "cerulion_cli"
-            and "cerulion_cli_engine" not in pkgs
+            and "cerulion_cli_engine" not in unit_pkgs
         ):
             unit_cmd += ["--test", CLI_DEV_DEP_SENTINEL]
         rc, _, lib_exes, bin_exes = _build_and_collect_test_exes(
@@ -1038,8 +1097,8 @@ def run_build_and_run_targets(
                 overall_rc = rc
 
     if run_doc and "--no-run" not in cargo_flags:
-        doc_cmd = ["cargo", "test", *base_pkg_flags, "--doc"]
-        has_extra = any(p != pkg for p in pkgs)
+        doc_cmd = ["cargo", "test", *unit_pkg_flags, "--doc"]
+        has_extra = any(p != pkg for p in unit_pkgs)
         rc = _run_cmd_list(pkg, [(doc_cmd, has_extra or bool(test_env))], test_env=test_env)
         if rc != 0:
             return rc
@@ -1112,7 +1171,7 @@ def run_pkg_prereqs(pkg, spec, exclude=(), anchor_pkgs=(), anchor_feats=(), only
         pkgs = ["cerulion_cli", "cerulion_netd", *shard_fixtures]
         feats = [f"{p}/default" for p in pkgs if p != "cerulion_netd" and has_default.get(p)]
         feats.append("cerulion_core/test-helpers")
-        cmd = ["cargo", "build", "--timings", "--locked", "--no-default-features"]
+        cmd = ["cargo", "build", *_ws_debug0_flags(), "--timings", "--locked", "--no-default-features"]
         for p in pkgs:
             cmd += ["-p", p]
         cmd += ["--features", ",".join(feats)]
@@ -1142,7 +1201,7 @@ def run_pkg_prereqs(pkg, spec, exclude=(), anchor_pkgs=(), anchor_feats=(), only
             feats.append("cerulion_netd/wan")
         if "cerulion_core" in pkgs and "cerulion_core/test-helpers" not in feats:
             feats.append("cerulion_core/test-helpers")
-        cmd = ["cargo", "build", "--timings", "--locked"]
+        cmd = ["cargo", "build", *_ws_debug0_flags(), "--timings", "--locked"]
         for p in pkgs:
             cmd += ["-p", p]
         if feats:
@@ -1211,6 +1270,7 @@ def run_waiver_prereqs(run_test=False):
         build_cmd = [
             "cargo",
             "test",
+            *_ws_debug0_flags(),
             "--timings",
             "--locked",
             *waiver_args,
@@ -1234,6 +1294,7 @@ def run_waiver_prereqs(run_test=False):
     build_all_cmd = [
         "cargo",
         "test",
+        *_ws_debug0_flags(),
         "--timings",
         "--locked",
         *waiver_args,
