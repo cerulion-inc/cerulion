@@ -805,6 +805,9 @@ mod tests {
         assert!(!is_recorded("completions", None));
         assert!(!is_recorded("bagd", None));
         assert!(!is_recorded("fleet", Some("check")));
+        assert!(!is_recorded("fleet", Some("collector-id")));
+        assert!(!is_recorded("fleet", Some("fingerprint")));
+        assert!(!is_recorded("fleet", Some("test")));
         assert!(!is_recorded("graph", Some("run-worker")));
         assert!(!is_recorded("graph", Some("run-gateway")));
         assert!(is_recorded("graph", Some("run")));

@@ -592,6 +592,127 @@ write to it.
 A robot pinned under the name `bench` is reached with `cerulion rcp --eid HEX`, because `cerulion rcp bench` is
 this verb.
 
+### `cerulion fleet test` (experimental)
+
+On Unix with Python 3, run a trusted test command for each required version 2
+case. Use independent, isolated CI fixtures only. Do not target hardware.
+The CLI includes the collector and preserves the test's existing Python
+search paths and ROS middleware. No separate helper installation is required.
+
+```sh
+cerulion fleet test --run-id "$RUN_ID" --build-id "$BUILD_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+The command above supports coverage checks with a CI-supplied build ID.
+It does **not** save an input manifest. For a release, use `--inputs` on the CI runner.
+Keep the external build SHA256 as an explicit declared file alongside
+the public inputs and use a pinned runtime identity.
+
+```sh
+cerulion fleet test --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+Use a nonempty JSON array such as `["test_cell.py", "fixtures/policy.txt"]`.
+Name each regular source or fixture file once, relative to the list. Do not
+include secrets, hidden paths, links, directories, globs or parent traversal.
+The runner neither scans the workspace nor executes entries from the list.
+It hashes the inventory bytes, file names and contents, runtime ID, exact
+test arguments and embedded collector with SHA256. It prints the build and
+run IDs. With `--inputs`, omit `--run-id` to generate one on a fresh run
+or load the saved one on `--resume`. Keep the same mode when resuming.
+
+Run `cerulion fleet collector-id` on the **same CLI build** used for testing.
+It prints a JSON object with the `collector` SHA256 from the embedded Python
+source. Compare it to `command.json` for a local `--inputs` run. This is
+neither the executable hash nor proof of the origin of a saved run.
+
+To pin an approved source tree before a run, use `fleet fingerprint` with
+the same public input list, inventory, runtime ID and literal test arguments:
+
+```sh
+cerulion fleet fingerprint --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+On Unix with Python 3, this prints JSON containing `build_id` and `manifest`
+(the contents expected in `command.json`). It never runs the test or opens an
+existing qualification. Compare both fields against the later run in CI.
+Pin the result independently, using a trusted checkout and the same CLI.
+The fingerprint hashes inventory bytes without checking the inventory's
+meaning. It cannot establish runtime identity, test success or approval.
+
+Keep the declared inputs immutable during testing. The runner checks them
+again before publishing. It cannot attest to the runtime or detect a change
+in an undeclared dependency. Derive the external CI digest from the full
+tested dependency set before adding it to the local manifest.
+
+With `--inputs`, even a change to the file status timestamp (`ctime`) during
+testing blocks publication, including when the content hashes still match.
+On a fresh host bind mount, metadata can change after files appear. Stage
+stable copies of the inventory, input list and declared files on the CI
+runner's local filesystem before qualification. Run the tests against those
+copies. If the runner reports metadata drift, inspect the inputs and start
+a fresh run in a new output directory.
+
+Pass the executable and arguments after `--`. The runner never reads a
+command from the workspace. Each invocation gets `FLEET_UNIT`, `FLEET_MODEL`
+and `FLEET_FIRMWARE` to select its fixture. After checking delivery, record
+one observation from the test itself:
+
+```python
+from cerulion_fleet import record
+
+record(unit=device.serial, model=device.model, firmware=device.version,
+       status="pass", commands=len(trace.requests))
+```
+
+Do not copy the requested identity into the observation. For a withdrawal,
+verify the exact refusal and record `refuse` with zero commands. A nonzero
+process exit or missing observation leaves the case unverified.
+
+Cases run one at a time by default. For independent, isolated simulated CI
+stations, pass `--jobs N` before `--` to run up to N different units at once
+(1 to 32). Cases for the same unit always run in inventory order, one at a
+time. The test must isolate its own ROS traffic, files and other resources.
+The runner does not change ROS domains or middleware.
+
+If `ROS_LOG_DIR` is unset or empty, the runner creates a separate `ros-logs`
+directory inside each attempt and passes its absolute path to the command.
+This keeps concurrent ROS launches from sharing a `latest` link. If you
+set `ROS_LOG_DIR` yourself, choose a path outside `--out`. The runner rejects
+paths inside the snapshot before starting a test so that operator logs cannot
+be mistaken for unresolved attempts on resume. Your test must then
+isolate logs for each concurrent launch.
+
+Each case has a deadline of 300 seconds. Set `--timeout-seconds N` before `--`
+to choose a whole number from 1 to 86400. Keep child processes in the test's
+process group. On timeout the runner sends SIGTERM to that group, then
+SIGKILL after a short grace period. It logs the timeout and records exit 124
+and an unverified case even if the test wrote a passing result.
+
+The defaults are `--inventory fleet.json` and `--out qualification`, relative
+to the working directory. Fresh runs require a new directory. The runner
+saves `fleet.json`, `fleet-run.json`, `fleet-results.json` and per-job logs.
+Keep the entire directory. The runner saves each job's `receipt.json` before
+reusing its slot. Each invocation appends new receipts in inventory order,
+regardless of finish order. Pending successes in the public snapshot are
+`unverified`. After checking a private copy and rechecking declared inputs,
+the runner atomically replaces `fleet-results.json` with the checked results.
+An abrupt stop can leave the aggregate incomplete.
+The runner checks the whole inventory even if you select a subset with repeated
+`--unit NAME` flags. Only complete coverage exits 0.
+
+* If the only gaps are cases that never started, repeat the original command
+  with `--resume` before `--` and without `--unit`. The inventory bytes, run ID,
+  build ID and test command must match. Verified cases do not run again.
+* A failed or unverified case stops further tests on that unit. Independent
+  units continue. Failed, unverified and unresolved attempts block resume.
+  An interruption also blocks resume, even during the final check.
+  Inspect the job's `test.log`, correct the problem and start a fresh run
+  with a new run ID and output directory.
+
 ### `cerulion fleet check` (experimental)
 
 Check the qualification results for one run and build offline:

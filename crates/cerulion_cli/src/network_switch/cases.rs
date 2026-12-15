@@ -712,6 +712,23 @@ pub(crate) static CASES: &[Case] = &[
         },
     },
     Case {
+        verb: &["fleet", "collector-id"],
+        argv: &["fleet", "collector-id"],
+        expect: Expect::Runs { code: 0, says: "collector" },
+    },
+    Case {
+        verb: &["fleet", "fingerprint"],
+        argv: &["fleet", "fingerprint", "--inputs", "absent-list", "--runtime-id", "test", "--", "never-run"],
+        expect: Expect::Runs { code: 2, says: "Cannot fingerprint fleet inputs" },
+    },
+    Case {
+        verb: &["fleet", "test"],
+        argv: &["fleet", "test", "--run-id", "run-1", "--build-id",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--", "python3", "-m", "unittest"],
+        expect: Expect::LocalNoGate("requires a trusted test fixture and new output directory"),
+    },
+    Case {
         verb: &["fleet", "check"],
         argv: &["fleet", "check", "--inventory", "fleet.json", "--evidence", "fleet-results.json",
             "--run-id", "run-1", "--build-id", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
