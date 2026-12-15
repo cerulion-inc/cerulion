@@ -13,6 +13,8 @@ use std::{fmt, path::Path};
 pub mod diff;
 #[cfg(unix)]
 mod snapshot;
+#[cfg(unix)]
+pub mod verify;
 
 /// Hash the exact UTF-8 source embedded by the invoking CLI, as in command.json.
 pub fn collector_id(source: &str) -> String {

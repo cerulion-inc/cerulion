@@ -11,6 +11,7 @@ Ports: `graph_cmd::stage_declared_node`.
 - `fleet::check` reads only the named snapshots. Match versions exactly. V1 keys on model and firmware, v2 also requires unit. Preserve inventory order and let any bad job block coverage, including a reused job across units.
 - `fleet::diff` shares the checker. Verify both saved identities against the collector's canonical JSON. Read only fixed regular snapshot files, never declared paths or commands.
 - Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
+- `fleet::verify` shares the v2 snapshot reader. Strict release mode requires a separate CI record, complete inputs and both inventories. Check both the snapshot and any separate inventory against the independent CI digest. Open only pinned public inputs, fixed job members and session reports without following links. Never expose observed values or execute archive code.
 - A recovery must verify the baseline build in a distinct run. Join by expected unit, model and firmware. Never turn an unverified command count into evidence of zero commands.
 - An unverified unit can have a completed job awaiting validation. Direct operators to inspect the log and reconcile attempts before deciding on another run.
 - Sessions: literal argv; network refusal before lookup/spawn.

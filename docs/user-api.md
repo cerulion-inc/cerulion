@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet diff`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -797,6 +797,99 @@ invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
 The result describes the named snapshot only. It does not establish the current
 workspace state or authorize motion. The checker never runs workspace commands,
 contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet verify` (experimental)
+
+For a release handoff on Unix use a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --release release --requirements trusted/ci.json --json
+```
+
+The release directory must contain exactly `inventory.json` (the order used
+for this release), `qualification/` (the complete local v2 run), `inputs/`
+(`inputs.json` and only its declared files, retaining relative paths) and
+`reports/` (one `<job>.json` per job). Put CI metadata elsewhere. Select
+requirements from outside the release. Directory separation is not proof
+of authenticity. Use immutable evidence and independently trusted CI storage.
+
+This mode always checks both inventories. Do not combine it with individual
+path flags other than `--requirements`. JSON also includes `run_id` and
+`build_id` of the inspected snapshot, including on a blocked report. A
+different release inventory blocks before evaluating per-unit observations;
+`checks` is then empty. A passing report only verifies the supplied evidence.
+It does not check a live workspace or authorize deployment.
+
+On Unix, reconcile one immutable version 2 `fleet test --inputs` directory
+with its public JSON reports and a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --qualification qualification --inputs inputs.json \
+  --requirements ci.json --reports reports --json
+```
+
+When a release includes a second inventory outside the qualification folder,
+also pass `--inventory inventory.json`. Both copies must match the independent
+CI digest byte for byte. On a release digest mismatch, a readable v2 inventory
+can identify up to eight missing approved unit, model and firmware targets.
+Matching targets alone do not prove the inventory is intact.
+Without this flag only the qualification inventory
+is checked. Verification does not cover unlisted release metadata.
+
+Use the archived input list and its declared public files. Put only the
+`<job>.json` reports in `reports`. Omit `--reports` if each report is in its
+own job directory. Keep logs in the collector's normal locations. Use
+regular files without links. Do not resume or change the run during verification.
+
+Prepare `ci.json` outside the archive. Replace the placeholders below with
+the trusted runner's values. Pin the approved inventory bytes and each
+declared input with lowercase SHA256. Use the run and build IDs recorded
+by trusted CI at collection, including the build's command, collector and
+runtime identity. Retain the collector's `FLEET_JOB` assignment for each
+case independently at launch. Never infer the pins or expected observations
+from the evidence under review.
+
+```json
+{
+  "version": 1,
+  "run_id": "<run>",
+  "build_id": "<build>",
+  "inventory_sha256": "<inventory digest>",
+  "files": {"test_cell.py": "<file digest>"},
+  "session_field": "session",
+  "unit_field": "serial",
+  "model_field": "family",
+  "firmware_field": "revision",
+  "decisions_field": "labels",
+  "cases": [{
+    "unit": "west", "model": "arm", "firmware": "1",
+    "job": "<32 lowercase hex digits>", "commands": 2,
+    "fields": {"station": "left", "samples": [-1, 1]}
+  }]
+}
+```
+
+* Include exactly one case per inventory triple. Pin its command count and a
+  nonempty set of additional public report fields. Map distinct top-level
+  keys for the job session and observed identity. All selected names match
+  `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Use `decisions_field` for ordered labels
+  pinned by `expected_decisions` in the inventory. Omit it without labels.
+* Use JSON strings, booleans, null, signed or unsigned 64-bit integers,
+  arrays and objects. Decimal numbers, duplicate keys and extra job records
+  are invalid. Array order and types matter. Unselected vendor keys are
+  parsed but their values are not compared.
+* Verification checks the build identity, declared bytes, inventory, each
+  request, zero process exit, result, both receipts and the vendor report.
+  It rejects unresolved or repeated attempts. It never executes archived
+  code, reads logs, signs in or sends telemetry. CI still authenticates the
+  artifacts and checks application rules and undeclared dependencies.
+
+Omit `--json` for text. JSON version 1 returns `ok`, global `errors` and
+inventory-ordered `checks` with unit, model, firmware and `mismatches` naming
+files or public fields, without observation values. Exit 0 means verified.
+Exit 1 means blocked with a report. Exit 2 means invalid or unreadable
+inputs, with a diagnostic on stderr and no verdict. On a mismatch inspect
+the named evidence and correct the source before a fresh run.
 
 ### `cerulion fleet diff` (experimental)
 

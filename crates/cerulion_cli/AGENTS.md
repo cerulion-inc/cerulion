@@ -23,6 +23,7 @@ Parsing, dispatch and exit codes only. Read `crates/cerulion_cli_engine/AGENTS.m
 - `fleet check` is offline, exempt from telemetry and login. `fleet_check_cli_test` pins model-only v1 and per-unit v2 JSON, human output and exit codes.
 - `fleet diff` compares saved local v2 runs offline. `fleet_diff_cli_test` pins changed cases and names, blocked reports (1) and invalid comparisons without reports (2).
 - Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
+- `fleet verify` is offline. Keep `--release` mutually exclusive with individual evidence paths and require an external CI record. Bind any separate release inventory with `--inventory`. Keep CI requirements separate from the reviewed archive. `fleet_verify_cli_test` pins redaction, job bindings, default and external reports, and exits 0/1/2.
 - Only `fleet diff --recovery` adds a third run. Keep receipt claims distinct from device traces and the recovery verdict distinct from candidate coverage.
 - `fleet fingerprint` uses the same declared inputs as collection. It must never execute the supplied argv or create a qualification.
 - Keep `fleet collector-id` offline and bound to the exact source sent to Python.
