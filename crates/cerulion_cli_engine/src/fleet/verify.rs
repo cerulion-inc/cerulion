@@ -22,7 +22,7 @@ pub mod delivery;
 type Fields = BTreeMap<String, Public>;
 
 #[derive(Deserialize, Serialize, PartialEq)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum Public {
     Null,
     Bool(bool),
