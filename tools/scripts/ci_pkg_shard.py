@@ -107,7 +107,7 @@ HEAVY_TEST_WEIGHTS = {
 }
 
 # Known slow individual test functions inside `--split-test` binaries, placed
-# first in list order before `idx % n == k` so they always land on distinct
+# first in list order before `idx % n == k` so they distribute evenly across
 # split shards while keeping the partition 100% total and disjoint.
 SPLIT_TEST_HEAVY_NAMES = {
     ("cerulion_cli", "read_identity_oracle_test"): [
@@ -115,11 +115,10 @@ SPLIT_TEST_HEAVY_NAMES = {
         "every_mutant_of_the_candidate_is_caught",
     ],
     ("cerulion_netd", "wan_plane_iroh_test"): [
-        "owner_pair::controller::transition::unreachable_transition_retires_every_pin_and_allows_a_second_robot",
         "automatic_cli::automatic_paired_cli_delivers_frames_and_selected_sources_never_collide",
+        "owner_pair::controller::transition::unreachable_transition_retires_every_pin_and_allows_a_second_robot",
         "authenticated_supervisor::expired_session_supervisor_delivers_from_saved_trust_and_warns_once",
         "authenticated_supervisor::paired_supervisor_delivers_remote_oracle_payload_and_releases_canonical_ingress",
-        "owner_pair::controller::transition::many_stalled_restorations_finish_within_one_budget_and_notify_every_holder",
     ],
 }
 
@@ -638,9 +637,10 @@ def _collect_test_sources(pkg_dir, test_names, skip_release_only=False):
                 for fn in files:
                     if fn.endswith(".rs"):
                         paths.append(os.path.join(root, fn))
-    if os.path.isdir(tdir):
+    if os.path.isdir(tdir) and paths:
+        own_txt = _read_concat(paths)
         for entry in sorted(os.listdir(tdir)):
-            if entry == "common" or "support" in entry:
+            if (entry == "common" or "support" in entry) and entry in own_txt:
                 sdir = os.path.join(tdir, entry)
                 if os.path.isdir(sdir):
                     for root, _, files in os.walk(sdir):
@@ -966,10 +966,20 @@ def run_build_and_run_targets(
 
     built_bins = []
     pkg_own_test_bins = []
+    enabled_feats = set(feats)
+    for f in list(enabled_feats):
+        if f.startswith(f"{pkg}/"):
+            enabled_feats.add(f.split("/", 1)[1])
     pkg_meta = next((p for p in meta.get("packages", []) if p.get("name") == pkg), None)
     if pkg_meta is not None:
+        if not no_default_features and "default" in (pkg_meta.get("features") or {}):
+            enabled_feats.add("default")
+            enabled_feats.update((pkg_meta.get("features") or {}).get("default") or ())
         for t in pkg_meta.get("targets", []):
             if "bin" in set(t.get("kind", [])):
+                req = t.get("required-features") or []
+                if req and not all((r in enabled_feats or f"{pkg}/{r}" in enabled_feats) for r in req):
+                    continue
                 bname = t.get("name")
                 if bname and bname not in built_bins:
                     built_bins.append(bname)
@@ -1918,6 +1928,20 @@ def self_test():
         ]
     }
     check("direct_deps", sorted(_direct_workspace_deps(dep_meta, ["a"])), ["a", "b"])
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = os.path.join(td, "tests")
+        os.makedirs(os.path.join(tdir, "common"))
+        with open(os.path.join(tdir, "common", "mod.rs"), "w", encoding="utf-8") as fh:
+            fh.write('const X: &str = "cerulion-netd";\n')
+        with open(os.path.join(tdir, "solo_test.rs"), "w", encoding="utf-8") as fh:
+            fh.write("#[test] fn ok() {}\n")
+        with open(os.path.join(tdir, "uses_common_test.rs"), "w", encoding="utf-8") as fh:
+            fh.write("mod common;\n#[test] fn ok() {}\n")
+        solo_paths = _collect_test_sources(td, ["solo_test"])
+        check("collect_skips_unreferenced_common", any("common" in p for p in solo_paths), False)
+        shared_paths = _collect_test_sources(td, ["uses_common_test"])
+        check("collect_keeps_referenced_common", any("common" in p for p in shared_paths), True)
 
     if fails:
         for f in fails:

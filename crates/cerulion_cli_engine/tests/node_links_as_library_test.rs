@@ -43,10 +43,11 @@
 //! that target directory and runs `cargo clean -p` on both crates first, so
 //! every library it inspects was built by this run.
 //!
-//! Each build compiles only the fixture under test (`-p <fixture>`), avoiding
-//! unrelated workspace crates (such as `cerulion_netd` or `cerulion_cli_engine`)
-//! while keeping this test fast on every PR touching `cerulion_core` and reusing
-//! the restored core dependency artifacts. Building the app fixture leaves the node built only as the app's
+//! Each build compiles the fixture under test anchored with
+//! `-p cerulion_cli_engine --test node_links_as_library_test`, matching the
+//! test binary's Cargo feature graph so already-built core and third-party
+//! artifacts stay fresh while only the cleaned fixture crates recompile.
+//! Building the app fixture leaves the node built only as the app's
 //! dependency, without its default features (`cdylib` off); building the node
 //! fixture builds it with its default features (`cdylib` on).
 //!
