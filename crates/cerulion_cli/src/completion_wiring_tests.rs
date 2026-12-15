@@ -860,6 +860,13 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion doctor::udp_targets",
         "cerulion fleet check::run_id",
         "cerulion fleet check::build_id",
+        "cerulion fleet test::run_id",
+        "cerulion fleet test::build_id",
+        "cerulion fleet fingerprint::runtime_id",
+        "cerulion fleet test::runtime_id",
+        "cerulion fleet test::unit",
+        "cerulion fleet test::jobs",
+        "cerulion fleet test::timeout_seconds",
         // The checkpoint half.
         // `--state-ring` is a POSIX SHM object name (the same shape as `--ring`
         // above — not a filesystem path), and `--state-tag` is the mapped-SHM tag

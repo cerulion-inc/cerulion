@@ -11,6 +11,8 @@ use super::VerbFamily;
 use crate::cli::VerbLogClass;
 use crate::network_switch::{NetworkRefusal, SwitchEnv};
 
+pub(super) const COLLECTOR: &str = include_str!("nested/cerulion_fleet.py");
+
 #[derive(Subcommand)]
 enum FleetCmd {
     /// Check fleet qualification snapshots offline (experimental)
@@ -22,6 +24,8 @@ enum FleetCmd {
 
 #[derive(Subcommand)]
 enum FleetAction {
+    /// Print the embedded fleet test collector SHA256 as JSON without running a test.
+    CollectorId,
     /// Check one qualification run and build (v1 model-only or v2 per-unit).
     ///
     /// Inventory and evidence must use the same version. Version 2 checks
@@ -109,6 +113,11 @@ impl VerbFamily for Fleet {
     fn run(&self, matches: &ArgMatches) -> ExitCode {
         let action = FleetAction::from_arg_matches(matches).unwrap_or_else(|e| e.exit());
         let (report, json) = match action {
+            FleetAction::CollectorId => {
+                let id = cerulion_cli_engine::fleet::collector_id(COLLECTOR);
+                println!("{}", serde_json::json!({ "collector": id }));
+                return ExitCode::SUCCESS;
+            }
             FleetAction::Check {
                 inventory,
                 evidence,
