@@ -16,6 +16,8 @@ Read with the experimental commands in [the user API](../user-api.md).
 
 ## cerulion_cli_engine
 
+- `fleet::collector` owns the embedded Python sources, their isolated launcher and the collector digest. Hosts pass the checker executable explicitly. The CLI uses exec to preserve signal handling and exit status.
+
 - `fleet::check` reads only the named snapshots. Match versions exactly. V1 keys on model and firmware, v2 also requires unit. Preserve inventory order and let any bad job block coverage, including a reused job across units.
 - `fleet::diff` shares the checker. Verify both saved identities against the collector's canonical JSON. Read only fixed regular snapshot files, never declared paths or commands.
 - A recovery must verify the baseline build in a distinct run. Join by expected unit, model and firmware. Never turn an unverified command count into evidence of zero commands.

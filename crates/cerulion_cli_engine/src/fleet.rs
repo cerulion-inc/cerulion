@@ -9,16 +9,11 @@ use serde::de::{
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, path::Path};
 
+pub mod collector;
 #[cfg(unix)]
 pub mod diff;
 #[cfg(unix)]
 mod snapshot;
-
-/// Hash the exact UTF-8 source embedded by the invoking CLI, as in command.json.
-pub fn collector_id(source: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(source.as_bytes()))
-}
 
 // Derived structs also accept positional arrays. Require JSON objects without
 // first collecting into a map, which would silently overwrite duplicate keys.
