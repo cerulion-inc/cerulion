@@ -46,10 +46,9 @@
 //! Each build compiles only the fixture under test, anchored with
 //! `-p cerulion_cli_engine` (whose library is already compiled by this test's
 //! own `cargo test -p cerulion_cli_engine` invocation). Building only the
-//! fixture instead of the whole workspace keeps this test fast on every PR
-//! touching `cerulion_core` while still matching CI's restored dependency
-//! features so zero third-party crates recompile: only the fixture under test
-//! builds. Building the app fixture leaves the node built only as the app's
+//! fixture instead of all 35 workspace crates keeps this test fast on every PR
+//! touching `cerulion_core` while reusing most of the restored dependency
+//! artifacts. Building the app fixture leaves the node built only as the app's
 //! dependency, without its default features (`cdylib` off); building the node
 //! fixture builds it with its default features (`cdylib` on).
 //!
@@ -502,8 +501,8 @@ fn a_generated_node_links_into_an_app_library_without_its_c_exports() {
 
     // The app side: the node as a library, its exports compiled out.
     // Anchoring with `-p cerulion_cli_engine` (already fresh from building this
-    // test) matches CI's restored dependency features while compiling only the
-    // app fixture.
+    // test) avoids compiling unrelated workspace crates while building the app
+    // fixture.
     let built = run_ok(
         cargo(
             Some("node-links app"),

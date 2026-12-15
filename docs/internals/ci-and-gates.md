@@ -517,14 +517,15 @@ required context, so a red one still blocks the pull request.
 
 On Linux, the four required contexts `Test (Linux) shard 0` through `Test (Linux) shard 3`
 are `always()` aggregators over eight explicit `test-linux-core-0` through `test-linux-core-7`
-jobs (two parts per aggregator, `ci_test_shard.sh cerulion_core <k> 8`). On macOS, the three
-required contexts `Test (macOS) shard 0`, `Test (macOS) shard 1`, and `Test (macOS) shard 2`
-are `always()` aggregators over nine explicit `test-macos-core-0` through `test-macos-core-8`
-jobs (three parts per aggregator, `ci_test_shard.sh cerulion_core <k> 9`, each routed on
-`needs.changes.outputs.code == 'true'`). Each core shard runs
-`python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only the fixture
-cdylibs and binaries referenced by that shard's test files instead of every default workspace
-member. Each shard then runs
+jobs plus `test-linux-core-waivers` (`ci_test_shard.sh cerulion_core <k> 8`; shard 1 carries
+the waiver part). On macOS, the three required contexts `Test (macOS) shard 0`,
+`Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over nine
+explicit `test-macos-core-0` through `test-macos-core-8` jobs plus `test-macos-core-waivers`
+(`ci_test_shard.sh cerulion_core <k> 9`, three core shards per aggregator with shard 1 also
+carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
+shard runs `python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only
+the fixture cdylibs and binaries referenced by that shard's test files instead of every
+default workspace member. Each shard then runs
 `./tools/scripts/ci_test_shard.sh cerulion_core <shard> <count>`, which ENUMERATES
 `crates/cerulion_core/tests/*.rs` at depth 1 and takes every file whose position is
 `index mod count`, GENERATED, never hand-listed, save for ONE pinned name
@@ -533,19 +534,21 @@ see `PINNED_TEST` in that script; it lands on `PINNED_SHARD % count`, and `--che
 the pin), and execs `cargo nextest run --profile ci` (installed via
 `tools/scripts/install_nextest.sh`). It does NOT pass `--test-threads=1`; see the
 serialisation fence below. The split across runners is legal because each VM has its own
-`/dev/shm`. `--lib` and the doctests ride shard 0.
+`/dev/shm`. On Linux `--lib` and the doctests ride shard 0; on macOS `--lib` and the
+doctests ride `test-macos-core-6` (still inside `Test (macOS) shard 0`) while
+`test-macos-core-0` excludes `kind(lib)` so shard 0 balances under 10 minutes.
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
 (`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, `cerulion_vizd`,
-`cerulion_remoted`, and macOS `rmw_cerulion` and `cerulion_viz`) split across matrix jobs
+and macOS `cerulion_remoted`, `rmw_cerulion`, and `cerulion_viz`) split across matrix jobs
 by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by measured weight
 or source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`,
-`--pkg-prereqs` and `--sync-prereqs` building each shard's exact feature-unified
-prerequisites in a single Cargo invocation, `--anchor`/`--lib-anchor` aligning feature
-graphs to the restored cache, `--run-tests-only` running every `tests/*.rs` binary of a
-test-only crate, and optional `--exclude`/`--only`/`--split-test` isolation for single
-heavy-dependency e2e tests).
+`--pkg-prereqs` and `--sync-prereqs` or `--build-and-run` building each shard's exact
+feature-unified prerequisites in a single Cargo invocation, `--anchor`/`--lib-anchor`
+aligning feature graphs to the restored cache, `--run-tests-only` running every `tests/*.rs`
+binary of a test-only crate, and optional `--exclude`/`--only`/`--split-test` isolation for
+single heavy-dependency e2e tests).
 `upstream_waivers_test` runs in its own parallel `test-linux-core-waivers` and
 `test-macos-core-waivers` jobs (`--run-waivers`) while its owning `cerulion_core` shard
 excludes it with `-E not(binary(=upstream_waivers_test))`.
@@ -554,7 +557,7 @@ to prove every sharded package and `--split-test` group covers `0..count-1` comp
 disjointly and that every excluded test runs explicitly on the same OS.
 `Viz tests (vizd, ubuntu-latest)` aggregates four `viz-vizd-shard` and three `viz-vizd-e2e`
 matrix legs, `Demo workspace (examples/go2)` aggregates `demos-go2-clippy` and
-`demos-go2-tests`, and `Examples (cargo check)` aggregates four `examples-part-*` legs over
+`demos-go2-tests`, and `Examples (cargo check)` aggregates five `examples-part-*` legs over
 shared `target` caches falling back to `cargo-Linux-main-`. Linux jobs background
 non-blocking runner disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts
 immediately. `lint-clippy`, `docs`, `examples-part-*`, and `netd-wan` keep
@@ -574,9 +577,10 @@ and the first condition that reaches `fromJSON('')` is an expression error that 
 `routed_job_complaints` in `ci_test_coverage_test.rs` holds each routed job to that shape.
 The cache prune and save carry the `code` term too, because `runner.os` in their key would
 name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
-it as a conjunct of those two gates. `test-macos-core-0` saves the `macOS` namespace on `main`;
-`test-linux-core-0` saves the `Linux` namespace on `main`; the parallel `crate-linux-*` and
-`crate-macos-*` parts restore from the warm shard namespaces (`cargo-Linux-main-`,
+it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux`,
+`test-macos-core-0` saves `macOS`, `crate-macos-cli-engine` shard 0 saves `macOS-shard1`,
+and `crate-macos-vizd` shard 0 saves `macOS-shard2`; the parallel `crate-linux-*` and
+`crate-macos-*` parts restore from those warm namespaces (`cargo-Linux-main-`,
 `cargo-Linux-shard1-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`,
 `cargo-macOS-shard2-main-`).
 
@@ -636,9 +640,10 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   `cargo test -p` is a red audit. It prints the units each build step compiled and the
   crates built more than once. A test that builds into the job's target directory declares
   each of its builds itself, as a `phase` run from inside its `run` step, when
-  `$RUNNER_TEMP/ci-built-tests/groups.json` exists: `node_links_as_library_test` declares
-  `node-links app` and `node-links node`, and fails if either compiled a crate from
-  outside the workspace.
+  `$RUNNER_TEMP/ci-built-tests/groups.json` exists: when run under `ci_built_tests.py`,
+  `node_links_as_library_test` declares `node-links app` and `node-links node`, and fails if
+  either compiled a crate from outside the workspace (in standalone sharded CI jobs it runs
+  cargo directly without `groups.json`).
 * **Wiring.** `check-workflow FILE` refuses a job whose legs do not build exactly the
   packages their steps run, a `+` anywhere but on a package whose step carries no selection
   condition, a run whose features the build lacks, a run before the build, a job with no
