@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""ci_restore_git_mtime.py - restore git commit mtimes on unmodified workspace
-files so Cargo reuses restored target/ fingerprints for untouched crates.
+"""ci_restore_git_mtime.py - restore git commit mtimes on workspace files that
+are byte-identical to the stamped base commit of a restored Cargo target cache.
 
 Usage:
   ci_restore_git_mtime.py [target-dir]           # restore mtimes after cache restore
@@ -12,22 +12,19 @@ which is newer than every `.fingerprint/*/invoked.timestamp` inside a restored
 Cargo `target/` cache. Cargo then treats every untouched workspace crate as
 modified and recompiles them on every job.
 
-SOUNDNESS RULES (fail-closed; never causes a stale build):
-1. Any file dirty in the working tree (`git status --porcelain -z`, including
-   both sides of renames/copies) keeps its current mtime (NOW).
-2. Tracked symlinks are skipped (`os.path.islink`) so `os.utime` never alters
+SOUNDNESS RULES (strict exact mode; fail-closed; never causes a stale build):
+1. Restore runs ONLY when `<target>/.ci-cache-base-sha` exists, matches a valid
+   hex commit SHA, and resolves to a commit in local git history. Whenever the
+   stamp is missing, corrupt, or unreachable (including on pull requests against
+   pre-stamp caches), restore fails closed and leaves every file at NOW.
+2. Any file dirty in the working tree or index (`git status --porcelain -z`,
+   including both sides of renames/copies) keeps NOW. If `git status` fails,
+   restore fails closed and touches nothing.
+3. Any file differing from `<base_sha>` (`git diff --name-only --no-renames -z
+   <base_sha> HEAD`) keeps NOW, including reverts, renames, and non-ASCII paths.
+4. Tracked symlinks are skipped (`os.path.islink`) so `os.utime` never alters
    a target file's mtime.
-3. Exact mode: when `<target>/.ci-cache-base-sha` exists and names a commit
-   present in local git history, only files byte-identical to that commit (not
-   in `git diff --name-only <base_sha> HEAD` and not dirty) have mtime set to
-   `<base_sha>`'s committer timestamp. Any 1-byte difference or revert keeps NOW.
-4. Pre-stamp PR fallback mode: when `.ci-cache-base-sha` is absent, restore
-   runs ONLY when a PR base diff is verifiable (`HEAD^2` merge commit or
-   `GITHUB_BASE_REF` with reachable `origin/<base>`). Every PR-changed file
-   keeps NOW; untouched base-branch files receive their latest local git
-   committer timestamp (squash-merged on `main`). When neither `.ci-cache-base-sha`
-   nor a PR base ref is available (e.g., `push` or `merge_group` against an
-   unstamped cache), restore fails closed and leaves every file at NOW.
+5. `--stamp` verifies there are no tracked dirty files before writing `HEAD`.
 """
 
 import os
@@ -53,28 +50,15 @@ def _git(args, cwd=None, check=True):
     )
 
 
-def _newest_fingerprint_mtime(target_dir):
-    newest = 0.0
-    for root, dirs, files in os.walk(target_dir):
-        if os.path.basename(root) == ".fingerprint":
-            for sub in dirs:
-                inv = os.path.join(root, sub, "invoked.timestamp")
-                try:
-                    st = os.stat(inv)
-                    if st.st_mtime > newest:
-                        newest = st.st_mtime
-                except OSError:
-                    pass
-            dirs[:] = []
-    return newest
-
-
-def _dirty_files(cwd):
-    """Return tracked/untracked paths dirty in the working tree or index."""
-    dirty = set()
-    st = _git(["status", "--porcelain", "-z"], cwd=cwd, check=False)
+def _dirty_files(cwd, include_untracked=True):
+    """Return (dirty_set, ok) from `git status --porcelain -z`."""
+    args = ["status", "--porcelain", "-z"]
+    if not include_untracked:
+        args.append("--untracked-files=no")
+    st = _git(args, cwd=cwd, check=False)
     if st.returncode != 0:
-        return dirty
+        return None, False
+    dirty = set()
     parts = st.stdout.split("\0")
     i = 0
     while i < len(parts):
@@ -88,38 +72,19 @@ def _dirty_files(cwd):
             if i < len(parts) and parts[i]:
                 dirty.add(parts[i])
             i += 1
-    return dirty
-
-
-def _pr_changed_files(cwd):
-    """Return (changed_paths, has_verified_pr_base)."""
-    changed = _dirty_files(cwd)
-    has_pr_base = False
-    # On pull_request, GitHub checks out refs/pull/N/merge whose first parent
-    # is the target branch tip.
-    p2 = _git(["rev-parse", "--verify", "-q", "HEAD^2"], cwd=cwd, check=False)
-    if p2.returncode == 0:
-        diff = _git(["diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"], cwd=cwd, check=False)
-        if diff.returncode == 0:
-            changed.update(l for l in diff.stdout.splitlines() if l)
-            has_pr_base = True
-    else:
-        base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
-        if base_ref:
-            ref = f"refs/remotes/origin/{base_ref}"
-            if _git(["rev-parse", "--verify", "-q", ref], cwd=cwd, check=False).returncode == 0:
-                diff = _git(["diff", "--name-only", "--no-renames", f"{ref}...HEAD"], cwd=cwd, check=False)
-                if diff.returncode == 0:
-                    changed.update(l for l in diff.stdout.splitlines() if l)
-                    has_pr_base = True
-    return changed, has_pr_base
+    return dirty, True
 
 
 def stamp_target(target_dir, cwd=None):
+    root = cwd or os.getcwd()
     if not os.path.isdir(target_dir):
         print(f"ci_restore_git_mtime: stamp skipped ({target_dir} does not exist)", flush=True)
         return 0
-    r = _git(["rev-parse", "HEAD"], cwd=cwd, check=False)
+    dirty, ok = _dirty_files(root, include_untracked=False)
+    if not ok or dirty:
+        print("ci_restore_git_mtime: stamp skipped (working tree has tracked modifications)", flush=True)
+        return 0
+    r = _git(["rev-parse", "HEAD"], cwd=root, check=False)
     if r.returncode != 0:
         print("ci_restore_git_mtime: stamp skipped (git rev-parse HEAD failed)", flush=True)
         return 0
@@ -137,91 +102,54 @@ def restore_mtimes(target_dir, cwd=None):
         print(f"ci_restore_git_mtime: skipped ({target_dir} absent; cold build)", flush=True)
         return 0
 
-    ls = _git(["ls-files", "-z"], cwd=root, check=False)
-    if ls.returncode != 0:
-        print("ci_restore_git_mtime: skipped (not a git repo)", flush=True)
-        return 0
-    tracked = [p for p in ls.stdout.split("\0") if p]
-    keep_now, has_pr_base = _pr_changed_files(root)
-
     stamp_path = os.path.join(target_dir, STAMP_NAME)
-    if os.path.isfile(stamp_path):
-        try:
-            with open(stamp_path, encoding="utf-8", errors="replace") as fh:
-                base_sha = fh.read().strip()
-        except OSError:
-            base_sha = ""
-        if HEX_SHA_RE.fullmatch(base_sha) and _git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=root, check=False).returncode == 0:
-            ct_res = _git(["show", "-s", "--format=%ct", base_sha], cwd=root, check=False)
-            diff_res = _git(["diff", "--name-only", "--no-renames", base_sha, "HEAD"], cwd=root, check=False)
-            if ct_res.returncode == 0 and diff_res.returncode == 0:
-                base_ts = int(ct_res.stdout.strip())
-                diff_paths = set(l for l in diff_res.stdout.splitlines() if l)
-                skip = keep_now | diff_paths
-                restored = 0
-                kept = 0
-                for rel in tracked:
-                    full = os.path.join(root, rel)
-                    if rel in skip or os.path.islink(full):
-                        kept += 1
-                        continue
-                    try:
-                        os.utime(full, (base_ts, base_ts))
-                        restored += 1
-                    except OSError:
-                        pass
-                print(
-                    f"ci_restore_git_mtime: exact base {base_sha[:12]}: restored {restored}/{len(tracked)} files, kept {kept} at NOW",
-                    flush=True,
-                )
-                return 0
-
-    if not has_pr_base:
-        print("ci_restore_git_mtime: skipped (no valid .ci-cache-base-sha and no PR base ref; fail-closed)", flush=True)
+    if not os.path.isfile(stamp_path):
+        print("ci_restore_git_mtime: skipped (no .ci-cache-base-sha; fail-closed)", flush=True)
+        return 0
+    try:
+        with open(stamp_path, encoding="utf-8", errors="replace") as fh:
+            base_sha = fh.read().strip()
+    except OSError:
+        print("ci_restore_git_mtime: skipped (unreadable .ci-cache-base-sha; fail-closed)", flush=True)
+        return 0
+    if not HEX_SHA_RE.fullmatch(base_sha):
+        print("ci_restore_git_mtime: skipped (invalid .ci-cache-base-sha; fail-closed)", flush=True)
+        return 0
+    if _git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=root, check=False).returncode != 0:
+        print(f"ci_restore_git_mtime: skipped (base {base_sha[:12]} not in local history; fail-closed)", flush=True)
         return 0
 
-    newest_cache = _newest_fingerprint_mtime(target_dir)
-    if newest_cache <= 0:
-        print(f"ci_restore_git_mtime: skipped (no invoked.timestamp under {target_dir})", flush=True)
+    dirty, ok = _dirty_files(root, include_untracked=True)
+    if not ok:
+        print("ci_restore_git_mtime: skipped (git status failed; fail-closed)", flush=True)
         return 0
 
-    log = _git(["log", "--format=COMMIT:%ct", "--name-only", "--no-renames"], cwd=root, check=False)
-    if log.returncode != 0:
-        print("ci_restore_git_mtime: skipped (git log failed)", flush=True)
+    ls = _git(["ls-files", "-z"], cwd=root, check=False)
+    ct_res = _git(["show", "-s", "--format=%ct", base_sha], cwd=root, check=False)
+    diff_res = _git(["diff", "--name-only", "--no-renames", "-z", base_sha, "HEAD"], cwd=root, check=False)
+    if ls.returncode != 0 or ct_res.returncode != 0 or diff_res.returncode != 0:
+        print("ci_restore_git_mtime: skipped (git inspection failed; fail-closed)", flush=True)
         return 0
 
-    file_ts = {}
-    cur_ts = None
-    oldest_ts = None
-    for line in log.stdout.splitlines():
-        if line.startswith("COMMIT:"):
-            cur_ts = int(line[7:])
-            if oldest_ts is None or cur_ts < oldest_ts:
-                oldest_ts = cur_ts
-        elif line and cur_ts is not None and line not in file_ts:
-            file_ts[line] = cur_ts
+    tracked = [p for p in ls.stdout.split("\0") if p]
+    base_ts = int(ct_res.stdout.strip())
+    diff_paths = {p for p in diff_res.stdout.split("\0") if p}
+    skip = dirty | diff_paths
 
     restored = 0
     kept = 0
     for rel in tracked:
         full = os.path.join(root, rel)
-        if rel in keep_now or os.path.islink(full):
+        if rel in skip or os.path.islink(full):
             kept += 1
             continue
-        ts = file_ts.get(rel)
-        if ts is None:
-            if oldest_ts is not None and oldest_ts < newest_cache:
-                ts = oldest_ts
-            else:
-                kept += 1
-                continue
         try:
-            os.utime(full, (ts, ts))
+            os.utime(full, (base_ts, base_ts))
             restored += 1
         except OSError:
             pass
     print(
-        f"ci_restore_git_mtime: pr-fallback (oldest={oldest_ts}, cache={int(newest_cache)}): restored {restored}/{len(tracked)}, kept {kept} at NOW",
+        f"ci_restore_git_mtime: exact base {base_sha[:12]}: restored {restored}/{len(tracked)} files, kept {kept} at NOW",
         flush=True,
     )
     return 0
@@ -236,7 +164,6 @@ def self_test():
             GIT_COMMITTER_NAME="Test",
             GIT_COMMITTER_EMAIL="test@example.com",
         )
-        env.pop("GITHUB_BASE_REF", None)
 
         def g(args, date=None):
             e = dict(env)
@@ -253,99 +180,77 @@ def self_test():
 
         g(["init", "-b", "main"])
         open(os.path.join(td, "old.rs"), "w").write("pub fn old() {}\n")
-        open(os.path.join(td, "changed_after_cache.rs"), "w").write("pub fn a() {}\n")
+        open(os.path.join(td, "changed.rs"), "w").write("pub fn a() {}\n")
         open(os.path.join(td, "pr_file.rs"), "w").write("pub fn p() {}\n")
         open(os.path.join(td, "dirty.rs"), "w").write("pub fn d() {}\n")
         open(os.path.join(td, "rename_src.rs"), "w").write("pub fn r() {}\n")
+        open(os.path.join(td, "caf\u00e9.rs"), "w").write("pub fn c() {}\n")
         os.symlink("dirty.rs", os.path.join(td, "link.rs"))
         g(["add", "."])
         t_old = 1700000000
         g(["commit", "-m", "initial"], date=t_old)
         c_init = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
 
-        t_cache = t_old + 1000
-        t_after = t_cache + 1000
-        fp_dir = os.path.join(td, "target", "debug", ".fingerprint", "foo-0123456789abcdef")
-        os.makedirs(fp_dir)
-        inv = os.path.join(fp_dir, "invoked.timestamp")
-        open(inv, "w").write("")
-        os.utime(inv, (t_cache, t_cache))
+        target = os.path.join(td, "target")
+        os.makedirs(target)
 
-        # 1. Fail-closed on non-PR commit with no stamp (even with spoofed old committer date).
-        open(os.path.join(td, "changed_after_cache.rs"), "w").write("pub fn a() { 1 }\n")
-        g(["add", "changed_after_cache.rs"])
-        g(["commit", "-m", "spoofed old commit on main"], date=t_old - 100)
+        # Post-base commit modifying changed.rs and non-ASCII café.rs.
+        open(os.path.join(td, "changed.rs"), "w").write("pub fn a() { 2 }\n")
+        open(os.path.join(td, "caf\u00e9.rs"), "w").write("pub fn c() { 2 }\n")
+        g(["add", "changed.rs", "caf\u00e9.rs"])
+        g(["commit", "-m", "post-base"], date=t_old + 2000)
+
+        # PR merge commit (HEAD^2) with spoofed old date.
+        g(["checkout", "-b", "pr", c_init])
+        open(os.path.join(td, "pr_file.rs"), "w").write("pub fn p() { 99 }\n")
+        g(["add", "pr_file.rs"])
+        g(["commit", "-m", "spoofed old pr"], date=t_old - 5000)
+        g(["checkout", "main"])
+        g(["merge", "--no-ff", "pr", "-m", "merge pr"], date=t_old + 3000)
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
+
         now = int(time.time()) + 5
-        base_files = ("old.rs", "changed_after_cache.rs", "pr_file.rs", "dirty.rs", "rename_src.rs")
+        base_files = ("old.rs", "changed.rs", "pr_file.rs", "dirty.rs", "rename_src.rs", "caf\u00e9.rs")
+
+        # 1. Fail-closed when .ci-cache-base-sha is missing (even on a PR merge commit).
         touch_all(now, base_files)
-        prev_base = os.environ.pop("GITHUB_BASE_REF", None)
-        try:
-            assert restore_mtimes(os.path.join(td, "target"), cwd=td) == 0
-            for fn in base_files:
-                assert int(os.stat(os.path.join(td, fn)).st_mtime) == now, f"fail-closed violated on {fn}"
+        assert restore_mtimes(target, cwd=td) == 0
+        for fn in base_files:
+            assert int(os.stat(os.path.join(td, fn)).st_mtime) == now, f"expected fail-closed on {fn}"
 
-            # Reset main cleanly to post-cache monotonic commit, then test GITHUB_BASE_REF branch.
-            g(["reset", "--hard", c_init])
-            open(os.path.join(td, "changed_after_cache.rs"), "w").write("pub fn a() { 2 }\n")
-            g(["add", "changed_after_cache.rs"])
-            g(["commit", "-m", "post-cache main"], date=t_after)
-            c_main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
-            g(["update-ref", "refs/remotes/origin/main", c_main])
+        # 2. --stamp records exact HEAD SHA on clean tree and refuses dirty tree.
+        assert stamp_target(target, cwd=td) == 0
+        assert open(os.path.join(target, STAMP_NAME), encoding="utf-8").read().strip() == head_sha
 
-            # 2. Non-merge PR branch with GITHUB_BASE_REF=main and spoofed old committer date.
-            g(["checkout", "-b", "pr", c_init])
-            open(os.path.join(td, "pr_file.rs"), "w").write("pub fn p() { 99 }\n")
-            g(["add", "pr_file.rs"])
-            g(["commit", "-m", "spoofed old pr"], date=t_old - 5000)
-            os.environ["GITHUB_BASE_REF"] = "main"
-            touch_all(now, base_files)
-            assert restore_mtimes(os.path.join(td, "target"), cwd=td) == 0
-            assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == t_old
-            assert int(os.stat(os.path.join(td, "pr_file.rs")).st_mtime) == now
-            os.environ.pop("GITHUB_BASE_REF", None)
+        # 3. Exact mode: distinct diff_paths (changed.rs, café.rs, pr_file.rs) vs
+        #    dirty (dirty.rs, both sides of rename_src.rs -> rename_dst.rs) + symlink safety.
+        open(os.path.join(td, "dirty.rs"), "w").write("pub fn d() { 7 }\n")
+        g(["mv", "rename_src.rs", "rename_dst.rs"])
+        dirty_set, ok = _dirty_files(td)
+        assert ok and "dirty.rs" in dirty_set and "rename_src.rs" in dirty_set and "rename_dst.rs" in dirty_set
+        os.unlink(os.path.join(target, STAMP_NAME))
+        assert stamp_target(target, cwd=td) == 0
+        assert not os.path.exists(os.path.join(target, STAMP_NAME)), "--stamp must skip dirty tree"
 
-            # 3. PR merge commit (HEAD^2) fallback + dirty file + staged rename + symlink safety.
-            g(["checkout", "main"])
-            g(["merge", "--no-ff", "pr", "-m", "merge pr"], date=int(time.time()))
-            open(os.path.join(td, "dirty.rs"), "w").write("pub fn d() { 7 }\n")
-            g(["mv", "rename_src.rs", "rename_dst.rs"])
-            active_files = ("old.rs", "changed_after_cache.rs", "pr_file.rs", "dirty.rs", "rename_dst.rs")
+        open(os.path.join(target, STAMP_NAME), "w", encoding="utf-8").write(c_init + "\n")
+        active_files = ("old.rs", "changed.rs", "pr_file.rs", "dirty.rs", "rename_dst.rs", "caf\u00e9.rs")
+        touch_all(now, active_files)
+        assert restore_mtimes(target, cwd=td) == 0
+        assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == t_old
+        assert int(os.stat(os.path.join(td, "changed.rs")).st_mtime) == now
+        assert int(os.stat(os.path.join(td, "pr_file.rs")).st_mtime) == now
+        assert int(os.stat(os.path.join(td, "dirty.rs")).st_mtime) == now
+        assert int(os.stat(os.path.join(td, "rename_dst.rs")).st_mtime) == now
+        assert int(os.stat(os.path.join(td, "caf\u00e9.rs")).st_mtime) == now
+
+        # 4. Bad stamps (non-UTF-8, embedded NUL, invalid hex, missing commit) fail closed cleanly.
+        for bad in (b"\xff\xfe\x00bad\n", b"deadbeef\x00\n", b"not-a-sha\n", b"0" * 40 + b"\n"):
+            open(os.path.join(target, STAMP_NAME), "wb").write(bad)
             touch_all(now, active_files)
-            assert restore_mtimes(os.path.join(td, "target"), cwd=td) == 0
-            assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == t_old
-            assert int(os.stat(os.path.join(td, "changed_after_cache.rs")).st_mtime) == t_after
-            assert int(os.stat(os.path.join(td, "pr_file.rs")).st_mtime) == now
-            assert int(os.stat(os.path.join(td, "dirty.rs")).st_mtime) == now
-            assert int(os.stat(os.path.join(td, "rename_dst.rs")).st_mtime) == now
+            assert restore_mtimes(target, cwd=td) == 0
+            assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == now
 
-            # 4. --stamp records exact HEAD SHA.
-            assert stamp_target(os.path.join(td, "target"), cwd=td) == 0
-            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=td, text=True).strip()
-            assert open(os.path.join(td, "target", STAMP_NAME), encoding="utf-8").read().strip() == head_sha
-
-            # 5. Exact mode with distinct diff_paths vs keep_now:
-            # Stamp at c_init so changed_after_cache.rs is ONLY in diff_paths (not keep_now),
-            # while dirty.rs is ONLY in keep_now (not diff_paths).
-            open(os.path.join(td, "target", STAMP_NAME), "w", encoding="utf-8").write(c_init + "\n")
-            touch_all(now, active_files)
-            assert restore_mtimes(os.path.join(td, "target"), cwd=td) == 0
-            assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == t_old
-            assert int(os.stat(os.path.join(td, "changed_after_cache.rs")).st_mtime) == now
-            assert int(os.stat(os.path.join(td, "pr_file.rs")).st_mtime) == now
-            assert int(os.stat(os.path.join(td, "dirty.rs")).st_mtime) == now
-            assert int(os.stat(os.path.join(td, "rename_dst.rs")).st_mtime) == now
-
-            # 6. Non-UTF-8 garbage in .ci-cache-base-sha falls back cleanly without crashing.
-            open(os.path.join(td, "target", STAMP_NAME), "wb").write(b"\xff\xfe\x00bad\n")
-            touch_all(now, active_files)
-            assert restore_mtimes(os.path.join(td, "target"), cwd=td) == 0
-            assert int(os.stat(os.path.join(td, "old.rs")).st_mtime) == t_old
-            assert int(os.stat(os.path.join(td, "pr_file.rs")).st_mtime) == now
-        finally:
-            if prev_base is not None:
-                os.environ["GITHUB_BASE_REF"] = prev_base
-
-    print("ci_restore_git_mtime: self-test OK (6 scenarios)", flush=True)
+    print("ci_restore_git_mtime: self-test OK (4 exact-mode scenarios)", flush=True)
     return 0
 
 

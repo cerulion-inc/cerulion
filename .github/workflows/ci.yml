@@ -4347,12 +4347,27 @@ jobs:
       - name: Restore git mtimes
         if: needs.changes.outputs.code == 'true'
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+      - name: Tool tarball cache key
+        if: needs.changes.outputs.code == 'true'
+        id: tool-tarballs-key
+        run: ./tools/scripts/tool_tarball_cache.sh key >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned tool tarballs
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cerulion-tool-tarballs
+          key: ${{ steps.tool-tarballs-key.outputs.key }}
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.code == 'true'
+        env:
+          CERULION_TOOL_TARBALLS: ~/.cache/cerulion-tool-tarballs
+        run: ./tools/scripts/install_nextest.sh
       - name: Build test_node_cdylib fixture for cerulion_core unit tests
         if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         run: cargo build --timings --locked -p cerulion_core --lib --test doc_inventory_discipline_test -p test_node_cdylib
-      - name: cerulion_core unit tests (--lib)
+      - name: cerulion_core unit tests (--lib, nextest)
         if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
-        run: cargo test --timings --locked -p cerulion_core --lib -- --test-threads=1
+        run: cargo nextest run --profile ci --timings --locked -p cerulion_core --lib
       - name: cerulion_core doctests
         if: needs.changes.outputs.code == 'true' && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_core')
         env:
@@ -4415,6 +4430,7 @@ jobs:
             target
           key: cargo-${{ runner.os }}-waivers-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
+            cargo-macOS-shard1-main-
             cargo-${{ runner.os }}-main-
             cargo-${{ runner.os }}-
       - name: Restore git mtimes
@@ -4616,14 +4632,14 @@ jobs:
           if-no-files-found: ignore
 
   crate-linux-cli-resim:
-    name: Crate tests (ubuntu-latest, cli resim e2e ${{ matrix.shard }}/2)
+    name: Crate tests (ubuntu-latest, cli resim e2e ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     needs: [changes]
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2]
     timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -4648,8 +4664,8 @@ jobs:
             cargo-Linux-main-
       - name: Build exact unified CLI fixtures and netd for plain_run_resim_e2e_test
         run: python3 -B tools/scripts/ci_pkg_shard.py --pkg-prereqs cerulion_cli --only plain_run_resim_e2e_test
-      - name: CLI plain_run_resim_e2e_test (split ${{ matrix.shard }} of 2)
-        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test plain_run_resim_e2e_test ${{ matrix.shard }}/2 -- cargo test --timings -p cerulion_cli --no-fail-fast
+      - name: CLI plain_run_resim_e2e_test (split ${{ matrix.shard }} of 3)
+        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test plain_run_resim_e2e_test ${{ matrix.shard }}/3 -- cargo test --timings -p cerulion_cli --no-fail-fast
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6095,14 +6111,14 @@ jobs:
           if-no-files-found: ignore
 
   crate-macos-cli-oracle:
-    name: Crate tests (macos-latest, cli identity oracle ${{ matrix.shard }}/2)
+    name: Crate tests (macos-latest, cli identity oracle ${{ matrix.shard }}/3)
     runs-on: macos-latest
     needs: [changes]
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2]
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6130,8 +6146,8 @@ jobs:
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
-      - name: CLI read_identity_oracle_test (split ${{ matrix.shard }} of 2, unified build and run)
-        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test read_identity_oracle_test ${{ matrix.shard }}/2 --build-and-run --no-core-helper --anchor rmw_cerulion,cerulion_bagd -- cargo test --timings -p cerulion_cli --no-fail-fast
+      - name: CLI read_identity_oracle_test (split ${{ matrix.shard }} of 3, unified build and run)
+        run: python3 -B tools/scripts/ci_pkg_shard.py --split-test read_identity_oracle_test ${{ matrix.shard }}/3 --build-and-run --no-core-helper --anchor rmw_cerulion,cerulion_bagd -- cargo test --timings -p cerulion_cli --no-fail-fast
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6183,8 +6199,10 @@ jobs:
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+      - name: Build cerulion-vizd binary on warm shard2 cache
+        run: cargo build --timings --locked -p cerulion_vizd --bin cerulion-vizd
       - name: CLI viz verb e2e test (unified build and run)
-        run: python3 -B tools/scripts/ci_pkg_shard.py --only viz_verb_e2e_test --build-and-run --no-core-helper --anchor cerulion_vizd --build-bin cerulion-vizd -- cargo test --timings -p cerulion_cli
+        run: python3 -B tools/scripts/ci_pkg_shard.py --only viz_verb_e2e_test --build-and-run --no-core-helper -- cargo test --timings -p cerulion_cli
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6204,7 +6222,7 @@ jobs:
           if-no-files-found: ignore
 
   crate-macos-cli-harness:
-    name: Crate tests (macos-latest, cli harness & mp worker)
+    name: Crate tests (macos-latest, cli harness, mp worker & connectd)
     runs-on: macos-latest
     needs: [changes]
     if: ${{ !cancelled() }}
@@ -6240,6 +6258,15 @@ jobs:
         run: python3 -B tools/scripts/ci_pkg_shard.py --only packaged_harness_install_test --build-and-run --no-core-helper --anchor cerulion_bag,cerulion_cli_engine,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan,cerulion_remoted --build-bin cerulion-netd,cerulion-remoted,cerulion-connectd -- cargo test --timings -p cerulion_cli
       - name: CLI engine mp_worker_box_test (unified build and run)
         run: python3 -B tools/scripts/ci_pkg_shard.py --only mp_worker_box_test --build-and-run --no-core-helper --anchor cerulion_bag,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan,cerulion_cli,cerulion_remoted -- cargo test --timings -p cerulion_cli_engine
+      - name: cerulion_connectd integration tests (unified build and run)
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
+        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --no-lib --build-and-run --no-core-helper --anchor cerulion_bag,cerulion_cli_engine,cerulion_cli_tui,cerulion_wireclient,cerulion_netd:wan,cerulion_cli,cerulion_remoted -- cargo test --timings -p cerulion_connectd
+      - name: selection marker, cerulion_connectd
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_connectd (selected: $SELECTED)"
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6263,9 +6290,6 @@ jobs:
     runs-on: macos-latest
     needs: [changes]
     if: ${{ !cancelled() }}
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -6288,21 +6312,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}
+          key: cargo-crates-macOS-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-macOS-shard1-main-
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
-      - name: Cache cargo, per-shard archive (age the restored fingerprints)
-        if: >-
-          steps.cache-restore-1.outputs.cache-hit != 'true'
-          && github.event_name != 'merge_group'
-          && github.ref == 'refs/heads/main'
-          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
-        run: bash tools/scripts/ci_cache_trim_target.sh age target
       - name: cerulion_cli_engine unit tests and doctests
-        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper --anchor cerulion_bag,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan -- cargo test --timings -p cerulion_cli_engine --no-fail-fast
+        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper -- cargo test --timings -p cerulion_cli_engine --features cerulion_netd/wan --no-fail-fast
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6320,37 +6337,6 @@ jobs:
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
-      - name: Cache cargo, per-shard archive (trim units this run did not use)
-        if: >-
-          steps.cache-restore-1.outputs.cache-hit != 'true'
-          && github.event_name != 'merge_group'
-          && github.ref == 'refs/heads/main'
-          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
-        run: |
-          bash tools/scripts/ci_cache_trim_target.sh trim target
-          python3 -B tools/scripts/ci_restore_git_mtime.py --stamp target
-      - name: Cache cargo, per-shard archive (prune the namespace to the current key)
-        id: cache-prune
-        if: >-
-          github.event_name != 'merge_group'
-          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash tools/scripts/ci_cache_prune.sh "cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}"
-      - name: Cache cargo, per-shard archive (save)
-        if: >-
-          steps.cache-restore-1.outputs.cache-hit != 'true'
-          && github.event_name != 'merge_group'
-          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
-          && steps.cache-prune.outputs.proceed == 'true'
-          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}
 
   crate-macos-s1-daemon-units:
     name: Crate tests (macos-latest, s1 daemon unit tests & doctests)
@@ -6387,16 +6373,25 @@ jobs:
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: cerulion_netd unit tests and doctests (serial)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper --anchor cerulion_bag,cerulion_cli_engine,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd -- cargo test --timings -p cerulion_netd --features wan -- --test-threads=1
+        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper -- cargo test --timings -p cerulion_netd --features wan -- --test-threads=1
       - name: selection marker, cerulion_netd
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_netd') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_netd (selected: $SELECTED)"
+      - name: cerulion_connectd unit tests and doctests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
+        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper -- cargo test --timings -p cerulion_connectd
+      - name: selection marker, cerulion_connectd
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped cerulion_connectd (selected: $SELECTED)"
       - name: cerulion_bagd unit tests and doctests (serial)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bagd')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper --anchor cerulion_bag,cerulion_cli_engine,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan -- cargo test --timings -p cerulion_bagd -- --test-threads=1
+        run: python3 -B tools/scripts/ci_pkg_shard.py --units-only --no-core-helper -- cargo test --timings -p cerulion_bagd -- --test-threads=1
       - name: selection marker, cerulion_bagd
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_bagd') }}
         env:
@@ -6426,6 +6421,9 @@ jobs:
     runs-on: macos-latest
     needs: [changes]
     if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -6452,12 +6450,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-crates-macOS-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}
           restore-keys: |
             cargo-macOS-shard1-main-
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+      - name: Cache cargo, per-shard archive (age the restored fingerprints)
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && github.ref == 'refs/heads/main'
+          && matrix.shard == 0
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
+        run: bash tools/scripts/ci_cache_trim_target.sh age target
       - name: CLI engine integration tests (shard ${{ matrix.shard }} of 3, unified build and run)
         run: python3 -B tools/scripts/ci_pkg_shard.py --shard ${{ matrix.shard }}/3 --no-lib --exclude robot_registration_e2e_test,node_links_as_library_test,mp_worker_box_test,replay_engine_test --anchor cerulion_bag,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan --build-and-run --no-core-helper -- cargo test --timings -p cerulion_cli_engine --no-fail-fast
       - name: Collect the cargo timing reports
@@ -6477,6 +6483,40 @@ jobs:
           path: ${{ runner.temp }}/cargo-timings
           retention-days: 7
           if-no-files-found: ignore
+      - name: Cache cargo, per-shard archive (trim units this run did not use)
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && github.ref == 'refs/heads/main'
+          && matrix.shard == 0
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
+        run: |
+          bash tools/scripts/ci_cache_trim_target.sh trim target
+          python3 -B tools/scripts/ci_restore_git_mtime.py --stamp target
+      - name: Cache cargo, per-shard archive (prune the namespace to the current key)
+        id: cache-prune
+        if: >-
+          github.event_name != 'merge_group'
+          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
+          && matrix.shard == 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/scripts/ci_cache_prune.sh "cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}"
+      - name: Cache cargo, per-shard archive (save)
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
+          && matrix.shard == 0
+          && steps.cache-prune.outputs.proceed == 'true'
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), ' macOS-shard1 '))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-macOS-shard1-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'crates/cerulion_core/src/**/*.rs', 'crates/native_ros2_messages/src/**/*.rs') }}
 
   crate-macos-cli-engine-replay:
     name: Crate tests (macos-latest, cli_engine replay)
@@ -6560,12 +6600,11 @@ jobs:
             target
           key: cargo-crates-macOS-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-macOS-shard1-main-
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: CLI engine node links as library test (unified build and run)
-        run: python3 -B tools/scripts/ci_pkg_shard.py --only node_links_as_library_test --build-and-run --no-core-helper --anchor cerulion_bag,cerulion_cli_tui,cerulion_wireclient,cerulion_connectd,cerulion_netd:wan -- cargo test --timings -p cerulion_cli_engine
+        run: python3 -B tools/scripts/ci_pkg_shard.py --only node_links_as_library_test --build-and-run --no-core-helper -- cargo test --timings -p cerulion_cli_engine
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -6870,63 +6909,51 @@ jobs:
             target
           key: cargo-crates-macOS-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-macOS-shard2-main-
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
-      - name: native_ros2_messages tests (unified build and run)
+      - name: Build small crates tests once and run their doctests
+        env:
+          CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages native_ros2_messages cerulion_macros cerulion_discovery go2_tf
+      - name: native_ros2_messages tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'native_ros2_messages')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor cerulion_macros,cerulion_discovery,cerulion_msgio,go2_tf,cerulion_viz -- cargo test --timings -p native_ros2_messages
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p native_ros2_messages
       - name: selection marker, native_ros2_messages
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'native_ros2_messages') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped native_ros2_messages (selected: $SELECTED)"
-      - name: cerulion_macros tests (unified build and run)
+      - name: cerulion_macros tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_macros')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor native_ros2_messages,cerulion_discovery,cerulion_msgio,go2_tf,cerulion_viz -- cargo test --timings -p cerulion_macros
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_macros
       - name: selection marker, cerulion_macros
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_macros') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_macros (selected: $SELECTED)"
-      - name: cerulion_discovery tests (unified build and run)
+      - name: cerulion_discovery tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_discovery')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor native_ros2_messages,cerulion_macros,cerulion_msgio,go2_tf,cerulion_viz -- cargo test --timings -p cerulion_discovery
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_discovery
       - name: selection marker, cerulion_discovery
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_discovery') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_discovery (selected: $SELECTED)"
-      - name: go2_tf tests (unified build and run)
+      - name: go2_tf tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'go2_tf')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor native_ros2_messages,cerulion_macros,cerulion_discovery,cerulion_msgio,cerulion_viz -- cargo test --timings -p go2_tf
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p go2_tf
       - name: selection marker, go2_tf
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'go2_tf') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped go2_tf (selected: $SELECTED)"
-      - name: Collect the cargo timing reports
-        if: always()
-        timeout-minutes: 2
-        run: |
-          for dir in target; do
-            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
-          done
-      - name: Upload the cargo timing reports
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-timings-crate-macos-small-b-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/cargo-timings
-          retention-days: 7
-          if-no-files-found: ignore
+      - name: Every built test binary ran and nothing rebuilt
+        run: python3 -B tools/scripts/ci_built_tests.py audit
 
   crate-macos-viz-lib:
     name: Crate tests (macos-latest, viz lib & msgio)
@@ -6961,45 +6988,34 @@ jobs:
             cargo-macOS-main-
       - name: Restore git mtimes
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
+      - name: Build viz & msgio tests once and run their doctests
+        env:
+          CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_viz cerulion_msgio
       - name: cerulion_viz tests (whole suite and OpenH264)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_viz')
         run: |
-          python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --anchor native_ros2_messages,cerulion_macros,cerulion_discovery,cerulion_msgio,go2_tf -- cargo test --timings -p cerulion_viz --no-fail-fast
-          cargo test --timings -p cerulion_viz -p native_ros2_messages -p cerulion_macros -p cerulion_discovery -p cerulion_msgio -p go2_tf --lib openh264_fetch
-          cargo test --timings -p cerulion_viz -p native_ros2_messages -p cerulion_macros -p cerulion_discovery -p cerulion_msgio -p go2_tf --test openh264_fetch_wiring_test
-          cargo test --timings -p cerulion_viz -p native_ros2_messages -p cerulion_macros -p cerulion_discovery -p cerulion_msgio -p go2_tf --test video_decode_test -- --test-threads=1
+          python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_viz --no-fail-fast
+          python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_viz --lib openh264_fetch
+          python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_viz --test openh264_fetch_wiring_test
+          python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_viz --test video_decode_test -- --test-threads=1
       - name: selection marker, cerulion_viz
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_viz') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_viz (selected: $SELECTED)"
-      - name: cerulion_msgio tests (unified build and run)
+      - name: cerulion_msgio tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_msgio')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor native_ros2_messages,cerulion_macros,cerulion_discovery,go2_tf,cerulion_viz -- cargo test --timings -p cerulion_msgio
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_msgio
       - name: selection marker, cerulion_msgio
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_msgio') }}
         env:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_msgio (selected: $SELECTED)"
-      - name: Collect the cargo timing reports
-        if: always()
-        timeout-minutes: 2
-        run: |
-          for dir in target; do
-            if [ -d "$dir/cargo-timings" ]; then rm -f "$dir/cargo-timings/cargo-timing.html" || true; if ! { mkdir -p "$RUNNER_TEMP/cargo-timings/$dir" && mv "$dir/cargo-timings" "$RUNNER_TEMP/cargo-timings/$dir/"; }; then echo "::warning::$dir/cargo-timings could not be moved, so it is deleted"; rm -rf "$dir/cargo-timings"; fi; fi
-          done
-      - name: Upload the cargo timing reports
-        if: always()
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-timings-crate-macos-viz-lib-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/cargo-timings
-          retention-days: 7
-          if-no-files-found: ignore
+      - name: Every built test binary ran and nothing rebuilt
+        run: python3 -B tools/scripts/ci_built_tests.py audit
 
   crate-macos-vizd:
     name: Crate tests (macos-latest, vizd ${{ matrix.shard }}/2)
@@ -7208,7 +7224,7 @@ jobs:
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: node_macro_ui diagnostics suite (unified build and run)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'node_macro_ui')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-tests-only --build-and-run --no-core-helper --anchor cerulion_cli,rmw_cerulion,cerulion_bagd -- cargo test --timings -p node_macro_ui
+        run: python3 -B tools/scripts/ci_pkg_shard.py --run-tests-only --build-and-run --no-core-helper --anchor cerulion_core -- cargo test --timings -p node_macro_ui
       - name: selection marker, node_macro_ui
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'node_macro_ui') }}
         env:
@@ -7267,7 +7283,7 @@ jobs:
         run: python3 -B tools/scripts/ci_restore_git_mtime.py target
       - name: test_node_macro_cdylib context helpers suite (unified build and run)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'test_node_macro_cdylib')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-tests-only --build-and-run --no-core-helper --anchor cerulion_cli,rmw_cerulion,cerulion_bagd -- cargo test --timings -p test_node_macro_cdylib
+        run: python3 -B tools/scripts/ci_pkg_shard.py --run-tests-only --build-and-run --no-core-helper --anchor cerulion_core -- cargo test --timings -p test_node_macro_cdylib
       - name: selection marker, test_node_macro_cdylib
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'test_node_macro_cdylib') }}
         env:
@@ -7441,7 +7457,7 @@ jobs:
       - name: Build s1 runtime & iroh package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_accountd cerulion_link cerulion_bag cerulion_wireclient cerulion_cli_tui cerulion_connectd
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_accountd cerulion_link cerulion_bag cerulion_wireclient cerulion_cli_tui
       - name: cerulion_accountd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_accountd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_accountd
@@ -7487,15 +7503,6 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_cli_tui (selected: $SELECTED)"
-      - name: cerulion_connectd tests
-        if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd')
-        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_connectd
-      - name: selection marker, cerulion_connectd
-        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_connectd') }}
-        env:
-          SELECTED: ${{ needs.changes.outputs.pkgs }}
-        run: |
-          echo "selection: skipped cerulion_connectd (selected: $SELECTED)"
       - name: cerulion_android_remote tests (local-transport)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_android_remote')
         run: python3 -B tools/scripts/ci_built_tests.py phase android-remote -- cargo test --timings -p cerulion_android_remote --features local-transport -- --test-threads=1
@@ -7798,7 +7805,7 @@ jobs:
         env:
           CERULION_SCRATCH_TARGET_DIR: ${{ runner.temp }}/cerulion-one-dependency-scratch
           RUSTDOCFLAGS: -C debuginfo=0
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --test-env CARGO_PROFILE_DEV_DEBUG=0 -- cargo test --timings -p cerulion
+        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor cerulion_core --test-env CARGO_PROFILE_DEV_DEBUG=0 -- cargo test --timings -p cerulion
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2

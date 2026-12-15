@@ -103,6 +103,7 @@ HEAVY_TEST_WEIGHTS = {
 # [dev-dependencies] in the feature graph without executing them.
 CLI_ENGINE_DEV_DEP_SENTINEL = "account_identity_test"
 CLI_DEV_DEP_SENTINEL = "scaffold_dir_test"
+CORE_DEV_DEP_SENTINEL = "doc_inventory_discipline_test"
 
 
 def die(msg):
@@ -940,8 +941,11 @@ def run_build_and_run_targets(
     if feats:
         base_pkg_flags += ["--features", ",".join(feats)]
 
-    unit_pkgs = [p for p in pkgs if p not in shard_fixtures]
-    unit_feats = [f for f in feats if f.split("/", 1)[0] not in shard_fixtures]
+    unit_pkgs = [
+        p for p in pkgs
+        if p not in shard_fixtures and not (p == "cerulion_core" and pkg != "cerulion_core")
+    ]
+    unit_feats = [f for f in feats if f.split("/", 1)[0] in unit_pkgs]
     unit_pkg_flags = ["--timings", "--locked"]
     if no_default_features:
         unit_pkg_flags.append("--no-default-features")
@@ -981,6 +985,14 @@ def run_build_and_run_targets(
             and CLI_DEV_DEP_SENTINEL not in sel
         ):
             build_cmd += ["--test", CLI_DEV_DEP_SENTINEL]
+        elif (
+            "cerulion_core" in pkgs
+            and pkg != "cerulion_core"
+            and "cerulion_cli_engine" not in pkgs
+            and "cerulion_cli" not in pkgs
+            and CORE_DEV_DEP_SENTINEL not in sel
+        ):
+            build_cmd += ["--test", CORE_DEV_DEP_SENTINEL]
         rc, test_exes, _, _ = _build_and_collect_test_exes(
             build_cmd, pkg_dirs[pkg], want_tests=sel
         )

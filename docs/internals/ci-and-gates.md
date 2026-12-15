@@ -507,7 +507,7 @@ routes to Linux are that job itself, under its own names.
 `cli-e2e-latency`), which no pull request and no queued batch runs: their `if:` carries no
 status function, so a red `lint` skips them and saves their runner minutes. No pull-request job
 waits for `lint`: `python-client` depends only on `changes`, `docs` and `netd-wan` list no
-`needs:` at all and start at once, and `test-linux`, the `test-macos-core-*` jobs, the
+`needs:` at all and start at once, and the `test-linux-core-*` jobs, the `test-macos-core-*` jobs, the
 `crate-linux-*` and `crate-macos-*` parts, and the `viz-vizd-*` parts list `changes` and
 nothing else, so they start after the classifier, which is a checkout and a path classification,
 about a minute, and no build. No REBUILD waits on `lint`: each job builds what it runs, so nothing in
@@ -543,7 +543,7 @@ sets `CI_TEST_SHARD_NO_LIB=1` so the macOS core legs stay balanced.
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
 (`cerulion_cli`, `cerulion_cli_engine`, `cerulion_netd`, `cerulion_bagd`, `cerulion_vizd`,
-and macOS `cerulion_remoted`, `rmw_cerulion`, and `cerulion_viz`) split across matrix jobs
+and macOS `rmw_cerulion`) split across matrix jobs
 by `tools/scripts/ci_pkg_shard.py` (deterministic greedy LPT bin-packing by measured weight
 or source size over `tests/*.rs`, with shard 0 running `--lib`, `--bins`, and `--doc`,
 `--pkg-prereqs` and `--sync-prereqs` or `--build-and-run` building each shard's exact
@@ -564,12 +564,13 @@ shared `target` caches falling back to `cargo-Linux-main-`. Linux jobs backgroun
 non-blocking runner disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts
 immediately. `lint-clippy`, `docs`, `examples-part`, and `netd-wan` keep
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` to match `cargo-Linux-main-` so fallback cache
-restores reuse compiled build scripts and dependency artifacts. After cache restore, macOS
-Rust test jobs, `test-linux-core-0`, and `viz-vizd-shard` run
-`tools/scripts/ci_restore_git_mtime.py` to reset mtimes of workspace files untouched since the
-cache's stamped base commit (or untouched base-branch files on pre-stamp pull requests, failing
-closed on unstamped non-PR runs) so Cargo reuses compiled workspace artifacts without skipping
-any changed or dirty file; `lint-gates` runs `ci_restore_git_mtime.py --self-test`.
+restores reuse compiled build scripts and dependency artifacts. After cache restore, PR/merge
+macOS Rust test jobs (`test-macos-core-*` and `crate-macos-*`), `test-linux-core-0`, and
+`viz-vizd-shard` run `tools/scripts/ci_restore_git_mtime.py` in strict exact mode: when
+`<target>/.ci-cache-base-sha` names a commit in local history, files byte-identical to that
+commit receive the base commit's timestamp while changed, dirty, renamed, and symlinked paths
+keep NOW; whenever no valid stamp exists, the script fails closed and leaves all mtimes at NOW.
+`lint-gates` runs `ci_restore_git_mtime.py --self-test`.
 
 Every `test-macos-core-*` job takes its RUNNER from the classifier:
 `runs-on: ${{ needs.changes.outputs.code == 'true' && 'macos-latest' || 'ubuntu-latest' }}`.
@@ -587,7 +588,7 @@ name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_chec
 it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux` and `test-macos-core-0` saves `macOS` under
 the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux`); when `vars.CACHE_SAVE_NAMESPACES`
 also names `macOS-shard1` and `macOS-shard2` (as in the live repository configuration),
-`crate-macos-cli-engine-units` saves `macOS-shard1` and `crate-macos-vizd` shard 0 saves
+`crate-macos-cli-engine` shard 0 saves `macOS-shard1` and `crate-macos-vizd` shard 0 saves
 `macOS-shard2`. The parallel `crate-linux-*` and `crate-macos-*` parts restore from those
 warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
 `cargo-Linux-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`, and
@@ -669,7 +670,8 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   and cargo's `.rmeta` and `.d` files.
 
 Multi-package parallel crate jobs (`crate-linux-bag-small`, `crate-linux-iroh-other`,
-`crate-macos-iroh-other`, `crate-linux-misc-a`, `crate-linux-misc-b`,
+`crate-macos-iroh-other`, `crate-macos-small-b`, `crate-macos-viz-lib`,
+`crate-linux-misc-a`, `crate-linux-misc-b`,
 `crate-macos-misc-a`, `crate-macos-misc-b`) use `ci_built_tests.py`:
 a single build step compiles each group's packages once, each package step runs through `run`,
 and the job ends with `audit`. `lint-gates` runs `check-workflow .github/workflows/ci.yml`.
@@ -1229,7 +1231,7 @@ and the target trim's self-test, before the checker reads the real files.
 | `tools/scripts/check_agents_md.sh` | context-file budgets, shims, banned tokens | n/a |
 | `tools/scripts/ci_built_tests.py --self-test` | the build-once runner: the selection rule against the classifier's list (a longer name never matches a shorter one), the `cargo test` command line it accepts and the ones it refuses, which prebuilt binaries a selection runs and in what order, the environment replay (a cargo `[env]` key without `force` yields to the step's own value), the macOS library path in cargo's order, the attribution of compiled units to declared build steps, the wiring check over a hand-written job and nine broken ones, and the modes end to end over a fake cargo: the recording runs no test and a doctest that reaches the runner runs (and fails the build when it fails), a run gets cargo's env and working directory, fail-fast, a missing feature refused, the reclaim keep set (shared libraries kept whatever their mode), a selection naming no package auditing clean, comma feature lists compared as sets, and the audit's refusals (an unrun binary, a binary run only under a filter or `--ignored`, a floor, an unknown `--not-run`, a unit compiled after every step, a floor that is no number) | n/a |
 | `tools/scripts/ci_pkg_shard.py --self-test` | deterministic total-and-disjoint LPT package test sharding, single-binary `--split-test` sharding, `--anchor`/`--lib-anchor` feature unification with `--exec-only` filtering, per-shard prereq binary/fixture detection, and workflow shard-coverage checks (`--check-workflow`) | n/a |
-| `tools/scripts/ci_restore_git_mtime.py --self-test` | git mtime restoration across 6 scenarios over a synthetic checkout and target cache: fail-closed skip on unstamped non-PR commits even with spoofed old committer dates, `GITHUB_BASE_REF` PR fallback, `HEAD^2` merge-commit PR fallback with dirty files, staged renames, and tracked symlinks, `--stamp` recording HEAD SHA, exact `.ci-cache-base-sha` mode testing distinct `diff_paths` and `keep_now` sets, and non-UTF-8 stamp fallback | n/a |
+| `tools/scripts/ci_restore_git_mtime.py --self-test` | strict exact-mode git mtime restoration across 4 scenarios over a synthetic checkout and target cache: fail-closed skip when `.ci-cache-base-sha` is absent even on a PR merge commit, `--stamp` recording HEAD SHA on a clean tree and skipping on a dirty tree, exact mode over distinct `diff_paths` (including non-ASCII paths), dirty files, both sides of staged renames, and tracked symlinks, and fail-closed handling of non-UTF-8, embedded NUL, invalid hex, and unknown-commit stamps | n/a |
 | `tools/scripts/ci_selected_packages.py --self-test` | the reverse CARGO-DEPENDENCY closure of a set of touched packages, over hand-built metadata documents and over this workspace, with normal, build and dev edges followed, a renamed dependency keyed by its package name, and an unknown name refused. A document that is not an object carrying `packages` (a list), `workspace_members` (a list) and `version` is refused with exit 2 and one line naming the field, in every mode including `--all`, so no caller reads an empty selection as the answer. It does NOT prove that the selected set is everything a change can break: see below | n/a |
 | `tools/scripts/ci_test_router.py --self-test` | a hand-built workspace with every selection written out beside it: own sources through `mod`, inline and `cfg(test)` modules and `include_str!`; a dev-dependency source selecting only the binaries that name it, and its manifest selecting every binary of the package that dev-depends on it; a daemon spawned from library code through a `const` reaching every linker transitively, and a thread named like a daemon reaching none; a proc-macro consumer's manifest; a cdylib found by its table row and by a literal; a one-file crate-path read; build-script inputs and a file the script does not name; an unresolvable `mod` widening its target; the doc-pin markers; `Cargo.lock` narrowed through a normal and through a dev-dependency; the root manifest's tables and its comments; every global input; the empty change; and every row run twice, in reverse order and under two hash seeds, byte-identical. It reads no file of this checkout; `--live-check`, run in `router-shadow`, pins shapes the real tree keeps. The run ends on a case-count floor | n/a |
 | `tools/scripts/ci_router_escapes.py --self-test` | hand-written nextest and libtest logs and TSV extracts: a failure in a skipped binary is an escape and in a selected one is caught, a failure that passed on a rerun at the same head or that a flake issue names (by binary, target or failing test) is a flake and nothing else is, a retry that passed is no failure, a library that failed to compile is an escape only when no selected binary builds it, a failure no binary owns is unplaced, a skipped binary with no verdict is unverified, and two runs give the same document | n/a |
