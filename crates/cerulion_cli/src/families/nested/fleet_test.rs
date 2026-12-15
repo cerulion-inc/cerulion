@@ -105,65 +105,44 @@ impl NestedVerbs for FleetTest {
 }
 
 #[cfg(unix)]
-fn python(mode: &str) -> std::process::Command {
-    let mut python = std::process::Command::new("python3");
-    python
-        .args(["-I", "-S", "-B", "-c", include_str!("fleet_entry.py")])
-        .arg(super::super::fleet::COLLECTOR)
-        .arg(mode);
-    python
-}
-
-#[cfg(unix)]
 fn run(action: FleetTestAction) -> cerulion_cli_engine::error::CliResult<()> {
     use cerulion_cli_engine::error::CliError;
+    use cerulion_cli_engine::fleet::collector::{self, TestOptions};
     use std::os::unix::process::CommandExt;
 
-    let TestArgs {
-        run_id,
-        build_id,
-        inputs,
-        runtime_id,
-        inventory,
-        out,
-        resume,
-        unit,
-        jobs,
-        timeout_seconds,
-        command,
-    } = match action {
+    let (operation, mut process) = match action {
         FleetTestAction::Fingerprint {
             inputs,
             runtime_id,
             inventory,
             command,
-        } => {
-            let error = python("fingerprint")
-                .arg(inventory)
-                .arg(inputs)
-                .arg(runtime_id)
-                .args(command)
-                .exec();
-            return Err(CliError::Validation(format!(
-                "Cannot start python3 for fleet fingerprint: {error}"
-            )));
-        }
-        FleetTestAction::Test(args) => args,
+        } => (
+            "fingerprint",
+            collector::fingerprint(&inventory, &inputs, &runtime_id, &command),
+        ),
+        FleetTestAction::Test(args) => (
+            "test",
+            collector::test(
+                &std::env::current_exe()?,
+                &args.inventory,
+                &args.out,
+                args.inputs.as_deref(),
+                TestOptions {
+                    run_id: args.run_id,
+                    build_id: args.build_id,
+                    runtime_id: args.runtime_id,
+                    resume: args.resume,
+                    unit: args.unit,
+                    jobs: args.jobs,
+                    timeout_seconds: args.timeout_seconds,
+                },
+                &args.command,
+            )?,
+        ),
     };
-    let options = serde_json::json!({
-        "run_id": run_id, "build_id": build_id, "runtime_id": runtime_id, "resume": resume,
-        "unit": unit, "jobs": jobs, "timeout_seconds": timeout_seconds
-    });
-    let error = python("test")
-        .arg(std::env::current_exe()?)
-        .arg(inventory)
-        .arg(out)
-        .arg(inputs.unwrap_or_default())
-        .arg(options.to_string())
-        .args(command)
-        .exec();
+    let error = process.exec();
     Err(CliError::Validation(format!(
-        "Cannot start python3 for fleet test: {error}"
+        "Cannot start python3 for fleet {operation}: {error}"
     )))
 }
 
