@@ -645,7 +645,8 @@ The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
 and `fail`. The collector writes JSON `null` for `unverified`: the number
 of commands is unknown. Older unverified records can contain an integer,
 including zero. Ignore that count. A lost response can follow an executed
-command. Reconcile the endpoint trace before considering a fresh attempt.
+command. Reconcile the endpoint trace before considering a fresh attempt,
+even when a separate failure or an identity mismatch takes precedence.
 Only a verified refusal establishes that the fixture reported no commands.
 
 For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
