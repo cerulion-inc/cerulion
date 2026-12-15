@@ -681,7 +681,9 @@ The runner does not change ROS domains or middleware.
 If `ROS_LOG_DIR` is unset or empty, the runner creates a separate `ros-logs`
 directory inside each attempt and passes its absolute path to the command.
 This keeps concurrent ROS launches from sharing a `latest` link. If you
-set `ROS_LOG_DIR` yourself, the runner preserves it. Your test must then
+set `ROS_LOG_DIR` yourself, choose a path outside `--out`. The runner rejects
+paths inside the snapshot before starting a test so that operator logs cannot
+be mistaken for unresolved attempts on resume. Your test must then
 isolate logs for each concurrent launch.
 
 Each case has a deadline of 300 seconds. Set `--timeout-seconds N` before `--`
@@ -764,7 +766,8 @@ The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
 and `fail`. The collector writes JSON `null` for `unverified`: the number
 of commands is unknown. Older unverified records can contain an integer,
 including zero. Ignore that count. A lost response can follow an executed
-command. Reconcile the endpoint trace before considering a fresh attempt.
+command. Reconcile the endpoint trace before considering a fresh attempt,
+even when a separate failure or an identity mismatch takes precedence.
 Only a verified refusal establishes that the fixture reported no commands.
 
 For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
