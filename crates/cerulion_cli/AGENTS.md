@@ -20,17 +20,9 @@ Parsing, dispatch and exit codes only. Read `crates/cerulion_cli_engine/AGENTS.m
   `AnyPath`). Every new value arg needs a completer/hint or an inventory entry
   (`src/completion_wiring_tests.rs`); for a path the fix is the hint.
 - New top-level verb: a `src/families/` module + a `FAMILIES` entry, not a `Commands` variant (cli.md §14)
-- `fleet check` is offline, exempt from telemetry and login. `fleet_check_cli_test` pins model-only v1 and per-unit v2 JSON, human output and exit codes.
-- `fleet diff` compares saved local v2 runs offline. `fleet_diff_cli_test` pins changed cases and names, blocked reports (1) and invalid comparisons without reports (2).
-- Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
-- `fleet verify` is offline. Keep `--release` mutually exclusive with individual evidence paths and require an external CI record. Bind any separate release inventory with `--inventory`. Keep CI requirements separate from the reviewed archive. `fleet_verify_cli_test` pins redaction, job bindings, default and external reports, and exits 0/1/2.
-- Only `fleet diff --recovery` adds a third run. Keep receipt claims distinct from device traces and the recovery verdict distinct from candidate coverage.
-- `fleet fingerprint` uses the same declared inputs as collection. It must never execute the supplied argv or create a qualification.
-- Keep `fleet collector-id` offline and bound to the exact source sent to Python.
-- `fleet test` runs only explicit argv after `--`. Keep the collector embedded and isolated, the checker pinned to the same binary, and ROS import paths available to the test. Bound each process group, checkpoint each receipt before reusing its slot and refuse unresolved attempts. Only explicit `--jobs` can overlap independent units. Serialize each unit and append receipts in inventory order. `fleet_test_cli_test` covers concurrency, deadlines and interruption.
-- Default an unset or empty `ROS_LOG_DIR` to each attempt's own `ros-logs` directory. Preserve explicit paths and keep nested logs out of resume's attempt count.
-- Keep CI IDs and local `--inputs` identities distinct on resume. Stage the final check privately and recheck declared inputs before replacing the aggregate. Pending successes stay unverified in copies. Refuse sibling `.in-progress` markers before and after offline checks.
 - Create verbs (`node|graph|schema create`) complete nothing.
+
+- Fleet rules and tests: docs/internals/fleet.md.
 
 ## Tests
 - `network_gateway_e2e_test`: local switches/egress exclusion, independent open TCP peer, local and allowed delivery.

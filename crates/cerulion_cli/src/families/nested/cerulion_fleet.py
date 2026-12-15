@@ -351,7 +351,8 @@ def valid_observation(data):
         return False
     if data["status"] not in ("pass", "refuse", "fail", "unverified"):
         return False
-    if type(data["commands"]) is not int or not 0 <= data["commands"] < 2**64:
+    if not (data["status"] == "unverified" and data["commands"] is None) and (
+            type(data["commands"]) is not int or not 0 <= data["commands"] < 2**64):
         return False
     for key in ("observed_unit", "observed_model", "observed_firmware"):
         value = data[key]
@@ -473,7 +474,7 @@ def run_cases(args, checks, stamp, evidence, in_progress):
 
 
 def lock_output(stack, out, mode):
-    if mode == "r" and (out.is_symlink() or (out / ".lock").is_symlink()
+    if mode == "r+" and (out.is_symlink() or (out / ".lock").is_symlink()
                         or not (out / ".lock").is_file()):
         raise ValueError("Missing or invalid run lock. Start a fresh run.")
     lock = stack.enter_context((out / ".lock").open(mode))
@@ -506,10 +507,13 @@ def finalize(args, inventory, evidence, identity, versions):
 
 def collect(args, stack):
     out = args.out
+    logs = os.environ.get("ROS_LOG_DIR")
+    if logs and out.resolve() in (Path(logs).resolve(), *Path(logs).resolve().parents):
+        raise ValueError("Set ROS_LOG_DIR outside --out or unset it for private per-job logs.")
     results = out / "fleet-results.json"
     in_progress = out / ".in-progress"
     if args.resume:
-        lock_output(stack, out, "r")
+        lock_output(stack, out, "r+")
         if in_progress.exists() or in_progress.is_symlink():
             raise ValueError("Unresolved run. Inspect the job logs before starting a new run.")
         run = load(out / "fleet-run.json")
@@ -616,7 +620,7 @@ def main():
         with ExitStack() as stack:
             return collect(args, stack)
     except KeyboardInterrupt:
-        print("Fleet test interrupted. Inspect the job log and start a fresh run.", file=sys.stderr)
+        print("Fleet test interrupted. Inspect the job log and reconcile unfinished attempts before retrying.", file=sys.stderr)
         return 130
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         print(f"Cannot collect fleet evidence: {exc}", file=sys.stderr)

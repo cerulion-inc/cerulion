@@ -32,7 +32,19 @@ fn collect_run(root: &Path, run: &str) -> PathBuf {
 }
 
 fn collect_attempt(root: &Path, run: &str, fail: bool) -> PathBuf {
-    fs::write(root.join("fleet.json"), r#"{"version":2,"pairs":[{"unit":"west","model":"arm","firmware":"1","expect":"pass","expected_decisions":["hold"]}]}"#).unwrap();
+    collect_with_pin(root, run, fail, false)
+}
+
+fn collect_with_pin(root: &Path, run: &str, fail: bool, ci_only: bool) -> PathBuf {
+    let mut pair = json!({"unit":"west","model":"arm","firmware":"1","expect":"pass"});
+    if !ci_only {
+        pair["expected_decisions"] = json!(["hold"]);
+    }
+    fs::write(
+        root.join("fleet.json"),
+        serde_json::to_vec_pretty(&json!({"version":2,"pairs":[pair]})).unwrap(),
+    )
+    .unwrap();
     fs::write(root.join("inputs.json"), r#"["fixture.py"]"#).unwrap();
     fs::write(
         root.join("fixture.py"),
@@ -76,7 +88,7 @@ record(unit='west', model='arm', firmware='1', status='pass', commands=2, decisi
     // Freeze the collector's freshly issued build and digests before edits.
     // The expected fields, identity, count and session come from outside the archive.
     let identity = read(&q.join("command.json"));
-    let ci = json!({
+    let mut ci = json!({
         "version":1, "run_id":run, "build_id":read(&q.join("fleet-run.json"))["build_id"],
         "inventory_sha256":identity["inventory"], "files":identity["files"],
         "unit_field":"serial","model_field":"kind","firmware_field":"revision",
@@ -84,6 +96,9 @@ record(unit='west', model='arm', firmware='1', status='pass', commands=2, decisi
         "cases":[{"job":job,"unit":"west","model":"arm","firmware":"1","commands":2,
                   "fields":{"samples":[-1,1],"config":{"active":true}}}]
     });
+    if ci_only {
+        ci["cases"][0]["fields"]["labels"] = json!(["hold"]);
+    }
     fs::write(root.join("ci.json"), ci.to_string()).unwrap();
     q.join(job)
 }
@@ -126,6 +141,88 @@ fn verify(root: &Path, code: i32, args: &[&str]) -> String {
     let output = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
     assert!(!output.contains("private-value"), "{output}");
     output
+}
+
+#[test]
+fn independent_typed_decisions_bind_results_receipts_and_report_without_inventory_labels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job = collect_with_pin(root, "one", false, true);
+    let path = root.join("ci.json");
+    let ci = read(&path);
+    verify(root, 0, &["--json"]);
+    for invalid in [json!(true), json!([1]), json!([]), json!(["two words"])] {
+        let mut edited = ci.clone();
+        edited["cases"][0]["fields"]["labels"] = invalid;
+        fs::write(&path, edited.to_string()).unwrap();
+        verify(root, 2, &["--json"]);
+    }
+    let mut changed = ci.clone();
+    changed["cases"][0]["fields"]["labels"] = json!(["private-value"]);
+    fs::write(&path, changed.to_string()).unwrap();
+    let out = verify(root, 1, &["--json"]);
+    for field in [
+        "report.labels",
+        "result.json",
+        "receipt.json",
+        "fleet-results.json",
+    ] {
+        assert!(out.contains(field), "{out}");
+    }
+    fs::write(&path, ci.to_string()).unwrap();
+    let result = job.join("result.json");
+    let mut edited = read(&result);
+    edited["decisions"] = json!(["private-value"]);
+    fs::write(result, edited.to_string()).unwrap();
+    assert!(verify(root, 1, &["--json"]).contains("result.json"));
+}
+
+#[test]
+fn verification_requires_external_pins_and_accepts_literal_unix_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job = collect(root);
+    let ci = root.join("ci.json");
+    let original = read(&ci);
+    for (digest, code) in [
+        ("a".repeat(63), 2),
+        ("A".repeat(64), 2),
+        ("a".repeat(64), 1),
+    ] {
+        let mut edited = original.clone();
+        edited["files"]["fixture.py"] = json!(digest);
+        fs::write(&ci, edited.to_string()).unwrap();
+        verify(root, code, &["--json"]);
+    }
+    fs::write(&ci, original.to_string()).unwrap();
+    let embedded = job.join("ros-logs/pins.json");
+    fs::copy(&ci, &embedded).unwrap();
+    // APFS rejects invalid UTF-8 before the CLI can open the file.
+    let basename: &[u8] = if cfg!(target_os = "macos") {
+        b"ci-\xc3\xa9.json"
+    } else {
+        b"ci-\xff.json"
+    };
+    let literal = root.join(std::ffi::OsStr::from_bytes(basename));
+    fs::rename(&ci, &literal).unwrap();
+    for (path, code) in [(&embedded, 2), (&literal, 0)] {
+        let out = cli(root)
+            .args([
+                "verify",
+                "--qualification",
+                "qualification",
+                "--inputs",
+                "inputs.json",
+                "--json",
+                "--requirements",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout.is_empty(), code == 2);
+    }
 }
 
 #[test]

@@ -539,3 +539,88 @@ fn rejects_empty_malformed_or_ambiguous_inputs_without_a_success_report() {
         reject(&inv, &jobs, "run-1", build);
     }
 }
+
+#[test]
+fn a_failure_never_hides_an_unresolved_attempt_in_recovery_advice() {
+    let (pairs, mut results) = units();
+    let mut lost = results["receipts"][1].clone();
+    lost["status"] = json!("unverified");
+    lost["commands"] = Value::Null;
+    lost["job"] = json!("lost");
+    let check_advice = |results: &Value| {
+        let report = check_snapshot(&pairs, results, 1);
+        let row = &report["checks"][0];
+        assert_eq!(row["state"], "failed");
+        let reason = row["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("reconcile") && !reason.contains("rerun"),
+            "{reason}"
+        );
+    };
+    results["receipts"][1]["status"] = json!("fail");
+    results["receipts"]
+        .as_array_mut()
+        .unwrap()
+        .push(lost.clone());
+    check_advice(&results);
+    results["receipts"].as_array_mut().unwrap().reverse();
+    check_advice(&results);
+    lost["observed_unit"] = json!("east");
+    results["receipts"] = json!([lost]);
+    check_advice(&results);
+    let report = check_snapshot(&pairs, &results, 1);
+    assert!(report["checks"][1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("reconcile"));
+}
+
+#[test]
+#[cfg(unix)]
+fn an_unwritable_report_is_a_command_error_in_either_format() {
+    let root = tempfile::tempdir().unwrap();
+    let inv = root.path().join("inventory.json");
+    std::fs::write(&inv, inventory().to_string()).unwrap();
+    std::fs::write(root.path().join("results.json"), evidence().to_string()).unwrap();
+    for json in [false, true] {
+        let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cerulion"));
+        cmd.env_clear()
+            .env("HOME", root.path())
+            .env("CERULION_NETWORK", "off")
+            .current_dir(root.path())
+            .args([
+                "fleet",
+                "check",
+                "--inventory",
+                "inventory.json",
+                "--evidence",
+                "results.json",
+                "--run-id",
+                "run-1",
+                "--build-id",
+                BUILD,
+            ])
+            .stdout(std::os::fd::OwnedFd::from(writer));
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot write fleet report"));
+    }
+}
+
+#[test]
+fn library_callers_cannot_accept_an_unfinished_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let inv = root.path().join("inventory.json");
+    let results = root.path().join("results.json");
+    std::fs::write(&inv, inventory().to_string()).unwrap();
+    std::fs::write(&results, evidence().to_string()).unwrap();
+    let check = || cerulion_cli_engine::fleet::check(&inv, &results, "run-1", BUILD);
+    assert!(check().unwrap().ok);
+    std::fs::write(root.path().join(".in-progress"), "").unwrap();
+    assert!(check().is_err());
+}
