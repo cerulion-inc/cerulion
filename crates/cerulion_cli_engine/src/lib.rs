@@ -88,6 +88,7 @@ pub mod error;
 // one surface a capture refusal's loud, numbered report has to reach.
 #[cfg(unix)]
 pub mod flashback_cmd;
+pub mod fleet;
 pub mod graph_cmd;
 pub mod graph_edit;
 pub mod graph_launch_args;

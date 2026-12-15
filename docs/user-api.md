@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -591,6 +591,93 @@ there, one copy per version. Any other folder runs in place, and is copied the s
 write to it.
 A robot pinned under the name `bench` is reached with `cerulion rcp --eid HEX`, because `cerulion rcp bench` is
 this verb.
+
+### `cerulion fleet check` (experimental)
+
+Check the qualification results for one run and build offline:
+
+```sh
+cerulion fleet check --inventory fleet.json --evidence fleet-results.json \
+    --run-id "$RUN_ID" --build-id "$BUILD_ID" --json
+```
+
+Keep the reviewed inventory in version control, independent of driver profiles.
+Have a trusted runner assign a fresh run ID before launch and compute the build
+ID from all tested inputs. Supply those IDs independently of the receipts.
+Use read-only snapshots. The runner must authenticate them and check each
+job's delivered report and exact outcome before assigning a status.
+
+The checker refuses a sibling `.in-progress` marker beside either file,
+including a broken link. Check the original job logs and reconcile unfinished
+attempts before acting on an unverified result or a missing receipt in a copy.
+
+Use the same integer `version` in the inventory and evidence. The report
+uses that version. The checker never upgrades a snapshot.
+
+* **Version 1 is model-only.** Each case covers a unique combination of
+  `model` and `firmware`. It cannot establish which physical units were tested.
+  Do not include `unit` or `observed_unit`.
+* **Version 2 checks individual units.** Each inventory entry, receipt and
+  output check also requires `unit`. Each receipt must include `observed_unit`.
+  The combination of `unit`, `model` and `firmware` identifies a case. One
+  unit can have separate cases for different firmware versions.
+
+For example, if `west` and `east` share a model and firmware, a passing job
+for `east` still leaves `west` missing. If a job for `west` observes `east`,
+check the runner's unit selection and rerun the case for `west`. Do not
+relabel the receipt. Only an `unverified` job can have a null observation,
+and it never establishes coverage.
+
+Both files are JSON objects. Except for the optional decision fields below,
+all fields for the selected version are required.
+The checker rejects extra fields and duplicate keys. Identifiers,
+including firmware, are strings of 1 to 128 ASCII letters, digits, dots,
+underscores or hyphens. A build ID is a SHA256 digest in 64 lowercase hex digits.
+
+* The inventory has a nonempty `pairs` array. Each object names a unique
+  case and sets `expect` to `pass` or `refuse`.
+* Evidence has a `receipts` array of qualification jobs. Each object contains
+  a unique `job`, `run_id`, `build_id`, `model`, `firmware`, `observed_model`,
+  `observed_firmware`, `status` and `commands`, plus the unit fields for
+  version 2. Keep fault injections separate.
+
+The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
+and `fail`. The collector writes JSON `null` for `unverified`: the number
+of commands is unknown. Older unverified records can contain an integer,
+including zero. Ignore that count. A lost response can follow an executed
+command. Reconcile the endpoint trace before considering a fresh attempt.
+Only a verified refusal establishes that the fixture reported no commands.
+
+For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
+require an ordered list of public decision labels. A passing v2 receipt
+can record `decisions` even without a reference. Both lists use 1 to 64 labels
+matching `[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}`. A required list must match
+exactly. Missing, extra or changed labels fail that job and report the
+one-based positions. For example, `["ok", "review"]` does not match
+`["review", "ok"]`. Neither field applies to a refusal.
+
+Keep the approved list outside editable test expectations. Do not generate
+it from the run being checked. Match the sample order and independently
+verify the sample inputs. This check cannot detect substituted inputs that
+produce the same decisions. Older readers reject the new fields.
+
+Every case needs at least one receipt. All jobs must match the run, build and
+observed identity. A supported pair requires `pass` with at least one command.
+A withdrawn pair requires `refuse` with zero commands. A verified refusal
+confirms withdrawal. It does not indicate support. A `fail` or `unverified`
+job blocks coverage even when another job passes.
+
+Omit `--json` for a human report. JSON includes `version`, `ok`, `run_id`,
+`build_id`, `checks` in inventory order and global `errors` such as unknown
+pairs or repeated jobs. Each check reports the case identity, expectation,
+`reason` and a `state` of `verified`, `missing`, `unverified` or `failed`.
+It does not repeat the decision lists.
+Exit 0 means every check verified with no errors. Exit 1 means incomplete or
+invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
+
+The result describes the named snapshot only. It does not establish the current
+workspace state or authorize motion. The checker never runs workspace commands,
+contacts a robot, signs in or sends telemetry.
 
 ### `cerulion doctor`
 

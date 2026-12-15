@@ -34,6 +34,7 @@ use crate::cli::{Cli, VerbLogClass};
 use crate::network_switch::{self, NetworkRefusal, SwitchEnv};
 
 mod doctor;
+mod fleet;
 mod nested;
 mod rcp;
 mod schema;
@@ -81,6 +82,7 @@ pub(crate) static FAMILIES: &[&dyn VerbFamily] = &[
     &service::Service,
     &rcp::Rcp,
     &doctor::Doctor,
+    &fleet::Fleet,
 ];
 
 /// Why a set of families cannot be registered.

@@ -20,6 +20,8 @@ Parsing, dispatch and exit codes only. Read `crates/cerulion_cli_engine/AGENTS.m
   `AnyPath`). Every new value arg needs a completer/hint or an inventory entry
   (`src/completion_wiring_tests.rs`); for a path the fix is the hint.
 - New top-level verb: a `src/families/` module + a `FAMILIES` entry, not a `Commands` variant (cli.md §14)
+- `fleet check` is offline, exempt from telemetry and login. `fleet_check_cli_test` pins model-only v1 and per-unit v2 JSON, human output and exit codes.
+- Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
 - Create verbs (`node|graph|schema create`) complete nothing.
 
 ## Tests

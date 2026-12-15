@@ -858,6 +858,8 @@ fn every_arg_that_completes_nothing_is_a_declared_free_form_value() {
         "cerulion doctor::timeout_ms",
         // A host:port of the user's own QUIC endpoint; nothing local names it.
         "cerulion doctor::udp_targets",
+        "cerulion fleet check::run_id",
+        "cerulion fleet check::build_id",
         // The checkpoint half.
         // `--state-ring` is a POSIX SHM object name (the same shape as `--ring`
         // above — not a filesystem path), and `--state-tag` is the mapped-SHM tag
