@@ -174,16 +174,20 @@ pub(super) fn compare(
             "Active input list differs from restoration".into(),
         ));
     }
-    let prior = profiles(&delivery.join("reference"), reference)?;
-    let next = profiles(&delivery.join("restored"), restored)?;
+    // Build equality does not imply that two runs have the same CI-only labels.
+    // Use each compared stage's own inventory and approved decisions.
+    let proposal = &plan.stages[1].0;
+    let rollback = &plan.stages[2].0;
+    let prior = profiles(&delivery.join(&rollback.name), &rollback.requirements.0)?;
+    let next = profiles(&delivery.join(&proposal.name), &proposal.requirements.0)?;
+    let old_files = &rollback.requirements.0.files;
+    let new_files = &proposal.requirements.0.files;
     let mut changed_inputs = Vec::new();
-    for key in reference.files.keys().chain(
-        restored
-            .files
-            .keys()
-            .filter(|k| !reference.files.contains_key(*k)),
-    ) {
-        if reference.files.get(key) != restored.files.get(key) {
+    for key in old_files
+        .keys()
+        .chain(new_files.keys().filter(|k| !old_files.contains_key(*k)))
+    {
+        if old_files.get(key) != new_files.get(key) {
             changed_inputs.push(key.clone());
         }
     }

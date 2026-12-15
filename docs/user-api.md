@@ -928,9 +928,11 @@ rollback at the same path. A matching previous inventory is also identified.
 This identifies matching bytes only, not the cause or the state of other
 files. A held delivery has no cycle summary.
 
-On success, `cycle` lists changed declared inputs and the added, removed and
-retained unit/model/firmware profiles relative to the reference. A firmware
-change removes one profile and adds another. For retained profiles,
+On success, `cycle` compares the proposal with the rollback. It lists
+changed declared inputs and added, removed and retained unit/model/firmware
+profiles. A firmware change removes one profile and adds another.
+For retained profiles, the comparison uses the decision labels approved for
+those two runs. Matching builds can have different labels in their CI records.
 `changed_decisions` lists differing positions starting at 1, including
 length changes. `unscored` lists profiles without comparable decision labels.
 Omit `--json` to save the successful cycle as a Markdown attachment. It
