@@ -3680,6 +3680,7 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_android (selected: $SELECTED)"
+      # doc-pin: cerulion_cli::fleet_verify_cli_test reads tools
       # doc-pin: cerulion_cli::graph_run_validate_gate_e2e_test reads docs
       # doc-pin: cerulion_cli::packaged_harness_install_test reads tools
       - name: CLI binary tests
