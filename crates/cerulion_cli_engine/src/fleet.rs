@@ -82,7 +82,7 @@ struct Pair {
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Expect {
     Pass,
     Refuse,
@@ -120,7 +120,7 @@ struct Receipt {
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Status {
     Pass,
     Refuse,
