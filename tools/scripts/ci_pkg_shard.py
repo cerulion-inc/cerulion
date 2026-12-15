@@ -85,7 +85,7 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_netd", "wan_plane_iroh_test"): 2_500_000,
     ("cerulion_netd", "daemon_e2e_test"): 900_000,
     ("cerulion_netd", "automatic_serving_test"): 900_000,
-    ("cerulion_netd", "catalog_events_e2e_test"): 4_000_000,
+    ("cerulion_netd", "catalog_events_e2e_test"): 1_500_000,
     ("cerulion_netd", "client_e2e_test"): 200_000,
     ("cerulion_netd", "egress_plane_iox2_test"): 180_000,
     ("cerulion_vizd", "vizd_e2e_test"): 2_500_000,
@@ -98,7 +98,11 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_vizd", "poll_period_test"): 120_000,
     ("cerulion_vizd", "account_viz_loopback_test"): 110_000,
     ("rmw_cerulion", "rmw_matched_count_test"): 510_000,
+    ("rmw_cerulion", "rmw_e2e_test"): 400_000,
+    ("rmw_cerulion", "rmw_graph_xproc_test"): 250_000,
     ("rmw_cerulion", "rmw_flashback_xproc_test"): 230_000,
+    ("rmw_cerulion", "rmw_replay_edit_xproc_test"): 180_000,
+    ("rmw_cerulion", "rmw_slice_ceiling_e2e_test"): 150_000,
 }
 
 # Known slow individual test functions inside `--split-test` binaries, placed
@@ -536,22 +540,19 @@ def _order_split_test_names(pkg, test_name, all_names):
     return front + [n for n in all_names if n not in front_set]
 
 
-def _workspace_dep_closure(meta, roots):
-    """Return all workspace package names reachable via dependencies of `roots`."""
+def _direct_workspace_deps(meta, roots):
+    """Return `roots` plus their direct workspace dependencies (matching Cargo's `pkg/feat` rule)."""
     by_name = {p["name"]: p for p in meta.get("packages", [])}
-    seen = set(roots)
-    stack = list(roots)
-    while stack:
-        cur = stack.pop()
+    out = set(roots)
+    for cur in roots:
         pkg_obj = by_name.get(cur)
         if not pkg_obj:
             continue
         for dep in pkg_obj.get("dependencies", []):
             dname = dep.get("name")
-            if dname and dname in by_name and dname not in seen:
-                seen.add(dname)
-                stack.append(dname)
-    return seen
+            if dname and dname in by_name:
+                out.add(dname)
+    return out
 
 
 def run_split_test(test_name, spec, cargo_flags, libtest_args, pkg, anchor_pkgs=(), anchor_feats=(), test_env=None):
@@ -985,7 +986,7 @@ def run_build_and_run_targets(
         p for p in pkgs
         if p not in shard_fixtures and not (p == "cerulion_core" and pkg != "cerulion_core")
     ]
-    unit_dep_scope = _workspace_dep_closure(meta, unit_pkgs)
+    unit_dep_scope = _direct_workspace_deps(meta, unit_pkgs)
     unit_feats = [f for f in feats if f.split("/", 1)[0] in unit_dep_scope]
     unit_pkg_flags = ["--timings", "--locked"]
     if no_default_features:
@@ -1908,7 +1909,7 @@ def self_test():
             {"name": "d", "dependencies": []},
         ]
     }
-    check("dep_closure", sorted(_workspace_dep_closure(dep_meta, ["a"])), ["a", "b", "c"])
+    check("direct_deps", sorted(_direct_workspace_deps(dep_meta, ["a"])), ["a", "b"])
 
     if fails:
         for f in fails:

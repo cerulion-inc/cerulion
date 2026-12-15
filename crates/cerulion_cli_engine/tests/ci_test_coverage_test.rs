@@ -2572,6 +2572,7 @@ fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
         "test-macos-core-5",
         "test-macos-core-6",
         "test-macos-core-7",
+        "test-macos-core-8",
     ]
     .into_iter()
     .map(String::from)

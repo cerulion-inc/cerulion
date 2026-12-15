@@ -519,10 +519,10 @@ On Linux, the four required contexts `Test (Linux) shard 0` through `Test (Linux
 are `always()` aggregators over eight explicit `test-linux-core-0` through `test-linux-core-7`
 jobs plus `test-linux-core-waivers` (`ci_test_shard.sh cerulion_core <k> 8`; shard 1 carries
 the waiver part). On macOS, the three required contexts `Test (macOS) shard 0`,
-`Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over eight
-explicit `test-macos-core-0` through `test-macos-core-7` jobs plus `test-macos-core-lib`
+`Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over nine
+explicit `test-macos-core-0` through `test-macos-core-8` jobs plus `test-macos-core-lib`
 and `test-macos-core-waivers`
-(`ci_test_shard.sh cerulion_core <k> 8`, distributed modulo 3 across the three aggregators with shard 0
+(`ci_test_shard.sh cerulion_core <k> 9`, three core shards per aggregator with shard 0
 also carrying `test-macos-core-lib` and the owning shard carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
 shard runs `python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only
 the fixture cdylibs and binaries referenced by that shard's test files instead of every
@@ -597,8 +597,8 @@ warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
 
 `tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
 `ci_test_coverage_test.rs`, while the macro trybuild suites (`node_macro_ui` and
-`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`,
-`crate-macos-node-macro-ui`, and `crate-macos-node-macro-cdylib`) under `Crate tests` so they
+`test_node_macro_cdylib`) now run in their own dedicated parallel jobs (`crate-linux-macros-ui`
+and `crate-macos-macros-ui`) under `Crate tests` so they
 do not extend the `cerulion_core` shard wall clock.
 
 Each `test-linux-core-*` shard builds the `cerulion_core` test binaries it runs: the shard step
