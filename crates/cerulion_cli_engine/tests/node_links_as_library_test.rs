@@ -46,7 +46,7 @@
 //! Each build compiles only the fixture under test, anchored with
 //! `-p cerulion_cli_engine` (whose library is already compiled by this test's
 //! own `cargo test -p cerulion_cli_engine` invocation). Building only the
-//! fixture instead of all 35 workspace crates keeps this test fast on every PR
+//! fixture instead of the whole workspace keeps this test fast on every PR
 //! touching `cerulion_core` while reusing most of the restored dependency
 //! artifacts. Building the app fixture leaves the node built only as the app's
 //! dependency, without its default features (`cdylib` off); building the node

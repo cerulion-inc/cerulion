@@ -536,7 +536,7 @@ the pin), and execs `cargo nextest run --profile ci` (installed via
 serialisation fence below. The split across runners is legal because each VM has its own
 `/dev/shm`. On Linux `--lib` and the doctests ride shard 0; on macOS `--lib` and the
 doctests ride `test-macos-core-6` (still inside `Test (macOS) shard 0`) while
-`test-macos-core-0` excludes `kind(lib)` so shard 0 balances under 10 minutes.
+`test-macos-core-0` sets `CI_TEST_SHARD_NO_LIB=1` so shard 0 skips compiling `--lib` and balances under 10 minutes.
 
 The non-core workspace packages run in parallel under the required aggregators
 `Crate tests (ubuntu-latest)` and `Crate tests (macos-latest)`, with heavy packages
@@ -577,11 +577,13 @@ and the first condition that reaches `fromJSON('')` is an expression error that 
 `routed_job_complaints` in `ci_test_coverage_test.rs` holds each routed job to that shape.
 The cache prune and save carry the `code` term too, because `runner.os` in their key would
 name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
-it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux`,
-`test-macos-core-0` saves `macOS`, `crate-macos-cli-engine` shard 0 saves `macOS-shard1`,
-and `crate-macos-vizd` shard 0 saves `macOS-shard2`; the parallel `crate-linux-*` and
-`crate-macos-*` parts restore from those warm namespaces (`cargo-Linux-main-`,
-`cargo-Linux-shard1-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`,
+it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux` and `test-macos-core-0` saves `macOS` under
+the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux`); when `vars.CACHE_SAVE_NAMESPACES`
+also names `macOS-shard1` and `macOS-shard2` (as in the live repository configuration),
+`crate-macos-cli-engine` shard 0 saves `macOS-shard1` and `crate-macos-vizd` shard 0 saves
+`macOS-shard2`. The parallel `crate-linux-*` and `crate-macos-*` parts restore from those
+warm namespaces (`cargo-Linux-main-`, `cargo-Linux-shard1-main-` falling back to
+`cargo-Linux-main-`, `cargo-macOS-main-`, `cargo-macOS-shard1-main-`, and
 `cargo-macOS-shard2-main-`).
 
 `tools/scripts/ci_test_shard.sh --with <package>` remains supported and tested by
