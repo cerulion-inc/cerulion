@@ -418,28 +418,8 @@ def workflow_complaints(text):
 
 # ------------------------------------------------------------------ modes
 
-WS_DEBUG0_PKGS = (
-    'cerulion', 'cerulion-wire', 'cerulion_accountd', 'cerulion_android_remote',
-    'cerulion_bag', 'cerulion_bagd', 'cerulion_cli', 'cerulion_cli_engine',
-    'cerulion_cli_tui', 'cerulion_connectd', 'cerulion_core', 'cerulion_dds',
-    'cerulion_discovery', 'cerulion_hygiene', 'cerulion_macros', 'cerulion_msgio',
-    'cerulion_netd', 'cerulion_node_abi', 'cerulion_pairing', 'cerulion_rcpd',
-    'cerulion_remoted', 'cerulion_viz', 'cerulion_vizd', 'cerulion_wireclient',
-    'cerulion_wsd', 'native_ros2_messages', 'node_macro_ui', 'rmw_cerulion',
-    'test_node_macro_cdylib',
-)
-
-
-def ws_debug0_flags():
-    if os.environ.get('CI_WS_DEBUG0') != '1' or sys.platform != 'darwin':
-        return []
-    return [a for p in WS_DEBUG0_PKGS for a in ('--config', f'profile.dev.package.{p}.debug=0')]
-
-
 def cmd_phase(name, cmd):
     begin = time.time_ns()
-    if cmd[:1] == ['cargo'] and len(cmd) >= 2:
-        cmd = [*cmd[:2], *ws_debug0_flags(), *cmd[2:]]
     rc = subprocess.run(cmd).returncode
     append('phases.jsonl', {'name': name, 'begin': begin, 'end': time.time_ns()})
     return rc
@@ -473,7 +453,7 @@ def cmd_build(group, features, specs):
     entry = {'packages': built, 'deselected': deselected, 'features': features, 'binaries': [],
              'base_keys': sorted(os.environ), 'native_dirs': []}
     if built:
-        args = ['--locked', *ws_debug0_flags()] + [a for p in built for a in ('-p', p)]
+        args = ['--locked'] + [a for p in built for a in ('-p', p)]
         args += ['--features', ','.join(features)] if features else []
         begin = time.time_ns()
         print(f'group {group}: cargo test --no-run {" ".join(args)}', flush=True)
