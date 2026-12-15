@@ -7737,7 +7737,7 @@ jobs:
           echo "selection: skipped cerulion_rcpd (selected: $SELECTED)"
       - name: cerulion_wsd tests (unified build and run)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd')
-        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor cerulion_cli,cerulion_dds,cerulion-wire,cerulion_mdns,cerulion_tf,cerulion_rcpd --build-bin cerulion-rcpd,cerulion-wsd -- cargo test --timings -p cerulion_wsd
+        run: python3 -B tools/scripts/ci_pkg_shard.py --run-pkg --build-and-run --no-core-helper --anchor cerulion_cli,cerulion_dds,cerulion-wire,cerulion_mdns,cerulion_tf,cerulion_rcpd -- cargo test --timings -p cerulion_wsd
       - name: selection marker, cerulion_wsd
         if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd') }}
         env:

@@ -29,11 +29,12 @@ disjointly AND that every excluded test is run explicitly in another job on the
 same OS.
 
 Usage:
-  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] [--lib-anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --shard <k>/<n> [--exclude t1,t2] [--anchor p[:f],...] [--lib-anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--no-lib] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --split-test <test> <k>/<n> [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --only t1,t2 [--anchor p[:f],...] [--sync-prereqs] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --run-tests-only [--anchor p[:f],...] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
-  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --run-tests-only [--anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --run-pkg [--anchor p[:f],...] [--lib-anchor p[:f],...] [--build-and-run] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--no-lib] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
+  ci_pkg_shard.py --units-only [--anchor p[:f],...] [--build-bin b1,b2] [--no-core-helper] [--no-default-features] [--test-env K=V] -- cargo test [flags...] -p <pkg> [-- args...]
   ci_pkg_shard.py --core-prereqs <k>/<n>
   ci_pkg_shard.py --pkg-prereqs <pkg> (<k>/<n> | --only <test>) [--exclude t1,t2] [--anchor p[:f],...]
   ci_pkg_shard.py --waiver-prereqs
@@ -82,7 +83,7 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_netd", "wan_plane_iroh_test"): 2_500_000,
     ("cerulion_netd", "daemon_e2e_test"): 900_000,
     ("cerulion_netd", "automatic_serving_test"): 900_000,
-    ("cerulion_netd", "catalog_events_e2e_test"): 850_000,
+    ("cerulion_netd", "catalog_events_e2e_test"): 1_900_000,
     ("cerulion_netd", "client_e2e_test"): 200_000,
     ("cerulion_netd", "egress_plane_iox2_test"): 180_000,
     ("cerulion_vizd", "vizd_e2e_test"): 2_500_000,
@@ -221,7 +222,7 @@ def package_targets(pkg, manifest_dir=None, meta=None):
     tests = {}
     for t in p.get("targets", []):
         kinds = set(t.get("kind", []))
-        if ("lib" in kinds or "rlib" in kinds) and t.get("test", True):
+        if ("lib" in kinds or "rlib" in kinds or "proc-macro" in kinds) and t.get("test", True):
             has_lib = True
         if "bin" in kinds and t.get("test", True):
             has_bins = True
@@ -804,7 +805,7 @@ def _build_and_collect_test_exes(build_cmd, pkg_dir, want_tests=(), want_lib=Fal
         exe = msg["executable"]
         if "test" in kinds:
             test_exes[tgt.get("name")] = exe
-        elif is_test_prof and ("lib" in kinds or "rlib" in kinds):
+        elif is_test_prof and ("lib" in kinds or "rlib" in kinds or "proc-macro" in kinds):
             if exe not in lib_exes:
                 lib_exes.append(exe)
         elif is_test_prof and "bin" in kinds:
@@ -944,10 +945,11 @@ def run_build_and_run_targets(
     env = _test_exec_env(pkg, pkg_dirs[pkg], test_env=test_env)
     overall_rc = 0
 
-    if not units_only and (sel or built_bins or shard_fixtures):
+    if (not units_only and (sel or built_bins)) or shard_fixtures:
         build_cmd = ["cargo", "build", *base_pkg_flags]
-        for bname in built_bins:
-            build_cmd += ["--bin", bname]
+        if not units_only:
+            for bname in built_bins:
+                build_cmd += ["--bin", bname]
         if shard_fixtures:
             build_cmd.append("--lib")
         for t in sel:
@@ -1013,6 +1015,15 @@ def run_build_and_run_targets(
         if run_bins:
             for bname in pkg_own_test_bins:
                 unit_cmd += ["--bin", bname]
+        # cerulion_cli is bin-only, so --lib alone does not activate its
+        # [dev-dependencies]; keep the same sentinel test in unit_cmd so the
+        # feature graph stays identical to the initial build.
+        if (
+            "cerulion_cli" in pkgs
+            and pkg != "cerulion_cli"
+            and "cerulion_cli_engine" not in pkgs
+        ):
+            unit_cmd += ["--test", CLI_DEV_DEP_SENTINEL]
         rc, _, lib_exes, bin_exes = _build_and_collect_test_exes(
             unit_cmd, pkg_dirs[pkg], want_lib=run_lib, want_bins=run_bins
         )
@@ -1786,6 +1797,19 @@ def self_test():
 """
     probs, _ = check_workflow_text(good_nolib_wf)
     check("good_nolib_ok", probs, [])
+
+    pm_meta = {
+        "packages": [
+            {
+                "name": "fake_macros",
+                "targets": [
+                    {"name": "fake_macros", "kind": ["proc-macro"], "test": True, "src_path": "/tmp/fake.rs"},
+                ],
+            }
+        ]
+    }
+    pm_lib, pm_bins, pm_tests = package_targets("fake_macros", meta=pm_meta)
+    check("proc_macro_has_lib", (pm_lib, pm_bins, pm_tests), (True, False, []))
 
     if fails:
         for f in fails:
