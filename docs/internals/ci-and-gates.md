@@ -519,11 +519,11 @@ On Linux, the four required contexts `Test (Linux) shard 0` through `Test (Linux
 are `always()` aggregators over eight explicit `test-linux-core-0` through `test-linux-core-7`
 jobs plus `test-linux-core-waivers` (`ci_test_shard.sh cerulion_core <k> 8`; shard 1 carries
 the waiver part). On macOS, the three required contexts `Test (macOS) shard 0`,
-`Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over nine
-explicit `test-macos-core-0` through `test-macos-core-8` jobs plus `test-macos-core-lib`
+`Test (macOS) shard 1`, and `Test (macOS) shard 2` are `always()` aggregators over eight
+explicit `test-macos-core-0` through `test-macos-core-7` jobs plus `test-macos-core-lib`
 and `test-macos-core-waivers`
-(`ci_test_shard.sh cerulion_core <k> 9`, three core shards per aggregator with shard 0
-also carrying `test-macos-core-lib` and shard 1 also carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
+(`ci_test_shard.sh cerulion_core <k> 8`, distributed modulo 3 across the three aggregators with shard 0
+also carrying `test-macos-core-lib` and the owning shard carrying the waiver part, each routed on `needs.changes.outputs.code == 'true'`). Each core
 shard runs `python3 -B tools/scripts/ci_pkg_shard.py --core-prereqs <k>/<n>` to build only
 the fixture cdylibs and binaries referenced by that shard's test files instead of every
 default workspace member. Each shard then runs
@@ -564,8 +564,9 @@ shared `target` caches falling back to `cargo-Linux-main-`. Linux jobs backgroun
 non-blocking runner disk cleanup via `ci_pkg_shard.py --prep linux` so compilation starts
 immediately. `lint-clippy`, `docs`, `examples-part`, and `netd-wan` keep
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only` to match `cargo-Linux-main-` so fallback cache
-restores reuse compiled build scripts and dependency artifacts. After cache restore, PR/merge
-macOS Rust test jobs (`test-macos-core-*` and `crate-macos-*`), `test-linux-core-0`, and
+restores reuse compiled build scripts and dependency artifacts. After cache restore, the
+macOS Rust test jobs (`test-macos-core-*` and `crate-macos-*` except the Rust-free
+`crate-macos-installer`), `test-linux-core-0`, and
 `viz-vizd-shard` run `tools/scripts/ci_restore_git_mtime.py` in strict exact mode: when
 `<target>/.ci-cache-base-sha` names a commit in local history, files byte-identical to that
 commit receive the base commit's timestamp while changed, dirty, renamed, and symlinked paths
@@ -670,7 +671,7 @@ invocation and runs the prebuilt test binaries the way `cargo test` runs them.
   and cargo's `.rmeta` and `.d` files.
 
 Multi-package parallel crate jobs (`crate-linux-bag-small`, `crate-linux-iroh-other`,
-`crate-macos-iroh-other`, `crate-macos-small-b`, `crate-macos-viz-lib`,
+`crate-macos-iroh-other`, `crate-macos-viz-lib`,
 `crate-linux-misc-a`, `crate-linux-misc-b`,
 `crate-macos-misc-a`, `crate-macos-misc-b`) use `ci_built_tests.py`:
 a single build step compiles each group's packages once, each package step runs through `run`,

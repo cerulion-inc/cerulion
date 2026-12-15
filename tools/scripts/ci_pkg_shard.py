@@ -65,11 +65,14 @@ LIB_WEIGHT_OVERRIDES = {
 HEAVY_TEST_WEIGHTS = {
     ("cerulion_bagd", "e2e_test"): 850_000,
     ("cerulion_bagd", "run_lifetime_e2e_test"): 670_000,
+    ("cerulion_bagd", "ingress_build_e2e_test"): 450_000,
     ("cerulion_bagd", "flashback_anchor_e2e_test"): 300_000,
     ("cerulion_bagd", "flashback_trace_e2e_test"): 290_000,
     ("cerulion_bagd", "discovery_e2e_test"): 280_000,
     ("cerulion_bagd", "absorbance_verdict_e2e_test"): 220_000,
+    ("cerulion_bagd", "state_ring_discovery_e2e_test"): 200_000,
     ("cerulion_bagd", "producer_labels_e2e_test"): 190_000,
+    ("cerulion_bagd", "schema_resolve_e2e_test"): 170_000,
     ("cerulion_bagd", "discovery_event_e2e_test"): 150_000,
     ("cerulion_cli", "plain_run_resim_e2e_test"): 4_000_000,
     ("cerulion_cli", "read_identity_oracle_test"): 4_000_000,
@@ -82,7 +85,7 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_netd", "wan_plane_iroh_test"): 2_500_000,
     ("cerulion_netd", "daemon_e2e_test"): 900_000,
     ("cerulion_netd", "automatic_serving_test"): 900_000,
-    ("cerulion_netd", "catalog_events_e2e_test"): 1_900_000,
+    ("cerulion_netd", "catalog_events_e2e_test"): 4_000_000,
     ("cerulion_netd", "client_e2e_test"): 200_000,
     ("cerulion_netd", "egress_plane_iox2_test"): 180_000,
     ("cerulion_vizd", "vizd_e2e_test"): 2_500_000,
@@ -96,6 +99,16 @@ HEAVY_TEST_WEIGHTS = {
     ("cerulion_vizd", "account_viz_loopback_test"): 110_000,
     ("rmw_cerulion", "rmw_matched_count_test"): 510_000,
     ("rmw_cerulion", "rmw_flashback_xproc_test"): 230_000,
+}
+
+# Known slow individual test functions inside `--split-test` binaries, placed
+# first in list order before `idx % n == k` so they always land on distinct
+# split shards while keeping the partition 100% total and disjoint.
+SPLIT_TEST_HEAVY_NAMES = {
+    ("cerulion_cli", "read_identity_oracle_test"): [
+        "the_harness_workspace_builds_every_node_type",
+        "every_mutant_of_the_candidate_is_caught",
+    ],
 }
 
 # Smallest integration tests in cerulion_cli_engine and cerulion_cli used only
@@ -514,6 +527,33 @@ def _parse_libtest_list(text):
     return sorted(set(names))
 
 
+def _order_split_test_names(pkg, test_name, all_names):
+    """Order test names deterministically with known heavy tests placed first."""
+    heavy = SPLIT_TEST_HEAVY_NAMES.get((pkg, test_name), ())
+    present = set(all_names)
+    front = [h for h in heavy if h in present]
+    front_set = set(front)
+    return front + [n for n in all_names if n not in front_set]
+
+
+def _workspace_dep_closure(meta, roots):
+    """Return all workspace package names reachable via dependencies of `roots`."""
+    by_name = {p["name"]: p for p in meta.get("packages", [])}
+    seen = set(roots)
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        pkg_obj = by_name.get(cur)
+        if not pkg_obj:
+            continue
+        for dep in pkg_obj.get("dependencies", []):
+            dname = dep.get("name")
+            if dname and dname in by_name and dname not in seen:
+                seen.add(dname)
+                stack.append(dname)
+    return seen
+
+
 def run_split_test(test_name, spec, cargo_flags, libtest_args, pkg, anchor_pkgs=(), anchor_feats=(), test_env=None):
     """Compile `test_name` once and run deterministic slice `k/n` of its individual tests."""
     k, n = parse_shard(spec)
@@ -541,7 +581,7 @@ def run_split_test(test_name, spec, cargo_flags, libtest_args, pkg, anchor_pkgs=
     if test_env:
         env.update(test_env)
     list_out = subprocess.check_output([exe, "--list", "--format", "terse"], env=env, text=True)
-    all_names = _parse_libtest_list(list_out)
+    all_names = _order_split_test_names(pkg, test_name, _parse_libtest_list(list_out))
     if len(all_names) < n:
         die(f"--split-test {test_name} found only {len(all_names)} test(s), expected >= {n}")
     selected = [name for idx, name in enumerate(all_names) if idx % n == k]
@@ -945,7 +985,8 @@ def run_build_and_run_targets(
         p for p in pkgs
         if p not in shard_fixtures and not (p == "cerulion_core" and pkg != "cerulion_core")
     ]
-    unit_feats = [f for f in feats if f.split("/", 1)[0] in unit_pkgs]
+    unit_dep_scope = _workspace_dep_closure(meta, unit_pkgs)
+    unit_feats = [f for f in feats if f.split("/", 1)[0] in unit_dep_scope]
     unit_pkg_flags = ["--timings", "--locked"]
     if no_default_features:
         unit_pkg_flags.append("--no-default-features")
@@ -1005,7 +1046,7 @@ def run_build_and_run_targets(
             exe = test_exes[tname]
             k, n = parse_shard(split_spec)
             list_out = subprocess.check_output([exe, "--list", "--format", "terse"], env=env, text=True)
-            all_names = _parse_libtest_list(list_out)
+            all_names = _order_split_test_names(pkg, tname, _parse_libtest_list(list_out))
             if len(all_names) < n:
                 die(f"--split-test {tname} found only {len(all_names)} test(s), expected >= {n}")
             selected = [name for idx, name in enumerate(all_names) if idx % n == k]
@@ -1841,6 +1882,33 @@ def self_test():
         v_all.extend(vk)
     check("vizd_shard0_has_tests", len(v0) > 0, True)
     check("vizd_4way_partition", sorted(v_all), sorted(n for n, _ in vizd_sample))
+
+    oracle_sample = sorted([
+        "a_divergence_names_the_first_differing_read",
+        "every_mutant_of_the_candidate_is_caught",
+        "identical_logs_judge_equal_with_every_read_compared",
+        "the_harness_workspace_builds_every_node_type",
+        "the_tail_allowance_holds_at_its_boundary",
+    ])
+    ordered = _order_split_test_names("cerulion_cli", "read_identity_oracle_test", oracle_sample)
+    check("oracle_order_is_permutation", sorted(ordered), oracle_sample)
+    s0 = [name for idx, name in enumerate(ordered) if idx % 2 == 0]
+    s1 = [name for idx, name in enumerate(ordered) if idx % 2 == 1]
+    check("oracle_heavy_split_distinct", (
+        "the_harness_workspace_builds_every_node_type" in s0
+        and "every_mutant_of_the_candidate_is_caught" in s1
+    ), True)
+    check("oracle_split_disjoint_total", sorted(s0 + s1), oracle_sample)
+
+    dep_meta = {
+        "packages": [
+            {"name": "a", "dependencies": [{"name": "b"}]},
+            {"name": "b", "dependencies": [{"name": "c"}]},
+            {"name": "c", "dependencies": []},
+            {"name": "d", "dependencies": []},
+        ]
+    }
+    check("dep_closure", sorted(_workspace_dep_closure(dep_meta, ["a"])), ["a", "b", "c"])
 
     if fails:
         for f in fails:
