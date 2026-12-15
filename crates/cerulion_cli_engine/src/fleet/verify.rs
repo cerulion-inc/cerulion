@@ -16,6 +16,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub mod delivery;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod prepare;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use prepare::prepare;
 
 // Preserve types and reject duplicate keys at every level. Do not round a
 // decimal or out-of-range integer into a match with an approved measurement.

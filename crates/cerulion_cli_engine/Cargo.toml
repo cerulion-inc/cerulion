@@ -251,6 +251,9 @@ cerulion_bag = { workspace = true }
 # `crates/cerulion_hygiene/tests/dependency_rules_test.rs`.
 cerulion_netd = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tempfile = "3"
+
 [dev-dependencies]
 # The repo's `test-helpers`/`test-seams` idiom (cerulion_core,
 # cerulion_bag, cerulion_bagd, cerulion_viz, cerulion_vizd, cerulion_remoted and
