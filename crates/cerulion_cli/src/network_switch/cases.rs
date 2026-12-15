@@ -712,6 +712,15 @@ pub(crate) static CASES: &[Case] = &[
         },
     },
     Case {
+        verb: &["fleet", "check"],
+        argv: &["fleet", "check", "--inventory", "fleet.json", "--evidence", "fleet-results.json",
+            "--run-id", "run-1", "--build-id", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+        expect: Expect::Runs {
+            code: 1,
+            says: "Cannot read fleet.json",
+        },
+    },
+    Case {
         verb: &["ros"],
         argv: &["ros", "attach"],
         expect: Expect::Runs {
