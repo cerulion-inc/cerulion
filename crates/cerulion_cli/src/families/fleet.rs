@@ -24,6 +24,34 @@ enum FleetCmd {
 enum FleetAction {
     /// Print the embedded fleet test collector SHA256 as JSON without running a test.
     CollectorId,
+    /// Reconcile one saved v2 --inputs run with independent CI requirements on Unix.
+    ///
+    /// Read local files only. Exit 0 for verified, 1 for per-case mismatches,
+    /// 2 for an invalid archive or requirements.
+    Verify {
+        /// Curated release folder. Always checks both inventories, declared inputs and reports.
+        #[arg(long, conflicts_with_all = ["qualification", "inputs", "inventory", "reports"],
+              value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        release: Option<PathBuf>,
+        /// Saved fleet test output directory for separate-file verification.
+        #[arg(long, required_unless_present = "release", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        qualification: Option<PathBuf>,
+        /// Archived list of public files relative to the list itself.
+        #[arg(long, required_unless_present = "release", value_name = "FILE")]
+        inputs: Option<PathBuf>,
+        /// Also bind the separately archived release inventory to the CI digest.
+        #[arg(long, value_name = "FILE")]
+        inventory: Option<PathBuf>,
+        /// Trusted CI pins and expected public report fields.
+        #[arg(long, value_name = "FILE")]
+        requirements: PathBuf,
+        /// Directory containing only <job>.json reports. Defaults to each job directory.
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        reports: Option<PathBuf>,
+        /// Print a single JSON verdict without observed values.
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare saved local v2 --inputs runs without opening the listed files.
     ///
     /// A passing baseline is required. Differences describe history only.
@@ -147,6 +175,56 @@ impl VerbFamily for Fleet {
                     return ExitCode::FAILURE;
                 }
                 return ExitCode::SUCCESS;
+            }
+            FleetAction::Verify {
+                release,
+                qualification,
+                inputs,
+                requirements,
+                inventory,
+                reports,
+                json,
+            } => {
+                #[cfg(unix)]
+                {
+                    use cerulion_cli_engine::fleet::verify;
+                    let result = match (release, qualification, inputs) {
+                        (Some(dir), None, None) => verify::release(&dir, &requirements),
+                        (None, Some(dir), Some(list)) => verify::verify(
+                            &dir,
+                            &list,
+                            &requirements,
+                            inventory.as_deref(),
+                            reports.as_deref(),
+                        ),
+                        _ => return ExitCode::from(2),
+                    };
+                    return match result {
+                        Ok(report) => print_verdict(
+                            &report,
+                            report.ok,
+                            json.then(|| serde_json::to_string(&report)),
+                        ),
+                        Err(error) => {
+                            eprintln!("Cannot verify fleet evidence: {error}");
+                            ExitCode::from(2)
+                        }
+                    };
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (
+                        release,
+                        qualification,
+                        inputs,
+                        requirements,
+                        inventory,
+                        reports,
+                        json,
+                    );
+                    eprintln!("Cannot verify fleet evidence: fleet verify requires Unix");
+                    return ExitCode::from(2);
+                }
             }
             FleetAction::Diff {
                 baseline,

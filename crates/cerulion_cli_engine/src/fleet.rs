@@ -14,6 +14,8 @@ pub mod collector;
 pub mod diff;
 #[cfg(unix)]
 mod snapshot;
+#[cfg(unix)]
+pub mod verify;
 
 // Derived structs also accept positional arrays. Require JSON objects without
 // first collecting into a map, which would silently overwrite duplicate keys.

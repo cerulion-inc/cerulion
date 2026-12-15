@@ -109,7 +109,7 @@ previous account.
 
 These commands record no event at all: `cerulion telemetry`, `cerulion
 completions`, `cerulion fleet check`, `cerulion fleet diff`, `cerulion fleet test`,
-`cerulion fleet fingerprint`, `cerulion fleet collector-id`,
+`cerulion fleet fingerprint`, `cerulion fleet verify`, `cerulion fleet collector-id`,
 `cerulion bagd` (the recorder daemon), and the internal
 subprocesses a command starts for itself.
 

@@ -729,6 +729,11 @@ pub(crate) static CASES: &[Case] = &[
         expect: Expect::LocalNoGate("requires a trusted test fixture and new output directory"),
     },
     Case {
+        verb: &["fleet", "verify"],
+        argv: &["fleet", "verify", "--qualification", "absent-run", "--inputs", "absent-list", "--requirements", "absent-requirements"],
+        expect: Expect::Runs { code: 2, says: "Cannot verify fleet evidence" },
+    },
+    Case {
         verb: &["fleet", "diff"],
         argv: &["fleet", "diff", "--baseline", "absent-baseline", "--candidate", "absent-candidate", "--json"],
         expect: Expect::Runs { code: 2, says: "Cannot compare fleet snapshots" },
