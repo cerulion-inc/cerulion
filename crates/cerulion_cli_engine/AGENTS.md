@@ -7,16 +7,7 @@ tracked `.gitignore` when creating `.cerulion/`; polls use
 `acquire_interruptibly(root, interrupted)` -> `AcquireError` (no `From`); per-root; `--workspace` selects COLCON.
 Ports: `graph_cmd::stage_declared_node`.
 ## Rules
-- Engine enforces invariants; CLI checks are UX.
-- `fleet::check` reads only the named snapshots. Match versions exactly. V1 keys on model and firmware, v2 also requires unit. Preserve inventory order and let any bad job block coverage, including a reused job across units.
-- `fleet::diff` shares the checker. Verify both saved identities against the collector's canonical JSON. Read only fixed regular snapshot files, never declared paths or commands.
-- Unverified counts are unknown. Save null, accept historic integers without treating them as evidence, and require an unsigned integer for every other status. A lost reply does not prove no command was sent.
-- `fleet prepare` joins protected fixture events to the approved prelaunch plan. Keep raw logs and unapproved fields out of the export. No implicit project approval.
-- `fleet seal` is producer-only. Require four independent project-approved CI records, verify closed exports, publish outside both sources without replacement. Never infer approval from the delivery.
-- `fleet receive` is read-only. Keep the delivery verdict separate from verified vault selection. Check only immutable public exports, including whole-tree pins, against an independent register. Never follow links or execute evidence. With active paths require the four ordered stages, both build relationships, separate paths and no vault. Report positions only after full verification.
-- `fleet::verify` shares the v2 snapshot reader. Strict release mode requires a separate CI record, complete inputs and both inventories. Check both the snapshot and any separate inventory against the independent CI digest. Open only pinned public inputs, fixed job members and session reports without following links. Never expose observed values or execute archive code.
-- A recovery must verify the baseline build in a distinct run. Join by expected unit, model and firmware. Never turn an unverified command count into evidence of zero commands.
-- An unverified unit can have a completed job awaiting validation. Direct operators to inspect the log and reconcile attempts before deciding on another run.
+- Engine checks; CLI UX. See docs/internals/fleet.md.
 - Sessions: literal argv; network refusal before lookup/spawn.
 - Catalogs bind account/key; resolve collisions. Paired skips implicit LAN; Open/locators/scan keep it; diagnose broken pairs. Refresh<=2s, save<=1s; enroll/renew<=2s once/process, existing keys, no browser. Cache debug. Unread catalogs prove no absence; unpaired account keys need login; warn on failed registration.
 - Scope precedes ports: off/inert excludes all, strict non-egress. Drop after ports/workers; recorder I/O absolute; output/status keep spelling.

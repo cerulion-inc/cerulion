@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cerulion_cli_engine::error::{CliError, CliResult};
+use cerulion_cli_engine::fleet::check;
 use clap::{ArgMatches, Command, FromArgMatches, Subcommand};
 
 use super::VerbFamily;
@@ -169,13 +169,9 @@ fn print_verdict(
     ok: bool,
     json: Option<serde_json::Result<String>>,
 ) -> ExitCode {
-    match json {
-        Some(Ok(line)) => println!("{line}"),
-        Some(Err(error)) => {
-            eprintln!("Cannot write fleet verdict: {error}");
-            return ExitCode::from(2);
-        }
-        None => print!("{report}"),
+    if let Err(error) = write_report(report, json) {
+        eprintln!("Cannot write fleet verdict: {error}");
+        return ExitCode::from(2);
     }
     if ok {
         ExitCode::SUCCESS
@@ -188,39 +184,6 @@ fn print_verdict(
 fn diff(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> ExitCode {
     eprintln!("Cannot compare fleet snapshots: fleet diff requires Unix");
     ExitCode::from(2)
-}
-
-fn require_committed(path: &Path) -> CliResult<()> {
-    let marker = path.with_file_name(".in-progress");
-    match marker.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-        Ok(_) => Err(CliError::Validation(format!(
-            "Unresolved fleet snapshot: {} exists. Inspect the original job logs.",
-            marker.display()
-        ))),
-    }
-}
-
-fn checked_snapshot(
-    inventory: &Path,
-    evidence: &Path,
-    run_id: &str,
-    build_id: &str,
-) -> CliResult<cerulion_cli_engine::fleet::Report> {
-    let committed = || {
-        for path in [inventory, evidence] {
-            require_committed(path)?;
-            if path.is_symlink() {
-                require_committed(&path.canonicalize()?)?;
-            }
-        }
-        Ok::<_, CliError>(())
-    };
-    committed()?;
-    let report = cerulion_cli_engine::fleet::check(inventory, evidence, run_id, build_id)?;
-    committed()?;
-    Ok(report)
 }
 
 impl VerbFamily for Fleet {
@@ -253,7 +216,13 @@ impl VerbFamily for Fleet {
         let (report, json) = match action {
             FleetAction::CollectorId => {
                 let id = cerulion_cli_engine::fleet::collector_id(COLLECTOR);
-                println!("{}", serde_json::json!({ "collector": id }));
+                if let Err(error) = write_report(
+                    &format_args!("{}\n", serde_json::json!({ "collector": id })),
+                    None,
+                ) {
+                    eprintln!("Cannot write collector identity: {error}");
+                    return ExitCode::FAILURE;
+                }
                 return ExitCode::SUCCESS;
             }
             FleetAction::Prepare {
@@ -264,7 +233,10 @@ impl VerbFamily for Fleet {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 return match cerulion_cli_engine::fleet::verify::prepare(&plan, &source, &output) {
                     Ok(count) => {
-                        println!("Prepared {count} jobs. Keep ci.json private. Project approval is still required.");
+                        if let Err(error) = write_report(&format_args!("Prepared {count} jobs. Keep ci.json private. Project approval is still required.\n"), None) {
+                            eprintln!("Release prepared, but cannot write confirmation: {error}");
+                            return ExitCode::from(2);
+                        }
                         ExitCode::SUCCESS
                     }
                     Err(error) => {
@@ -289,7 +261,10 @@ impl VerbFamily for Fleet {
                     use cerulion_cli_engine::fleet::verify::delivery::seal;
                     return match seal(&exports, &approvals, &output) {
                         Ok(()) => {
-                            println!("Created the four-stage CI register. Retain it separately from the exports.");
+                            if let Err(error) = write_report(&"Created the four-stage CI register. Retain it separately from the exports.\n", None) {
+                                eprintln!("Register created, but cannot write confirmation: {error}");
+                                return ExitCode::from(2);
+                            }
                             ExitCode::SUCCESS
                         }
                         Err(error) => {
@@ -405,19 +380,14 @@ impl VerbFamily for Fleet {
                 run_id,
                 build_id,
                 json,
-            } => match checked_snapshot(&inventory, &evidence, &run_id, &build_id) {
+            } => match check(&inventory, &evidence, &run_id, &build_id) {
                 Ok(report) => (report, json),
                 Err(e) => return super::exit_code_of(Err(e)),
             },
         };
-        if json {
-            if let Err(e) = serde_json::to_writer(std::io::stdout().lock(), &report) {
-                eprintln!("Error: cannot write fleet report: {e}");
-                return ExitCode::FAILURE;
-            }
-            println!();
-        } else {
-            print!("{report}");
+        if let Err(e) = write_report(&report, json.then(|| serde_json::to_string(&report))) {
+            eprintln!("Error: cannot write fleet report: {e}");
+            return ExitCode::FAILURE;
         }
         if report.ok {
             ExitCode::SUCCESS
@@ -425,4 +395,18 @@ impl VerbFamily for Fleet {
             ExitCode::FAILURE
         }
     }
+}
+
+fn write_report(
+    report: &impl std::fmt::Display,
+    json: Option<serde_json::Result<String>>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Some(line) = json {
+        writeln!(out, "{}", line?)?;
+    } else {
+        write!(out, "{report}")?;
+    }
+    out.flush()
 }

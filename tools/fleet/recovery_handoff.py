@@ -99,14 +99,22 @@ def _recovery_note(baseline, candidate, recovery, *, verify, cli):
 def _fingerprint(root):
     """Cover only the curated evidence directory, never an entire workspace."""
     files = {}
+    directories = []
     for path in sorted(root.rglob("*")):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             raise ValueError("Expected ordinary files in the evidence directory")
-        if path.is_file():
-            files[path.relative_to(root).as_posix()] = sha256(path.read_bytes()).hexdigest()
+        name = path.relative_to(root).as_posix()
+        if path.is_dir():
+            directories.append(name)
+        else:
+            files[name] = sha256(path.read_bytes()).hexdigest()
     if not files:
         raise ValueError("Missing evidence")
-    return files
+    return files, directories
+
+
+def _digest(tree):
+    return sha256(json.dumps(tree, sort_keys=True).encode()).hexdigest()
 
 
 _PUBLISH = object()
@@ -128,8 +136,9 @@ def _handoff(root, verify, check_ci, cli, expected_digest):
     report = root / "REVIEW.md"
     if root.is_symlink() or evidence.is_symlink() or report.is_symlink():
         raise ValueError("Linked handoff path")
-    files = _fingerprint(evidence)
-    fingerprint = sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    tree = _fingerprint(evidence)
+    files, _ = tree
+    fingerprint = _digest(tree)
     if expected_digest is not _PUBLISH and fingerprint != expected_digest:
         raise ValueError("Evidence differs from CI")
 
@@ -146,7 +155,7 @@ def _handoff(root, verify, check_ci, cli, expected_digest):
     lines.extend(["", "## Reviewer decision", "",
                   "Record cause, decision and residual risk separately. This snapshot does not cover later edits or authorize deployment.", ""])
     data = "\n".join(lines).encode()
-    if _fingerprint(evidence) != files:
+    if _fingerprint(evidence) != tree:
         raise ValueError("Evidence changed during review")
     if expected_digest is _PUBLISH:
         with report.open("xb") as output:

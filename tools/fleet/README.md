@@ -4,6 +4,8 @@
 firmware case. This experimental command requires Unix, Python 3 and your
 existing test environment. The CLI includes the collector. You do not need
 a source checkout, a separate Python package or a different ROS middleware.
+The optional release sequence and recovery adapters below require Python 3.9
+or newer.
 
 Use independent, isolated CI fixtures only. The command after `--` runs with
 your permissions. Keep test processes in the group the runner starts. Do
@@ -445,8 +447,10 @@ pin = handoff(folder, verify=verify, check_ci=check_ci)
 handoff(copy, verify=verify, check_ci=check_ci, expected_digest=pin)
 ```
 
-The first call creates `REVIEW.md` at the folder root. The second checks
-the evidence digest, repeats the CLI and project checks, and requires
+The first call creates `REVIEW.md` at the folder root. The evidence digest
+includes directory names, even for empty directories. Preserve them during
+transport. The second call checks the evidence digest, repeats the CLI
+and project checks, and requires
 byte-identical Markdown. Keep the files together when copying. Require a
 trusted pin before starting recipient verification. A digest inside an
 untrusted copy cannot authenticate it. Record the cause, decision and
@@ -487,8 +491,9 @@ and the original CI verdict remain independent checks.
 
 ### Review a correction and a rollback rehearsal
 
-The optional [sequence adapter](release_sequence.py) checks five completed
-local CI releases in order: `reference`, `submitted`, `proposal`, `rollback`
+The optional [sequence adapter](release_sequence.py) requires Python 3.9 or
+newer. It checks five completed local CI releases in order:
+`reference`, `submitted`, `proposal`, `rollback`
 and `restored`. Each folder uses the `fleet verify --release` layout.
 Only the submitted stage must return a blocked report. CLI errors, timeouts
 and unresolved runs cannot stand in for a completed rejection.
@@ -498,7 +503,9 @@ Use a trusted process outside the evidence tree. At collection, retain a
 assigned jobs and `fingerprint(folder)`. Keep those records and one
 `<label>.json` requirements file per stage in trusted CI storage. Never
 regenerate the trusted pins from a copy under review. A fingerprint alone
-does not authenticate the producer.
+does not authenticate the producer. Preserve empty directories too. Both
+recovery adapters now include them in the digest. Replace older file-only
+pins at the trusted producer before transport.
 
 ```python
 from release_sequence import review_sequence
@@ -516,12 +523,17 @@ jobs, repeated runs, incorrect order, a different rollback or restoration
 build and changed evidence. It returns Markdown for the reviewer. It never
 changes a workspace or deploys a release.
 
+For a submitted test that recorded `fail` and exited zero, retain the vendor
+report, request, exit, result and both receipts. The adapter checks that
+they describe the same job and observation. The project check must still
+confirm the failure against independent traces.
+
 If a submitted launch exited before producing an observation, pass
 `submitted_exits={job_id: exit_code}` to `review_sequence` for all such
 jobs. Get these values from an independent CI supervisor. Use only known
 application exits from 1 through 123. The helper checks each job request,
 exit and unverified receipt against the aggregate. It requires absent result
-and vendor files for these jobs and clean evidence for the others. Missing
+and vendor files for these jobs. Do not list observed failures. Missing
 reports alone are insufficient. Keep the project check: confirm the reason
 for the exit and reconcile device activity against independent traces.
 
@@ -580,7 +592,8 @@ audit = prepare_recovery(
 
 The callback receives the **new** evidence directory and verified stage
 results. Check that copy against your trusted project evidence. The adapter
-copies the complete package, changes only existing active files from
+creates an owner-writable private copy even for read-only sources, leaves
+source permissions intact, changes only existing active files from
 `restored`, performs the workspace review and compares both trees with
 the expected file hashes and directory lists. It refuses existing
 destinations, links and input membership changes. Use the copy only after

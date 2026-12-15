@@ -88,8 +88,8 @@ impl Register {
     }
 }
 
-// The producer uses the same sorted, depth-first encoding. Only hash an
-// export after verification of its input names and independent CI bindings.
+// Tags precede NUL-terminated names so a directory end can never be
+// mistaken for part of the next name. Files end in a fixed-size digest.
 fn add_tree(dir: &File, hash: &mut Sha256, depth: usize) -> CliResult<()> {
     if depth > 64 {
         return Err(Validation("Export nested too deeply".into()));
@@ -97,17 +97,19 @@ fn add_tree(dir: &File, hash: &mut Sha256, depth: usize) -> CliResult<()> {
     for name in names(dir)? {
         let stat =
             statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
-        hash.update(name.as_bytes());
-        hash.update([0]);
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 hash.update(b"D");
+                hash.update(name.as_bytes());
+                hash.update([0]);
                 add_tree(&child(dir, &name)?, hash, depth + 1)?;
                 hash.update(b"E");
             }
             FileType::RegularFile => {
                 let file = regular(dir, &name)?;
                 hash.update(b"F");
+                hash.update(name.as_bytes());
+                hash.update([0]);
                 hash.update(super::file_digest(file)?);
             }
             _ => {
@@ -122,6 +124,7 @@ fn add_tree(dir: &File, hash: &mut Sha256, depth: usize) -> CliResult<()> {
 
 fn signature(path: &Path) -> CliResult<String> {
     let mut digest = Sha256::new();
+    digest.update(b"cerulion-fleet-tree-v2\0");
     add_tree(&directory(path)?, &mut digest, 0)?;
     Ok(hex::encode(digest.finalize()))
 }

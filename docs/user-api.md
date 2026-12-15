@@ -683,7 +683,9 @@ The runner does not change ROS domains or middleware.
 If `ROS_LOG_DIR` is unset or empty, the runner creates a separate `ros-logs`
 directory inside each attempt and passes its absolute path to the command.
 This keeps concurrent ROS launches from sharing a `latest` link. If you
-set `ROS_LOG_DIR` yourself, the runner preserves it. Your test must then
+set `ROS_LOG_DIR` yourself, choose a path outside `--out`. The runner rejects
+paths inside the snapshot before starting a test so that operator logs cannot
+be mistaken for unresolved attempts on resume. Your test must then
 isolate logs for each concurrent launch.
 
 Each case has a deadline of 300 seconds. Set `--timeout-seconds N` before `--`
@@ -766,7 +768,8 @@ The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
 and `fail`. The collector writes JSON `null` for `unverified`: the number
 of commands is unknown. Older unverified records can contain an integer,
 including zero. Ignore that count. A lost response can follow an executed
-command. Reconcile the endpoint trace before considering a fresh attempt.
+command. Reconcile the endpoint trace before considering a fresh attempt,
+even when a separate failure or an identity mismatch takes precedence.
 Only a verified refusal establishes that the fixture reported no commands.
 
 For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
@@ -868,6 +871,11 @@ one new register outside both directories without replacement. The register
 includes expected public fields; keep it separate from exports. Exit 0 on
 success, 2 on refusal. This neither starts tests nor authorizes deployment.
 Use `fleet receive` with both active paths to check the staged application.
+
+Tree digests use the same tagged encoding in the CLI and the Python
+producer. Older experimental register digests are incompatible. Regenerate
+the register in trusted producer CI from the original approved exports,
+never from the delivery.
 
 ### `cerulion fleet receive` (experimental)
 
@@ -977,7 +985,8 @@ Use the archived input list and its declared public files. Put only the
 own job directory. Keep logs in the collector's normal locations. Use
 regular files without links. Do not resume or change the run during verification.
 
-Prepare `ci.json` outside the archive. Replace the placeholders below with
+Keep `ci.json` outside the qualification and report directories and outside
+the release. Replace the placeholders below with
 the trusted runner's values. Pin the approved inventory bytes and each
 declared input with lowercase SHA256. Use the run and build IDs recorded
 by trusted CI at collection, including the build's command, collector and
@@ -1009,7 +1018,11 @@ from the evidence under review.
   nonempty set of additional public report fields. Map distinct top-level
   keys for the job session and observed identity. All selected names match
   `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Use `decisions_field` for ordered labels
-  pinned by `expected_decisions` in the inventory. Omit it without labels.
+  pinned by `expected_decisions` in the inventory. For a passing case without
+  an inventory reference, name the report field in `decisions_field` and
+  pin its labels independently in the case's `fields`, for example
+  `"labels": ["hold"]`. Both pins must agree when supplied. Omit the
+  mapping when no labels are recorded.
 * Use JSON strings, booleans, null, signed or unsigned 64-bit integers,
   arrays and objects. Decimal numbers, duplicate keys and extra job records
   are invalid. Array order and types matter. Unselected vendor keys are

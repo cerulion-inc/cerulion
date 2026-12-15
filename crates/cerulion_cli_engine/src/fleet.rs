@@ -89,7 +89,7 @@ struct Pair {
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Expect {
     Pass,
     Refuse,
@@ -127,7 +127,7 @@ struct Receipt {
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 enum Status {
     Pass,
     Refuse,
@@ -322,11 +322,35 @@ impl Receipt {
     }
 }
 
+fn require_committed(path: &Path) -> CliResult<()> {
+    let marker = path.with_file_name(".in-progress");
+    match marker.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(Validation(format!(
+            "Unresolved fleet snapshot: {} exists. Inspect the original job logs.",
+            marker.display()
+        ))),
+    }
+}
+
 /// Check the two named files against independently supplied run and build IDs.
 pub fn check(inventory: &Path, evidence: &Path, run: &str, build: &str) -> CliResult<Report> {
     identifier("run ID", run)?;
     build_id(build)?;
-    evaluate(read(inventory)?, &read(evidence)?, run, build)
+    let committed = || {
+        for path in [inventory, evidence] {
+            require_committed(path)?;
+            if path.is_symlink() {
+                require_committed(&path.canonicalize()?)?;
+            }
+        }
+        CliResult::Ok(())
+    };
+    committed()?;
+    let report = evaluate(read(inventory)?, &read(evidence)?, run, build)?;
+    committed()?;
+    Ok(report)
 }
 
 fn evaluate(
@@ -377,8 +401,13 @@ fn evaluate(
 
     let mut errors = Vec::new();
     let mut jobs = IndexMap::new();
+    let mut unresolved = std::collections::HashSet::new();
     for Object(receipt) in &evidence.receipts {
         receipt.validate(version)?;
+        if receipt.status == Status::Unverified {
+            unresolved.extend(receipt.unit.as_deref());
+            unresolved.extend(receipt.observed_unit.as_ref().and_then(Option::as_deref));
+        }
         let count = jobs.entry(&receipt.job).or_insert(0usize);
         *count += 1;
         if *count == 2 {
@@ -429,9 +458,11 @@ fn evaluate(
         if let Some(unit) = &row.pair.unit {
             let action = match row.state {
                 State::Verified => continue,
-                State::Missing => "Run qualification",
-                State::Unverified => "Inspect the job log and reconcile unfinished attempts",
-                State::Failed => "Check the job and rerun qualification",
+                State::Missing if !unresolved.contains(unit.as_str()) => "Run qualification",
+                State::Failed if !unresolved.contains(unit.as_str()) => {
+                    "Check the job and rerun qualification"
+                }
+                _ => "Inspect the job log and reconcile unfinished attempts",
             };
             row.reason.push_str(&format!(
                 ". {action} for unit {unit}, {} {}",

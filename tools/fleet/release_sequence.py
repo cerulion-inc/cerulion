@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from recovery_handoff import _fingerprint
+from recovery_handoff import _digest, _fingerprint
 
 STAGES = ("reference", "submitted", "proposal", "rollback", "restored")
 
@@ -23,19 +23,19 @@ class Stage:
     digest: str
 
 
-def _files(folder):
+def _package(folder):
     root = Path(folder)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Missing or linked release")
-    files = _fingerprint(root)
+    files, directories = _fingerprint(root)
     if any((root / name).stat().st_nlink != 1 for name in files):
         raise ValueError("Linked release member")
-    return files
+    return files, directories
 
 
 def fingerprint(folder):
     """Record this at collection, including the rejected run's full evidence."""
-    return sha256(json.dumps(_files(folder), sort_keys=True).encode()).hexdigest()
+    return _digest(_package(folder))
 
 
 def unique(items):
@@ -67,16 +67,19 @@ def _verify(cli, folder, requirements, stage, pin):
 
 
 def _closed_failures(folder, ci, report, expected):
-    """Check completed nonzero exits with no vendor observation, never a timeout."""
+    """Reconcile explicit failed observations and independently pinned exits."""
     failure_fields = {"exit.json", "result.json", "receipt.json",
                       "missing or invalid vendor report", "fleet-results.json"}
-    incomplete = failure_fields | {"request.json", "missing job directory"}
-    failed = [row for row in report["checks"] if row["mismatches"]]
-    if not expected:
-        if any(incomplete.intersection(row["mismatches"]) for row in failed):
-            raise ValueError("Missing independent records for a failed launch")
+    if expected is None:
+        expected = {}
+    if not isinstance(expected, dict):
+        raise ValueError("Expected a mapping of supervised exits")
+    # A discrepancy solely in public report values is for the project to assess.
+    failed = [row for row in report["checks"]
+              if any(not key.startswith("report.") for key in row["mismatches"])]
+    if not failed and not expected:
         return
-    if not isinstance(expected, dict) or report["errors"] or len(failed) != len(expected):
+    if report["errors"]:
         raise ValueError("Unexpected submitted failure set")
 
     def read(path):
@@ -92,17 +95,39 @@ def _closed_failures(folder, ci, report, expected):
         target = {k: row[k] for k in ("unit", "model", "firmware")}
         job = cases[tuple(target.values())]
         attempt = root / job
-        code = pending.pop(job, None)
-        if (type(code) is not int or not 1 <= code < 124
-                or set(row["mismatches"]) != failure_fields):
-            raise ValueError("Unexpected launch failure or unresolved exit")
         actual = read(attempt / "exit.json")
-        if (type(actual) is not int or actual != code
-                or read(attempt / "request.json") != target
-                or (attempt / "result.json").exists()
-                or (folder / "reports" / (job + ".json")).exists()):
-            raise ValueError("Expected a closed failure without an observation")
+        if type(actual) is not int or read(attempt / "request.json") != target:
+            raise ValueError("Invalid submitted launch")
+        result = attempt / "result.json"
+        vendor = folder / "reports" / (job + ".json")
         receipt = read(attempt / "receipt.json")
+        if not isinstance(receipt, dict):
+            raise ValueError("Invalid submitted receipt")
+        if actual == 0:
+            # The verifier compares against success, so even a complete fail
+            # differs in all three documents. Require one consistent observation.
+            differences = {k for k in row["mismatches"] if not k.startswith("report.")}
+            if differences != {"result.json", "receipt.json", "fleet-results.json"}:
+                raise ValueError("Incomplete submitted failure")
+            data, observation = read(result), read(vendor)
+            if not isinstance(data, dict) or not isinstance(observation, dict):
+                raise ValueError("Missing submitted observation")
+            count = data.get("commands")
+            claim = dict(job=job, status="fail", commands=count)
+            for key in target:
+                claim["observed_" + key] = observation.get(ci[key + "_field"])
+            closed = dict(target, **claim, run_id=ci["run_id"], build_id=ci["build_id"])
+            if (observation.get(ci["session_field"]) != job or data != claim
+                    or type(count) is not int or not 0 <= count < 2**64
+                    or type(receipt.get("commands")) is not int
+                    or receipt != closed or receipts.count(closed) != 1):
+                raise ValueError("Inconsistent submitted failure")
+            continue
+        code = pending.pop(job, None)
+        if (type(code) is not int or not 1 <= code < 124 or actual != code
+                or set(row["mismatches"]) != failure_fields
+                or result.exists() or vendor.exists()):
+            raise ValueError("Expected a closed failure without an observation")
         unknown = dict(target, job=job, run_id=ci["run_id"], build_id=ci["build_id"],
                        observed_unit=None, observed_model=None, observed_firmware=None,
                        status="unverified", commands=receipt.get("commands"))
@@ -111,6 +136,8 @@ def _closed_failures(folder, ci, report, expected):
         if ((count is not None and (type(count) is not int or count != 0))
                 or receipt != unknown or receipts.count(receipt) != 1):
             raise ValueError("Missing or inconsistent unverified receipt")
+    if pending:
+        raise ValueError("Unmatched supervised exit")
 
 
 def _ordered(pins):
@@ -178,8 +205,7 @@ def _active_state(inputs, inventory):
     if (inventory.is_symlink() or not inventory.is_file()
             or inventory.stat().st_nlink != 1):
         raise ValueError("Expected an ordinary inventory file")
-    files = _files(inputs)
-    directories = {p.relative_to(inputs) for p in inputs.rglob("*") if p.is_dir()}
+    files, directories = _package(inputs)
     return files, directories, sha256(inventory.read_bytes()).digest()
 
 
@@ -269,12 +295,6 @@ def review_workspace(evidence, trusted, records, *, active_inputs, active_invent
     return note + "\n" + "\n".join(lines) + "\n"
 
 
-def _package(root):
-    files = _files(root)
-    dirs = {p.relative_to(root) for p in root.rglob("*") if p.is_dir()}
-    return files, dirs
-
-
 def prepare_recovery(source, destination, trusted, records, *, evidence, active_inputs,
                      active_inventory, check_project, submitted_exits=None, cli="cerulion"):
     """Stage a complete copy in a new private directory. Never update the source.
@@ -309,7 +329,15 @@ def prepare_recovery(source, destination, trusted, records, *, evidence, active_
 
     dest.mkdir(mode=0o700)
     try:
-        shutil.copytree(src, dest, dirs_exist_ok=True, symlinks=True)
+        # Do not inherit read-only source modes: correction and cleanup both
+        # require a writable private copy. Parents precede their children.
+        for name in directories:
+            (dest / name).mkdir(mode=0o700)
+        for name in original:
+            shutil.copyfile(src / name, dest / name, follow_symlinks=False)
+            if (dest / name).is_symlink():
+                raise ValueError("Linked source during copy")
+            (dest / name).chmod(0o600 | ((src / name).stat().st_mode & 0o100))
         if _package(dest) != (original, directories):
             raise ValueError("Incomplete source copy")
         for name in changes:
