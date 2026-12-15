@@ -26,6 +26,25 @@ enum FleetCmd {
 enum FleetAction {
     /// Print the embedded fleet test collector SHA256 as JSON without running a test.
     CollectorId,
+    /// Compare saved local v2 --inputs runs without opening the listed files.
+    ///
+    /// A passing baseline is required. Differences describe history only.
+    /// Exit 0 for a verified candidate (with --recovery: a verified return to
+    /// the baseline build), 1 for blocked, 2 for invalid comparisons.
+    Diff {
+        /// Directory of a passing historical run.
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        baseline: PathBuf,
+        /// Directory of the historical run to diagnose.
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        candidate: PathBuf,
+        /// Check a third run after a rejected candidate. Show receipt claims, not device traces.
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        recovery: Option<PathBuf>,
+        /// Print one JSON comparison.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check one qualification run and build (v1 model-only or v2 per-unit).
     ///
     /// Inventory and evidence must use the same version. Version 2 checks
@@ -51,6 +70,50 @@ enum FleetAction {
 }
 
 pub(crate) struct Fleet;
+
+#[cfg(unix)]
+fn diff(baseline: &Path, candidate: &Path, recovery: Option<&Path>, json: bool) -> ExitCode {
+    let report = match cerulion_cli_engine::fleet::diff::compare_runs(baseline, candidate, recovery)
+    {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("Cannot compare fleet snapshots: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    print_verdict(
+        &report,
+        report.ok(),
+        json.then(|| serde_json::to_string(&report)),
+    )
+}
+
+#[cfg(unix)]
+fn print_verdict(
+    report: &impl std::fmt::Display,
+    ok: bool,
+    json: Option<serde_json::Result<String>>,
+) -> ExitCode {
+    match json {
+        Some(Ok(line)) => println!("{line}"),
+        Some(Err(error)) => {
+            eprintln!("Cannot write fleet verdict: {error}");
+            return ExitCode::from(2);
+        }
+        None => print!("{report}"),
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(not(unix))]
+fn diff(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> ExitCode {
+    eprintln!("Cannot compare fleet snapshots: fleet diff requires Unix");
+    ExitCode::from(2)
+}
 
 fn require_committed(path: &Path) -> CliResult<()> {
     let marker = path.with_file_name(".in-progress");
@@ -118,6 +181,12 @@ impl VerbFamily for Fleet {
                 println!("{}", serde_json::json!({ "collector": id }));
                 return ExitCode::SUCCESS;
             }
+            FleetAction::Diff {
+                baseline,
+                candidate,
+                recovery,
+                json,
+            } => return diff(&baseline, &candidate, recovery.as_deref(), json),
             FleetAction::Check {
                 inventory,
                 evidence,
