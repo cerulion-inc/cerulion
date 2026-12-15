@@ -646,3 +646,107 @@ shutil.copytree('vault','broken')
     assert!(blocked["stages"][3]["selected"].is_null());
     run(2, &["--vault", "delivery"]);
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_requires_complete_independent_events_and_omits_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let job_dir = collect(root);
+    let job = fs::read_to_string(root.join("ledger")).unwrap();
+    let f = cli(root)
+        .args([
+            "fingerprint",
+            "--inputs",
+            "inputs.json",
+            "--runtime-id",
+            "test",
+            "--",
+            "python3",
+            "fixture.py",
+        ])
+        .output()
+        .unwrap();
+    assert!(f.status.success());
+    let plan = root.join("plan");
+    let events = plan.join("events");
+    let source = root.join("source");
+    let out = root.join("packet");
+    fs::create_dir_all(&events).unwrap();
+    fs::create_dir_all(source.join("reports")).unwrap();
+    fs::create_dir(source.join("inputs")).unwrap();
+    fs::write(plan.join("fingerprint.json"), f.stdout).unwrap();
+    let mut expected = read(&root.join("ci.json"));
+    for key in ["files", "inventory_sha256", "build_id"] {
+        expected.as_object_mut().unwrap().remove(key);
+    }
+    expected["cases"][0].as_object_mut().unwrap().remove("job");
+    fs::write(plan.join("expected.json"), expected.to_string()).unwrap();
+    let start = events.join(format!("{job}.start"));
+    let end = events.join(format!("{job}.end"));
+    let launch =
+        json!({"job":job,"run_id":"one","unit":"west","model":"arm","firmware":"1","start":20});
+    let done = json!({"job":job,"run_id":"one","end":21,"exit":0});
+    fs::write(&start, launch.to_string()).unwrap();
+    let name = format!("{job}.json");
+    let report = source.join("reports").join(&name);
+    fs::rename(job_dir.join(name), &report).unwrap();
+    fs::write(job_dir.join("test.log"), "private-value").unwrap();
+    fs::rename(root.join("qualification"), source.join("qualification")).unwrap();
+    fs::copy(root.join("fleet.json"), source.join("inventory.json")).unwrap();
+    for name in ["inputs.json", "fixture.py"] {
+        fs::copy(root.join(name), source.join("inputs").join(name)).unwrap();
+    }
+    let prepare = |code| {
+        let p = cli(root)
+            .args([
+                "prepare", "--plan", "plan", "--source", "source", "--output", "packet",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(p.status.code(), Some(code), "{p:?}");
+        assert!(!String::from_utf8_lossy(&p.stderr).contains("private-value"));
+    };
+    prepare(2);
+    for (key, value) in [
+        ("run_id", json!("two")),
+        ("end", json!(20)),
+        ("exit", json!(1)),
+        ("job", json!("other")),
+    ] {
+        let mut wrong = done.clone();
+        wrong[key] = value;
+        fs::write(&end, wrong.to_string()).unwrap();
+        prepare(2);
+    }
+    fs::write(&end, done.to_string()).unwrap();
+    let original = fs::read(&report).unwrap();
+    let mut unreviewed = read(&report);
+    unreviewed["unreviewed"] = json!("private-value");
+    fs::write(&report, unreviewed.to_string()).unwrap();
+    prepare(2);
+    fs::write(&report, original).unwrap();
+    fs::write(events.join("extra.end"), done.to_string()).unwrap();
+    prepare(2);
+    fs::remove_file(events.join("extra.end")).unwrap();
+    assert!(!out.exists());
+    prepare(0);
+    prepare(2);
+    assert_eq!(read(&out.join("ci.json")), read(&root.join("ci.json")));
+    assert!(!out
+        .join("release/qualification")
+        .join(job)
+        .join("test.log")
+        .exists());
+    assert!(cli(root)
+        .args([
+            "verify",
+            "--release",
+            "packet/release",
+            "--requirements",
+            "packet/ci.json"
+        ])
+        .status()
+        .unwrap()
+        .success());
+}

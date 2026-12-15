@@ -26,6 +26,18 @@ enum FleetCmd {
 enum FleetAction {
     /// Print the embedded fleet test collector SHA256 as JSON without running a test.
     CollectorId,
+    /// Match protected launch events to approved cases and prepare one release for project review.
+    Prepare {
+        /// Independent CI plan with fingerprint.json, expected.json and events/.
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        plan: PathBuf,
+        /// Closed run with inputs/, inventory.json, qualification/ and reports/.
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        source: PathBuf,
+        /// New protected directory for release/ and ci.json, outside both inputs.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Produce a new four-stage register from protected CI approvals before transport.
     Seal {
         /// Closed, immutable producer exports (reference, proposal, rollback, restored).
@@ -243,6 +255,29 @@ impl VerbFamily for Fleet {
                 let id = cerulion_cli_engine::fleet::collector_id(COLLECTOR);
                 println!("{}", serde_json::json!({ "collector": id }));
                 return ExitCode::SUCCESS;
+            }
+            FleetAction::Prepare {
+                plan,
+                source,
+                output,
+            } => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                return match cerulion_cli_engine::fleet::verify::prepare(&plan, &source, &output) {
+                    Ok(count) => {
+                        println!("Prepared {count} jobs. Keep ci.json private. Project approval is still required.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot prepare fleet release: {error}");
+                        ExitCode::from(2)
+                    }
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = (plan, source, output);
+                    eprintln!("Cannot prepare fleet release: requires Linux or macOS");
+                    return ExitCode::from(2);
+                }
             }
             FleetAction::Seal {
                 exports,

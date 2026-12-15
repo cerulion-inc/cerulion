@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet seal`, `fleet receive`, `fleet diff`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet prepare`, `fleet seal`, `fleet receive`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -797,6 +797,41 @@ invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
 The result describes the named snapshot only. It does not establish the current
 workspace state or authorize motion. The checker never runs workspace commands,
 contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet prepare` (experimental)
+
+On Linux or macOS, prepare one closed run for **project review**:
+
+```sh
+cerulion fleet prepare --plan protected/proposal --source finished/proposal --output review/proposal
+```
+
+Before launching, save the output of `fleet fingerprint` on the approved
+tree as `fingerprint.json` in a new protected plan directory. Use identical
+inventory, inputs, runtime, collector and test command for collection.
+Choose a fresh run ID in CI and pass it to `fleet test --run-id` with
+`--inputs`. In the same plan, provide `expected.json` in the CI requirements
+format under `fleet verify` below, **omitting** `files`, `inventory_sha256`, `build_id` and each
+case's `job`. Keep the run ID, report mappings and independently approved
+cases. Never derive these from the run under review.
+
+The trusted fixture records two JSON objects under `events/` in that plan:
+
+- `<job>.start`: `run_id`, `job`, `unit`, `model`, `firmware`, `start`.
+- `<job>.end`: `run_id`, `job`, `end`, `exit`.
+
+Use the same increasing integer clock per job. Require a zero process exit
+and exactly one pair per approved target. Protect these events against writes
+from tested code. The source needs `inputs/`, `inventory.json`,
+`qualification/` and `reports/`, as in `fleet verify --release`. Keep only
+approved fields in vendor reports.
+Freeze both trees and use a separate, private CI output parent.
+
+On success the new output contains `release/` without logs and a separate
+`ci.json` for the project gate. Exit 2 means preparation failed. Existing
+outputs are never replaced. CI must authenticate the plan, check application
+semantics and endpoint traces, and explicitly approve the resulting record
+before sealing. Only the release directory belongs in the public export.
 
 ### `cerulion fleet seal` (experimental)
 
