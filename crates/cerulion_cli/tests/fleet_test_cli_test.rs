@@ -122,6 +122,28 @@ fn local_resume_binds_the_original_run_to_declared_files_and_runtime() {
     )
     .unwrap();
     let initial = local(root, &["--unit", "west"], TEST, 1);
+    // A host using the engine directly must pin the same inputs as the CLI.
+    let argv: Vec<_> = TEST[1..].iter().map(std::ffi::OsString::from).collect();
+    let fingerprint = cerulion_cli_engine::fleet::collector::fingerprint(
+        Path::new("fleet.json"),
+        Path::new("inputs.json"),
+        "image@sha256:1234",
+        &argv,
+    )
+    .current_dir(root)
+    .output()
+    .unwrap();
+    assert!(fingerprint.status.success(), "{fingerprint:?}");
+    let pin: Value = serde_json::from_slice(&fingerprint.stdout).unwrap();
+    assert_eq!(
+        pin["manifest"],
+        read(&root.join("qualification/command.json"))
+    );
+    assert_eq!(
+        pin["manifest"]["collector"],
+        cerulion_cli_engine::fleet::collector::id()
+    );
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "west\n");
     let manifest = root.join("qualification/fleet-run.json");
     let ids = read(&manifest);
     let run_id = ids["run_id"].as_str().unwrap();
