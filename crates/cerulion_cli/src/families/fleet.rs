@@ -24,6 +24,41 @@ enum FleetCmd {
 enum FleetAction {
     /// Print the embedded fleet test collector SHA256 as JSON without running a test.
     CollectorId,
+    /// Produce a new four-stage register from protected CI approvals before transport.
+    Seal {
+        /// Closed, immutable producer exports (reference, proposal, rollback, restored).
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        exports: PathBuf,
+        /// Separate, protected CI directory with a project-approved record per stage.
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        approvals: PathBuf,
+        /// New file for the independent register, outside both directories.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Check a delivery against a trusted CI register without moving any files.
+    ///
+    /// Exit 0 for a verified selection, 1 for held, 2 for invalid or unresolved evidence.
+    Receive {
+        /// Received stage directories.
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        delivery: PathBuf,
+        /// Independent CI register for this delivery.
+        #[arg(long)]
+        register: PathBuf,
+        /// Select verified originals for held stages only. The delivery remains held.
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
+        vault: Option<PathBuf>,
+        /// Check the four-stage maintenance cycle against this staged input tree.
+        #[arg(long, requires = "active_inventory", conflicts_with = "vault", value_hint = clap::ValueHint::DirPath)]
+        active_inputs: Option<PathBuf>,
+        /// Bind the separate staged inventory to the restored release.
+        #[arg(long, requires = "active_inputs")]
+        active_inventory: Option<PathBuf>,
+        /// Print a single JSON handoff.
+        #[arg(long)]
+        json: bool,
+    },
     /// Reconcile one saved v2 --inputs run with independent CI requirements on Unix.
     ///
     /// Read local files only. Exit 0 for verified, 1 for per-case mismatches,
@@ -175,6 +210,73 @@ impl VerbFamily for Fleet {
                     return ExitCode::FAILURE;
                 }
                 return ExitCode::SUCCESS;
+            }
+            FleetAction::Seal {
+                exports,
+                approvals,
+                output,
+            } => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    use cerulion_cli_engine::fleet::verify::delivery::seal;
+                    return match seal(&exports, &approvals, &output) {
+                        Ok(()) => {
+                            if let Err(error) = write_report(&"Created the four-stage CI register. Retain it separately from the exports.\n", None) {
+                                eprintln!("Register created, but cannot write confirmation: {error}");
+                                return ExitCode::from(2);
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(error) => {
+                            eprintln!("Cannot seal fleet exports: {error}");
+                            ExitCode::from(2)
+                        }
+                    };
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = (exports, approvals, output);
+                    eprintln!("Cannot seal fleet exports: requires Linux or macOS");
+                    return ExitCode::from(2);
+                }
+            }
+            FleetAction::Receive {
+                delivery,
+                register,
+                vault,
+                active_inputs,
+                active_inventory,
+                json,
+            } => {
+                #[cfg(unix)]
+                {
+                    use cerulion_cli_engine::fleet::verify::delivery::receive;
+                    let active = active_inputs.as_deref().zip(active_inventory.as_deref());
+                    return match receive(&delivery, &register, vault.as_deref(), active) {
+                        Ok(report) => print_verdict(
+                            &report,
+                            report.selection_ok,
+                            json.then(|| serde_json::to_string(&report)),
+                        ),
+                        Err(error) => {
+                            eprintln!("Cannot check delivery: {error}");
+                            ExitCode::from(2)
+                        }
+                    };
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (
+                        delivery,
+                        register,
+                        vault,
+                        active_inputs,
+                        active_inventory,
+                        json,
+                    );
+                    eprintln!("fleet receive requires Unix");
+                    return ExitCode::from(2);
+                }
             }
             FleetAction::Verify {
                 release,

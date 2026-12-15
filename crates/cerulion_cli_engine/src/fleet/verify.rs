@@ -15,6 +15,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+pub mod delivery;
+
 // Preserve types and reject duplicate keys at every level. Do not round a
 // decimal or out-of-range integer into a match with an approved measurement.
 type Fields = BTreeMap<String, Public>;
@@ -191,6 +193,10 @@ struct Unit {
     model: String,
     firmware: String,
     mismatches: Vec<String>,
+    // Keep the existing fleet verify wire format. The delivery handoff uses
+    // these locations to point to the affected session without payloads.
+    #[serde(skip)]
+    locations: BTreeMap<String, String>,
 }
 
 impl fmt::Display for Verification {
@@ -355,7 +361,14 @@ fn text(s: &str) -> Public {
 }
 
 impl Case {
-    fn check_report(&self, dir: &File, ci: &Requirements, pair: &Pair, errors: &mut Vec<String>) {
+    fn check_report(
+        &self,
+        dir: &File,
+        ci: &Requirements,
+        pair: &Pair,
+        errors: &mut Vec<String>,
+        locations: &mut BTreeMap<String, String>,
+    ) {
         let Some(Public::Map(report)) = read(dir, &format!("{}.json", self.job)) else {
             errors.push("missing or invalid vendor report".into());
             return;
@@ -363,6 +376,24 @@ impl Case {
         let mut check = |key: &str, value: &Public| {
             if report.get(key) != Some(value) {
                 let field = format!("report.{key}");
+                let mut location = format!("reports/{}.json", self.job);
+                if let (Public::List(expected), Some(Public::List(actual))) =
+                    (value, report.get(key))
+                {
+                    let mut changed = (0..expected.len().max(actual.len()))
+                        .filter(|&i| expected.get(i) != actual.get(i));
+                    let positions = changed
+                        .by_ref()
+                        .take(8)
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>();
+                    location.push_str("; positions (1-based): ");
+                    location.push_str(&positions.join(", "));
+                    if changed.next().is_some() {
+                        location.push_str(", ...");
+                    }
+                }
+                locations.insert(field.clone(), location);
                 errors.push(field);
             }
         };
@@ -628,6 +659,7 @@ fn verify_files(
             p.expected_decisions = Some(labels);
         }
         let mut errors = Vec::new();
+        let mut locations = BTreeMap::new();
         let receipt = receipts.get(&(&p.unit, &p.model, &p.firmware));
         if check.state != State::Verified
             || !receipt.is_some_and(|r| {
@@ -660,7 +692,13 @@ fn verify_files(
                     errors.push("unexpected job files".into());
                 }
                 case.check_job(&job, ci, p, &mut errors);
-                case.check_report(reports.as_ref().unwrap_or(&job), ci, p, &mut errors);
+                case.check_report(
+                    reports.as_ref().unwrap_or(&job),
+                    ci,
+                    p,
+                    &mut errors,
+                    &mut locations,
+                );
             } else {
                 errors.push("invalid job directory".into());
             }
@@ -672,6 +710,7 @@ fn verify_files(
             model: p.model.clone(),
             firmware: p.firmware.clone(),
             mismatches: errors,
+            locations,
         });
     }
     committed(&root)?;
