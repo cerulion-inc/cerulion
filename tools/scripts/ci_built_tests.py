@@ -345,8 +345,8 @@ def workflow_complaints(text):
     follows `code` and whose every build step carries the gate too."""
     out = []
     for job, steps in sorted(job_blocks(text).items()):
-        legs = re.search(r'shard: \[([\d, ]+)\]', '\n'.join(steps)) or re.search(
-            r'shard: \[([\d, ]+)\]', text.split(f'  {job}:', 1)[1])
+        head = re.search(rf'^  {re.escape(job)}:[ \t]*\r?$(.*?)^    steps:', text, re.M | re.S)
+        legs = re.search(r'shard: \[([\d, ]+)\]', head.group(1) if head else '')
         legs = [int(x) for x in legs.group(1).split(',')] if legs else [0]
         built, ran, seen_build = {l: {} for l in legs}, {l: {} for l in legs}, False
         audits = [i for i, st in enumerate(steps) if 'ci_built_tests.py audit' in st]
@@ -368,13 +368,16 @@ def workflow_complaints(text):
         for st in steps:
             if 'ci_built_tests.py build' in st:
                 seen_build = True
-                for leg, arm in re.findall(r'^\s+(\d+)\) (.*?);;', st, re.M | re.S):
+                arms = re.findall(r'^\s+(\d+)\) (.*?);;', st, re.M | re.S)
+                if not arms and legs == [0]:
+                    arms = [('0', st)]
+                for leg, arm in arms:
                     for cmd in re.findall(r'ci_built_tests\.py build (.*)', arm):
                         toks = cmd.split()
                         feats = [f for i, t in enumerate(toks) if t == '--features'
                                  for f in toks[i + 1].replace(',', ' ').split()]
-                        for t in toks:
-                            if (not t.startswith('-') and toks[toks.index(t) - 1] not in ('--group', '--features')):
+                        for idx, t in enumerate(toks):
+                            if (not t.startswith('-') and (idx == 0 or toks[idx - 1] not in ('--group', '--features'))):
                                 built[int(leg)][t.lstrip('+')] = (t.startswith('+'), feats)
             for line in st.splitlines():
                 if re.search(r'\bcargo (test|build|nextest|check)\b', line) and not re.match(r'\s+- name:', line) \
@@ -574,7 +577,7 @@ def cmd_reclaim():
 
 def cmd_audit(floor, not_run):
     groups, phases = load_groups(), read_lines('phases.jsonl')
-    if not groups or not phases:
+    if not groups:
         die('nothing was built through this script in this job')
     ran = {r['executable'] for r in read_lines('ran.jsonl') if r['whole']}
     built = [b for g in groups.values() for b in g['binaries']]
@@ -582,6 +585,11 @@ def cmd_audit(floor, not_run):
     never = sorted(f'{b["package"]}:{b["target"]}' for b in built
                    if b['executable'] not in ran and f'{b["package"]}:{b["target"]}' not in not_run)
     full = not any(g['deselected'] for g in groups.values())
+    if not built and not phases and not full:
+        print('binaries: 0 built, 0 run (selection left every package out of this job)')
+        return 0
+    if not phases:
+        die('nothing was built through this script in this job')
     bad = []
     if never:
         bad.append(f'{len(never)} built test binaries ran unfiltered in no step: {", ".join(never)}')
@@ -594,7 +602,13 @@ def cmd_audit(floor, not_run):
         print('floor: not applied, the selection left packages out of this leg')
     profile = os.path.join(target_dir(), 'debug')
     if not os.path.isdir(os.path.join(profile, '.fingerprint')):
-        bad.append(f'{profile}/.fingerprint does not exist, so no compile could be dated')
+        if built or full:
+            bad.append(f'{profile}/.fingerprint does not exist, so no compile could be dated')
+        else:
+            print('compiled units, total: 0 (no target profile created)')
+            for msg in bad:
+                print(f'::error::{msg}')
+            return 1 if bad else 0
     units = compiled_units(profile, min(p['begin'] for p in phases))
     counts, libs, stray = attribute(units, phases, SLACK_NS)
     for name, n in counts.items():
@@ -743,6 +757,25 @@ def self_test():
         run: python3 ci_built_tests.py audit --floor 3
 """)
     check('wiring: a consistent job', workflow_complaints(good), [])
+    non_matrix_before_matrix = """jobs:
+  solo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: python3 ci_built_tests.py build --group g +a
+      - name: a
+        run: python3 ci_built_tests.py run -- cargo test -p a
+      - name: Audit
+        run: python3 ci_built_tests.py audit
+  later:
+    strategy:
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: noop
+        run: echo ok
+"""
+    check('wiring: non-matrix job ignores later job matrix', workflow_complaints(non_matrix_before_matrix), [])
     for spelling in ('--package a', '--locked -p a'):
         check(f'wiring: the runner\'s spelling `{spelling}` reads as `-p a`',
               workflow_complaints(good.replace('run -- cargo test -p a', f'run -- cargo test {spelling}')), [])
@@ -920,6 +953,9 @@ def end_to_end(check, refused):
             check('end to end: a selection naming no package builds nothing',
                   (cmd_build('g', [], ['pkg']), load_groups()['g']['binaries']), (0, []))
             check('end to end: and audits clean', cmd_audit(2, set()), 0)
+            os.environ.update(RUNNER_TEMP=os.path.join(tmp, 'fourth'), CARGO_TARGET_DIR=os.path.join(tmp, 'cold-target'), CI_SELECTED_PACKAGES='[]')
+            check('end to end: cold runner with empty selection audits clean',
+                  (cmd_build('g', [], ['pkg']), cmd_audit(2, set())), (0, 0))
         except SystemExit:
             check('end to end: no mode stopped the run', sys.stderr.getvalue().strip()[-300:], '')
         finally:

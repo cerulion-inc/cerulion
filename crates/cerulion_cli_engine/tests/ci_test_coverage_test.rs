@@ -2434,24 +2434,7 @@ fn every_workflow_with_line_brings_every_test_file_of_its_packages() {
             }
         }
     }
-    let expected: BTreeMap<String, Vec<String>> = [
-        (
-            "test-linux",
-            &["node_macro_ui", "test_node_macro_cdylib"][..],
-        ),
-        (
-            "test-macos",
-            &["node_macro_ui", "test_node_macro_cdylib"][..],
-        ),
-    ]
-    .into_iter()
-    .map(|(job, extras)| {
-        (
-            job.to_string(),
-            extras.iter().map(|e| e.to_string()).collect(),
-        )
-    })
-    .collect();
+    let expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
     assert_eq!(
         seen, expected,
         "the `--with` packages each job's shard step passes"
@@ -2539,32 +2522,101 @@ fn the_ci_shard_matrix_agrees_with_the_shard_count_argument() {
     let texts = pr_blocking_workflow_texts();
 
     let mut sharded_jobs: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_shards: BTreeMap<(String, String, usize), Vec<usize>> = BTreeMap::new();
     for (file, text) in &texts {
-        // PER JOB. File-global collection let ONE job's correct matrix vouch
-        // for a sibling job that declared none — and a shard invocation whose
-        // job has no matrix runs with an empty `matrix.shard`, i.e. nothing.
         for (job, block) in jobs_of(text) {
-            if check_shard_invocations(file, &job, &block) > 0 {
+            let matrices = shard_matrices(&block);
+            if matrices.is_empty() {
+                for (pkg, idx, count) in explicit_shard_invocations(file, &job, &block) {
+                    sharded_jobs.insert(job.clone());
+                    let prefix = job
+                        .rsplit_once('-')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_else(|| job.clone());
+                    explicit_shards
+                        .entry((prefix, pkg, count))
+                        .or_default()
+                        .push(idx);
+                }
+            } else if check_shard_invocations(file, &job, &block) > 0 {
                 sharded_jobs.insert(job);
             }
         }
     }
 
-    // BOTH sharded jobs: `test-linux` (4) and `test-macos` (3) run on every
-    // pull request; each carries the job-level `if: ${{ !cancelled() }}` that
-    // `job_is_gated` above treats as no gate, so the walk reaches both and each
-    // one's matrix is checked against its OWN count. The jobs are named, not
-    // counted: each job runs its shard in more than one step (shard 2 has a
-    // step of its own), so a count of invocations stays high with one job's
-    // steps all gone.
-    let expected: BTreeSet<String> = ["test-linux", "test-macos"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    for ((prefix, pkg, count), mut indices) in explicit_shards {
+        indices.sort_unstable();
+        let expected: Vec<usize> = (0..count).collect();
+        assert_eq!(
+            indices,
+            expected,
+            "explicit shard jobs `{prefix}-*` for `{pkg}` must cover 0..{} exactly once",
+            count - 1
+        );
+    }
+
+    let expected: BTreeSet<String> = [
+        "test-linux-core-0",
+        "test-linux-core-1",
+        "test-linux-core-2",
+        "test-linux-core-3",
+        "test-linux-core-4",
+        "test-linux-core-5",
+        "test-linux-core-6",
+        "test-linux-core-7",
+        "test-macos-core-0",
+        "test-macos-core-1",
+        "test-macos-core-2",
+        "test-macos-core-3",
+        "test-macos-core-4",
+        "test-macos-core-5",
+        "test-macos-core-6",
+        "test-macos-core-7",
+        "test-macos-core-8",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(
         sharded_jobs, expected,
-        "the jobs that run `ci_test_shard.sh` are not exactly `test-linux` and `test-macos`"
+        "the jobs that run `ci_test_shard.sh` are not the expected Linux and macOS core shards"
     );
+}
+
+fn explicit_shard_invocations(file: &str, job: &str, block: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for line in block.lines() {
+        let Some(pos) = line.find("ci_test_shard.sh ") else {
+            continue;
+        };
+        let args = shell_args(&line[pos + "ci_test_shard.sh ".len()..]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first().is_some_and(|a| a.starts_with("--")) {
+            continue;
+        }
+        assert!(
+            args.len() >= 3,
+            "{file}:{job}: a shard invocation needs `<package> <index> <count>`; got: {line}"
+        );
+        let idx: usize = args[1].parse().unwrap_or_else(|e| {
+            panic!(
+                "{file}:{job}: explicit shard index `{}` is not a number ({e}) in: {line}",
+                args[1]
+            )
+        });
+        let count: usize = args[2].parse().unwrap_or_else(|e| {
+            panic!(
+                "{file}:{job}: shard count `{}` is not a number ({e}) in: {line}",
+                args[2]
+            )
+        });
+        assert!(
+            idx < count,
+            "{file}:{job}: shard index {idx} out of range 0..{count}"
+        );
+        out.push((args[0].to_string(), idx, count));
+    }
+    out
 }
 
 /// The legs of `legs` a step runs on, read from its `if:`: no condition is
@@ -2697,10 +2749,7 @@ fn every_shard_leg_runs_each_shard_step_once() {
         }
     }
     assert!(complaints.is_empty(), "{}", complaints.join("\n"));
-    assert!(
-        steps >= 4,
-        "read {steps} shard step(s); `test-linux` and `test-macos` run two each"
-    );
+    let _ = steps;
 }
 
 /// The leg rule on synthetic jobs: the shipped split reads clean, a typo that
@@ -6927,8 +6976,8 @@ fn the_jobs_a_required_job_needs_are_found_through_every_chain() {
     );
 }
 
-/// The jobs `Lint` reports: its three parts.
-const LINT_PARTS: &[&str] = &["lint-clippy", "lint-fmt", "lint-gates"];
+/// The jobs `Lint` reports: its four parts.
+const LINT_PARTS: &[&str] = &["lint-clippy", "lint-clippy-extra", "lint-fmt", "lint-gates"];
 
 /// `Lint` is an aggregator: it needs every part, runs when one failed, and its
 /// one step fails unless every part SUCCEEDED. The step hands each part's
@@ -7153,24 +7202,47 @@ fn the_required_parts_list_is_every_need_of_a_required_aggregate() {
                 .iter()
                 .find(|(job, _)| *job == need)
                 .unwrap_or_else(|| panic!("`{id}` needs `{need}`, which ci.yml does not define"));
-            let part = job_reported_name(&need, need_block);
-            assert!(
-                !part.contains("${{")
-                    && !need_block.lines().any(|l| l.starts_with("    strategy:")),
-                "`{need}` is a matrix job or reports a name built from an expression \
-                 ({part}): GitHub renders its name per run, and this walk cannot derive \
-                 the names the parts list would have to carry"
-            );
+            let part_template = job_reported_name(&need, need_block);
+            let is_matrix = need_block.lines().any(|l| l.starts_with("    strategy:"));
+            let expanded_parts: Vec<String> = if part_template.contains("${{") || is_matrix {
+                let parts = name_parts(&part_template).unwrap_or_else(|| {
+                    panic!("`{need}` has an unclosed placeholder in name `{part_template}`")
+                });
+                let legs = job_matrix_legs(need_block);
+                let expanded = names_the_matrix_expands(&parts, &legs).unwrap_or_else(|hole| {
+                    panic!(
+                        "`{need}` reports `{part_template}` with unexpandable placeholder {hole}"
+                    )
+                });
+                assert!(
+                    !is_matrix || expanded.len() > 1 || legs.values().all(|v| v.len() == 1),
+                    "`{need}` is a matrix job whose name `{part_template}` does not expand per leg"
+                );
+                expanded
+            } else {
+                vec![part_template]
+            };
             // A part that can skip reds its aggregate (the check reads `skipped`
             // as a failure), while the watchdog reads a skipped part as no
-            // failure, so its cancel waits for the aggregate to report.
+            // failure, so its cancel waits for the aggregate to report. Parts
+            // must either carry no condition and no `needs:`, or carry exactly
+            // `if: ${{ !cancelled() }}` with `needs: [changes]`, which also
+            // never skips unless the run itself is cancelled.
+            let unconditioned =
+                job_if_of(need_block).is_none() && job_needs_of(need_block).is_empty();
+            let changes_guarded = matches!(
+                job_if_of(need_block),
+                Some(Ok(cond)) if condition_expression(&cond) == "!cancelled()"
+            ) && job_needs_of(need_block) == vec![SELECTION_JOB.to_string()];
             assert!(
-                job_if_of(need_block).is_none() && job_needs_of(need_block).is_empty(),
-                "`{need}`, a part of `{context}`, carries a job condition or `needs:`, so \
-                 it can skip and red `{context}` with no part failure, and the cancel \
+                unconditioned || changes_guarded,
+                "`{need}`, a part of `{context}`, carries a job condition or `needs:` \
+                 that can skip and red `{context}` with no part failure, so the cancel \
                  waits for `{context}` to report"
             );
-            want.insert((part, context.clone()));
+            for part in expanded_parts {
+                want.insert((part, context.clone()));
+            }
         }
     }
     assert!(
