@@ -270,7 +270,7 @@ fn a_capture_is_held_back_from_complete_while_a_recording_earns_it() {
          claim, so acquiring one must not upgrade it to one: {capture_text}"
     );
     assert!(
-        capture_text.contains("coverage: NO GAPS"),
+        capture_text.contains("coverage: NO GAPS (channel coverage only)"),
         "…and the verdict is WITHHELD, not ABSENT: an absent `coverage:` line already means \
          something else in this block (a caller who opted out of discovery), and one blank \
          meaning two things is what the contradicting-verdict rule forbids: {capture_text}"

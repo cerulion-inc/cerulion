@@ -3583,13 +3583,21 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             // WHICH qualifier applies is `held_back_by`'s business —
             // a capture's own is stated ABOVE the table, the schema and trace
             // ones BELOW it, and a capture can carry either.
+            let (scope, claim, delivery) = if coverage.window_capture {
+                (
+                    " (channel coverage only)",
+                    "every live producer the recorder enumerated has a channel in this bag,",
+                    " This verdict does not verify frame delivery.",
+                )
+            } else {
+                (
+                    "",
+                    "every live producer the recorder enumerated is in this bag,",
+                    "",
+                )
+            };
             out.push_str(&format!(
-                "coverage: NO GAPS — {} and the verdict is {}.\n",
-                if coverage.window_capture {
-                    "every live producer the recorder enumerated has a channel in this bag,"
-                } else {
-                    "every live producer the recorder enumerated is in this bag,"
-                },
+                "coverage: NO GAPS{scope} — {claim} and the verdict is {}.{delivery}\n",
                 held_back_by(coverage),
             ));
         }
