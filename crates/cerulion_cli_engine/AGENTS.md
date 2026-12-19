@@ -43,4 +43,4 @@ Binary deps: checkout/exact registry pins; checks: cli dossier §11.
 - `proc_macro2::Literal::to_string()` keeps `100_000`, `100u64`, `0xff`;
   use `parse_int_literal`/`syn::LitInt::base10_parse`.
 - Guard NaN, >2^53 widening and lengths.
-`docs/internals/cli.md`: topics/scope/starters/replay/completions/Python (§13)/graph run/profile/partition.
+`docs/internals/cli.md`: CLI contracts and tests. Flashback coverage: `docs/flashback.md`.

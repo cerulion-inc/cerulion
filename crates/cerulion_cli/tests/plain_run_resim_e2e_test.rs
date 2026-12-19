@@ -214,6 +214,7 @@ use cerulion_core::TransportManager;
 use serial_test::serial;
 
 mod mp_support;
+mod saved_checkpoint;
 use mp_support::{
     dylib_file, fixture_cdylib, read_file, send_signal, window_head_occupancy, ChildGuard,
 };
@@ -3287,12 +3288,10 @@ fn capture_loss_indicators(bag: &Path, prefix: &str) -> Option<Vec<String>> {
 /// (`want_coordination`) AND is genuinely mid-run (a
 /// from-start capture would pass the rest of this arm without exercising the
 /// resume) AND claims `resimmable: true`; then `bag play --resim all --verify`
-/// exits 0 TWICE with byte-identical `--report` JSON whose `resume` block names
-/// the anchor step the capture's own first boundary implies (the restore, the
-/// seed, the clock placement and the prefix skip are functions of the
-/// recording); and (the anti-tautology) the SAME capture re-executed against
-/// the PERTURBED ticker exits 1 with a `FRAME-CONTENT DIVERGENCE` naming the
-/// ticker's topic.
+/// exits 0 TWICE with byte-identical `--report` JSON whose `resume` block matches
+/// the saved checkpoint and the first recorded boundary. The same capture
+/// re-executed against the perturbed ticker exits 1 with a
+/// `FRAME-CONTENT DIVERGENCE` naming the ticker's topic.
 ///
 /// The gate is the claim leg 3 adds. The fixture's relay consumes the ticker's
 /// topic and both nodes sit in ONE process group, so a free-run capture carries a
@@ -3520,6 +3519,11 @@ fn one_rank_capture_resims_and_verifies_under(
             serde_json::json!(true),
             "the capture judge's claim, which the resim below must honour: {manifest}"
         );
+        let mut checkpoints = saved_checkpoint::read(&reader, &manifest);
+        assert_eq!(checkpoints.len(), 1, "the capture has one saved worker");
+        let saved = checkpoints
+            .remove(&0)
+            .expect("rank 0 has a saved checkpoint");
         eprintln!(
             "one-rank capture: {frames_not_held} capture(s) discarded as frames-not-held before \
              an accepted one"
@@ -3628,11 +3632,11 @@ fn one_rank_capture_resims_and_verifies_under(
             serde_json::json!(first),
             "the resume begins at the capture's first recorded boundary: {report}"
         );
-        assert_eq!(
-            report["resume"]["anchor_step"],
-            serde_json::json!(first - 1),
-            "…from the anchor taken at the step before it: {report}"
-        );
+        let mut reported: saved_checkpoint::Checkpoint =
+            serde_json::from_value(report["resume"].clone())
+                .expect("the resume reports a checkpoint");
+        reported.nodes.sort_unstable();
+        assert_eq!(reported, saved, "rank 0 must restore its saved checkpoint");
 
         // ------------------------------------------------------------ leg 4
         // The ANTI-TAUTOLOGY: the same capture against a candidate whose ONE
