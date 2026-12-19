@@ -276,6 +276,100 @@ pub fn join_bagd(
     handle.join().expect("the recorder thread must not panic")
 }
 
+/// Signal a recorder's shutdown flag when dropped, including on a panic unwind.
+pub struct ShutdownOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Release a [`cerulion_bagd::WriterStallGate`] (both `engaged` and
+/// `ring_hold_engaged`) when dropped, including on a panic unwind.
+pub struct ReleaseStallOnDrop(Arc<cerulion_bagd::WriterStallGate>);
+
+impl ReleaseStallOnDrop {
+    pub fn new(gate: Arc<cerulion_bagd::WriterStallGate>) -> Self {
+        Self(gate)
+    }
+
+    pub fn release(&self) {
+        self.0.engaged.store(false, Ordering::Release);
+        self.0.ring_hold_engaged.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for ReleaseStallOnDrop {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Unwind-safe guard that releases a [`cerulion_bagd::WriterStallGate`] BEFORE
+/// signalling recorder shutdown, on both normal exit and panic unwind.
+///
+/// Rust drops struct fields in declaration order, so `stall` always clears
+/// `engaged` and `ring_hold_engaged` (Release) before `shutdown` stores `true`
+/// (Release). That prevents a panicking test from signalling shutdown while the
+/// writer thread remains parked inside a stall gate.
+pub struct StallAndShutdownGuard {
+    stall: ReleaseStallOnDrop,
+    shutdown: ShutdownOnDrop,
+}
+
+impl StallAndShutdownGuard {
+    pub fn new(gate: Arc<cerulion_bagd::WriterStallGate>, shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            stall: ReleaseStallOnDrop::new(gate),
+            shutdown: ShutdownOnDrop(shutdown),
+        }
+    }
+}
+
+/// Tracks the last stimulus step reached by a helper thread so a bounded
+/// recorder join can name it if the recorder fails to finalize.
+#[derive(Debug)]
+pub struct StimulusStep(std::sync::Mutex<&'static str>);
+
+impl StimulusStep {
+    pub fn new(initial: &'static str) -> Self {
+        Self(std::sync::Mutex::new(initial))
+    }
+
+    pub fn set(&self, step: &'static str) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = step;
+    }
+
+    pub fn current(&self) -> &'static str {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Join a recorder thread under an explicit `deadline`, failing promptly with a
+/// diagnostic message naming the last [`StimulusStep`] reached if it does not
+/// finalize in time.
+pub fn join_bagd_within<T>(
+    handle: std::thread::JoinHandle<T>,
+    shutdown: &Arc<AtomicBool>,
+    step: &StimulusStep,
+    deadline: Duration,
+    what: &str,
+) -> T {
+    let end = Instant::now() + deadline;
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < end,
+            "{what}: the recorder did not finalize within {deadline:?} \
+             (shutdown={}, last stimulus step: '{}')",
+            shutdown.load(Ordering::Acquire),
+            step.current(),
+        );
+        std::thread::sleep(FILE_POLL_INTERVAL);
+    }
+    handle.join().expect("the recorder thread must not panic")
+}
+
 /// Best-effort cleanup of a bag file + its rotation siblings.
 pub fn cleanup(base: &std::path::Path) {
     let _ = std::fs::remove_file(base);
