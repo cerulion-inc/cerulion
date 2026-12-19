@@ -618,22 +618,12 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
 #[test]
 #[serial]
 fn hz_reports_tick_on_silent_topic() {
-    let topic = unique_topic("hz_silent");
-    let _writer = RawTopicWriter::new(&topic, /* notifying = */ false);
-
-    let handle = spawn_hz(topic.clone());
-
-    // ~2.4s spans two report deadlines (~1s, ~2s).
-    std::thread::sleep(Duration::from_millis(2400));
-
-    let (res, out) = handle.finish();
-    res.expect("topic_hz must return Ok on a silent topic");
-
-    let ticks = out.matches("no messages received").count();
+    let reports = silent_hz_reports(unique_topic("hz_silent"));
     assert!(
-        ticks >= 2,
-        "hz must tick its 1s report on a silent topic (expected >= 2 in ~2.4s); \
-         saw {ticks}:\n{out}"
+        reports
+            .iter()
+            .all(|line| line.starts_with("no messages received ")),
+        "hz must report silence twice: {reports:?}"
     );
 }
 
@@ -837,6 +827,7 @@ fn topic_info_after_one_frame(topic: &str, frame: &[u8]) -> String {
 #[test]
 #[serial]
 fn topic_info_names_known_builtin_schema() {
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("info_known");
     let info = topic_info_after_one_frame(&topic, &build_string_frame(0, 1_000, "info-known"));
     assert!(
@@ -873,6 +864,7 @@ fn topic_info_reports_unknown_hash_with_hint() {
 #[test]
 #[serial]
 fn topic_info_silent_topic_reports_no_messages() {
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
     let topic = unique_topic("info_silent");
     let _writer = RawTopicWriter::new(&topic, true);
     let info = topic_info(&topic, None).expect("topic_info must return Ok on a silent topic");
@@ -933,9 +925,7 @@ fn echo_missing_topic_under_kill_switch_says_network_off() {
 // frames still flow — plus the silence surface itself.
 // ═════════════════════════════════════════════════════════════════════
 
-#[test]
-#[serial]
-fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
+fn silent_hz_reports(topic: String) -> [String; 2] {
     struct TimedLines(mpsc::Sender<(Instant, String)>, Vec<u8>);
     impl std::io::Write for TimedLines {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -957,7 +947,7 @@ fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
         }
     }
 
-    let topic = unique_topic("hz_silence_named");
+    let _guard = EnvGuard::set("CERULION_NETWORK", "off");
     let writer = RawTopicWriter::new(&topic, false);
     let (sender, receiver) = mpsc::channel();
     let connect_deadline = Instant::now() + Duration::from_secs(2);
@@ -965,8 +955,8 @@ fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
         topic_hz(&topic, None, running, &mut TimedLines(sender, Vec::new()))
     });
     let connected = writer.await_connected(1, connect_deadline, || handle.is_finished());
-    let attached_at = Instant::now();
-    let report_deadline = attached_at + Duration::from_millis(2400);
+    let publisher_observed_at = Instant::now();
+    let report_deadline = publisher_observed_at + Duration::from_millis(2400);
     let mut reports = Vec::with_capacity(2);
     if connected {
         for _ in 0..2 {
@@ -987,33 +977,42 @@ fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
         "topic_hz must stop within two heartbeats"
     );
     assert!(connected, "the silent observer did not connect");
-    assert_eq!(
-        reports.len(),
-        2,
-        "expected two silence reports: {reports:?}"
-    );
+    let [(first_at, first), (second_at, second)]: [_; 2] = reports
+        .try_into()
+        .unwrap_or_else(|reports| panic!("expected two silence reports: {reports:?}"));
 
-    let mut previous = attached_at;
-    for (index, (at, line)) in reports.iter().enumerate() {
+    // The publisher can observe the connection after the observer starts its clock.
+    let first_wait = first_at.saturating_duration_since(publisher_observed_at);
+    assert!(
+        first_wait <= Duration::from_millis(1400),
+        "first report took {first_wait:?} after the publisher observed the connection: {first}"
+    );
+    let interval = second_at
+        .checked_duration_since(first_at)
+        .expect("the second report preceded the first");
+    assert!(
+        (Duration::from_millis(750)..=Duration::from_millis(1400)).contains(&interval),
+        "second report was {interval:?} after the first: {second}"
+    );
+    assert!(
+        second_at <= report_deadline,
+        "second report missed the deadline after the publisher observed the connection: {second}"
+    );
+    [first, second]
+}
+
+#[test]
+#[serial]
+fn hz_silent_report_names_the_source_and_the_elapsed_silence() {
+    let reports = silent_hz_reports(unique_topic("hz_silence_named"));
+    for (index, line) in reports.iter().enumerate() {
         let second = index + 1;
-        let interval = at.saturating_duration_since(previous);
-        let since_attachment = at.saturating_duration_since(attached_at);
-        assert!(
-            (Duration::from_millis(750)..=Duration::from_millis(1400)).contains(&interval),
-            "report {second} was {interval:?} after the previous report or attachment \
-             ({since_attachment:?} since attachment): {line}"
-        );
-        assert!(
-            *at <= report_deadline,
-            "report {second} missed the report deadline: {since_attachment:?} after attachment"
-        );
         assert!(
             line.starts_with("no messages received ")
                 && line.contains("attached to a local producer")
                 && line.ends_with(&format!("; 0 decodable frames in {second}s\n")),
             "report {second} must name the local source and elapsed silence: {line}"
         );
-        previous = *at;
     }
 }
 
