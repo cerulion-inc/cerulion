@@ -5693,6 +5693,8 @@ impl StagedFrames {
 struct TapState {
     topic: String,
     sub: DataOnlySubscriber,
+    // Fields drop in order. Keep the source local until the subscriber is gone.
+    _local_lease: Option<cerulion_core::transport::mirror_origin::LocalObservationLease>,
     /// Frames drained since the last flush, in wire order — COPIES, holding no
     /// SHM borrow (see [`StagedFrame`]).
     held: StagedFrames,
@@ -6347,10 +6349,11 @@ fn resolve_recording_schemas(
     pruned
 }
 
-/// Grade against the catalog written to the file. Earlier channels keep their
-/// definitions when a later resolver round supplies a different type or dependency.
+/// Grade channels and remove incompatible hash bindings from the file's catalog.
+/// Earlier channels keep their definitions when a later resolver round supplies
+/// a different type or dependency.
 fn grade_recording_schemas(
-    pruned: &cerulion_bag::BagSchemaCatalog,
+    pruned: &mut cerulion_bag::BagSchemaCatalog,
     topics: &[TopicSchema],
     descriptors: &mut BTreeMap<String, schema_resolve::ChannelDescriptor>,
 ) {
@@ -6399,6 +6402,15 @@ fn grade_recording_schemas(
             }),
         }
     };
+    // A reader joins a hash to a document by name. Keep name-only bindings,
+    // but never point a hash at text that describes a different layout.
+    pruned.hashes.retain(|binding| {
+        describes(&binding.qualified, binding.schema_hash)
+            || !pruned
+                .docs
+                .iter()
+                .any(|doc| doc.qualified == binding.qualified)
+    });
     let mut unnamed: Vec<&str> = Vec::new();
     let mut textless: Vec<&str> = Vec::new();
     for t in topics.iter() {
@@ -6470,7 +6482,7 @@ fn grade_recording_schemas(
 /// * anything else ships the served doc.
 ///
 /// This gate is necessary but not sufficient, and is not asked to be
-/// sufficient: `resolve_recording_schemas` independently RECOMPUTES each
+/// sufficient: `grade_recording_schemas` independently RECOMPUTES each
 /// channel's hash from the closure the bag will actually carry before it will
 /// call that channel describable, so a gap here degrades the GRADE rather than
 /// producing a bag that lies.
@@ -11302,8 +11314,14 @@ fn open_tap(
     attached_late: bool,
     depth_mode: TapDepthMode,
 ) -> Result<TapState, BagdError> {
+    // A discovered subscriber can outlive its publisher. Reserve the local
+    // source before opening the port so a mirror cannot take over the name.
+    let local_lease = match source {
+        TapSource::Discovered => Some(mgr.acquire_local_topic_lease(topic)?),
+        TapSource::Declared => None,
+    };
     // The tap is a DATA-ONLY subscriber — it opens only the
-    // topic's data service, registers NO event listener, and drains SHM via
+    // topic's data service, registers no data notification listener, and drains SHM via
     // `drain_owned` polling. With no listener, the graph publishers' notifier
     // send loop has zero tap connections → zero `SentSample` sends → zero failed
     // sends, structurally, at default sysctls (the storm that ENOSPC-killed the
@@ -11384,6 +11402,7 @@ fn open_tap(
     Ok(TapState {
         topic: topic.to_string(),
         sub,
+        _local_lease: local_lease,
         held: StagedFrames::default(),
         window_harvested: 0,
         staging_full_passes: 0,
@@ -14393,13 +14412,14 @@ impl Recorder {
             .unwrap_or_default();
         let mut sources = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
-        self.resolved_catalog = Arc::new(resolve_recording_schemas(
+        let mut catalog = resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
             &mut sources,
-        ));
-        grade_recording_schemas(&self.resolved_catalog, &topics, &mut descriptors);
+        );
+        grade_recording_schemas(&mut catalog, &topics, &mut descriptors);
+        self.resolved_catalog = Arc::new(catalog);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
         // The writer thread creates + owns the bag (the `!Send`
@@ -14720,7 +14740,7 @@ impl Recorder {
             ));
         }
         grade_recording_schemas(
-            &self.resolved_catalog,
+            Arc::make_mut(&mut self.resolved_catalog),
             &topics,
             &mut self.schema_descriptors,
         );
@@ -18379,13 +18399,13 @@ impl Recorder {
             .unwrap_or_default();
         let mut sources = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
-        let catalog = resolve_recording_schemas(
+        let mut catalog = resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
             &mut sources,
         );
-        grade_recording_schemas(&catalog, &topics, &mut descriptors);
+        grade_recording_schemas(&mut catalog, &topics, &mut descriptors);
         CaptureChannelSet {
             channels: topics,
             catalog,

@@ -73,7 +73,9 @@ backpressure. A silent late tap receives a placeholder at finalization. Each
 file gets its nonempty schema catalog at close, including on rotation. The
 library size cap counts the pending attachment. Earlier definitions take
 precedence, and each new channel's replay grade uses the merged catalog,
-including nested types. With discovery off, the catalog is written at open.
+including nested types. If a definition disagrees with a wire hash, omit the
+hash binding so readers cannot infer decodability from the name alone. Keep
+the channel descriptor. With discovery off, the catalog is written at open.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -266,6 +268,9 @@ by definition and must stay so:
   Discovery also checks the transport marker before admitting a new topic.
   A marker without attribution reports `remote_mirror` with origin unavailable.
   A marker read error reports `attach_failed` and leaves the tap slot free.
+  Each discovered tap acquires a local observation lease before opening the
+  subscriber. The subscriber drops first. This prevents a network injector
+  from replacing a local publisher while the recorder holds the tap.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

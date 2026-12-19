@@ -1480,6 +1480,8 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
 
         let (name, _, _) = descriptor_of(&out, &topic);
         assert_eq!(name, NAME, "[{label}] precondition: the channel was named");
+        let written = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+        assert_eq!(written.name_for_hash(hash), expect_full.then_some(NAME));
         let docs = bag_schema_docs(&out);
         assert!(
             docs.iter().any(|d| d.qualified == NAME),
@@ -1577,6 +1579,8 @@ fn a_closure_that_does_not_recompute_the_channels_hash_is_not_replay_grade() {
     let (name, _, hash) = descriptor_of(&out, &topic);
     assert_eq!(name, NAME, "the catalog's binding named it");
     assert_eq!(hash, stale_hash, "the wire hash is recorded verbatim");
+    let written = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(written.name_for_hash(stale_hash), None);
     let docs = bag_schema_docs(&out);
     assert!(
         docs.iter().any(|d| d.qualified == NAME),
@@ -1809,4 +1813,7 @@ fn check_late_conflict(nested: bool) {
     );
     assert_eq!(coverage.tapped[&late].frames_recorded, 1);
     assert_eq!(coverage.replay_grade, Some(ReplayGrade::Partial));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(old_hash), Some("probe/Leaf"));
+    assert_eq!(catalog.name_for_hash(late_hash), None);
 }

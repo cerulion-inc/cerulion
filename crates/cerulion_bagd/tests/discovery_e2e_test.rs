@@ -2237,6 +2237,69 @@ fn an_open_bag_excludes_a_new_network_mirror_without_registry_attribution() {
 
 #[test]
 #[serial_test::serial]
+fn a_discovered_local_tap_refuses_remote_takeover_until_it_closes() {
+    use cerulion_core::wire::MaxSliceLen;
+
+    let mgr = make_manager(16);
+    let initial = unique_topic("initial");
+    let late = unique_topic("takeover");
+    let out = unique_out("takeover");
+    let ready = unique_out("takeover_ready");
+    let mut first = producer(&mgr, &initial);
+    let cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&initial)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut first, "initial", 1);
+    await_bag_created(&out);
+
+    let mut local = producer(&mgr, &late);
+    await_discovered_tap(&mgr, &late);
+    let before = build_frame(HASH, 0, 1_000, b"local");
+    assert_eq!(local.publish_raw(&before).unwrap(), 1);
+    assert!(await_condition(TAP_ATTACH_DEADLINE, || {
+        std::fs::read(&out)
+            .unwrap()
+            .windows(late.len())
+            .any(|w| w == late.as_bytes())
+    }));
+    drop(local);
+    assert_eq!(mgr.topic_subscriber_count(&late), 1);
+    let remote = || mgr.create_remote_ingress_injector(&late, HASH, MaxSliceLen::const_new(256));
+    let refusal = match remote() {
+        Ok(injector) => {
+            let sent = injector.reinject_raw(&build_frame(HASH, 1, 1_001, b"remote"));
+            finish(handle, &shutdown);
+            let frames = frames_for(&out, &late);
+            panic!(
+                "remote takeover: {sent:?}, recorded {} frames",
+                frames.len()
+            );
+        }
+        Err(error) => error,
+    };
+    assert!(matches!(
+        refusal,
+        cerulion_core::TransportError::MirrorIdentity { .. }
+    ));
+
+    let mut replacement = producer(&mgr, &late);
+    let after = build_frame(HASH, 1, 1_001, b"local replacement");
+    assert_eq!(replacement.publish_raw(&after).unwrap(), 1);
+    finish(handle, &shutdown);
+    drop(replacement);
+    assert_eq!(frames_for(&out, &late), [before, after]);
+    assert_eq!(read_coverage(&out).tapped[&late].frames_recorded, 2);
+    let _released = remote().expect("closing the recorder releases the local source");
+}
+
+#[test]
+#[serial_test::serial]
 fn a_late_channels_catalog_crosses_the_rotation_cap_and_survives_rotation() {
     let mgr = make_manager(16);
     let initial = unique_topic("rotate_initial");

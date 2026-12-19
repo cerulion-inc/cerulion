@@ -50,8 +50,8 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
   (baseline, change, tail or hand-over). Arm-time finds do not start it.
 - BagdSummary::channel_set_closed_after measures max(settle, schema wait). Late channels
   join with their first batch even on deferral. Only finalize gives silent late taps placeholders.
-- Both paths tap iox2_ co-tenants up to DISCOVERY_MAX_TAPS unless off. Check mirror markers first.
-- Grade against the merged catalog and count its bytes toward rotation.
+- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. Check mirrors and hold local leases.
+- Grade the merged catalog, remove incompatible bindings and count its bytes toward rotation.
 - MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
   `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.
 - Mid-run attach MUST use `open_at_live` (`open` refuses a lapped ring); a from-start recorder
