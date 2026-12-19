@@ -960,7 +960,7 @@ A topic that is silent through the whole `--schema-wait-ms` window gets a
 hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
 written.
 
-### Loss is reported, never hidden
+### What sequence gaps tell you
 
 A data-only tap has no listener, so it is never sent late-joiner history: it
 records only what is published after it attaches. The summary reports bagd's own
@@ -976,9 +976,24 @@ per-topic accounting, rendered from its **per-tap** health record so that:
   never happened, so each says why: *UNKNOWN, not zero* / *UNKNOWN by
   construction*.
 
-The bag carries the full detail (including first/last sequence and the
-reconciliation terms) in its `__cerulion/record_health.json` attachment, which
-the summary always names.
+The summary names the bag's `__cerulion/record_health.json` attachment, which
+includes `first_seq`, `last_seq`, and the reconciliation terms.
+
+When gap detection is armed, zero detected gaps means the recorder found no
+skips between the sequence numbers it observed. `last_seq` is the last
+sequence the recorder observed, not the last sequence the publisher sent.
+A short-lived local replacement publisher can exit before an already attached
+recorder receives its final sample. Without a later sequence to reveal the
+gap, `frames_lost` and `gap_events` can both stay at zero.
+
+When you control the publishers, finish publishing but keep them alive.
+Press Ctrl-C in `cerulion bag record` and wait for the `bag record finalized:`
+summary before stopping those publishers. The summary does not confirm that
+the final sample arrived. A delay or a publisher's recipient count does not
+prove delivery. To verify capture, check the finalized MCAP for the expected
+final payload on that topic. Identify the payload independently of the
+recording, using a value that distinguishes the final sample from earlier
+samples and samples from other publishers.
 
 ---
 
@@ -1841,6 +1856,7 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 
 | Limit | Why | Remedy |
 |---|---|---|
+| [A recording can miss its final sample with no detected gap](#what-sequence-gaps-tell-you) | A gap needs a later observed sequence. | Press Ctrl-C in `cerulion bag record` and wait for `bag record finalized:` before stopping publishers you control. Check the expected final payload in the finalized MCAP when it matters. |
 | Playback is not confined to this machine: its frames reach every consumer of those topics here, and while `cerulion-netd` exports one of those topics for another run, every machine netd serves receives that topic's frames too | Playback publishes onto this machine's shared-memory namespace under the recorded topic names, so whatever reads those topics on this machine receives the frames, netd's egress included; under `CERULION_LAN_ACCESS=open` netd also serves any live topic a peer demands by name, and `cerulion-remoted` streams any topic a paired desk with observe access demands; a `cerulion graph run` with an enabled `network:` block runs its own gateway, which serves the topics its `egress:` marks `external: true`, and a `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach` that cannot use `cerulion-netd` runs its own permissive gateway, which serves any live topic a peer demands by name | To keep a bag's frames on this machine, play it while no Cerulion process here serves topics to the network: no `cerulion-vizd` unless it was started with exactly `CERULION_NETD_NETWORK=off`, no `cerulion-netd` unless it was started that way, no `cerulion-remoted`, and every `cerulion graph run`, `cerulion node run` and `cerulion ros2 attach` here running local-only (`--local` on `graph run` and `node run`, or `CERULION_NETWORK=off` for any of them). `cerulion viz` starts vizd; it runs until it is sent SIGINT or SIGTERM and starts `cerulion-netd` again within seconds of netd stopping, so stop vizd before netd. With neither daemon running, `CERULION_NETD_NETWORK=off CERULION_VIZD_NETWORK=off cerulion viz <TOPIC>` starts both local-only, and `cerulion topic echo --local` starts no daemon. A networked `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach`, `cerulion viz`, and `cerulion topic` and `cerulion schema info` commands that reach the network start netd when it is not running; it then stays up until nothing has been connected to it for its idle grace (30 s by default; each `daemon.netd` check of `cerulion doctor` restarts that wait), and never exits on its own if it was started with `CERULION_NETD_LISTEN` set |
 | Inter-topic alignment comes from file position, so it is accurate to the recorder's flush window (~100 ms), not better | Cross-channel stamp comparison is the forbidden operation: stamps from different producers share no number line | None: inherent to the design |
 | A channel behind by more than 16 of its own deltas fast-forwards at up to 4x its recorded rate until it catches up | The deficit is carried in full so alignment is preserved; only the RATE is bounded, using the channel's own cadence. Routine write-batching deficits fall inside the free window and cost no wall time | None: inherent to the trade-off (the alternative is an unbounded backlog dump) |
