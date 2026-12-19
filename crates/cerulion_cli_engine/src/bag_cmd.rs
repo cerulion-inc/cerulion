@@ -3961,8 +3961,9 @@ pub fn render_scan(
         out.push_str(&format!(
             "\nnote: {} topic(s) carry a type this machine never compiled, and the BAG carries \
              its definition: {}.\n  \
-             `cerulion bag play` offers these .msg definitions to `cerulion-vizd`. Rendering requires \
-             a matching schema hash. Missing nested types or overrides of built-in types can prevent a match.\n",
+             `cerulion bag play` offers .msg definitions for selected topics and their dependencies \
+             to `cerulion-vizd`. Rendering requires a matching schema hash. Missing nested types \
+             or overrides of built-in types can prevent a match.\n",
             from_bag.len(),
             from_bag.join(", ")
         ));
@@ -4861,7 +4862,7 @@ fn spawn_schema_offer(
                                         accepted,
                                         offered = docs.len(),
                                         "bag play: handed the bag's schema definitions to \
-                                     cerulion-vizd — rendering still requires matching schema hashes"
+                                         cerulion-vizd. Rendering still requires matching schema hashes."
                                     );
                                 }
                                 if !rejected.is_empty() && !rejection_announced {
@@ -9951,6 +9952,10 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("decode and render here"), "{report}");
+        assert!(
+            report.contains("offers .msg definitions for selected topics and their dependencies"),
+            "{report}"
+        );
         assert!(report.contains("nested types"), "{report}");
     }
 
@@ -10125,7 +10130,7 @@ mod tests {
         assert!(!ok.contains("under a BUILT-IN name"), "{ok}");
         assert!(
             bag_doc_is_custom_msg(Some(&custom), "go/Image"),
-            "a custom name passes the name check — the predicate is not stuck at false"
+            "a custom .msg name should pass the viewer's name check"
         );
     }
 
