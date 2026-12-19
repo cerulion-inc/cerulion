@@ -15590,11 +15590,6 @@ fn decode_enforcement_read(
 /// "no coverage" shapes rather than with a guess, so a hole shows up as a
 /// reported stand-down instead of a schedule nobody can justify.
 #[allow(clippy::too_many_lines)]
-// EIGHTEEN arguments. `roles_stamped` is a per-BAG contract term resolved once
-// at `run_engine` entry beside `coordination`, so it arrives the same way every
-// other pass input does.
-// Bundling the other borrows into a struct only to satisfy the ceiling would not
-// make the function clearer.
 #[allow(clippy::too_many_arguments)]
 fn prepare_pass_verification(
     plan: &RankPlan,
@@ -15604,6 +15599,7 @@ fn prepare_pass_verification(
     config: &GraphConfig,
     node_infos: &IndexMap<String, cerulion_core::graph::NodeInfo>,
     inject_topics: &[String],
+    skipped_prefix: &BTreeMap<String, usize>,
     // The graph-produced topics this rank both produces and
     // consumes: the edges whose recorded reads the gate ENFORCES. Empty on
     // every lockstep pass and on every rank split that keeps a producer and its
@@ -16192,7 +16188,9 @@ fn prepare_pass_verification(
             frames,
             edges,
         };
-        let mut topic_plan = replay_inject::plan_topic_injection(&replay, &local_producers);
+        let origin = skipped_prefix.get(topic).copied().unwrap_or(0);
+        let mut topic_plan =
+            replay_inject::plan_topic_injection_inner(&replay, &local_producers, origin, false);
         // A `--duration` cut before the topic's first read leaves no edge to
         // steer from. When the rank reads the topic past the cut, the window
         // read nothing, so the topic is steered empty rather than stood down to
@@ -16212,7 +16210,12 @@ fn prepare_pass_verification(
                     end,
                 )?
             {
-                topic_plan = replay_inject::plan_topic_injection_covered(&replay, &local_producers);
+                topic_plan = replay_inject::plan_topic_injection_inner(
+                    &replay,
+                    &local_producers,
+                    origin,
+                    true,
+                );
             }
         }
         // Steered or not, the injector re-publishes these frames by their
@@ -17143,6 +17146,7 @@ fn plan_pass_verification(
         pass.config,
         pass.node_infos,
         &topics.inject_topics,
+        pass.skipped_prefix,
         &topics.enforce_topics,
         pass.roles_stamped,
         pass.kind_width,
@@ -25037,15 +25041,12 @@ struct Injector {
     /// Frames the steered schedule named past the topic's recorded total —
     /// planned but never injected, because the feed provably cannot serve them.
     over_planned: usize,
-    /// How many frames this injector has POPPED off the shared
-    /// feed — the position of its next unread frame in the topic's file order.
+    /// The next unread frame's ordinal in the whole recording, including
+    /// the prefix the feed skipped on resume.
     ///
-    /// Distinct from `injected`, which counts frames PUBLISHED: the two
-    /// diverge only on the intra-step slot path, which walks PAST a frame a
-    /// LOCAL producer publishes live (see `stage_slot_frames`).
-    /// Maintained on every arm. The recorded-clock window arm injects every
-    /// frame it pops, so there it is the frame index [`DriverCopies::count`]
-    /// reads, and a steered topic never takes that arm.
+    /// Unlike `injected`, this also counts frames passed over for local
+    /// producers. [`DriverCopies::count`] uses this ordinal on the
+    /// recorded-clock path.
     feed_position: usize,
     /// Frames walked past on the feed because a LOCAL producer
     /// publishes them — report-only, and structurally zero until a co-located
@@ -27135,44 +27136,8 @@ fn open_injectors(
     transport: &Arc<TransportManager>,
     external: &[String],
     recorded_messages: &RecordedMessages,
-    // See `open_captures`. An injector that counted frames the
-    // feed will never hand it would think the topic still had more to serve,
-    // defeating the walk-to-EOF guard — so the count is read from the SAME
-    // map the feed skips by, whatever that map holds.
-    //
-    // The lookup is NOT always zero (the claim that once
-    // stood here was wrong): an EXTERNAL topic's resume prefix is chained into this
-    // map, and `inject_topics.extend` walks PRODUCED topics on a split
-    // multi-publisher pass. And it seeds TWO things, not one: the exhaustion
-    // count AND `feed_position`. `DueFrame::frame_index` is a WHOLE-RECORDING
-    // ordinal (`collect_topic_frame_index` walks with no skip) while the feed
-    // starts POST-skip (`FrameFeed::ensure_front` discards `pending_skip`
-    // first), so a cursor that started at 0 would walk `frame_index` frames
-    // past a post-skip front and over-advance by the prefix on every planned
-    // injection.
-    //
-    // Skip and steer now reach one pass together — a one-worker-rank free-run
-    // bag resumes mid-run, so its external topics carry a skip on the pass
-    // whose read log plans their injection. What they do NOT yet do is drive
-    // one topic together, and the reason is no longer a chain of distant gates:
-    // `plan_topic_injection`'s own positional cursor counts a topic's frames
-    // from ordinal 0, while a resumed pass's read log names frames from the
-    // skipped prefix on, so the planner reads the two as disagreeing about the
-    // stream and stands the topic down (`join_mismatch`) onto the
-    // recorded-clock window. MEASURED, and pinned by
-    // `a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix`, which
-    // fails the day that origin moves.
-    //
-    // So the seed below is DEFENSIVE, and it is right for a reason that does
-    // not depend on which arm drives: the two numbers are ordinals of the SAME
-    // stream — this topic's frames in file order as `RecordedMessages` holds
-    // them, counted from frame 0 with no skip. `frame_index` is that ordinal by
-    // construction; every contributor to `skipped_prefix` (the pre-anchor
-    // produced split, the capture-window prefix, the service cursor) names a
-    // LEADING run of that same stream, and `FrameFeed` discards exactly that
-    // many, so the feed's front IS ordinal `skipped_prefix[topic]`. Seeding the
-    // cursor there states the front's ordinal rather than assuming it is zero,
-    // which is what puts both walks on ONE origin.
+    // The feed discards this prefix, but the schedule uses whole-recording
+    // ordinals. Seed the injector's position with the feed's first ordinal.
     skipped_prefix: &BTreeMap<String, usize>,
     // The read-log-steered schedules this pass planned, keyed by
     // topic. EMPTY on every lockstep replay and on every free-run topic that
