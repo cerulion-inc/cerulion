@@ -5,8 +5,10 @@ use std::path::Path;
 use std::process::Command;
 
 use cerulion_bag::{
-    BagReader, BagWriter, BagWriterConfig, TopicSchema, TraceRingRecord, SCHEDULER_TRACE_TOPIC,
+    BagReader, BagWriter, BagWriterConfig, ProducerAttribution, ProducerRecord, TopicSchema,
+    TraceRingRecord, FRAME_PRODUCERS_TOPIC, SCHEDULER_TRACE_TOPIC,
 };
+use cerulion_bagd::{RecordCoverage, TapSource, TappedTopic, RECORD_COVERAGE_ATTACHMENT};
 use cerulion_cli_engine::bag_cmd::{read_flashback_manifest, FlashbackReading};
 use cerulion_core::wire::WireHeader;
 
@@ -62,7 +64,7 @@ fn offline_cli() -> Command {
 }
 
 #[test]
-fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
+fn a_slice_separates_source_coverage_and_replay_claims_from_its_own_frames() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.mcap");
     let slice = dir.path().join("slice.mcap");
@@ -70,14 +72,44 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
     let mut writer = BagWriter::create(
         &source,
         BagWriterConfig::default(),
-        &[TopicSchema {
-            topic: "/sensor".into(),
+        &["/late", "/sensor"].map(|topic| TopicSchema {
+            topic: topic.into(),
             schema_name: "sensor/Reading".into(),
             schema_hash: 0xabcd,
             wire_fixed_size: 41,
-        }],
+        }),
     )
     .unwrap();
+    let coverage = serde_json::to_vec(&RecordCoverage {
+        version: cerulion_bagd::RECORD_COVERAGE_VERSION,
+        window_capture: true,
+        tapped: [("/late", 1), ("/sensor", 2)]
+            .map(|(topic, frames_recorded)| {
+                (
+                    topic.into(),
+                    TappedTopic {
+                        source: TapSource::Discovered,
+                        frames_recorded,
+                        attached_late: true,
+                        prefix_lost: None,
+                        schema_source: None,
+                    },
+                )
+            })
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    writer
+        .write_attachment(
+            RECORD_COVERAGE_ATTACHMENT,
+            "application/json",
+            0,
+            0,
+            &coverage,
+        )
+        .unwrap();
     let manifest = br#"{
         "causes": [{"kind": "manual", "subject": "", "detail": "calibration"}],
         "causes_dropped": 4, "causes_dropped_exact": false,
@@ -112,14 +144,30 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
             },
         )
         .unwrap();
-    let mut header = WireHeader::new(0xabcd, 1, 200);
-    header.total_size = (WireHeader::SIZE + 1) as u32;
-    writer
-        .write_message("/sensor", 1, 200, 200, &[header.as_bytes(), &[7]])
-        .unwrap();
+    for (topic, seq, log_time, wire_time) in [
+        ("/late", 1, 150, 1_500),
+        ("/sensor", 1, 175, 1_750),
+        ("/sensor", 2, 200, 2_000),
+    ] {
+        let mut header = WireHeader::new(0xabcd, seq, wire_time);
+        header.total_size = (WireHeader::SIZE + 1) as u32;
+        writer
+            .write_message(topic, seq, log_time, wire_time, &[header.as_bytes(), &[7]])
+            .unwrap();
+    }
     writer.finalize().unwrap();
 
     let original = info(&source);
+    for row in [
+        "/late: start of stream unknown; first observed wire timestamp: 1500 ns.",
+        "/sensor: start of stream unknown; first observed wire timestamp: 1750 ns.",
+    ] {
+        assert!(original.contains(row), "{original}");
+    }
+    assert!(
+        !original.contains("describes the source capture"),
+        "{original}"
+    );
     assert!(
         original.contains("recorded replay eligibility: yes (replay not run)"),
         "{original}"
@@ -133,7 +181,7 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
         .arg(&source)
         .arg("-o")
         .arg(&slice)
-        .args(["--t0", "200"])
+        .args(["--t0", "200", "--topics", "/sensor"])
         .output()
         .unwrap();
     assert!(
@@ -150,7 +198,10 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
             .map(|message| message.unwrap().topic.to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(topics(&source), [SCHEDULER_TRACE_TOPIC, "/sensor"]);
+    assert_eq!(
+        topics(&source),
+        [SCHEDULER_TRACE_TOPIC, "/late", "/sensor", "/sensor"]
+    );
     assert_eq!(topics(&slice), ["/sensor"]);
     assert_eq!(
         BagReader::open(&slice)
@@ -177,6 +228,14 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
     assert_eq!(topics(&migrated), ["/sensor"]);
     for path in [&slice, &migrated] {
         let reader = BagReader::open(path).unwrap();
+        assert_eq!(
+            reader
+                .attachment(RECORD_COVERAGE_ATTACHMENT)
+                .unwrap()
+                .unwrap()
+                .data,
+            coverage
+        );
         let FlashbackReading::SourceOnly(evidence) = read_flashback_manifest(&reader) else {
             panic!("a derived bag must mark copied Flashback evidence as source-only");
         };
@@ -186,7 +245,45 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
             (Some(4), Some(false))
         );
         let report = info(path);
-        assert!(report.contains("flashback source capture:"), "{report}");
+        let (file, source_metadata) = report
+            .split_once("Recording metadata below describes the source capture.")
+            .unwrap_or_else(|| panic!("source coverage has no scope label: {report}"));
+        assert!(
+            file.contains("late source observations in this file"),
+            "{report}"
+        );
+        assert!(
+            file.contains("/late: start of stream unknown; no frame observed in this file."),
+            "{report}"
+        );
+        assert!(
+            file.contains(
+                "/sensor: start of stream unknown; first observed wire timestamp: 2000 ns."
+            ),
+            "{report}"
+        );
+        assert!(
+            !source_metadata.contains("start of stream unknown"),
+            "{report}"
+        );
+        for expected in ["/late 1 discovered", "/sensor 2 discovered"] {
+            assert!(
+                source_metadata.lines().any(|line| line
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    == expected),
+                "{report}"
+            );
+        }
+        assert!(
+            !report.contains("no frame observed in this capture"),
+            "{report}"
+        );
+        assert!(
+            source_metadata.contains("flashback source capture:"),
+            "{report}"
+        );
         assert!(report.contains("manual: calibration"), "{report}");
         assert!(
             report.contains("omitted distinct triggers: at least 1, at most 4"),
@@ -199,6 +296,84 @@ fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
         assert!(!report.contains("eligibility: yes"), "{report}");
         assert!(!report.contains("--resim"), "{report}");
     }
+}
+
+#[test]
+fn migrated_capture_places_in_place_producer_counts_before_source_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mcap");
+    let migrated = dir.path().join("migrated.mcap");
+    let mut writer = BagWriter::create(
+        &source,
+        BagWriterConfig::default(),
+        &[TopicSchema {
+            topic: "/shared".into(),
+            schema_name: "sensor/Reading".into(),
+            schema_hash: 0xabcd,
+            wire_fixed_size: 41,
+        }],
+    )
+    .unwrap();
+    let manifest = br#"{
+        "causes": [{"kind": "manual", "subject": "", "detail": "multi-writer"}],
+        "anchor": {"resimmable": false, "resimmable_reason": "No scheduler trace."}
+    }"#;
+    writer
+        .write_attachment(
+            "__cerulion/flashback.json",
+            "application/json",
+            0,
+            0,
+            manifest,
+        )
+        .unwrap();
+    writer
+        .write_attachment(
+            "graph.yaml",
+            "application/yaml",
+            0,
+            0,
+            b"name: legacy\nprefix: replaytest\nnodes:\n  - id: pub1\n    type: test_pub\n    policy:\n      depth: 4\n",
+        )
+        .unwrap();
+    let mut header = WireHeader::new(0xabcd, 1, 200);
+    header.total_size = (WireHeader::SIZE + 1) as u32;
+    writer
+        .write_message("/shared", 1, 200, 200, &[header.as_bytes(), &[7]])
+        .unwrap();
+    let shared_channel_id = writer.channel_id("/shared").unwrap();
+    let record = ProducerRecord {
+        attribution: ProducerAttribution::FrameLabel { frame_index: 0 },
+        channel_id: shared_channel_id,
+        publisher_id: 1,
+    };
+    writer
+        .write_message(FRAME_PRODUCERS_TOPIC, 1, 200, 200, &[&record.encode()])
+        .unwrap();
+    writer.finalize().unwrap();
+
+    let out = offline_cli()
+        .args(["bag", "migrate"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&migrated)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report = info(&migrated);
+    let (file, source_metadata) = report
+        .split_once("Recording metadata below describes the source capture.")
+        .unwrap_or_else(|| panic!("source metadata banner missing: {report}"));
+    assert!(file.contains("producers in this file:"), "{report}");
+    assert!(file.contains("/shared"), "{report}");
+    assert!(file.contains("1 labelled frame(s)"), "{report}");
+    assert!(!source_metadata.contains("producers"), "{report}");
 }
 
 #[test]

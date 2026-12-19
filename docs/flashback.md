@@ -207,7 +207,11 @@ identifies a capture but cannot read that evidence, it reports it as unknown.
 It reports how many distinct triggers the recorder omitted when that count
 is available, and labels an inexact count as a bound. If you slice or migrate
 the bag, the copied manifest describes the source capture. It cannot tell
-you whether the derived file is eligible for replay.
+you whether the derived file is eligible for replay. For a late tap, the
+first observed wire timestamp and any report of missing frames apply to
+the file you opened. In a slice, filtering can move that first observation
+later or remove all frames for the topic.
+
 Beyond the frames, a capture carries:
 
 | Attachment | What it holds |
