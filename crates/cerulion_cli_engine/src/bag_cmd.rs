@@ -189,8 +189,8 @@ pub struct ChannelScan {
     pub frames: u64,
     /// The largest frame (full wire frame: 40-byte header + payload) in bytes.
     pub max_frame_len: usize,
-    /// The first and last MCAP `log_time` seen, in ns. `None` for an empty
-    /// channel.
+    /// The first and last wire timestamps seen, in ns. `None` if no frame
+    /// supplies one.
     pub first_log_time: Option<u64>,
     /// See [`ChannelScan::first_log_time`].
     pub last_log_time: Option<u64>,
@@ -1252,6 +1252,9 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     let ros2 = read_ros2_entries(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
     out.push_str(&render_coverage_section(&coverage));
+    if let CoverageReading::Present(coverage) = &coverage {
+        render_capture_late_taps(&mut out, coverage, &scan.channels);
+    }
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
     out.push_str(&render_flashback_section(&flashback));
@@ -2963,6 +2966,54 @@ pub fn render_coverage_section(reading: &CoverageReading) -> String {
     }
 }
 
+fn render_capture_late_taps(
+    out: &mut String,
+    coverage: &cerulion_bagd::RecordCoverage,
+    channels: &[ChannelScan],
+) {
+    use std::fmt::Write as _;
+
+    if !coverage.window_capture {
+        return;
+    }
+    let mut late = coverage
+        .tapped
+        .iter()
+        .filter(|(_, tap)| tap.attached_late)
+        .peekable();
+    if late.peek().is_none() {
+        return;
+    }
+    out.push_str("late source coverage (taps attached after recording started):\n");
+    for (topic, _) in late {
+        let channel = channels
+            .binary_search_by(|channel| channel.topic.cmp(topic))
+            .ok()
+            .map(|i| &channels[i]);
+        write!(
+            out,
+            "  {}: start of stream unknown; ",
+            crate::topic_cmd::sanitize_display(topic)
+        )
+        .expect("write to String");
+        match channel {
+            Some(channel) if channel.frames > 0 => {
+                if let Some(ns) = channel.first_log_time {
+                    writeln!(out, "first observed wire timestamp: {ns} ns.")
+                        .expect("write to String");
+                } else {
+                    out.push_str("frames observed, but no readable wire timestamp.\n");
+                }
+            }
+            _ => out.push_str("no frame observed in this capture.\n"),
+        }
+    }
+    out.push_str(
+        "  If you can repeat the operation, confirm a test frame appears in a capture \
+         before retrying.\n",
+    );
+}
+
 /// The environment variable that widens bagd's discovery SETTLE window —
 /// re-exported from the crate that OWNS it (and that reads it), never respelled
 /// here, so the remedy this renderer prints cannot name a variable bagd stopped
@@ -3280,15 +3331,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
         // data-only tap requests no late-joiner history, so whatever that
         // producer emitted earlier is simply not in the bag.
         //
-        // NOT on a capture. `attached_late` means "the tap attached
-        // after this RECORDER armed", and the always-on window recorder is
-        // spawned before the graph it watches — so on a capture essentially
-        // EVERY row carries it, while saying nothing about whether the WINDOW
-        // begins at that topic's first frame (it never does, on any row). A
-        // marker that is universally true teaches an operator to skim rows,
-        // which is the same argument `is_incomplete`'s own docs make for not
-        // escalating on a condition every real recording meets. The general fact
-        // is stated ONCE, in the capture sentence above.
+        // For a capture, bag info reports the first observation from the
+        // saved frames alongside the manifest's late tap marker.
         let late = if tap.attached_late && !coverage.window_capture {
             "  [attached after the recording started — no back-fill]"
         } else {
