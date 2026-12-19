@@ -3597,6 +3597,13 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
                 "coverage: COMPLETE — every live producer the recorder enumerated is in this \
                  bag.\n",
             );
+        } else if coverage.enumerated && coverage.window_capture {
+            out.push_str(&format!(
+                "coverage: NO GAPS (channel coverage only). Every live producer the recorder \
+                 enumerated has a channel in this bag. The verdict is {}. This verdict does not \
+                 verify frame delivery.\n",
+                held_back_by(coverage),
+            ));
         } else if coverage.enumerated {
             // The qualified verdict, which exists so
             // that an ABSENT `coverage:` line keeps exactly ONE meaning.
@@ -3627,21 +3634,9 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             // WHICH qualifier applies is `held_back_by`'s business —
             // a capture's own is stated ABOVE the table, the schema and trace
             // ones BELOW it, and a capture can carry either.
-            let (scope, claim, delivery) = if coverage.window_capture {
-                (
-                    " (channel coverage only)",
-                    "every live producer the recorder enumerated has a channel in this bag,",
-                    " This verdict does not verify frame delivery.",
-                )
-            } else {
-                (
-                    "",
-                    "every live producer the recorder enumerated is in this bag,",
-                    "",
-                )
-            };
             out.push_str(&format!(
-                "coverage: NO GAPS{scope} — {claim} and the verdict is {}.{delivery}\n",
+                "coverage: NO GAPS — {} and the verdict is {}.\n",
+                "every live producer the recorder enumerated is in this bag,",
                 held_back_by(coverage),
             ));
         }
