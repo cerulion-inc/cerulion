@@ -2497,6 +2497,11 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             tap_budget_bytes,
         }
     });
+    if config.flashback.is_some() {
+        let raw = std::env::var_os(verdict_observer::FLASHBACK_STALL_EXCLUDE_TOPICS_ENV);
+        config.flashback_stall_exclusions =
+            verdict_observer::parse_stall_exclusions(raw.as_deref());
+    }
 
     // See `explicit_topic_selection` above + the flag's own doc.
     let env_off = discovery_disabled_by_env();
@@ -2576,8 +2581,8 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
              frames_lost cannot see, having no baseline to compare against yet); headerless frames \
              carry fabricated seq/time 0; untapped counts LIVE producers absent from the bag \
              entirely; mirrors_established=Some(false) means a topic IN the bag may be another \
-             robot's mirrored stream — see the record_health.json + record_coverage.json \
-             attachments"
+             robot's mirrored stream. See the attachment fields in the finalization warning \
+             above, if listed"
         );
     } else {
         tracing::info!(
@@ -2786,6 +2791,8 @@ pub struct BagdConfig {
     /// window on for a caller who did not ask for it is exactly the silent
     /// inference this crate refuses.
     pub flashback: Option<flashback_plane::FlashbackSettings>,
+    /// Exact topic names that cannot start an automatic Flashback stall capture.
+    pub flashback_stall_exclusions: BTreeSet<String>,
     /// The RECORDING MACHINE's schema knowledge — every custom type it
     /// can resolve, with its verbatim text and its `schema_hash` → name binding.
     /// The recorder does two things with it, at channel registration and file close:
@@ -3325,6 +3332,7 @@ impl BagdConfig {
             compression: cerulion_bag::ChunkCompression::None,
             attachments: Vec::new(),
             flashback: None,
+            flashback_stall_exclusions: BTreeSet::new(),
             schema_catalog: None,
             // See the field's doc: the USER-FACING default is ON (resolved by
             // `resolve_discovery` at the CLI, where the tap set's provenance is
@@ -3746,7 +3754,7 @@ pub struct RecordCoverage {
     /// — different situations with different remedies.
     #[serde(default)]
     pub discovery_requested: bool,
-    /// How many live-topic enumerations FAILED during this recording.
+    /// Failed live-topic scans plus one failure per discovery worker interruption.
     ///
     /// `> 0` means the untapped list is incomplete by an unknown amount, which
     /// is why it escalates the terminal line exactly like a coverage gap.
@@ -11794,7 +11802,7 @@ impl Recorder {
         // call sites already hold an `Arc`, so this is a widening rather than a
         // new requirement — every existing `mgr.` use auto-derefs unchanged.
         mgr: &Arc<TransportManager>,
-        cfg: BagdConfig,
+        mut cfg: BagdConfig,
         shutdown: &AtomicBool,
     ) -> Result<Self, BagdError> {
         // A WINDOW recorder may legitimately declare NOTHING.
@@ -12177,9 +12185,10 @@ impl Recorder {
         // condition is on — the gate refusing kinds under one posture while the
         // observer withholds conditions under another.
         let verdict = flashback.as_ref().map(|plane| {
-            verdict_observer::VerdictObserver::with_posture(
+            verdict_observer::VerdictObserver::with_stall_exclusions(
                 Arc::clone(mgr),
                 plane.settings().posture,
+                std::mem::take(&mut cfg.flashback_stall_exclusions),
             )
         });
         if let Some(v) = verdict.as_ref() {
@@ -13221,9 +13230,9 @@ impl Recorder {
     /// Tap what the recording is not yet covering — "data is truth"
     /// (Principle #2) applied to the recorder's own topic universe.
     ///
-    /// Takes an ALREADY-COMPLETED enumeration so the caller decides where the
-    /// directory walk happens (the drive loop's comes off a worker
-    /// thread, arm time's is inline). It judges a scan and never performs one:
+    /// Takes an already completed enumeration. The caller decides where the
+    /// directory walk happens (on the worker during recording, inline at arm
+    /// time). It judges a scan and never performs one:
     /// the enumeration bookkeeping is here, the decision is `plan_and_attach`,
     /// which the refused-attach retry shares.
     ///
@@ -19387,7 +19396,8 @@ pub fn run_bagd(
         tracing::info!(ready_file = %ready.display(), "bagd wrote ready-file");
     }
 
-    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown) {
+    let scanner = discovery_scan::DiscoveryScanner::start(&mgr, rec.cfg.discover_live);
+    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown, scanner) {
         // The single error choke point: every
         // error class that escapes the loop (tap drain, ring drain incl.
         // RingOverrun, writer creation, flush, rotation) salvages already-held
@@ -19445,7 +19455,15 @@ pub fn run_bagd(
                 || summary.frames_lost > 0
                 || coverage_incomplete
             {
+                let wrote_continuous = !summary.bag_paths.is_empty();
+                let wrote_flashback = rec
+                    .flashback
+                    .as_ref()
+                    .is_some_and(|plane| plane.stats().captures_written > 0);
                 tracing::warn!(
+                    continuous_health_attachment = wrote_continuous.then_some(RECORD_HEALTH_ATTACHMENT),
+                    flashback_health_attachment = wrote_flashback.then_some(CAPTURE_RECORDER_HEALTH_ATTACHMENT),
+                    coverage_attachment = (wrote_continuous || wrote_flashback).then_some(RECORD_COVERAGE_ATTACHMENT),
                     files = summary.bag_paths.len(),
                     messages = summary.messages,
                     chunks = summary.chunks,
@@ -19464,8 +19482,8 @@ pub fn run_bagd(
                      compare against yet); headerless frames carry fabricated seq/time 0; \
                      untapped counts LIVE producers absent from the bag entirely; \
                      mirrors_established=Some(false) means a topic IN the bag may be another \
-                     robot's mirrored stream — see the record_health.json + \
-                     record_coverage.json attachments"
+                     robot's mirrored stream. See the listed health and coverage attachments, \
+                     if any"
                 );
             } else {
                 // Clean finalize: `debug!`. The same counters print once more
@@ -19537,6 +19555,7 @@ fn drive_loop(
     rec: &mut Recorder,
     mgr: &Arc<TransportManager>,
     shutdown: &AtomicBool,
+    mut scanner: discovery_scan::DiscoveryScanner,
 ) -> Result<(), BagdError> {
     let start = Instant::now();
     // Hand the recorder the ONE clock the settle hold is measured
@@ -19552,15 +19571,6 @@ fn drive_loop(
     let mut last_status = Instant::now();
     // The absorbance verdict's own throttle mark.
     let mut last_absorbance = Instant::now();
-    // Live-topic discovery. An OBSERVATION of the machine, not part
-    // of the write path, and it has no clock at all: a worker thread blocks on
-    // a kernel watch of the iceoryx2 service directory and enumerates when
-    // something actually changes. The loop consumes whatever that worker has
-    // published (O(1)) and never walks the directory itself - a walk costs
-    // 117.5 ms at 86 live topics and overflowed the fast topics' queues while it
-    // ran. The one-apply-per-enumeration rule and every decision a scan feeds
-    // are unchanged; see `discovery_scan`.
-    let mut scanner = discovery_scan::DiscoveryScanner::start(mgr, rec.cfg.discover_live);
     // The state-ring sweep's own cadence clock. `None` so pass 1
     // sweeps immediately — a mid-run attach's rings are already there and
     // waiting a full interval for them would only delay the first anchor.
@@ -19711,10 +19721,7 @@ fn drive_loop(
         // `ensure_writer` so a producer that appeared during the schema-wait
         // grace still gets a channel in the bag.
         //
-        // `next_scan` is a mutex take on the shipping path — the walk
-        // itself happened on the worker thread, and only because the service
-        // directory changed. It hands back at most ONE scan per enumeration, so
-        // the loop can never be handed the same snapshot twice.
+        // The worker hands off each completed snapshot at most once.
         if let Some(scan) = scanner.next_scan(mgr) {
             // A PLANNED scan re-tried the refused attaches itself.
             if rec.apply_discovery(mgr, scan) {
@@ -19726,6 +19733,9 @@ fn drive_loop(
             // file in the service directory, so nothing prompts a walk.
             last_attach_retry = Some(Instant::now());
             let _replanned = rec.retry_refused_attaches(mgr);
+        }
+        if scanner.observe_worker_interruption() {
+            rec.enumeration_failures += 1;
         }
         // The settle decision, AFTER this pass's scan is applied: a scan that
         // just added a tap has restarted the quiet window, so the bag is never
@@ -19916,7 +19926,7 @@ impl Recorder {
     /// writer) for exercising [`drain_rings`](Self::drain_rings)' multi-process rank
     /// stamping in isolation. Trace rings are plain POSIX SHM, so no iceoryx2 is
     /// involved; every non-ring field is empty/zero. NOT a production path —
-    /// `setup` still requires at least one tap.
+    /// `setup` needs a tap set or a window recorder with live discovery.
     fn rings_only_for_test(rings: Vec<TraceRingConsumer>) -> Self {
         Self {
             cfg: BagdConfig::new(PathBuf::from("/dev/null"), Vec::new()),
@@ -23819,6 +23829,111 @@ mod tap_listener_drain_tests {
 }
 
 #[cfg(test)]
+mod discovery_interruption_tests {
+    use super::*;
+    use cerulion_bag::BagReader;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+    use cerulion_core::flashback::trigger::CaptureRequest;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_source_missed_after_discovery_stopped_leaves_unknown_coverage_in_the_bag() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fresh.mcap");
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_discovery_interruption".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: 16,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        assert!(mgr.list_topics().unwrap().is_empty());
+        let mut cfg = BagdConfig::new(out, Vec::new());
+        cfg.flashback = Some(flashback_plane::FlashbackSettings {
+            window_span: Duration::from_secs(30),
+            window_max_bytes: 1 << 20,
+            anchor_max_bytes: 1 << 20,
+            anchor_cap_basis: cerulion_core::flashback::CapBasis::Env,
+            trace_max_bytes: 1 << 20,
+            dir: dir.path().to_path_buf(),
+            label: "discovery".into(),
+            caps: Default::default(),
+            policy: Default::default(),
+            posture: Default::default(),
+            exclude_topics: Default::default(),
+            window_only: true,
+            tap_budget_bytes: 1 << 20,
+        });
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        let shutdown = AtomicBool::new(false);
+        let mut rec = Recorder::setup(&mgr, cfg, &shutdown).unwrap();
+        let mut scanner = discovery_scan::DiscoveryScanner::start(&mgr, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(scan) = scanner.next_scan(&mgr) {
+                assert!(!scan.result.unwrap().iter().any(|topic| topic == "/camera"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "no empty baseline scan");
+            std::thread::yield_now();
+        }
+        scanner.stop_worker_for_test();
+
+        let mut camera = mgr
+            .create_publisher("/camera", MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut frame = [0; WireHeader::SIZE + 1];
+        let mut header = WireHeader::new(7, 0, 1_000);
+        header.total_size = frame.len() as u32;
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame[WireHeader::SIZE] = 42;
+        assert_eq!(camera.publish_raw(&frame).unwrap(), 0);
+
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("discovery interrupted"),
+        };
+        let _ = rec.decide_flashback_request(&request, 0);
+        let path = rec
+            .flashback
+            .as_ref()
+            .and_then(|plane| plane.active_path())
+            .expect("manual request opens a window")
+            .to_path_buf();
+
+        shutdown.store(true, Ordering::Relaxed);
+        drive_loop(&mut rec, &mgr, &shutdown, scanner).unwrap();
+        rec.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let (messages, completeness) = reader.recover_messages().unwrap();
+        assert!(completeness.is_finalized());
+        assert!(!messages.iter().any(|message| message.topic == "/camera"));
+        let attachment = reader
+            .attachment(RECORD_COVERAGE_ATTACHMENT)
+            .unwrap()
+            .unwrap();
+        let coverage: RecordCoverage = serde_json::from_slice(&attachment.data).unwrap();
+        assert!(coverage.window_capture);
+        assert!(coverage.enumerated, "discovery worked at startup");
+        assert!(!coverage.tapped.contains_key("/camera"));
+        assert!(!coverage.untapped.contains_key("/camera"));
+        assert!(
+            coverage.is_incomplete(),
+            "a bag that missed a source while discovery was down must not report complete coverage: {coverage:?}"
+        );
+        assert_eq!(coverage.enumeration_failures, 1);
+    }
+}
+
+#[cfg(test)]
 mod refused_attach_retry_tests {
     //! A discovered topic whose attach the transport REFUSED is retried by
     //! `Recorder::retry_refused_attaches`, with no scan, and attached once the
@@ -24385,7 +24500,7 @@ mod flashback_verdict_level_tests {
     use cerulion_core::clock::VirtualClock;
     use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
     use cerulion_core::flashback::trigger::{CaptureRequest, TriggerPolicy};
-    use cerulion_core::monitor::MONITOR_SAMPLE_INTERVAL_NS;
+    use cerulion_core::monitor::{MonitorCondition, MONITOR_SAMPLE_INTERVAL_NS};
     use cerulion_core::testing::{count_at, iceoryx_test_config, line_level};
     use cerulion_core::transport::TransportConfig;
     use cerulion_core::LivenessState;
@@ -24435,6 +24550,14 @@ mod flashback_verdict_level_tests {
         }
 
         fn with_policy(tag: &str, policy: TriggerPolicy) -> Self {
+            Self::with_config(tag, policy, |_, _| ()).0
+        }
+
+        fn with_config<T>(
+            tag: &str,
+            policy: TriggerPolicy,
+            configure: impl FnOnce(&Arc<TransportManager>, &mut BagdConfig) -> T,
+        ) -> (Self, T) {
             let clock = Arc::new(VirtualClock::new());
             let mgr = TransportManager::init_for_test(
                 TransportConfig {
@@ -24473,31 +24596,34 @@ mod flashback_verdict_level_tests {
                     * 1024
                     * 1024,
             });
+            let extra = configure(&mgr, &mut cfg);
             let rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false))
                 .expect("Recorder::setup opens the data-only tap");
-            Self {
-                rec,
-                publisher,
-                clock,
-                topic,
-                dir,
-                seq: 0,
-                at_ns: 0,
-            }
+            (
+                Self {
+                    rec,
+                    publisher,
+                    clock,
+                    topic,
+                    dir,
+                    seq: 0,
+                    at_ns: 0,
+                },
+                extra,
+            )
         }
 
         /// One drive pass one monitor interval later, publishing one frame
         /// stamped on the manager's clock first when `publish` is set.
         fn pass(&mut self, publish: bool) {
-            self.at_ns += MONITOR_SAMPLE_INTERVAL_NS;
+            self.drive(MONITOR_SAMPLE_INTERVAL_NS, publish);
+        }
+
+        fn drive(&mut self, elapsed_ns: u64, publish: bool) {
+            self.at_ns += elapsed_ns;
             self.clock.set(self.at_ns);
             if publish {
-                let total = WireHeader::SIZE + 24;
-                let mut header = WireHeader::new(HASH, self.seq, self.at_ns);
-                header.total_size = total as u32;
-                let mut frame = vec![0x5A; total];
-                header.write_to_buf(&mut frame[..WireHeader::SIZE]);
-                self.publisher.publish_raw(&frame).expect("publish");
+                publish_frame(&mut self.publisher, self.seq, self.at_ns);
                 self.seq += 1;
             }
             self.rec.drain_taps().expect("a clean drain");
@@ -24528,11 +24654,27 @@ mod flashback_verdict_level_tests {
         }
 
         fn captures_on_disk(&self) -> usize {
+            self.capture_paths().len()
+        }
+
+        fn capture_paths(&self) -> Vec<PathBuf> {
             std::fs::read_dir(&self.dir)
                 .expect("read the flashback dir")
-                .filter_map(|e| e.ok().map(|e| e.path()))
+                .map(|entry| entry.expect("capture directory entry").path())
                 .filter(|p| p.extension().is_some_and(|x| x == "mcap"))
-                .count()
+                .collect()
+        }
+
+        fn conditions(&self, topic: &str) -> Vec<MonitorCondition> {
+            self.rec
+                .verdict
+                .as_ref()
+                .expect("verdict observer")
+                .rows()
+                .into_iter()
+                .find(|row| row.topic == topic)
+                .expect("observed topic")
+                .conditions
         }
     }
 
@@ -24540,6 +24682,158 @@ mod flashback_verdict_level_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    fn publish_frame(publisher: &mut CerulionPublisher, seq: u32, at_ns: u64) {
+        const TOTAL: usize = WireHeader::SIZE + 24;
+        let mut header = WireHeader::new(HASH, seq, at_ns);
+        header.total_size = TOTAL as u32;
+        let mut frame = [0x5A; TOTAL];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        publisher.publish_raw(&frame).expect("publish");
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn without_an_opt_out_each_stalled_topic_starts_a_capture() {
+        check_request_driven_camera(None, 1);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn an_on_demand_camera_stays_in_the_window_without_triggering_a_stall_capture() {
+        check_request_driven_camera(Some("/verdict_level/camera"), 0);
+    }
+
+    fn check_request_driven_camera(exclusions: Option<&str>, expected_camera_captures: usize) {
+        const CAMERA: &str = "/verdict_level/camera";
+        const REQUEST: &str = "/verdict_level/requests";
+        const STEP_NS: u64 = 100_000_000;
+        let (mut h, (mut camera, mut requests, mut camera_inbox)) = Harness::with_config(
+            "camera_status",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, cfg| {
+                let camera = mgr
+                    .create_publisher(CAMERA, MaxSliceLen::const_new(64), 0)
+                    .expect("camera publisher");
+                let requests = mgr
+                    .create_publisher(REQUEST, MaxSliceLen::const_new(64), 0)
+                    .expect("camera request publisher");
+                let camera_inbox = mgr
+                    .create_data_only_subscriber(REQUEST)
+                    .expect("camera receives requests");
+                cfg.taps.push(TapSpec::attach(CAMERA));
+                cfg.flashback_stall_exclusions =
+                    verdict_observer::parse_stall_exclusions(exclusions.map(std::ffi::OsStr::new));
+                (camera, requests, camera_inbox)
+            },
+        );
+        let mut samples = Vec::new();
+        let mut request_log = Vec::new();
+        for seq in 0..160 {
+            let at = h.at_ns + STEP_NS;
+            publish_frame(&mut requests, seq, at);
+            assert_eq!(camera_inbox.drain_owned(1, &mut samples).unwrap(), 1);
+            let sample = samples.pop().unwrap();
+            let request = sample.wire_header().expect("camera request header");
+            assert_eq!(request.sequence, seq);
+            request_log.push((request.sequence, request.timestamp_ns));
+            publish_frame(&mut camera, request.sequence, at);
+            h.drive(STEP_NS, true);
+        }
+        let camera_row = h
+            .rec
+            .verdict
+            .as_ref()
+            .unwrap()
+            .rows()
+            .into_iter()
+            .find(|row| row.topic == CAMERA)
+            .unwrap();
+        assert_eq!(camera_row.baseline_mhz, Some(10_000));
+
+        let stall_ceiling = STALL_CEILING_PASSES * MONITOR_SAMPLE_INTERVAL_NS / STEP_NS;
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, true);
+            if h.conditions(CAMERA).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let camera_conditions = h.conditions(CAMERA);
+        let periodic_conditions = h.conditions(&h.topic);
+        let withheld = h.rec.verdict.as_ref().unwrap().withheld();
+        eprintln!("monitor during camera silence: camera={camera_conditions:?}, periodic={periodic_conditions:?}, withheld={withheld}");
+        assert_eq!(camera_conditions, [MonitorCondition::Stalled]);
+        assert!(periodic_conditions.is_empty());
+        h.drive(STEP_NS, true);
+        let joined = h
+            .rec
+            .flashback
+            .as_mut()
+            .unwrap()
+            .join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+        h.rec.settle_join_outcome(joined);
+        let before_stop = h.capture_paths();
+
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, false);
+            if h.conditions(&h.topic).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let periodic_conditions = h.conditions(&h.topic);
+        eprintln!("monitor after the periodic source stops: {periodic_conditions:?}");
+        assert_eq!(periodic_conditions, [MonitorCondition::Stalled]);
+        h.stop();
+        let mut captures = h.capture_paths();
+        captures.sort();
+        let mut capture_causes = Vec::new();
+        for path in &captures {
+            let bag = cerulion_bag::BagReader::open(path).expect("readable capture");
+            let manifest = bag
+                .attachment("__cerulion/flashback.json")
+                .unwrap()
+                .expect("capture manifest");
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+            capture_causes.push(manifest["causes"].clone());
+        }
+        eprintln!("camera request log (sequence, time in ns): {request_log:?}");
+        eprintln!("captures during camera silence: {before_stop:?}");
+        eprintln!(
+            "captures after the periodic source stops: {captures:?}, causes: {capture_causes:?}"
+        );
+        assert_eq!(
+            before_stop.len(),
+            expected_camera_captures,
+            "the opt-out controls the camera's stall capture"
+        );
+        assert_eq!(
+            captures.len(),
+            expected_camera_captures + 1,
+            "the periodic stall adds one capture"
+        );
+        let mut captures_by_subject = BTreeMap::new();
+        for (path, causes) in captures.iter().zip(&capture_causes) {
+            assert_eq!(causes.as_array().unwrap().len(), 1);
+            assert_eq!(causes[0]["kind"], "monitor_verdict");
+            let subject = causes[0]["subject"].as_str().unwrap();
+            assert!(captures_by_subject.insert(subject, path).is_none());
+        }
+        assert_eq!(
+            captures_by_subject.contains_key("stalled:local:/verdict_level/camera"),
+            expected_camera_captures == 1
+        );
+        let periodic_path = captures_by_subject["stalled:local:/verdict_level/camera_status"];
+        let bag = cerulion_bag::BagReader::open(periodic_path).unwrap();
+        let (messages, _) = bag.recover_messages().unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.topic == CAMERA && message.sequence == 159));
     }
 
     /// A topic that stops mid-run: the monitor's `stalled` verdict and the

@@ -161,6 +161,136 @@ fn captures(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+#[test]
+fn shutdown_warning_names_the_attachments_in_finalized_bags() {
+    use std::collections::BTreeSet;
+    use std::fs::File;
+    use std::sync::Mutex;
+
+    const CONTINUOUS_HEALTH: &str = "__cerulion/record_health.json";
+    const CAPTURE_HEALTH: &str = "__cerulion/capture_recorder_health.json";
+    const COVERAGE: &str = "__cerulion/record_coverage.json";
+
+    struct StopRecorder(Arc<AtomicBool>);
+
+    impl Drop for StopRecorder {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (mode, continuous, flashback, request_capture) in [
+        ("window", false, true, true),
+        ("continuous", true, false, false),
+        ("combined", true, true, true),
+        ("combined without capture", true, true, false),
+        ("window without capture", false, true, false),
+    ] {
+        let dir = tempfile::tempdir().expect("test directory");
+        let window_dir = dir.path().join("captures");
+        std::fs::create_dir(&window_dir).expect("capture directory");
+        let bag = dir.path().join("continuous.mcap");
+        let ready = dir.path().join("ready");
+        let log = dir.path().join("shutdown.log");
+        let mgr = make_manager(32);
+        let topic = unique_topic("shutdown_guidance");
+        let mut producer = publisher(&mgr, &topic, 256);
+        let mut cfg = BagdConfig::new(bag.clone(), vec![TapSpec::attach(&topic)]);
+        cfg.ready_file = Some(ready.clone());
+        cfg.status_period = None;
+        cfg.mirrors_established = Some(false);
+        cfg.flashback = flashback.then(|| {
+            let mut settings = settings(&window_dir, !continuous);
+            settings.policy.post_window_ns = Duration::from_secs(60).as_nanos() as u64;
+            settings
+        });
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(File::create(&log).expect("log file")))
+            .finish();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let rec_mgr = Arc::clone(&mgr);
+        let rec_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            tracing::subscriber::with_default(subscriber, || run_bagd(rec_mgr, cfg, rec_shutdown))
+        });
+        let stop = StopRecorder(Arc::clone(&shutdown));
+        await_bagd_ready(&ready, mode);
+        producer
+            .publish_raw(&build_frame(0xABCD, 0, 1_000, b"recorded"))
+            .expect("publish frame");
+        let accepted = if request_capture {
+            let requester = FlashbackRequester::open_on_manager(&mgr).expect("requester");
+            let request = CaptureRequest::manual("shutdown attachment guidance");
+            let id = requester.request(&request).expect("request capture");
+            await_condition(CAPTURE_DEADLINE, || {
+                let accepted = requester
+                    .drain_outcomes(id)
+                    .iter()
+                    .any(|f| matches!(f.outcome, FlashbackOutcome::Accepted { .. }));
+                if !accepted {
+                    let _ = requester.request_with_id(&request, id);
+                }
+                accepted
+            })
+        } else {
+            true
+        };
+        drop(stop);
+        join_bagd(handle, &shutdown, mode).expect("finalize recorder");
+        assert!(accepted, "{mode}: recorder must accept the capture request");
+
+        let windows = captures(&window_dir);
+        assert_eq!(windows.len(), usize::from(request_capture), "{mode}");
+        assert_eq!(bag.exists(), continuous, "{mode}: continuous bag");
+        let mut on_disk = BTreeSet::new();
+        for (path, health) in windows
+            .iter()
+            .map(|path| (path, CAPTURE_HEALTH))
+            .chain(continuous.then_some((&bag, CONTINUOUS_HEALTH)))
+        {
+            let reader = cerulion_bag::BagReader::open(path).expect("open bag");
+            assert!(reader.completeness().expect("completeness").is_finalized());
+            let names: BTreeSet<_> = reader
+                .attachments()
+                .expect("read MCAP attachments")
+                .into_iter()
+                .map(|attachment| attachment.name)
+                .filter(|name| {
+                    name.ends_with("health.json") || name.ends_with("record_coverage.json")
+                })
+                .collect();
+            assert_eq!(
+                names,
+                [health.to_owned(), COVERAGE.to_owned()].into(),
+                "{mode}"
+            );
+            on_disk.extend(names);
+        }
+
+        let log = std::fs::read_to_string(log).expect("read recorder log");
+        let mut warnings = log.lines().filter(|line| {
+            line.contains(" WARN ") && line.contains("bagd finalized WITH ANOMALIES")
+        });
+        let warning = warnings.next().expect("terminal anomaly warning");
+        assert!(warnings.next().is_none(), "{mode}: expected one warning");
+        let names: BTreeSet<_> = warning
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.')))
+            .filter(|word| word.ends_with(".json"))
+            .map(str::to_owned)
+            .collect();
+        observed.push((mode, names));
+        expected.push((mode, on_disk));
+    }
+    assert_eq!(
+        observed, expected,
+        "warning attachment names must match the bags that were written"
+    );
+}
+
 /// THE headline: a window-only recorder holds the last N seconds, a manual
 /// request crosses the real channel, and a readable bag lands on disk carrying
 /// frames the request never sent.
