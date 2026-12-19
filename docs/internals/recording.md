@@ -66,10 +66,12 @@ shared-memory slot and the recorder reads a tap. Chunk-scoped writing
 exists as a convenience (`write_chunk` / `ChunkScope`) with no lifetime
 contract; its drop guard is pure error containment.
 
-The channel set **freezes at bag creation**; there is no `add_channel`.
-Anything learned after creation (a late schema resolution, a late-discovered
-topic on an already-created bag) cannot extend the open bag; it can only be
-reported in the coverage attachment.
+Each registered channel is immutable. With discovery on, the recorder can
+add a channel to an open file. Its first batch carries the descriptor, so
+`BagWriter::register_topic` runs before the first message even after queue
+backpressure. A silent late tap receives a placeholder at finalization. Each
+file gets one schema catalog at close, including on rotation. With discovery
+off, the catalog is known and written at open.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -211,8 +213,8 @@ keyed by type NAME. So the recorder's resolver (`src/schema_resolve.rs`):
   and never a daemon spawn: a recorder must not inherit a desk-interactive
   wait, and a structural source-walk in `schema_resolve.rs` pins the verb
   choice;
-- can bound only how many channels get a NAME; channels freeze at creation
-  (section 2), so resolution never extends the bag.
+- can name a channel only before registration. A later answer cannot
+  change that channel's descriptor (section 2).
 
 ## 6. Coverage and loss vocabulary
 
