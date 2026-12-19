@@ -23679,12 +23679,23 @@ mod tap_listener_drain_tests {
         assert_eq!(rec.pending_channels.len(), 2);
         let summary = rec.finalize().unwrap();
         assert_eq!(summary.dropped_unwritten, 0);
+        let bytes = std::fs::read(&out).unwrap();
+        let messages: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(|m| m.expect("each channel must precede its messages"))
+            .collect();
         let reader = cerulion_bag::BagReader::open(out).unwrap();
         assert_eq!(
             reader.schema_catalog().unwrap().name_for_hash(hash),
             Some("probe/Reading")
         );
         for (topic, expected) in [("/first", a), ("/second", b)] {
+            let upstream: Vec<_> = messages
+                .iter()
+                .filter(|m| m.channel.topic == topic)
+                .map(|m| (m.sequence, m.data.as_ref()))
+                .collect();
+            assert_eq!(upstream, [(0, expected.as_slice())], "{topic}");
             let frames: Vec<_> = reader
                 .messages()
                 .unwrap()
