@@ -9945,6 +9945,7 @@ fn judge_capture_resimmable(
             trace_records: trimmed.records.len(),
             departure_records: trimmed.departures,
             rank_first_steps: &rank_first_steps,
+            ranked: None,
             // The contract the capture's own `recorder.json` states, the stamp
             // `bag play --resim` reads off the same attachment. No document
             // reads as an unstamped recording.

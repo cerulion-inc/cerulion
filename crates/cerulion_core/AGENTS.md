@@ -3,6 +3,7 @@
 Core: wire/codegen/iceoryx2/scheduler/graph/gateway.
 
 ## Invariants
+- Flashback judges each free-run worker against its own checkpoint. A partial verdict never authorizes replay.
 - Producers exclude before ports; exports pin local source/policy leases, mirrors/announces opposite leases until withdrawal. `collect_remote_run_entries` hides private v2 ids/counts, public v1; local reads both. No frame checks.
 
 - ONE read path: iceoryx2 queue receive, no bypass/raw-handle read;
