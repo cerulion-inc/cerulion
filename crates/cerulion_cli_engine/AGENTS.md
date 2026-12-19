@@ -31,9 +31,10 @@ Ports: `graph_cmd::stage_declared_node`.
 ## Dependencies
 Binary deps: checkout/exact registry pins; checks: cli dossier §11.
 ## Tests: lib env `test_env::env_lock`
-- `ci_test_coverage_test`/`ci_doc_pin_walk_test`: no CI step gated on an
-  ungrounded or unmarked (`selection:`) selection, no `# doc-pin:`-less doc
-  root; no bash-only construct in a `container:` run step lacking `shell: bash`.
+- Replay steering uses the feed's skip.
+- `ci_test_coverage_test`/`ci_doc_pin_walk_test`: ground and mark selections
+  (`selection:`); mark doc roots (`# doc-pin:`); use `shell: bash` for bash-only
+  `container:` run syntax.
 - Serial: `replay_engine_test`, `graph_profile_iox2_test`, `topic_observer_iox2_test`,
   `topic_type_iox2_test` (last 3 share namespace), `account_robot_access_e2e_test` (env);
   `pairing_*_parity_test` JSON oracles match the app byte-for-byte. Build
