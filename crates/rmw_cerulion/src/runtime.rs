@@ -764,6 +764,7 @@ pub struct OrphanedLoan {
 pub struct PublisherData {
     pub topic: String,
     pub type_name: String,
+    pub best_effort: bool,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<PublisherInner>,
     /// Publisher gid: the iceoryx2 port id, which every sample the port
