@@ -934,6 +934,11 @@ nightly. Two open issues carrying the title hold both modes at exit 2 until one 
 script's oracle is `tools/scripts/test_nightly_full_run.sh`, cases over a `gh` shim with answer
 files per call, run as a step of `lint-gates`.
 
+In the Ubuntu Focal Foxy and Galactic lanes, APT installs the bindgen and cache prune tools
+without the ROS snapshot source. This also applies to the Foxy aarch64 bindgen setup.
+The C++ and Python demo exchanges still require a fresh authenticated index from the
+original snapshot and both demo packages. The gate leaves APT errors in the job log.
+
 `advisories.yml` runs `cargo deny --format json --config tools/release/deny.toml
 check advisories` and nothing else. Licences, bans and sources are decided by
 `Cargo.lock` and `tools/release/deny.toml` together, and an edit to either is a push

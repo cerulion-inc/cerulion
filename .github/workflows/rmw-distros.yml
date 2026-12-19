@@ -88,8 +88,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the bindgen toolchain
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          bash tools/ci/rmw-distros/apt_install.sh setup \
             build-essential curl ca-certificates git clang libclang-dev pkg-config procps
       - name: Install Rust (stable, with rustfmt for the bindgen layout-test reader)
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
@@ -142,9 +141,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl jq
+          bash tools/ci/rmw-distros/apt_install.sh setup ca-certificates curl jq
           install -m 0755 -d /usr/share/keyrings
           # Plain --retry: the focal images' curl 7.68 predates
           # --retry-all-errors. --connect-timeout and --max-time bound one
@@ -156,8 +153,7 @@ jobs:
           arch=$(dpkg --print-architecture)
           printf 'deb [arch=%s signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' \
             "$arch" > /etc/apt/sources.list.d/github-cli.list
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
+          bash tools/ci/rmw-distros/apt_install.sh setup gh
           gh --version
           jq --version
 
@@ -297,9 +293,7 @@ jobs:
           # bindgen toolchain (same package set as the amd64 lane) + Rust via
           # rustup (the arm64 ros image ships no Rust); rustfmt matches the amd64
           # lane (the bindgen layout-test reader needs it).
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          bash tools/ci/rmw-distros/apt_install.sh setup \
             build-essential curl ca-certificates git clang libclang-dev pkg-config procps
           # To a file, not a pipe: curl discards a partial file before a retry,
           # which it cannot do for output already sent into `sh`. Plain --retry,
