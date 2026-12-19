@@ -6532,19 +6532,44 @@ fn merge_schema_closures(
 ) -> cerulion_bag::BagSchemaCatalog {
     let local = match catalog {
         Some(c) => {
-            // A native channel needs its binding, not a workspace override
-            // with the same name. Keep overrides reached by other roots.
+            // A built-in binding exists even if the workspace text is stale.
+            // Check native roots separately: a custom root may actually need
+            // the override that a native channel must not pull into the bag.
             let used: BTreeSet<_> = used.iter().copied().collect();
-            let (native, custom): (Vec<_>, Vec<_>) = c
-                .hashes
-                .iter()
-                .filter(|h| used.contains(&h.schema_hash))
-                .partition(|h| {
-                    schema_resolve::builtin_identity(&h.qualified)
-                        .is_some_and(|(builtin, _)| builtin == h.schema_hash)
-                });
-            let mut local = c.closure_for_hashes(custom.iter().map(|h| h.schema_hash));
-            local.hashes.extend(native.into_iter().cloned());
+            let selected = c.closure_for_hashes(used);
+            let (native, custom): (Vec<_>, Vec<_>) = selected.hashes.iter().partition(|h| {
+                schema_resolve::builtin_identity(&h.qualified)
+                    .is_some_and(|(builtin, _)| builtin == h.schema_hash)
+            });
+            let mut local = selected.closure_for_hashes(custom.iter().map(|h| h.schema_hash));
+            let native_hashes = || native.iter().map(|h| h.schema_hash);
+            let mut candidates = selected.closure_for_hashes(native_hashes());
+            if !candidates.docs.is_empty() {
+                let checked = schema_resolve::recording_docs(&candidates.docs, Some(c));
+                candidates.docs = candidates
+                    .docs
+                    .iter()
+                    .filter(|doc| {
+                        // Package-less YAML can describe a direct channel, but
+                        // cannot be the packaged dependency of a ROS message.
+                        if doc.encoding == cerulion_core::SchemaEncoding::Yaml
+                            && !native.iter().any(|h| h.qualified == doc.qualified)
+                        {
+                            return false;
+                        }
+                        schema_resolve::builtin_identity(&doc.qualified).is_some_and(|(hash, _)| {
+                            checked[doc.qualified.as_str()].binding == Some(hash)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                // A rejected root must not leave its otherwise valid children
+                // in the attachment. Keep the original text of reached docs.
+                local
+                    .docs
+                    .extend(candidates.closure_for_hashes(native_hashes()).docs);
+            }
+            local.hashes.extend(candidates.hashes);
             local
         }
         None => cerulion_bag::BagSchemaCatalog::empty(),
@@ -24887,6 +24912,70 @@ mod schema_resolution_tests {
             "every reader compiled the built-ins in — shipping their text is waste"
         );
         assert_eq!(pruned.name_for_hash(IMAGE), Some("sensor_msgs/Image"));
+    }
+
+    #[test]
+    fn native_text_requires_the_recorded_hash_including_nested_layouts() {
+        use cerulion_core::message::ShmMessage;
+        use native_ros2_messages::geometry_msgs::{Twist, Vector3};
+
+        let vector = "geometry_msgs/Vector3";
+        let twist = "geometry_msgs/Twist";
+        let motion = SchemaDoc {
+            text:
+                "# workspace motion\ngeometry_msgs/Vector3 linear\ngeometry_msgs/Vector3 angular\n"
+                    .into(),
+            ..doc(twist, &[vector])
+        };
+        let velocity = SchemaDoc {
+            text: "# workspace velocity\nfloat64 x\nfloat64 y\nfloat64 z\n".into(),
+            ..doc(vector, &[])
+        };
+        let renamed = SchemaDoc {
+            text: "float64 x\nfloat64 y\nfloat64 w\n".into(),
+            ..doc(vector, &[])
+        };
+        let other =
+            cerulion_core::codegen::parse_rosmsg(&renamed.text, "Vector3", Some("geometry_msgs"))
+                .unwrap();
+        assert_eq!(other.wire_fixed_size(), Vector3::WIRE_FIXED_SIZE);
+        assert_ne!(other.schema_hash(), Vector3::SCHEMA_HASH);
+        let binding = |name: &str, schema_hash| SchemaHashName {
+            qualified: name.into(),
+            schema_hash,
+        };
+        let native = binding(vector, Vector3::SCHEMA_HASH);
+        let nested = binding(twist, Twist::SCHEMA_HASH);
+        let prune = |leaf: &SchemaDoc, root: &SchemaHashName| {
+            let mut hashes = vec![native.clone(), nested.clone()];
+            if leaf == &renamed {
+                hashes.push(binding(vector, other.schema_hash()));
+            }
+            let workspace = BagSchemaCatalog::new(
+                vec![motion.clone(), leaf.clone(), doc("msgs/Unused", &[])],
+                hashes,
+            );
+            let pruned =
+                merge_schema_closures(Some(&workspace), &[root.schema_hash], Default::default());
+            assert_eq!(pruned.hashes.as_slice(), std::slice::from_ref(root));
+            pruned.docs
+        };
+        assert!(prune(&renamed, &native).is_empty());
+        assert!(prune(&renamed, &nested).is_empty());
+        let mut yaml = SchemaDoc {
+            encoding: SchemaEncoding::Yaml,
+            text: "name: Vector3\n".into(),
+            ..doc(vector, &[])
+        };
+        assert!(prune(&yaml, &native).is_empty());
+        yaml.text = "schemas:\n  geometry_msgs/Vector3:\n    fields:\n      float64 x:\n      float64 y:\n      float64 z:\n".into();
+        assert_eq!(prune(&yaml, &nested), std::slice::from_ref(&motion));
+        assert_eq!(prune(&yaml, &native), [yaml]);
+        assert_eq!(
+            prune(&velocity, &nested),
+            [motion.clone(), velocity.clone()]
+        );
+        assert_eq!(prune(&velocity, &native), [velocity]);
     }
 
     #[test]

@@ -4464,7 +4464,8 @@ Another local publisher can still use that topic.
 If a new channel needs a different definition of a type already in the file,
 the recorder keeps the earlier definition. It records the new channel's name,
 wire hash and frames without linking the hash to an incompatible definition.
-The bag keeps a workspace override when a recorded type needs it. The
+The bag keeps matching workspace definitions verbatim, including their
+comments. It keeps a workspace override when a recorded type needs it. The
 viewer refuses overrides of built-in names, so a message that depends on
 one can have a valid bag definition and still fail the replay check. A
 matching name alone cannot link a new wire hash to a workspace YAML definition.

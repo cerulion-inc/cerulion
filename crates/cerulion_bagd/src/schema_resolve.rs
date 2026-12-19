@@ -257,9 +257,13 @@ pub(crate) fn recording_docs<'a>(
             }
             Err(_) => {
                 // Opaque workspace YAML keeps its original binding only if
-                // unambiguous. Never infer another one from a peer's name.
+                // unambiguous. A compiled binding exists independently of
+                // workspace text, so it cannot vouch for an opaque document.
                 let mut original = local.hashes.iter().filter(|h| h.qualified == name);
                 if let (Some(binding), None) = (original.next(), original.next()) {
+                    if builtin_identity(name).is_some_and(|(hash, _)| hash == binding.schema_hash) {
+                        continue;
+                    }
                     checked.insert(
                         name,
                         RecordingDoc {

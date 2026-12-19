@@ -77,8 +77,9 @@ catalog without changing its wire identity, including channels queued for
 the writer. If a definition disagrees with a wire hash, omit the
 hash binding so readers cannot infer decodability from the name alone. Keep
 the channel descriptor. A workspace override supplies its own layout for
-catalog bindings. A native channel alone does not pull in its workspace
-namesake. For ROS messages, replay also requires the viewer's schema set
+catalog bindings. A native channel keeps verbatim workspace text only
+when its definition and reached dependencies reproduce the native hash.
+For ROS messages, replay also requires the viewer's schema set
 to reproduce the hash, including nested types. A package-less YAML name
 does not replace a packaged ROS dependency with the same spelling.
 Workspace YAML needs its original document and binding;
