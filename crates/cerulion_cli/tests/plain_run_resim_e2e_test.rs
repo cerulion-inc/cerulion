@@ -2052,7 +2052,7 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
 
         // The stranger. Started BEFORE the run so the window recorder's arm-time
         // scan (and every rescan after it) can see a live producer; its topic is
-        // process-unique for the reason `unique_prefix` exists — a fixed name
+        // process-unique for the reason `unique_prefix` exists - a fixed name
         // collides with a service left behind by a SIGKILLed earlier run.
         let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
         let stranger = CoTenant::spawn(&stranger_topic);
@@ -2166,7 +2166,7 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
         "PRECONDITION: the capture's window must hold FRAMES of `{stranger_topic}`, not just a \
          channel. The co-tenant publishes from before the run starts, and frames committed \
          BEFORE the recorder's tap attached are gone by construction (a data-only tap requests \
-         no late-joiner history) — so what must have landed is the publishing AFTER the \
+         no late-joiner history), so what must have landed is the publishing AFTER the \
          rendezvous (while the worker published {WINDOW_HEAD_RUN_FRAMES} ticker frames). Zero \
          here means the window evicted even those, or the publisher thread died"
     );
