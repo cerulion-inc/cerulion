@@ -1181,6 +1181,9 @@ The JSON object carries `report_version` (1; it changes only when a field is rem
 | `cerulion trace inspect <dir>` | Read legacy publish-trace files (`trace_*.jsonl`, a JSON-Lines record of which topic published which sequence number when, with no payloads) and print a human-readable timeline. `--filter TOPIC`, `--limit N`, `--reverse`. No `cerulion` verb writes these files, so this verb only matters if you already hold some; see [Publish trace (legacy)](#publish-trace-legacy). **Not the recording bag**: `graph run --record` bags are standard **MCAP** (`.mcap`) and are read by `cerulion bag play` (with or without `--resim`), not this command. |
 | `cerulion --verbose <SUBCMD>` | Bump the `cerulion` process's own logging to debug. Node libraries, and the worker processes and the recorder a `graph run` starts, keep their default, and `cerulion bagd` ignores the flag. `RUST_LOG` reaches all of them. |
 
+In `bag info` and the `bag play` banner, `[from the bag's own schema records]`
+identifies the source of a definition. [Rendering also depends on the nested types](bag.md#how-a-played-bag-reaches-the-viewer).
+
 ### Port `SCHEMA` resolution (`node create` / `node modify`)
 
 The `SCHEMA` argument of `-o` / `-i` / `-T` accepts qualified names
@@ -4470,6 +4473,10 @@ Every serving `graph run` holds a rolling window so `cerulion flashback` can
 capture the recent past. These size that window and its retention. All are
 read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
+
+For a saved Flashback, `cerulion bag info` reports
+[channel coverage](flashback.md#what-a-capture-covers) separately from the
+first observable frames on late taps.
 
 | Variable | Meaning |
 |---|---|
