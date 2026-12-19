@@ -47,6 +47,12 @@ the neutral renderer, `replay_cmd.rs` the entry gates and the stable exit-code s
 the graph, env snapshot, recorded frames, and scheduler trace, and the run re-executes the
 workspace's CURRENT cdylibs against it.
 
+For single-worker Flashback verification, a final boundary with no other work
+and no evidence of a successor is outside the comparison. Use a step index to
+stop the replay and keep the original trace endpoint for validating frame
+timestamps. Frames whose timestamps tie the last proven step stay in the
+comparison, since the shared timestamp cannot place them in the omitted step.
+
 There is no replay verb under `cerulion` and nothing hidden behind it: no behaviour and
 no stub variant that diagnoses the spelling. Typing `replay` after `cerulion` gets clap's plain
 `unrecognized subcommand`, exit 2. There is no `Replay` variant to intercept, above the

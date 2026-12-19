@@ -214,12 +214,22 @@ A capture's trace ends at the last step each rank finished recording: a step
 is kept only when the trace also holds that rank's next step boundary, so a
 capture taken while a step was running never holds an output whose read record
 it lacks. A step that shares the final step's gating-clock target is removed
-with it, because their frames carry one stamp. `handoff.trace_end_cut` says how
-many steps this removed. Their frames stay in the bag at their own step's
+with it, because their frames carry one stamp. `handoff.trace_end_cut_steps`
+stores the number of removed steps, including zero. `handoff.trace_end_cut`
+describes the cut in words. Their frames stay in the bag at their own step's
 target, after the covered range (`anchor.resim_covered_through_ns`), and
 `bag play --resim --verify` reports them as trailing rather than comparing
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
+
+For a single-worker bag, a positive cut count shows that the recorder saw a
+later boundary. Verification reads the description only for older bags that
+lack the count. If the bag still carries a final boundary with no other trace
+records for that step and no evidence of a successor, `--verify` stops before
+that step. The verdict names the unverified step, and the JSON report records
+it as `covered_range.unverified_final_step`. A pass covers only the preceding
+steps. The bag keeps its original frames and trace. If the trace proves no
+complete step, verification refuses the bag.
 
 Each worker rank's trace begins at that rank's own checkpoint, or, for a rank
 that kept none, where its retained trace begins, so the ranks of one capture can

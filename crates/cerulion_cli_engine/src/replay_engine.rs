@@ -5298,6 +5298,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     let BoundaryWalk {
         summaries: boundary_summaries,
         last_fire_step,
+        boundary_only_final_step,
     } = validate_step_boundaries(
         &trace,
         rank_count,
@@ -5385,7 +5386,11 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
         &trace,
         &classes.produced,
         coordination,
-        rank_count,
+        CoverageRanks {
+            count: rank_count,
+            boundary_only_final_step: boundary_only_final_step
+                .filter(|_| purpose == ReplayPurpose::Verify),
+        },
         &derived_tail_topics,
         &producing_rank,
     )?;
@@ -5603,6 +5608,7 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
                 ragged: &ragged,
                 skipped_prefix: &skipped_prefix,
                 trailing_frames: &trailing_frames,
+                unverified_final_step: covered_range.as_ref().and_then(|c| c.unverified_final_step),
                 record_health: &record_health,
                 tolerance: tolerance.as_ref(),
                 multi_output_nodes: &multi_output_nodes,
@@ -6783,14 +6789,12 @@ fn assemble_outcome(
         unmodelled_topics,
         driver_inputs,
         resume: resume_report,
-        // The range this bag declared — or the reader
-        // derived — carried into the verdict so the exclusion is REPORTED
-        // rather than silent. Built from the SAME resolved value the gates ran
-        // under, never re-derived.
+        // Report the same comparison range the gates used.
         covered_range: covered_range.map(|c| CoveredRangeReport {
             through_ns: c.through_ns,
             trailing_frames: c.trailing,
             derived: c.derived,
+            unverified_final_step: c.unverified_final_step,
         }),
         read_log_divergence,
         read_log: read_log_status,
@@ -7115,9 +7119,12 @@ struct ResumePlan {
 /// and a trailing count with no `through_ns` names frames a reader cannot place.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CoveredRangeReport {
-    /// The last gating-clock instant this replay re-executed to — the target of
-    /// the last step boundary the bag carries.
+    /// The last gating-clock target covered by this range.
     pub through_ns: u64,
+    /// A final step whose boundary was recorded without evidence it completed.
+    /// Verification compares only the steps before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_final_step: Option<u64>,
     /// Per GRAPH-PRODUCED topic, recorded frames stamped beyond `through_ns`:
     /// present in the bag, outside the range, excluded from the comparison.
     ///
@@ -7542,13 +7549,27 @@ fn capture_anchor_target_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
 /// legitimately out-step rank 0 — so [`resolve_covered_range`] DERIVES the
 /// range there (marked [`CoveredRangeReport::derived`]); this reader stays the
 /// declared-manifest half only.
-fn capture_resim_covered_through_ns(reader: &cerulion_bag::BagReader) -> Option<u64> {
+fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool)> {
     let attachment = reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT).ok()??;
     let parsed: serde_json::Value = serde_json::from_slice(&attachment.data).ok()?;
-    parsed
+    let through_ns = parsed
         .get("anchor")?
         .get("resim_covered_through_ns")?
-        .as_u64()
+        .as_u64()?;
+    // The recorder only cuts at a later boundary. A positive end-cut count
+    // witnesses completion even if the last step left in the bag was idle.
+    let had_successor = match parsed.pointer("/handoff/trace_end_cut_steps") {
+        Some(count) => count.as_u64().is_some_and(|steps| steps > 0),
+        // Older bags only carried the sentence. A present count, including
+        // zero or a malformed value, prevents this fallback.
+        None => parsed
+            .pointer("/handoff/trace_end_cut")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|cut| cut.split_once(" step(s) removed from the end of the trace ("))
+            .and_then(|(steps, _)| steps.parse::<u64>().ok())
+            .is_some_and(|steps| steps > 0),
+    };
+    Some((through_ns, had_successor))
 }
 
 /// The target of the LAST authoritative-rank `STEP_BOUNDARY` in the trace.
@@ -7625,12 +7646,8 @@ fn earliest_last_boundary_target(
 
 /// Is this frame past the end of the covered range?
 ///
-/// STRICTLY above, because the boundary target itself IS a legal stamp: the step
-/// that ran at `through_ns` published at `through_ns`, and its frames are the
-/// last ones the replay reproduces. Its own function so the SCAN that counts
-/// them and the CHECK that skips them cannot disagree about which frames they
-/// are — two spellings of one predicate is how a count and a gate come to
-/// describe different sets.
+/// Frames stamped at the endpoint stay in range, including when two steps
+/// share that target and a frame cannot be assigned to one of them.
 #[inline]
 fn is_beyond_covered(ts: u64, through_ns: u64) -> bool {
     ts > through_ns
@@ -7655,8 +7672,11 @@ fn is_beyond_covered(ts: u64, through_ns: u64) -> bool {
 /// the bag declares, and per graph-produced topic the frames beyond it.
 #[derive(Debug, Clone)]
 struct CoveredRange {
-    /// The last instant a resume of this bag re-executes.
+    /// The end of the frame comparison.
     through_ns: u64,
+    /// The original trace-supported range used to validate frame timestamps.
+    trace_through_ns: u64,
+    unverified_final_step: Option<u64>,
     /// Per GRAPH-PRODUCED topic, recorded frames stamped beyond `through_ns`.
     trailing: BTreeMap<String, usize>,
     /// Per GRAPH-PRODUCED topic, the subset of [`Self::trailing`] the REPLAY
@@ -7683,12 +7703,20 @@ struct CoveredRange {
     derived: bool,
 }
 
+struct CoverageRanks {
+    count: usize,
+    boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
+}
+
 /// Resolve the covered range a bag DECLARES — or, for a multi-rank lockstep
 /// bag that declares nothing, DERIVE it — and count what falls outside it.
 ///
 /// `None` — every single-rank `--record` bag, every free-run bag, and every
 /// single-rank capture that declared no range — leaves every gate below
 /// byte-identical to what it was before covered ranges existed.
+///
+/// Verification of a single-worker capture can end before an unproven final
+/// step. Frame timestamps are still validated against the original trace range.
 ///
 /// # The DERIVED range for a multi-rank lockstep bag
 ///
@@ -7844,17 +7872,21 @@ fn resolve_covered_range(
     trace: &RecordedTrace,
     produced: &[String],
     coordination: CoordinationMode,
-    rank_count: usize,
+    ranks: CoverageRanks,
     derived_tail_topics: &BTreeSet<String>,
     // Per produced topic, the rank whose boundary stream describes its stamps.
     // EMPTY under lockstep, where every pass is driven from rank 0's stream and
     // rank 0's last boundary is the ceiling for all of them.
     producing_rank: &BTreeMap<String, ProducingRank>,
 ) -> Result<Option<CoveredRange>, ReplayError> {
-    let (declared, derived) = match capture_resim_covered_through_ns(&recorded_messages.reader) {
-        // A DECLARED range always wins (the declared-range contract, clamp/refusal
-        // arms below included).
-        Some(declared) => (declared, false),
+    let rank_count = ranks.count;
+    let (declared, derived, unproven_tail) = match capture_coverage_claim(&recorded_messages.reader)
+    {
+        Some((declared, had_successor)) => (
+            declared,
+            false,
+            ranks.boundary_only_final_step.filter(|_| !had_successor),
+        ),
         // No declaration — derive for a multi-rank LOCKSTEP bag
         // (see the doc above). Single-rank and free-run bags keep
         // `None`.
@@ -7874,7 +7906,7 @@ fn resolve_covered_range(
                 // A capture's DECLARED value is a different question: there the
                 // recorder has already measured the fold and the reader's job is
                 // to honour it rather than widen it.
-                Some(last) => (last, true),
+                Some(last) => (last, true, None),
                 // No rank-0 boundary at all: `BagNoStepBoundaries` refuses
                 // this bag in `validate_step_boundaries` (which ran before
                 // this resolver); deriving nothing keeps that precedence.
@@ -7890,7 +7922,7 @@ fn resolve_covered_range(
     // whose peer ring was cut a step early, which is the ordinary multi-rank
     // shape. MEASURED on this suite: adjudicating the derived value reds 17 arms
     // of the ragged-tail and mp families.
-    let through_ns = if derived {
+    let trace_through_ns = if derived {
         declared
     } else {
         match earliest_last_boundary_target(trace, rank_count)? {
@@ -7930,6 +7962,14 @@ fn resolve_covered_range(
             // second refusal here.
             None => declared,
         }
+    };
+    let through_ns = match unproven_tail.as_ref() {
+        Some(tail) => {
+            tail.previous
+                .ok_or(ReplayError::CaptureNoProvenSteps { step: tail.step })?
+                .target_ns
+        }
+        None => trace_through_ns,
     };
     // ONE streaming walk over every recorded frame (`for_each_frame` — built
     // for exactly this: "a feed is a per-topic PULL: draining topic A to EOF
@@ -7996,9 +8036,8 @@ fn resolve_covered_range(
         if let Some(header) = WireHeader::read_from_buf(frame) {
             if is_beyond_covered(header.timestamp_ns, through_ns) {
                 *trailing.entry(topic.to_string()).or_default() += 1;
-                // Inside the band its OWN pass still runs, so this frame has a
-                // replayed twin that must come off that side too.
-                if header.timestamp_ns <= ceiling_of(topic) {
+                // Deduct a replayed twin only where the pass still runs at this stamp.
+                if unproven_tail.is_none() && header.timestamp_ns <= ceiling_of(topic) {
                     *reproduced.entry(topic.to_string()).or_default() += 1;
                 }
             }
@@ -8025,6 +8064,8 @@ fn resolve_covered_range(
     }
     Ok(Some(CoveredRange {
         through_ns,
+        trace_through_ns,
+        unverified_final_step: unproven_tail.map(|tail| tail.step),
         trailing,
         reproduced,
         derived,
@@ -10406,6 +10447,8 @@ struct PassInputs<'a> {
     trailing_frames: &'a BTreeMap<String, usize>,
     record_health: &'a RecordHealthReport,
     tolerance: Option<&'a CompiledTolerance>,
+    /// A single-worker capture boundary that verification must not execute.
+    unverified_final_step: Option<u64>,
     multi_output_nodes: &'a std::collections::HashSet<&'a str>,
     /// The `--duration` bound: stop re-executing once a boundary's
     /// recorded clock target passes `run_epoch_ns + D`. The ranks share one
@@ -10455,6 +10498,10 @@ struct PassInputs<'a> {
 impl PassInputs<'_> {
     fn is_lockstep(&self) -> bool {
         self.coordination == CoordinationMode::Lockstep
+    }
+
+    fn excludes_final_step(&self, boundary: StepBoundary) -> bool {
+        self.unverified_final_step == Some(boundary.step)
     }
 }
 
@@ -11190,28 +11237,25 @@ fn derive_trailing_refills(
     let mut fires: Vec<RecordedFire> = Vec::new();
     let mut carries: std::collections::HashMap<String, replay_rederive::FifoCarry> =
         std::collections::HashMap::new();
-    // The main loop's `--duration` bound: a step it never executes plans
-    // nothing.
-    let executes = |target_ns: u64| {
-        pass.duration_bound_ns.is_none_or(|d| {
-            !crate::replay_rank::beyond_duration_bound(
-                target_ns.saturating_sub(pass.run_epoch_ns),
-                d,
-            )
-        })
+    // A step the main loop does not execute needs no refill plan.
+    let executes = |boundary: StepBoundary| {
+        !pass.excludes_final_step(boundary)
+            && pass.duration_bound_ns.is_none_or(|d| {
+                !crate::replay_rank::beyond_duration_bound(
+                    boundary.target_ns.saturating_sub(pass.run_epoch_ns),
+                    d,
+                )
+            })
     };
     // One boundary ahead: a frame whose stamp several steps share counts at
     // the last of them, so each step needs the next one's clock.
     let mut next = boundaries.next()?;
     while let Some(boundary) = next.take() {
-        if !executes(boundary.target_ns) {
+        if !executes(boundary) {
             break;
         }
         next = boundaries.next()?;
-        let next_clock_ns = next
-            .as_ref()
-            .map(|b| b.target_ns)
-            .filter(|&target| executes(target));
+        let next_clock_ns = next.filter(|&b| executes(b)).map(|b| b.target_ns);
         fires.clear();
         fire_cursors.pull_merged_step_fires(boundary.step, pass.rank_tables, &mut fires)?;
         let trailing = fifo_trailing_refills(
@@ -17814,9 +17858,10 @@ fn run_rank_pass(
     // lockstep pass (one runtime holds every rank's nodes there).
     let window_heads_named = pass.window_heads_named;
     let node_rank = pass.node_rank;
-    // `while let` over the boundary source: it ends when this pass's stream
-    // does, i.e. when every recorded boundary in it has been replayed.
     while let Some(boundary) = boundaries.next()? {
+        if pass.excludes_final_step(boundary) {
+            break;
+        }
         let target = boundary.target_ns;
         // The `--duration` bound, stated in RECORDED time rather than in steps:
         // "re-execute the first D of this recording". The ranks share one bag-time
@@ -27436,7 +27481,13 @@ fn validate_step_boundaries(
     // The highest step carrying a FIRE record for each rank.
     let mut last_fire_step: Vec<Option<u64>> = vec![None; rank_count];
     let mut seen_rank0 = false;
+    let mut previous_rank0_boundary = None;
+    let mut last_single_rank_work: Option<u64> = None;
     trace.for_each(|r| {
+        if rank_count == 1 && r.rank() == 0 && r.record_type != RECORD_TYPE_STEP_BOUNDARY {
+            last_single_rank_work =
+                Some(last_single_rank_work.map_or(r.step, |prev| prev.max(r.step)));
+        }
         // Fold the fire fact FIRST — the rest of this walk is the
         // boundary contract and returns early on every other record type.
         if r.record_type == RECORD_TYPE_FIRE {
@@ -27478,6 +27529,9 @@ fn validate_step_boundaries(
         } else {
             String::new()
         };
+        if rank_count == 1 {
+            previous_rank0_boundary = prev[0];
+        }
         if rank == 0 {
             seen_rank0 = true;
         }
@@ -27548,6 +27602,16 @@ fn validate_step_boundaries(
         })
         .collect();
 
+    let boundary_only_final_step = match prev.as_slice() {
+        [Some(last)] if last_single_rank_work.is_none_or(|step| step < last.step) => {
+            Some(BoundaryOnlyFinalStep {
+                step: last.step,
+                previous: previous_rank0_boundary,
+            })
+        }
+        _ => None,
+    };
+
     // Validation phase 2 (multi-rank only): cross-rank boundary
     // AGREEMENT. Barrier-lockstep workers advance the SAME handed quantum per
     // step, so on every SHARED step the per-rank streams must carry EQUAL
@@ -27587,6 +27651,7 @@ fn validate_step_boundaries(
         return Ok(BoundaryWalk {
             summaries,
             last_fire_step,
+            boundary_only_final_step,
         });
     }
     for peer in 1..rank_count {
@@ -27638,6 +27703,7 @@ fn validate_step_boundaries(
     Ok(BoundaryWalk {
         summaries,
         last_fire_step,
+        boundary_only_final_step,
     })
 }
 
@@ -27659,6 +27725,12 @@ struct BoundaryWalk {
     /// always `rank_count` long. Discard-marked fires are INCLUDED — see the
     /// fold's comment and [`TestifiedEnd`].
     last_fire_step: Vec<Option<u64>>,
+    boundary_only_final_step: Option<BoundaryOnlyFinalStep>,
+}
+
+struct BoundaryOnlyFinalStep {
+    step: u64,
+    previous: Option<StepBoundary>,
 }
 
 /// A streaming cursor over ONE RANK's STEP_BOUNDARY records in file order —
@@ -28331,9 +28403,9 @@ fn validate_recording_consistency(
         // so refusing it here refuses a hand-edit, never a shutdown artifact.
         // (A pre-declaration mp CAPTURE reaching the derived path gets this
         // refusal too; see `resolve_covered_range`.)
-        if covered
-            .is_some_and(|c| is_beyond_covered(ts, c.through_ns) && c.trailing.contains_key(topic))
-        {
+        if covered.is_some_and(|c| {
+            is_beyond_covered(ts, c.trace_through_ns) && c.trailing.contains_key(topic)
+        }) {
             check.prev_ts = Some(ts);
             continue;
         }
@@ -33952,20 +34024,24 @@ pub fn render_verdict(outcome: &ReplayOutcome, bag: &Path) -> String {
         let _ = writeln!(s, "NOTE: ragged-tail tolerance: {note}");
     }
 
-    // The COVERED RANGE a Flashback capture declared, rendered in BOTH
-    // the PASS and the FAIL path whenever frames fell outside it.
-    //
-    // Without this the trim is SILENT, and a silent trim is the same class of
-    // problem as the confident-false verdict the trim prevents: a PASS line reports how
-    // many topics matched, and a reader must be able to see that the bag also
-    // carried frames the comparison deliberately did not reach.
-    //
-    // Gated on a NON-EMPTY trailing set, not on the range's presence: a capture
-    // whose two windows closed together covered everything it holds, and
-    // announcing a limitation nobody paid for would train an operator to ignore
-    // the line on the runs where it means something.
+    // Explain exclusions on both pass and fail, including when an unverified
+    // step left no frames behind.
     if let Some(range) = &outcome.covered_range {
-        if !range.trailing_frames.is_empty() {
+        if let Some(step) = range.unverified_final_step {
+            let _ = writeln!(
+                s,
+                "NOTE: final step {step} has only a recorded boundary and was not verified. \
+                 The covered range ends at {} ns.",
+                range.through_ns,
+            );
+            if !range.trailing_frames.is_empty() {
+                let total: usize = range.trailing_frames.values().sum();
+                let _ = writeln!(
+                    s,
+                    "NOTE: {total} recorded frame(s) lie beyond the covered range and remain in the bag."
+                );
+            }
+        } else if !range.trailing_frames.is_empty() {
             let total: usize = range.trailing_frames.values().sum();
             let topics: Vec<String> = range
                 .trailing_frames

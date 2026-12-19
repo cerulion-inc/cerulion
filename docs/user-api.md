@@ -1181,6 +1181,10 @@ The JSON object carries `report_version` (1; it changes only when a field is rem
 | `cerulion trace inspect <dir>` | Read legacy publish-trace files (`trace_*.jsonl`, a JSON-Lines record of which topic published which sequence number when, with no payloads) and print a human-readable timeline. `--filter TOPIC`, `--limit N`, `--reverse`. No `cerulion` verb writes these files, so this verb only matters if you already hold some; see [Publish trace (legacy)](#publish-trace-legacy). **Not the recording bag**: `graph run --record` bags are standard **MCAP** (`.mcap`) and are read by `cerulion bag play` (with or without `--resim`), not this command. |
 | `cerulion --verbose <SUBCMD>` | Bump the `cerulion` process's own logging to debug. Node libraries, and the worker processes and the recorder a `graph run` starts, keep their default, and `cerulion bagd` ignores the flag. `RUST_LOG` reaches all of them. |
 
+For a single-worker Flashback capture, `bag play --resim all --verify` reports
+an unverified final step when the bag carries only its boundary and no evidence
+of completion. See [Flashback coverage](flashback.md#what-a-capture-says-about-itself).
+
 ### Port `SCHEMA` resolution (`node create` / `node modify`)
 
 The `SCHEMA` argument of `-o` / `-i` / `-T` accepts qualified names
