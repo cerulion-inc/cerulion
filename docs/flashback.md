@@ -97,9 +97,9 @@ is refused, since per-rank resume is not supported. A capture whose window
 reaches step 0 on every rank carries its whole trace from step 0, beside the
 checkpoints it holds, and `bag play --resim` re-executes it from the start.
 
-When a missing step boundary prevents replay, `anchor.resimmable_reason` names
-worker rank 0. Its boundary establishes the starting step, even if another
-worker has a recorded boundary.
+When replay is refused because worker rank 0 has no recorded step boundary,
+`anchor.resimmable_reason` names rank 0. Another worker's boundary cannot
+establish rank 0's starting step.
 
 ---
 
