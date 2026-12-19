@@ -1805,6 +1805,13 @@ nothing while looking fine.
 
 ### How a played bag reaches the viewer
 
+The marker `[from the bag's own schema records]` tells you where the CLI found
+the definition. The viewer must also resolve the frame's schema hash. For
+example, if a custom message uses a workspace override of a built-in type,
+the viewer can accept the outer message but keep its own built-in definition.
+The resulting layout can have a different hash. Give the override its own
+package name and update the outer message before recording again.
+
 `cerulion-vizd` builds its `FrameWalker` at daemon boot from
 `native_ros2_messages::BUILTIN_MSGS` plus, if `DDS_BRIDGE_CONFIG` is set, that
 config's `msg_dirs`. The other way to grow it at runtime, a REMOTE attach's
