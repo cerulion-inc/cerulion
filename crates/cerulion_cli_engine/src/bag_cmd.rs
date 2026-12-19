@@ -51,10 +51,8 @@
 //! attachment. So `bag info` and the `bag play` banner report each channel as
 //! one of:
 //!
-//! - resolvable LOCALLY (this machine compiled the type) — renders;
-//! - resolvable FROM THE BAG (this machine did not, and the bag brought the
-//!   definition) — renders, because `bag play` hands those definitions to a
-//!   running `cerulion-vizd`;
+//! - resolvable locally by hash;
+//! - defined by the bag. The viewer needs a matching layout, including nested types;
 //! - NAMED but undecodable (the bag says what the type is and carries no text,
 //!   and this build's copy hashes differently) — a corpus skew, reported as one;
 //! - unresolvable anywhere — reported as "nothing will render", with the remedy.
@@ -145,7 +143,7 @@ pub struct PlayOptions {
     /// Per channel for the same reason as the offset above.
     pub duration_bound_ns: Option<u64>,
     /// Workspace `schemas/` directory, used to resolve each channel's wire hash
-    /// so the banner can say truthfully whether a viewer will render it.
+    /// before looking for a definition in the bag.
     pub schemas_dir: Option<std::path::PathBuf>,
 }
 
@@ -712,19 +710,12 @@ pub fn select_channels<'a>(
     Ok(selected)
 }
 
-/// How a channel's schema resolves — what a viewer can actually do with its
-/// frames, given this machine's corpus AND the provenance the bag itself carries.
+/// Where the CLI found a channel's schema, if anywhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaReading {
-    /// The wire hash resolves against THIS machine's own corpus. Viewers decode
-    /// and render it with nothing further needed. `name` is the resolved
-    /// qualified name, which may be RICHER than what the bag recorded (an
-    /// earlier attach-mode recorder wrote "unknown", since the wire carries no
-    /// name — while the HASH it recorded is exact).
+    /// The wire hash resolves locally, even if the recorder wrote "unknown".
     Local { name: String },
-    /// The hash resolves ONLY because the BAG carries the type's text.
-    /// This machine never compiled it, and the bag is what makes it decodable —
-    /// which is exactly what `bag play` hands to the viewer.
+    /// The bag binds the hash to a name and carries a definition under that name.
     FromBag { name: String },
     /// The bag NAMES the type but carries no text for it, and this machine
     /// cannot resolve the hash either. Almost always a corpus SKEW: the bag was
@@ -755,11 +746,8 @@ impl SchemaReading {
     /// Whether the type RESOLVES at all — locally, or from the definition the
     /// bag carries.
     ///
-    /// Deliberately NOT named for what a VIEWER will render. A `FromBag` reading
-    /// whose definition is workspace-YAML resolves here (this crate has a YAML
-    /// schema parser) and still renders NOTHING in Studio (the daemon does not).
-    /// Conflating those two is precisely the over-claim schema provenance exists to
-    /// remove; renderability is `bag_doc_is_viewable`'s question.
+    /// This identifies the source of the definition, not whether the viewer
+    /// can reproduce the recorded layout.
     pub fn is_resolvable(&self) -> bool {
         matches!(
             self,
@@ -841,41 +829,13 @@ pub fn resolve_schema(
     }
 }
 
-/// Whether the bag's definition of `qualified` is in a form the VIEWER can
-/// actually seed.
-///
-/// This models BOTH of `cerulion-vizd`'s structural refusals, because the banner
-/// built on it promises that a `FromBag` topic "will decode and render here"
-/// — and a promise the daemon refuses before the walker ever sees the doc is the
-/// exact success-shaped failure schema provenance exists to remove.
-///
-/// 1. **ENCODING.** The daemon parses only ROS `.msg` definitions: the
-///    workspace-YAML schema parser lives in this crate, which the daemon must
-///    not depend on (it pulls the whole rerun SDK the other way). So a
-///    YAML-encoded definition is genuinely decodable HERE — `topic echo` and
-///    `bag info` read it — and still renders nothing in Studio.
-/// 2. **NAME.** The daemon REFUSES a side-loaded definition whose
-///    qualified name is a BUILT-IN (`Ctx::schemas` partitions on
-///    `cerulion_viz::schema_registry::is_builtin_schema_name`): docs are folded
-///    into its walker LAST and the layout resolver is last-insert-wins, so
-///    accepting one would redefine that type DAEMON-WIDE, including for live
-///    robot taps unrelated to the bag. A recording made inside a workspace that
-///    SHADOWS a built-in (`schemas/sensor_msgs/msg/Image.msg` — a first-class,
-///    documented configuration; see [`crate::schema_store::SchemaStore::builtin_shadows`])
-///    ships exactly such a doc, so this is reachable with no corpus skew at all.
-///
-/// The predicate is [`crate::schema_store::builtin_has_qualified`], the
-/// same-crate twin of the daemon's: `cerulion_cli_engine` deliberately does NOT
-/// depend on `cerulion_viz` (that edge would pull rerun into every `cerulion`
-/// build), so the two are separate functions over the ONE embedded registry,
-/// `native_ros2_messages::BUILTIN_MSGS`. Each has its own oracle test against
-/// that registry.
-///
-/// A name with no doc at all is not viewable either: only
-/// [`SchemaReading::FromBag`] reaches this, and that arm exists precisely
-/// because a doc was found, so the `false` is the correct answer for any caller
-/// that asks about a name the bag only NAMES.
-fn bag_doc_is_viewable(catalog: Option<&cerulion_bag::BagSchemaCatalog>, qualified: &str) -> bool {
+/// A custom `.msg` can pass the viewer's name and encoding checks even when
+/// a nested type resolves differently there. Only the viewer can check the
+/// resulting layout against the frame's schema hash.
+fn bag_doc_is_custom_msg(
+    catalog: Option<&cerulion_bag::BagSchemaCatalog>,
+    qualified: &str,
+) -> bool {
     if crate::schema_store::builtin_has_qualified(qualified) {
         return false;
     }
@@ -3949,12 +3909,7 @@ pub fn render_scan(
         let mut marker = match &reading {
             SchemaReading::Local { .. } => String::new(),
             SchemaReading::FromBag { name } => {
-                // The viewer refuses a bag definition on TWO structural grounds,
-                // and they carry OPPOSITE remedies, so they get separate rows and
-                // separate notes (see `bag_doc_is_viewable`). Claiming either one
-                // renders would re-create the exact success-shaped failure this
-                // work exists to remove.
-                if bag_doc_is_viewable(catalog, name) {
+                if bag_doc_is_custom_msg(catalog, name) {
                     from_bag.push(c.topic.clone());
                     "  [from the bag's own schema records]".to_string()
                 } else if crate::schema_store::builtin_has_qualified(name) {
@@ -4006,8 +3961,8 @@ pub fn render_scan(
         out.push_str(&format!(
             "\nnote: {} topic(s) carry a type this machine never compiled, and the BAG carries \
              its definition: {}.\n  \
-             `cerulion bag play` hands those definitions to a running `cerulion-vizd`, so they \
-             decode and render here without anyone installing a schema.\n",
+             `cerulion bag play` offers these .msg definitions to `cerulion-vizd`. Rendering requires \
+             a matching schema hash. Missing nested types or overrides of built-in types can prevent a match.\n",
             from_bag.len(),
             from_bag.join(", ")
         ));
@@ -4906,7 +4861,7 @@ fn spawn_schema_offer(
                                         accepted,
                                         offered = docs.len(),
                                         "bag play: handed the bag's schema definitions to \
-                                     cerulion-vizd — its topics decode and render here"
+                                     cerulion-vizd — rendering still requires matching schema hashes"
                                     );
                                 }
                                 if !rejected.is_empty() && !rejection_announced {
@@ -5365,10 +5320,7 @@ impl Default for RecordOptions {
 /// publishes frames under the SHADOW's hash, and the shadow's text is the only
 /// definition that explains that hash, so dropping it turns a channel `topic echo`
 /// and `bag info` can decode from the bag's own records into one they cannot
-/// (`NamedButUndecodable`). A bag is a record of what this machine knew; the
-/// place to state what a VIEWER will do with it is the reader-side
-/// report, which is `bag_doc_is_viewable`'s job and covers bags this recorder
-/// never wrote.
+/// (`NamedButUndecodable`). The reader reports viewer limits separately.
 ///
 /// Never fails — an unreadable schema file is skipped with a `warn!` inside the
 /// builder and the rest still resolve. What lands in the BAG is the pruned
@@ -10045,7 +9997,7 @@ mod tests {
         );
         assert!(
             !text.contains("the BAG carries its definition"),
-            "it must NOT be reported alongside the definitions that DO render: {text}"
+            "YAML must not be listed with the .msg definitions offered to the viewer: {text}"
         );
         // The type is still NAMED and still decodable by `topic echo` — the
         // reading itself is unchanged, only the renderability claim differs.
@@ -10057,8 +10009,6 @@ mod tests {
         );
         assert!(text.contains("ws/YamlType"), "{text}");
 
-        // ANTI-TAUTOLOGY: the SAME shape with a `.msg` encoding IS claimed
-        // renderable, so the split above is about the encoding and nothing else.
         let msg_catalog = cerulion_bag::BagSchemaCatalog::new(
             vec![cerulion_core::SchemaDoc {
                 qualified: "ws/YamlType".into(),
@@ -10119,7 +10069,7 @@ mod tests {
             "the fixture must reach FromBag, or this test proves nothing"
         );
         assert!(
-            !bag_doc_is_viewable(Some(&shadow_catalog), "sensor_msgs/Image"),
+            !bag_doc_is_custom_msg(Some(&shadow_catalog), "sensor_msgs/Image"),
             "a doc named after a built-in is refused by the daemon, so it is not viewable"
         );
 
@@ -10158,8 +10108,6 @@ mod tests {
             "a built-in-named .msg is not a wrong-FORM problem: {text}"
         );
 
-        // ANTI-TAUTOLOGY: the SAME doc under a CUSTOM name IS claimed renderable,
-        // so the split is about the name and nothing else.
         let custom = cerulion_bag::BagSchemaCatalog::new(
             vec![cerulion_core::SchemaDoc {
                 qualified: "go/Image".into(),
@@ -10176,8 +10124,8 @@ mod tests {
         assert!(ok.contains("the BAG carries its definition"), "{ok}");
         assert!(!ok.contains("under a BUILT-IN name"), "{ok}");
         assert!(
-            bag_doc_is_viewable(Some(&custom), "go/Image"),
-            "a custom-named .msg doc IS viewable — the predicate is not stuck at false"
+            bag_doc_is_custom_msg(Some(&custom), "go/Image"),
+            "a custom name passes the name check — the predicate is not stuck at false"
         );
     }
 
