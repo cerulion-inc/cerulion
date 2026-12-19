@@ -4,6 +4,7 @@
 #![cfg(unix)]
 //! `rmw_get_topic_names_and_types` lists the topics of other processes on the
 //! same host, with their exact types, through the rmw graph registry.
+//! Publisher info and counts also work without listing topics first.
 //!
 //! Every arm runs its rmw processes as children of this test binary (the
 //! `#[ignore]`d `subprocess_child_rmw_process`, inert without its environment),
@@ -368,7 +369,13 @@ impl ChildState {
         let words: Vec<&str> = line.split_whitespace().collect();
         let qos = default_qos();
         match words.as_slice() {
-            ["pub", topic, type_name] => {
+            [kind @ ("pub" | "retained"), topic, type_name] => {
+                let mut qos = qos;
+                if *kind == "retained" {
+                    qos.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+                    qos.durability = ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL;
+                    qos.depth = 5;
+                }
                 let ts = self.ts(type_name);
                 let topic_c = CString::new(*topic).expect("topic");
                 let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
@@ -410,6 +417,69 @@ impl ChildState {
                     .expect("native publisher");
                 self.natives.push(p);
                 "ok".into()
+            }
+            ["gid", topic] => {
+                let mut gid: ffi::rmw_gid_t = std::mem::zeroed();
+                assert_eq!(
+                    rmw_get_gid_for_publisher(self.publishers[*topic], &mut gid),
+                    RMW_RET_OK
+                );
+                format!("{:02x?}", gid.data)
+            }
+            ["publishers", topic] => {
+                let topic = CString::new(*topic).unwrap();
+                let mut allocator = malloc_allocator();
+                let mut info: ffi::rmw_topic_endpoint_info_array_t = std::mem::zeroed();
+                assert_eq!(
+                    rmw_get_publishers_info_by_topic(
+                        self.node,
+                        &mut allocator,
+                        topic.as_ptr(),
+                        false,
+                        &mut info
+                    ),
+                    RMW_RET_OK
+                );
+                let mut count = usize::MAX;
+                assert_eq!(
+                    rmw_count_publishers(self.node, topic.as_ptr(), &mut count),
+                    RMW_RET_OK
+                );
+                assert_eq!(count, info.size);
+                let mut rows = Vec::new();
+                for i in 0..info.size {
+                    let record = &*info.info_array.add(i);
+                    assert_eq!(record.endpoint_type, ffi::RMW_ENDPOINT_PUBLISHER);
+                    assert_eq!(CStr::from_ptr(record.node_name), c"graph_xproc_child");
+                    assert_eq!(CStr::from_ptr(record.node_namespace), c"/");
+                    assert_eq!(record.qos_profile.history, qos.history);
+                    let profile = record.qos_profile;
+                    let suffix =
+                        if profile.durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+                            assert_eq!(
+                                profile.reliability,
+                                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT
+                            );
+                            assert_eq!(profile.depth, 5);
+                            ":retained"
+                        } else {
+                            assert_eq!(profile.reliability, qos.reliability);
+                            assert_eq!(profile.durability, qos.durability);
+                            assert_eq!(profile.depth, 0);
+                            ""
+                        };
+                    rows.push(format!(
+                        "{}={:02x?}{suffix}",
+                        CStr::from_ptr(record.topic_type).to_str().unwrap(),
+                        record.endpoint_gid
+                    ));
+                    for s in [record.node_name, record.node_namespace, record.topic_type] {
+                        free(s.cast_mut().cast());
+                    }
+                }
+                free(info.info_array.cast());
+                rows.sort();
+                rows.join(";")
             }
             ["list", prefix] => render(&self.list(), prefix),
             ["gather", prefix] => {
@@ -852,6 +922,40 @@ fn prefix(arm: &str) -> String {
 
 #[test]
 #[serial]
+fn publisher_queries_follow_live_ports_without_listing_topics_first() {
+    let root = IsolatedRoot::mint("rgxpub");
+    let topic = prefix("publishers");
+    let query = format!("publishers {topic}");
+    let mut first = Child::spawn(&root, "first");
+    let mut reader = Child::spawn(&root, "reader");
+    assert_eq!(reader.ask(&query), "");
+    assert_eq!(first.ask(&format!("sub {topic} Point")), "ok");
+    assert_eq!(reader.ask(&query), "");
+    assert_eq!(first.ask(&format!("pub {topic} Point")), "ok");
+    let row =
+        |child: &mut Child| format!("rmw_gx/msg/Point={}", child.ask(&format!("gid {topic}")));
+    let a = row(&mut first);
+    assert_eq!(reader.ask(&query), a);
+    let mut late = Child::spawn(&root, "late");
+    assert_eq!(late.ask(&query), a);
+    assert_eq!(reader.ask(&format!("retained {topic} Point")), "ok");
+    let b = row(&mut reader);
+    assert_ne!(a, b);
+    let mut both = [a.clone(), format!("{b}:retained")];
+    both.sort();
+    for child in [&mut first, &mut reader, &mut late] {
+        assert_eq!(child.ask(&query), both.join(";"));
+    }
+    assert_eq!(reader.ask(&format!("unpub {topic}")), "ok");
+    assert_eq!(late.ask(&query), a);
+    first.exit_without_destroying();
+    assert_eq!(late.ask(&query), "");
+    assert_eq!(late.ask(&format!("native {topic}")), "ok");
+    assert_eq!(reader.ask(&query), "");
+}
+
+#[test]
+#[serial]
 fn another_process_lists_a_childs_publisher_and_subscription_only_topic_with_exact_types() {
     let root = IsolatedRoot::mint("rgxa");
     let p = prefix("a");
@@ -1166,7 +1270,12 @@ fn a_listing_that_cannot_hear_a_stopped_process_returns_its_own_topics_and_warns
     assert_eq!(lister.ask(&format!("list {p}")), both);
     // A stopped process keeps its live node and its writer, and answers no
     // doorbell: every listing ends its window `Incomplete`.
+    let gid = talker.ask(&format!("gid {p}/remote"));
     talker.signal("-STOP");
+    assert_eq!(
+        lister.ask(&format!("publishers {p}/remote")),
+        format!("rmw_gx/msg/Remote={gid}")
+    );
     for _ in 0..3 {
         assert_eq!(
             lister.ask(&format!("list {p}")),
@@ -1248,6 +1357,13 @@ fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
     let both = format!("{p}/live=rmw_gx/msg/Live;{p}/replayed=rmw_gx/msg/Replayed");
     assert_eq!(recorder.ask(&format!("list {p}")), both);
     assert_eq!(talker.ask(&format!("list {p}")), both);
+    assert_eq!(
+        talker.ask(&format!("publishers {p}/replayed")),
+        format!(
+            "rmw_gx/msg/Replayed={}",
+            recorder.ask(&format!("gid {p}/replayed"))
+        )
+    );
     assert_eq!(recorder.ask("shutdown"), "ok");
     recorder.exit_without_destroying();
     assert_eq!(
@@ -1286,6 +1402,7 @@ fn a_replayed_process_neither_lists_its_topics_for_others_nor_reads_theirs() {
         talker.ask(&format!("list {p}")),
         format!("{p}/live=rmw_gx/msg/Live")
     );
+    assert_eq!(talker.ask(&format!("publishers {p}/replayed")), "");
     assert_eq!(replayed.ask("shutdown"), "ok");
     replayed.exit_without_destroying();
 }
