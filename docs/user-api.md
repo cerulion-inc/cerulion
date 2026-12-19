@@ -4454,8 +4454,21 @@ below; that is why they exist.
 | Variable | Meaning |
 |---|---|
 | `CERULION_RECORD_DISCOVERY` | `off` disables live-topic discovery for any recorder in that environment. The rule is whether the topic set was **inferred or named**: discovery is ON for `graph run --record` and for `cerulion bag record --run`, whose universes are both inferred from a run, and OFF whenever you named the topics yourself (`bag record` with positional topics, `--all` or `--regex`). It is on for `--run` because a run's DECLARED outputs need not be what it actually puts on the wire: a bridge graph can declare a handful of topics while many more bridge routes stream, and a bag claiming to describe a run while omitting most of it is the defect discovery exists to close. Reach for `off` when you want a strictly declaration-shaped bag, or when discovery's extra taps are competing for subscriber slots on a busy machine. |
-| `CERULION_RECORD_DISCOVERY_SETTLE_MS` | How long the recorder holds bag creation open for late-appearing topics, in ms. This is a CAP: the hold is released as soon as 500 ms have passed with nothing new discovered and the recorder's first look at the live topics is in, so a graph whose topic set is already complete pays about that 500 ms and not the cap. Default **2000**. `0` disables the hold. Widen it when a bag reports a topic as `appeared_after_bag_creation`; the equivalent flag is `cerulion bagd --discovery-settle-ms`. |
+| `CERULION_RECORD_DISCOVERY_SETTLE_MS` | How long the recorder holds bag creation open for late-appearing topics, in ms. This is a CAP: the hold is released as soon as 500 ms have passed with nothing new discovered and the recorder's first look at the live topics is in, so a graph whose topic set is already complete pays about that 500 ms and not the cap. Default **2000**. `0` disables the hold. Discovery continues after the file opens. A new topic records only from attachment. The equivalent flag is `cerulion bagd --discovery-settle-ms`. |
 | `CERULION_RECORD_SCHEMA_DEMAND_MS` | The budget, in ms, for resolving a recorded channel's schema over the network when the local corpus does not name it (default **4000**). `0` disables the networked rungs. It matters most on a `ros2 attach` robot, where the bridged routes are exactly the channels a local schema store may not know. Flag equivalent: `cerulion bagd --schema-demand-timeout-ms`. |
+
+Live discovery excludes network mirrors. While a discovered tap is open, a
+network mirror cannot take over its topic, even if the local publisher stops.
+Another local publisher can still use that topic.
+
+If a new channel needs a different definition of a type already in the file,
+the recorder keeps the earlier definition. It records the new channel's name,
+wire hash and frames without linking the hash to an incompatible definition.
+The bag keeps matching workspace definitions verbatim, including their
+comments. It keeps a workspace override when a recorded type needs it. The
+viewer refuses overrides of built-in names, so a message that depends on
+one can have a valid bag definition and still fail the replay check. A
+matching name alone cannot link a new wire hash to a workspace YAML definition.
 
 One more recording switch is read by the RUN (each process that writes scheduler
 trace records), not by the recorder: `CERULION_READ_LOG_FOLD=off` stops runs of

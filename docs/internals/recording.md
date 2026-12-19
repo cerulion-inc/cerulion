@@ -66,10 +66,25 @@ shared-memory slot and the recorder reads a tap. Chunk-scoped writing
 exists as a convenience (`write_chunk` / `ChunkScope`) with no lifetime
 contract; its drop guard is pure error containment.
 
-The channel set **freezes at bag creation**; there is no `add_channel`.
-Anything learned after creation (a late schema resolution, a late-discovered
-topic on an already-created bag) cannot extend the open bag; it can only be
-reported in the coverage attachment.
+Each registered channel is immutable. With discovery on, the recorder can
+add a channel to an open file. Its first batch carries the descriptor, so
+`BagWriter::register_topic` runs before the first message even after queue
+backpressure. A silent late tap receives a placeholder at finalization. Each
+file gets its nonempty schema catalog at close, including on rotation. The
+library size cap counts the pending attachment. Earlier definitions take
+precedence. At registration, recheck every channel against the merged
+catalog without changing its wire identity, including channels queued for
+the writer. If a definition disagrees with a wire hash, omit the
+hash binding so readers cannot infer decodability from the name alone. Keep
+the channel descriptor. A workspace override supplies its own layout for
+catalog bindings. A native channel keeps verbatim workspace text only
+when its definition and reached dependencies reproduce the native hash.
+For ROS messages, replay also requires the viewer's schema set
+to reproduce the hash, including nested types. A package-less YAML name
+does not replace a packaged ROS dependency with the same spelling.
+Workspace YAML needs its original document and binding;
+opaque YAML can keep only an unambiguous original binding. With discovery
+off, the catalog is written at open.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -113,7 +128,7 @@ upstream `mcap` crate, never only our own reader; the format claim is
   does not run at all. `discovery_scan::DiscoveryScanner` owns the walk on its
   own thread and publishes an immutable snapshot the drive loop takes in O(1)
   (`next_scan`). What the recorder DECIDES from that snapshot lives in
-  `apply_discovery` → `plan_discovery`; `next_scan` TAKES the snapshot, so one
+  `apply_discovery` → `plan_with_mirror_check`; `next_scan` TAKES the snapshot, so one
   enumeration yields exactly one applied scan. Never put a directory walk back
   on that loop.
 - **Enumeration is driven by EVENTS, not a cadence.** iceoryx2 0.10 exposes no
@@ -211,8 +226,8 @@ keyed by type NAME. So the recorder's resolver (`src/schema_resolve.rs`):
   and never a daemon spawn: a recorder must not inherit a desk-interactive
   wait, and a structural source-walk in `schema_resolve.rs` pins the verb
   choice;
-- can bound only how many channels get a NAME; channels freeze at creation
-  (section 2), so resolution never extends the bag.
+- can name a channel only before registration. A later answer cannot
+  change that channel's descriptor (section 2).
 
 ## 6. Coverage and loss vocabulary
 
@@ -259,6 +274,12 @@ by definition and must stay so:
   (`gather_mirror_provenance_checked`; an empty windowed listen is not
   evidence of absence), retried at arm time up to `MIRROR_GATHER_ATTEMPTS` ×
   `MIRROR_GATHER_WINDOW`; the retry cost is paid only on an incomplete gather.
+  Discovery also checks the transport marker before admitting a new topic.
+  A marker without attribution reports `remote_mirror` with origin unavailable.
+  A marker read error reports `attach_failed` and leaves the tap slot free.
+  Each discovered tap acquires a local observation lease before opening the
+  subscriber. The subscriber drops first. This prevents a network injector
+  from replacing a local publisher while the recorder holds the tap.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

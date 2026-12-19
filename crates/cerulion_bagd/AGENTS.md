@@ -46,11 +46,12 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
 - Live discovery defaults ON only for `--topics-json` and `--run`; OFF for
   `--topic`/`--all`/`--regex` and `BagdConfig::new`. `graph run --record` builds bagd's argv
   itself: retune with `CERULION_RECORD_DISCOVERY=off` / `CERULION_RECORD_DISCOVERY_SETTLE_MS`.
-- The settle window is a WALL, not a scan count: creation is held until `DISCOVERY_SETTLE_MIN` passes with nothing new found, AND the worker owes no walk (`walk_pending`: baseline, a change's walk and tail, a broken watch's hand-over); an arm-time find does NOT start it.
-- Bag creation is held for max(discovery settle, schema wait) - measure it from
-  `BagdSummary::channel_set_closed_after`, never the bag file's appearance (reads short).
-- Both record paths run on the default `iox2_` namespace: discovery also taps
-  co-tenant topics; the only bounds are `DISCOVERY_MAX_TAPS` + the env switch.
+- Settle needs DISCOVERY_SETTLE_MIN with no new taps and no walk_pending
+  (baseline, change, tail or hand-over). Arm-time finds do not start it.
+- BagdSummary::channel_set_closed_after measures max(settle, schema wait). Late channels
+  join with their first batch even on deferral. Only finalize gives silent late taps placeholders.
+- Discovery taps iox2_ co-tenants up to DISCOVERY_MAX_TAPS. Check mirrors and hold local leases.
+- Regrade all channels on registration. Check shipped bindings and viewer dependencies. Count catalog bytes for rotation.
 - MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
   `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.
 - Mid-run attach MUST use `open_at_live` (`open` refuses a lapped ring); a from-start recorder

@@ -10,8 +10,7 @@
 //! minutes later, against a warm DDS bus, captured 102 COMPLETE. The bridge
 //! opens its raw routes SEQUENTIALLY and a cold DDS bus makes each open wait, so
 //! the routes arrive in BURSTS separated by multi-second gaps — and any gap over
-//! half a second satisfies the quiet rule and closes a channel set that
-//! can never re-open.
+//! half a second satisfies the quiet rule before the bridge finishes.
 //!
 //! Every arm below builds that shape with the PRODUCTION seam: routes are minted
 //! by real [`TransportManager::create_ingress_publisher`] calls, the same call
@@ -259,8 +258,7 @@ fn finish(
 ///
 /// Runtime ingress routes commonly arrive in bursts: three bursts of routes,
 /// [`BURST_GAP`] apart, where each gap is long enough to satisfy the
-/// quiet rule and close the channel set. Before the hold only burst 0 could be
-/// recorded — which is exactly the "4 topics of 102" bag the issue was filed on.
+/// quiet rule and open the file before the next burst.
 ///
 /// The oracle is the CHANNEL SET plus the coverage manifest, not a wall: every
 /// route topic must be a channel, none may be reported
@@ -439,23 +437,11 @@ fn a_bursty_ingress_build_is_carried_across_its_gaps_and_lands_whole_in_the_bag(
 // THE ANTI-TAUTOLOGY CONTROL — the same script, the hold disabled
 // ===========================================================================
 
-/// The identical producing script with the ingress-build hold turned off loses
-/// every route minted after bag creation.
-///
-/// Without this arm the headline proves nothing: a recorder that captured those
-/// routes for some unrelated reason (a slow runner, a lucky scan) would pass it.
-/// One knob differs — `ingress_stall_window_override = ZERO`, which makes
-/// [`cerulion_bagd::decide_ingress_build_hold`] release immediately — so the
-/// discovery settle, the schema wait, the tap plan and the producing calls are all
-/// byte-identical to the headline's.
-///
-/// It is WALL-FREE by construction: instead of sleeping a gap and hoping the bag
-/// was created inside it, the late bursts wait for the bag FILE to exist. That
-/// makes "these routes appeared after the channel set closed" a fact rather than
-/// a timing bet, which is what keeps this arm valid on a loaded runner.
+/// With the hold disabled the initial file opens before the next burst.
+/// Each later route still records from attachment.
 #[test]
 #[serial_test::serial]
-fn with_the_hold_disabled_the_same_build_loses_every_route_minted_after_creation() {
+fn late_routes_record_even_when_the_ingress_hold_is_disabled() {
     let mgr = make_manager(16);
     let declared = unique_topic("ctl_declared");
     let base = unique_topic("ctl_route");
@@ -478,49 +464,30 @@ fn with_the_hold_disabled_the_same_build_loses_every_route_minted_after_creation
         keep_alive.push(mint_route(&mgr, &topic, 0));
     }
 
-    // THE discriminator: the bag exists, so the channel set is provably closed.
+    // Wait for the file before introducing the next routes.
     assert!(
         wait_for_file(&out, BAG_FILE_DEADLINE),
         "with the hold disabled the bag must be created promptly — if it is not, this control \
          is not controlling anything"
     );
 
-    let mut late: Vec<String> = Vec::new();
-    for b in 1..3 {
-        std::thread::sleep(BURST_GAP);
-        for topic in burst_topics(&base, b) {
-            keep_alive.push(mint_route(&mgr, &topic, b as u32));
-            late.push(topic);
-        }
-    }
-    // Give the enumerator room to SEE the late routes. This wall governs only the
-    // reporting claim below; the load-bearing claim — that they are not in the
-    // bag — cannot be affected by waiting longer, since the channel set closed
-    // before they existed.
-    std::thread::sleep(MANY_RESCANS);
-    let summary = finish(handle, &shutdown);
-
-    let channels = user_channels(&out);
-    let mut reported = 0usize;
+    let late = burst_topics(&base, 1);
     for topic in &late {
-        assert!(
-            !channels.contains(topic),
-            "'{topic}' was minted AFTER the bag existed, so it cannot have a channel — if it \
-             does, the control is not disabling the hold and the headline arm proves nothing"
-        );
-        match summary.record_coverage.untapped.get(topic) {
-            Some(UntappedReason::AppearedAfterBagCreation) => reported += 1,
-            Some(other) => {
-                panic!("'{topic}' appeared after bag creation but is reported {other:?}")
-            }
-            None => {}
-        }
+        let mut route = mint_route_silent(&mgr, topic);
+        assert!(await_discovered_tap(&mgr, topic));
+        route
+            .publish_raw(&build_frame(HASH, 0, 1_000, &oracle_body(topic, 0)))
+            .unwrap();
+        keep_alive.push(route);
     }
-    assert!(
-        reported > 0,
-        "no late route was enumerated at all after {MANY_RESCANS:?} — the enumerator never ran, \
-         so this control's reporting claim would be vacuous"
-    );
+    let summary = finish(handle, &shutdown);
+    let channels = user_channels(&out);
+    for topic in &late {
+        assert!(channels.contains(topic));
+        let entry = &summary.record_coverage.tapped[topic];
+        assert!(entry.attached_late);
+        assert_eq!(entry.frames_recorded, 1);
+    }
 
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
@@ -620,7 +587,7 @@ fn a_recording_with_no_ingress_routes_makes_no_ingress_build_claim() {
 /// route 1 must be CREATED before the recorder's `DISCOVERY_SETTLE_MIN` floor
 /// (500 ms, a production constant this arm must not move) expires, or the
 /// channel set closes with no progress record ever heard, the hold never
-/// engages, and everything after is `AppearedAfterBagCreation`.
+/// engages, and later routes cannot contribute to the initial hold.
 ///
 /// The budget is 500 ms measured from bagd's drive-loop start, and route 1's own
 /// mint is most of it: it is this process's FIRST `create_ingress_publisher`, so

@@ -1073,6 +1073,15 @@ So every finalized bag carries a second, separate attachment:
 
 ### What it says
 
+With live discovery enabled, a new topic can join an open recording. Its tap
+receives only frames published after it attaches. The recorder uses the first
+frame to register the channel before writing its messages. If the tap stays
+silent until shutdown, its channel has a placeholder schema and no frames.
+
+Older recordings can report `appeared_after_bag_creation`, as in the example
+below. That recorder could not add a channel after opening the file. The
+missing frames are not recoverable from that bag.
+
 ```jsonc
 {
   "version": 1,
@@ -1116,7 +1125,8 @@ So every finalized bag carries a second, separate attachment:
 
 ### How to read it
 
-`cerulion bag info` prints it:
+For the older manifest above, `cerulion bag info` prints the following.
+The advice about widening the window applies to the older recorder:
 
 ```
 record coverage: 2 topic(s) tapped (1 declared, 1 discovered); live-service enumeration RAN.
@@ -1133,7 +1143,8 @@ per-topic coverage detail (incl. each untapped topic's full reason) is in the ba
 That block is the renderer's own output for the manifest above it, kept in step
 by `bag_cmd::tests::the_bag_info_example_in_docs_bag_md_is_what_the_renderer_prints`.
 Two rows carry more than their tag when they have more to say: a `remote_mirror`
-names the origin robot, and an `attach_failed` carries the transport's own
+names the origin robot or says `origin unavailable` if discovery found only
+the transport marker. An `attach_failed` carries the transport's own
 message: the tag alone does not distinguish two robots' mirrors, nor slot
 exhaustion from a service that vanished.
 
@@ -1791,7 +1802,7 @@ carry different remedies:
 | Reading | Meaning | Renders? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
@@ -1846,7 +1857,7 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 | A channel behind by more than 16 of its own deltas fast-forwards at up to 4x its recorded rate until it catches up | The deficit is carried in full so alignment is preserved; only the RATE is bounded, using the channel's own cadence. Routine write-batching deficits fall inside the free window and cost no wall time | None: inherent to the trade-off (the alternative is an unbounded backlog dump) |
 | The 4x bound does not apply to a channel whose consecutive stamps are identical | There is no recorded cadence to divide; such frames publish as fast as the loop runs | None: faithful to the recording (it says those frames were simultaneous) |
 | bagd's **declared** tap attach is all-or-nothing, so the preflight narrows but cannot close the exit-between-probe-and-attach window | The preflight probe is itself a TOCTOU: a producer can exit between it and bagd's own attach. (A DISCOVERED tap is deliberately not all-or-nothing: an inference is not a request, so its failed open is ledgered as `attach_failed` and retried, never fatal) | None: the declared attach fails as a whole, so start the recorder once every declared producer is stable |
-| **With discovery ON** (`graph run --record`, or a hand-run `cerulion bagd` that was given `--topics-json`): a producer that appears AFTER the bag is created is NAMED, not recorded, and that is permanent | MCAP channels are registered when the bag is created and are immutable afterwards (`BagWriter::create` takes the complete topic list up front, and rotation reuses that set verbatim), so a topic discovered later can be given no channel. Discovery closes the window BEFORE creation (bagd enumerates the live service directory, re-enumerates whenever the kernel reports that directory changed, and HOLDS bag creation open while discovery is still finding things) and reports whatever falls outside it: the topic lands in `record_coverage.json` as `appeared_after_bag_creation`, `cerulion bag info` prints it, and the run's terminal line escalates to a WARN | Widen the pre-creation window: `CERULION_RECORD_DISCOVERY_SETTLE_MS=<ms>` on every path (including `graph run --record`, which builds bagd's argv itself), or `cerulion bagd --discovery-settle-ms <ms>` on one you launch by hand. **Not** `--schema-wait-timeout-ms`, which is a force-create deadline for schema learning, not a hold-open. A producer that appears after the bag is created cannot be added to that bag |
+| **With discovery on**, a topic that starts later can miss its first frames | Discovery continues after the file opens. A data-only tap has no history. The recorder adds the channel to the open file and marks the topic `attached_late` in `record_coverage.json` | If the first frame matters, wait for the recorder to attach before publishing. The settle window controls initial file creation only |
 | **With discovery OFF** (which is `cerulion bag record` always, and any recorder run under `CERULION_RECORD_DISCOVERY=off`), a topic that appears mid-recording is neither recorded NOR named | `bag record` sets `discover_live = false` (it owns its own selection policy), and that flag short-circuits discovery entirely, so nothing is watching for the topic and there is nothing to write into `untapped` either. The bag records `enumerated: false`, which is the accurate form of "nobody looked", but it cannot name what it did not look for | Nothing widens a window that is not open. Re-run the capture with the producer already live, or use `graph run --record` (where discovery is on) if you need the recorder to pick up producers that register after it arms. `--discovery-settle-ms` is **inert** here: the hold is released immediately when discovery is off |
 | A non-finalized bag cannot be played | The zero-copy frame walk needs the summary footer | None: only a finalized bag is playable |
 | A type NEITHER this machine NOR the bag defines still renders nothing | Nothing anywhere knows it: the bag can only carry what its recording machine could resolve | Re-record from a workspace that holds the `.msg` files |
