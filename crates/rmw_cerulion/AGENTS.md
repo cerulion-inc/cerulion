@@ -8,6 +8,7 @@ ROS 2/MoveIt 2 on zero-copy SHM (cdylib + rlib); C ABI tests run in-process, onl
 - Allocate/free on SAME side with SAME allocator: rcl out-params via `rcutils_allocator_t`, bridge/rosidl containers via libc `malloc`/`free`.
 - No `Box<dyn>`/`Arc<dyn>` across cdylib seam - dispatch via `AnyBridge`.
 - Lock entity mutexes with `runtime::lock_unpoisoned` (poison wedges entity; torn SHM risks UAF); `unsafe impl Send` newtypes hold under theirs.
+- Positive KEEP_LAST depths size individual reader ports, not service floors or publisher history. Report the port depth.
 - Reject hostile/over-bound counts BEFORE resize/alloc in codecs. NEVER write a destination the build cannot fill: takes/`rmw_deserialize` read nested census first (`rmw_schema_mismatch_test`).
 - Failure paths: unconditional counters + flood-latched logs + decade re-announcements.
 - ROS names verbatim (`/chatter` ⇔ `/chatter/data`), relative refused, no alias. Eligible publishers register best-effort, never unregister. Claim excluded topic/service-family guards before ports; retain for process lifetime. Ingress = subs only; egress = pubs only.

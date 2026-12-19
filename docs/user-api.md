@@ -2885,6 +2885,18 @@ it as a supervised child on the same staged environment `cerulion ros2 run`
 uses (`RMW_IMPLEMENTATION=rmw_cerulion`), so its topics land on the shared
 transport beside the native nodes'.
 
+With `rmw_cerulion`, each subscription has its own live queue. A positive
+`KEEP_LAST` depth keeps that many pending messages per publisher, up to the
+transport limit of 16. For example, if two messages arrive while a depth-one
+reader is busy, its next take returns the newer message. A deeper reader on
+the same topic can still take both in order.
+
+A depth of zero and history policies other than `KEEP_LAST` use the transport
+default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
+the request, creation warns with both values. Subscription endpoint info and
+`rmw_subscription_get_actual_qos` report the live queue depth. Durability and
+publisher history separately limit what a late subscriber receives.
+
 ```yaml
 nodes:
   - id: detector              # native, unchanged

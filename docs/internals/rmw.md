@@ -1204,9 +1204,16 @@ with rmw-specific additions:
   keeps, a VOLATILE one reports 0, and a subscription reports the queue depth it really
   got. The other three QoS axes still carry the requested values, and a create whose depth
   was genuinely clamped warns LOUDLY at create time naming BOTH numbers (a VOLATILE 0 is
-  not a clamp and stays quiet). `rmw_{publisher,subscription}_get_actual_qos` returns a
-  constant profile and does NOT inspect the endpoint, so it does not reflect the
-  provisioned depth. Late-joiner delivery itself rides the `rmw_wait` event pump.
+  not a clamp and stays quiet). `rmw_publisher_get_actual_qos` returns a constant
+  profile. Late-joiner delivery itself rides the `rmw_wait` event pump.
+- **Live subscriptions.** Positive KEEP_LAST depths size the reader's port up to
+  the transport's default subscriber buffer. Zero and all other history policies
+  use that buffer in full. The service ceiling and history floor do not depend on
+  this choice. A mismatch warns once at creation. Endpoint info and
+  `rmw_subscription_get_actual_qos` report the port depth. The getter's other
+  fields still use the default profile. The live reader test in
+  `rmw_topic_open_order_test` drains simultaneous readers through empty in both
+  creation orders and checks both queries.
 - **Durability.** A publisher's own history request follows its durability:
   TRANSIENT_LOCAL asks for its depth clamped to `[1, limit]` (KEEP_ALL asks for the
   limit itself, whatever its depth), where the limit is the type's
@@ -1304,7 +1311,9 @@ records a `refused` verdict at `start` via `replay::refuse_at_start` and returns
 (anchor). The reader also accepts format 1 for full replay. An anchor holds
 the last consumed ROS clock, the number of outstanding requests, and each
 registered node's `CERSTATE` v1 envelope and timer phases. Subscription
-metadata carries resolved durability and provisioned depth.
+metadata carries resolved durability. For VOLATILE it records the live queue
+depth. For TRANSIENT_LOCAL it records the retained history request used for
+priming, which can be smaller than the live queue on a large message type.
 
 `replay/flashback.rs` plans construction, priming, pre-roll and open windows.
 Thread mapping, delivery indices and verdict window numbers use the original
