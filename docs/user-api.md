@@ -4513,6 +4513,10 @@ The checkpoint reader refuses conflicting worker assignments. It checks
 local indices against the trace when the bag maps state rings to workers.
 Even complete checkpoints do not enable multi-worker resume.
 
+Even without `--record`, the capture's `__cerulion/capture_recorder_health.json`
+reports per-topic wire sequence gaps observed since the recorder attached.
+Window retention cuts do not count as gaps.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
