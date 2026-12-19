@@ -739,7 +739,7 @@ limits).
 | `-b` / `--max-bag-size` | *(not mirrored)* | One recording is one file. Size-cap rotation is not supported: it would produce N sibling files with the coverage/health manifests in only the last one, so `bag info` on any earlier file would report a recorder that "never measured what else was live", false of a recording that measured it one file along. |
 | `-d` / `--max-bag-duration` | *(not mirrored)* | Neither splitting flag is mirrored. `--duration` STOPS the recording; it does not split it. |
 | `--storage` | *(not mirrored)* | Cerulion writes MCAP and nothing else. |
-| `--compression-*` | *(not mirrored)* | Cerulion bags are always uncompressed; the reader refuses a compressed chunk rather than mis-indexing it. |
+| `--compression-*` | `--compression none` (default) or `--compression zstd` | Controls MCAP chunk compression. Cerulion does not accept the ROS 2 flags. The reader enforces decompression limits for Zstd chunks and rejects other compression formats, including LZ4. |
 | `--max-cache-size`, `--polling-interval`, `--no-discovery`, `--snapshot-mode`, `--qos-profile-overrides-path` | *(not mirrored)* | No Cerulion equivalent. |
 
 Exactly ONE topic source is allowed: positional names, `-a`, or `-e`.
