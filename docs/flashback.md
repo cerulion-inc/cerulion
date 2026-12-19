@@ -119,6 +119,11 @@ name, an `_N` suffix is appended.
 
 ### What a capture covers
 
+A fresh recorder can start before any sources are live. A source is recorded
+once its tap connects. Frames sent before the tap connects cannot be recovered.
+If the discovery worker stops responding, the capture's `record_coverage.json`
+reports incomplete coverage, even if no missing source could be named.
+
 | | Default | Knob |
 |---|---|---|
 | How far BACK the window reaches | 30 s | `CERULION_FLASHBACK_WINDOW_MS` |
@@ -130,6 +135,14 @@ name, an `_N` suffix is appended.
 
 Retention is a dashcam contract: oldest captures rotate away when either cap is
 reached, and `--pin` exempts one from that.
+
+In `cerulion bag info`, `NO GAPS (channel coverage only)` means the capture
+has channels for the producers the recorder found. It does not verify frame
+delivery. The recorder can be ready before it has attached to a source. For
+each late tap, the report says whether that source has a frame in the capture.
+It shows the first readable wire timestamp if one is available. Coverage
+at the start of the stream remains unknown. If you can repeat the operation,
+confirm a test frame appears in a capture before retrying.
 
 The 30 s back-window is not an arbitrary round number: it is the 15 s forward
 window plus the 15 s anchor cadence, because a capture covering `[T−15s, T+15s]`
@@ -171,6 +184,16 @@ gate's coalescing and rate limits, and a manual request stays available
 alongside them. The
 [environment-variable reference](user-api.md#environment-variables) lists the
 same switches.
+
+If a topic publishes only on request, set `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS`
+to its exact name before starting the run. For example, run
+`export CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS=/camera/image` to prevent normal
+silence on `/camera/image` from starting a `STALL` capture. Separate multiple
+names with commas. Wildcards are ignored with a warning.
+
+The topic can still appear in a capture started by another trigger, and all
+other topics still use stall detection. `CERULION_FLASHBACK_ON_STALL=off`
+disables automatic stall captures for every topic.
 
 ---
 

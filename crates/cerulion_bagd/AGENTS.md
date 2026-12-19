@@ -41,8 +41,8 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
   takes an O(1) snapshot) and is EVENT-driven, never timed: the worker blocks on a kernel
   watch of the iceoryx2 service directory (`service_dir_watch`, inotify/kqueue) and walks
   only on a change, so an idle machine runs ZERO walks. An inline walk starves the drain;
-  a cadence burns a core. Degradations are loud (`warn!`; the recorder does not store the
-  engine); a dead worker is caught by its HEARTBEAT (`ScanSilenceLatch`), not by silence.
+  a cadence burns a core. The recorder detects worker exit or heartbeat loss
+  and counts each interruption once in the bag's enumeration failures.
 - Live discovery defaults ON only for `--topics-json` and `--run`; OFF for
   `--topic`/`--all`/`--regex` and `BagdConfig::new`. `graph run --record` builds bagd's argv
   itself: retune with `CERULION_RECORD_DISCOVERY=off` / `CERULION_RECORD_DISCOVERY_SETTLE_MS`.
@@ -53,7 +53,7 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
   co-tenant topics; the only bounds are `DISCOVERY_MAX_TAPS` + the env switch.
 - MULTI-PROCESS trace rings ride `!no_rings`, not `record` (single-process ones ride
   `--record`); either way read `run.json`/`trace_rings`, never infer one from the run shape.
-- Mid-run attach MUST use `open_at_live` (`open` refuses a lapped ring); a from-start recorder
-  opens EVERY state ring with `open`. A departure ring (`rank == u32::MAX`) is passthrough, never head-gated.
-Deep reference: docs/internals/recording.md - read before touching drain
-pacing, discovery/settle, coverage fields, or run binding.
+- Mid-run attach uses `open_at_live`; from-start uses `open` on every state ring and refuses lapped rings.
+  Departure rings (`rank == u32::MAX`) pass through without a head gate.
+- Stall exclusions affect raises only. Keep liveness, frames and recovery.
+Read docs/internals/recording.md before editing drain pacing, discovery/settle, coverage or binding.
