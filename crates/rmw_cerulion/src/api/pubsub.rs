@@ -982,6 +982,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         let data = Box::new(PublisherData {
             topic: topic.clone(),
             type_name,
+            best_effort: (*qos).reliability == ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
             bridge,
             // Loan bookkeeping is reserved to the loan budget at CREATE so
             // the publish-side loan path never allocates for an in-budget
