@@ -50207,6 +50207,7 @@ fn single_worker_capture_verifies_only_through_its_last_proven_step() {
     use replay_engine::CoordinationMode::{FreeRun, Lockstep};
 
     const TOPIC: &str = "/partial/source/out";
+    const LEGACY_CUT: &str = "1 step(s) removed from the end of the trace (2 scheduler-trace record(s)): at the close the trace held no next step boundary";
     let yaml = "name: partial
 prefix: partial
 nodes:
@@ -50226,7 +50227,14 @@ nodes:
             ("boundary", &[1.0, 2.0], 5, 4, 0, 0),
             ("missing_earlier", &[2.0, 3.0], 5, 4, 1, 1),
             ("tail_frame", &[1.0, 2.0, 3.0], 5, 4, 1, 0),
-            ("proven_idle", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_numeric", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_legacy", &[1.0, 2.0, 3.0], 4, 4, 1, 0),
+            ("idle_zero", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_null", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_string", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_negative", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_fractional", &[1.0, 2.0, 3.0], 4, 3, 1, 0),
+            ("idle_missing_earlier", &[2.0, 3.0], 4, 4, 1, 1),
             ("tied", &[1.0, 2.0], 4, 3, 0, 0),
             ("tied_missing_earlier", &[1.0], 4, 3, 0, 1),
         ] {
@@ -50254,13 +50262,29 @@ nodes:
                         saved.remove(0);
                     }
                 }
-                "proven_idle" => {
+                case if case.starts_with("idle_") => {
                     let cut = cerulion_bagd::end_at_last_complete_step(rec.trace);
                     assert_eq!((cut.steps_cut, cut.cut), (1, 2));
                     rec.trace = cut.records;
-                    manifest["handoff"] = serde_json::json!({
-                        "trace_end_cut": "1 step(s) removed from the end of the trace (2 scheduler-trace record(s)): at the close the trace held no next step boundary"
-                    });
+                    let mut handoff = serde_json::json!({ "trace_end_cut": LEGACY_CUT });
+                    if case != "idle_legacy" {
+                        handoff["trace_end_cut_steps"] = match case {
+                            "idle_numeric" | "idle_missing_earlier" => {
+                                handoff["trace_end_cut"] = serde_json::json!("One step removed.");
+                                serde_json::json!(1)
+                            }
+                            "idle_zero" => serde_json::json!(0),
+                            "idle_null" => serde_json::Value::Null,
+                            "idle_string" => serde_json::json!("1"),
+                            "idle_negative" => serde_json::json!(-1),
+                            "idle_fractional" => serde_json::json!(1.5),
+                            _ => unreachable!(),
+                        };
+                    }
+                    if case == "idle_missing_earlier" {
+                        rec.messages.get_mut(TOPIC).unwrap().remove(0);
+                    }
+                    manifest["handoff"] = handoff;
                 }
                 "tied_missing_earlier" => {
                     rec.messages.get_mut(TOPIC).unwrap().pop().unwrap();
@@ -50322,7 +50346,7 @@ nodes:
             let verdict = replay_engine::render_verdict(&outcome, &bag);
             assert_eq!(verdict.contains("was not verified"), unverified.is_some());
             assert!(outcome.trace_divergence.is_none(), "{mode:?} {case}");
-            if case == "missing_earlier" {
+            if case.ends_with("missing_earlier") && case != "tied_missing_earlier" {
                 assert!(outcome.violations.iter().any(|v| v.topic == TOPIC
                     && matches!(v.class, ViolationClass::ByteMismatch { index: 0, .. })));
             }

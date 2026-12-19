@@ -7558,12 +7558,17 @@ fn capture_coverage_claim(reader: &cerulion_bag::BagReader) -> Option<(u64, bool
         .as_u64()?;
     // The recorder only cuts at a later boundary. A positive end-cut count
     // witnesses completion even if the last step left in the bag was idle.
-    let had_successor = parsed
-        .pointer("/handoff/trace_end_cut")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|cut| cut.split_once(" step(s) removed from the end of the trace ("))
-        .and_then(|(steps, _)| steps.parse::<u64>().ok())
-        .is_some_and(|steps| steps > 0);
+    let had_successor = match parsed.pointer("/handoff/trace_end_cut_steps") {
+        Some(count) => count.as_u64().is_some_and(|steps| steps > 0),
+        // Older bags only carried the sentence. A present count, including
+        // zero or a malformed value, prevents this fallback.
+        None => parsed
+            .pointer("/handoff/trace_end_cut")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|cut| cut.split_once(" step(s) removed from the end of the trace ("))
+            .and_then(|(steps, _)| steps.parse::<u64>().ok())
+            .is_some_and(|steps| steps > 0),
+    };
     Some((through_ns, had_successor))
 }
 
