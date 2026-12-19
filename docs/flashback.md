@@ -119,6 +119,11 @@ name, an `_N` suffix is appended.
 
 ### What a capture covers
 
+A fresh recorder can start before any sources are live. A source is recorded
+once its tap connects. Frames sent before the tap connects cannot be recovered.
+If the discovery worker stops responding, the capture's `record_coverage.json`
+reports incomplete coverage, even if no missing source could be named.
+
 | | Default | Knob |
 |---|---|---|
 | How far BACK the window reaches | 30 s | `CERULION_FLASHBACK_WINDOW_MS` |
