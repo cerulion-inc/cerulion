@@ -3660,8 +3660,13 @@ fn stall_and_shutdown_guard_releases_gates_before_shutdown_on_unwind() {
     let obs_gate = gate.clone();
     let obs_shutdown = shutdown.clone();
     let observer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !obs_shutdown.load(Ordering::Acquire) {
-            std::thread::yield_now();
+            assert!(
+                Instant::now() < deadline,
+                "shutdown was not set within 5s after StallAndShutdownGuard unwound"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
         (
             obs_gate.engaged.load(Ordering::Acquire),
@@ -3707,25 +3712,23 @@ fn join_bagd_within_fails_promptly_naming_the_stimulus_step() {
     });
 
     let started = Instant::now();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        join_bagd_within(
-            stalled_recorder,
-            &shutdown,
-            &step,
-            Duration::from_millis(50),
-            "force-drop-bound-check",
-        );
-    }));
+    let result = try_join_bagd_within(
+        stalled_recorder,
+        &shutdown,
+        &step,
+        Duration::from_millis(50),
+        "force-drop-bound-check",
+    );
     let elapsed = started.elapsed();
-    // Unblock the dummy thread so it exits cleanly before assertions.
-    release.store(true, Ordering::Release);
 
-    let payload = result.expect_err("a recorder that does not finalize must fail the bounded join");
-    let msg = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("<non-string panic>");
+    let (stalled_recorder, msg) =
+        result.expect_err("a recorder that does not finalize must fail the bounded join");
+    // Unblock and explicitly join the helper thread before asserting on the diagnostic.
+    release.store(true, Ordering::Release);
+    stalled_recorder
+        .join()
+        .expect("dummy recorder thread must exit cleanly");
+
     assert!(
         msg.contains("force-drop-bound-check")
             && msg.contains("publish_arming_frame_and_await_drop"),

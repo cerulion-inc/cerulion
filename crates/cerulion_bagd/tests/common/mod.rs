@@ -346,6 +346,32 @@ impl StimulusStep {
     }
 }
 
+/// Wait up to `deadline` for a recorder thread to finish, returning `Ok(T)` if
+/// it finishes or `Err((handle, diagnostic))` naming the last [`StimulusStep`]
+/// reached if it does not, so callers can still release and join the handle.
+pub fn try_join_bagd_within<T>(
+    handle: std::thread::JoinHandle<T>,
+    shutdown: &Arc<AtomicBool>,
+    step: &StimulusStep,
+    deadline: Duration,
+    what: &str,
+) -> Result<T, (std::thread::JoinHandle<T>, String)> {
+    let end = Instant::now() + deadline;
+    while !handle.is_finished() {
+        if Instant::now() >= end {
+            let msg = format!(
+                "{what}: the recorder did not finalize within {deadline:?} \
+                 (shutdown={}, last stimulus step: '{}')",
+                shutdown.load(Ordering::Acquire),
+                step.current(),
+            );
+            return Err((handle, msg));
+        }
+        std::thread::sleep(FILE_POLL_INTERVAL);
+    }
+    Ok(handle.join().expect("the recorder thread must not panic"))
+}
+
 /// Join a recorder thread under an explicit `deadline`, failing promptly with a
 /// diagnostic message naming the last [`StimulusStep`] reached if it does not
 /// finalize in time.
@@ -356,18 +382,8 @@ pub fn join_bagd_within<T>(
     deadline: Duration,
     what: &str,
 ) -> T {
-    let end = Instant::now() + deadline;
-    while !handle.is_finished() {
-        assert!(
-            Instant::now() < end,
-            "{what}: the recorder did not finalize within {deadline:?} \
-             (shutdown={}, last stimulus step: '{}')",
-            shutdown.load(Ordering::Acquire),
-            step.current(),
-        );
-        std::thread::sleep(FILE_POLL_INTERVAL);
-    }
-    handle.join().expect("the recorder thread must not panic")
+    try_join_bagd_within(handle, shutdown, step, deadline, what)
+        .unwrap_or_else(|(_handle, msg)| panic!("{msg}"))
 }
 
 /// Best-effort cleanup of a bag file + its rotation siblings.
