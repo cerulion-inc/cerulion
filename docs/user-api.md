@@ -4513,12 +4513,6 @@ The checkpoint reader refuses conflicting worker assignments. It checks
 local indices against the trace when the bag maps state rings to workers.
 Even complete checkpoints do not enable multi-worker resume.
 
-Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
-If the cooldown prevents a new stall from starting a capture, the recorder
-retries once at expiry unless the monitor has cleared that stall. A stall
-that joins an open capture gets no separate retry. A continuous stall does
-not repeat.
-
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
@@ -4537,6 +4531,12 @@ not repeat.
 | `CERULION_FLASHBACK_MAX_MB` | Total disk retention across all captures, in MiB. Default **2048**. Oldest captures rotate away when the cap is reached; `cerulion flashback --pin` exempts one. |
 | `CERULION_FLASHBACK_MAX_CAPTURES` | How many captures are kept (default **20**): the second cap, because a byte budget cannot bound inode churn or keep a listing readable. |
 | `CERULION_FLASHBACK_MAX_PER_HOUR` | Rolling-hour cap on captures taken (default **20**). The number every rate-cap refusal quotes; two of the budget are reserved for manual captures. |
+
+Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
+If the cooldown prevents a new stall from starting a capture, the recorder
+retries once at expiry unless the monitor has cleared that stall. A stall
+that joins an open capture gets no separate retry. A continuous stall does
+not repeat.
 
 ### Desk daemons
 
