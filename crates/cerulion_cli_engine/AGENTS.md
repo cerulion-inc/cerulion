@@ -7,6 +7,7 @@ tracked `.gitignore` when creating `.cerulion/`; polls use
 `acquire_interruptibly(root, interrupted)` -> `AcquireError` (no `From`); per-root; `--workspace` selects COLCON.
 Ports: `graph_cmd::stage_declared_node`.
 ## Rules
+- Inspect checkpoint parts by rank before assembly. Never start a late Flashback worker fresh.
 - Engine checks; CLI UX. See docs/internals/fleet.md.
 - Sessions: literal argv; network refusal before lookup/spawn.
 - Catalogs bind account/key; resolve collisions. Paired skips implicit LAN; Open/locators/scan keep it; diagnose broken pairs. Refresh<=2s, save<=1s; enroll/renew<=2s once/process, existing keys, no browser. Cache debug. Unread catalogs prove no absence; unpaired account keys need login; warn on failed registration.

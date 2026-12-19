@@ -19,19 +19,9 @@
 //!
 //! Two shapes cannot be read and are named instead of worked around:
 //!
-//! - **`rings_declared > 1`.** From state record format version 1 a state
-//!   record carries its producer's RANK, and the coverage manifest carries the
-//!   ring to rank join, so a bag of that format does say which ring a record
-//!   came from. What is still rankless is this READER: its
-//!   index table is keyed by `node_idx` alone, and [`StateAssembler`] groups
-//!   parts by `(run_id, step, node_idx)`, which carries no rank either. Every
-//!   ring numbers its own nodes from 0, so with two declared rings two
-//!   producers' `node_idx = 0` records would collide inside the assembler
-//!   before the manifest's join could be consulted at all. Refusing is an OVER
-//!   refusal and never a wrong answer; guessing would apply one node's recorded
-//!   state to a DIFFERENT node and then report a confident divergence about it.
-//!   Teaching the reader to carry the rank through is a read side change of its
-//!   own, so the remedy today is a recording of a single rank.
+//! - **Ambiguous rank mapping.** Multi-ring inspection needs a unique rank
+//!   per ring. Each rank has an independent assembler and node index table.
+//!   The execution planner still accepts only single-ring checkpoints.
 //! - **Several runs' anchors at the resume step.** A machine-wide recording
 //!   legitimately carries more than one run, and picking one is picking which
 //!   execution the verdict is about. `plan_restore` takes the run as an INPUT
@@ -59,6 +49,8 @@ use cerulion_core::state_ring::{StateAnchorEvent, StateAssembler};
 /// and is what every existing bag produces.
 #[derive(Debug, Default)]
 pub struct BagAnchors {
+    /// Worker that owns each indexed node in the coverage manifest.
+    pub node_ranks: BTreeMap<String, u32>,
     /// One fact per (run, step, node) the bag's state records describe.
     pub facts: Vec<AnchorFact>,
     /// The reassembled anchor payloads, keyed `(run_id, step)` then node id.
@@ -149,7 +141,7 @@ const fn manifest_roster(from_a_capture: bool) -> RankRoster {
 /// the vocabulary for it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AnchorReadRefusal {
-    /// The bag declares more than one state ring, so `node_idx` is ambiguous.
+    /// The ring join is ambiguous or the caller requires a single checkpoint stream.
     ///
     /// The rank clause is a property of the FORMAT, and the version in it is a
     /// literal 1 rather than `STATE_RECORD_FORMAT_VERSION`: rank arrived on the
@@ -174,12 +166,8 @@ pub enum AnchorReadRefusal {
         "this {} drained {rings} state rings{}. From state record format version 1 a state \
          record carries its producer's rank and the coverage manifest carries the ring to rank \
          join, so a bag of that format does say which ring each record came from; {}. \
-         What is rankless in either case is this READER: its index table is keyed by node index \
-         alone, and its assembler groups parts by run, step and node index, and neither of those \
-         keys carries a rank. Every ring numbers its own nodes from 0, so two producers' first \
-         nodes would collide before any join could be consulted, and applying one node's recorded \
-         state to another would produce a confident divergence report about an execution that \
-         never happened. {}",
+         Inspection needs a unique rank for each ring and a unique node for each rank and \
+         index. Replay cannot resume several checkpoint streams. {}",
         bag_noun(*from_a_capture),
         render_rank_hole(ranks_missing, manifest_roster(*from_a_capture)),
         match state_record_format {
@@ -354,10 +342,8 @@ pub enum AnchorReadRefusal {
 /// assumption — is that every field a newer manifest could change the meaning
 /// of lands on a REFUSAL rather than a confident restore:
 ///
-/// - `rings_declared` gates [`AnchorReadRefusal::MultiRingAmbiguous`]. A v2 that
-///   RELAXES multi-ring (by keying this reader on the rank its records already
-///   carry, which is the residual that refusal itself names) makes this build
-///   refuse a bag a newer one could read. Over-refusal, never a wrong answer.
+/// - The ring count and rank map must agree for multi-ring inspection.
+///   The resume planner still rejects more than one state ring.
 /// - `attached_mid_run` selects the assembler mode, and BOTH readings of it
 ///   refuse: armed-on-a-from-start eats the head and reports the node uncovered,
 ///   passthrough-on-a-mid-run reports the headless tail `Torn`. The discriminator
@@ -519,20 +505,25 @@ pub fn read_state_arm(reader: &BagReader) -> Option<cerulion_bagd::StateArmCover
     coverage.and_then(|c| c.armed)
 }
 
-/// The `node_idx → node id` table the manifest states, and how many rings it
-/// was drawn from.
-///
-/// A node whose `node_idx` the manifest does not carry (a writer that predates
-/// the field) simply has no entry, which makes its records unattributable — the
-/// correct reading, since the index really is absent rather than zero.
-fn index_table(coverage: &StateCoverage) -> BTreeMap<u32, String> {
+fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>> {
+    let ranks = &coverage.ring_ranks;
+    let legacy = ranks.is_empty() && coverage.rings_declared <= 1;
+    if !legacy
+        && (ranks.len() != coverage.rings_declared
+            || ranks.values().collect::<BTreeSet<_>>().len() != ranks.len())
+    {
+        return None;
+    }
     let mut table = BTreeMap::new();
     for (node_id, node) in &coverage.nodes {
         if let Some(idx) = node.node_idx {
-            table.insert(idx, node_id.clone());
+            let rank = if legacy { 0 } else { *ranks.get(&node.ring)? };
+            if table.insert((rank, idx), node_id.clone()).is_some() {
+                return None;
+            }
         }
     }
-    table
+    Some(table)
 }
 
 /// The `__cerulion/flashback.json` attachment a Flashback CAPTURE carries.
@@ -577,7 +568,7 @@ const FLASHBACK_MANIFEST_ATTACHMENT: &str = "__cerulion/flashback.json";
 /// reader already answers this way for the same reason: its
 /// `FlashbackReading::IndexUnreadable` is documented as "NOT evidence that
 /// none exists".
-fn is_flashback_capture(reader: &BagReader) -> bool {
+pub(crate) fn is_flashback_capture(reader: &BagReader) -> bool {
     !matches!(reader.attachment(FLASHBACK_MANIFEST_ATTACHMENT), Ok(None))
 }
 
@@ -633,14 +624,21 @@ fn mixed_capture_identities(reader: &BagReader) -> Option<Vec<(u64, Vec<u32>)>> 
     Some(by_capture.into_iter().collect())
 }
 
-/// Read every anchor a bag carries.
-///
-/// The record stream is the bag's `__cerulion/state` channel in file order —
-/// which is the ring order the recorder wrote, so it is exactly what
-/// [`StateAssembler`] expects. Records from several nodes interleave (the bag
-/// merges every worker rank's), and the assembler keys by
-/// `(run_id, step, node_idx)`, so they reassemble independently.
+/// Read every attributable anchor without authorizing a resume.
 pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefusal> {
+    read_anchors(reader, AnchorUse::Inspect)
+}
+
+pub(crate) fn read_resume_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefusal> {
+    read_anchors(reader, AnchorUse::Resume)
+}
+
+enum AnchorUse {
+    Inspect,
+    Resume,
+}
+
+fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, AnchorReadRefusal> {
     let Some(coverage) = read_state_coverage(reader) else {
         // No manifest: either a pre-anchor bag (the overwhelming majority) or
         // one whose manifest could not be read (already warned above). Either
@@ -649,26 +647,16 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         // ordinary bag into a noisy no-op.
         return Ok(BagAnchors::default());
     };
-    // The ambiguity refusal comes FIRST: it is a property of the manifest, so
-    // it must not depend on whether this particular bag happened to hold any
-    // records at the resume step (a recording that declares two rings is
-    // unreadable whether or not the walk finds anything).
-    if coverage.rings_declared > 1 {
-        return Err(AnchorReadRefusal::MultiRingAmbiguous {
-            rings: coverage.rings_declared,
-            state_record_format: coverage.state_record_format_version,
-            // Read off the SAME manifest the ring count is, which is what
-            // bounds the claim: this refusal can only ever name the hole THIS
-            // BAG witnessed. A capture witnessed none, because
-            // `StateCoverage::for_capture` walks no rank space and writes the
-            // roster empty, so the flag beside it carries that fact into the
-            // sentence rather than leaving an empty roster to read as "no
-            // hole". The recorder's own sweep is the authority there, and a
-            // capture stores it as `resimmable_reason`.
-            ranks_missing: coverage.ranks_missing.clone(),
-            from_a_capture: is_flashback_capture(reader),
-        });
+    let ambiguous = || AnchorReadRefusal::MultiRingAmbiguous {
+        rings: coverage.rings_declared,
+        state_record_format: coverage.state_record_format_version,
+        ranks_missing: coverage.ranks_missing.clone(),
+        from_a_capture: is_flashback_capture(reader),
+    };
+    if matches!(purpose, AnchorUse::Resume) && coverage.rings_declared > 1 {
+        return Err(ambiguous());
     }
+    let table = index_table(&coverage).ok_or_else(ambiguous)?;
     // The version gate, BOTH WAYS, and it lives HERE rather than in the parse.
     //
     // A state record carries no version of its own before format version 1 and
@@ -713,18 +701,29 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
     if let Some(captures) = mixed_capture_identities(reader) {
         return Err(AnchorReadRefusal::MixedCaptureIdentity { captures });
     }
-    let table = index_table(&coverage);
 
     let mut out = BagAnchors {
+        node_ranks: table
+            .iter()
+            .map(|(&(rank, _), id)| (id.clone(), rank))
+            .collect(),
         coverage_present: true,
         ..BagAnchors::default()
     };
-    // The mode is READ from the manifest, never inferred (see the module docs).
-    let mut assembler = if coverage.attached_mid_run {
-        StateAssembler::armed()
-    } else {
-        StateAssembler::passthrough()
+    let new_assembler = || {
+        if coverage.attached_mid_run {
+            StateAssembler::armed()
+        } else {
+            StateAssembler::passthrough()
+        }
     };
+    let mut assemblers = BTreeMap::new();
+    for &rank in coverage.ring_ranks.values() {
+        assemblers.insert(rank, new_assembler());
+    }
+    if assemblers.is_empty() {
+        assemblers.insert(0, new_assembler());
+    }
 
     // STREAMED, and filtered to the state channel INSIDE the reader — never
     // `recover_messages`, which collects every message in the bag into a
@@ -751,8 +750,8 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
         }
     };
 
-    let resolve = |node_idx: u32, out: &mut BagAnchors| -> Option<String> {
-        match table.get(&node_idx) {
+    let resolve = |rank, node_idx: u32, out: &mut BagAnchors| -> Option<String> {
+        match table.get(&(rank, node_idx)) {
             Some(id) => Some(id.clone()),
             None => {
                 out.unattributable_records += 1;
@@ -780,6 +779,16 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 break;
             }
         };
+        use cerulion_core::state_ring::{StateRecordHeader, STATE_RECORD_HEADER_SIZE};
+        let Some(header) = message.data.first_chunk::<STATE_RECORD_HEADER_SIZE>() else {
+            out.malformed_records += 1;
+            continue;
+        };
+        let rank = StateRecordHeader::from_bytes(header).rank;
+        let Some(assembler) = assemblers.get_mut(&rank) else {
+            out.unattributable_records += 1;
+            continue;
+        };
         let Some(event) = assembler.feed(&message.data) else {
             continue;
         };
@@ -791,7 +800,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 bytes,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -811,7 +820,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 node_idx,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -836,7 +845,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 cause,
                 ..
             } => {
-                let node = resolve(node_idx, &mut out).unwrap_or_default();
+                let node = resolve(rank, node_idx, &mut out).unwrap_or_default();
                 tracing::warn!(
                     run_id,
                     step,
@@ -856,7 +865,7 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
                 cause,
                 ..
             } => {
-                let Some(node) = resolve(node_idx, &mut out) else {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
                     continue;
                 };
                 out.facts.push(AnchorFact {
@@ -877,26 +886,28 @@ pub fn read_bag_anchors(reader: &BagReader) -> Result<BagAnchors, AnchorReadRefu
     }
     // Anything still open when the stream ends is TORN, not short — the same
     // rule the recorder's own ledger applies at finish.
-    for event in assembler.finish() {
-        if let StateAnchorEvent::Torn {
-            run_id,
-            step,
-            node_idx,
-            ..
-        } = event
-        {
-            let Some(node) = resolve(node_idx, &mut out) else {
-                continue;
-            };
-            out.facts.push(AnchorFact {
+    for (rank, mut assembler) in assemblers {
+        for event in assembler.finish() {
+            if let StateAnchorEvent::Torn {
                 run_id,
                 step,
-                node,
-                outcome: AnchorOutcome::Torn,
-            });
+                node_idx,
+                ..
+            } = event
+            {
+                let Some(node) = resolve(rank, node_idx, &mut out) else {
+                    continue;
+                };
+                out.facts.push(AnchorFact {
+                    run_id,
+                    step,
+                    node,
+                    outcome: AnchorOutcome::Torn,
+                });
+            }
         }
+        out.head_records_discarded += assembler.discarded();
     }
-    out.head_records_discarded = assembler.discarded();
 
     if out.unattributable_records > 0 {
         tracing::warn!(
@@ -970,9 +981,9 @@ mod tests {
         // other node's anchor to it, which is the one outcome worse than
         // reporting no anchor at all.
         let cov = coverage(&[("alpha", Some(0)), ("beta", None), ("gamma", Some(2))], 1);
-        let table = index_table(&cov);
-        assert_eq!(table.get(&0).map(String::as_str), Some("alpha"));
-        assert_eq!(table.get(&2).map(String::as_str), Some("gamma"));
+        let table = index_table(&cov).unwrap();
+        assert_eq!(table.get(&(0, 0)).map(String::as_str), Some("alpha"));
+        assert_eq!(table.get(&(0, 2)).map(String::as_str), Some("gamma"));
         assert_eq!(
             table.len(),
             2,
@@ -1600,6 +1611,100 @@ mod tests {
         }
         let reader = BagReader::open(&path).expect("open the crafted bag");
         read_bag_anchors(&reader)
+    }
+
+    #[test]
+    fn interleaved_workers_keep_their_own_node_zero() {
+        use cerulion_core::state_ring::{
+            encode_record, StateRecordHeader, RECORD_KIND_CHUNK_V2, RECORD_KIND_FINAL_V2,
+            STATE_RECORD_FORMAT_VERSION,
+        };
+        let mut cov = coverage(&[("alpha", Some(0)), ("beta", Some(0))], 2);
+        cov.ring_ranks = BTreeMap::from([("r0".into(), 0), ("r1".into(), 1)]);
+        cov.nodes.get_mut("beta").unwrap().ring = "r1".into();
+        let part = |rank, part, kind, byte| {
+            let len = if part == 0 {
+                cerulion_core::state_ring::STATE_RECORD_PAYLOAD
+            } else {
+                1
+            };
+            encode_record(
+                &StateRecordHeader {
+                    run_id: 7,
+                    step: 4,
+                    node_idx: 0,
+                    part,
+                    kind,
+                    len: len as u32,
+                    rank,
+                    format_version: STATE_RECORD_FORMAT_VERSION,
+                },
+                &vec![byte; len],
+            )
+            .to_vec()
+        };
+        let records = [
+            part(0, 0, RECORD_KIND_CHUNK_V2, 10),
+            part(1, 0, RECORD_KIND_CHUNK_V2, 20),
+            part(1, 1, RECORD_KIND_FINAL_V2, 21),
+            part(0, 1, RECORD_KIND_FINAL_V2, 11),
+        ];
+        let read =
+            |cov: &StateCoverage| craft_and_read(&serde_json::to_string(cov).unwrap(), &records);
+        let anchors = read(&cov).unwrap();
+        assert_eq!(
+            anchors.node_ranks,
+            BTreeMap::from([("alpha".into(), 0), ("beta".into(), 1)])
+        );
+        assert_eq!(
+            anchors.blobs_at(7, 4),
+            BTreeMap::from([
+                (
+                    "alpha".into(),
+                    [
+                        vec![10; cerulion_core::state_ring::STATE_RECORD_PAYLOAD],
+                        vec![11]
+                    ]
+                    .concat()
+                ),
+                (
+                    "beta".into(),
+                    [
+                        vec![20; cerulion_core::state_ring::STATE_RECORD_PAYLOAD],
+                        vec![21]
+                    ]
+                    .concat()
+                )
+            ])
+        );
+        let manifest = serde_json::to_string(&cov).unwrap();
+        let torn = craft_and_read(
+            &manifest,
+            &[records[0].clone(), records[1].clone(), records[3].clone()],
+        )
+        .unwrap();
+        assert_eq!(torn.facts.len(), 2);
+        assert!(torn
+            .facts
+            .iter()
+            .any(|f| f.node == "beta" && f.outcome == AnchorOutcome::Torn));
+        assert!(!torn.blobs_at(7, 4).contains_key("beta"));
+        let foreign = craft_and_read(&manifest, &[part(2, 1, RECORD_KIND_FINAL_V2, 99)]).unwrap();
+        assert_eq!(foreign.unattributable_records, 1);
+        assert!(foreign.facts.is_empty());
+        assert!(matches!(
+            craft_with_flashback(
+                &manifest,
+                Some(&flashback_json(&[(0, 7), (1, 9)])),
+                &records
+            ),
+            Err(AnchorReadRefusal::MixedCaptureIdentity { .. })
+        ));
+        cov.ring_ranks.insert("r1".into(), 0);
+        assert!(matches!(
+            read(&cov),
+            Err(AnchorReadRefusal::MultiRingAmbiguous { .. })
+        ));
     }
 
     /// One record in the layout this build MINTS, for the control arm.
