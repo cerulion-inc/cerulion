@@ -101,7 +101,8 @@ use iceoryx2::port::listener::Listener;
 use iceoryx2::port::notifier::Notifier;
 use iceoryx2::port::publisher::Publisher;
 use iceoryx2::port::subscriber::Subscriber;
-use iceoryx2::prelude::{CallbackProgression, ServiceName};
+use iceoryx2::prelude::{CallbackProgression, SemanticString, ServiceName};
+use iceoryx2::service::attribute::AttributeSpecifier;
 use iceoryx2::service::port_factory::publish_subscribe::PortFactory;
 use iceoryx2::service::port_factory::PortFactory as _;
 
@@ -788,7 +789,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             service = RMW_GRAPH_REGISTRY_SERVICE_NAME,
             what,
             error = %error,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
         RegimeDecision::Suppressed { suppressed } => tracing::debug!(
@@ -796,7 +797,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             what,
             error = %error,
             suppressed,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
         RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
@@ -805,7 +806,7 @@ fn report_failure(latch: &mut FailureRegimeLatch, what: &'static str, error: &st
             error = %error,
             total_failures = total,
             suppressed,
-            "rmw graph registry degraded; a topic list across processes may miss topics \
+            "rmw graph registry degraded; cross-process queries may miss topics or publishers \
              until it recovers"
         ),
     }
@@ -1024,6 +1025,7 @@ pub struct RmwGraphWriter {
     // `shared` drop, then the transport that owns their node.
     pump: Mutex<PumpSlot>,
     shared: Arc<WriterShared>,
+    publisher_markers: Mutex<BTreeMap<u128, PublisherMarker>>,
     transport: Arc<TransportManager>,
 }
 
@@ -1039,6 +1041,7 @@ impl RmwGraphWriter {
     pub(crate) fn new(transport: Arc<TransportManager>) -> Self {
         Self {
             pump: Mutex::new(PumpSlot::default()),
+            publisher_markers: Mutex::new(BTreeMap::new()),
             shared: Arc::new(WriterShared {
                 state: Mutex::new(WriterState {
                     pairs: BTreeMap::new(),
@@ -1230,7 +1233,7 @@ static MALFORMED_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeL
 static RECEIVE_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 static NODE_LIST_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 
-/// `(publisher_id, owner_node_id)` of every publisher on the registry service.
+/// `(publisher_id, owner_node_id)` of every publisher on the supplied service.
 fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u128)> {
     let mut listed = Vec::new();
     factory.dynamic_config().list_publishers(|details| {
@@ -1238,6 +1241,193 @@ fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u12
         CallbackProgression::Continue
     });
     listed
+}
+
+/// Requested QoS plus the retention depth reported to ROS. The JSON field
+/// names are part of the publisher marker's versioned attribute format.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct QosSnapshot {
+    /// `rmw_qos_reliability_policy_t` value, as REQUESTED.
+    pub reliability: u32,
+    /// `rmw_qos_durability_policy_t` value, as REQUESTED.
+    pub durability: u32,
+    /// `rmw_qos_history_policy_t` value, as REQUESTED.
+    pub history: u32,
+    /// Requested depth. Never substitute this for provisioned retention.
+    pub requested_depth: usize,
+    /// Actual retention depth reported by endpoint queries.
+    pub provisioned_depth: usize,
+}
+
+/// One publisher or subscription endpoint on a topic, backing
+/// `rmw_get_{publishers,subscriptions}_info_by_topic`.
+#[derive(Clone)]
+pub struct EndpointRecord {
+    /// Owning node's name.
+    pub node_name: String,
+    /// Owning node's namespace.
+    pub node_namespace: String,
+    /// The topic's ROS graph type name ("pkg/msg/Name").
+    pub type_name: String,
+    /// Entity gid (== `rmw_get_gid_for_publisher` for a publisher).
+    pub endpoint_gid: [u8; 16],
+    /// QoS the endpoint was created with.
+    pub qos: QosSnapshot,
+}
+
+type PublisherMarker = iceoryx2::service::port_factory::event::PortFactory<CerService>;
+
+fn publisher_marker_name(id: u128) -> TransportResult<ServiceName> {
+    service_name(&format!("/__cerulion/rmw_publisher/v1/{id:032x}"))
+}
+
+fn publisher_error(reason: impl std::fmt::Debug) -> TransportError {
+    TransportError::Internal {
+        reason: format!("rmw publisher discovery: {reason:?}"),
+    }
+}
+
+impl RmwGraphWriter {
+    /// Keep the ROS identity beside the publisher's data port. A versioned
+    /// marker leaves the topic registry wire format unchanged. Readers never
+    /// open the marker, so they cannot keep it alive past publisher destroy.
+    pub fn advertise_publisher(&self, topic: &str, record: &EndpointRecord) -> TransportResult<()> {
+        let id = u128::from_le_bytes(record.endpoint_gid);
+        let qos = serde_json::to_string(&record.qos).map_err(publisher_error)?;
+        let mut attributes = AttributeSpecifier::new();
+        for (key, text) in [
+            ("topic", topic),
+            ("type", record.type_name.as_str()),
+            ("name", record.node_name.as_str()),
+            ("namespace", record.node_namespace.as_str()),
+            ("qos", &qos),
+        ] {
+            attributes = attributes
+                .define(
+                    &key.try_into().map_err(publisher_error)?,
+                    &text.try_into().map_err(publisher_error)?,
+                )
+                .map_err(publisher_error)?;
+        }
+        let marker = self
+            .transport
+            .node
+            .service_builder(&publisher_marker_name(id)?)
+            .event()
+            .event_id_max_value(super::CERULION_MAX_EVENT_ID)
+            .max_nodes(1)
+            .create_with_attributes(&attributes)
+            .map_err(publisher_error)?;
+        self.publisher_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, marker);
+        Ok(())
+    }
+
+    /// Withdraw even when a loan keeps the data port alive after destroy.
+    pub fn withdraw_publisher(&self, gid: [u8; 16]) {
+        self.publisher_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&u128::from_le_bytes(gid));
+    }
+
+    /// Read only the data ports of this topic. No request to a writer or
+    /// subscription to a data stream is needed.
+    pub fn append_remote_publishers(&self, topic: &str, records: &mut Vec<EndpointRecord>) {
+        static FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+        match self.read_publishers(topic, records) {
+            Ok(()) => report_recovery(&mut lock_regime_latch(&FAILURES), "publisher lookup"),
+            Err(error) => report_failure(
+                &mut lock_regime_latch(&FAILURES),
+                "publisher lookup",
+                &error.to_string(),
+            ),
+        }
+    }
+
+    fn read_publishers(
+        &self,
+        topic: &str,
+        records: &mut Vec<EndpointRecord>,
+    ) -> TransportResult<()> {
+        use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+        let node = &self.transport.node;
+        let name = service_name(&format!("{topic}/data"))?;
+        let service = match node
+            .service_builder(&name)
+            .publish_subscribe::<[u8]>()
+            .open()
+        {
+            Ok(service) => service,
+            Err(PublishSubscribeOpenError::DoesNotExist) => return Ok(()),
+            Err(error) => return Err(publisher_error(error)),
+        };
+        super::wire_header_attribute::check_opened(topic, service.attributes())
+            .map_err(publisher_error)?;
+        let start = records.len();
+        let mut status = Ok(());
+        for (id, owner) in listed_writers(&service) {
+            if owner == node.id().value() {
+                continue;
+            }
+            match read_publisher(node, topic, id, owner) {
+                Ok(Some(record)) => records.push(record),
+                Ok(None) => (),
+                Err(error) => status = Err(error),
+            }
+        }
+        records[start..].sort_unstable_by_key(|record| record.endpoint_gid);
+        status
+    }
+}
+
+fn read_publisher(
+    node: &Node<CerService>,
+    topic: &str,
+    id: u128,
+    owner: u128,
+) -> TransportResult<Option<EndpointRecord>> {
+    use iceoryx2::service::{messaging_pattern::MessagingPattern, Service};
+    let Some(details) = CerService::details(
+        &publisher_marker_name(id)?,
+        node.config(),
+        MessagingPattern::Event,
+    )
+    .map_err(publisher_error)?
+    else {
+        // Native publishers and older RMWs have no ROS endpoint record.
+        return Ok(None);
+    };
+    let Some(dynamic) = details.dynamic_details else {
+        return Ok(None);
+    };
+    if !matches!(dynamic.nodes.as_slice(), [NodeState::Alive(view)] if view.id().value() == owner) {
+        return Ok(None);
+    }
+    let attributes = details.static_details.attributes();
+    let field = |key: &str| {
+        let key = key.try_into().map_err(publisher_error)?;
+        let value = attributes
+            .key_value(&key, 0)
+            .ok_or_else(|| publisher_error("missing publisher attribute"))?;
+        let text = std::str::from_utf8(value.as_bytes()).map_err(publisher_error)?;
+        if text.contains('\0') || attributes.number_of_key_values(&key) != 1 {
+            return Err(publisher_error("invalid publisher attribute"));
+        }
+        Ok(text)
+    };
+    if field("topic")? != topic {
+        return Err(publisher_error("publisher topic mismatch"));
+    }
+    Ok(Some(EndpointRecord {
+        node_name: field("name")?.to_owned(),
+        node_namespace: field("namespace")?.to_owned(),
+        type_name: field("type")?.to_owned(),
+        endpoint_gid: id.to_le_bytes(),
+        qos: serde_json::from_str(field("qos")?).map_err(publisher_error)?,
+    }))
 }
 
 /// The ids of the nodes iceoryx2 reports `Dead`. Reads only; never reaps.
