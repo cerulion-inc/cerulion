@@ -10,8 +10,9 @@ stage_setup_source_parts() {
 
 distro_apt_install() (
     set -euo pipefail
-    local mode="${1:?expected setup or demos}" distro="${ROS_DISTRO:?ROS_DISTRO is unset}"
-    shift
+    local etc="${1:?expected configuration directory}" mode="${2:?expected setup or demos}"
+    local distro="${ROS_DISTRO:?ROS_DISTRO is unset}"
+    shift 2
     case "$mode" in
         setup) : ;;
         demos) set -- "ros-$distro-demo-nodes-cpp" "ros-$distro-demo-nodes-py" ;;
@@ -29,8 +30,8 @@ distro_apt_install() (
     esac
 
     # shellcheck source=/dev/null
-    source /etc/os-release
-    local parts=/etc/apt/sources.list.d snapshot expected
+    source "$etc/os-release"
+    local parts="$etc/apt/sources.list.d" snapshot expected
     local snapshot_url="http://snapshots.ros.org/$distro/final/ubuntu"
     snapshot="$parts/ros2-snapshots.list"
     expected="deb [ signed-by=/usr/share/keyrings/ros2-snapshots-archive-keyring.gpg ] $snapshot_url focal main"
@@ -64,5 +65,5 @@ distro_apt_install() (
 )
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    distro_apt_install "$@"
+    distro_apt_install /etc "$@"
 fi

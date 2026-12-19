@@ -12,29 +12,12 @@ set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/rmw-distros/harvest.sh
 source "$here/harvest.sh"
-# shellcheck source=tools/ci/rmw-distros/apt_install.sh
-source "$here/apt_install.sh"
 fixture="$here/fixtures/cargo-test-coloured.log"
 expected="$here/fixtures/cargo-test-coloured.expected"
 plain="$(mktemp)"
 strip_ansi "$fixture" > "$plain"
 fail=0
-apt_parts="$plain.apt"
-mkdir -p "$apt_parts/original" "$apt_parts/setup"
-snapshot_line='deb [ signed-by=/usr/share/keyrings/ros2-snapshots-archive-keyring.gpg ] http://snapshots.ros.org/galactic/final/ubuntu focal main'
-printf '%s\n' "$snapshot_line" > "$apt_parts/original/ros2-snapshots.list"
-printf '%s\n' 'deb http://security.ubuntu.com/ubuntu focal-security main' > "$apt_parts/original/security.list"
-printf '%s\n' 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu' 'Suites: focal-updates' 'Components: universe' > "$apt_parts/original/ubuntu.sources"
-stage_setup_source_parts "$apt_parts/original" "$apt_parts/setup" || { echo "SELFTEST FAIL: could not stage APT sources"; fail=1; }
-for part in security.list ubuntu.sources; do
-    cmp -s "$apt_parts/original/$part" "$apt_parts/setup/$part" || { echo "SELFTEST FAIL: setup lost the APT source $part"; fail=1; }
-done
-if [[ -e "$apt_parts/setup/ros2-snapshots.list" || -L "$apt_parts/setup/ros2-snapshots.list" || "$(< "$apt_parts/original/ros2-snapshots.list")" != "$snapshot_line" ]]; then
-    echo "SELFTEST FAIL: setup included or changed the original ROS snapshot source"
-    fail=1
-fi
-rm -rf "$apt_parts"
-[ "$fail" -ne 0 ] || echo "SELFTEST PASS: setup preserves Ubuntu APT sources and excludes only the ROS snapshot"
+bash "$here/apt_selftest.sh" || fail=1
 # 1. Colour is really present in the fixture and really gone after stripping.
 grep -q "$(printf '\033')\[" "$fixture" || { echo "SELFTEST FAIL: the fixture carries no colour, the strip is unproven"; fail=1; }
 grep -q "$(printf '\033')\[" "$plain" && { echo "SELFTEST FAIL: colour survived strip_ansi"; fail=1; }
