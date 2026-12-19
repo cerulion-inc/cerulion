@@ -146,7 +146,9 @@ upstream `mcap` crate, never only our own reader; the format claim is
   worker is legitimately silent on a settled machine, so classifying that as a
   stall would warn on every healthy recording. The heartbeat verdict is
   classified by `classify_scanner_silence` and reported once per regime through
-  `ScanSilenceLatch`. Nothing here may be silent: a scanner that has stopped
+  `ScanSilenceLatch`. An exited worker is detected without waiting for the
+  heartbeat timeout. Each interruption increments `enumeration_failures` in
+  the saved coverage manifest. Nothing here may be silent: a scanner that has stopped
   working lets the recorder settle on a tap set that is already stale and report
   it as complete, which is the outcome the settle contract exists to prevent.
 - **Defaults.** Live topic discovery is ON for `--topics-json` (the argv shape
@@ -251,7 +253,9 @@ by definition and must stay so:
 - `record_coverage.json` reporting rules: `enumerated` records the OUTCOME of
   scanning, never configured intent; `is_incomplete()`, not `gap_count()`,
   escalates bagd's terminal summary line; a live producer that is NOT recorded
-  is named with its reason.
+  is named with its reason when discovery saw it. The bag reports incomplete
+  coverage after a discovery worker interruption even if no missing producer
+  could be named.
 - `RecordCoverage::mirrors_established: Option<bool>`: `Some(false)`
   escalates `is_incomplete()` and prints an UNVERIFIED coverage line; `None`
   means NO CLAIM (unknown, not failure). Additive field, no

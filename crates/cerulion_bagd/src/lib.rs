@@ -3779,7 +3779,7 @@ pub struct RecordCoverage {
     /// — different situations with different remedies.
     #[serde(default)]
     pub discovery_requested: bool,
-    /// How many live-topic enumerations FAILED during this recording.
+    /// Failed live-topic scans plus one failure per discovery worker interruption.
     ///
     /// `> 0` means the untapped list is incomplete by an unknown amount, which
     /// is why it escalates the terminal line exactly like a coverage gap.
@@ -13172,9 +13172,9 @@ impl Recorder {
     /// Tap what the recording is not yet covering — "data is truth"
     /// (Principle #2) applied to the recorder's own topic universe.
     ///
-    /// Takes an ALREADY-COMPLETED enumeration so the caller decides where the
-    /// directory walk happens (the drive loop's comes off a worker
-    /// thread, arm time's is inline). It judges a scan and never performs one:
+    /// Takes an already completed enumeration. The caller decides where the
+    /// directory walk happens (on the worker during recording, inline at arm
+    /// time). It judges a scan and never performs one:
     /// the enumeration bookkeeping is here, the decision is `plan_and_attach`,
     /// which the refused-attach retry shares.
     ///
@@ -19406,7 +19406,8 @@ pub fn run_bagd(
         tracing::info!(ready_file = %ready.display(), "bagd wrote ready-file");
     }
 
-    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown) {
+    let scanner = discovery_scan::DiscoveryScanner::start(&mgr, rec.cfg.discover_live);
+    if let Err(e) = drive_loop(&mut rec, &mgr, &shutdown, scanner) {
         // The single error choke point: every
         // error class that escapes the loop (tap drain, ring drain incl.
         // RingOverrun, writer creation, flush, rotation) salvages already-held
@@ -19556,6 +19557,7 @@ fn drive_loop(
     rec: &mut Recorder,
     mgr: &Arc<TransportManager>,
     shutdown: &AtomicBool,
+    mut scanner: discovery_scan::DiscoveryScanner,
 ) -> Result<(), BagdError> {
     let start = Instant::now();
     // Hand the recorder the ONE clock the settle hold is measured
@@ -19571,15 +19573,6 @@ fn drive_loop(
     let mut last_status = Instant::now();
     // The absorbance verdict's own throttle mark.
     let mut last_absorbance = Instant::now();
-    // Live-topic discovery. An OBSERVATION of the machine, not part
-    // of the write path, and it has no clock at all: a worker thread blocks on
-    // a kernel watch of the iceoryx2 service directory and enumerates when
-    // something actually changes. The loop consumes whatever that worker has
-    // published (O(1)) and never walks the directory itself - a walk costs
-    // 117.5 ms at 86 live topics and overflowed the fast topics' queues while it
-    // ran. The one-apply-per-enumeration rule and every decision a scan feeds
-    // are unchanged; see `discovery_scan`.
-    let mut scanner = discovery_scan::DiscoveryScanner::start(mgr, rec.cfg.discover_live);
     // The state-ring sweep's own cadence clock. `None` so pass 1
     // sweeps immediately — a mid-run attach's rings are already there and
     // waiting a full interval for them would only delay the first anchor.
@@ -19736,10 +19729,7 @@ fn drive_loop(
         // `ensure_writer` so a producer that appeared during the schema-wait
         // grace still gets a channel in the bag.
         //
-        // `next_scan` is a mutex take on the shipping path — the walk
-        // itself happened on the worker thread, and only because the service
-        // directory changed. It hands back at most ONE scan per enumeration, so
-        // the loop can never be handed the same snapshot twice.
+        // The worker hands off each completed snapshot at most once.
         if let Some(scan) = scanner.next_scan(mgr) {
             // A PLANNED scan re-tried the refused attaches itself.
             if rec.apply_discovery(mgr, scan) {
@@ -19751,6 +19741,9 @@ fn drive_loop(
             // file in the service directory, so nothing prompts a walk.
             last_attach_retry = Some(Instant::now());
             let _replanned = rec.retry_refused_attaches(mgr);
+        }
+        if scanner.observe_worker_interruption() {
+            rec.enumeration_failures += 1;
         }
         // The settle decision, AFTER this pass's scan is applied: a scan that
         // just added a tap has restarted the quiet window, so the bag is never
@@ -19941,7 +19934,7 @@ impl Recorder {
     /// writer) for exercising [`drain_rings`](Self::drain_rings)' multi-process rank
     /// stamping in isolation. Trace rings are plain POSIX SHM, so no iceoryx2 is
     /// involved; every non-ring field is empty/zero. NOT a production path —
-    /// `setup` still requires at least one tap.
+    /// `setup` needs a tap set or a window recorder with live discovery.
     fn rings_only_for_test(rings: Vec<TraceRingConsumer>) -> Self {
         Self {
             cfg: BagdConfig::new(PathBuf::from("/dev/null"), Vec::new()),
@@ -23754,6 +23747,111 @@ mod tap_listener_drain_tests {
             !rec.taps[0].held.is_empty(),
             "the data-only tap must record frames via drain_owned polling (no listener)"
         );
+    }
+}
+
+#[cfg(test)]
+mod discovery_interruption_tests {
+    use super::*;
+    use cerulion_bag::BagReader;
+    use cerulion_core::clock::VirtualClock;
+    use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+    use cerulion_core::flashback::trigger::CaptureRequest;
+    use cerulion_core::testing::iceoryx_test_config;
+    use cerulion_core::transport::TransportConfig;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_source_missed_after_discovery_stopped_leaves_unknown_coverage_in_the_bag() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fresh.mcap");
+        let mgr = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "bagd_discovery_interruption".into(),
+                clock: Arc::new(VirtualClock::new()),
+                subscriber_buffer_size: 16,
+                network: None,
+            },
+            iceoryx_test_config(),
+        )
+        .unwrap();
+        assert!(mgr.list_topics().unwrap().is_empty());
+        let mut cfg = BagdConfig::new(out, Vec::new());
+        cfg.flashback = Some(flashback_plane::FlashbackSettings {
+            window_span: Duration::from_secs(30),
+            window_max_bytes: 1 << 20,
+            anchor_max_bytes: 1 << 20,
+            anchor_cap_basis: cerulion_core::flashback::CapBasis::Env,
+            trace_max_bytes: 1 << 20,
+            dir: dir.path().to_path_buf(),
+            label: "discovery".into(),
+            caps: Default::default(),
+            policy: Default::default(),
+            posture: Default::default(),
+            exclude_topics: Default::default(),
+            window_only: true,
+            tap_budget_bytes: 1 << 20,
+        });
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        let shutdown = AtomicBool::new(false);
+        let mut rec = Recorder::setup(&mgr, cfg, &shutdown).unwrap();
+        let mut scanner = discovery_scan::DiscoveryScanner::start(&mgr, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(scan) = scanner.next_scan(&mgr) {
+                assert!(!scan.result.unwrap().iter().any(|topic| topic == "/camera"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "no empty baseline scan");
+            std::thread::yield_now();
+        }
+        scanner.stop_worker_for_test();
+
+        let mut camera = mgr
+            .create_publisher("/camera", MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut frame = [0; WireHeader::SIZE + 1];
+        let mut header = WireHeader::new(7, 0, 1_000);
+        header.total_size = frame.len() as u32;
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        frame[WireHeader::SIZE] = 42;
+        assert_eq!(camera.publish_raw(&frame).unwrap(), 0);
+
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("discovery interrupted"),
+        };
+        let _ = rec.decide_flashback_request(&request, 0);
+        let path = rec
+            .flashback
+            .as_ref()
+            .and_then(|plane| plane.active_path())
+            .expect("manual request opens a window")
+            .to_path_buf();
+
+        shutdown.store(true, Ordering::Relaxed);
+        drive_loop(&mut rec, &mgr, &shutdown, scanner).unwrap();
+        rec.finalize().unwrap();
+
+        let reader = BagReader::open(&path).unwrap();
+        let (messages, completeness) = reader.recover_messages().unwrap();
+        assert!(completeness.is_finalized());
+        assert!(!messages.iter().any(|message| message.topic == "/camera"));
+        let attachment = reader
+            .attachment(RECORD_COVERAGE_ATTACHMENT)
+            .unwrap()
+            .unwrap();
+        let coverage: RecordCoverage = serde_json::from_slice(&attachment.data).unwrap();
+        assert!(coverage.window_capture);
+        assert!(coverage.enumerated, "discovery worked at startup");
+        assert!(!coverage.tapped.contains_key("/camera"));
+        assert!(!coverage.untapped.contains_key("/camera"));
+        assert!(
+            coverage.is_incomplete(),
+            "a bag that missed a source while discovery was down must not report complete coverage: {coverage:?}"
+        );
+        assert_eq!(coverage.enumeration_failures, 1);
     }
 }
 
