@@ -18,9 +18,7 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
   `TopicHealth::staging_full_passes`) - never blocks other taps, never evicts.
 - `dropped_unwritten` has exactly ONE producer: the dead-writer hand-off.
   Keep the loss vocabulary disjoint (see the dossier).
-- Observe wire sequences once per tap when staging moves into a window-only
-  recorder or the continuous writer commits. Never count a window copy or
-  a retention cut. Capture health reports run totals at close.
+- Count gaps once.
 - Coverage is factual: `enumerated` records the OUTCOME of scanning, never
   intent; `is_incomplete()` (not `gap_count()`) escalates the terminal line;
   an `Option` coverage field left `None` means NO CLAIM, never failure.
