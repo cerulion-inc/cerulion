@@ -603,13 +603,14 @@ fn list_on_graph_registry(
     let mut registered_epoch = 0u64;
     contain_panic(|| {
         // `AssertUnwindSafe`: the writer recovers its own poisoned locks, and
-        // a panic after the count moved leaves a count that the matching
-        // destroy still removes.
+        // `add_in_epoch_recording` writes `registered_epoch` immediately after
+        // counting `(topic, type_name)` and BEFORE publish/notify, so a panic
+        // in a host tracing subscriber still leaves the exact epoch needed for
+        // destroy-time removal.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let epoch = writer
-                .add_in_epoch(topic, type_name)
+                .add_in_epoch_recording(topic, type_name, &mut registered_epoch)
                 .map_err(|e| e.to_string())?;
-            registered_epoch = epoch;
             if let Some(record) = publisher {
                 writer
                     .advertise_publisher(topic, record)
@@ -618,8 +619,7 @@ fn list_on_graph_registry(
             Ok::<_, String>(epoch)
         }));
         let error = match outcome {
-            Ok(Ok(epoch)) => {
-                registered_epoch = epoch;
+            Ok(Ok(_epoch)) => {
                 report_graph_registry_success(topic);
                 return;
             }

@@ -1577,6 +1577,14 @@ fn change_service_and_port_error_arms_degrade_cleanly_and_recover() {
             gather(&watcher_tm, None, SETTLE_WINDOW),
             settled(&[("/degraded", &["std_msgs/msg/String"])])
         );
+        // Retiring with an incompatible change service degrades cleanly and
+        // still withdraws the writer's snapshot.
+        writer.retire();
+        assert_eq!(writer.change_notifies_sent(), 0);
+        assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+        // Retiring an already-empty writer is a no-op.
+        writer.retire();
+        assert_eq!(writer.change_notifies_sent(), 0);
     }
 
     // 2. Listener slot exhaustion: watch_rmw_graph_changes fails cleanly and

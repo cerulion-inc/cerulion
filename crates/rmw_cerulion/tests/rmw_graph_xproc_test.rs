@@ -52,6 +52,9 @@ use rmw_cerulion::*;
 const ENV_CHILD: &str = "CER_RMW_GRAPH_XPROC_CHILD";
 /// Set to "1" on a child that installs [`PanicOnGraphReport`] before rmw init.
 const ENV_PANICKING_LOG: &str = "CER_RMW_GRAPH_XPROC_PANICKING_LOG";
+/// Set to "1" on a child that panics when `cerulion_core::transport::rmw_graph_registry`
+/// emits a degraded warning (fires after snapshot publish during `notify_change`).
+const ENV_PANIC_ON_CORE_GRAPH_WARN: &str = "CER_RMW_GRAPH_XPROC_PANIC_CORE_WARN";
 const ENV_PREINIT_SHARED_TRANSPORT: &str = "CER_RMW_GRAPH_XPROC_PREINIT_SHARED";
 const ENV_EXPECT_INIT_ERR: &str = "CER_RMW_GRAPH_XPROC_EXPECT_INIT_ERR";
 const CHILD_TEST: &str = "subprocess_child_rmw_process";
@@ -303,6 +306,28 @@ impl tracing::Subscriber for PanicOnGraphReport {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+struct PanicOnCoreGraphWarn;
+
+impl tracing::Subscriber for PanicOnCoreGraphWarn {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "cerulion_core::transport::rmw_graph_registry"
+            && *event.metadata().level() == tracing::Level::WARN
+        {
+            panic!("injected host subscriber panic on rmw_graph_registry warn");
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 // =====================================================================
 // THE CHILD: one rmw process on the arm's isolated root.
 // =====================================================================
@@ -316,6 +341,8 @@ struct ChildState {
     natives: Vec<cerulion_core::transport::publisher::CerulionPublisher>,
     /// Every reader slot of the registry service, held by `hog`.
     held_slots: Vec<iceoryx2::port::subscriber::Subscriber<CerService, [u8], ()>>,
+    /// Incompatible change service held open by `hold_bad_change_service`.
+    bad_change_service: Option<iceoryx2::service::port_factory::event::PortFactory<CerService>>,
     raw_node: Option<iceoryx2::node::Node<CerService>>,
     /// In-flight background `rmw_wait` on this node's `graph_guard_condition`.
     pending_wait: Option<std::thread::JoinHandle<String>>,
@@ -636,6 +663,28 @@ impl ChildState {
                 self.held_slots.clear();
                 "ok".into()
             }
+            ["hold_bad_change_service"] => {
+                let config = child_iceoryx_config().expect("the isolated root");
+                let node = self.raw_node.get_or_insert_with(|| {
+                    NodeBuilder::new()
+                        .config(&sweep_node_config(&config))
+                        .create::<CerService>()
+                        .expect("raw node")
+                });
+                let name: ServiceName =
+                    cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME
+                        .try_into()
+                        .expect("service name");
+                let service = node
+                    .service_builder(&name)
+                    .event()
+                    .max_listeners(1)
+                    .max_notifiers(1)
+                    .open_or_create()
+                    .expect("incompatible change service");
+                self.bad_change_service = Some(service);
+                "ok".into()
+            }
             ["prefix"] => {
                 let rt = rmw_cerulion::runtime::runtime().expect("runtime");
                 rt.transport.iox_config().global.prefix.to_string()
@@ -909,6 +958,9 @@ fn subprocess_child_rmw_process() {
     if std::env::var(ENV_PANICKING_LOG).as_deref() == Ok("1") {
         tracing::subscriber::set_global_default(PanicOnGraphReport)
             .expect("the first subscriber of this process");
+    } else if std::env::var(ENV_PANIC_ON_CORE_GRAPH_WARN).as_deref() == Ok("1") {
+        tracing::subscriber::set_global_default(PanicOnCoreGraphWarn)
+            .expect("the first subscriber of this process");
     }
     let is_replay = std::env::var_os("CERULION_RMW_REPLAY").is_some_and(|v| !v.is_empty());
     let preinit_shared =
@@ -964,6 +1016,7 @@ fn subprocess_child_rmw_process() {
             subscriptions: HashMap::new(),
             natives: Vec::new(),
             held_slots: Vec::new(),
+            bad_change_service: None,
             raw_node: None,
             pending_wait: None,
         };
@@ -2296,6 +2349,46 @@ fn shutdown_reinit_race_and_stale_destroy_preserve_new_context_topics() {
         "racing shutdown must never hide a topic created on a concurrently initialized context"
     );
 
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn panic_after_snapshot_publish_still_preserves_epoch_for_destroy_removal() {
+    let root = IsolatedRoot::mint("rgxw8");
+    let p = prefix("w8");
+
+    // Pre-create an incompatible change service so `notify_change` emits a
+    // warning AFTER `state.publish()` has already published the snapshot.
+    let mut holder = Child::spawn(&root, "holder");
+    assert_eq!(holder.ask("hold_bad_change_service"), "ok");
+
+    let mut listener = Child::spawn(&root, "listener");
+    let mut publisher = Child::spawn_with(
+        &root,
+        "panicking_pub",
+        &[(ENV_PANIC_ON_CORE_GRAPH_WARN, "1")],
+    );
+
+    // `rmw_create_publisher` succeeds despite the host subscriber panicking
+    // inside `notify_change` after the snapshot was published.
+    assert_eq!(publisher.ask(&format!("pub {p}/panic_rm Point")), "ok");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/panic_rm=rmw_gx/msg/Point")
+    );
+
+    // Destroying the publisher MUST still remove the topic from remote lists
+    // (the saved epoch was recorded before the panic, not left at 0).
+    assert_eq!(publisher.ask(&format!("unpub {p}/panic_rm")), "ok");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        "",
+        "destroyed topic must be removed even when add panicked after snapshot publish"
+    );
+
+    holder.exit_without_destroying();
     listener.exit_without_destroying();
     publisher.exit_without_destroying();
 }

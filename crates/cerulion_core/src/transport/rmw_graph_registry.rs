@@ -1275,6 +1275,25 @@ impl RmwGraphWriter {
     ///
     /// Same as [`Self::add`].
     pub fn add_in_epoch(&self, topic: &str, type_name: &str) -> Result<u64, RmwGraphFrameError> {
+        let mut recorded_epoch = 0u64;
+        self.add_in_epoch_recording(topic, type_name, &mut recorded_epoch)
+    }
+
+    /// Same as [`Self::add_in_epoch`], also writing the registration epoch into
+    /// `recorded_epoch` immediately after counting `(topic, type_name)` and
+    /// BEFORE publishing or notifying. If a host tracing subscriber panics
+    /// during publish or change notification, the caller still holds the exact
+    /// epoch needed to remove the counted entry on destroy.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add`]. `recorded_epoch` is untouched on validation error.
+    pub fn add_in_epoch_recording(
+        &self,
+        topic: &str,
+        type_name: &str,
+        recorded_epoch: &mut u64,
+    ) -> Result<u64, RmwGraphFrameError> {
         validate_entry(topic, type_name)?;
         let mut state = self.shared.lock();
         let epoch = state.retire_epoch;
@@ -1283,6 +1302,7 @@ impl RmwGraphWriter {
             .entry((topic.to_string(), type_name.to_string()))
             .or_insert(0);
         *count += 1;
+        *recorded_epoch = epoch;
         let changed = *count == 1;
         self.sync(state, changed, true);
         Ok(epoch)
@@ -1689,7 +1709,8 @@ impl ProcessExitMonitor {
             }
         }
         for (&node_id, &pid) in live_writers {
-            if self.watched.contains_key(&node_id) || self.dead_fired.contains(&node_id) {
+            if pid <= 0 || self.watched.contains_key(&node_id) || self.dead_fired.contains(&node_id)
+            {
                 continue;
             }
             let ev = libc::kevent {
@@ -1807,7 +1828,8 @@ impl ProcessExitMonitor {
             }
         }
         for (&node_id, &pid) in live_writers {
-            if self.dead_fired.contains(&node_id)
+            if pid <= 0
+                || self.dead_fired.contains(&node_id)
                 || self.watched.iter().any(|&(id, _)| id == node_id)
             {
                 continue;
@@ -2008,21 +2030,15 @@ fn watch_loop_timed(
 ) {
     let mut wait_failures = FailureRegimeLatch::new();
     while !exit.load(Ordering::Acquire) {
-        match listener.timed_wait(|_| {}, WATCHER_FALLBACK_POLL) {
-            Ok(count) => {
-                report_recovery(&mut wait_failures, "change_watch_wait");
-                if exit.load(Ordering::Acquire) {
-                    break;
-                }
-                if count > 0 {
-                    wakes.fetch_add(1, Ordering::Relaxed);
-                    on_change();
-                }
-            }
-            Err(e) => {
-                report_failure(&mut wait_failures, "change_watch_wait", &e.to_string());
-                std::thread::sleep(WATCHER_ERROR_BACKOFF);
-            }
+        let result = listener
+            .timed_wait(|_| {}, WATCHER_FALLBACK_POLL)
+            .map_err(|e| e.to_string());
+        if exit.load(Ordering::Acquire) {
+            break;
+        }
+        let backoff = apply_watch_drain_result(result, &mut wait_failures, wakes, on_change);
+        if backoff {
+            std::thread::sleep(WATCHER_ERROR_BACKOFF);
         }
     }
 }
@@ -2939,6 +2955,71 @@ mod tests {
         );
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_handles_esrch_invalid_pid_and_pruning() {
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        // 1. Spawn and reap a short-lived child so its PID is guaranteed dead (ESRCH).
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let dead_pid = child.id() as libc::pid_t;
+        assert!(child.wait().expect("reap true").success());
+
+        let dead_map = BTreeMap::from([(1001u128, dead_pid)]);
+        #[cfg(target_os = "macos")]
+        let already_exited = mon.sync(&dead_map);
+        #[cfg(target_os = "linux")]
+        let (_, already_exited) = mon.sync(&dead_map);
+        assert!(
+            already_exited,
+            "sync must report already_exited on ESRCH for a dead PID"
+        );
+        assert!(mon.dead_fired.contains(&1001));
+
+        // Second sync for the same dead node_id must NOT re-fire.
+        #[cfg(target_os = "macos")]
+        let second_exited = mon.sync(&dead_map);
+        #[cfg(target_os = "linux")]
+        let (_, second_exited) = mon.sync(&dead_map);
+        assert!(
+            !second_exited,
+            "dead_fired must suppress duplicate ESRCH wakes for the same node_id"
+        );
+
+        // 2. Invalid PID (-1 -> EINVAL / non-ESRCH): degrades cleanly without
+        //    reporting an exit or polluting watched/dead_fired.
+        let invalid_map = BTreeMap::from([(2002u128, -1 as libc::pid_t)]);
+        #[cfg(target_os = "macos")]
+        let invalid_exited = mon.sync(&invalid_map);
+        #[cfg(target_os = "linux")]
+        let (_, invalid_exited) = mon.sync(&invalid_map);
+        assert!(!invalid_exited);
+        assert!(!mon.dead_fired.contains(&2002));
+
+        // 3. Live PID registration and clean pruning when the writer leaves.
+        let live_pid = std::process::id() as libc::pid_t;
+        let live_map = BTreeMap::from([(3003u128, live_pid)]);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!mon.sync(&live_map));
+            assert_eq!(mon.watched.len(), 1);
+            assert_eq!(mon.drain_exits(), 0);
+            assert!(!mon.sync(&BTreeMap::new()));
+            assert!(mon.watched.is_empty());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (changed, exited) = mon.sync(&live_map);
+            assert!(changed && !exited);
+            assert_eq!(mon.watched.len(), 1);
+            let (pruned, exited_after_prune) = mon.sync(&BTreeMap::new());
+            assert!(pruned && !exited_after_prune);
+            assert!(mon.watched.is_empty());
+        }
     }
 
     #[test]
