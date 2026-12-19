@@ -8,11 +8,14 @@ rank's own boundary stream is what a recording carries and what
 `cerulion bag play --resim` re-executes (RANK BY RANK).
 `CERULION_EXECUTION_MODE=lockstep` opts a run out into **barrier lockstep**,
 and only there does the deployment hold the SAME deterministic execution
-contract as the single-process monolith: the merged cross-process fire trace
-is byte-identical to a replay of the monolith, and to a live `--single-process`
-run that timing did not perturb (the determinism firewall: the barrier changes
-only when a process advances, never what fires). A live `--single-process` run
-follows the wall clock, so timing can change its own trace from run to run.
+contract as the single-process monolith (a `--single-process` run of a graph
+that is one executor unit): the merged cross-process fire trace is
+byte-identical to a replay of the monolith, and to a live `--single-process`
+run, when timing did not perturb either one (the determinism firewall: the
+barrier changes only when a process advances, never what fires). A live `--single-process` run
+follows the wall clock, so timing can change its own trace from run to run, and
+a replay re-executes the boundary times its recording saved, so it keeps that
+difference.
 Most of this page describes that lockstep machinery, because the barrier is
 the mechanism the split has to explain; each section that does is marked at
 its head, and the free-run default is described under
@@ -263,8 +266,10 @@ node declaration order elsewhere in the graph file.
    boundary, and each worker's gating clock advances by the same handed
    quantum per step; the merged trace (by `(step, global_level, rank,
    seq)`) is then byte-identical to a replay of the same graph, and to a live
-   `--single-process` run that timing did not perturb. A live `--single-process`
-   run follows the wall clock, so timing can change its own step lengths and trace.
+   `--single-process` run, when timing did not perturb either one. A live
+   `--single-process` run follows the wall clock, so timing can change its own
+   step lengths and trace, and a replay re-executes the boundary times its
+   recording saved, so it keeps that difference.
 6. **Join**: the supervisor monitors workers until shutdown (Ctrl-C, a
    clean worker exit, or the peer-loss machinery below). On a clean
    shutdown every worker exits 0; under the
@@ -291,9 +296,12 @@ The barrier gates **level boundaries**, so what it orders is edges that CROSS
 one. Read the guarantee in two halves, because they have different scopes:
 
 - **The fire TRACE is byte-identical to a replay of the monolith, and to a live
-  `--single-process` run that timing did not perturb.** A live `--single-process`
+  `--single-process` run, when timing did not perturb either one.** This holds
+  for a `--single-process` run that is the monolith, which it is for a graph
+  that is one executor unit. A live `--single-process`
   run follows the wall clock, so its own trace can differ from run to run, and
-  the lockstep deployment's does not. Which nodes
+  a replay re-executes the boundary times its recording saved, so it keeps
+  that difference, while the lockstep deployment's trace does not. Which nodes
   fire, in what order, at what logical time: that is what the lockstep
   quantum plus the level-boundary barrier pin, for any graph and any
   partition.
