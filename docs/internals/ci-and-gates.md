@@ -936,8 +936,13 @@ files per call, run as a step of `lint-gates`.
 
 In the Ubuntu Focal Foxy and Galactic lanes, APT installs the bindgen and cache prune tools
 without the ROS snapshot source. This also applies to the Foxy aarch64 bindgen setup.
-The C++ and Python demo exchanges still require a fresh authenticated index from the
-original snapshot and both demo packages. The gate leaves APT errors in the job log.
+The C++ and Python demo exchanges first require a fresh authenticated index from the
+original snapshot; when `snapshots.ros.org` is unavailable, `apt_install.sh` downloads the
+Open Robotics archive key, verifies it contains only primary key fingerprint
+`C1CF6E31E6BADE8868B172B4F42ED6FBAB17C654` in an isolated `GNUPGHOME`, dearmors it into the
+transaction scratch directory, and falls back to a fresh signed `packages.ros.org/ros2/ubuntu`
+index while still verifying both demo package URIs against the active repository. The gate
+leaves APT errors in the job log.
 
 `advisories.yml` runs `cargo deny --format json --config tools/release/deny.toml
 check advisories` and nothing else. Licences, bans and sources are decided by
