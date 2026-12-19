@@ -1143,7 +1143,8 @@ per-topic coverage detail (incl. each untapped topic's full reason) is in the ba
 That block is the renderer's own output for the manifest above it, kept in step
 by `bag_cmd::tests::the_bag_info_example_in_docs_bag_md_is_what_the_renderer_prints`.
 Two rows carry more than their tag when they have more to say: a `remote_mirror`
-names the origin robot, and an `attach_failed` carries the transport's own
+names the origin robot or says `origin unavailable` if discovery found only
+the transport marker. An `attach_failed` carries the transport's own
 message: the tag alone does not distinguish two robots' mirrors, nor slot
 exhaustion from a service that vanished.
 

@@ -1405,9 +1405,8 @@ pub fn resolve_discovery(explicit_topic_selection: bool, no_live_discovery_flag:
 /// It exists because discovery is ON by default on exactly ONE path —
 /// `graph run --record`, whose tap set is INFERRED — and that path builds bagd's
 /// command line internally, so `--no-live-discovery` is unreachable from it. An
-/// operator hit by one of discovery's documented residuals (a netd mirror
-/// created after the arm-time snapshot, subscriber-slot pressure on a shared
-/// namespace, a bag they would rather keep strictly graph-shaped) needs a way
+/// operator facing subscriber-slot pressure on a shared namespace or wanting
+/// a bag that strictly matches the graph needs a way
 /// out that does not require editing the recorder's argv. An env switch reaches
 /// every path, including one that spawns bagd for you.
 pub const RECORD_DISCOVERY_ENV: &str = "CERULION_RECORD_DISCOVERY";
@@ -3782,8 +3781,8 @@ pub struct RecordCoverage {
     /// window, heard nothing, and recorded the mirror.
     ///
     /// - `Some(true)` — the registry answer SETTLED the question (no writer was
-    ///   live, or every live writer was heard). An absent mirror really is
-    ///   absent.
+    ///   live, or every live writer was heard) at arm time. Discovery also
+    ///   checks the transport marker when admitting new topics.
     /// - `Some(false)` — every attempt expired with a live writer unheard. A
     ///   topic recorded as local this run MAY be another robot's mirror; this is
     ///   a coverage UNKNOWN and escalates the terminal line.
@@ -6288,7 +6287,6 @@ fn resolve_recording_schemas(
     answers: &schema_resolve::ResolverAnswers,
     topics: &mut [TopicSchema],
     sources: &mut BTreeMap<String, schema_resolve::SchemaSource>,
-    descriptors: &mut BTreeMap<String, schema_resolve::ChannelDescriptor>,
 ) -> cerulion_bag::BagSchemaCatalog {
     // Run the LADDER first, over every channel, whether or not this
     // machine was handed a `--schema-catalog`. The catalog is the
@@ -6346,6 +6344,16 @@ fn resolve_recording_schemas(
         );
     }
 
+    pruned
+}
+
+/// Grade against the catalog written to the file. Earlier channels keep their
+/// definitions when a later resolver round supplies a different type or dependency.
+fn grade_recording_schemas(
+    pruned: &cerulion_bag::BagSchemaCatalog,
+    topics: &[TopicSchema],
+    descriptors: &mut BTreeMap<String, schema_resolve::ChannelDescriptor>,
+) {
     // WHAT RENDERS NOWHERE is the question this reports, and a NAME does not
     // answer it. The older version filtered on `schema_name == "unknown"`,
     // which the ladder now clears for exactly the channels whose text this
@@ -6432,7 +6440,6 @@ fn resolve_recording_schemas(
              holding their `.msg` files to make the bag self-describing"
         );
     }
-    pruned
 }
 
 /// The docs (plus their transitive `deps` closure) and hash bindings behind
@@ -6537,7 +6544,7 @@ fn promoted_served_closure(
 /// That alignment is a PRECAUTION, not a proof. It only reaches names the local
 /// catalog's own closure happens to pull in, so it cannot by itself guarantee
 /// the bag's closure agrees with the identities stamped on its channels — which
-/// is why `resolve_recording_schemas` recomputes each channel's hash from the
+/// is why `grade_recording_schemas` recomputes each channel's hash from the
 /// merged result and withholds `definition_reachable` when it disagrees. Saying
 /// the three "cannot disagree" was the sentence that made the deps hole look
 /// impossible.
@@ -7285,6 +7292,7 @@ struct WriterCore {
     /// file (rotation included, so each is self-describing). Empty writes nothing.
     schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     catalog_at_close: bool,
+    deferred_catalog_bytes: u64,
     /// Pre-serialized `(name, json)` trace-ring manifest attachments, written
     /// into EVERY file (including rotation siblings). Serialized once at spawn
     /// so this thread never touches drain-side state.
@@ -7476,6 +7484,25 @@ struct WriterCore {
 }
 
 impl WriterCore {
+    /// Count the data-section attachment once per catalog change, not per batch.
+    fn catalog_reservation(
+        catalog: &cerulion_bag::BagSchemaCatalog,
+        cap: Option<u64>,
+    ) -> Result<u64, BagdError> {
+        if cap.is_none() || catalog.is_empty() {
+            return Ok(0);
+        }
+        let framing = cerulion_bag::record::encode_attachment(
+            &mut Vec::new(),
+            0,
+            0,
+            cerulion_bag::SCHEMA_DOCS_ATTACHMENT,
+            cerulion_bag::SCHEMA_DOCS_MEDIA_TYPE,
+            &[],
+        );
+        Ok(framing as u64 + catalog.encode()?.len() as u64)
+    }
+
     /// Create the first bag file (ON the writer thread — the `BagWriter` never
     /// crosses the thread boundary), writing the ring-manifest + metadata
     /// attachments.
@@ -7504,9 +7531,12 @@ impl WriterCore {
         }
         // The catalog is a single attachment. Seal it when this file closes,
         // after all late topics have contributed their definitions.
-        if !init.catalog_at_close {
+        let deferred_catalog_bytes = if init.catalog_at_close {
+            Self::catalog_reservation(&init.schema_catalog, init.size_cap_bytes)?
+        } else {
             writer.write_schema_catalog(&init.schema_catalog)?;
-        }
+            0
+        };
         tracing::info!(path = %display_bag_path(Some(&init.path), init.display_dir.as_deref()), file_index = 0u32, "bagd opened bag file");
         let ring_rank_bytes = init
             .rings
@@ -7532,6 +7562,7 @@ impl WriterCore {
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
             catalog_at_close: init.catalog_at_close,
+            deferred_catalog_bytes,
             ring_manifest_attachments: init.ring_manifest_attachments,
             attachments: init.attachments,
             topic_names: init.topic_names,
@@ -7635,6 +7666,8 @@ impl WriterCore {
                 self.created_topics.push(topic.clone());
             }
             if let Some(catalog) = &batch.catalog {
+                self.deferred_catalog_bytes =
+                    Self::catalog_reservation(catalog, self.size_cap_bytes)?;
                 self.schema_catalog.clone_from(catalog);
             }
         }
@@ -8638,7 +8671,11 @@ impl WriterCore {
         // `chunk_max_bytes` (4 MiB), so testing durable bytes alone let a
         // size-capped recording run past its cap and never roll: MEASURED, a
         // 64 KiB cap produced ONE file instead of the expected several.
-        if self.writer.bytes_written() + self.writer.open_chunk_bytes() < cap {
+        if self.writer.bytes_written()
+            + self.writer.open_chunk_bytes()
+            + self.deferred_catalog_bytes
+            < cap
+        {
             return Ok(());
         }
         // Close the open chunk BEFORE rolling so the file that reaches the cap
@@ -12325,11 +12362,8 @@ impl Recorder {
     /// the loop.
     /// Arm time is also the one moment it is free: bagd is armed BEFORE the
     /// graph is released to step 0, so no tapped topic is streaming yet and the
-    /// 600 ms costs no frames. RESIDUAL: a mirror that netd creates AFTER this
-    /// snapshot is not folded out; it would be recorded as local. That is the
-    /// desk shape (a vizd attach mid-recording), not the robot shape this path
-    /// serves, and the alternative — re-gathering inside the drive loop — trades
-    /// it for dropped frames on every recording.
+    /// 600 ms costs no frames. For later arrivals, check the transport marker
+    /// without another windowed gather on the drive loop.
     ///
     /// SIDE EFFECT, stated because a recorder should be an observer: the gather
     /// goes through `TransportManager::gather_mirror_provenance`, which opens the
@@ -13246,19 +13280,21 @@ impl Recorder {
     /// verdict only for a topic in `live` or a terminal one. A retry's `live`
     /// holds every non-terminal verdict, so a retry prunes nothing.
     fn plan_and_attach(&mut self, mgr: &TransportManager, live: &[String]) {
-        let bag_created = self.bag_exists();
         let discovered_taps = self
             .taps
             .iter()
             .filter(|t| matches!(t.source, TapSource::Discovered))
             .count();
-        let decision = discovery::plan_discovery(
+        let decision = discovery::plan_with_mirror_check(
             live,
             &self.discovery_known,
             &self.mirrors,
             &self.discovery_excludes,
             discovered_taps,
-            bag_created,
+            |topic| {
+                mgr.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Never)
+                    .map_err(|e| e.to_string())
+            },
         );
 
         let mut added = 0usize;
@@ -14362,8 +14398,8 @@ impl Recorder {
             &answers,
             &mut topics,
             &mut sources,
-            &mut descriptors,
         ));
+        grade_recording_schemas(&self.resolved_catalog, &topics, &mut descriptors);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
         // The writer thread creates + owns the bag (the `!Send`
@@ -14669,7 +14705,6 @@ impl Recorder {
             &answers,
             &mut topics,
             &mut self.schema_sources,
-            &mut self.schema_descriptors,
         );
         if !extra.is_empty() {
             // The writer may still hold the preceding catalog for an earlier file.
@@ -14684,6 +14719,11 @@ impl Recorder {
                 extra.hashes,
             ));
         }
+        grade_recording_schemas(
+            &self.resolved_catalog,
+            &topics,
+            &mut self.schema_descriptors,
+        );
         self.pending_channels
             .extend(indices.into_iter().zip(topics));
     }
@@ -18344,8 +18384,8 @@ impl Recorder {
             &answers,
             &mut topics,
             &mut sources,
-            &mut descriptors,
         );
+        grade_recording_schemas(&catalog, &topics, &mut descriptors);
         CaptureChannelSet {
             channels: topics,
             catalog,
@@ -24718,7 +24758,6 @@ mod schema_resolution_tests {
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
             &mut BTreeMap::new(),
-            &mut BTreeMap::new(),
         );
 
         // THE headline: the wire carries no name, but this machine knew the hash.
@@ -24743,7 +24782,6 @@ mod schema_resolution_tests {
             Some(&machine_catalog()),
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
-            &mut BTreeMap::new(),
             &mut BTreeMap::new(),
         );
         assert_eq!(topics[0].schema_name, "sensor_msgs/Image");
@@ -24770,7 +24808,6 @@ mod schema_resolution_tests {
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
             &mut BTreeMap::new(),
-            &mut BTreeMap::new(),
         );
         assert_eq!(topics[0].schema_name, "graph/DeclaredType");
         // The TEXT still ships — the desk needs it to decode, and it is keyed by
@@ -24786,7 +24823,6 @@ mod schema_resolution_tests {
             Some(&machine_catalog()),
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
-            &mut BTreeMap::new(),
             &mut BTreeMap::new(),
         );
         assert_eq!(
@@ -24814,7 +24850,6 @@ mod schema_resolution_tests {
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
             &mut BTreeMap::new(),
-            &mut BTreeMap::new(),
         );
         assert_eq!(topics[0].schema_name, ATTACH_MODE_SCHEMA_NAME);
         assert!(pruned.is_empty());
@@ -24828,7 +24863,6 @@ mod schema_resolution_tests {
             None,
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
-            &mut BTreeMap::new(),
             &mut BTreeMap::new(),
         );
         assert!(pruned.is_empty(), "nothing to write means no attachment");
@@ -24845,7 +24879,6 @@ mod schema_resolution_tests {
             Some(&machine_catalog()),
             &schema_resolve::ResolverAnswers::default(),
             &mut topics,
-            &mut BTreeMap::new(),
             &mut BTreeMap::new(),
         );
         assert_eq!(topics[0].schema_name, "go/LowState");

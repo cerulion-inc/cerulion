@@ -70,8 +70,10 @@ Each registered channel is immutable. With discovery on, the recorder can
 add a channel to an open file. Its first batch carries the descriptor, so
 `BagWriter::register_topic` runs before the first message even after queue
 backpressure. A silent late tap receives a placeholder at finalization. Each
-file gets one schema catalog at close, including on rotation. With discovery
-off, the catalog is known and written at open.
+file gets its nonempty schema catalog at close, including on rotation. The
+library size cap counts the pending attachment. Earlier definitions take
+precedence, and each new channel's replay grade uses the merged catalog,
+including nested types. With discovery off, the catalog is written at open.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is
@@ -115,7 +117,7 @@ upstream `mcap` crate, never only our own reader; the format claim is
   does not run at all. `discovery_scan::DiscoveryScanner` owns the walk on its
   own thread and publishes an immutable snapshot the drive loop takes in O(1)
   (`next_scan`). What the recorder DECIDES from that snapshot lives in
-  `apply_discovery` → `plan_discovery`; `next_scan` TAKES the snapshot, so one
+  `apply_discovery` → `plan_with_mirror_check`; `next_scan` TAKES the snapshot, so one
   enumeration yields exactly one applied scan. Never put a directory walk back
   on that loop.
 - **Enumeration is driven by EVENTS, not a cadence.** iceoryx2 0.10 exposes no
@@ -261,6 +263,9 @@ by definition and must stay so:
   (`gather_mirror_provenance_checked`; an empty windowed listen is not
   evidence of absence), retried at arm time up to `MIRROR_GATHER_ATTEMPTS` ×
   `MIRROR_GATHER_WINDOW`; the retry cost is paid only on an incomplete gather.
+  Discovery also checks the transport marker before admitting a new topic.
+  A marker without attribution reports `remote_mirror` with origin unavailable.
+  A marker read error reports `attach_failed` and leaves the tap slot free.
 - `all_channels_exact` is deprecated in place; readers consult `replay_grade`.
 - Replay's side of the contract: a recorded topic outside the bag's embedded
   graph marked `source: discovered` lands in the unmodelled class and is

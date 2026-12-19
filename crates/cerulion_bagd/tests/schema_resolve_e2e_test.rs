@@ -829,11 +829,13 @@ impl ScriptedNetd {
                             };
                             let replies = served
                                 .iter()
-                                .filter(|t| t.qualified == requested)
+                                .filter(|t| t.qualified == requested && v["robot"] == t.robot)
                                 .map(|t| {
                                     let mut docs = vec![doc_for(t)];
                                     for dep in &t.deps {
-                                        if let Some(d) = served.iter().find(|o| &o.qualified == dep)
+                                        if let Some(d) = served
+                                            .iter()
+                                            .find(|o| o.robot == t.robot && &o.qualified == dep)
                                         {
                                             docs.push(doc_for(d));
                                         }
@@ -1680,4 +1682,131 @@ fn a_peer_whose_doc_disagrees_with_the_wire_cannot_rename_the_channel() {
         Some(ReplayGrade::Observability),
         "nothing in this bag is describable"
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_conflicting_type_cannot_claim_full_replay() {
+    check_late_conflict(false);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_conflicting_dependency_cannot_claim_full_replay() {
+    check_late_conflict(true);
+}
+
+fn check_late_conflict(nested: bool) {
+    use cerulion_core::codegen::{parse_rosmsg, resolve_fixed_nested};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let initial = unique_topic("first");
+    let late = unique_topic("second");
+    let local = unique_topic("local");
+    let old = "uint32 x\n";
+    let new = "uint64 x\n";
+    let root = "probe/Leaf leaf\n";
+    let old_hash = parse_rosmsg(old, "Leaf", Some("probe"))
+        .unwrap()
+        .schema_hash();
+    let mut types = vec![
+        parse_rosmsg(new, "Leaf", Some("probe")).unwrap(),
+        parse_rosmsg(root, "Root", Some("probe")).unwrap(),
+    ];
+    assert!(resolve_fixed_nested(&mut types).is_empty());
+    let late_type = &types[usize::from(nested)];
+    let late_hash = late_type.schema_hash();
+    assert_ne!(old_hash, late_hash);
+    let leaf = |robot: &str, topic, text: &str| ServedType {
+        robot: robot.into(),
+        topic,
+        qualified: "probe/Leaf".into(),
+        text: text.into(),
+        deps: vec![],
+    };
+    let mut served = vec![
+        leaf("first", initial.clone(), old),
+        leaf(
+            "second",
+            if nested {
+                unique_topic("dep")
+            } else {
+                late.clone()
+            },
+            new,
+        ),
+    ];
+    if nested {
+        served.push(ServedType {
+            robot: "second".into(),
+            topic: late.clone(),
+            qualified: "probe/Root".into(),
+            text: root.into(),
+            deps: vec!["probe/Leaf".into()],
+        });
+    }
+    let (netd, sock) = ScriptedNetd::spawn("drift", served);
+    let _env = EnvGuard::set(cerulion_netd::SOCKET_ENV, &sock);
+    let mgr = make_manager(16);
+    let out = unique_out("drift");
+    let ready = unique_out("drift_ready");
+    let mut first = producer(&mgr, &initial);
+    let mut builtin = producer(&mgr, &local);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::attach(&initial), TapSpec::attach(&local)],
+        ready.clone(),
+    );
+    cfg.schema_demand = WAIT * 3;
+    cfg.schema_wait = WAIT;
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "schema conflict");
+
+    // The local topic has no peer answer. Its next catalog query proves the
+    // resolver published the previous round before we send the first frame.
+    let wait_for_round = |n| {
+        assert!(await_condition(WAIT, || netd.schema_calls() >= n));
+        let calls = netd.catalog_calls();
+        assert!(await_condition(WAIT, || netd.catalog_calls() > calls));
+    };
+    wait_for_round(1);
+    let twist = build_frame(Twist::SCHEMA_HASH, 0, 1000, &[0; Twist::WIRE_FIXED_SIZE]);
+    assert_eq!(builtin.publish_raw(&twist).unwrap(), 1);
+    assert_eq!(
+        first
+            .publish_raw(&build_frame(old_hash, 0, 1000, &42u32.to_le_bytes()))
+            .unwrap(),
+        1
+    );
+    assert!(wait_for_file(&out, WAIT));
+    let mut second = producer(&mgr, &late);
+    wait_for_round(2);
+    assert_eq!(
+        second
+            .publish_raw(&build_frame(late_hash, 0, 1001, &43u64.to_le_bytes()))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+
+    let coverage = read_coverage(&out);
+    assert_eq!(
+        descriptor_of(&out, &initial),
+        ("probe/Leaf".into(), 4, old_hash)
+    );
+    assert_eq!(
+        descriptor_of(&out, &late),
+        (late_type.qualified_name(), 8, late_hash)
+    );
+    let docs = bag_schema_docs(&out);
+    assert_eq!(
+        docs.iter()
+            .find(|d| d.qualified == "probe/Leaf")
+            .unwrap()
+            .text,
+        old
+    );
+    assert_eq!(coverage.tapped[&late].frames_recorded, 1);
+    assert_eq!(coverage.replay_grade, Some(ReplayGrade::Partial));
 }

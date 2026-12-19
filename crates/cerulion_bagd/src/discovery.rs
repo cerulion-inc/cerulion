@@ -150,7 +150,7 @@ pub enum UntappedReason {
     /// which `cerulion bag record --all` already honours by
     /// folding mirrors out of auto-selection).
     RemoteMirror {
-        /// The origin robot the mirror is attributed to.
+        /// The origin robot, or "origin unavailable" for a marker without attribution.
         robot: String,
     },
     /// The discovered-tap ceiling ([`DISCOVERY_MAX_TAPS`]) was already full.
@@ -513,6 +513,19 @@ pub fn plan_discovery(
     discovered_taps: usize,
     _bag_created: bool,
 ) -> DiscoveryDecision {
+    plan_with_mirror_check(live, known, mirrors, excludes, discovered_taps, |_| {
+        Ok(false)
+    })
+}
+
+pub(crate) fn plan_with_mirror_check(
+    live: &[String],
+    known: &BTreeSet<String>,
+    mirrors: &BTreeMap<String, String>,
+    excludes: &ExcludePatterns,
+    discovered_taps: usize,
+    is_mirror: impl Fn(&str) -> Result<bool, String>,
+) -> DiscoveryDecision {
     let mut decision = DiscoveryDecision::default();
     // Sort + dedup: the enumerator's order is an SHM-directory artifact, and a
     // contended budget must not resolve differently run to run.
@@ -554,6 +567,26 @@ pub fn plan_discovery(
             ));
             continue;
         }
+        // A network injector creates its marker before its data publisher.
+        // Check before allocating a tap slot, even without registry attribution.
+        match is_mirror(topic) {
+            Ok(false) => {}
+            Ok(true) => {
+                decision.skipped.push((
+                    topic.clone(),
+                    UntappedReason::RemoteMirror {
+                        robot: "origin unavailable".into(),
+                    },
+                ));
+                continue;
+            }
+            Err(error) => {
+                decision
+                    .skipped
+                    .push((topic.clone(), UntappedReason::AttachFailed { error }));
+                continue;
+            }
+        }
         if discovered_taps + decision.attach.len() >= DISCOVERY_MAX_TAPS {
             decision.skipped.push((
                 topic.clone(),
@@ -591,10 +624,8 @@ pub fn plan_discovery(
 /// records across attempts); with the presence frame its writer is heard on the
 /// first republish and the snapshot closes in ~200 ms MEASURED. So the window
 /// in which a CONCURRENTLY-registering netd mirror happens to be caught is ~9x
-/// narrower. That MOVES the boundary of the long-documented "a mirror netd
-/// creates AFTER the snapshot is not folded out" residual; it does not create a
-/// new class, and the same early exit has always applied to any writer holding
-/// at least one record.
+/// narrower. The recorder also checks the transport marker before admitting a
+/// tap, so a missed attribution costs the robot name, not the mirror exclusion.
 ///
 /// (b) The completeness signal is DIRECTIONAL: a recorder against a writer
 /// (an already-running netd that has not been restarted) still gets
@@ -787,6 +818,40 @@ mod tests {
     fn excludes(patterns: &[&str]) -> ExcludePatterns {
         ExcludePatterns::compile(&patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>())
             .expect("the fixture patterns must compile")
+    }
+
+    #[test]
+    fn a_mirror_and_an_unreadable_marker_leave_the_last_slot_for_local_data() {
+        let plan = plan_with_mirror_check(
+            &live(&["/a", "/b", "/c"]),
+            &known(&[]),
+            &no_mirrors(),
+            &no_excludes(),
+            DISCOVERY_MAX_TAPS - 1,
+            |topic| match topic {
+                "/a" => Ok(true),
+                "/b" => Err("incompatible marker".into()),
+                _ => Ok(false),
+            },
+        );
+        assert_eq!(plan.attach, ["/c"]);
+        assert_eq!(
+            plan.skipped,
+            [
+                (
+                    "/a".into(),
+                    UntappedReason::RemoteMirror {
+                        robot: "origin unavailable".into()
+                    }
+                ),
+                (
+                    "/b".into(),
+                    UntappedReason::AttachFailed {
+                        error: "incompatible marker".into()
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]

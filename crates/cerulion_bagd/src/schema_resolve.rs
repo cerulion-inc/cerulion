@@ -218,8 +218,8 @@ impl ReplayGrade {
 /// SCOPE, and it is load-bearing: [`schemas_from_docs`] parses `.msg` text only,
 /// because the workspace YAML parser lives in `cerulion_cli_engine`, which
 /// depends on this crate. So a YAML-encoded doc contributes NOTHING here, and a
-/// caller must read its absence as "not checked" rather than "not describable"
-/// — see the `describes` predicate in `resolve_recording_schemas`.
+/// caller must read its absence as "not checked" rather than "not describable".
+/// See the `describes` predicate in `grade_recording_schemas`.
 pub(crate) fn corpus_from_bag_closure(docs: &[SchemaDoc]) -> ResolvedCorpus {
     let mut schemas = builtin_schemas();
     schemas.extend(schemas_from_docs(docs));

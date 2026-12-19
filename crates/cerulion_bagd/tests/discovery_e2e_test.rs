@@ -2186,7 +2186,58 @@ fn an_open_bag_records_a_new_topic_from_attachment_without_backfill() {
 
 #[test]
 #[serial_test::serial]
-fn a_late_channels_schema_and_frames_survive_rotation() {
+fn an_open_bag_excludes_a_new_network_mirror_without_registry_attribution() {
+    use cerulion_core::transport::{network::ReinjectOutcome, TeardownWait};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let mgr = make_manager(16);
+    let initial = unique_topic("initial");
+    let mirrored = unique_topic("remote");
+    let local = unique_topic("local");
+    let out = unique_out("late_mirror");
+    let ready = unique_out("mirror_ready");
+    let mut first = producer(&mgr, &initial);
+    let cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&initial)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut first, "initial", 1);
+    await_bag_created(&out);
+
+    let injector = mgr
+        .create_remote_ingress_injector(&mirrored, HASH, MaxSliceLen::const_new(256))
+        .unwrap();
+    assert!(mgr
+        .is_network_mirror(&mirrored, TeardownWait::Never)
+        .unwrap());
+    let mut publisher = producer(&mgr, &local);
+    await_discovered_tap(&mgr, &local);
+    let outcome = injector.reinject_raw(&build_frame(HASH, 0, 1_000, b"remote"));
+    publish_oracle(&mut publisher, "local", 1);
+    finish(handle, &shutdown);
+
+    let coverage = read_coverage(&out);
+    assert_eq!(coverage.mirrors_established, Some(true));
+    assert_eq!(
+        frames_for(&out, &local),
+        [build_frame(HASH, 0, 1_000, b"local-0")]
+    );
+    assert_eq!(outcome, ReinjectOutcome::Injected { recipients: 0 });
+    assert!(!user_channels(&out).contains(&mirrored));
+    assert!(matches!(
+        coverage.untapped.get(&mirrored),
+        Some(UntappedReason::RemoteMirror { .. })
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_late_channels_catalog_crosses_the_rotation_cap_and_survives_rotation() {
     let mgr = make_manager(16);
     let initial = unique_topic("rotate_initial");
     let late = unique_topic("rotate_late");
@@ -2200,9 +2251,10 @@ fn a_late_channels_schema_and_frames_survive_rotation() {
         ready.clone(),
         Duration::from_secs(10),
     );
-    cfg.size_cap_bytes = Some(1);
-    let text = "uint32 value\n";
-    let hash = cerulion_core::codegen::parse_rosmsg(text, "Reading", Some("sensor_test"))
+    const CAP: u64 = 32 * 1024;
+    cfg.size_cap_bytes = Some(CAP);
+    let text = format!("uint32 value\n# {}\n", "sensor ".repeat(5000));
+    let hash = cerulion_core::codegen::parse_rosmsg(&text, "Reading", Some("sensor_test"))
         .unwrap()
         .schema_hash();
     let name = "sensor_test/Reading";
@@ -2210,7 +2262,7 @@ fn a_late_channels_schema_and_frames_survive_rotation() {
         vec![cerulion_core::SchemaDoc {
             qualified: name.into(),
             encoding: cerulion_core::SchemaEncoding::Msg,
-            text: text.into(),
+            text: text.clone(),
             deps: Vec::new(),
         }],
         vec![cerulion_core::SchemaHashName {
@@ -2222,22 +2274,38 @@ fn a_late_channels_schema_and_frames_survive_rotation() {
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     await_bagd_ready(&ready, "rotation");
     publish_oracle(&mut first, "initial", 1);
-    await_bag_created(&out.with_extension("1.mcap"));
+    await_bag_created(&out);
 
     let _silent = producer(&mgr, &silent);
     let mut p = producer(&mgr, &late);
     await_discovered_tap(&mgr, &silent);
     await_discovered_tap(&mgr, &late);
+    assert!(!out.with_extension("1.mcap").exists());
     let zero = build_frame(hash, 0, 1_000, &42u32.to_le_bytes());
     let one = build_frame(hash, 1, 1_001, &43u32.to_le_bytes());
     assert_eq!(p.publish_raw(&zero).unwrap(), 1);
-    await_bag_created(&out.with_extension("2.mcap"));
+    await_bag_created(&out.with_extension("1.mcap"));
     assert_eq!(p.publish_raw(&one).unwrap(), 1);
+    await_bag_created(&out.with_extension("2.mcap"));
     let summary = finish(handle, &shutdown);
 
-    for (path, expected) in [(&summary.bag_paths[1], zero), (&summary.bag_paths[2], one)] {
+    for (path, expected) in [(&summary.bag_paths[0], zero), (&summary.bag_paths[1], one)] {
         assert_eq!(frames_for(path, &late), [expected]);
         let catalog = BagReader::open(path).unwrap().schema_catalog().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut catalogs = mcap::read::ChunkFlattener::new(&bytes)
+            .unwrap()
+            .filter_map(|r| match r.unwrap() {
+                mcap::records::Record::Attachment { header, data, .. }
+                    if header.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT =>
+                {
+                    Some(data.len())
+                }
+                _ => None,
+            });
+        let payload = catalogs.next().unwrap();
+        assert!(catalogs.next().is_none());
+        assert!(bytes.len() >= CAP as usize && bytes.len() - payload < CAP as usize);
         assert_eq!(catalog.name_for_hash(hash), Some(name));
         assert_eq!(catalog.docs[0].text, text);
     }
