@@ -24599,6 +24599,53 @@ mod flashback_verdict_level_tests {
             self.capture_paths().len()
         }
 
+        fn stream_then_stall(&mut self) {
+            for _ in 0..STREAMING_PASSES {
+                self.pass(true);
+            }
+            assert!(self.conditions(&self.topic).is_empty());
+            for _ in 0..STALL_CEILING_PASSES {
+                self.pass(false);
+                if self
+                    .conditions(&self.topic)
+                    .contains(&MonitorCondition::Stalled)
+                {
+                    eprintln!("stall confirmed at {} ns", self.at_ns);
+                    return;
+                }
+            }
+            panic!("a periodic source stopped without a stall verdict");
+        }
+
+        fn finish_stall_capture(&mut self) {
+            self.pass(false);
+            let plane = self.rec.flashback.as_mut().unwrap();
+            let joined = plane.join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+            self.rec.settle_join_outcome(joined);
+            assert!(!self.rec.flashback.as_ref().unwrap().writer_busy());
+        }
+
+        fn assert_stall_bags(&self, expected: usize) {
+            let paths = self.capture_paths();
+            eprintln!("at {} ns: {paths:?}", self.at_ns);
+            for path in &paths {
+                let bag = cerulion_bag::BagReader::open(path).unwrap();
+                let manifest = bag
+                    .attachment("__cerulion/flashback.json")
+                    .unwrap()
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+                let causes = json["causes"].as_array().unwrap();
+                assert_eq!(causes.len(), 1);
+                assert_eq!(causes[0]["kind"], "monitor_verdict");
+                assert_eq!(
+                    causes[0]["subject"],
+                    format!("stalled:local:{}", self.topic)
+                );
+            }
+            assert_eq!(paths.len(), expected);
+        }
+
         fn capture_paths(&self) -> Vec<PathBuf> {
             std::fs::read_dir(&self.dir)
                 .expect("read the flashback dir")
@@ -24776,6 +24823,46 @@ mod flashback_verdict_level_tests {
         assert!(messages
             .iter()
             .any(|message| message.topic == CAMERA && message.sequence == 159));
+    }
+
+    const COOLDOWN_NS: u64 = 60_000_000_000;
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_does_not_repeat_a_continuous_stall() {
+        let mut h = Harness::new("continuous");
+        h.stream_then_stall();
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            1
+        );
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_recovery_cancels_the_retry() {
+        let mut h = Harness::new("recovered");
+        h.stream_then_stall();
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        h.stream_then_stall();
+        assert!(logs_contain("Refractory"));
+        while h.at_ns < expiry {
+            h.pass(true);
+        }
+        assert!(h.conditions(&h.topic).is_empty());
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
     }
 
     /// A topic that stops mid-run: the monitor's `stalled` verdict and the
