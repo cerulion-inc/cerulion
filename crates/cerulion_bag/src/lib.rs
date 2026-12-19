@@ -51,6 +51,7 @@ pub mod catalog;
 pub mod error;
 pub mod hash_remap;
 pub mod producers;
+pub mod provenance;
 pub mod provisioning;
 pub mod reader;
 pub mod record;
@@ -70,6 +71,11 @@ pub use hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 pub use producers::{
     ProducerAttribution, ProducerRecord, ProducerRecordKind, PRODUCER_RECORD_SIZE,
     PRODUCER_RECORD_VERSION,
+};
+pub use provenance::{
+    BagProvenance, KEY_BINARY_SHA256, KEY_CERULION_VERSION, KEY_GIT_COMMIT, KEY_GIT_DIRTY,
+    KEY_TARGET_ARCH, KEY_TARGET_OS, PROVENANCE_METADATA_NAME, PROVENANCE_STANDARD_KEYS,
+    PROVENANCE_UNKNOWN,
 };
 pub use provisioning::{
     ChannelProvisioning, KEY_BUFFER_DEPTH, KEY_HISTORY_DEPTH, KEY_LATCHED, KEY_MAX_SLICE_LEN,

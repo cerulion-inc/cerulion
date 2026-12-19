@@ -16,7 +16,7 @@ categories = ["science::robotics", "encoding"]
 # the directory holds now or gains later, an integration test tree or an
 # agent instruction file, serves work inside this repository: a dependent
 # never builds from it, so it stays out of the package.
-include = ["src/", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/", "build.rs", "Cargo.toml", "README.md", "LICENSE"]
 
 [lints]
 workspace = true
@@ -57,6 +57,9 @@ indexmap = "2.8"
 # this adds no new crate to the dependency tree — cerulion_core pulls both.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# SHA-256 digest of the recording binary for the `cerulion.provenance` MCAP
+# metadata record. Already in the workspace lockfile (same 0.11 line).
+sha2 = "0.11"
 
 [features]
 # Expose the WritevSink seam + scripted test sink outside `#[cfg(test)]` so

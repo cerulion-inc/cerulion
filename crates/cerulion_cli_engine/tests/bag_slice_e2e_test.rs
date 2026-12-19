@@ -541,3 +541,38 @@ fn slice_refuses_unupgradable_kept_v1_frame_before_installing_output() {
     let sliced = BagReader::open(&good_out).unwrap();
     assert!(sliced.legacy_wire_header_topics().unwrap().is_empty());
 }
+
+#[test]
+fn slice_preserves_cerulion_provenance_metadata_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("with_prov.mcap");
+    let output = dir.path().join("sliced_prov.mcap");
+
+    let prov = cerulion_bag::BagProvenance {
+        git_commit: "1234567890abcdef".to_string(),
+        git_dirty: "false".to_string(),
+        target_arch: "aarch64".to_string(),
+        target_os: "linux".to_string(),
+        binary_sha256: "cd".repeat(32),
+        cerulion_version: "2.1.0".to_string(),
+        extra: std::collections::BTreeMap::new(),
+    };
+    let topics = vec![TopicSchema {
+        topic: "/imu".into(),
+        schema_name: "std_msgs/Float64".into(),
+        schema_hash: 0x1111,
+        wire_fixed_size: 8,
+    }];
+    let mut w = BagWriter::create(&input, BagWriterConfig::default(), &topics).unwrap();
+    w.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &prov.to_metadata())
+        .unwrap();
+    w.write_chunk(|c| c.write_message("/imu", 0, 100, 100, &[&[0u8; 8]]))
+        .unwrap();
+    w.finalize().unwrap();
+
+    let report = bag_slice(&input, &output, &SliceOptions::default()).expect("slice succeeds");
+    assert_eq!(report.metadata_copied, 1);
+
+    let reader = BagReader::open(&output).unwrap();
+    assert_eq!(reader.provenance().unwrap(), Some(prov));
+}

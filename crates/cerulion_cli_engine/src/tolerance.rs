@@ -44,7 +44,105 @@
 //! with the offending name AND ranked Levenshtein "did you mean …?" suggestions.
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Default ULP bound used by [`ToleranceProfile::CrossArch`] on float scalar
+/// and float array fields.
+///
+/// Four ULPs absorbs cross-architecture FMA contraction and libm rounding
+/// differences (for example `aarch64` vs `x86_64`) while still failing on
+/// logic regressions or non-trivial numerical drift.
+pub const CROSS_ARCH_MAX_ULPS: u64 = 4;
+
+/// Built-in verification tolerance profiles selectable via
+/// `--tolerance-profile <strict|cross-arch>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ToleranceProfile {
+    /// Strict bit-exact comparison on every topic and field (identical to the
+    /// default with no tolerance). Catches even a 1-ULP float difference.
+    Strict,
+    /// Cross-architecture profile: relaxes top-level `float32` / `float64`
+    /// scalars and float arrays to `max_ulp` (`CROSS_ARCH_MAX_ULPS` ULPs) while
+    /// keeping every integer, boolean, string, bytes, and nested field
+    /// strictly `bit_exact`.
+    CrossArch,
+}
+
+impl ToleranceProfile {
+    /// Canonical CLI and JSON spelling (`"strict"` or `"cross-arch"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToleranceProfile::Strict => "strict",
+            ToleranceProfile::CrossArch => "cross-arch",
+        }
+    }
+
+    /// Synthesize a [`ToleranceSpec`] for this profile against `resolver`.
+    ///
+    /// - [`ToleranceProfile::Strict`] returns `None` (pure bit-exact on every
+    ///   topic and field).
+    /// - [`ToleranceProfile::CrossArch`] walks every replay topic and assigns
+    ///   `MetricKind::MaxUlp { max_ulps: CROSS_ARCH_MAX_ULPS }` exclusively to
+    ///   top-level float scalar and float array fields (`float32`, `float64`,
+    ///   `float32[N]`, `float32[]`, `float64[N]`, `float64[]`). Every integer,
+    ///   bool, string, bytes, and nested field stays `bit_exact` through
+    ///   `default_metric: MetricKind::BitExact {}`.
+    pub fn synthesize_spec(self, resolver: &dyn FieldResolver) -> Option<ToleranceSpec> {
+        match self {
+            ToleranceProfile::Strict => None,
+            ToleranceProfile::CrossArch => {
+                let mut topics = IndexMap::new();
+                for topic in resolver.topics() {
+                    let float_fields = resolver.topic_float_fields(&topic);
+                    if float_fields.is_empty() {
+                        continue;
+                    }
+                    let mut fields = IndexMap::new();
+                    for field in float_fields {
+                        fields.insert(
+                            field,
+                            MetricKind::MaxUlp {
+                                max_ulps: CROSS_ARCH_MAX_ULPS,
+                            },
+                        );
+                    }
+                    topics.insert(
+                        topic,
+                        TopicTolerance {
+                            fields,
+                            metric: None,
+                        },
+                    );
+                }
+                Some(ToleranceSpec {
+                    default_metric: MetricKind::BitExact {},
+                    topics,
+                })
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ToleranceProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ToleranceProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "strict" => Ok(ToleranceProfile::Strict),
+            "cross-arch" => Ok(ToleranceProfile::CrossArch),
+            other => Err(format!(
+                "unknown tolerance profile '{other}'; expected 'strict' or 'cross-arch'"
+            )),
+        }
+    }
+}
 
 /// A per-topic comparison metric descriptor (the parameters; the comparison
 /// MATH lives in [`crate::tolerance_metrics`]).
@@ -73,6 +171,13 @@ pub enum MetricKind {
     MaxRel {
         /// Relative tolerance (`>= 0`).
         threshold: f64,
+    },
+    /// Per-element IEEE-754 ULP distance bound (float scalar / float array
+    /// fields only). Treats `+0.0` and `-0.0` as distance 0 and rejects `NaN`
+    /// or non-finite values.
+    MaxUlp {
+        /// Maximum allowed IEEE-754 ULP distance between golden and candidate.
+        max_ulps: u64,
     },
     /// Root-mean-square-error bound over the field's elements.
     Rmse {
@@ -113,6 +218,7 @@ impl MetricKind {
             MetricKind::BitExact {} => "bit_exact",
             MetricKind::MaxAbs { .. } => "max_abs",
             MetricKind::MaxRel { .. } => "max_rel",
+            MetricKind::MaxUlp { .. } => "max_ulp",
             MetricKind::Rmse { .. } => "rmse",
             MetricKind::BboxIou { .. } => "bbox_iou",
             MetricKind::SetEqual {} => "set_equal",
@@ -130,6 +236,7 @@ impl MetricKind {
             MetricKind::MaxAbs { threshold }
             | MetricKind::MaxRel { threshold }
             | MetricKind::Rmse { threshold } => *threshold,
+            MetricKind::MaxUlp { max_ulps } => *max_ulps as f64,
             MetricKind::BboxIou { min_iou } => *min_iou,
             MetricKind::BitExact {}
             | MetricKind::SetEqual {}
@@ -166,6 +273,7 @@ impl MetricKind {
                 Ok(())
             }
             MetricKind::BitExact {}
+            | MetricKind::MaxUlp { .. }
             | MetricKind::SetEqual {}
             | MetricKind::SetSubset {}
             | MetricKind::OrderedListEqual {} => Ok(()),
@@ -450,6 +558,15 @@ pub trait FieldResolver {
     /// simply does not relax an unresolvable-schema topic; it stays byte-exact).
     fn topic_field_names(&self, _topic: &str) -> Option<Vec<String>> {
         Some(Vec::new())
+    }
+
+    /// Top-level float scalar and float array field names (`float32`,
+    /// `float64`, `float32[N]`, `float32[]`, `float64[N]`, `float64[]`) on
+    /// `topic`, in declaration order. Used by [`ToleranceProfile::CrossArch`]
+    /// to apply ULP bounds only to float fields while leaving integers,
+    /// booleans, strings, bytes, and nested fields bit-exact.
+    fn topic_float_fields(&self, _topic: &str) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -1090,5 +1207,80 @@ topics:
         .unwrap();
         let err = spec.validate(&NoSchema).unwrap_err();
         assert!(err.contains("schema is not resolvable"), "got: {err}");
+    }
+
+    #[test]
+    fn tolerance_profile_parse_display_and_serde_roundtrip() {
+        assert_eq!(
+            "strict".parse::<ToleranceProfile>().unwrap(),
+            ToleranceProfile::Strict
+        );
+        assert_eq!(
+            "cross-arch".parse::<ToleranceProfile>().unwrap(),
+            ToleranceProfile::CrossArch
+        );
+        assert!("loose".parse::<ToleranceProfile>().is_err());
+        assert_eq!(ToleranceProfile::Strict.to_string(), "strict");
+        assert_eq!(ToleranceProfile::CrossArch.to_string(), "cross-arch");
+
+        let json = serde_json::to_string(&ToleranceProfile::CrossArch).unwrap();
+        assert_eq!(json, "\"cross-arch\"");
+        let parsed: ToleranceProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ToleranceProfile::CrossArch);
+    }
+
+    #[test]
+    fn max_ulp_yaml_parses_and_denies_unknown_fields() {
+        let ok = ToleranceSpec::parse(
+            "topics:\n  /imu:\n    fields:\n      x:\n        kind: max_ulp\n        max_ulps: 4\n",
+        )
+        .unwrap();
+        assert_eq!(ok.resolve("/imu", "x"), &MetricKind::MaxUlp { max_ulps: 4 });
+        assert!(ToleranceSpec::parse(
+            "topics:\n  /imu:\n    fields:\n      x:\n        kind: max_ulp\n        max_ulps: 4\n        extra: 1\n",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn synthesize_spec_strict_is_none_and_cross_arch_targets_only_float_fields() {
+        struct MixedResolver;
+        impl FieldResolver for MixedResolver {
+            fn topics(&self) -> Vec<String> {
+                vec!["/mixed".to_string(), "/int_only".to_string()]
+            }
+            fn resolve_field(&self, _topic: &str, _path: &str) -> Result<(), FieldResolveError> {
+                Ok(())
+            }
+            fn topic_float_fields(&self, topic: &str) -> Vec<String> {
+                if topic == "/mixed" {
+                    vec!["x".to_string(), "ranges".to_string()]
+                } else {
+                    vec![]
+                }
+            }
+        }
+        assert!(ToleranceProfile::Strict
+            .synthesize_spec(&MixedResolver)
+            .is_none());
+        let spec = ToleranceProfile::CrossArch
+            .synthesize_spec(&MixedResolver)
+            .expect("cross-arch synthesizes a spec");
+        assert_eq!(spec.default_metric, MetricKind::BitExact {});
+        assert_eq!(
+            spec.resolve("/mixed", "x"),
+            &MetricKind::MaxUlp {
+                max_ulps: CROSS_ARCH_MAX_ULPS
+            }
+        );
+        assert_eq!(
+            spec.resolve("/mixed", "ranges"),
+            &MetricKind::MaxUlp {
+                max_ulps: CROSS_ARCH_MAX_ULPS
+            }
+        );
+        assert_eq!(spec.resolve("/mixed", "count"), &MetricKind::BitExact {});
+        assert_eq!(spec.resolve("/int_only", "id"), &MetricKind::BitExact {});
+        assert!(!spec.topics.contains_key("/int_only"));
     }
 }

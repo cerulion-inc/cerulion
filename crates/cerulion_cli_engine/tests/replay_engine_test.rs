@@ -2410,6 +2410,7 @@ fn replay_inner_with_transport(
         report_path,
         fire_tap,
         tolerance,
+        tolerance_profile: None,
         strict_state,
         allow_param_change,
         record_out: None,
@@ -6231,6 +6232,7 @@ fn failing_outcome_skeleton() -> ReplayOutcome {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     }
 }
@@ -6473,6 +6475,7 @@ fn render_verdict_failing_branch_lists_all_classes_in_order() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
 
@@ -6587,6 +6590,7 @@ fn render_verdict_pass_path_counts_an_other_variable_in_one_note() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
 
@@ -7179,6 +7183,7 @@ fn render_verdict_trace_divergence_section_exact_lines() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
 
@@ -7288,6 +7293,7 @@ fn render_verdict_trace_divergence_non_positional_exact_lines() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
 
@@ -11572,6 +11578,7 @@ fn replay_probing_reader(
         report_path: None,
         fire_tap: None,
         tolerance: None,
+        tolerance_profile: None,
         strict_state: false,
         allow_param_change: false,
         purpose: replay_engine::ReplayPurpose::Verify,
@@ -14633,6 +14640,7 @@ fn render_verdict_violation_count_equals_rendered_body_lines() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
     let s = replay_engine::render_verdict(&outcome, std::path::Path::new("/tmp/x.mcap"));
@@ -33218,6 +33226,7 @@ fn verdict_phrases_match_the_canonical_vocabulary() {
         aborted: None,
         report_version: replay_engine::REPORT_VERSION,
         record_out: None,
+        tolerance_profile: None,
         record_out_error: None,
     };
 
@@ -51720,6 +51729,7 @@ fn ri_replay_full(
         report_path,
         fire_tap: None,
         tolerance: None,
+        tolerance_profile: None,
         strict_state: false,
         allow_param_change: false,
         record_out,
@@ -52461,6 +52471,7 @@ fn two_concurrent_fed_replays_sharing_an_iceoryx2_config_do_not_cross_feeds() {
                     report_path: None,
                     fire_tap: None,
                     tolerance: None,
+                    tolerance_profile: None,
                     strict_state: false,
                     allow_param_change: false,
                     record_out: None,
@@ -65830,6 +65841,7 @@ fn tk_replay(
         report_path: None,
         fire_tap: None,
         tolerance: None,
+        tolerance_profile: None,
         strict_state: false,
         allow_param_change: false,
         record_out: None,
