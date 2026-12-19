@@ -232,9 +232,12 @@ with no step boundary. For workers that start at different steps or mid-run,
 it reports each first step and checks the preceding checkpoint for every
 node that ran on that worker. A worker starting at step 0 needs no checkpoint.
 
-The checkpoint reader checks each node's worker rank and local index against
-the available trace manifests. It refuses conflicting assignments. A trace
-cannot fill in a missing state ring mapping for a multi-worker capture.
+The checkpoint reader checks worker assignments against available trace
+manifests. When the bag maps state rings to workers, the reader also checks
+local node indices. An older single-ring bag without that map uses its own
+state indices. An extra checkpoint for a node outside the graph can remain
+unused. A conflicting assignment is refused, and the trace cannot supply a
+missing state ring mapping for a multi-worker capture.
 
 - `Checkpoints complete` means every required checkpoint is present.
 - `PARTIAL RECONSTRUCTED` means a worker lacks state but the bag accounts

@@ -4475,8 +4475,8 @@ For free-run captures with several workers that need a mid-run start,
 `anchor.resimmable_reason` reports each worker's first step and checkpoint
 coverage. Missing state is `PARTIAL RECONSTRUCTED` only when the capture
 proves all affected inputs and outputs, otherwise `PARTIAL UNVERIFIED`.
-The checkpoint reader refuses state and trace manifests that disagree
-on a node's worker rank or local index.
+The checkpoint reader refuses conflicting worker assignments. It checks
+local indices against the trace when the bag maps state rings to workers.
 Even complete checkpoints do not enable multi-worker resume.
 
 | Variable | Meaning |

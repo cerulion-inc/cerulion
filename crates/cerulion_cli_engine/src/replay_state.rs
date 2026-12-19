@@ -536,17 +536,19 @@ fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>>
     Some(table)
 }
 
-/// A worker gives its trace and state rings the same ordered node list.
 /// Trace manifests can contradict the state join, never supply a missing one.
+/// With an explicit ring mapping the worker shares one ordered list between
+/// both rings. A legacy single ring has its own state indices.
 fn check_trace_owners(
     reader: &BagReader,
     table: &BTreeMap<(u32, u32), String>,
+    mapped: bool,
 ) -> Result<(), AnchorReadRefusal> {
     use crate::replay_cmd::{
         TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX, TRACE_MANIFEST_SUFFIX,
     };
     let refusal = |detail| AnchorReadRefusal::TraceOwnership { detail };
-    let mut ranks = BTreeSet::new();
+    let mut trace_lengths = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for a in reader.attachments().map_err(|e| refusal(e.to_string()))? {
         let Some(id) = a
@@ -562,11 +564,11 @@ fn check_trace_owners(
         if rank == DEPARTURE_RING_RANK {
             continue;
         }
-        if !ranks.insert(rank) {
-            return Err(refusal(format!("duplicate trace manifest for rank {rank}")));
-        }
         let trace: TraceManifest = serde_json::from_slice(&a.data)
             .map_err(|e| refusal(format!("invalid trace manifest for rank {rank}: {e}")))?;
+        if trace_lengths.insert(rank, trace.node_ids.len()).is_some() {
+            return Err(refusal(format!("duplicate trace manifest for rank {rank}")));
+        }
         for (index, node) in trace.node_ids.into_iter().enumerate() {
             if owners.insert(node, (rank, index)).is_some() {
                 return Err(refusal(format!(
@@ -576,8 +578,14 @@ fn check_trace_owners(
         }
     }
     for (&(rank, index), node) in table {
-        let owner = owners.get(node);
-        if (owner.is_some() || ranks.contains(&rank)) && owner != Some(&(rank, index as usize)) {
+        let index = index as usize;
+        let conflict = match owners.get(node) {
+            Some(&(worker, slot)) => worker != rank || (mapped && slot != index),
+            // An extra checkpoint (for example, a stopped node absent from
+            // the graph) is unused unless the trace assigns its slot elsewhere.
+            None => mapped && trace_lengths.get(&rank).is_some_and(|&len| index < len),
+        };
+        if conflict {
             return Err(refusal(format!(
                 "the trace disagrees with state node `{node}` at rank {rank} index {index}"
             )));
@@ -764,7 +772,7 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
     }
 
     if !table.is_empty() {
-        check_trace_owners(reader, &table)?;
+        check_trace_owners(reader, &table, !coverage.ring_ranks.is_empty())?;
     }
 
     let mut out = BagAnchors {
@@ -1814,12 +1822,37 @@ mod tests {
         assert_eq!(read(&[]).unwrap().blobs_at(7, 41)["alpha"], expected);
         let with_supervisor = read(&[(0, alpha), (u32::MAX, &[])]).unwrap();
         assert_eq!(with_supervisor.blobs_at(7, 41)["alpha"], expected);
+        let reordered = read(&[(0, &["other", "alpha"])]).unwrap();
+        assert_eq!(reordered.blobs_at(7, 41)["alpha"], expected);
+        assert!(matches!(
+            read(&[(1, alpha)]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
         assert!(matches!(
             read(&[(0, alpha), (0, &["other"])]),
             Err(AnchorReadRefusal::TraceOwnership { .. })
         ));
         assert!(matches!(
             read(&[(0, alpha), (1, alpha)]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+    }
+
+    #[test]
+    fn a_mapped_state_slot_may_be_absent_but_not_claimed_by_another_node() {
+        let mut cov = coverage(&[("extra", Some(1))], 1);
+        cov.ring_ranks.insert("r0".into(), 0);
+        let manifest = serde_json::to_string(&cov).unwrap();
+        let read =
+            |nodes: &[&str]| craft_with_workers(&manifest, &[this_format_record(1)], &[(0, nodes)]);
+        let anchors = read(&["alpha"]).unwrap();
+        assert_eq!(anchors.blobs_at(7, 41)["extra"], [1, 2, 3, 4]);
+        assert!(matches!(
+            read(&["alpha", "beta"]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            read(&["extra"]),
             Err(AnchorReadRefusal::TraceOwnership { .. })
         ));
     }
