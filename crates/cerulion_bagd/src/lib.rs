@@ -3748,8 +3748,8 @@ pub struct RecordCoverage {
     /// `false` and renders a window as a continuous recording. A
     /// [`RECORD_COVERAGE_VERSION`] bump would not help — `bag_cmd`'s reader never
     /// consults the version — and the old reader's alternative was no manifest at
-    /// all, so it is still strictly better off. `replay` never reads this field
-    /// in either direction.
+    /// all, so it is still strictly better off. Replay also uses a positive
+    /// window marker to refuse mixed starts without a Flashback manifest.
     ///
     /// Additive and skipped at `false`, so every `--record` manifest stays
     /// byte-identical and no [`RECORD_COVERAGE_VERSION`] bump is needed (the
@@ -9861,6 +9861,7 @@ fn rank_io(
     trace_format: u32,
 ) -> cerulion_core::flashback::resim::RankIo {
     use cerulion_core::flashback::resim::RankIo;
+    use cerulion_core::trace_ring::{SINGLE_TAKE_MIN_TRACE_FORMAT, SUPPORTED_TRACE_FORMAT};
     let Some(graph) = graph else {
         return RankIo::Unverified;
     };
@@ -9883,7 +9884,7 @@ fn rank_io(
             && !per.unmatched_fire
             && per.pending_fire.is_none()
             && per.identified_reads > 0
-            && (8..=cerulion_core::trace_ring::SUPPORTED_TRACE_FORMAT).contains(&trace_format) =>
+            && (SINGLE_TAKE_MIN_TRACE_FORMAT..=SUPPORTED_TRACE_FORMAT).contains(&trace_format) =>
         {
             RankIo::RecordedInputs {
                 frames: per.identified_reads,
@@ -29104,10 +29105,7 @@ mod judge_remedy_tests {
         let usable = capture_graph(&atts(
             "nodes:\n  - id: a\n    type: t\n    policy:\n      period_ms: 10\n",
         ));
-        assert!(
-            usable.is_none(),
-            "the verdict is unchanged — only the advice moved"
-        );
+        assert!(usable.is_none());
         logs_assert(|lines: &[&str]| {
             let offers: Vec<&&str> = lines
                 .iter()
@@ -29370,8 +29368,7 @@ mod frame_coverage_judge_tests {
         })
     }
 
-    #[test]
-    fn a_missing_sink_checkpoint_needs_every_identified_input() {
+    fn sink_trace(kind: ReadOutcomeKind, popped: u32) -> Vec<TraceRingRecord> {
         use cerulion_core::trace_ring::{RECORD_TYPE_FIRE, RECORD_TYPE_STEP_BOUNDARY};
         let mut records = Vec::new();
         for rec in lockstep() {
@@ -29383,6 +29380,25 @@ mod frame_coverage_judge_tests {
             if rec.step > 0
                 && (rec.record_type == RECORD_TYPE_STEP_BOUNDARY || rec.node_idx == RELAY)
             {
+                let rec = if rec.record_type == cerulion_core::trace_ring::RECORD_TYPE_READ_OUTCOME
+                {
+                    TraceRingRecord::read_outcome(
+                        rec.step,
+                        0,
+                        0,
+                        kind,
+                        Some(rec.step as u32),
+                        ReadRun::once(popped),
+                        ReadSiteRole::Drain,
+                    )
+                } else {
+                    rec
+                };
+                records.push(TraceRingRecord {
+                    reserved: 1,
+                    node_idx: 0,
+                    ..rec
+                });
                 if rec.step == 1 && rec.record_type == RECORD_TYPE_FIRE {
                     records.push(TraceRingRecord {
                         reserved: 1,
@@ -29396,23 +29412,21 @@ mod frame_coverage_judge_tests {
                         )
                     });
                 }
-                records.push(TraceRingRecord {
-                    reserved: 1,
-                    node_idx: 0,
-                    ..rec
-                });
             }
         }
-        let inspect = |records: &[TraceRingRecord], origin| {
-            let trace = trace_window::keep_all(
-                records.iter().copied(),
-                &BTreeMap::from([
-                    (0, vec!["ticker".to_string()]),
-                    (1, vec!["relay".to_string()]),
-                ]),
-            );
-            let held = held_frames_by_writer(&window(1..=5, origin), &Default::default());
-            let graph = b"prefix: p
+        records
+    }
+
+    fn inspect_sink(records: &[TraceRingRecord], origin: FrameOrigin, format: u32) -> String {
+        let trace = trace_window::keep_all(
+            records.iter().copied(),
+            &BTreeMap::from([
+                (0, vec!["ticker".to_string()]),
+                (1, vec!["relay".to_string()]),
+            ]),
+        );
+        let held = held_frames_by_writer(&window(1..=5, origin), &Default::default());
+        let graph = b"prefix: p
 nodes:
   - id: ticker
     type: t
@@ -29425,47 +29439,81 @@ nodes:
       - name: inp
         source: ticker/cmd
 ";
-            let attachments = [
-                (GRAPH_ATTACHMENT.to_string(), graph.to_vec()),
-                (
-                    RECORDER_JSON_ATTACHMENT.to_string(),
-                    br#"{"coordination":"free_run","trace_format":10}"#.to_vec(),
-                ),
-            ];
-            judge_capture_resimmable(
-                &trace,
-                &flashback_plane::AnchorReport::Absent(
-                    anchor_window::NoAnchorReason::NothingRetained,
-                ),
-                &BTreeMap::new(),
-                0,
-                &attachments,
-                true,
-                &[0, 1],
-                None,
-                None,
-                TraceRingCoverage {
-                    declared: 2,
-                    unreadable: 0,
-                },
-                &[],
-                true,
-                cerulion_core::flashback::resim::first_frame_gap(&trace.named_frames, &held),
+        let attachments = [
+            (GRAPH_ATTACHMENT.to_string(), graph.to_vec()),
+            (
+                RECORDER_JSON_ATTACHMENT.to_string(),
+                serde_json::to_vec(
+                    &serde_json::json!({"coordination":"free_run","trace_format":format}),
+                )
+                .unwrap(),
+            ),
+        ];
+        judge_capture_resimmable(
+            &trace,
+            &flashback_plane::AnchorReport::Absent(anchor_window::NoAnchorReason::NothingRetained),
+            &BTreeMap::new(),
+            0,
+            &attachments,
+            true,
+            &[0, 1],
+            None,
+            None,
+            TraceRingCoverage {
+                declared: 2,
+                unreadable: 0,
+            },
+            &[],
+            true,
+            cerulion_core::flashback::resim::first_frame_gap(&trace.named_frames, &held),
+        )
+        .unwrap_err()
+        .reason()
+    }
+
+    #[test]
+    fn a_recorded_drain_cannot_rule_out_an_unrecorded_single_take_before_format_13() {
+        let records = sink_trace(ReadOutcomeKind::Served, 1);
+        for format in [8, 9, 10, 11, 12] {
+            let reason = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), format);
+            assert!(
+                reason.starts_with("PARTIAL UNVERIFIED"),
+                "{format}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trigger_drain_must_identify_one_frame_per_fire() {
+        let inspect = |popped| {
+            inspect_sink(
+                &sink_trace(ReadOutcomeKind::DrainedBatch, popped),
+                FrameOrigin::Labeled(TICKER_ID),
+                13,
             )
-            .unwrap_err()
-            .reason()
         };
-        let complete = inspect(&records, FrameOrigin::Labeled(TICKER_ID));
+        assert!(inspect(1).starts_with("PARTIAL RECONSTRUCTED"));
+        assert!(inspect(2).starts_with("PARTIAL UNVERIFIED"));
+        let mut deferred = sink_trace(ReadOutcomeKind::DrainedBatch, 1);
+        deferred.last_mut().unwrap().step += 1;
+        let reason = inspect_sink(&deferred, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(reason.starts_with("PARTIAL UNVERIFIED"), "{reason}");
+    }
+
+    #[test]
+    fn a_missing_sink_checkpoint_needs_every_identified_input() {
+        let mut records = sink_trace(ReadOutcomeKind::Served, 1);
+        let complete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
         assert!(complete.starts_with("PARTIAL RECONSTRUCTED"), "{complete}");
         assert!(complete.contains("5 input frame(s)"), "{complete}");
-        let foreign = inspect(&records, FrameOrigin::Labeled(OTHER_ID));
+        let foreign = inspect_sink(&records, FrameOrigin::Labeled(OTHER_ID), 13);
         assert!(foreign.starts_with("PARTIAL UNVERIFIED"), "{foreign}");
         assert!(
             foreign.contains("rank 1 starts at step 1") && foreign.contains("sequence 1"),
             "{foreign}"
         );
         records.pop();
-        let incomplete = inspect(&records, FrameOrigin::Labeled(TICKER_ID));
+        let incomplete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
         assert!(incomplete.starts_with("PARTIAL UNVERIFIED"), "{incomplete}");
     }
 

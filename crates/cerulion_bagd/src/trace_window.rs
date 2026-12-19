@@ -933,7 +933,11 @@ fn walk(
             use cerulion_core::trace_ring as tr;
             if kind != tr::READ_OUTCOME_PRODUCER {
                 let per = out.per_rank.entry(rank).or_default();
-                if matches!(kind, tr::READ_OUTCOME_SERVED | tr::READ_OUTCOME_TAKEN)
+                let trigger_drain = kind == tr::READ_OUTCOME_DRAINED_BATCH
+                    && tr::read_site_role(rec.global_level)
+                        == cerulion_core::read_outcome::ReadSiteRole::Drain;
+                if (trigger_drain
+                    || matches!(kind, tr::READ_OUTCOME_SERVED | tr::READ_OUTCOME_TAKEN))
                     && key.2 == 0
                     && out.named_frames.len() > before
                     && per.pending_fire.take() == Some((rec.step, rec.node_idx))

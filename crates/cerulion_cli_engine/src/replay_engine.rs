@@ -5332,7 +5332,9 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     // A rolling capture can omit startup. A continuous recording can have a late join.
     if coordination == CoordinationMode::FreeRun && plans.len() > 1 {
         if let Some(start) = cerulion_core::flashback::resim::mixed_start(&rank_first_steps) {
-            if crate::replay_state::is_flashback_capture(&recorded_messages.reader) {
+            if coverage.as_ref().is_some_and(|c| c.window_capture)
+                || crate::replay_state::is_flashback_capture(&recorded_messages.reader)
+            {
                 return Err(ReplayError::StateRestore {
                     reason: start.sentence(),
                 });

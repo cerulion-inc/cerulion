@@ -342,7 +342,7 @@ pub enum AnchorReadRefusal {
 /// assumption — is that every field a newer manifest could change the meaning
 /// of lands on a REFUSAL rather than a confident restore:
 ///
-/// - The ring count and rank map must agree for multi-ring inspection.
+/// - Every indexed ring must resolve to a unique producer for multi-ring inspection.
 ///   The resume planner still rejects more than one state ring.
 /// - `attached_mid_run` selects the assembler mode, and BOTH readings of it
 ///   refuse: armed-on-a-from-start eats the head and reports the node uncovered,
@@ -513,10 +513,8 @@ fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>>
         return Some(BTreeMap::new());
     }
     let legacy = ranks.is_empty() && coverage.rings_declared <= 1;
-    if !legacy
-        && (ranks.len() != coverage.rings_declared
-            || ranks.values().collect::<BTreeSet<_>>().len() != ranks.len())
-    {
+    // The declared count excludes discovered rings. Check the join itself.
+    if ranks.values().collect::<BTreeSet<_>>().len() != ranks.len() {
         return None;
     }
     let mut table = BTreeMap::new();
@@ -652,13 +650,14 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
         // ordinary bag into a noisy no-op.
         return Ok(BagAnchors::default());
     };
+    let streams = coverage.rings_declared.max(coverage.ring_ranks.len());
     let ambiguous = || AnchorReadRefusal::MultiRingAmbiguous {
-        rings: coverage.rings_declared,
+        rings: streams,
         state_record_format: coverage.state_record_format_version,
         ranks_missing: coverage.ranks_missing.clone(),
         from_a_capture: is_flashback_capture(reader),
     };
-    if matches!(purpose, AnchorUse::Resume) && coverage.rings_declared > 1 {
+    if matches!(purpose, AnchorUse::Resume) && streams > 1 {
         return Err(ambiguous());
     }
     let table = index_table(&coverage).ok_or_else(ambiguous)?;
