@@ -201,23 +201,42 @@ impl ReplayGrade {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RecordingDoc {
+    pub(crate) binding: Option<u64>,
+    pub(crate) replayable: bool,
+}
+
 /// Recompute bindings against the definitions actually shipped. A workspace
 /// can override a built-in, including one nested inside another custom type.
 /// Even an unreadable override must not silently fall back to the built-in.
-pub(crate) fn recording_doc_hashes<'a>(
+pub(crate) fn recording_docs<'a>(
     docs: &'a [SchemaDoc],
     workspace: Option<&cerulion_bag::BagSchemaCatalog>,
-) -> BTreeMap<&'a str, Option<u64>> {
-    let mut hashes: BTreeMap<_, _> = docs
+) -> BTreeMap<&'a str, RecordingDoc> {
+    let mut checked: BTreeMap<_, _> = docs
         .iter()
-        .map(|doc| (doc.qualified.as_str(), None))
+        .map(|doc| (doc.qualified.as_str(), RecordingDoc::default()))
         .collect();
     if docs.is_empty() {
-        return hashes;
+        return checked;
     }
-    let mut schemas = builtin_schemas();
-    schemas.retain(|s| !hashes.contains_key(s.qualified_name().as_str()));
-    schemas.extend(schemas_from_docs(docs));
+    let mut builtins = builtin_schemas();
+    let messages = schemas_from_docs(docs);
+    let msg_names: BTreeSet<_> = docs
+        .iter()
+        .filter(|d| d.encoding == SchemaEncoding::Msg)
+        .map(|d| d.qualified.as_str())
+        .collect();
+    // The viewer accepts ROS messages except overrides of compiled names.
+    // Only resolve twice when that set differs from the shipped closure.
+    let viewer = (msg_names.len() != docs.len()
+        || builtins
+            .iter()
+            .any(|s| msg_names.contains(s.qualified_name().as_str())))
+    .then(|| ResolvedCorpus::build(builtins.iter().chain(&messages).cloned().collect()));
+    builtins.retain(|s| !msg_names.contains(s.qualified_name().as_str()));
+    let mut schemas = messages;
     // Workspace files may contain multiple entries. Resolve only the entry
     // selected by the catalog key, hashing its original spelling.
     let mut yaml_names = BTreeMap::new();
@@ -241,12 +260,21 @@ pub(crate) fn recording_doc_hashes<'a>(
                 // unambiguous. Never infer another one from a peer's name.
                 let mut original = local.hashes.iter().filter(|h| h.qualified == name);
                 if let (Some(binding), None) = (original.next(), original.next()) {
-                    hashes.insert(name, Some(binding.schema_hash));
+                    checked.insert(
+                        name,
+                        RecordingDoc {
+                            binding: Some(binding.schema_hash),
+                            replayable: true,
+                        },
+                    );
                 }
             }
         }
     }
-    let corpus = ResolvedCorpus::build(schemas);
+    // YAML "pkg/Type" has no package. Keep both it and the packaged
+    // built-in for nested lookup. Index the shipped entry first by text.
+    schemas.extend(builtins);
+    let corpus = ResolvedCorpus::resolve_distinct(schemas, BTreeSet::new());
     for doc in docs {
         let name = doc.qualified.as_str();
         let hash = match doc.encoding {
@@ -261,9 +289,20 @@ pub(crate) fn recording_doc_hashes<'a>(
                     .filter(|&h| workspace.and_then(|c| c.name_for_hash(h)) == Some(name))
             }
         };
-        hashes.insert(name, hash);
+        let replayable = hash.is_some()
+            && (doc.encoding == SchemaEncoding::Yaml
+                || viewer
+                    .as_ref()
+                    .is_none_or(|v| v.identity_of(name).map(|(h, _)| h) == hash));
+        checked.insert(
+            name,
+            RecordingDoc {
+                binding: hash,
+                replayable,
+            },
+        );
     }
-    hashes
+    checked
 }
 
 /// A reader's compiled types are independent of workspace overrides. In
@@ -369,7 +408,12 @@ impl ResolvedCorpus {
                  can only be verified against ours"
             );
         }
-        let mut schemas = deduped;
+        Self::resolve_distinct(deduped, shadowed)
+    }
+
+    /// Inputs have distinct (package, name) identities. When two identities
+    /// print the same qualified name, the first owns the textual index.
+    fn resolve_distinct(mut schemas: Vec<MessageSchema>, shadowed: BTreeSet<String>) -> Self {
         // Preflight composed overflows before
         // resolution — `resolve_fixed_nested` PANICS materializing a
         // composed-overflow definition referenced as a fixed nested target
@@ -379,8 +423,7 @@ impl ResolvedCorpus {
         // core's (the ONE mirror of the resolver's lookup + fixedness rules,
         // shared with the CLI engine's preflight); run to a fixpoint because a
         // drop can flip a bare reference's resolution. Removal is plain
-        // index removal: the dedupe above leaves ONE definition per qualified
-        // name, so the CLI engine's winner-sweep policy has nothing to sweep.
+        // index removal: the input has ONE definition per (package, name), so the CLI engine's winner-sweep policy has nothing to sweep.
         loop {
             let overflow = composed_overflow_indices(&schemas);
             if overflow.is_empty() {

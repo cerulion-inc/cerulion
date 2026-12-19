@@ -72,12 +72,16 @@ add a channel to an open file. Its first batch carries the descriptor, so
 backpressure. A silent late tap receives a placeholder at finalization. Each
 file gets its nonempty schema catalog at close, including on rotation. The
 library size cap counts the pending attachment. Earlier definitions take
-precedence, and each new channel's replay grade uses the merged catalog,
-including nested types. If a definition disagrees with a wire hash, omit the
+precedence. At registration, recheck every channel against the merged
+catalog without changing its wire identity, including channels queued for
+the writer. If a definition disagrees with a wire hash, omit the
 hash binding so readers cannot infer decodability from the name alone. Keep
 the channel descriptor. A workspace override supplies its own layout for
-catalog bindings. The replay grade still checks built-in names against the
-compiled types. Workspace YAML needs its original document and binding;
+catalog bindings. A native channel alone does not pull in its workspace
+namesake. For ROS messages, replay also requires the viewer's schema set
+to reproduce the hash, including nested types. A package-less YAML name
+does not replace a packaged ROS dependency with the same spelling.
+Workspace YAML needs its original document and binding;
 opaque YAML can keep only an unambiguous original binding. With discovery
 off, the catalog is written at open.
 

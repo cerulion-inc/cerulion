@@ -1676,26 +1676,16 @@ fn a_peer_whose_doc_disagrees_with_the_wire_cannot_rename_the_channel() {
 fn a_declared_workspace_override_keeps_its_own_binding() {
     use cerulion_core::SchemaEncoding;
 
-    check_override(
-        SchemaEncoding::Msg,
-        "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n",
-    );
-    check_override(SchemaEncoding::Yaml, "schemas:\n  geometry_msgs/Vector3:\n    fields:\n      float64 x:\n      float64 y:\n      float64 z:\n      float64 w:\n");
+    check_override(SchemaEncoding::Msg);
+    check_override(SchemaEncoding::Yaml);
 }
 
-fn check_override(encoding: cerulion_core::SchemaEncoding, text: &str) {
+fn check_override(encoding: cerulion_core::SchemaEncoding) {
     use native_ros2_messages::geometry_msgs::Vector3;
 
-    let name = "geometry_msgs/Vector3";
-    let hash = match encoding {
-        cerulion_core::SchemaEncoding::Msg => {
-            cerulion_core::codegen::parse_rosmsg(text, "Vector3", Some("geometry_msgs")).unwrap()
-        }
-        cerulion_core::SchemaEncoding::Yaml => cerulion_core::dynamic::parse_yaml_schemas(text)
-            .unwrap()
-            .remove(0),
-    }
-    .schema_hash();
+    let name = VECTOR;
+    let (workspace, hash) = vector_catalog(encoding);
+    let text = workspace.docs[0].text.clone();
     assert_ne!(hash, Vector3::SCHEMA_HASH);
     let mgr = make_manager(16);
     let topic = unique_topic("shadow");
@@ -1717,20 +1707,7 @@ fn check_override(encoding: cerulion_core::SchemaEncoding, text: &str) {
         ready.clone(),
     );
     cfg.discover_live = false;
-    cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
-        vec![cerulion_core::SchemaDoc {
-            qualified: name.into(),
-            encoding,
-            text: text.into(),
-            deps: vec![],
-        }],
-        [hash, Vector3::SCHEMA_HASH]
-            .map(|schema_hash| cerulion_core::SchemaHashName {
-                qualified: name.into(),
-                schema_hash,
-            })
-            .into(),
-    ));
+    cfg.schema_catalog = Some(workspace);
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     await_bagd_ready(&ready, "workspace override");
     assert_eq!(
@@ -1934,4 +1911,276 @@ fn check_late_schema(nested: bool, yaml: Option<&str>, new: &str) {
         catalog.name_for_hash(late_hash),
         reachable.then_some(late_type.qualified_name().as_str())
     );
+}
+
+const VECTOR: &str = "geometry_msgs/Vector3";
+const VECTOR_OVERRIDE: &str = "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
+const WRAPPER: &str = "probe/Root";
+const WRAPPER_MSG: &str = "geometry_msgs/Vector3 v\n";
+const NATIVE_ROOT: u64 = 12187136687385866381;
+const CUSTOM_ROOT: u64 = 7719401114814025278;
+
+fn vector_catalog(
+    encoding: cerulion_core::SchemaEncoding,
+) -> (cerulion_bag::BagSchemaCatalog, u64) {
+    use native_ros2_messages::geometry_msgs::Vector3;
+    let (text, schema) = match encoding {
+        cerulion_core::SchemaEncoding::Msg => (
+            VECTOR_OVERRIDE,
+            cerulion_core::codegen::parse_rosmsg(VECTOR_OVERRIDE, "Vector3", Some("geometry_msgs"))
+                .unwrap(),
+        ),
+        cerulion_core::SchemaEncoding::Yaml => {
+            let yaml = "schemas:\n  geometry_msgs/Vector3:\n    fields:\n      float64 x:\n      float64 y:\n      float64 z:\n      float64 w:\n";
+            (
+                yaml,
+                cerulion_core::dynamic::parse_yaml_schemas(yaml)
+                    .unwrap()
+                    .remove(0),
+            )
+        }
+    };
+    let custom = schema.schema_hash();
+    let catalog = cerulion_bag::BagSchemaCatalog::new(
+        vec![cerulion_core::SchemaDoc {
+            qualified: VECTOR.into(),
+            encoding,
+            text: text.into(),
+            deps: vec![],
+        }],
+        [custom, Vector3::SCHEMA_HASH]
+            .map(|schema_hash| cerulion_core::SchemaHashName {
+                qualified: VECTOR.into(),
+                schema_hash,
+            })
+            .into(),
+    );
+    (catalog, custom)
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_survives_late_registration() {
+    record_wrapper("root_only", Arrival::RootOnly);
+    record_wrapper("root_first", Arrival::NativeLast);
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_survives_earlier_registration() {
+    record_wrapper("vector_first", Arrival::NativeFirst);
+}
+
+#[test]
+#[serial_test::serial]
+fn native_dependency_is_regraded_when_an_override_is_required() {
+    record_wrapper("required_shadow", Arrival::OverrideLast);
+}
+
+enum Arrival {
+    RootOnly,
+    NativeFirst,
+    NativeLast,
+    OverrideLast,
+}
+
+fn record_wrapper(label: &str, order: Arrival) {
+    let vector_first = matches!(order, Arrival::NativeFirst);
+    let custom = matches!(order, Arrival::OverrideLast);
+    use native_ros2_messages::geometry_msgs::Vector3;
+    const WAIT: Duration = Duration::from_secs(15);
+    let root = unique_topic("wrapper");
+    let vector = unique_topic("vector");
+    let local = unique_topic("local");
+    let (netd, sock) = ScriptedNetd::spawn(
+        "wrapper",
+        vec![ServedType {
+            robot: "source".into(),
+            topic: root.clone(),
+            qualified: WRAPPER.into(),
+            text: WRAPPER_MSG.into(),
+            deps: vec![],
+        }],
+    );
+    let _env = EnvGuard::set(cerulion_netd::SOCKET_ENV, &sock);
+    let mgr = make_manager(16);
+    let out = unique_out(label);
+    let ready = unique_out("wrapper_ready");
+    let mut builtin = producer(&mgr, &local);
+    let (first, second) = if vector_first {
+        (&vector, &root)
+    } else {
+        (&root, &vector)
+    };
+    let mut initial = producer(&mgr, first);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::attach(first), TapSpec::attach(&local)],
+        ready.clone(),
+    );
+    cfg.schema_demand = WAIT * 3;
+    cfg.schema_wait = WAIT;
+    let (mut catalog, custom_hash) = vector_catalog(cerulion_core::SchemaEncoding::Msg);
+    if custom {
+        // Only the override makes the catalog large enough to rotate.
+        cfg.size_cap_bytes = Some(32 * 1024);
+        catalog.docs[0]
+            .text
+            .push_str(&format!("# {}\n", "vector ".repeat(5000)));
+        cfg.schema_wait = Duration::from_secs(4);
+    }
+    cfg.schema_catalog = Some(catalog);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "wrapper");
+    let wait_for_root = || {
+        assert!(await_condition(WAIT, || netd.schema_calls() >= 1));
+        let calls = netd.catalog_calls();
+        assert!(await_condition(WAIT, || netd.catalog_calls() > calls));
+    };
+    let root_frame = build_frame(NATIVE_ROOT, 0, 1000, &[1; 24]);
+    let vector_frame = if custom {
+        build_frame(custom_hash, 0, 1001, &[2; 32])
+    } else {
+        build_frame(Vector3::SCHEMA_HASH, 0, 1001, &[2; 24])
+    };
+    if !vector_first {
+        wait_for_root();
+    }
+    if !custom {
+        assert_eq!(
+            builtin
+                .publish_raw(&build_frame(Twist::SCHEMA_HASH, 0, 999, &[0; 48]))
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        initial
+            .publish_raw(if vector_first {
+                &vector_frame
+            } else {
+                &root_frame
+            })
+            .unwrap(),
+        1
+    );
+    assert!(wait_for_file(&out, WAIT));
+    let mut late = (!matches!(order, Arrival::RootOnly)).then(|| producer(&mgr, second));
+    if let Some(publisher) = &mut late {
+        assert!(await_condition(WAIT, || mgr.topic_subscriber_count(second) == 1));
+        if vector_first {
+            wait_for_root();
+        }
+        assert_eq!(
+            publisher
+                .publish_raw(if vector_first {
+                    &root_frame
+                } else {
+                    &vector_frame
+                })
+                .unwrap(),
+            1
+        );
+    }
+    if custom {
+        assert!(wait_for_file(&out.with_extension("1.mcap"), WAIT));
+        let again = unique_topic("again");
+        let mut p = producer(&mgr, &again);
+        assert!(await_condition(WAIT, || mgr.topic_subscriber_count(&again) == 1));
+        assert_eq!(p.publish_raw(&vector_frame).unwrap(), 1);
+        let last = out.with_extension("2.mcap");
+        assert!(wait_for_file(&last, WAIT));
+        let silent = unique_topic("quiet");
+        let _silent = producer(&mgr, &silent);
+        assert!(await_condition(WAIT, || mgr
+            .topic_subscriber_count(&silent)
+            == 1));
+        let summary = finish(handle, &shutdown);
+        for file in &summary.bag_paths {
+            let catalog = BagReader::open(file).unwrap().schema_catalog().unwrap();
+            assert_eq!(catalog.name_for_hash(NATIVE_ROOT), None);
+            assert_eq!(catalog.name_for_hash(custom_hash), Some(VECTOR));
+        }
+        let coverage = read_coverage(summary.bag_paths.last().unwrap());
+        assert_eq!(coverage.tapped[&silent].frames_recorded, 0);
+        assert_eq!(coverage.tapped[&again].frames_recorded, 1);
+        assert_eq!(coverage.replay_grade, Some(ReplayGrade::Observability));
+        return;
+    }
+    finish(handle, &shutdown);
+    assert_eq!(
+        descriptor_of(&out, &root),
+        (WRAPPER.into(), 24, NATIVE_ROOT)
+    );
+    let coverage = read_coverage(&out);
+    assert_eq!(coverage.replay_grade, Some(ReplayGrade::Full));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(NATIVE_ROOT), Some(WRAPPER));
+    assert!(!catalog.docs.iter().any(|d| d.qualified == VECTOR));
+}
+
+#[test]
+fn a_wrapper_of_a_workspace_override_keeps_its_binding_but_cannot_claim_full_replay() {
+    local_wrapper(
+        "wrapper_msg",
+        false,
+        CUSTOM_ROOT,
+        32,
+        ReplayGrade::Observability,
+    );
+}
+
+#[test]
+fn a_packaged_dependency_is_not_replaced_by_a_package_less_yaml_name() {
+    local_wrapper("wrapper_yaml", true, NATIVE_ROOT, 24, ReplayGrade::Full);
+}
+
+fn local_wrapper(label: &str, yaml: bool, hash: u64, size: u32, grade: ReplayGrade) {
+    let (mut catalog, _) = vector_catalog(if yaml {
+        cerulion_core::SchemaEncoding::Yaml
+    } else {
+        cerulion_core::SchemaEncoding::Msg
+    });
+    catalog.docs.push(cerulion_core::SchemaDoc {
+        qualified: WRAPPER.into(),
+        encoding: cerulion_core::SchemaEncoding::Msg,
+        text: WRAPPER_MSG.into(),
+        deps: vec![VECTOR.into()],
+    });
+    catalog.hashes.push(cerulion_core::SchemaHashName {
+        schema_hash: hash,
+        qualified: WRAPPER.into(),
+    });
+    let mgr = make_manager(16);
+    let topic = unique_topic("wrapper");
+    let out = unique_out(label);
+    let ready = unique_out("local_wrapper_ready");
+    let mut publisher = producer(&mgr, &topic);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let declared = cerulion_bag::TopicSchema {
+        topic: topic.clone(),
+        schema_name: WRAPPER.into(),
+        schema_hash: hash,
+        wire_fixed_size: size,
+    };
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::exact(&topic, declared)],
+        ready.clone(),
+    );
+    cfg.discover_live = false;
+    cfg.schema_catalog = Some(catalog);
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "local wrapper");
+    assert_eq!(
+        publisher
+            .publish_raw(&build_frame(hash, 0, 1000, &vec![3; size as usize]))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.name_for_hash(hash), Some(WRAPPER));
+    assert_eq!(read_coverage(&out).replay_grade, Some(grade));
 }

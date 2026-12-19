@@ -1802,7 +1802,7 @@ carry different remedies:
 | Reading | Meaning | Renders? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |

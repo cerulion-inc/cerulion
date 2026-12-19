@@ -6358,16 +6358,15 @@ fn grade_recording_schemas(
     topics: &[TopicSchema],
     descriptors: &mut BTreeMap<String, schema_resolve::ChannelDescriptor>,
 ) {
-    let hashes = schema_resolve::recording_doc_hashes(&pruned.docs, workspace);
+    let docs = schema_resolve::recording_docs(&pruned.docs, workspace);
     // A missing document is a name-only binding. A present document must
     // reproduce the binding, or readers would infer the wrong layout.
     pruned.hashes.retain(|binding| {
-        hashes
-            .get(binding.qualified.as_str())
-            .is_none_or(|hash| *hash == Some(binding.schema_hash))
+        docs.get(binding.qualified.as_str())
+            .is_none_or(|doc| doc.binding == Some(binding.schema_hash))
     });
     let mut unnamed: Vec<&str> = Vec::new();
-    let mut textless: Vec<&str> = Vec::new();
+    let mut unverified: Vec<&str> = Vec::new();
     for t in topics.iter() {
         if t.schema_hash == 0 {
             continue;
@@ -6378,21 +6377,23 @@ fn grade_recording_schemas(
         let reachable = named
             && match schema_resolve::builtin_identity(&t.schema_name) {
                 Some((hash, _)) => hash == t.schema_hash,
-                None => {
-                    hashes.get(t.schema_name.as_str()).copied().flatten() == Some(t.schema_hash)
-                }
+                None => docs.get(t.schema_name.as_str()).is_some_and(|doc| {
+                    doc.replayable
+                        && doc.binding == Some(t.schema_hash)
+                        && pruned.name_for_hash(t.schema_hash) == Some(t.schema_name.as_str())
+                }),
             };
-        descriptors.insert(
-            t.topic.clone(),
-            schema_resolve::ChannelDescriptor {
-                named,
-                definition_reachable: reachable,
-            },
-        );
+        let descriptor = schema_resolve::ChannelDescriptor {
+            named,
+            definition_reachable: reachable,
+        };
+        if descriptors.insert(t.topic.clone(), descriptor) == Some(descriptor) {
+            continue;
+        }
         if !named {
             unnamed.push(t.topic.as_str());
         } else if !reachable {
-            textless.push(t.topic.as_str());
+            unverified.push(t.topic.as_str());
         }
     }
     if !unnamed.is_empty() {
@@ -6405,14 +6406,12 @@ fn grade_recording_schemas(
              `.msg` files to make the bag self-describing"
         );
     }
-    if !textless.is_empty() {
+    if !unverified.is_empty() {
         tracing::warn!(
-            count = textless.len(),
-            topics = ?textless,
-            "bagd NAMED these topics but carries no definition for their types — the name came \
-             from a rung that supplied no text, so the bag renders NOTHING for them on any \
-             machine that has not compiled those types. Record from inside the workspace \
-             holding their `.msg` files to make the bag self-describing"
+            count = unverified.len(),
+            topics = ?unverified,
+            "bagd NAMED these topics but could not verify their layouts for replay. \
+             Check the recorded definitions and nested types for missing text or overrides"
         );
     }
 }
@@ -6532,15 +6531,27 @@ fn merge_schema_closures(
     ),
 ) -> cerulion_bag::BagSchemaCatalog {
     let local = match catalog {
-        Some(c) => c.closure_for_hashes(used.iter().copied()),
+        Some(c) => {
+            // A native channel needs its binding, not a workspace override
+            // with the same name. Keep overrides reached by other roots.
+            let used: BTreeSet<_> = used.iter().copied().collect();
+            let (native, custom): (Vec<_>, Vec<_>) = c
+                .hashes
+                .iter()
+                .filter(|h| used.contains(&h.schema_hash))
+                .partition(|h| {
+                    schema_resolve::builtin_identity(&h.qualified)
+                        .is_some_and(|(builtin, _)| builtin == h.schema_hash)
+                });
+            let mut local = c.closure_for_hashes(custom.iter().map(|h| h.schema_hash));
+            local.hashes.extend(native.into_iter().cloned());
+            local
+        }
         None => cerulion_bag::BagSchemaCatalog::empty(),
     };
     let (mut docs, mut hashes) = promoted;
-    if docs.is_empty() && hashes.is_empty() {
-        return local;
-    }
-    docs.extend(local.docs.iter().cloned());
-    hashes.extend(local.hashes.iter().cloned());
+    docs.extend(local.docs);
+    hashes.extend(local.hashes);
     cerulion_bag::BagSchemaCatalog::new(docs, hashes)
 }
 
@@ -10715,6 +10726,8 @@ struct Recorder {
     writer_errored_warned: bool,
     /// Resolved channels waiting for their first batch to enter the writer queue.
     pending_channels: Vec<(usize, TopicSchema)>,
+    /// Immutable channel identities, including registrations waiting on the writer.
+    registered_topics: Vec<TopicSchema>,
     resolved_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     /// Topics the discovery walk must not re-consider — every tapped
     /// topic plus every topic already given a TERMINAL untapped verdict. Keeps
@@ -12166,6 +12179,7 @@ impl Recorder {
             status_unavailable,
             writer_handle: None,
             pending_channels: Vec::new(),
+            registered_topics: Vec::new(),
             resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             rings_unavailable,
             state_rings,
@@ -14387,6 +14401,9 @@ impl Recorder {
             &topics,
             &mut descriptors,
         );
+        if self.cfg.discover_live {
+            self.registered_topics.clone_from(&topics);
+        }
         self.resolved_catalog = Arc::new(catalog);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
@@ -14454,10 +14471,9 @@ impl Recorder {
             tracing::warn!(
                 channels = total,
                 undescribable,
-                "bagd bag is OBSERVABILITY-grade: some channels cannot be described anywhere but \
-                 this machine — either nothing could name their wire schema_hash, or the name \
-                 came from a rung that supplied no definition and this bag carries none. See \
-                 record_coverage.json's replay_grade and per-topic schema_source"
+                "bagd bag is OBSERVABILITY-grade: some channel names or definitions could not \
+                 be verified for replay. See record_coverage.json for replay_grade and each \
+                 topic's schema_source"
             );
         }
     }
@@ -14707,10 +14723,13 @@ impl Recorder {
                 extra.hashes,
             ));
         }
+        // A new definition may change a dependency of an earlier channel.
+        // Regrade the frozen identities without re-running the naming ladder.
+        self.registered_topics.extend(topics.iter().cloned());
         grade_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             Arc::make_mut(&mut self.resolved_catalog),
-            &topics,
+            &self.registered_topics,
             &mut self.schema_descriptors,
         );
         self.pending_channels
@@ -19207,10 +19226,9 @@ impl Recorder {
         {
             tracing::warn!(
                 tapped = coverage.tapped.len(),
-                "bagd bag is NOT REPLAY-GRADE: this run ASKED to resolve its channels' schemas \
-                 and not one could be described — every channel records a bare wire hash, so \
-                 the bag renders nothing on any machine, including this one. See \
-                 record_coverage.json's per-topic schema_source for which rung was tried"
+                "bagd bag is NOT REPLAY-GRADE: this run requested schema resolution but no \
+                 channel passed the replay checks. Check the recorded schema sources and \
+                 nested definitions in the bag"
             );
         }
         if !coverage.discovery_requested {
@@ -19910,6 +19928,7 @@ impl Recorder {
             status_unavailable: false,
             writer_handle: None,
             pending_channels: Vec::new(),
+            registered_topics: Vec::new(),
             resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             state_rings: Vec::new(),
             state_rings_unavailable: Vec::new(),
@@ -23640,6 +23659,90 @@ mod tap_listener_drain_tests {
             iceoryx_test_config(),
         )
         .expect("isolated transport manager")
+    }
+
+    #[test]
+    #[serial]
+    fn two_late_registrations_survive_a_full_writer_queue() {
+        use cerulion_core::message::ShmMessage;
+        use native_ros2_messages::std_msgs::UInt32;
+        let mgr = isolated_manager();
+        let publisher = |name| {
+            mgr.create_publisher(name, MaxSliceLen::const_new(64), 0)
+                .unwrap()
+        };
+        let mut initial = publisher("/initial");
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("deferred.mcap");
+        let mut cfg = BagdConfig::new(out.clone(), vec![TapSpec::attach("/initial")]);
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        let gate = Arc::new(WriterStallGate::default());
+        cfg.fault_inject_writer_stall_gate = Some(gate.clone());
+        let text = "uint32 value\n";
+        let hash = cerulion_core::codegen::parse_rosmsg(text, "Reading", Some("probe"))
+            .unwrap()
+            .schema_hash();
+        cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+            vec![cerulion_core::SchemaDoc {
+                qualified: "probe/Reading".into(),
+                encoding: cerulion_core::SchemaEncoding::Msg,
+                text: text.into(),
+                deps: vec![],
+            }],
+            vec![cerulion_core::SchemaHashName {
+                qualified: "probe/Reading".into(),
+                schema_hash: hash,
+            }],
+        ));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        let send = |rec: &mut Recorder, p: &mut CerulionPublisher, hash, seq, value: u32| {
+            let mut frame = vec![0; WireHeader::SIZE + 4];
+            let mut header = WireHeader::new(hash, seq, 1000 + u64::from(seq));
+            header.total_size = frame.len() as u32;
+            header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+            frame[WireHeader::SIZE..].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(p.publish_raw(&frame).unwrap(), 1);
+            rec.drain_taps().unwrap();
+            rec.ensure_writer(false).unwrap();
+            rec.flush_threaded(false).unwrap();
+            frame
+        };
+        gate.engaged.store(true, Ordering::Relaxed);
+        send(&mut rec, &mut initial, UInt32::SCHEMA_HASH, 0, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.entered.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for i in 1..=RECORDING_WRITER_CHANNEL_BOUND {
+            send(&mut rec, &mut initial, UInt32::SCHEMA_HASH, i as u32, 1);
+        }
+        let mut first = publisher("/first");
+        rec.rescan_discovery(&mgr);
+        let a = send(&mut rec, &mut first, hash, 0, 42);
+        let mut second = publisher("/second");
+        rec.rescan_discovery(&mgr);
+        let b = send(&mut rec, &mut second, hash, 0, 43);
+        gate.engaged.store(false, Ordering::Relaxed);
+        assert_eq!(rec.pending_channels.len(), 2);
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.dropped_unwritten, 0);
+        let reader = cerulion_bag::BagReader::open(out).unwrap();
+        assert_eq!(
+            reader.schema_catalog().unwrap().name_for_hash(hash),
+            Some("probe/Reading")
+        );
+        for (topic, expected) in [("/first", a), ("/second", b)] {
+            let frames: Vec<_> = reader
+                .messages()
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|m| m.topic == topic)
+                .map(|m| m.data)
+                .collect();
+            assert_eq!(frames, [expected]);
+        }
     }
 
     /// Call-site pin: the recorder's taps are DATA-ONLY subscribers
