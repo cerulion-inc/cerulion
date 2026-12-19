@@ -773,6 +773,98 @@ impl ChildState {
                 }
                 "ok".into()
             }
+            ["reinit_pub_then_destroy_stale", topic, type_name] => {
+                let old_pub = self
+                    .publishers
+                    .remove(*topic)
+                    .expect("stale publisher from shut-down context");
+                let old_node = self.node;
+                let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+                let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+                assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+                let new_ctx: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+                assert_eq!(rmw_init(&*options, new_ctx), RMW_RET_OK);
+                let new_node = rmw_create_node(new_ctx, cstr("graph_xproc_reinit"), cstr("/"));
+                assert!(!new_node.is_null(), "new_node");
+
+                let ts = self.ts(type_name);
+                let topic_c = CString::new(*topic).expect("topic");
+                let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                let new_pub = rmw_create_publisher(new_node, ts, topic_c.as_ptr(), &qos, &opts);
+                assert!(!new_pub.is_null(), "new_pub");
+
+                // Destroy the stale publisher from the shut-down context AFTER
+                // the new context registered the same (topic, type).
+                assert_eq!(rmw_destroy_publisher(old_node, old_pub), RMW_RET_OK);
+
+                self.context = new_ctx;
+                self.node = new_node;
+                self.publishers.insert(topic.to_string(), new_pub);
+                "ok".into()
+            }
+            ["race_shutdown_and_reinit", topic, type_name, rounds] => {
+                let n: usize = rounds.parse().expect("rounds");
+                let ts = self.ts(type_name) as usize;
+                let topic_str = (*topic).to_string();
+                let mut cur_ctx = self.context;
+                let mut cur_node = self.node;
+                let mut cur_pub = self
+                    .publishers
+                    .remove(*topic)
+                    .expect("initial publisher for race");
+
+                for _ in 0..n {
+                    let barrier = Arc::new(std::sync::Barrier::new(2));
+                    let b_shut = Arc::clone(&barrier);
+                    let shut_ctx_addr = cur_ctx as usize;
+                    let shut_handle = std::thread::spawn(move || {
+                        b_shut.wait();
+                        assert_eq!(
+                            rmw_shutdown(shut_ctx_addr as *mut ffi::rmw_context_t),
+                            RMW_RET_OK
+                        );
+                    });
+
+                    let b_init = Arc::clone(&barrier);
+                    let t_clone = topic_str.clone();
+                    let init_handle = std::thread::spawn(move || {
+                        let mut options: Box<ffi::rmw_init_options_t> =
+                            Box::new(std::mem::zeroed());
+                        let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+                        assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+                        let next_ctx: *mut ffi::rmw_context_t =
+                            Box::leak(Box::new(std::mem::zeroed()));
+                        b_init.wait();
+                        assert_eq!(rmw_init(&*options, next_ctx), RMW_RET_OK);
+                        let next_node =
+                            rmw_create_node(next_ctx, cstr("graph_xproc_raced"), cstr("/"));
+                        assert!(!next_node.is_null(), "next_node");
+                        let topic_c = CString::new(t_clone).expect("topic");
+                        let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                        let next_pub = rmw_create_publisher(
+                            next_node,
+                            ts as *const ffi::rosidl_message_type_support_t,
+                            topic_c.as_ptr(),
+                            &qos,
+                            &opts,
+                        );
+                        assert!(!next_pub.is_null(), "next_pub");
+                        (next_ctx as usize, next_node as usize, next_pub as usize)
+                    });
+
+                    shut_handle.join().expect("shutdown thread");
+                    let (next_ctx_a, next_node_a, next_pub_a) =
+                        init_handle.join().expect("reinit thread");
+                    assert_eq!(rmw_destroy_publisher(cur_node, cur_pub), RMW_RET_OK);
+                    cur_ctx = next_ctx_a as *mut ffi::rmw_context_t;
+                    cur_node = next_node_a as *mut ffi::rmw_node_t;
+                    cur_pub = next_pub_a as *mut ffi::rmw_publisher_t;
+                }
+                self.context = cur_ctx;
+                self.node = cur_node;
+                self.publishers.insert(topic_str, cur_pub);
+                "ok".into()
+            }
             other => panic!("unknown child command {other:?}"),
         }
     }
@@ -2150,4 +2242,60 @@ fn remote_publisher_orderly_shutdown_and_abrupt_exit_both_wake_blocked_wait_set(
     assert_eq!(listener.ask(&format!("list {p}")), "");
 
     listener.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn shutdown_reinit_race_and_stale_destroy_preserve_new_context_topics() {
+    let root = IsolatedRoot::mint("rgxw7");
+    let p = prefix("w7");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    // 1. Stale endpoint destroy after shutdown + re-init must not delete the
+    //    new context's registration for the same (topic, type).
+    let mut publisher = Child::spawn(&root, "publisher");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {p}/reinit Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask("shutdown"), "ok");
+    let woke_shut = listener.ask("join_wait_graph_guard");
+    assert!(woke_shut.starts_with("woke:"), "got {woke_shut}");
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(
+        publisher.ask(&format!("reinit_pub_then_destroy_stale {p}/reinit Point")),
+        "ok"
+    );
+    let woke_reinit = listener.ask("join_wait_graph_guard");
+    assert!(woke_reinit.starts_with("woke:"), "got {woke_reinit}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point"),
+        "destroying stale handle from shut-down context must not hide new context's topic"
+    );
+
+    // 2. Concurrent rmw_shutdown racing rmw_init + rmw_create_publisher across
+    //    repeated rounds must never retire the newly-registered live topic.
+    assert_eq!(
+        publisher.ask(&format!("race_shutdown_and_reinit {p}/reinit Point 10")),
+        "ok"
+    );
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/reinit=rmw_gx/msg/Point"),
+        "racing shutdown must never hide a topic created on a concurrently initialized context"
+    );
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
 }

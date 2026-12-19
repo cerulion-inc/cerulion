@@ -785,6 +785,9 @@ pub struct PublisherData {
     /// sends carries as its origin ([`crate::gid::publisher_gid`]).
     pub gid: [u8; 16],
     pub sequence: AtomicU64,
+    /// Writer retirement epoch in which this publisher was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness + an unconditional counter for
     /// serialized frames REJECTED by `rmw_publish_serialized_message`
     /// because their buffer cannot hold a wire header.
@@ -1207,6 +1210,9 @@ pub struct SubscriptionData {
     /// `rmw_get_subscriptions_info_by_topic` and the key the graph
     /// registry deregisters by on destroy.
     pub gid: [u8; 16],
+    /// Writer retirement epoch in which this subscription was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness for a frame that passes the
     /// schema-hash gate but that the bridge cannot DECODE. Without the latch
     /// such a frame would drop silently (no log, no counter),

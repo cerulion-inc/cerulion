@@ -957,6 +957,11 @@ struct ChangeNotifyPorts {
 struct WriterState {
     /// `(topic, type_name)` to the number of local endpoints that use it.
     pairs: BTreeMap<(String, String), usize>,
+    /// Monotonic retirement epoch (starts at 1, incremented on every
+    /// [`RmwGraphWriter::retire`]). Endpoint registrations carry the epoch they
+    /// were added in so destroying a stale handle from a retired context cannot
+    /// decrement or delete a newer context's registration.
+    retire_epoch: u64,
     /// Bumped each time the set of pairs changes. Every frame of one
     /// generation carries the same snapshot, so a reader may complete a
     /// generation from parts of different sends.
@@ -1230,6 +1235,7 @@ impl RmwGraphWriter {
             shared: Arc::new(WriterShared {
                 state: Mutex::new(WriterState {
                     pairs: BTreeMap::new(),
+                    retire_epoch: 1,
                     generation: 0,
                     frames: None,
                     cursor: 0,
@@ -1257,8 +1263,21 @@ impl RmwGraphWriter {
     /// limit. Nothing is recorded then. A shared-memory failure is not an
     /// error here: it is logged, and the pair is kept for the next attempt.
     pub fn add(&self, topic: &str, type_name: &str) -> Result<(), RmwGraphFrameError> {
+        self.add_in_epoch(topic, type_name).map(|_| ())
+    }
+
+    /// Same as [`Self::add`], returning the writer's current retirement epoch
+    /// so the caller can pass it to [`Self::remove_in_epoch`] and prevent
+    /// cleanup of a stale handle after [`Self::retire`] from removing a newer
+    /// context's registration.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add`].
+    pub fn add_in_epoch(&self, topic: &str, type_name: &str) -> Result<u64, RmwGraphFrameError> {
         validate_entry(topic, type_name)?;
         let mut state = self.shared.lock();
+        let epoch = state.retire_epoch;
         let count = state
             .pairs
             .entry((topic.to_string(), type_name.to_string()))
@@ -1266,14 +1285,26 @@ impl RmwGraphWriter {
         *count += 1;
         let changed = *count == 1;
         self.sync(state, changed, true);
-        Ok(())
+        Ok(epoch)
     }
 
     /// Count one less local endpoint on `(topic, type_name)`. The pair leaves
     /// the snapshot when its count reaches zero. A pair that was never added
     /// changes nothing.
     pub fn remove(&self, topic: &str, type_name: &str) {
+        let epoch = self.shared.lock().retire_epoch;
+        self.remove_in_epoch(topic, type_name, epoch);
+    }
+
+    /// Count one less local endpoint on `(topic, type_name)` only if this
+    /// writer is still in `epoch` (the epoch returned by [`Self::add_in_epoch`]).
+    /// A remove carrying an older retired epoch is a no-op so stale handle
+    /// cleanup after [`Self::retire`] cannot delete a new context's entry.
+    pub fn remove_in_epoch(&self, topic: &str, type_name: &str, epoch: u64) {
         let mut state = self.shared.lock();
+        if state.retire_epoch != epoch {
+            return;
+        }
         let key = (topic.to_string(), type_name.to_string());
         let (changed, removed) = match state.pairs.get_mut(&key) {
             Some(count) if *count > 1 => {
@@ -1405,6 +1436,7 @@ impl RmwGraphWriter {
         }
         let mut state = self.shared.lock();
         let had_pairs = !state.pairs.is_empty();
+        state.retire_epoch = state.retire_epoch.wrapping_add(1).max(1);
         state.pairs.clear();
         state.snapshot_changed();
         // Drop the registry publisher BEFORE notifying watchers so a watcher

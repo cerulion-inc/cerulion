@@ -1656,3 +1656,67 @@ fn change_service_and_port_error_arms_degrade_cleanly_and_recover() {
         assert!(writer.change_notifies_sent() >= 1);
     }
 }
+
+#[test]
+#[serial]
+fn stale_epoch_remove_after_retire_does_not_delete_new_epoch_registration() {
+    let root = IsolatedRoot::mint("rg_ep");
+    let writer_tm = manager("ep_w", &root.config());
+    let watcher_tm = manager("ep_r", &root.config());
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let _ = tx.send(());
+        })
+        .expect("watcher");
+
+    let writer = writer_tm.open_rmw_graph_writer();
+    let epoch1 = writer
+        .add_in_epoch("/reinit", "std_msgs/msg/String")
+        .expect("epoch1 add");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch1 add wakes watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Orderly retire bumps the writer epoch and withdraws epoch1's entry.
+    while rx.try_recv().is_ok() {}
+    writer.retire();
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("retire wakes watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // New context registers the same (topic, type) in epoch2.
+    while rx.try_recv().is_ok() {}
+    let epoch2 = writer
+        .add_in_epoch("/reinit", "std_msgs/msg/String")
+        .expect("epoch2 add");
+    assert_ne!(epoch1, epoch2, "retire must advance the writer epoch");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch2 add wakes watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Destroying the stale epoch1 handle must be a no-op and preserve epoch2.
+    while rx.try_recv().is_ok() {}
+    writer.remove_in_epoch("/reinit", "std_msgs/msg/String", epoch1);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "stale epoch1 remove must not spuriously wake watcher"
+    );
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/reinit", &["std_msgs/msg/String"])])
+    );
+
+    // Destroying the live epoch2 handle removes the entry and wakes watcher.
+    writer.remove_in_epoch("/reinit", "std_msgs/msg/String", epoch2);
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("epoch2 remove wakes watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+}
