@@ -136,6 +136,14 @@ reports incomplete coverage, even if no missing source could be named.
 Retention is a dashcam contract: oldest captures rotate away when either cap is
 reached, and `--pin` exempts one from that.
 
+In `cerulion bag info`, `NO GAPS (channel coverage only)` means the capture
+has channels for the producers the recorder found. It does not verify frame
+delivery. The recorder can be ready before it has attached to a source. For
+each late tap, the report says whether that source has a frame in the capture.
+It shows the first readable wire timestamp if one is available. Coverage
+at the start of the stream remains unknown. If you can repeat the operation,
+confirm a test frame appears in a capture before retrying.
+
 The 30 s back-window is not an arbitrary round number: it is the 15 s forward
 window plus the 15 s anchor cadence, because a capture covering `[T−15s, T+15s]`
 needs a checkpoint at or before its own start to be re-runnable from there.
