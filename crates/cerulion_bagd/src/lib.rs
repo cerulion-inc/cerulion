@@ -2519,6 +2519,11 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             tap_budget_bytes,
         }
     });
+    if config.flashback.is_some() {
+        let raw = std::env::var_os(verdict_observer::FLASHBACK_STALL_EXCLUDE_TOPICS_ENV);
+        config.flashback_stall_exclusions =
+            verdict_observer::parse_stall_exclusions(raw.as_deref());
+    }
 
     // See `explicit_topic_selection` above + the flag's own doc.
     let env_off = discovery_disabled_by_env();
@@ -2808,6 +2813,8 @@ pub struct BagdConfig {
     /// window on for a caller who did not ask for it is exactly the silent
     /// inference this crate refuses.
     pub flashback: Option<flashback_plane::FlashbackSettings>,
+    /// Exact topic names that cannot start an automatic Flashback stall capture.
+    pub flashback_stall_exclusions: BTreeSet<String>,
     /// The RECORDING MACHINE's schema knowledge — every custom type it
     /// can resolve, with its verbatim text and its `schema_hash` → name binding.
     /// The recorder does two things with it, both at bag-creation time:
@@ -3349,6 +3356,7 @@ impl BagdConfig {
             compression: cerulion_bag::ChunkCompression::None,
             attachments: Vec::new(),
             flashback: None,
+            flashback_stall_exclusions: BTreeSet::new(),
             schema_catalog: None,
             // See the field's doc: the USER-FACING default is ON (resolved by
             // `resolve_discovery` at the CLI, where the tap set's provenance is
@@ -11744,7 +11752,7 @@ impl Recorder {
         // call sites already hold an `Arc`, so this is a widening rather than a
         // new requirement — every existing `mgr.` use auto-derefs unchanged.
         mgr: &Arc<TransportManager>,
-        cfg: BagdConfig,
+        mut cfg: BagdConfig,
         shutdown: &AtomicBool,
     ) -> Result<Self, BagdError> {
         // A WINDOW recorder may legitimately declare NOTHING.
@@ -12127,9 +12135,10 @@ impl Recorder {
         // condition is on — the gate refusing kinds under one posture while the
         // observer withholds conditions under another.
         let verdict = flashback.as_ref().map(|plane| {
-            verdict_observer::VerdictObserver::with_posture(
+            verdict_observer::VerdictObserver::with_stall_exclusions(
                 Arc::clone(mgr),
                 plane.settings().posture,
+                std::mem::take(&mut cfg.flashback_stall_exclusions),
             )
         });
         if let Some(v) = verdict.as_ref() {
@@ -24335,7 +24344,7 @@ mod flashback_verdict_level_tests {
     use cerulion_core::clock::VirtualClock;
     use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
     use cerulion_core::flashback::trigger::{CaptureRequest, TriggerPolicy};
-    use cerulion_core::monitor::MONITOR_SAMPLE_INTERVAL_NS;
+    use cerulion_core::monitor::{MonitorCondition, MONITOR_SAMPLE_INTERVAL_NS};
     use cerulion_core::testing::{count_at, iceoryx_test_config, line_level};
     use cerulion_core::transport::TransportConfig;
     use cerulion_core::LivenessState;
@@ -24385,6 +24394,14 @@ mod flashback_verdict_level_tests {
         }
 
         fn with_policy(tag: &str, policy: TriggerPolicy) -> Self {
+            Self::with_config(tag, policy, |_, _| ()).0
+        }
+
+        fn with_config<T>(
+            tag: &str,
+            policy: TriggerPolicy,
+            configure: impl FnOnce(&Arc<TransportManager>, &mut BagdConfig) -> T,
+        ) -> (Self, T) {
             let clock = Arc::new(VirtualClock::new());
             let mgr = TransportManager::init_for_test(
                 TransportConfig {
@@ -24423,31 +24440,34 @@ mod flashback_verdict_level_tests {
                     * 1024
                     * 1024,
             });
+            let extra = configure(&mgr, &mut cfg);
             let rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false))
                 .expect("Recorder::setup opens the data-only tap");
-            Self {
-                rec,
-                publisher,
-                clock,
-                topic,
-                dir,
-                seq: 0,
-                at_ns: 0,
-            }
+            (
+                Self {
+                    rec,
+                    publisher,
+                    clock,
+                    topic,
+                    dir,
+                    seq: 0,
+                    at_ns: 0,
+                },
+                extra,
+            )
         }
 
         /// One drive pass one monitor interval later, publishing one frame
         /// stamped on the manager's clock first when `publish` is set.
         fn pass(&mut self, publish: bool) {
-            self.at_ns += MONITOR_SAMPLE_INTERVAL_NS;
+            self.drive(MONITOR_SAMPLE_INTERVAL_NS, publish);
+        }
+
+        fn drive(&mut self, elapsed_ns: u64, publish: bool) {
+            self.at_ns += elapsed_ns;
             self.clock.set(self.at_ns);
             if publish {
-                let total = WireHeader::SIZE + 24;
-                let mut header = WireHeader::new(HASH, self.seq, self.at_ns);
-                header.total_size = total as u32;
-                let mut frame = vec![0x5A; total];
-                header.write_to_buf(&mut frame[..WireHeader::SIZE]);
-                self.publisher.publish_raw(&frame).expect("publish");
+                publish_frame(&mut self.publisher, self.seq, self.at_ns);
                 self.seq += 1;
             }
             self.rec.drain_taps().expect("a clean drain");
@@ -24478,11 +24498,27 @@ mod flashback_verdict_level_tests {
         }
 
         fn captures_on_disk(&self) -> usize {
+            self.capture_paths().len()
+        }
+
+        fn capture_paths(&self) -> Vec<PathBuf> {
             std::fs::read_dir(&self.dir)
                 .expect("read the flashback dir")
-                .filter_map(|e| e.ok().map(|e| e.path()))
+                .map(|entry| entry.expect("capture directory entry").path())
                 .filter(|p| p.extension().is_some_and(|x| x == "mcap"))
-                .count()
+                .collect()
+        }
+
+        fn conditions(&self, topic: &str) -> Vec<MonitorCondition> {
+            self.rec
+                .verdict
+                .as_ref()
+                .expect("verdict observer")
+                .rows()
+                .into_iter()
+                .find(|row| row.topic == topic)
+                .expect("observed topic")
+                .conditions
         }
     }
 
@@ -24490,6 +24526,158 @@ mod flashback_verdict_level_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    fn publish_frame(publisher: &mut CerulionPublisher, seq: u32, at_ns: u64) {
+        const TOTAL: usize = WireHeader::SIZE + 24;
+        let mut header = WireHeader::new(HASH, seq, at_ns);
+        header.total_size = TOTAL as u32;
+        let mut frame = [0x5A; TOTAL];
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        publisher.publish_raw(&frame).expect("publish");
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn without_an_opt_out_each_stalled_topic_starts_a_capture() {
+        check_request_driven_camera(None, 1);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn an_on_demand_camera_stays_in_the_window_without_triggering_a_stall_capture() {
+        check_request_driven_camera(Some("/verdict_level/camera"), 0);
+    }
+
+    fn check_request_driven_camera(exclusions: Option<&str>, expected_camera_captures: usize) {
+        const CAMERA: &str = "/verdict_level/camera";
+        const REQUEST: &str = "/verdict_level/requests";
+        const STEP_NS: u64 = 100_000_000;
+        let (mut h, (mut camera, mut requests, mut camera_inbox)) = Harness::with_config(
+            "camera_status",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, cfg| {
+                let camera = mgr
+                    .create_publisher(CAMERA, MaxSliceLen::const_new(64), 0)
+                    .expect("camera publisher");
+                let requests = mgr
+                    .create_publisher(REQUEST, MaxSliceLen::const_new(64), 0)
+                    .expect("camera request publisher");
+                let camera_inbox = mgr
+                    .create_data_only_subscriber(REQUEST)
+                    .expect("camera receives requests");
+                cfg.taps.push(TapSpec::attach(CAMERA));
+                cfg.flashback_stall_exclusions =
+                    verdict_observer::parse_stall_exclusions(exclusions.map(std::ffi::OsStr::new));
+                (camera, requests, camera_inbox)
+            },
+        );
+        let mut samples = Vec::new();
+        let mut request_log = Vec::new();
+        for seq in 0..160 {
+            let at = h.at_ns + STEP_NS;
+            publish_frame(&mut requests, seq, at);
+            assert_eq!(camera_inbox.drain_owned(1, &mut samples).unwrap(), 1);
+            let sample = samples.pop().unwrap();
+            let request = sample.wire_header().expect("camera request header");
+            assert_eq!(request.sequence, seq);
+            request_log.push((request.sequence, request.timestamp_ns));
+            publish_frame(&mut camera, request.sequence, at);
+            h.drive(STEP_NS, true);
+        }
+        let camera_row = h
+            .rec
+            .verdict
+            .as_ref()
+            .unwrap()
+            .rows()
+            .into_iter()
+            .find(|row| row.topic == CAMERA)
+            .unwrap();
+        assert_eq!(camera_row.baseline_mhz, Some(10_000));
+
+        let stall_ceiling = STALL_CEILING_PASSES * MONITOR_SAMPLE_INTERVAL_NS / STEP_NS;
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, true);
+            if h.conditions(CAMERA).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let camera_conditions = h.conditions(CAMERA);
+        let periodic_conditions = h.conditions(&h.topic);
+        let withheld = h.rec.verdict.as_ref().unwrap().withheld();
+        eprintln!("monitor during camera silence: camera={camera_conditions:?}, periodic={periodic_conditions:?}, withheld={withheld}");
+        assert_eq!(camera_conditions, [MonitorCondition::Stalled]);
+        assert!(periodic_conditions.is_empty());
+        h.drive(STEP_NS, true);
+        let joined = h
+            .rec
+            .flashback
+            .as_mut()
+            .unwrap()
+            .join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+        h.rec.settle_join_outcome(joined);
+        let before_stop = h.capture_paths();
+
+        for _ in 0..stall_ceiling {
+            h.drive(STEP_NS, false);
+            if h.conditions(&h.topic).contains(&MonitorCondition::Stalled) {
+                break;
+            }
+        }
+        let periodic_conditions = h.conditions(&h.topic);
+        eprintln!("monitor after the periodic source stops: {periodic_conditions:?}");
+        assert_eq!(periodic_conditions, [MonitorCondition::Stalled]);
+        h.stop();
+        let mut captures = h.capture_paths();
+        captures.sort();
+        let mut capture_causes = Vec::new();
+        for path in &captures {
+            let bag = cerulion_bag::BagReader::open(path).expect("readable capture");
+            let manifest = bag
+                .attachment("__cerulion/flashback.json")
+                .unwrap()
+                .expect("capture manifest");
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+            capture_causes.push(manifest["causes"].clone());
+        }
+        eprintln!("camera request log (sequence, time in ns): {request_log:?}");
+        eprintln!("captures during camera silence: {before_stop:?}");
+        eprintln!(
+            "captures after the periodic source stops: {captures:?}, causes: {capture_causes:?}"
+        );
+        assert_eq!(
+            before_stop.len(),
+            expected_camera_captures,
+            "the opt-out controls the camera's stall capture"
+        );
+        assert_eq!(
+            captures.len(),
+            expected_camera_captures + 1,
+            "the periodic stall adds one capture"
+        );
+        let mut captures_by_subject = BTreeMap::new();
+        for (path, causes) in captures.iter().zip(&capture_causes) {
+            assert_eq!(causes.as_array().unwrap().len(), 1);
+            assert_eq!(causes[0]["kind"], "monitor_verdict");
+            let subject = causes[0]["subject"].as_str().unwrap();
+            assert!(captures_by_subject.insert(subject, path).is_none());
+        }
+        assert_eq!(
+            captures_by_subject.contains_key("stalled:local:/verdict_level/camera"),
+            expected_camera_captures == 1
+        );
+        let periodic_path = captures_by_subject["stalled:local:/verdict_level/camera_status"];
+        let bag = cerulion_bag::BagReader::open(periodic_path).unwrap();
+        let (messages, _) = bag.recover_messages().unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.topic == CAMERA && message.sequence == 159));
     }
 
     /// A topic that stops mid-run: the monitor's `stalled` verdict and the
