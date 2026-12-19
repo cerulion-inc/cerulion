@@ -2414,3 +2414,142 @@ fn a_live_runs_registry_is_neither_recorded_nor_reported_as_a_gap() {
         "and it must certainly not count as a coverage gap"
     );
 }
+
+/// A tap only covers frames sent after it connects. Read in physical order so
+/// a channel in the summary cannot rescue an out-of-order data section.
+#[test]
+#[serial_test::serial]
+fn an_open_bag_records_a_new_topic_from_attachment_without_backfill() {
+    use mcap::records::Record;
+
+    let mgr = make_manager(16);
+    let declared = unique_topic("initial");
+    let out = unique_out("open");
+    let ready = unique_out("open_ready");
+    let mut initial = producer(&mgr, &declared);
+    let mut cfg = discovery_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&declared)],
+        ready.clone(),
+        Duration::from_secs(10),
+    );
+    cfg.discovery_excludes = vec!["/excluded/".into()];
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "initial source");
+    publish_oracle(&mut initial, "initial", 1);
+    await_bag_created(&out);
+
+    // If discovery wins the race, that send is not a pre-attach control.
+    let early = build_frame(HASH, 99, 900, b"before attachment");
+    let (late, mut publisher) = (0..4)
+        .find_map(|_| {
+            let topic = unique_topic("late");
+            let mut p = producer(&mgr, &topic);
+            (p.publish_raw(&early).unwrap() == 0).then_some((topic, p))
+        })
+        .expect("need a send with no receiver");
+    let attached = await_condition(TAP_ATTACH_DEADLINE, || {
+        mgr.topic_subscriber_count(&late) == 1
+    });
+    if !attached {
+        let summary = finish(handle, &shutdown);
+        panic!(
+            "late source never attached: {:?}",
+            summary.record_coverage.untapped.get(&late)
+        );
+    }
+
+    // A later tap speaks first. Its batch must not lock the silent tap to hash 0.
+    let excluded = unique_topic("excluded");
+    let _excluded = producer(&mgr, &excluded);
+    let other = unique_topic("other");
+    let mut other_pub = producer(&mgr, &other);
+    await_discovered_tap(&mgr, &other);
+    let other_frame = build_frame(HASH + 1, 0, 950, b"other");
+    assert_eq!(other_pub.publish_raw(&other_frame).unwrap(), 1);
+    assert!(
+        await_condition(TAP_ATTACH_DEADLINE, || {
+            std::fs::read(&out)
+                .unwrap()
+                .windows(other.len())
+                .any(|w| w == other.as_bytes())
+        }),
+        "other channel registered while the first tap is silent"
+    );
+    publish_oracle(&mut publisher, "late", 3);
+    let summary = finish(handle, &shutdown);
+    assert_eq!(summary.bag_paths.as_slice(), std::slice::from_ref(&out));
+
+    let bytes = std::fs::read(&out).unwrap();
+    let mut channels = std::collections::BTreeMap::new();
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut frames = Vec::new();
+    let mut coverage: Option<RecordCoverage> = None;
+    for record in mcap::read::ChunkFlattener::new(&bytes).unwrap() {
+        match record.unwrap() {
+            Record::Schema { header, data } => {
+                hashes.insert(
+                    header.id,
+                    cerulion_bag::SchemaDescriptor::decode(&data)
+                        .unwrap()
+                        .schema_hash,
+                );
+            }
+            Record::Channel(c) => {
+                assert_ne!(c.topic, excluded);
+                if c.topic == late {
+                    assert_eq!(hashes[&c.schema_id], HASH);
+                }
+                channels.insert(c.id, c.topic);
+            }
+            Record::Message { header, data } => {
+                let topic = channels
+                    .get(&header.channel_id)
+                    .expect("channel before message");
+                if topic == &late {
+                    frames.push((header.sequence, data.into_owned()));
+                }
+            }
+            Record::Attachment { header, data, .. }
+                if header.name == RECORD_COVERAGE_ATTACHMENT =>
+            {
+                coverage = Some(serde_json::from_slice(&data).unwrap());
+            }
+            Record::DataEnd(_) => break,
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (0..3)
+        .map(|i| {
+            (
+                i,
+                build_frame(HASH, i, 1_000 + u64::from(i), &oracle_body("late", i)),
+            )
+        })
+        .collect();
+    assert_eq!(frames, expected);
+    assert_eq!(frames_for(&out, &other), [other_frame]);
+    assert_eq!(
+        frames_for(&out, &declared),
+        [build_frame(HASH, 0, 1_000, b"initial-0")]
+    );
+    let coverage = coverage.expect("coverage attachment");
+    let entry = &coverage.tapped[&late];
+    assert_eq!(entry.source, TapSource::Discovered);
+    assert!(entry.attached_late);
+    assert_eq!(entry.frames_recorded, 3);
+    assert_eq!(
+        entry.schema_source,
+        Some(cerulion_bagd::SchemaSource::Unresolved)
+    );
+    assert!(!coverage.untapped.contains_key(&late));
+    assert!(matches!(
+        coverage.untapped.get(&excluded),
+        Some(UntappedReason::ExcludedByRequest { .. })
+    ));
+    assert_eq!(
+        read_health(&out).topics[&late].loss_counting_basis,
+        Some(LossCountingBasis::PrefixInvisible)
+    );
+}
