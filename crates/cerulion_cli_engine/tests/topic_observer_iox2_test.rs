@@ -700,7 +700,7 @@ fn run_notified_echo_burst(
 
 // ─────────────────────────────────────────────────────────────────────
 // Test 1a (behavioral + ACCUMULATE-ALL): a NOTIFYING publisher's frames
-// are ALL echoed — N DISTINCT payloads, each displayed exactly once
+// are ALL echoed: N DISTINCT payloads, each displayed exactly once
 // (multiplicity oracle). A drain-to-latest regression (displaying only
 // the newest queued frame per wake) fails the exactly-once counts.
 // ─────────────────────────────────────────────────────────────────────
