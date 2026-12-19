@@ -507,6 +507,11 @@ pub fn read_state_arm(reader: &BagReader) -> Option<cerulion_bagd::StateArmCover
 
 fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>> {
     let ranks = &coverage.ring_ranks;
+    // A capture with an armed state plane but no retained checkpoint has
+    // no contributing rings, even when several were declared.
+    if ranks.is_empty() && coverage.records == 0 && coverage.nodes.is_empty() {
+        return Some(BTreeMap::new());
+    }
     let legacy = ranks.is_empty() && coverage.rings_declared <= 1;
     if !legacy
         && (ranks.len() != coverage.rings_declared
@@ -678,7 +683,7 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
     // this build. That is the same misdiagnosis the too-old arm exists to
     // prevent, arriving from the other side, so it gets the same treatment: a
     // refusal that NAMES both versions and says which build to reach for. It
-    // fires before the index table is built and before the assembler exists, so
+    // fires before the assembler exists, so
     // no record of a future format is ever assembled or counted.
     //
     // It is in `read_bag_anchors` and NOT in `read_state_coverage`, which
@@ -992,19 +997,14 @@ mod tests {
     }
 
     #[test]
-    fn a_two_ring_manifest_is_refused_by_name_rather_than_read() {
-        let cov = coverage(&[("alpha", Some(0))], 2);
-        // The refusal is a property of the manifest alone, so it is asserted on
-        // the classifier the reader consults rather than through a crafted bag.
-        assert!(cov.rings_declared > 1);
-        let refusal = AnchorReadRefusal::MultiRingAmbiguous {
-            rings: cov.rings_declared,
-            state_record_format: cov.state_record_format_version,
-            ranks_missing: cov.ranks_missing.clone(),
-            // A hand manifest, not a capture: the empty-roster silence here
-            // really is the claim that no rank published nothing.
-            from_a_capture: false,
-        };
+    fn a_multi_ring_manifest_needs_a_rank_join_only_for_indexed_state() {
+        let empty = serde_json::to_string(&coverage(&[], 2)).unwrap();
+        let inspected = craft_and_read(&empty, &[]).unwrap();
+        assert!(inspected.coverage_present && inspected.facts.is_empty());
+
+        let manifest = serde_json::to_string(&coverage(&[("alpha", Some(0))], 2)).unwrap();
+        let refusal = craft_and_read(&manifest, &[this_format_record(0)])
+            .expect_err("there is no ring to rank mapping");
         let text = refusal.to_string();
         assert!(text.contains("2 state rings"), "{text}");
         assert!(text.contains("--single-process"), "names the fix: {text}");
@@ -2018,7 +2018,7 @@ mod tests {
             Some(&flashback_json(&[(0, 7), (1, 9)])),
             &[this_format_record(0)],
         )
-        .expect_err("two rings is still two rings");
+        .expect_err("two rings without a rank mapping");
         // The refusal carries the manifest's own state record format key, which
         // this fixture names as version 1, so the expected value names it too.
         assert_eq!(

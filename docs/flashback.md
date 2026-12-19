@@ -221,19 +221,28 @@ target, after the covered range (`anchor.resim_covered_through_ns`), and
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
 
-Each worker rank's trace begins at that rank's own checkpoint, or, for a rank
-that kept none, where its retained trace begins, so the ranks of one capture can
-begin at different steps. A capture of a free-run graph with several worker
-ranks is resimmable only when every worker rank begins at step 0. When the
-retained trace still begins at step 0 on every rank, the capture carries that
-whole trace beside its checkpoints instead, and is resimmable from the start
-when the frames its trace reads are in the bag. Otherwise, when one
-begins at step 0 and another past it, as when one rank's retained trace begins
-past step 0, `anchor.resimmable_reason` names each rank
-that kept a step boundary and the step it begins at. When every rank that kept a
-step boundary begins at step 0 and a worker rank's trace holds none,
-`anchor.resimmable_reason` names that rank. When rank 0 begins past step 0, the
-capture is not resimmable either, since per-rank resume is not supported.
+A free-run capture with several workers can replay from startup when every
+worker's retained trace starts at step 0 and the bag holds the frames it
+reads. In that case the capture keeps the whole trace beside its checkpoints.
+Otherwise each worker keeps the steps after its own checkpoint, or its whole
+retained trace if it has no checkpoint.
+
+Read `anchor.resimmable_reason` to inspect the workers. It names a worker
+with no step boundary. For workers that start at different steps or mid-run,
+it reports each first step and checks the preceding checkpoint for every
+node that ran on that worker. A worker starting at step 0 needs no checkpoint.
+
+- `Checkpoints complete` means every required checkpoint is present.
+- `PARTIAL RECONSTRUCTED` means a worker lacks state but the bag accounts
+  for its inputs and outputs. Inspection can prove this for native nodes
+  with no ports and no reads, or a single native sink with one input, no
+  outputs and one identified frame per fire. Each frame must be in the bag
+  under the recorded writer and sequence.
+- `PARTIAL UNVERIFIED` means the bag does not prove every input and output
+  for a worker missing state, or a required frame is missing.
+
+None of these inspections runs a worker or enables multi-worker resume.
+For a full replay, record from startup with `cerulion graph run --record`.
 
 ---
 

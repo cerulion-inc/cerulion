@@ -4471,6 +4471,12 @@ capture the recent past. These size that window and its retention. All are
 read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
 
+For free-run captures with several workers that need a mid-run start,
+`anchor.resimmable_reason` reports each worker's first step and checkpoint
+coverage. Missing state is `PARTIAL RECONSTRUCTED` only when the capture
+proves all affected inputs and outputs, otherwise `PARTIAL UNVERIFIED`.
+Even complete checkpoints do not enable multi-worker resume.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
