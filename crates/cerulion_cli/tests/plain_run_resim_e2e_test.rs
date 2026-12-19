@@ -207,7 +207,9 @@ use cerulion_bagd::{
     RECORD_COVERAGE_ATTACHMENT,
 };
 use cerulion_core::trace_ring::{
-    TraceRingRecord, RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED,
+    unpack_read_outcome_meta, TraceRingRecord, READ_OUTCOME_BATCH_FRAME,
+    READ_OUTCOME_DRAINED_BATCH, READ_OUTCOME_SERVED, READ_OUTCOME_TAKEN, RECORD_TYPE_READ_OUTCOME,
+    RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED,
 };
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::TransportManager;
@@ -232,31 +234,12 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(60);
 const RESIM_COMPLETES: Duration = Duration::from_secs(300);
 /// `bag record --run --duration N` stops itself; this bounds the wait for it.
 const ATTACH_COMPLETES: Duration = Duration::from_secs(180);
-/// Arm 5 (the co-tenant): a LIVENESS ceiling for the wait until the recorder's
-/// discovery rescan has attached a tap to the co-tenant's topic.
-///
-/// A ceiling on a CONDITION, never a sleep — the arm waits for the tap to exist
-/// and then publishes into it. A fixed sleep here is the load-fragile shape, and it
-/// loses in the direction that destroys data: a data-only tap requests no
-/// late-joiner history, so a frame committed before the tap attaches lands in no
-/// queue at all and the arm's verdict inverts on a starved runner. Stated in
-/// seconds rather than in multiples of the 250 ms rescan cadence, for the same
-/// reason.
-const CO_TENANT_TAP_DEADLINE: Duration = Duration::from_secs(30);
-/// How often that wait asks.
-const CO_TENANT_TAP_POLL: Duration = Duration::from_millis(20);
-/// How long the co-tenant then publishes INTO its attached tap, so the rolling
-/// window has frames of it to hold. Pacing, not a rendezvous: the tap provably
-/// exists by then, so load can only make this span WIDER.
-const CO_TENANT_FILL: Duration = Duration::from_secs(2);
-
 /// A LIVENESS ceiling for the wait until the run's worker has provably executed
 /// steps (arm 3's mid-run precondition).
 ///
 /// A ceiling on a CONDITION, never a sleep, and stated in seconds rather than in
-/// multiples of the fixture's 50 ms period — the same rule as
-/// [`CO_TENANT_TAP_DEADLINE`]. Load can only make the wait LONGER, which is the
-/// direction that keeps the property true.
+/// multiples of the fixture's 50 ms period. Load can only make the wait LONGER,
+/// which is the direction that keeps the property true.
 const WORKER_STEPPED_DEADLINE: Duration = Duration::from_secs(90);
 /// How often that wait asks.
 const WORKER_STEPPED_POLL: Duration = Duration::from_millis(10);
@@ -476,7 +459,8 @@ fn spawn_run(
     // forwards, so a value exported by the developer's shell would otherwise
     // decide every arm. Removed first; an arm that names a mode passes it in
     // `env`, which is applied after this line.
-    cmd.env_remove("CERULION_EXECUTION_MODE");
+    cmd.env_remove("CERULION_EXECUTION_MODE")
+        .env("RUST_LOG", "cerulion=info,cerulion_cli_engine=info");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -486,7 +470,6 @@ fn spawn_run(
         .env("CERULION_NETWORK", "off")
         .env("CERULION_HOME", home)
         .env("CERULION_FLASHBACK_DIR", flashbacks)
-        .env("RUST_LOG", "cerulion=info,cerulion_cli_engine=info")
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             std::fs::File::create(root.join("run.stdout")).unwrap(),
@@ -1275,13 +1258,6 @@ fn assert_the_capture_accounts_for_every_topic_it_holds(bag: &Path, prefix: &str
     foreign
 }
 
-/// How many messages a bag holds on `topic`.
-fn capture_frames_on(bag: &Path, topic: &str) -> usize {
-    let reader = cerulion_bag::BagReader::open(bag).expect("open the capture");
-    let (msgs, _) = reader.recover_messages().expect("recover the capture");
-    msgs.iter().filter(|m| m.topic == topic).count()
-}
-
 /// Run `cerulion bag play <bag> --resim all [extra…]` and return
 /// `(exit code, stderr)`.
 fn resim(root: &Path, bag: &Path, extra: &[&str], stem: &str) -> (Option<i32>, String) {
@@ -1961,36 +1937,6 @@ impl CoTenant {
     }
 }
 
-impl CoTenant {
-    /// Block until the recorder's discovery rescan has ATTACHED a tap to this
-    /// topic — the STATE the next publish depends on.
-    ///
-    /// `topic_subscriber_count` is a production accessor that reads iceoryx2's
-    /// dynamic config without creating a port, so asking costs the recorder
-    /// nothing. `>= 1` is exact here: this process creates the topic's only
-    /// publisher and attaches no subscriber of its own, so the only port that can
-    /// appear is the recorder's tap. Same helper, same reasoning, as
-    /// `discovery_e2e_test::await_discovered_tap`.
-    fn await_tapped(&self, topic: &str) {
-        let mgr = TransportManager::get_or_init().expect("the co-tenant's transport");
-        let start = Instant::now();
-        loop {
-            if mgr.topic_subscriber_count(topic) >= 1 {
-                return;
-            }
-            assert!(
-                start.elapsed() < CO_TENANT_TAP_DEADLINE,
-                "the window recorder's discovery rescan never attached a tap to the co-tenant's \
-                 topic `{topic}` after {:?}. Every frame published from here lands in no queue at \
-                 all, so this is a FAILURE of the recorder or of this harness — not the co-tenancy \
-                 property the assertions below are about",
-                start.elapsed()
-            );
-            std::thread::sleep(CO_TENANT_TAP_POLL);
-        }
-    }
-}
-
 impl Drop for CoTenant {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -1998,6 +1944,123 @@ impl Drop for CoTenant {
             let _ = joiner.join();
         }
     }
+}
+
+fn await_co_tenant_window(ticker_topic: &str) -> u64 {
+    let mgr = TransportManager::get_or_init().expect("the ticker observer's transport");
+    let subscriber = mgr
+        .create_subscriber_open_only(ticker_topic)
+        .expect("the recorder has already opened the ticker topic");
+    let start = Instant::now();
+    let mut first = None;
+    let mut last = 0;
+    let mut frames = 0;
+    let mature_span_ns = (WINDOW_HEAD_WINDOW_MS + 2 * WINDOW_HEAD_CADENCE_MS) * NS_PER_MS;
+    loop {
+        let received = subscriber
+            .wait_for_message(
+                WORKER_STEPPED_DEADLINE.saturating_sub(start.elapsed()),
+                |message| {
+                    last = message.header().timestamp_ns;
+                    first.get_or_insert(last);
+                    frames += 1;
+                },
+            )
+            .expect("observe ticker delivery after the recorder's first drains");
+        if let Some(first) = first.filter(|stamp| {
+            frames >= WINDOW_HEAD_RUN_FRAMES && last.saturating_sub(*stamp) >= mature_span_ns
+        }) {
+            return first;
+        }
+        assert!(
+            received > 0 && start.elapsed() < WORKER_STEPPED_DEADLINE,
+            "`{ticker_topic}` did not span a rolling window and two checkpoint cadences after the \
+             recorder's first drains: {frames} frames, first stamp {first:?}, last stamp {last}"
+        );
+    }
+}
+
+fn assert_co_tenant_capture_has_resume_input(
+    bag: &Path,
+    ticker_topic: &str,
+    stranger_topic: &str,
+    observed_start_ns: u64,
+) {
+    let reader = cerulion_bag::BagReader::open(bag).expect("open the capture");
+    let trace_manifest = reader
+        .attachment("__cerulion/trace_manifest_rank0.json")
+        .expect("read the rank-0 trace manifest")
+        .expect("the capture has a rank-0 trace manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&trace_manifest.data).expect("parse the rank-0 trace manifest");
+    let relay = manifest["node_ids"]
+        .as_array()
+        .expect("the trace names its nodes")
+        .iter()
+        .position(|node| node == "relay")
+        .expect("the trace names the relay");
+    assert_eq!(
+        manifest["inputs"]["relay"],
+        serde_json::json!(["trigger_in"]),
+        "the relay's only input is wired to the ticker"
+    );
+
+    let trace = reader.scheduler_trace().expect("read the finalized trace");
+    let resume = trace
+        .iter()
+        .find(|r| r.rank() == 0 && r.record_type == RECORD_TYPE_STEP_BOUNDARY)
+        .expect("the capture has a rank-0 step boundary");
+    assert!(resume.step > 0, "the capture must begin at a mid-run step");
+    let first_read = trace
+        .iter()
+        .filter(|r| r.rank() == 0 && r.step >= resume.step)
+        .find(|r| {
+            if r.record_type != RECORD_TYPE_READ_OUTCOME || r.node_idx as usize != relay {
+                return false;
+            }
+            let (input, kind) = unpack_read_outcome_meta(r.global_level);
+            input == 0
+                && matches!(
+                    kind,
+                    READ_OUTCOME_BATCH_FRAME
+                        | READ_OUTCOME_DRAINED_BATCH
+                        | READ_OUTCOME_SERVED
+                        | READ_OUTCOME_TAKEN
+                )
+        })
+        .expect("the resumed trace must read a ticker frame");
+    let required = u32::try_from(first_read.fire_time_ns).expect("a read names a wire sequence");
+
+    let mut saved = None;
+    let mut stranger_frames = 0;
+    for message in reader.messages().expect("read the finalized capture") {
+        let message = message.expect("read a capture message");
+        if message.topic == ticker_topic {
+            let header =
+                WireHeader::read_from_buf(&message.data).expect("read the ticker wire header");
+            if header.sequence == required {
+                saved = Some(header.timestamp_ns);
+            }
+        } else if message.topic == stranger_topic {
+            assert_eq!(
+                message.data.get(WireHeader::SIZE..),
+                Some(b"co-tenant".as_slice()),
+                "the capture must hold the live stranger's payload"
+            );
+            stranger_frames += 1;
+        }
+    }
+    assert!(
+        stranger_frames > 0,
+        "no recorded frames on `{stranger_topic}`"
+    );
+    assert!(
+        saved.is_some_and(|stamp| stamp >= observed_start_ns),
+        "capture precondition: `{ticker_topic}` sequence {required}, first read at step {}, \
+         must be saved in the mature window (saved stamp {saved:?}, observed start \
+         {observed_start_ns})",
+        first_read.step
+    );
 }
 
 /// Every `unmodelled` line a resim printed — the replay emits ONE for the whole
@@ -2029,10 +2092,7 @@ fn unmodelled_lines(stderr: &str) -> Vec<&str> {
 /// anchored to the SAME hand oracle arm 1 uses BEFORE the resim, so an exit-0
 /// here is a statement about real data rather than about a bag that parses.
 ///
-/// Two of the three assertions are self-sufficient: a build that reported the
-/// run's own topics as unmodelled fails the third (the line does NOT name this
-/// run's prefix). What arm 1 adds is the OTHER direction — an escape that fires
-/// when there is nothing foreign to escape — which no assertion here can see.
+/// Arm 1 covers the case with no foreign topic to skip.
 #[test]
 #[serial]
 fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
@@ -2055,16 +2115,33 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
     // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`): this arm's
     // subject is a co-tenant's topic inside the window, not the coordination
     // contract, so it runs the mode a plain run resolves to and names it.
-    let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], DEFAULT_MODE_ENV);
+    let window = WINDOW_HEAD_WINDOW_MS.to_string();
+    let cadence = WINDOW_HEAD_CADENCE_MS.to_string();
+    let mut env = DEFAULT_MODE_ENV.to_vec();
+    env.extend([
+        ("CERULION_FLASHBACK_WINDOW_MS", window.as_str()),
+        ("CERULION_FLASHBACK_CADENCE_MS", cadence.as_str()),
+        (
+            "RUST_LOG",
+            "cerulion=info,cerulion_cli_engine=info,cerulion_bagd=info",
+        ),
+    ]);
+    let (mut run, stderr_path) = spawn_run(root, &home, &flashbacks, &[], &env);
     wait_for_log_line(&mut run.0, &stderr_path, WINDOW_HELD);
 
-    // RENDEZVOUS on the tap, then fill. The arm's verdict needs the stranger's
-    // FRAMES in the window (`classify_topics` walks recorded MESSAGES, not
-    // channels), and a tap has no back-fill — so waiting for the tap to exist
-    // before counting on the frames is what keeps a starved runner from
-    // inverting the verdict instead of failing the precondition.
-    stranger.await_tapped(&stranger_topic);
-    std::thread::sleep(CO_TENANT_FILL);
+    let ticker_topic = format!("/{prefix}/ticker/cmd");
+    let relay_topic = format!("/{prefix}/relay/cmd");
+    // The recorder learns each schema from the first frame it actually drains.
+    for topic in [&ticker_topic, &relay_topic, &stranger_topic] {
+        wait_for_log_line(
+            &mut run.0,
+            &stderr_path,
+            &format!(
+                "bagd learned attach-mode schema (name \"unknown\", observability-grade) topic={topic} "
+            ),
+        );
+    }
+    let observed_start_ns = await_co_tenant_window(&ticker_topic);
 
     let mut flash = ChildGuard::single_process(
         Command::new(env!("CARGO_BIN_EXE_cerulion"))
@@ -2117,20 +2194,11 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
          `{stranger_topic}`. Without it this arm is arm 1 with extra steps. Foreign topics \
          found: {foreign:?}"
     );
-    // …and FRAMES, not merely a channel. The verdict below counts `unmodelled`
-    // lines, and `classify_topics` walks the recording's MESSAGES — a topic with
-    // a channel and no frame is classified by nothing and reported nowhere. A
-    // precondition weaker than the verdict sends the diagnosis to the wrong
-    // place on exactly the runs that need it.
-    let stranger_frames = capture_frames_on(&capture, &stranger_topic);
-    assert!(
-        stranger_frames > 0,
-        "PRECONDITION: the capture's window must hold FRAMES of `{stranger_topic}`, not just a \
-         channel. The co-tenant publishes from before the run starts, and frames committed \
-         BEFORE the recorder's tap attached are gone by construction (a data-only tap requests \
-         no late-joiner history) — so what must have landed is the \
-         {CO_TENANT_FILL:?} of publishing AFTER the rendezvous. Zero here means the window \
-         evicted even those, or the publisher thread died"
+    assert_co_tenant_capture_has_resume_input(
+        &capture,
+        &ticker_topic,
+        &stranger_topic,
+        observed_start_ns,
     );
 
     // The run's OWN frames still match the fixtures' hand oracle, so exit 0
@@ -2162,14 +2230,8 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
          per topic: {warns:?}\n{resim_err}"
     );
     assert!(
-        warns[0].contains(&stranger_topic),
-        "…and the line names the co-tenant `{stranger_topic}`: {}\n{resim_err}",
-        warns[0]
-    );
-    assert!(
-        !warns[0].contains(&format!("/{prefix}/")),
-        "…and does NOT name this run's own topics, which the graph DOES model: {}",
-        warns[0]
+        strip_ansi(warns[0]).ends_with(&format!(" skipped_topics=1 topics={stranger_topic}")),
+        "the only skipped topic must be `{stranger_topic}`:\n{resim_err}"
     );
 
     let executed = executed_steps(&resim_err);
