@@ -1803,10 +1803,10 @@ Each channel resolves to exactly one of SEVEN readings (six markers plus the
 unmarked case), and they are kept apart because they mean different things and
 carry different remedies:
 
-| Reading | Meaning | Renders? |
+| Reading | Meaning | Renders if the viewer resolves the frame's schema hash? |
 |---|---|---|
 | (no marker) | The hash resolves against THIS machine's own corpus | yes |
-| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | yes: `bag play` hands it to the viewer |
+| `[from the bag's own schema records]` | This machine never compiled it; the bag brought the definition | Only if the viewer can also resolve its nested types. A workspace override of a built-in dependency can prevent rendering. |
 | `[defined by the bag, but the viewer cannot use that form]` | The definition is workspace-YAML. `topic echo` / `bag info` read it; `cerulion-vizd` parses only ROS `.msg` (the YAML parser lives in the CLI engine, which the daemon must not depend on) | decodes, does not render: express the type as a `.msg` and re-record |
 | `[defined by the bag under a BUILT-IN name — the viewer refuses it]` | The bag carries a definition under a name that is ALSO a built-in; the viewer refuses to guess which one is meant | no: rename the type, or re-record against the built-in |
 | `[named, but this build cannot decode it]` | The bag says what the type is and carries no text, and this build's copy hashes differently, a corpus skew | no |
@@ -1820,6 +1820,13 @@ nothing while looking fine.
 
 ### How a played bag reaches the viewer
 
+The marker `[from the bag's own schema records]` tells you where the CLI found
+the definition. The viewer must also resolve the frame's schema hash. For
+example, if a custom message uses a workspace override of a built-in type,
+the viewer can accept the outer message but keep its own built-in definition.
+The resulting layout can have a different hash. Give the override its own
+package name and update the outer message before recording again.
+
 `cerulion-vizd` builds its `FrameWalker` at daemon boot from
 `native_ros2_messages::BUILTIN_MSGS` plus, if `DDS_BRIDGE_CONFIG` is set, that
 config's `msg_dirs`. The other way to grow it at runtime, a REMOTE attach's
@@ -1830,11 +1837,11 @@ it does so quietly: vizd attaches `ok: true`, `cerulion viz` prints
 `warn!` per unknown hash in `vizd.log`.
 
 So vizd takes a `schemas` control request that side-loads definitions into that
-walker, and `bag play` offers the bag's definitions over it while it plays:
+walker, and `bag play` offers the `.msg` definitions for selected topics and their dependencies:
 
 ```
 cerulion bag play go2.mcap        # publishes, and keeps offering its definitions
-cerulion viz /lowstate            # spawns vizd if needed; it learns the type and renders
+cerulion viz /lowstate            # starts vizd if needed; rendering requires a matching schema hash
 ```
 
 The offer REPEATS (every 2 s) rather than firing once, because of the order the
