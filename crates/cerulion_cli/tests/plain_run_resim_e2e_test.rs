@@ -193,7 +193,6 @@
 // `cerulion_core/tests/upstream_waivers_test.rs`. Runs normally on Linux.
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,6 +215,7 @@ use cerulion_core::transport::subscriber::ListenerDrain;
 use cerulion_core::wake::{FdWake, FdWakeSet};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::TransportManager;
+use indexmap::IndexSet;
 use serial_test::serial;
 
 mod mp_support;
@@ -1998,7 +1998,7 @@ fn assert_resume_input_and_collect_foreign_topics(
     relay_topic: &str,
     stranger_topic: &str,
     observed_start_ns: u64,
-) -> BTreeSet<String> {
+) -> IndexSet<String> {
     let reader = cerulion_bag::BagReader::open(bag).expect("open the capture");
     let trace_manifest = reader
         .attachment("__cerulion/trace_manifest_rank0.json")
@@ -2046,7 +2046,7 @@ fn assert_resume_input_and_collect_foreign_topics(
 
     let mut saved = None;
     let mut stranger_frames = 0;
-    let mut recorded_foreign = BTreeSet::new();
+    let mut recorded_foreign = IndexSet::new();
     for message in reader.messages().expect("read the finalized capture") {
         let message = message.expect("read a capture message");
         if message.topic == ticker_topic {
@@ -2128,7 +2128,7 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
     // scan (and every rescan after it) can see a live producer; its topic is
     // process-unique for the reason `unique_prefix` exists — a fixed name
     // collides with a service left behind by a SIGKILLed earlier run.
-    let stranger_topic = format!("/{}/stranger", unique_prefix("cotenant"));
+    let stranger_topic = format!("/{}/stranger, aux", unique_prefix("cotenant"));
     let stranger = CoTenant::spawn(&stranger_topic);
 
     // The DEFAULT execution mode, stated (see `DEFAULT_MODE_ENV`): this arm's
@@ -2256,11 +2256,11 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
         .and_then(|(_, fields)| fields.split_once(" topics="))
         .unwrap_or_else(|| panic!("missing skipped topic fields: {warning}"));
     assert_eq!(count, recorded_foreign.len().to_string(), "{warning}");
-    let mut reported: Vec<_> = topics.split(", ").collect();
-    reported.sort_unstable();
+    // The warning lists topics in first-frame order. A topic can contain ", ".
     let expected: Vec<_> = recorded_foreign.iter().map(String::as_str).collect();
     assert_eq!(
-        reported, expected,
+        topics,
+        expected.join(", "),
         "the warning must name every foreign topic with a recorded frame: {warning}"
     );
 
