@@ -2598,7 +2598,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
              frames_lost cannot see, having no baseline to compare against yet); headerless frames \
              carry fabricated seq/time 0; untapped counts LIVE producers absent from the bag \
              entirely; mirrors_established=Some(false) means a topic IN the bag may be another \
-             robot's mirrored stream — see the attachment fields in the finalization warning \
+             robot's mirrored stream. See the attachment fields in the finalization warning \
              above, if listed"
         );
     } else {
@@ -19491,7 +19491,7 @@ pub fn run_bagd(
                      compare against yet); headerless frames carry fabricated seq/time 0; \
                      untapped counts LIVE producers absent from the bag entirely; \
                      mirrors_established=Some(false) means a topic IN the bag may be another \
-                     robot's mirrored stream — see the listed health and coverage attachments, \
+                     robot's mirrored stream. See the listed health and coverage attachments, \
                      if any"
                 );
             } else {
