@@ -439,8 +439,10 @@ fn a_producer_discovery_picked_up_makes_no_prefix_claim() {
     let timeout = Duration::from_secs(10);
     let mut publisher = publisher_rx.recv_timeout(timeout);
     let deliveries = publisher.as_mut().ok().and_then(|late_pub| {
-        let attached = await_condition(timeout, || mgr.topic_subscriber_count(&late) == 1);
-        attached.then(|| {
+        let connected = await_condition(timeout, || {
+            matches!(late_pub.connected_subscribers(), Ok(1))
+        });
+        connected.then(|| {
             let declared = declared_pub.publish_raw(&oracle_frame("d", 0));
             let suffix: Vec<_> = (6..12)
                 .map(|i| late_pub.publish_raw(&oracle_frame("t", i)))
@@ -451,7 +453,8 @@ fn a_producer_discovery_picked_up_makes_no_prefix_claim() {
     shutdown.store(true, Ordering::Relaxed);
     let summary = join_bagd(handle, &shutdown, "late discovery").expect("clean finalize");
     publisher.expect("the recorder reached the ready event");
-    let (declared_delivery, suffix_deliveries) = deliveries.expect("discovery attached the tap");
+    let (declared_delivery, suffix_deliveries) =
+        deliveries.expect("late publisher connected to the discovery tap");
     assert_eq!(declared_delivery.expect("publish declared frame zero"), 1);
     for delivery in suffix_deliveries {
         assert_eq!(delivery.expect("publish late frame"), 1);
@@ -479,6 +482,7 @@ fn a_producer_discovery_picked_up_makes_no_prefix_claim() {
             declared_frames.push(message.data.into_owned());
         }
     }
+    assert_eq!(frames_for(&out, &late), late_frames);
     let first_sequence = late_frames.first().map(|frame| sequence_of(frame));
     assert!(
         first_sequence.is_some_and(|seq| seq > 0),
