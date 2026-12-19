@@ -193,6 +193,7 @@
 // `cerulion_core/tests/upstream_waivers_test.rs`. Runs normally on Linux.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -211,6 +212,8 @@ use cerulion_core::trace_ring::{
     READ_OUTCOME_DRAINED_BATCH, READ_OUTCOME_SERVED, READ_OUTCOME_TAKEN, RECORD_TYPE_READ_OUTCOME,
     RECORD_TYPE_STEP_BOUNDARY, STEP_BOUNDARY_FLAG_RUNS_REOPENED,
 };
+use cerulion_core::transport::subscriber::ListenerDrain;
+use cerulion_core::wake::{FdWake, FdWakeSet};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::TransportManager;
 use serial_test::serial;
@@ -1951,41 +1954,51 @@ fn await_co_tenant_window(ticker_topic: &str) -> u64 {
     let subscriber = mgr
         .create_subscriber_open_only(ticker_topic)
         .expect("the recorder has already opened the ticker topic");
-    let start = Instant::now();
+    let deadline = Instant::now() + WORKER_STEPPED_DEADLINE;
+    let mut wake = FdWakeSet::new();
+    wake.watch(subscriber.event_listener_fd());
     let mut first = None;
     let mut last = 0;
     let mut frames = 0;
     let mature_span_ns = (WINDOW_HEAD_WINDOW_MS + 2 * WINDOW_HEAD_CADENCE_MS) * NS_PER_MS;
-    loop {
+    while Instant::now() < deadline {
+        // A wake can carry no frame. Clear notifications before the read so a
+        // publisher racing an empty read can still wake the next wait.
+        subscriber
+            .drain_event_notifications()
+            .expect("drain ticker notifications");
         let received = subscriber
-            .wait_for_message(
-                WORKER_STEPPED_DEADLINE.saturating_sub(start.elapsed()),
-                |message| {
-                    last = message.header().timestamp_ns;
-                    first.get_or_insert(last);
-                    frames += 1;
-                },
-            )
+            .try_receive_one_with(ListenerDrain::ByNextWait, |message| {
+                last = message.header().timestamp_ns;
+                first.get_or_insert(last);
+                frames += 1;
+            })
             .expect("observe ticker delivery after the recorder's first drains");
-        if let Some(first) = first.filter(|stamp| {
-            frames >= WINDOW_HEAD_RUN_FRAMES && last.saturating_sub(*stamp) >= mature_span_ns
-        }) {
-            return first;
+        if received {
+            if let Some(first) = first.filter(|stamp| {
+                frames >= WINDOW_HEAD_RUN_FRAMES && last.saturating_sub(*stamp) >= mature_span_ns
+            }) {
+                return first;
+            }
+        } else if wake.wait(deadline.saturating_duration_since(Instant::now())) == FdWake::TimedOut
+        {
+            break;
         }
-        assert!(
-            received > 0 && start.elapsed() < WORKER_STEPPED_DEADLINE,
-            "`{ticker_topic}` did not span a rolling window and two checkpoint cadences after the \
-             recorder's first drains: {frames} frames, first stamp {first:?}, last stamp {last}"
-        );
     }
+    panic!(
+        "`{ticker_topic}` did not span a rolling window and two checkpoint cadences within \
+         {WORKER_STEPPED_DEADLINE:?} after the recorder's first drains: {frames} frames, \
+         first stamp {first:?}, last stamp {last}"
+    );
 }
 
-fn assert_co_tenant_capture_has_resume_input(
+fn assert_resume_input_and_collect_foreign_topics(
     bag: &Path,
     ticker_topic: &str,
+    relay_topic: &str,
     stranger_topic: &str,
     observed_start_ns: u64,
-) {
+) -> BTreeSet<String> {
     let reader = cerulion_bag::BagReader::open(bag).expect("open the capture");
     let trace_manifest = reader
         .attachment("__cerulion/trace_manifest_rank0.json")
@@ -2033,6 +2046,7 @@ fn assert_co_tenant_capture_has_resume_input(
 
     let mut saved = None;
     let mut stranger_frames = 0;
+    let mut recorded_foreign = BTreeSet::new();
     for message in reader.messages().expect("read the finalized capture") {
         let message = message.expect("read a capture message");
         if message.topic == ticker_topic {
@@ -2041,13 +2055,18 @@ fn assert_co_tenant_capture_has_resume_input(
             if header.sequence == required {
                 saved = Some(header.timestamp_ns);
             }
-        } else if message.topic == stranger_topic {
-            assert_eq!(
-                message.data.get(WireHeader::SIZE..),
-                Some(b"co-tenant".as_slice()),
-                "the capture must hold the live stranger's payload"
-            );
-            stranger_frames += 1;
+        } else if message.topic != relay_topic
+            && !message.topic.starts_with(cerulion_bag::RESERVED_PREFIX)
+        {
+            if message.topic == stranger_topic {
+                assert_eq!(
+                    message.data.get(WireHeader::SIZE..),
+                    Some(b"co-tenant".as_slice()),
+                    "the capture must hold the live stranger's payload"
+                );
+                stranger_frames += 1;
+            }
+            recorded_foreign.insert(message.topic);
         }
     }
     assert!(
@@ -2061,6 +2080,7 @@ fn assert_co_tenant_capture_has_resume_input(
          {observed_start_ns})",
         first_read.step
     );
+    recorded_foreign
 }
 
 /// Every `unmodelled` line a resim printed — the replay emits ONE for the whole
@@ -2088,9 +2108,8 @@ fn unmodelled_lines(stderr: &str) -> Vec<&str> {
 /// the operator most needs when something else on the machine has gone wrong.
 ///
 /// The oracle is the OUTCOME (exit 0) plus EXACTLY ONE `unmodelled` warn naming
-/// the stranger and NOT naming this run's own topics. The run's own frames are
-/// anchored to the SAME hand oracle arm 1 uses BEFORE the resim, so an exit-0
-/// here is a statement about real data rather than about a bag that parses.
+/// every foreign topic with a recorded frame, including the stranger. BEFORE
+/// resim, the run's own frames must match the SAME hand oracle arm 1 uses.
 ///
 /// Arm 1 covers the case with no foreign topic to skip.
 #[test]
@@ -2121,6 +2140,7 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
     env.extend([
         ("CERULION_FLASHBACK_WINDOW_MS", window.as_str()),
         ("CERULION_FLASHBACK_CADENCE_MS", cadence.as_str()),
+        ("NO_COLOR", "1"),
         (
             "RUST_LOG",
             "cerulion=info,cerulion_cli_engine=info,cerulion_bagd=info",
@@ -2194,9 +2214,10 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
          `{stranger_topic}`. Without it this arm is arm 1 with extra steps. Foreign topics \
          found: {foreign:?}"
     );
-    assert_co_tenant_capture_has_resume_input(
+    let recorded_foreign = assert_resume_input_and_collect_foreign_topics(
         &capture,
         &ticker_topic,
+        &relay_topic,
         &stranger_topic,
         observed_start_ns,
     );
@@ -2229,9 +2250,18 @@ fn a_capture_holding_a_co_tenants_topic_is_still_a_bag_resim_accepts() {
         "the replay reports the topics it skipped ONCE for the whole set, never one \
          per topic: {warns:?}\n{resim_err}"
     );
-    assert!(
-        strip_ansi(warns[0]).ends_with(&format!(" skipped_topics=1 topics={stranger_topic}")),
-        "the only skipped topic must be `{stranger_topic}`:\n{resim_err}"
+    let warning = strip_ansi(warns[0]);
+    let (count, topics) = warning
+        .split_once(" skipped_topics=")
+        .and_then(|(_, fields)| fields.split_once(" topics="))
+        .unwrap_or_else(|| panic!("missing skipped topic fields: {warning}"));
+    assert_eq!(count, recorded_foreign.len().to_string(), "{warning}");
+    let mut reported: Vec<_> = topics.split(", ").collect();
+    reported.sort_unstable();
+    let expected: Vec<_> = recorded_foreign.iter().map(String::as_str).collect();
+    assert_eq!(
+        reported, expected,
+        "the warning must name every foreign topic with a recorded frame: {warning}"
     );
 
     let executed = executed_steps(&resim_err);
