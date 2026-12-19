@@ -45,7 +45,7 @@ use cerulion_core::wire::MaxSliceLen;
 use iceoryx2::node::NodeBuilder;
 use iceoryx2::prelude::ServiceName;
 use iceoryx2::service::ipc_threadsafe::Service as CerService;
-use rmw_cerulion::ffi::{self, RMW_RET_ERROR, RMW_RET_OK};
+use rmw_cerulion::ffi::{self, RMW_RET_ERROR, RMW_RET_OK, RMW_RET_TIMEOUT};
 use rmw_cerulion::*;
 
 /// Set to "1" only on a spawned child, so a bare `-- --ignored` run does nothing.
@@ -317,6 +317,55 @@ struct ChildState {
     /// Every reader slot of the registry service, held by `hog`.
     held_slots: Vec<iceoryx2::port::subscriber::Subscriber<CerService, [u8], ()>>,
     raw_node: Option<iceoryx2::node::Node<CerService>>,
+    /// In-flight background `rmw_wait` on this node's `graph_guard_condition`.
+    pending_wait: Option<std::thread::JoinHandle<String>>,
+}
+
+unsafe fn wait_graph_guard_once(
+    context: *mut ffi::rmw_context_t,
+    node: *mut ffi::rmw_node_t,
+    timeout_ms: u64,
+) -> String {
+    let graph_guard = rmw_node_get_graph_guard_condition(node);
+    assert!(!graph_guard.is_null(), "graph_guard_condition");
+    let wait_set = rmw_create_wait_set(context, 1);
+    assert!(!wait_set.is_null(), "rmw_create_wait_set");
+    let mut guard_ptrs = [(*graph_guard).data];
+    let mut guards = ffi::rmw_guard_conditions_t {
+        guard_condition_count: 1,
+        guard_conditions: guard_ptrs.as_mut_ptr(),
+    };
+    let timeout = ffi::rmw_time_t {
+        sec: timeout_ms / 1000,
+        nsec: (timeout_ms % 1000) * 1_000_000,
+    };
+    let started = Instant::now();
+    let ret = rmw_wait(
+        std::ptr::null_mut(),
+        &mut guards,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        wait_set,
+        &timeout,
+    );
+    let elapsed_ms = started.elapsed().as_millis();
+    assert_eq!(rmw_destroy_wait_set(wait_set), RMW_RET_OK);
+    if ret == RMW_RET_OK {
+        assert!(
+            !guard_ptrs[0].is_null(),
+            "RMW_RET_OK must leave graph_guard_condition non-null"
+        );
+        format!("woke:{elapsed_ms}")
+    } else if ret == RMW_RET_TIMEOUT {
+        assert!(
+            guard_ptrs[0].is_null(),
+            "RMW_RET_TIMEOUT must null out graph_guard_condition"
+        );
+        format!("timeout:{elapsed_ms}")
+    } else {
+        format!("err:{ret}")
+    }
 }
 
 impl ChildState {
@@ -634,6 +683,93 @@ impl ChildState {
                 assert_eq!(rmw_shutdown(self.context), RMW_RET_OK, "rmw_shutdown");
                 "ok".into()
             }
+            ["drain_graph_guard"] => {
+                let res = wait_graph_guard_once(self.context, self.node, 0);
+                if res.starts_with("woke:") {
+                    "fired".into()
+                } else if res.starts_with("timeout:") {
+                    "clear".into()
+                } else {
+                    res
+                }
+            }
+            ["guard_triggered"] => {
+                let graph_guard = rmw_node_get_graph_guard_condition(self.node);
+                assert!(!graph_guard.is_null(), "graph_guard_condition");
+                let state =
+                    &*((*graph_guard).data as *const rmw_cerulion::runtime::GuardConditionState);
+                if state.triggered.load(Ordering::Acquire) {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            ["clear_guard_flag"] => {
+                let graph_guard = rmw_node_get_graph_guard_condition(self.node);
+                assert!(!graph_guard.is_null(), "graph_guard_condition");
+                let state =
+                    &*((*graph_guard).data as *const rmw_cerulion::runtime::GuardConditionState);
+                state.triggered.store(false, Ordering::Release);
+                if let Some(d) = &state.doorbell {
+                    d.drain();
+                }
+                "ok".into()
+            }
+            ["wait_graph_guard", timeout_ms] => {
+                let ms: u64 = timeout_ms.parse().expect("timeout_ms");
+                wait_graph_guard_once(self.context, self.node, ms)
+            }
+            ["start_wait_graph_guard", timeout_ms] => {
+                assert!(
+                    self.pending_wait.is_none(),
+                    "a background graph guard wait is already running"
+                );
+                let ms: u64 = timeout_ms.parse().expect("timeout_ms");
+                let ctx_addr = self.context as usize;
+                let node_addr = self.node as usize;
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = ready_tx.send(());
+                    wait_graph_guard_once(
+                        ctx_addr as *mut ffi::rmw_context_t,
+                        node_addr as *mut ffi::rmw_node_t,
+                        ms,
+                    )
+                });
+                ready_rx.recv().expect("waiter thread started");
+                // Give the waiter thread a moment to enter poll(2) inside rmw_wait.
+                std::thread::sleep(Duration::from_millis(15));
+                self.pending_wait = Some(handle);
+                "waiting".into()
+            }
+            ["join_wait_graph_guard"] => {
+                let handle = self
+                    .pending_wait
+                    .take()
+                    .expect("no background graph guard wait in flight");
+                handle.join().expect("waiter thread panicked")
+            }
+            ["watcher_wakes"] => {
+                let rt = rmw_cerulion::runtime::runtime().expect("runtime");
+                let slot = rt.graph_watcher.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_ref() {
+                    Some(w) => w.wakes().to_string(),
+                    None => "none".into(),
+                }
+            }
+            ["burst_pub", topic_prefix, count] => {
+                let n: usize = count.parse().expect("burst count");
+                let ts = self.ts("Point");
+                let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                for i in 0..n {
+                    let topic = format!("{topic_prefix}/{i}");
+                    let topic_c = CString::new(topic).expect("topic");
+                    let p = rmw_create_publisher(self.node, ts, topic_c.as_ptr(), &qos, &opts);
+                    assert!(!p.is_null(), "burst create publisher {i}");
+                    assert_eq!(rmw_destroy_publisher(self.node, p), RMW_RET_OK);
+                }
+                "ok".into()
+            }
             other => panic!("unknown child command {other:?}"),
         }
     }
@@ -734,6 +870,7 @@ fn subprocess_child_rmw_process() {
             natives: Vec::new(),
             held_slots: Vec::new(),
             raw_node: None,
+            pending_wait: None,
         };
         // A leading newline: libtest has printed `test <name> ... ` already.
         writeln!(out).expect("reply");
@@ -1728,4 +1865,232 @@ fn a_replayed_process_refuses_cleanly_on_invalid_run_scope_before_transport_init
         refused_msg.contains(scope_env),
         "verdict must record the {scope_env} refusal instead of staying running: {verdict:#}"
     );
+}
+
+#[test]
+#[serial]
+fn remote_publisher_appearance_removal_and_repeated_lifecycle_wake_blocked_wait_set() {
+    let root = IsolatedRoot::mint("rgxw1");
+    let p = prefix("w1");
+
+    // Startup order A: listener is already running and blocked in rmw_wait
+    // BEFORE the remote publisher process even starts.
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    assert_eq!(listener.ask("drain_graph_guard"), "clear");
+
+    // Item 2 (no publisher): waiting with no remote publisher times out cleanly.
+    let idle = listener.ask("wait_graph_guard 150");
+    assert!(
+        idle.starts_with("timeout:"),
+        "must not falsely wake with no remote publisher, got {idle}"
+    );
+    assert_eq!(listener.ask("watcher_wakes"), "0");
+
+    // Start remote publisher process; listener is ALREADY blocked in rmw_wait.
+    let mut publisher = Child::spawn(&root, "publisher");
+
+    // Items 1 & 4 (appearance + removal + repeated create -> remove -> create -> remove).
+    for cycle in 0..2 {
+        assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+        assert_eq!(publisher.ask(&format!("pub {p}/chatter Point")), "ok");
+        let woke_add = listener.ask("join_wait_graph_guard");
+        assert!(
+            woke_add.starts_with("woke:"),
+            "cycle {cycle}: remote publisher appearance must wake blocked rmw_wait, got {woke_add}"
+        );
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            format!("{p}/chatter=rmw_gx/msg/Point"),
+            "cycle {cycle}: topic must be visible immediately after wake"
+        );
+
+        assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+        assert_eq!(publisher.ask(&format!("unpub {p}/chatter")), "ok");
+        let woke_rm = listener.ask("join_wait_graph_guard");
+        assert!(
+            woke_rm.starts_with("woke:"),
+            "cycle {cycle}: remote publisher removal must wake blocked rmw_wait, got {woke_rm}"
+        );
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            "",
+            "cycle {cycle}: topic must be gone immediately after removal wake"
+        );
+    }
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn remote_publisher_started_before_listener_and_removal_still_wakes() {
+    let root = IsolatedRoot::mint("rgxw2");
+    let p = prefix("w2");
+
+    // Startup order B: remote publisher starts and creates its publisher BEFORE
+    // the listener process starts.
+    let mut publisher = Child::spawn(&root, "early_pub");
+    assert_eq!(publisher.ask(&format!("pub {p}/early Point")), "ok");
+
+    let mut listener = Child::spawn(&root, "late_listener");
+    // Initial node-create guard fires; listing immediately sees the existing remote publisher.
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/early=rmw_gx/msg/Point")
+    );
+
+    // Subsequent removal of that remote publisher wakes an already-blocked wait set.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("unpub {p}/early")), "ok");
+    let woke_rm = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_rm.starts_with("woke:"),
+        "removal of pre-existing remote publisher must wake blocked rmw_wait, got {woke_rm}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn steady_state_and_rapid_remote_churn_do_not_cause_wake_storms() {
+    let root = IsolatedRoot::mint("rgxw3");
+    let p = prefix("w3");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+    let mut publisher = Child::spawn(&root, "publisher");
+
+    // Create one steady publisher and consume its appearance wake.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {p}/steady Point")), "ok");
+    let woke = listener.ask("join_wait_graph_guard");
+    assert!(woke.starts_with("woke:"), "got {woke}");
+    let _ = listener.ask("drain_graph_guard");
+
+    // Steady state: multiple topic listings (gather doorbell rings) + waiting
+    // past the 500ms republish interval must NOT wake the graph guard.
+    let wakes_before_steady: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    for _ in 0..3 {
+        assert_eq!(
+            listener.ask(&format!("list {p}")),
+            format!("{p}/steady=rmw_gx/msg/Point")
+        );
+    }
+    let steady_wait = listener.ask("wait_graph_guard 650");
+    assert!(
+        steady_wait.starts_with("timeout:"),
+        "steady-state republish/gathers must not wake graph guard, got {steady_wait}"
+    );
+    let wakes_after_steady: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    assert_eq!(wakes_after_steady, wakes_before_steady);
+
+    // Rapid burst: 20 creates + 20 destroys (40 transitions) must coalesce cleanly
+    // with bounded wakes and zero lingering wake storm.
+    assert_eq!(publisher.ask(&format!("burst_pub {p}/burst 20")), "ok");
+    std::thread::sleep(Duration::from_millis(50));
+    let wakes_after_burst: u64 = listener.ask("watcher_wakes").parse().expect("wakes");
+    let burst_delta = wakes_after_burst - wakes_after_steady;
+    assert!(
+        (1..=40).contains(&burst_delta),
+        "burst wakes must be bounded (got {burst_delta})"
+    );
+    let _ = listener.ask("drain_graph_guard");
+    let post_burst = listener.ask("wait_graph_guard 150");
+    assert!(
+        post_burst.starts_with("timeout:"),
+        "must not continue waking after burst settles, got {post_burst}"
+    );
+
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn local_endpoint_create_and_destroy_wake_graph_guard_without_self_echo() {
+    let root = IsolatedRoot::mint("rgxw4");
+    let p = prefix("w4");
+
+    let mut local = Child::spawn(&root, "local");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    assert_eq!(local.ask("drain_graph_guard"), "clear");
+
+    assert_eq!(local.ask(&format!("pub {p}/local Point")), "ok");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    let after_pub = local.ask("wait_graph_guard 120");
+    assert!(
+        after_pub.starts_with("timeout:"),
+        "local create must not trigger a delayed self-echo wake, got {after_pub}"
+    );
+
+    assert_eq!(local.ask(&format!("unpub {p}/local")), "ok");
+    assert_eq!(local.ask("drain_graph_guard"), "fired");
+    let after_unpub = local.ask("wait_graph_guard 120");
+    assert!(
+        after_unpub.starts_with("timeout:"),
+        "local destroy must not trigger a delayed self-echo wake, got {after_unpub}"
+    );
+    assert_eq!(local.ask("watcher_wakes"), "0");
+
+    local.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn replay_mode_is_isolated_from_live_remote_graph_transitions() {
+    let root = IsolatedRoot::mint("rgxw5");
+    let logs = ScratchDir::mint("rgxw5_logs");
+    let cfg_dir = ScratchDir::mint("rgxw5_cfg");
+    write_iox_config(&cfg_dir.0, &root);
+    let logs_dir = logs.0.to_str().expect("utf-8 path").to_string();
+    let p = prefix("w5");
+
+    // Record a minimal delivery log so the replayed child can boot in Replay mode.
+    let mut recorder = Child::spawn_with(
+        &root,
+        "recorder",
+        &[("CERULION_RMW_DELIVERY_LOG", logs_dir.as_str())],
+    );
+    assert_eq!(recorder.ask(&format!("pub {p}/rec Point")), "ok");
+    assert_eq!(recorder.ask("shutdown"), "ok");
+    recorder.exit_without_destroying();
+
+    let log_path = std::fs::read_dir(&logs.0)
+        .expect("recording dir")
+        .map(|e| e.expect("entry").path())
+        .find(|path| path.to_string_lossy().ends_with(".rdl.mcap"))
+        .expect("delivery log");
+    let log = log_path.to_str().expect("utf-8").to_string();
+
+    let mut replayed = Child::spawn_in(
+        &root,
+        Some(&cfg_dir.0),
+        "replayed",
+        &[("CERULION_RMW_REPLAY", log.as_str())],
+    );
+    // Replay mode must never start the cross-process graph change watcher.
+    assert_eq!(replayed.ask("watcher_wakes"), "none");
+    assert_eq!(replayed.ask("clear_guard_flag"), "ok");
+    assert_eq!(replayed.ask("guard_triggered"), "false");
+
+    // Live remote publisher transitions on the shared root must NOT wake the replayed node.
+    let mut live_pub = Child::spawn(&root, "live_pub");
+    assert_eq!(live_pub.ask(&format!("pub {p}/live Point")), "ok");
+    assert_eq!(live_pub.ask(&format!("unpub {p}/live")), "ok");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        replayed.ask("guard_triggered"),
+        "false",
+        "replayed node's graph_guard_condition must stay isolated from live remote transitions"
+    );
+
+    assert_eq!(replayed.ask("shutdown"), "ok");
+    replayed.exit_without_destroying();
+    live_pub.exit_without_destroying();
 }

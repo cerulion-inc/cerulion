@@ -122,6 +122,12 @@ pub const RMW_GRAPH_REGISTRY_SERVICE_NAME: &str = "/__cerulion/rmw_graph";
 /// [`RMW_GRAPH_REGISTRY_SERVICE_NAME`].
 pub const RMW_GRAPH_DOORBELL_SERVICE_NAME: &str = "/__cerulion/rmw_graph/event";
 
+/// Fixed iceoryx2 event service name for cross-process rmw graph change
+/// notifications (writer -> watcher). Distinct from
+/// [`RMW_GRAPH_DOORBELL_SERVICE_NAME`] (reader -> writer) so gather rings
+/// never wake graph watchers, and carries no `/data` suffix.
+pub const RMW_GRAPH_CHANGE_SERVICE_NAME: &str = "/__cerulion/rmw_graph/change";
+
 /// Maximum concurrent rmw writer processes on one host (fixed for service v1).
 pub const RMW_GRAPH_MAX_WRITERS: usize = 64;
 
@@ -136,6 +142,24 @@ pub const RMW_GRAPH_QUEUE_DEPTH: usize = 128;
 /// once: every writer process plus every reader process (fixed for service
 /// v1). A reader in a writer's own process shares that writer's node.
 pub const RMW_GRAPH_MAX_NODES: usize = RMW_GRAPH_MAX_WRITERS + RMW_GRAPH_MAX_READERS;
+
+/// Maximum change-service listeners (one per watching process).
+pub const RMW_GRAPH_CHANGE_MAX_LISTENERS: usize = RMW_GRAPH_MAX_NODES;
+
+/// Maximum change-service notifiers (one per writer process).
+pub const RMW_GRAPH_CHANGE_MAX_NOTIFIERS: usize = RMW_GRAPH_MAX_WRITERS;
+
+/// Idle kernel poll cap for [`RmwGraphChangeWatcher`]; a local shutdown
+/// doorbell interrupts it immediately on drop.
+#[cfg(unix)]
+const WATCHER_POLL_CAP: Duration = Duration::from_secs(60);
+
+/// Backoff after a listener drain error so a permanently readable fd cannot
+/// spin a core.
+const WATCHER_ERROR_BACKOFF: Duration = Duration::from_millis(20);
+
+/// Fallback timed-wait cadence when no local shutdown doorbell is available.
+const WATCHER_FALLBACK_POLL: Duration = Duration::from_millis(50);
 
 /// How long a writer's pump waits for a doorbell ring before it sends its
 /// snapshot again anyway. The doorbell answers a gather within a few drain
@@ -761,6 +785,68 @@ fn open_doorbell_service(
         })
 }
 
+/// Open the cross-process change-notification event service, with the same
+/// static config on every side.
+fn open_change_service(
+    node: &Node<CerService>,
+) -> TransportResult<iceoryx2::service::port_factory::event::PortFactory<CerService>> {
+    node.service_builder(&service_name(RMW_GRAPH_CHANGE_SERVICE_NAME)?)
+        .event()
+        .event_id_max_value(super::CERULION_MAX_EVENT_ID)
+        .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+        .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+        .max_nodes(RMW_GRAPH_MAX_NODES)
+        .open_or_create()
+        .map_err(|e| TransportError::Internal {
+            reason: format!(
+                "rmw graph registry: could not open the change service \
+                 '{RMW_GRAPH_CHANGE_SERVICE_NAME}': {e:?}"
+            ),
+        })
+}
+
+/// Per-node count of live [`RmwGraphChangeWatcher`] listeners in THIS process,
+/// keyed by `node.id().value()`. Stored out-of-line so `TransportManager`'s
+/// ABI-pinned struct layout is untouched.
+static LOCAL_WATCHERS: Mutex<BTreeMap<u128, usize>> = Mutex::new(BTreeMap::new());
+
+fn local_watcher_count(node_id: u128) -> usize {
+    LOCAL_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&node_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn add_local_watcher(node_id: u128) {
+    let mut map = LOCAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(node_id).or_insert(0) += 1;
+}
+
+fn remove_local_watcher(node_id: u128) {
+    let mut map = LOCAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = map.get_mut(&node_id) {
+        if *count > 1 {
+            *count -= 1;
+        } else {
+            map.remove(&node_id);
+        }
+    }
+}
+
+/// PURE: whether a writer should ring [`RMW_GRAPH_CHANGE_SERVICE_NAME`].
+///
+/// `total_listeners` is the change service's current listener count and
+/// `local_watchers` is the number of listeners opened by THIS
+/// `TransportManager`. Ringing only when `total_listeners > local_watchers`
+/// avoids a self-wake when no remote watcher is present, while waking every
+/// remote watcher as soon as one is listening.
+#[must_use]
+pub(crate) fn should_notify_remote_watchers(total_listeners: usize, local_watchers: usize) -> bool {
+    total_listeners > local_watchers
+}
+
 /// The listener a writer's pump waits on and the notifier its teardown rings.
 fn open_writer_doorbell(
     node: &Node<CerService>,
@@ -863,6 +949,11 @@ struct WriterPorts {
     writer_id: u128,
 }
 
+struct ChangeNotifyPorts {
+    factory: iceoryx2::service::port_factory::event::PortFactory<CerService>,
+    notifier: Notifier<CerService>,
+}
+
 struct WriterState {
     /// `(topic, type_name)` to the number of local endpoints that use it.
     pairs: BTreeMap<(String, String), usize>,
@@ -875,6 +966,9 @@ struct WriterState {
     /// The part the next send starts at; see [`send_window`].
     cursor: usize,
     ports: Option<WriterPorts>,
+    /// Notifier on [`RMW_GRAPH_CHANGE_SERVICE_NAME`], opened lazily on the
+    /// first graph transition.
+    change_ports: Option<ChangeNotifyPorts>,
     /// Frames sent so far, raised once per send when the send ends.
     frames_sent: u64,
     /// When set, the pump sends only after a ring. The pump reads it under
@@ -883,6 +977,7 @@ struct WriterState {
     timed_sends_held: bool,
     open_failures: FailureRegimeLatch,
     send_failures: FailureRegimeLatch,
+    change_failures: FailureRegimeLatch,
 }
 
 impl WriterState {
@@ -971,11 +1066,61 @@ impl WriterState {
         self.frames_sent += count;
         report_recovery(&mut self.send_failures, "send");
     }
+
+    /// Ring [`RMW_GRAPH_CHANGE_SERVICE_NAME`] if any remote watcher is
+    /// listening. Opens the change notifier lazily and retries on failure.
+    fn notify_change(&mut self, transport: &TransportManager, notifies_sent: &AtomicU64) {
+        if self.change_ports.is_none() {
+            let opened =
+                open_change_service(&transport.node).and_then(|factory| {
+                    let notifier = factory.notifier_builder().create().map_err(|e| {
+                        TransportError::Internal {
+                            reason: format!(
+                                "rmw graph registry: could not create the change notifier: {e:?}"
+                            ),
+                        }
+                    })?;
+                    Ok((factory, notifier))
+                });
+            match opened {
+                Ok((factory, notifier)) => {
+                    self.change_ports = Some(ChangeNotifyPorts { factory, notifier });
+                    report_recovery(&mut self.change_failures, "change_open");
+                }
+                Err(e) => {
+                    report_failure(&mut self.change_failures, "change_open", &e.to_string());
+                    return;
+                }
+            }
+        }
+        let Some(ports) = &self.change_ports else {
+            return;
+        };
+        let total_listeners = ports.factory.dynamic_config().number_of_listeners();
+        let local_watchers = local_watcher_count(transport.node.id().value());
+        if !should_notify_remote_watchers(total_listeners, local_watchers) {
+            return;
+        }
+        match ports.notifier.notify() {
+            Ok(_) => {
+                notifies_sent.fetch_add(1, Ordering::Relaxed);
+                report_recovery(&mut self.change_failures, "change_notify");
+            }
+            Err(e) => {
+                report_failure(
+                    &mut self.change_failures,
+                    "change_notify",
+                    &format!("{e:?}"),
+                );
+            }
+        }
+    }
 }
 
 struct WriterShared {
     state: Mutex<WriterState>,
     rings_answered: AtomicU64,
+    change_notifies_sent: AtomicU64,
 }
 
 impl WriterShared {
@@ -1049,12 +1194,15 @@ impl RmwGraphWriter {
                     frames: None,
                     cursor: 0,
                     ports: None,
+                    change_ports: None,
                     frames_sent: 0,
                     timed_sends_held: false,
                     open_failures: FailureRegimeLatch::new(),
                     send_failures: FailureRegimeLatch::new(),
+                    change_failures: FailureRegimeLatch::new(),
                 }),
                 rings_answered: AtomicU64::new(0),
+                change_notifies_sent: AtomicU64::new(0),
             }),
             transport,
         }
@@ -1077,7 +1225,7 @@ impl RmwGraphWriter {
             .or_insert(0);
         *count += 1;
         let changed = *count == 1;
-        self.sync(state, changed);
+        self.sync(state, changed, true);
         Ok(())
     }
 
@@ -1087,18 +1235,18 @@ impl RmwGraphWriter {
     pub fn remove(&self, topic: &str, type_name: &str) {
         let mut state = self.shared.lock();
         let key = (topic.to_string(), type_name.to_string());
-        let changed = match state.pairs.get_mut(&key) {
+        let (changed, removed) = match state.pairs.get_mut(&key) {
             Some(count) if *count > 1 => {
                 *count -= 1;
-                false
+                (false, true)
             }
             Some(_) => {
                 state.pairs.remove(&key);
-                true
+                (true, true)
             }
-            None => false,
+            None => (false, false),
         };
-        self.sync(state, changed);
+        self.sync(state, changed, removed);
     }
 
     /// The writer identity other processes see in this writer's frames (its
@@ -1123,6 +1271,13 @@ impl RmwGraphWriter {
         self.shared.lock().frames_sent
     }
 
+    /// How many cross-process change notifications this writer has sent on
+    /// [`RMW_GRAPH_CHANGE_SERVICE_NAME`].
+    #[must_use]
+    pub fn change_notifies_sent(&self) -> u64 {
+        self.shared.change_notifies_sent.load(Ordering::Relaxed)
+    }
+
     /// Hold or release the sends the pump makes with no ring, so that each
     /// ring a test sends causes exactly one send and nothing else moves
     /// [`frames_sent`](Self::frames_sent). A send that is running when this is
@@ -1133,7 +1288,12 @@ impl RmwGraphWriter {
         self.shared.lock().timed_sends_held = held;
     }
 
-    fn sync(&self, mut state: std::sync::MutexGuard<'_, WriterState>, changed: bool) {
+    fn sync(
+        &self,
+        mut state: std::sync::MutexGuard<'_, WriterState>,
+        changed: bool,
+        notify_change: bool,
+    ) {
         if changed {
             state.snapshot_changed();
         }
@@ -1149,6 +1309,10 @@ impl RmwGraphWriter {
         }
         drop(state);
         self.ensure_pump();
+        if notify_change {
+            let mut state = self.shared.lock();
+            state.notify_change(&self.transport, &self.shared.change_notifies_sent);
+        }
     }
 
     fn ensure_pump(&self) {
@@ -1181,6 +1345,249 @@ impl RmwGraphWriter {
                 });
             }
             Err(e) => report_failure(&mut slot.failures, "pump", &e.to_string()),
+        }
+    }
+}
+
+impl Drop for RmwGraphWriter {
+    fn drop(&mut self) {
+        // Stop the pump first so no background send races teardown.
+        if let Some(handle) = self
+            .pump
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle
+            .take()
+        {
+            drop(handle);
+        }
+        let mut state = self.shared.lock();
+        let had_pairs = !state.pairs.is_empty();
+        // Drop the registry publisher BEFORE notifying watchers so a watcher
+        // that immediately gathers no longer lists this writer.
+        state.ports = None;
+        if had_pairs {
+            state.notify_change(&self.transport, &self.shared.change_notifies_sent);
+        }
+        state.change_ports = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Change watcher (writer -> watcher cross-process graph guard wake)
+// ---------------------------------------------------------------------------
+
+/// Background watcher on [`RMW_GRAPH_CHANGE_SERVICE_NAME`] that invokes a
+/// callback whenever a remote [`RmwGraphWriter`] transitions its graph.
+///
+/// Blocks in `poll(2)` on Unix with a local shutdown doorbell (zero CPU in
+/// steady state, immediate teardown on drop without waking other processes).
+/// Drains every queued notification per wake so bursts coalesce into a single
+/// callback invocation rather than a wake storm.
+pub struct RmwGraphChangeWatcher {
+    exit: Arc<AtomicBool>,
+    #[cfg(unix)]
+    shutdown: Option<Arc<crate::wake::Doorbell>>,
+    wakes: Arc<AtomicU64>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RmwGraphChangeWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RmwGraphChangeWatcher")
+            .field("wakes", &self.wakes())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Owns a change-service [`Listener`] and keeps [`LOCAL_WATCHERS`] accurate
+/// across normal exit, thread-spawn failure, and unwind: decrements the
+/// counter BEFORE dropping `listener` so
+/// `number_of_listeners() >= local_watchers` always holds.
+struct LocalWatcherGuard {
+    _transport: Arc<TransportManager>,
+    node_id: u128,
+    listener: Option<Listener<CerService>>,
+}
+
+impl LocalWatcherGuard {
+    fn new(transport: Arc<TransportManager>, listener: Listener<CerService>) -> Self {
+        let node_id = transport.node.id().value();
+        add_local_watcher(node_id);
+        Self {
+            _transport: transport,
+            node_id,
+            listener: Some(listener),
+        }
+    }
+
+    fn listener(&self) -> &Listener<CerService> {
+        self.listener.as_ref().expect("listener live until drop")
+    }
+}
+
+impl Drop for LocalWatcherGuard {
+    fn drop(&mut self) {
+        remove_local_watcher(self.node_id);
+        self.listener = None;
+    }
+}
+
+impl RmwGraphChangeWatcher {
+    pub(crate) fn start<F>(transport: Arc<TransportManager>, on_change: F) -> TransportResult<Self>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let service = open_change_service(&transport.node)?;
+        let listener =
+            service
+                .listener_builder()
+                .create()
+                .map_err(|e| TransportError::Internal {
+                    reason: format!(
+                        "rmw graph registry: could not create the change listener: {e:?}"
+                    ),
+                })?;
+        let guard = LocalWatcherGuard::new(transport, listener);
+
+        let exit = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicU64::new(0));
+        #[cfg(unix)]
+        let shutdown = crate::wake::Doorbell::new().ok().map(Arc::new);
+
+        let exit_t = Arc::clone(&exit);
+        let wakes_t = Arc::clone(&wakes);
+        #[cfg(unix)]
+        let shutdown_t = shutdown.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("cer-rmw-gwatch".to_string())
+            .spawn(move || {
+                #[cfg(unix)]
+                watch_loop(
+                    &exit_t,
+                    guard.listener(),
+                    shutdown_t.as_deref(),
+                    &wakes_t,
+                    &on_change,
+                );
+                #[cfg(not(unix))]
+                watch_loop_timed(&exit_t, guard.listener(), &wakes_t, &on_change);
+                drop(guard);
+            });
+
+        match spawned {
+            Ok(join) => Ok(Self {
+                exit,
+                #[cfg(unix)]
+                shutdown,
+                wakes,
+                join: Some(join),
+            }),
+            Err(e) => Err(TransportError::Internal {
+                reason: format!(
+                    "rmw graph registry: could not spawn the change watcher thread: {e}"
+                ),
+            }),
+        }
+    }
+
+    /// How many coalesced remote graph-change batches this watcher has
+    /// observed and forwarded to its callback.
+    #[must_use]
+    pub fn wakes(&self) -> u64 {
+        self.wakes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for RmwGraphChangeWatcher {
+    fn drop(&mut self) {
+        self.exit.store(true, Ordering::Release);
+        #[cfg(unix)]
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.ring();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn watch_loop(
+    exit: &AtomicBool,
+    listener: &Listener<CerService>,
+    shutdown: Option<&crate::wake::Doorbell>,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    let Some(shutdown) = shutdown else {
+        watch_loop_timed(exit, listener, wakes, on_change);
+        return;
+    };
+    use iceoryx2_bb_posix::file_descriptor::FileDescriptorBased;
+    // SAFETY: `listener` stays live for the entire duration of `watch_loop` and
+    // is never closed while watched by `wake_set`.
+    let listener_fd = unsafe { listener.file_descriptor().native_handle() };
+    let mut wake_set = crate::wake::FdWakeSet::new();
+    wake_set.watch(listener_fd);
+    wake_set.watch(shutdown.poll_fd());
+    let mut drain_failures = FailureRegimeLatch::new();
+
+    while !exit.load(Ordering::Acquire) {
+        let outcome = wake_set.wait(WATCHER_POLL_CAP);
+        if exit.load(Ordering::Acquire) {
+            break;
+        }
+        if outcome == crate::wake::FdWake::Fired {
+            if wake_set.fired().contains(&1) {
+                shutdown.drain();
+                if exit.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if wake_set.fired().contains(&0) {
+                match listener.try_wait(|_| {}) {
+                    Ok(count) => {
+                        report_recovery(&mut drain_failures, "change_watch_drain");
+                        if count > 0 {
+                            wakes.fetch_add(1, Ordering::Relaxed);
+                            on_change();
+                        }
+                    }
+                    Err(e) => {
+                        report_failure(&mut drain_failures, "change_watch_drain", &e.to_string());
+                        std::thread::sleep(WATCHER_ERROR_BACKOFF);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn watch_loop_timed(
+    exit: &AtomicBool,
+    listener: &Listener<CerService>,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    let mut wait_failures = FailureRegimeLatch::new();
+    while !exit.load(Ordering::Acquire) {
+        match listener.timed_wait(|_| {}, WATCHER_FALLBACK_POLL) {
+            Ok(count) => {
+                report_recovery(&mut wait_failures, "change_watch_wait");
+                if exit.load(Ordering::Acquire) {
+                    break;
+                }
+                if count > 0 {
+                    wakes.fetch_add(1, Ordering::Relaxed);
+                    on_change();
+                }
+            }
+            Err(e) => {
+                report_failure(&mut wait_failures, "change_watch_wait", &e.to_string());
+                std::thread::sleep(WATCHER_ERROR_BACKOFF);
+            }
         }
     }
 }
@@ -1974,10 +2381,39 @@ mod tests {
     fn service_names_carry_no_data_suffix() {
         assert!(!RMW_GRAPH_REGISTRY_SERVICE_NAME.ends_with("/data"));
         assert!(!RMW_GRAPH_DOORBELL_SERVICE_NAME.ends_with("/data"));
+        assert!(!RMW_GRAPH_CHANGE_SERVICE_NAME.ends_with("/data"));
         assert_ne!(
             RMW_GRAPH_REGISTRY_SERVICE_NAME,
             RMW_GRAPH_DOORBELL_SERVICE_NAME
         );
+        assert_ne!(
+            RMW_GRAPH_REGISTRY_SERVICE_NAME,
+            RMW_GRAPH_CHANGE_SERVICE_NAME
+        );
+        assert_ne!(
+            RMW_GRAPH_DOORBELL_SERVICE_NAME,
+            RMW_GRAPH_CHANGE_SERVICE_NAME
+        );
+    }
+
+    #[test]
+    fn should_notify_remote_watchers_skips_when_no_foreign_listener_exists() {
+        // (total_listeners, local_watchers) -> should_notify
+        let rows = [
+            ((0, 0), false),
+            ((1, 1), false),
+            ((0, 1), false),
+            ((1, 0), true),
+            ((2, 1), true),
+            ((5, 1), true),
+        ];
+        for ((total, local), expected) in rows {
+            assert_eq!(
+                should_notify_remote_watchers(total, local),
+                expected,
+                "total={total} local={local}"
+            );
+        }
     }
 
     #[test]

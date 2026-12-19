@@ -1408,3 +1408,128 @@ fn a_killed_writer_is_not_waited_for_and_its_pairs_are_gone() {
         settled(&[("/parent/odom", &["nav_msgs/msg/Odometry"])])
     );
 }
+
+#[test]
+#[serial]
+fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self() {
+    use cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME;
+    use std::sync::atomic::AtomicUsize;
+
+    let root = IsolatedRoot::mint("rg_chg");
+    let writer_tm = manager("chg_w", &root.config());
+    let watcher_tm = manager("chg_r", &root.config());
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let cb_count = Arc::new(AtomicUsize::new(0));
+    let cb_count_t = Arc::clone(&cb_count);
+    let watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            cb_count_t.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
+        })
+        .expect("start change watcher");
+
+    // No writer yet -> no false wake.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "watcher must not falsely wake with no writer"
+    );
+    assert_eq!(watcher.wakes(), 0);
+
+    // Remote add wakes the watcher.
+    let writer = writer_tm.open_rmw_graph_writer();
+    writer
+        .add("/chatter", "std_msgs/msg/String")
+        .expect("add /chatter");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("remote add must wake watcher");
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[("/chatter", &["std_msgs/msg/String"])])
+    );
+
+    // Steady-state republish (>500ms) and gather doorbell rings must NOT wake watcher.
+    while rx.try_recv().is_ok() {}
+    let wakes_before_idle = watcher.wakes();
+    for _ in 0..3 {
+        assert_eq!(
+            gather(&watcher_tm, None, SETTLE_WINDOW),
+            settled(&[("/chatter", &["std_msgs/msg/String"])])
+        );
+    }
+    assert!(
+        rx.recv_timeout(Duration::from_millis(650)).is_err(),
+        "steady-state republish and gathers must not wake change watcher"
+    );
+    assert_eq!(watcher.wakes(), wakes_before_idle);
+
+    // Remote remove wakes the watcher.
+    writer.remove("/chatter", "std_msgs/msg/String");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("remote remove must wake watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // Burst of 40 rapid transitions coalesces cleanly with no lingering storm.
+    while rx.try_recv().is_ok() {}
+    let wakes_before_burst = watcher.wakes();
+    for i in 0..20 {
+        let t = format!("/burst/{i}");
+        writer.add(&t, "std_msgs/msg/String").expect("burst add");
+        writer.remove(&t, "std_msgs/msg/String");
+    }
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("burst must wake watcher at least once");
+    std::thread::sleep(Duration::from_millis(50));
+    while rx.try_recv().is_ok() {}
+    let wakes_after_burst = watcher.wakes() - wakes_before_burst;
+    assert!(
+        (1..=40).contains(&wakes_after_burst),
+        "burst wakes must be bounded (got {wakes_after_burst})"
+    );
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "no lingering wakes after burst settles"
+    );
+
+    // Dropping a writer with live pairs wakes the watcher.
+    writer.add("/drop_me", "std_msgs/msg/String").expect("add");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("add before drop");
+    while rx.try_recv().is_ok() {}
+    drop(writer);
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("dropping a writer with live pairs must wake watcher");
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+
+    // The change service never surfaces as a user topic.
+    let topics = watcher_tm.list_topics().expect("list topics");
+    assert!(
+        topics
+            .iter()
+            .all(|t| t != RMW_GRAPH_CHANGE_SERVICE_NAME && !t.starts_with("/__cerulion/rmw_graph")),
+        "change service must never list as a topic: {topics:?}"
+    );
+
+    // Drop watcher before testing solo self-notify elision on writer_tm.
+    drop(watcher);
+    let solo_wakes = Arc::new(AtomicUsize::new(0));
+    let solo_wakes_t = Arc::clone(&solo_wakes);
+    let solo_watcher = writer_tm
+        .watch_rmw_graph_changes(move || {
+            solo_wakes_t.fetch_add(1, Ordering::Relaxed);
+        })
+        .expect("solo watcher");
+    let solo_writer = writer_tm.open_rmw_graph_writer();
+    solo_writer
+        .add("/solo", "std_msgs/msg/String")
+        .expect("solo add");
+    solo_writer.remove("/solo", "std_msgs/msg/String");
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        solo_writer.change_notifies_sent(),
+        0,
+        "solo process with no remote watcher skips change notifications"
+    );
+    assert_eq!(solo_watcher.wakes(), 0);
+    assert_eq!(solo_wakes.load(Ordering::Relaxed), 0);
+}
