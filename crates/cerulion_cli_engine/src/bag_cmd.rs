@@ -1221,12 +1221,7 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // second terminal line: the two answer different questions (what was on the
     // wire vs what state was captured) and escalate on different conditions.
     let state = read_state_coverage(&reader, scan.finalized);
-    // The FLASHBACK section. A capture's manifest states what it
-    // CLAIMS to cover and what it actually holds, and until this it was written
-    // into the bag and surfaced by nothing — so the one number that says a
-    // capture covers two seconds of the thirty it advertises was readable only by
-    // opening the JSON by hand.
-    let flashback = read_flashback_manifest(&reader, scan.finalized);
+    let flashback = read_flashback_manifest(&reader);
     // The record-time PRODUCER ATTRIBUTION. Its own block for the same
     // reason the state one has its own: a `__cerulion/frame_producers` channel
     // written into a bag that no shipped command surfaces is a claim nobody can
@@ -1254,7 +1249,16 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     out.push_str(&render_coverage_section(&coverage));
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
-    out.push_str(&render_flashback_section(&flashback));
+    if matches!(flashback, FlashbackReading::Absent)
+        && matches!(&coverage, CoverageReading::Present(c) if c.window_capture)
+    {
+        out.push_str(
+            "\nflashback capture:\n  capture triggers: unknown (capture manifest missing)\n  \
+             recorded replay eligibility: unknown (capture manifest missing)\n",
+        );
+    } else {
+        out.push_str(&render_flashback_section(&flashback));
+    }
     out.push_str(&render_producer_labels_section(&labels));
     out.push_str(&render_absorbance_section(&absorbance));
     out.push_str(&render_ros2_entries_section(&ros2));
@@ -2437,21 +2441,10 @@ pub fn render_state_rings_section(reading: &StateRingsReading) -> String {
 // The capture manifest, as `bag info` reports it
 // ---------------------------------------------------------------------------
 
-/// What `bag info` found when it went looking for a bag's
-/// [`cerulion_bagd::FLASHBACK_ATTACHMENT`].
-///
-/// The same four arms, and the same reasons, as [`StateCoverageReading`]:
-/// "this is not a capture", "the manifest could not be LOOKED AT", "it is there
-/// and unreadable" and "here is what it says" are four situations with four
-/// remedies.
-///
-/// ABSENT claims nothing about the RECORDER, on the state-manifest precedent: an
-/// ordinary recording carries no capture manifest, and neither does a capture
-/// written before these fields existed.
+/// The result of inspecting the bag's embedded Flashback manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashbackReading {
-    /// The bag is FINALIZED and carries no capture manifest — an ordinary
-    /// recording, not a flashback.
+    /// The finalized bag has no capture manifest. This alone does not identify its origin.
     Absent,
     /// The attachment index could not be read, so the manifest could not be
     /// looked at. NOT evidence that none exists.
@@ -2462,12 +2455,9 @@ pub enum FlashbackReading {
     Present(Box<cerulion_bagd::FlashbackManifest>),
 }
 
-/// Read the OPTIONAL capture manifest out of a bag.
-///
-/// WARN-NEVER-REFUSE, the `record_coverage.json` precedent exactly: this is
-/// ADDITIVE reporting, so no failure here may turn a readable bag into an
-/// unreadable one.
-fn read_flashback_manifest(reader: &BagReader, finalized: bool) -> FlashbackReading {
+/// Read the capture manifest, if present, directly from the MCAP.
+/// This reports what the recorder wrote without running or validating replay.
+pub fn read_flashback_manifest(reader: &BagReader) -> FlashbackReading {
     match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
         Ok(Some(att)) => {
             match serde_json::from_slice::<cerulion_bagd::FlashbackManifest>(&att.data) {
@@ -2475,7 +2465,7 @@ fn read_flashback_manifest(reader: &BagReader, finalized: bool) -> FlashbackRead
                 Err(e) => FlashbackReading::Malformed(e.to_string()),
             }
         }
-        Ok(None) if finalized => FlashbackReading::Absent,
+        Ok(None) if reader.has_readable_footer() => FlashbackReading::Absent,
         Ok(None) => FlashbackReading::IndexUnreadable,
         Err(e) => {
             tracing::debug!(
@@ -2500,8 +2490,8 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
         FlashbackReading::Absent | FlashbackReading::IndexUnreadable => String::new(),
         FlashbackReading::Malformed(e) => format!(
             "\nflashback: the bag's `{}` is present but MALFORMED ({}), so what this capture \
-             claims to cover cannot be read. The frames themselves are unaffected — only the \
-             report is unavailable for this bag.\n",
+             claims to cover cannot be read. The frames themselves are unaffected.\n  \
+             capture triggers: unknown\n  recorded replay eligibility: unknown\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT,
             crate::topic_cmd::sanitize_display(e)
         ),
@@ -2509,16 +2499,9 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
     }
 }
 
-/// Render a decoded capture manifest. PURE.
-///
-/// # Why the shortfall gets its own sentence
-///
-/// The CLAIM and the ACHIEVEMENT are two numbers an operator has to subtract,
-/// and a report that offers only the claim hides the shortfall. So the
-/// shortfall is stated in words when there is one, and the block stays a single
-/// quiet line when there is not — a capture that covered everything it promised
-/// should not read like a report about coverage.
 fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
+    use crate::topic_cmd::sanitize_display;
+
     let mut out = String::from("\nflashback capture");
     if let Some(seq) = m.seq {
         out.push_str(&format!(" #{seq}"));
@@ -2527,6 +2510,45 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
         out.push_str(" (PINNED — excluded from retention eviction)");
     }
     out.push_str(":\n");
+
+    match m.causes.as_deref() {
+        None => out.push_str("  capture triggers: unknown (not recorded)\n"),
+        Some([]) => out.push_str("  capture triggers: none recorded\n"),
+        Some(causes) => {
+            out.push_str("  capture triggers:\n");
+            for cause in causes {
+                out.push_str("    ");
+                out.push_str(&sanitize_display(&cause.kind));
+                if !cause.subject.is_empty() {
+                    out.push_str(" [");
+                    out.push_str(&sanitize_display(&cause.subject));
+                    out.push(']');
+                }
+                out.push_str(": ");
+                out.push_str(&sanitize_display(&cause.detail));
+                out.push('\n');
+            }
+        }
+    }
+    let anchor = m.anchor.as_ref();
+    let recorded = anchor.and_then(|anchor| anchor.resimmable);
+    let verdict = match recorded {
+        Some(true) => "yes (replay not run)",
+        Some(false) => "no",
+        None => "unknown (not recorded)",
+    };
+    out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
+    if let Some(reason) = anchor
+        .and_then(|anchor| anchor.resimmable_reason.as_deref())
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        out.push_str(&format!(
+            "  recorded reason: {}\n",
+            sanitize_display(reason)
+        ));
+    } else if recorded.is_some() {
+        out.push_str("  recorded reason: unknown (not recorded)\n");
+    }
 
     // The two spans, and the difference. `None` on either side means the bag
     // predates the field, so nothing is asserted about it rather than a zero
@@ -3120,8 +3142,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             "  this is a FLASHBACK CAPTURE, not a continuous recording: the FRAMES column below \
              is what this WINDOW holds (its recorder kept draining before and after it), and the \
              bag begins no earlier than the window's floor on any topic — so it makes no claim \
-             about the START of any stream. What the capture was ABOUT — its span, its causes \
-             and whether it can be resumed — is in its own `{}`.\n",
+             about the START of any stream. The capture's span, triggers and recorded replay \
+             verdict come from its `{}` attachment.\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT
         ));
     }
