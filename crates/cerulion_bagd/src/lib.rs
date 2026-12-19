@@ -8826,17 +8826,20 @@ fn writer_thread_main(
             )
         }
     };
-    // Shared write step: one batch (possibly empty — the rings-only wake)
-    // through `write_batch`, latching the first error.
+    // Batches and idle closes share the writer's failure latch.
     let do_write = |core: &mut Option<WriterCore>,
                     stored_err: &mut Option<BagdError>,
-                    batch: &WriteBatch| {
+                    batch: Option<&WriteBatch>| {
         // Gated on WRITABILITY, not on `stored_err`. A ring overrun
         // stores an error and stops the run without making the writer unusable,
         // and the salvage hand-off that follows must still be written.
         if writable.load(Ordering::Relaxed) {
             if let Some(c) = core.as_mut() {
-                if let Err(e) = c.write_batch(batch) {
+                let result = match batch {
+                    Some(batch) => c.write_batch(batch),
+                    None => c.close_open_chunk().and_then(|()| c.maybe_rotate()),
+                };
+                if let Err(e) = result {
                     // A RING OVERRUN is a RING failure, not a disk one: the
                     // rings are now retired and the tap half is untouched, so
                     // the writer stays writable for the salvage batch. Any
@@ -8876,16 +8879,21 @@ fn writer_thread_main(
         // ring records must not wait for a tap batch — a timed wake drains them
         // even on a data-silent run (the ring buffers meanwhile; that is the
         // natural backpressure).
-        match rx.recv_timeout(ring_flush_interval) {
+        let until_close = core
+            .as_ref()
+            .filter(|c| stored_err.is_none() && c.writer.open_chunk_bytes() != 0)
+            .map(|c| CHUNK_TIME_FLOOR.saturating_sub(c.last_chunk_flush.elapsed()));
+        let wait = until_close.map_or(ring_flush_interval, |left| left.min(ring_flush_interval));
+        match rx.recv_timeout(wait) {
             Ok(WriterMsg::Batch(batch)) => {
-                do_write(&mut core, &mut stored_err, &batch);
+                do_write(&mut core, &mut stored_err, Some(&batch));
                 // `batch` drops here, releasing every held SHM sample's borrow.
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Rings-only wake: skip entirely when no ring has data (no
-                // empty-chunk churn on quiet runs).
                 if stored_err.is_none() && core.as_ref().is_some_and(WriterCore::rings_have_data) {
-                    do_write(&mut core, &mut stored_err, &empty_batch);
+                    do_write(&mut core, &mut stored_err, Some(&empty_batch));
+                } else if until_close.is_some_and(|left| left <= ring_flush_interval) {
+                    do_write(&mut core, &mut stored_err, None);
                 }
             }
             Ok(WriterMsg::NoteStateRingUnavailable { name, reason }) => match core.as_mut() {
@@ -8955,7 +8963,7 @@ fn writer_thread_main(
                 // invalidates that proof and makes the gate refuse healthy mp
                 // bags.
                 if stored_err.is_none() && core.as_ref().is_some_and(WriterCore::rings_have_data) {
-                    do_write(&mut core, &mut stored_err, &empty_batch);
+                    do_write(&mut core, &mut stored_err, Some(&empty_batch));
                 }
                 // Close the OPEN chunk before snapshotting the counts.
                 // A chunk now spans many batches, so the last one is still open
@@ -19851,8 +19859,8 @@ fn drive_loop(
         if flush_attempted {
             // Hand the batch to the writer thread — the drain never
             // blocks on `writev`. `shutting` forces a blocking hand-off so
-            // the shutdown tail is never dropped. Rotation is writer-thread-
-            // local (inside `write_batch`). This is now the only arm.
+            // the shutdown tail is never dropped. Rotation stays on the
+            // writer thread.
             rec.flush_threaded(shutting)?;
             last_flush = Instant::now();
         }

@@ -89,8 +89,8 @@ upstream `mcap` crate, never only our own reader; the format claim is
   (section 2), so the writer thread is affordable at any
   `subscriber_max_borrowed_samples >= 1`; the tap arming floor is 1.
 - **Chunk timing lives in bagd.** A chunk closes at the size cap or at
-  `CHUNK_TIME_FLOOR_MS`, whichever comes first; the clock is injected here so
-  the format crate stays wall-clock-free.
+  `CHUNK_TIME_FLOOR_MS`, whichever comes first. The time limit still applies
+  when no more tap frames or ring records arrive. The format crate reads no clock.
 - **Per-tap staging bound.** `RECORDING_TAP_STAGING_MAX_BYTES` caps what one
   tap may stage per pass; hitting it stops that tap's drain for the pass
   (never blocking other taps, never evicting) and increments
