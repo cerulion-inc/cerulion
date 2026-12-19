@@ -629,6 +629,20 @@ pub fn stated_coordination(
 /// The remedy a refusal of where a recording begins gives (the free-run
 /// refusals and the frames-begin-late form of [`ResimGap::FrameNotHeld`]): a
 /// recording taken from the run's first step needs no resume.
+/// What to do about a capture that cannot resume mid-run because its run had
+/// more than one state ring.
+///
+/// A single-process capture is NOT a remedy: a run of one executor unit mints no
+/// scheduler trace, so its capture holds none and `bag play --resim` refuses it
+/// too. Re-running from the first step needs a recording of the run. Shared with
+/// `replay_state`'s refusal of the same capture, so the two cannot drift.
+pub const MULTI_RING_ADVICE: &str = "Resuming a capture mid-run is not supported when the run \
+     had more than one state ring, and a capture of a single-process run does not fix that: a \
+     run of one executor unit keeps no scheduler trace, so its capture cannot be re-executed \
+     at all. To re-execute the run, record it from its first step with `cerulion graph run \
+     --record` and give that recording to `cerulion bag play --resim all`. To play this \
+     capture's recorded messages as they are, use `cerulion bag play` on it";
+
 const RECORD_FROM_THE_FIRST_STEP: &str =
     "record the run from its first step with `cerulion graph run --record`";
 
@@ -1235,7 +1249,7 @@ impl ResimGap {
                  index alone, and its assembler groups parts by run, step and node index, and \
                  neither of those keys carries a rank. Every ring numbers its own nodes from 0, \
                  so two producers' first nodes would collide before any join could be consulted. \
-                 Capture a single-process run to get a resimmable bag",
+                 {MULTI_RING_ADVICE}",
                 render_rank_hole(ranks_missing, recorder_roster(*rank_space_walked))
             ),
             Self::AmbiguousRun { runs } => format!(
