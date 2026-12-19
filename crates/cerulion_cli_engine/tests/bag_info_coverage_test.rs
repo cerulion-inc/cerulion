@@ -51,6 +51,15 @@ fn frame(seq: u32) -> Vec<u8> {
 /// Write a finalized bag on [`TOPIC`], carrying `coverage` as the record-coverage
 /// attachment when `Some`.
 fn write_bag(path: &Path, coverage: Option<&cerulion_bagd::RecordCoverage>) {
+    let frames: Vec<_> = (0..4).map(frame).collect();
+    write_bag_with_frames(path, coverage, &frames);
+}
+
+fn write_bag_with_frames(
+    path: &Path,
+    coverage: Option<&cerulion_bagd::RecordCoverage>,
+    frames: &[Vec<u8>],
+) {
     let mut w = BagWriter::create(
         path,
         BagWriterConfig::default(),
@@ -73,9 +82,6 @@ fn write_bag(path: &Path, coverage: Option<&cerulion_bagd::RecordCoverage>) {
         )
         .expect("write coverage attachment");
     }
-    // Frames outlive the chunk closure (the writer borrows them for the whole
-    // scope), so they are built up front.
-    let frames: Vec<Vec<u8>> = (0..4u32).map(frame).collect();
     w.write_chunk(|c| {
         for (seq, f) in frames.iter().enumerate() {
             let seq = seq as u32;
@@ -86,6 +92,70 @@ fn write_bag(path: &Path, coverage: Option<&cerulion_bagd::RecordCoverage>) {
     })
     .expect("write frames");
     w.finalize().expect("finalize");
+}
+
+#[test]
+fn a_flashback_reports_what_it_can_observe_after_a_late_tap() {
+    const CHANNELS_ONLY: &str = "coverage: NO GAPS (channel coverage only)";
+    const FIRST_STAMP: Option<&str> = Some("first observed wire timestamp: 1000000000 ns");
+    const LATE_TAP: &str = "start of stream unknown";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("capture.mcap");
+    let mut coverage = coverage();
+    coverage.window_capture = true;
+    coverage.untapped.clear();
+    coverage.tapped.retain(|topic, _| topic == TOPIC);
+
+    let readable: Vec<_> = (0..4).map(frame).collect();
+    let no_header = [vec![0; 24]];
+    for (frames, late, failures, verdict, observation) in [
+        (
+            &[][..],
+            true,
+            0,
+            CHANNELS_ONLY,
+            Some("no frame observed in this capture"),
+        ),
+        (&readable[..], true, 0, CHANNELS_ONLY, FIRST_STAMP),
+        (&readable, true, 1, "coverage: INCOMPLETE", FIRST_STAMP),
+        (&readable, false, 0, CHANNELS_ONLY, None),
+        (
+            &no_header,
+            true,
+            0,
+            CHANNELS_ONLY,
+            Some("frames observed, but no readable wire timestamp"),
+        ),
+    ] {
+        let tap = coverage.tapped.get_mut(TOPIC).expect("tap");
+        tap.attached_late = late;
+        tap.frames_recorded = frames.len() as u64;
+        coverage.enumeration_failures = failures;
+        write_bag_with_frames(&path, Some(&coverage), frames);
+
+        let text = bag_info(&path);
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("coverage: "))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains(verdict), "{text}");
+        if let Some(observation) = observation {
+            assert!(
+                text.contains(&format!("{TOPIC}: {LATE_TAP}; {observation}")),
+                "{text}"
+            );
+            assert!(
+                text.contains("confirm a test frame appears in a capture"),
+                "{text}"
+            );
+        } else {
+            assert!(!text.contains(LATE_TAP), "{text}");
+        }
+    }
 }
 
 /// A manifest describing the mixed-coverage shape: a declared tap, a discovered one
@@ -270,7 +340,7 @@ fn a_capture_is_held_back_from_complete_while_a_recording_earns_it() {
          claim, so acquiring one must not upgrade it to one: {capture_text}"
     );
     assert!(
-        capture_text.contains("coverage: NO GAPS"),
+        capture_text.contains("coverage: NO GAPS (channel coverage only)"),
         "…and the verdict is WITHHELD, not ABSENT: an absent `coverage:` line already means \
          something else in this block (a caller who opted out of discovery), and one blank \
          meaning two things is what the contradicting-verdict rule forbids: {capture_text}"
