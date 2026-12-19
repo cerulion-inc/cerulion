@@ -94,7 +94,8 @@ pub fn read(reader: &BagReader, manifest: &Value) -> BTreeMap<u32, Checkpoint> {
                 Some(&entry.records),
                 "rank {rank} record count"
             );
-            let mut nodes = saved_nodes.remove(&rank).expect("rank has saved node state");
+            let nodes = saved_nodes.remove(&rank);
+            let mut nodes = nodes.expect("rank has saved node state");
             assert_eq!(
                 nodes.len(),
                 entry.complete,
