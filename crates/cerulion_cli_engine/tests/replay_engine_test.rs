@@ -21118,6 +21118,10 @@ const DECLARED_LITERAL_SHAPE_SITES: &[(&str, &str)] = &[
     ),
     // --- arms that stamp inline, all on `checkpoint_factories` ------------
     (
+        "discovered_state_rings_are_inspectable_but_only_one_can_resume",
+        "the `cp` counter with discovered state rings",
+    ),
+    (
         "a_from_start_bag_that_also_carries_anchors_is_unaffected_by_them",
         "the `cp` counter",
     ),

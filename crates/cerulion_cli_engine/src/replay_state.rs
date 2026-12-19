@@ -224,6 +224,13 @@ pub enum AnchorReadRefusal {
         from_a_capture: bool,
     },
 
+    /// The trace cannot corroborate the state manifest's ownership claims.
+    #[error("cannot verify checkpoint ownership: {detail}. Use a bag with consistent state and trace manifests")]
+    TraceOwnership {
+        /// The unreadable manifest or conflicting worker and node.
+        detail: String,
+    },
+
     /// The anchors at the resume step belong to more than one run.
     #[error(
         "this recording carries anchors from {} runs at step {step} ({}), so which execution the \
@@ -529,6 +536,56 @@ fn index_table(coverage: &StateCoverage) -> Option<BTreeMap<(u32, u32), String>>
     Some(table)
 }
 
+/// A worker gives its trace and state rings the same ordered node list.
+/// Trace manifests can contradict the state join, never supply a missing one.
+fn check_trace_owners(
+    reader: &BagReader,
+    table: &BTreeMap<(u32, u32), String>,
+) -> Result<(), AnchorReadRefusal> {
+    use crate::replay_cmd::{
+        TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX, TRACE_MANIFEST_SUFFIX,
+    };
+    let refusal = |detail| AnchorReadRefusal::TraceOwnership { detail };
+    let mut ranks = BTreeSet::new();
+    let mut owners = BTreeMap::new();
+    for a in reader.attachments().map_err(|e| refusal(e.to_string()))? {
+        let Some(id) = a
+            .name
+            .strip_prefix(TRACE_MANIFEST_PREFIX)
+            .and_then(|name| name.strip_suffix(TRACE_MANIFEST_SUFFIX))
+        else {
+            continue;
+        };
+        let rank = id
+            .parse::<u32>()
+            .map_err(|_| refusal(format!("invalid worker rank in {}", a.name)))?;
+        if rank == DEPARTURE_RING_RANK {
+            continue;
+        }
+        if !ranks.insert(rank) {
+            return Err(refusal(format!("duplicate trace manifest for rank {rank}")));
+        }
+        let trace: TraceManifest = serde_json::from_slice(&a.data)
+            .map_err(|e| refusal(format!("invalid trace manifest for rank {rank}: {e}")))?;
+        for (index, node) in trace.node_ids.into_iter().enumerate() {
+            if owners.insert(node, (rank, index)).is_some() {
+                return Err(refusal(format!(
+                    "duplicate trace node at rank {rank} index {index}"
+                )));
+            }
+        }
+    }
+    for (&(rank, index), node) in table {
+        let owner = owners.get(node);
+        if (owner.is_some() || ranks.contains(&rank)) && owner != Some(&(rank, index as usize)) {
+            return Err(refusal(format!(
+                "the trace disagrees with state node `{node}` at rank {rank} index {index}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The `__cerulion/flashback.json` attachment a Flashback CAPTURE carries.
 ///
 /// A `--record` bag has none, and that absence is the gate on the identity
@@ -697,13 +754,17 @@ fn read_anchors(reader: &BagReader, purpose: AnchorUse) -> Result<BagAnchors, An
         }
         carried => return Err(AnchorReadRefusal::StateRecordFormatTooOld { carried, known }),
     }
-    // THE MIXED IDENTITY REFUSAL, third and last, so the two refusals above keep
+    // Check capture identity before ownership so the two refusals above keep
     // their precedence exactly. A bag that is multi-ring ambiguous or written
     // under an older record format is still refused for THAT, which is the
     // stronger fact: those two say the records cannot be read at all, while this
     // one says they can be read and must not be combined.
     if let Some(captures) = mixed_capture_identities(reader) {
         return Err(AnchorReadRefusal::MixedCaptureIdentity { captures });
+    }
+
+    if !table.is_empty() {
+        check_trace_owners(reader, &table)?;
     }
 
     let mut out = BagAnchors {
@@ -1581,6 +1642,14 @@ mod tests {
         manifest: &str,
         records: &[Vec<u8>],
     ) -> Result<BagAnchors, AnchorReadRefusal> {
+        craft_with_workers(manifest, records, &[])
+    }
+
+    fn craft_with_workers(
+        manifest: &str,
+        records: &[Vec<u8>],
+        workers: &[(u32, &[&str])],
+    ) -> Result<BagAnchors, AnchorReadRefusal> {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("crafted.mcap");
         {
@@ -1598,10 +1667,21 @@ mod tests {
                 manifest.as_bytes(),
             )
             .expect("write the manifest");
+            for (rank, nodes) in workers {
+                let trace = serde_json::json!({"rank": rank, "node_ids": nodes});
+                w.write_attachment(
+                    &format!("__cerulion/trace_manifest_rank{rank}.json"),
+                    "application/json",
+                    0,
+                    0,
+                    &serde_json::to_vec(&trace).unwrap(),
+                )
+                .unwrap();
+            }
             let state_id = w.state_channel_id();
             w.write_chunk(|c| {
                 for (i, r) in records.iter().enumerate() {
-                    c.write_message(state_id, i as u32, 1_000 + i as u64, 1_000 + i as u64, &[r])?;
+                    c.write_message(state_id, i as u32, 1_000, 1_000, &[r])?;
                 }
                 Ok(())
             })
@@ -1648,8 +1728,13 @@ mod tests {
             part(1, 1, RECORD_KIND_FINAL_V2, 21),
             part(0, 1, RECORD_KIND_FINAL_V2, 11),
         ];
-        let read =
-            |cov: &StateCoverage| craft_and_read(&serde_json::to_string(cov).unwrap(), &records);
+        let read = |cov: &StateCoverage| {
+            craft_with_workers(
+                &serde_json::to_string(cov).unwrap(),
+                &records,
+                &[(0, &["alpha"]), (1, &["beta"])],
+            )
+        };
         let anchors = read(&cov).unwrap();
         assert_eq!(
             anchors.node_ranks,
@@ -1699,10 +1784,52 @@ mod tests {
             ),
             Err(AnchorReadRefusal::MixedCaptureIdentity { .. })
         ));
+        let mut swapped = cov.clone();
+        swapped.ring_ranks = BTreeMap::from([("r0".into(), 1), ("r1".into(), 0)]);
+        assert!(matches!(
+            read(&swapped),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        let swapped = serde_json::to_string(&swapped).unwrap();
+        assert!(matches!(
+            craft_with_workers(&swapped, &records, &[(0, &["alpha"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            craft_with_workers(&manifest, &records, &[(0, &["other", "alpha"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        cov.ring_ranks.clear();
+        assert!(matches!(
+            read(&cov),
+            Err(AnchorReadRefusal::MultiRingAmbiguous { .. })
+        ));
+        cov.ring_ranks.insert("r0".into(), 0);
         cov.ring_ranks.insert("r1".into(), 0);
         assert!(matches!(
             read(&cov),
             Err(AnchorReadRefusal::MultiRingAmbiguous { .. })
+        ));
+    }
+
+    #[test]
+    fn a_legacy_single_ring_accepts_only_consistent_trace_owners() {
+        let manifest = serde_json::to_string(&coverage(&[("alpha", Some(0))], 1)).unwrap();
+        let read = |workers: &[(u32, &[&str])]| {
+            craft_with_workers(&manifest, &[this_format_record(0)], workers)
+        };
+        let alpha: &[&str] = &["alpha"];
+        let expected = [1, 2, 3, 4];
+        assert_eq!(read(&[]).unwrap().blobs_at(7, 41)["alpha"], expected);
+        let with_supervisor = read(&[(0, alpha), (u32::MAX, &[])]).unwrap();
+        assert_eq!(with_supervisor.blobs_at(7, 41)["alpha"], expected);
+        assert!(matches!(
+            read(&[(0, alpha), (0, &["other"])]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
+        ));
+        assert!(matches!(
+            read(&[(0, alpha), (1, alpha)]),
+            Err(AnchorReadRefusal::TraceOwnership { .. })
         ));
     }
 
