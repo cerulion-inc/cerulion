@@ -4471,6 +4471,10 @@ capture the recent past. These size that window and its retention. All are
 read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
 
+For a saved Flashback, `cerulion bag info` reports
+[channel coverage](flashback.md#what-a-capture-covers) separately from the
+first observable frames on late taps.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
