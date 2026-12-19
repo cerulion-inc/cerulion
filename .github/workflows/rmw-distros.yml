@@ -320,16 +320,21 @@ jobs:
           echo "POLICY: emulated aarch64 Foxy runs build + symbol audit + staged-library digest + 4 fresh-process rclpy exchanges + the wrong-payload self-test + 3 rclcpp talker/listener pairs; the in-process serial suite is deferred (two of its tests behave differently under emulation; both pass on the amd64 foxy lane in the same run)."
           echo "POLICY detail: rmw_wait_event_test::a_nine_entity_hop_drains_and_probes_only_what_fired breaches its per-hop drain budget under emulation (timing-sensitive)."
           echo "POLICY detail: rmw_shadow_take_test::c_copied_then_malformed_frame_retires_the_shadow_instead_of_recycling_it terminates the harness by SIGBUS under emulation (undiagnosed, under investigation)."
-          bash tools/ci/rmw-distros/gate.sh foxy </dev/null
+          gate_rc=0
+          bash tools/ci/rmw-distros/gate.sh foxy </dev/null || gate_rc=$?
 
           # [rule 46 + teeth] the freshly built .so must be an AArch64 ELF --
           # proves the compile produced arm64 code, not a leaked amd64 artifact.
           # Uses the predicate the self-test proved discriminates.
           so="target/release/librmw_cerulion.so"
+          if [ "$gate_rc" -ne 0 ] && [ ! -f "$so" ]; then
+            exit "$gate_rc"
+          fi
           machine="$(readelf -h "$so" | awk -F: '/Machine:/ {gsub(/^[ \t]+/,"",$2); print $2}')"
           echo "BUILT .so MACHINE: ${machine}"
           is_aarch64_elf "${machine}" || { echo "::error::rule 46: ${so} is NOT an AArch64 ELF (Machine=${machine})"; exit 1; }
           echo "ELF TEETH OK: ${so} is AArch64"
+          exit "$gate_rc"
           CONTAINER
           rc=${PIPESTATUS[0]}
           set -e
