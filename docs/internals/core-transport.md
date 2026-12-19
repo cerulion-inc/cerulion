@@ -481,6 +481,13 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 
 ## Gateway and network plane
 
+- The dynamic egress registration service reserves at least one iceoryx2
+  node slot for each writer and reader port when it is created. A process
+  registers any number of topics through one control publisher. Upgraded
+  readers and writers can join a service created by an older process if it
+  has room. The service keeps its original node limit until its last holder
+  releases it and a new service is created.
+
 - A graph build starts NOTHING network. The graph process is network-free; the gateway
   is a SEPARATE process driven from the pure `compute_gateway_plan` → `GatewayRuntime`.
   Plan derivation: explicit `network:` block ⇒ allow-list egress + topic announce
