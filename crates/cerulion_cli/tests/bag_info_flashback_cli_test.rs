@@ -4,7 +4,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use cerulion_bag::{BagWriter, BagWriterConfig};
+use cerulion_bag::{
+    BagReader, BagWriter, BagWriterConfig, TopicSchema, TraceRingRecord, SCHEDULER_TRACE_TOPIC,
+};
+use cerulion_cli_engine::bag_cmd::{read_flashback_manifest, FlashbackReading};
+use cerulion_core::wire::WireHeader;
 
 fn write_bag(path: &Path, capture: Option<&[u8]>, window_capture: bool) {
     let mut writer = BagWriter::create(path, BagWriterConfig::default(), &[]).unwrap();
@@ -39,11 +43,97 @@ fn write_bag(path: &Path, capture: Option<&[u8]>, window_capture: bool) {
 }
 
 fn info(path: &Path) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
-        .args(["bag", "info"])
-        .arg(path)
+    let mut command = offline_cli();
+    let out = command.args(["bag", "info"]).arg(path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn offline_cli() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cerulion"));
+    command
         .env("CERULION_NETWORK", "off")
-        .env("DO_NOT_TRACK", "1")
+        .env("DO_NOT_TRACK", "1");
+    command
+}
+
+#[test]
+fn a_slice_without_the_source_trace_never_inherits_its_replay_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.mcap");
+    let slice = dir.path().join("slice.mcap");
+    let migrated = dir.path().join("migrated.mcap");
+    let mut writer = BagWriter::create(
+        &source,
+        BagWriterConfig::default(),
+        &[TopicSchema {
+            topic: "/sensor".into(),
+            schema_name: "sensor/Reading".into(),
+            schema_hash: 0xabcd,
+            wire_fixed_size: 41,
+        }],
+    )
+    .unwrap();
+    let manifest = br#"{
+        "causes": [{"kind": "manual", "subject": "", "detail": "calibration"}],
+        "causes_dropped": 4, "causes_dropped_exact": false,
+        "anchor": {"resimmable": true, "resimmable_reason": "Run cerulion bag play <bag> --resim all."}
+    }"#;
+    writer
+        .write_attachment(
+            "__cerulion/flashback.json",
+            "application/json",
+            0,
+            0,
+            manifest,
+        )
+        .unwrap();
+    writer.write_attachment(
+        "graph.yaml", "application/yaml", 0, 0,
+        b"name: legacy\nprefix: replaytest\nnodes:\n  - id: pub1\n    type: test_pub\n    policy:\n      depth: 4\n"
+    ).unwrap();
+    writer
+        .write_scheduler_trace(
+            0,
+            100,
+            100,
+            &TraceRingRecord {
+                step: 0,
+                fire_time_ns: 100,
+                duration_ns: 0,
+                node_idx: 0,
+                global_level: 0,
+                record_type: 1,
+                reserved: 0,
+            },
+        )
+        .unwrap();
+    let mut header = WireHeader::new(0xabcd, 1, 200);
+    header.total_size = (WireHeader::SIZE + 1) as u32;
+    writer
+        .write_message("/sensor", 1, 200, 200, &[header.as_bytes(), &[7]])
+        .unwrap();
+    writer.finalize().unwrap();
+
+    let original = info(&source);
+    assert!(
+        original.contains("recorded replay eligibility: yes (replay not run)"),
+        "{original}"
+    );
+    assert!(
+        original.contains("cerulion bag play <bag> --resim all"),
+        "{original}"
+    );
+    let out = offline_cli()
+        .args(["bag", "slice"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&slice)
+        .args(["--t0", "200"])
         .output()
         .unwrap();
     assert!(
@@ -51,7 +141,105 @@ fn info(path: &Path) -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).unwrap()
+
+    let topics = |path: &Path| {
+        BagReader::open(path)
+            .unwrap()
+            .messages()
+            .unwrap()
+            .map(|message| message.unwrap().topic.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(topics(&source), [SCHEDULER_TRACE_TOPIC, "/sensor"]);
+    assert_eq!(topics(&slice), ["/sensor"]);
+    assert_eq!(
+        BagReader::open(&slice)
+            .unwrap()
+            .attachment("__cerulion/flashback.json")
+            .unwrap()
+            .unwrap()
+            .data,
+        manifest
+    );
+    let out = offline_cli()
+        .args(["bag", "migrate"])
+        .arg(&slice)
+        .arg("-o")
+        .arg(&migrated)
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(topics(&migrated), ["/sensor"]);
+    for path in [&slice, &migrated] {
+        let reader = BagReader::open(path).unwrap();
+        let FlashbackReading::SourceOnly(evidence) = read_flashback_manifest(&reader) else {
+            panic!("a derived bag must mark copied Flashback evidence as source-only");
+        };
+        assert_eq!(evidence.anchor.unwrap().resimmable, Some(true));
+        assert_eq!(
+            (evidence.causes_dropped, evidence.causes_dropped_exact),
+            (Some(4), Some(false))
+        );
+        let report = info(path);
+        assert!(report.contains("flashback source capture:"), "{report}");
+        assert!(report.contains("manual: calibration"), "{report}");
+        assert!(
+            report.contains("omitted distinct triggers: at least 1, at most 4"),
+            "{report}"
+        );
+        assert!(
+            report.contains("replay eligibility: unknown (manifest describes the source capture)"),
+            "{report}"
+        );
+        assert!(!report.contains("eligibility: yes"), "{report}");
+        assert!(!report.contains("--resim"), "{report}");
+    }
+}
+
+#[test]
+fn omitted_triggers_report_exact_counts_and_bounds_without_guessing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&[u8], &str); 6] = [
+        (
+            br#"{"causes_dropped":4,"causes_dropped_exact":true}"#,
+            "omitted distinct triggers: 4 (exact)",
+        ),
+        (
+            br#"{"causes_dropped":4,"causes_dropped_exact":false}"#,
+            "omitted distinct triggers: at least 1, at most 4",
+        ),
+        (
+            br#"{"causes_dropped":4}"#,
+            "omitted distinct triggers: at least 1 (recorded count: 4; exactness unknown)",
+        ),
+        (
+            br#"{"causes":[]}"#,
+            "omitted distinct triggers: unknown (not recorded)",
+        ),
+        (
+            br#"{"causes_dropped":"4","causes_dropped_exact":true,"anchor":{"resimmable":true}}"#,
+            "omitted distinct triggers: unknown",
+        ),
+        (
+            br#"{"causes_dropped":0,"causes_dropped_exact":false}"#,
+            "omitted distinct triggers: unknown (recorded count: 0; exactness unknown)",
+        ),
+    ];
+    for (idx, (manifest, expected)) in cases.into_iter().enumerate() {
+        let bag = dir.path().join(format!("omissions-{idx}.mcap"));
+        write_bag(&bag, Some(manifest), true);
+        let report = info(&bag);
+        assert!(
+            report.lines().any(|line| line.trim() == expected),
+            "{report}"
+        );
+        assert!(!report.contains("eligibility: yes"), "{report}");
+    }
 }
 
 #[test]
@@ -105,6 +293,7 @@ fn a_positive_recorder_verdict_does_not_claim_replay_was_verified() {
         Some(
             br#"{
             "causes": [],
+            "causes_dropped": 0, "causes_dropped_exact": true,
             "anchor": {"resimmable": true, "resimmable_reason": "Trace starts at step 0."}
         }"#,
         ),
@@ -112,6 +301,7 @@ fn a_positive_recorder_verdict_does_not_claim_replay_was_verified() {
     );
     let out = info(&bag);
     assert!(out.contains("capture triggers: none recorded"), "{out}");
+    assert!(!out.contains("omitted distinct triggers"), "{out}");
     assert!(
         out.contains("recorded replay eligibility: yes (replay not run)"),
         "{out}"
@@ -164,4 +354,27 @@ fn missing_or_malformed_capture_evidence_does_not_mean_replay_is_ineligible() {
     let out = info(&bag);
     assert!(!out.contains("capture triggers"), "{out}");
     assert!(!out.contains("recorded replay eligibility"), "{out}");
+}
+
+#[test]
+fn an_unreadable_header_does_not_turn_a_manifest_into_current_file_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("header-unreadable.mcap");
+    write_bag(&bag, Some(br#"{"anchor":{"resimmable":true}}"#), false);
+    let mut bytes = std::fs::read(&bag).unwrap();
+    assert_eq!(bytes[8], 0x01);
+    bytes[8] = 0x80;
+    std::fs::write(&bag, bytes).unwrap();
+    let reader = BagReader::open(&bag).unwrap();
+    assert_eq!(
+        read_flashback_manifest(&reader),
+        FlashbackReading::HeaderUnreadable
+    );
+    let report = info(&bag);
+    assert!(report.contains("MCAP header unreadable"), "{report}");
+    assert!(
+        report.contains("recorded replay eligibility: unknown"),
+        "{report}"
+    );
+    assert!(!report.contains("eligibility: yes"), "{report}");
 }

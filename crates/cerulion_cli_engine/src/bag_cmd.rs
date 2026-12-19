@@ -1246,6 +1246,9 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     let state_rings = read_state_rings(&reader, scan.finalized);
     let ros2 = read_ros2_entries(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
+    if matches!(flashback, FlashbackReading::SourceOnly(_)) {
+        out.push_str("\nRecording metadata below describes the source capture.\n");
+    }
     out.push_str(&render_coverage_section(&coverage));
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
@@ -2451,8 +2454,12 @@ pub enum FlashbackReading {
     IndexUnreadable,
     /// The manifest is present but its JSON did not decode.
     Malformed(String),
-    /// The manifest decoded.
+    /// Recorded claims about this capture. Inspection does not validate them.
     Present(Box<cerulion_bagd::FlashbackManifest>),
+    /// A derived bag copied the manifest. Its claims apply only to the source capture.
+    SourceOnly(Box<cerulion_bagd::FlashbackManifest>),
+    /// The manifest decoded, but the writer header could not be read to establish its scope.
+    HeaderUnreadable,
 }
 
 /// Read the capture manifest, if present, directly from the MCAP.
@@ -2461,7 +2468,13 @@ pub fn read_flashback_manifest(reader: &BagReader) -> FlashbackReading {
     match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
         Ok(Some(att)) => {
             match serde_json::from_slice::<cerulion_bagd::FlashbackManifest>(&att.data) {
-                Ok(m) => FlashbackReading::Present(Box::new(m)),
+                Ok(m) => match reader.header_library().as_deref() {
+                    Some(crate::bag_slice::SLICE_LIBRARY | crate::bag_migrate::MIGRATE_LIBRARY) => {
+                        FlashbackReading::SourceOnly(Box::new(m))
+                    }
+                    Some(_) => FlashbackReading::Present(Box::new(m)),
+                    None => FlashbackReading::HeaderUnreadable,
+                },
                 Err(e) => FlashbackReading::Malformed(e.to_string()),
             }
         }
@@ -2491,18 +2504,29 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
         FlashbackReading::Malformed(e) => format!(
             "\nflashback: the bag's `{}` is present but MALFORMED ({}), so what this capture \
              claims to cover cannot be read. The frames themselves are unaffected.\n  \
-             capture triggers: unknown\n  recorded replay eligibility: unknown\n",
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT,
             crate::topic_cmd::sanitize_display(e)
         ),
-        FlashbackReading::Present(m) => render_flashback_manifest(m),
+        FlashbackReading::Present(m) => render_flashback_manifest(m, false),
+        FlashbackReading::SourceOnly(m) => render_flashback_manifest(m, true),
+        FlashbackReading::HeaderUnreadable => String::from(
+            "\nflashback: cannot tell whether the manifest describes this file (MCAP header unreadable).\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
+        ),
     }
 }
 
-fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
+fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: bool) -> String {
     use crate::topic_cmd::sanitize_display;
 
-    let mut out = String::from("\nflashback capture");
+    let mut out = String::from(if source_only {
+        "\nflashback source capture"
+    } else {
+        "\nflashback capture"
+    });
     if let Some(seq) = m.seq {
         out.push_str(&format!(" #{seq}"));
     }
@@ -2530,24 +2554,41 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
             }
         }
     }
-    let anchor = m.anchor.as_ref();
-    let recorded = anchor.and_then(|anchor| anchor.resimmable);
-    let verdict = match recorded {
-        Some(true) => "yes (replay not run)",
-        Some(false) => "no",
-        None => "unknown (not recorded)",
+    let omissions = match (m.causes_dropped, m.causes_dropped_exact) {
+        (Some(0), Some(true)) => None,
+        (None, _) => Some("unknown (not recorded)".to_string()),
+        (Some(0), _) => Some("unknown (recorded count: 0; exactness unknown)".to_string()),
+        (Some(n), Some(true)) => Some(format!("{n} (exact)")),
+        (Some(n), Some(false)) => Some(format!("at least 1, at most {n}")),
+        (Some(n), None) => Some(format!(
+            "at least 1 (recorded count: {n}; exactness unknown)"
+        )),
     };
-    out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
-    if let Some(reason) = anchor
-        .and_then(|anchor| anchor.resimmable_reason.as_deref())
-        .filter(|reason| !reason.trim().is_empty())
-    {
-        out.push_str(&format!(
-            "  recorded reason: {}\n",
-            sanitize_display(reason)
-        ));
-    } else if recorded.is_some() {
-        out.push_str("  recorded reason: unknown (not recorded)\n");
+    if let Some(omissions) = omissions {
+        out.push_str(&format!("  omitted distinct triggers: {omissions}\n"));
+    }
+    if source_only {
+        out.push_str("  replay eligibility: unknown (manifest describes the source capture)\n");
+    } else {
+        let anchor = m.anchor.as_ref();
+        let recorded = anchor.and_then(|anchor| anchor.resimmable);
+        let verdict = match recorded {
+            Some(true) => "yes (replay not run)",
+            Some(false) => "no",
+            None => "unknown (not recorded)",
+        };
+        out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
+        if let Some(reason) = anchor
+            .and_then(|anchor| anchor.resimmable_reason.as_deref())
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            out.push_str(&format!(
+                "  recorded reason: {}\n",
+                sanitize_display(reason)
+            ));
+        } else if recorded.is_some() {
+            out.push_str("  recorded reason: unknown (not recorded)\n");
+        }
     }
 
     // The two spans, and the difference. `None` on either side means the bag

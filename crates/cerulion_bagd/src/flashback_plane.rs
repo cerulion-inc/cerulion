@@ -2803,6 +2803,12 @@ pub struct FlashbackManifest {
     /// Recorded triggers in the order they were retained. None means no list was recorded.
     #[serde(default)]
     pub causes: Option<Vec<FlashbackTrigger>>,
+    /// Omitted trigger count, which may include repeats.
+    #[serde(default)]
+    pub causes_dropped: Option<u32>,
+    /// Whether the omitted count is exact for distinct triggers.
+    #[serde(default)]
+    pub causes_dropped_exact: Option<bool>,
     /// The recorder's replay evidence. Its presence does not imply a checkpoint was embedded.
     #[serde(default)]
     pub anchor: Option<FlashbackReplayEvidence>,
