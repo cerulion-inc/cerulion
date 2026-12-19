@@ -4472,8 +4472,10 @@ read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
 
 Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
-If a topic recovers and stalls again during that time, the recorder retries
-once at expiry if the stall is still open. A continuous stall does not repeat.
+If the cooldown prevents a new stall from starting a capture, the recorder
+retries once at expiry unless the monitor has cleared that stall. A stall
+that joins an open capture gets no separate retry. A continuous stall does
+not repeat.
 
 | Variable | Meaning |
 |---|---|
