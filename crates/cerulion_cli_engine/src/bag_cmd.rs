@@ -9949,6 +9949,59 @@ mod tests {
         assert!(!skew.contains("the BAG carries its definition"), "{skew}");
     }
 
+    #[test]
+    fn a_saved_msg_with_a_nested_builtin_override_does_not_promise_rendering() {
+        let schemas = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("acme/msg/Velocity.msg", "geometry_msgs/Vector3 linear\n"),
+            (
+                "geometry_msgs/msg/Vector3.msg",
+                "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n",
+            ),
+        ] {
+            let file = schemas.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let (docs, hashes) = crate::schema_serve::build_schema_docs(schemas.path(), None);
+        let catalog = cerulion_bag::BagSchemaCatalog::new(docs, hashes);
+        let hash = catalog
+            .hashes
+            .iter()
+            .find(|h| h.qualified == "acme/Velocity")
+            .unwrap()
+            .schema_hash;
+        let catalog = catalog.closure_for_hashes([hash]);
+        assert!(catalog
+            .docs
+            .iter()
+            .any(|d| d.qualified == "geometry_msgs/Vector3"));
+
+        let mut scan = scan_of(&[("/velocity", 1), ("/local", 1)]);
+        scan.channels[0].schema_name = ATTACH_SCHEMA_NAME.into();
+        scan.channels[0].schema_hash = Some(hash);
+        scan.channels[0].max_frame_len = WireHeader::SIZE + 4 * size_of::<f64>();
+        let report = render_scan(
+            &scan,
+            Path::new("drive.mcap"),
+            &test_walker(),
+            Some(&catalog),
+        );
+        assert!(
+            report
+                .contains("acme/Velocity (resolved by hash)  [from the bag's own schema records]"),
+            "{report}"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("/local ") && line.ends_with("geometry_msgs/Vector3")),
+            "{report}"
+        );
+        assert!(!report.contains("decode and render here"), "{report}");
+        assert!(report.contains("nested types"), "{report}");
+    }
+
     /// A definition the bag carries in a form the VIEWER cannot seed must not be
     /// reported as renderable.
     ///
