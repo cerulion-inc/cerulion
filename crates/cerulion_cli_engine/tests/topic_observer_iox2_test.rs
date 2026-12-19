@@ -36,6 +36,7 @@ use cerulion_cli_engine::topic_cmd::{
     topic_echo, topic_hz, topic_info, STD_MSGS_STRING_SCHEMA_HASH,
 };
 use cerulion_core::{PubSubEvent, WireHeader};
+use iceoryx2::prelude::PortFactory as _;
 use serial_test::serial;
 
 /// The raw iceoryx2 service policy used by the foreign-writer fixtures.
@@ -114,6 +115,15 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Delivery counts observed by a single raw-iceoryx2 publish + optional notify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublishCounts {
+    /// Subscribers that received the sample from `sample.send()`.
+    recipients: usize,
+    /// Event listeners woken by `notify_with_custom_event_id` (0 when non-notifying).
+    notified: usize,
+}
+
 /// A foreign raw-iceoryx2 writer on `{topic}/data` (+ optionally
 /// `{topic}/event`). Holding the node/services/ports alive keeps the
 /// topic discoverable by `topic list` for the whole test.
@@ -127,7 +137,7 @@ struct RawTopicWriter {
     /// Present only for the NOTIFYING fixture; `None` = pure data writer
     /// (the adversarial timeout-drain case).
     notifier: Option<iceoryx2::port::notifier::Notifier<RawService>>,
-    _event_service: Option<iceoryx2::service::port_factory::event::PortFactory<RawService>>,
+    event_service: Option<iceoryx2::service::port_factory::event::PortFactory<RawService>>,
 }
 
 impl RawTopicWriter {
@@ -183,15 +193,14 @@ impl RawTopicWriter {
             _data_service: data_service,
             publisher,
             notifier,
-            _event_service: event_service,
+            event_service,
         }
     }
 
-    /// Publish one wire frame into `{topic}/data` and return how many
-    /// subscribers the send reached. Rings the `SentSample` event ONLY if this
-    /// writer was built notifying; the adversarial fixture never notifies,
-    /// forcing the observer's timeout-drain path.
-    fn publish(&self, frame: &[u8]) -> usize {
+    /// Publish one wire frame into `{topic}/data` and return both the number of
+    /// subscriber recipients (`sample.send()`) and the number of event
+    /// listeners notified (`notify_with_custom_event_id`, 0 when non-notifying).
+    fn publish_with_counts(&self, frame: &[u8]) -> PublishCounts {
         let mut sample = self
             .publisher
             .loan_slice_uninit(frame.len())
@@ -202,14 +211,61 @@ impl RawTopicWriter {
         }
         // SAFETY: bytes [0, frame.len()) were all initialized above.
         let sample = unsafe { sample.assume_init() };
-        let reached = sample.send().expect("raw publisher send");
+        let recipients = sample.send().expect("raw publisher send");
 
-        if let Some(notifier) = &self.notifier {
+        let notified = if let Some(notifier) = &self.notifier {
             notifier
                 .notify_with_custom_event_id(PubSubEvent::SentSample.into())
-                .expect("raw notify SentSample");
+                .expect("raw notify SentSample")
+        } else {
+            0
+        };
+        PublishCounts {
+            recipients,
+            notified,
         }
-        reached
+    }
+
+    /// Publish one wire frame into `{topic}/data` and return how many
+    /// subscribers the send reached. Rings the `SentSample` event ONLY if this
+    /// writer was built notifying; the adversarial fixture never notifies,
+    /// forcing the observer's timeout-drain path.
+    fn publish(&self, frame: &[u8]) -> usize {
+        self.publish_with_counts(frame).recipients
+    }
+
+    /// Live count of event listeners currently registered on `{topic}/event`
+    /// (0 when this writer was built non-notifying).
+    fn connected_listeners(&self) -> usize {
+        self.event_service
+            .as_ref()
+            .map_or(0, |svc| svc.dynamic_config().number_of_listeners())
+    }
+
+    /// Wait until both the data publisher has connected to at least `n`
+    /// subscribers AND `{topic}/event` has at least `n` listeners attached.
+    /// `CerulionSubscriber` creates its data subscriber before its event
+    /// listener, so waiting on the subscriber alone can still race the first
+    /// notification.
+    fn await_notified_reader(
+        &self,
+        n: usize,
+        deadline: std::time::Instant,
+        abort: impl Fn() -> bool,
+    ) -> bool {
+        while self
+            .publisher
+            .number_of_connected_subscribers()
+            .expect("raw publisher connection update")
+            < n
+            || self.connected_listeners() < n
+        {
+            if abort() || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
     }
 
     /// [`Self::publish`] for a frame the observer under test must take: a send
@@ -449,6 +505,199 @@ fn spawn_hz(topic: String) -> ObserverThread<ObserverOutcome> {
     })
 }
 
+/// Output sink for the notifying `topic_echo` tests: records every byte
+/// written and signals once per completed YAML document (`---\n`) so the
+/// test waits on actual display instead of a blind sleep.
+struct NotifiedEchoSink {
+    bytes: Vec<u8>,
+    doc_tx: std::sync::mpsc::Sender<()>,
+}
+
+impl std::io::Write for NotifiedEchoSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let before = self.bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        // Count every newly completed `---\n` boundary in the newly appended
+        // region (including one split across two `write` calls).
+        let scan_start = before.saturating_sub(3);
+        let new_docs = self.bytes[scan_start..]
+            .windows(4)
+            .filter(|w| *w == b"---\n")
+            .count();
+        for _ in 0..new_docs {
+            let _ = self.doc_tx.send(());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Shared oracle for the notifying `topic_echo` burst:
+/// every payload `0..expected` displays exactly once, the total count equals
+/// `expected`, the pinned `std_msgs/String` schema line is present, and zero
+/// gap markers are emitted.
+fn verify_distinct_notified_echo_output(out: &str, expected: u32) -> Result<(), String> {
+    for seq in 0..expected {
+        let needle = format!("data: \"obs-notify-{seq}\"");
+        let count = out.matches(&needle).count();
+        if count != 1 {
+            return Err(format!(
+                "payload {seq} must display exactly once (accumulate-all, no \
+                 drain-to-latest, no duplicate); saw {count}:\n{out}"
+            ));
+        }
+    }
+    let total = out.matches("data: \"obs-notify-").count();
+    if total != expected as usize {
+        return Err(format!(
+            "exactly the {expected} published frames must display; saw {total}:\n{out}"
+        ));
+    }
+    let schema_needle = format!("schema=0x{STD_MSGS_STRING_SCHEMA_HASH:016x}");
+    if !out.contains(&schema_needle) {
+        return Err(format!(
+            "echo must print the wire header schema line ({schema_needle}); got:\n{out}"
+        ));
+    }
+    // Negative gap pin: a CONSECUTIVE stream must emit ZERO gap
+    // markers - kills a `missed > 0` -> `missed >= 0` mutation that would
+    // spam "[gap: 0 frame(s) missed ...]" after every frame.
+    let gaps = out.matches("[gap: ").count();
+    if gaps != 0 {
+        return Err(format!(
+            "a gap-free consecutive stream must print NO gap markers; saw {gaps}:\n{out}"
+        ));
+    }
+    Ok(())
+}
+
+/// Drive a notifying `topic_echo` burst with synchronized subscriber + listener
+/// attachment, per-frame recipient and notification count assertions, output
+/// boundary waiting, and a bounded stop.
+fn run_notified_echo_burst(
+    tag: &str,
+    attach_delay: Duration,
+    publish_seqs: &[u32],
+    expected_documents: usize,
+    tail_timeout: Duration,
+) -> (usize, Duration, String) {
+    let _network = EnvGuard::set("CERULION_NETWORK", "off");
+    let topic = unique_topic(tag);
+    // Create the topic BEFORE the observer so `require_topic_exists` passes.
+    let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
+
+    let (doc_tx, doc_rx) = std::sync::mpsc::channel();
+    let spawn_at = std::time::Instant::now();
+    let handle = {
+        let topic = topic.clone();
+        ObserverThread::spawn(move |running| {
+            if !attach_delay.is_zero() {
+                std::thread::sleep(attach_delay);
+            }
+            let mut sink = NotifiedEchoSink {
+                bytes: Vec::new(),
+                doc_tx,
+            };
+            let res = topic_echo(
+                &topic,
+                None,
+                running,
+                &mut sink,
+                cerulion_cli_engine::topic_cmd::DEFAULT_ECHO_TRUNCATE_LENGTH,
+            );
+            (
+                res,
+                String::from_utf8(sink.bytes).expect("echo output is UTF-8"),
+            )
+        })
+    };
+
+    let attach_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let attached = writer.await_notified_reader(1, attach_deadline, || handle.is_finished());
+    let attach_elapsed = spawn_at.elapsed();
+    if !attached {
+        let (res, out) = handle.finish();
+        res.expect("topic_echo failed before attaching");
+        panic!(
+            "topic_echo subscriber and event listener did not attach to {topic} before deadline; \
+             output:\n{out}"
+        );
+    }
+    assert_eq!(
+        writer.connected_listeners(),
+        1,
+        "exactly 1 event listener must be attached on {topic}"
+    );
+
+    // Publish the frames as a BURST (back-to-back, one notify each): several
+    // frames are queued by the time echo wakes, so accumulate-all vs
+    // drain-to-latest is genuinely discriminated.
+    for &seq in publish_seqs {
+        let counts = writer.publish_with_counts(&build_string_frame(
+            seq,
+            1_000 + seq as u64,
+            &format!("obs-notify-{seq}"),
+        ));
+        assert_eq!(
+            counts.recipients, 1,
+            "frame {seq} must reach exactly 1 echo subscriber on {topic}"
+        );
+        assert_eq!(
+            counts.notified, 1,
+            "frame {seq} must notify exactly 1 echo event listener on {topic}"
+        );
+    }
+
+    // Wait for every published frame to display with a generous bounded
+    // deadline so a slow runner finishing schema-walker setup does not race
+    // the output sink. When expecting more documents than were published
+    // (negative control), follow with a short bounded tail wait to confirm no
+    // missing frame materializes before stopping.
+    let delivered_target = publish_seqs.len().min(expected_documents);
+    let delivered_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen_docs = 0usize;
+    while seen_docs < delivered_target && !handle.is_finished() {
+        let remaining = delivered_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match doc_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(()) => seen_docs += 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if seen_docs < expected_documents && !tail_timeout.is_zero() {
+        let tail_deadline = std::time::Instant::now() + tail_timeout;
+        while seen_docs < expected_documents && !handle.is_finished() {
+            let remaining = tail_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match doc_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(()) => seen_docs += 1,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    let stop_at = std::time::Instant::now();
+    let (res, out) = handle.finish();
+    let stop_elapsed = stop_at.elapsed();
+    res.expect("topic_echo must return Ok on a live topic");
+    // Bounded stop: 2x the 1000ms OBSERVER_HEARTBEAT, matching Test 1b.
+    assert!(
+        stop_elapsed < Duration::from_millis(2000),
+        "topic_echo must stop within 2x observer heartbeat after running=false; took {stop_elapsed:?}"
+    );
+
+    (seen_docs, attach_elapsed, out)
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Test 1a (behavioral + ACCUMULATE-ALL): a NOTIFYING publisher's frames
 // are ALL echoed — N DISTINCT payloads, each displayed exactly once
@@ -458,56 +707,83 @@ fn spawn_hz(topic: String) -> ObserverThread<ObserverOutcome> {
 #[test]
 #[serial]
 fn echo_displays_all_distinct_notified_frames_exactly_once() {
-    let topic = unique_topic("echo_flow");
-    // Create the topic BEFORE the observer so `require_topic_exists` passes.
-    let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
-
-    let handle = spawn_echo(topic.clone());
-
-    // Let the subscriber attach, then publish N DISTINCT payloads as a
-    // BURST (back-to-back, one notify each): several frames are queued by
-    // the time echo wakes, so accumulate-all vs drain-to-latest is
-    // genuinely discriminated.
     const N: u32 = 5;
-    std::thread::sleep(Duration::from_millis(500));
-    for seq in 0..N {
-        writer.publish(&build_string_frame(
-            seq,
-            1_000 + seq as u64,
-            &format!("obs-notify-{seq}"),
-        ));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-
-    let (res, out) = handle.finish();
-    res.expect("topic_echo must return Ok on a live topic");
-
-    // Hand oracle: EVERY distinct payload appears EXACTLY once.
-    for seq in 0..N {
-        let needle = format!("data: \"obs-notify-{seq}\"");
-        let count = out.matches(&needle).count();
-        assert_eq!(
-            count, 1,
-            "payload {seq} must display exactly once (accumulate-all, no \
-             drain-to-latest, no duplicate); saw {count}:\n{out}"
-        );
-    }
-    assert_eq!(
-        out.matches("data: \"obs-notify-").count(),
+    let seqs: Vec<u32> = (0..N).collect();
+    let (seen_docs, _attach_elapsed, out) = run_notified_echo_burst(
+        "echo_flow",
+        Duration::ZERO,
+        &seqs,
         N as usize,
-        "exactly the {N} published frames must display; got:\n{out}"
+        Duration::ZERO,
+    );
+    assert_eq!(
+        seen_docs, N as usize,
+        "all {N} notified YAML documents must flush before stop; saw {seen_docs}:\n{out}"
+    );
+    if let Err(err) = verify_distinct_notified_echo_output(&out, N) {
+        panic!("{err}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Test 1a-late (controlled late-attachment reproduction): an observer
+// whose startup is delayed past the old 500 ms blind-sleep window still
+// receives and displays all five distinct notified frames once attached.
+// ─────────────────────────────────────────────────────────────────────
+#[test]
+#[serial]
+fn echo_displays_all_distinct_notified_frames_after_controlled_late_attachment() {
+    const N: u32 = 5;
+    const LATE_ATTACH_DELAY: Duration = Duration::from_millis(650);
+    let seqs: Vec<u32> = (0..N).collect();
+    let (seen_docs, attach_elapsed, out) = run_notified_echo_burst(
+        "echo_flow_late_attach",
+        LATE_ATTACH_DELAY,
+        &seqs,
+        N as usize,
+        Duration::ZERO,
     );
     assert!(
-        out.contains(&format!("schema=0x{STD_MSGS_STRING_SCHEMA_HASH:016x}")),
-        "echo must print the wire header schema line; got:\n{out}"
+        attach_elapsed >= Duration::from_millis(600),
+        "writer must wait through the controlled late-attachment delay ({LATE_ATTACH_DELAY:?}); \
+         attached in {attach_elapsed:?}"
     );
-    // Negative gap pin: a CONSECUTIVE stream must emit ZERO gap
-    // markers — kills a `missed > 0` → `missed >= 0` mutation that would
-    // spam "[gap: 0 frame(s) missed …]" after every frame.
     assert_eq!(
-        out.matches("[gap: ").count(),
-        0,
-        "a gap-free consecutive stream must print NO gap markers; got:\n{out}"
+        seen_docs, N as usize,
+        "all {N} notified YAML documents must flush after late attachment; saw {seen_docs}:\n{out}"
+    );
+    if let Err(err) = verify_distinct_notified_echo_output(&out, N) {
+        panic!("{err}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Test 1a-neg (negative control): when one of the five frames is not
+// delivered, the bounded wait expires without hanging, echo still stops
+// within its bounded window, and the shared oracle rejects the output
+// naming the missing payload.
+// ─────────────────────────────────────────────────────────────────────
+#[test]
+#[serial]
+fn echo_notified_oracle_rejects_missing_delivered_frame() {
+    const N: u32 = 5;
+    // Deliver only 4 of the 5 frames (omit payload 4).
+    let (seen_docs, _attach_elapsed, out) = run_notified_echo_burst(
+        "echo_flow_missing_frame",
+        Duration::ZERO,
+        &[0, 1, 2, 3],
+        N as usize,
+        Duration::from_millis(250),
+    );
+    assert_eq!(
+        seen_docs, 4,
+        "only the 4 delivered frames may display; saw {seen_docs}:\n{out}"
+    );
+    let err = verify_distinct_notified_echo_output(&out, N)
+        .expect_err("oracle must reject output missing payload 4");
+    assert!(
+        err.contains("payload 4 must display exactly once") && err.contains("saw 0"),
+        "oracle failure must name missing payload 4 with count 0; got: {err}"
     );
 }
 
