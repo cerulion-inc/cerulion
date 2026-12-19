@@ -16296,7 +16296,7 @@ impl Recorder {
     /// hand somebody else's `cerulion flashback` invocation this capture's
     /// verdict. Nobody waits on this one — `publish_outcome` sends it where no
     /// requester is listening, and is a no-op outright when the responder is
-    /// absent — so each confirmed verdict and its possible retry get distinct ids.
+    /// absent. Each confirmed verdict and its possible retry get distinct ids.
     fn service_monitor_verdicts(&mut self, now_ns: u64) {
         use cerulion_core::monitor::MonitorCondition;
 
@@ -16388,7 +16388,7 @@ impl Recorder {
                 tracing::warn!(
                     subject = %frame.request.subject,
                     "flashback: a monitor verdict asked for a capture while a \
-                     previous one was still being written — this verdict is LOST, and \
+                     previous one was still being written. This verdict is LOST, and \
                      the monitor will not ask again until the condition clears and \
                      re-occurs"
                 );
@@ -24858,6 +24858,34 @@ mod flashback_verdict_level_tests {
             h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
             1
         );
+    }
+
+    #[test]
+    #[serial]
+    fn stall_cooldown_does_not_retry_a_stall_that_joined_an_open_capture() {
+        let post_window_ns = 30_000_000_000;
+        let mut h = Harness::with_policy(
+            "joined",
+            TriggerPolicy {
+                post_window_ns,
+                ..Default::default()
+            },
+        );
+        h.stream_then_stall();
+        let first = h.at_ns;
+        h.stream_then_stall();
+        assert!(h.at_ns - first < COOLDOWN_NS);
+        let joined = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        assert_eq!(
+            (joined.requests, joined.captures, joined.coalesced),
+            (2, 1, 1)
+        );
+        h.drive(post_window_ns, false);
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(h.rec.flashback.as_ref().unwrap().trigger_stats(), joined);
     }
 
     #[test]
