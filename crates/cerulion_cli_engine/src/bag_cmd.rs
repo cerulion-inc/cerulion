@@ -10572,6 +10572,7 @@ mod tests {
         multi: bool,
     ) -> cerulion_bagd::TopicHealth {
         cerulion_bagd::TopicHealth {
+            single_observed_writer: None,
             frames_recorded: frames,
             frames_lost: lost,
             gap_events: gaps,

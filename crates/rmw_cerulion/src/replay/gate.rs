@@ -600,12 +600,16 @@ impl GraphAnswers {
     pub(crate) fn new(recs: &[GraphRec]) -> GraphAnswers {
         let mut g = GraphAnswers::default();
         for r in recs {
-            g.queues
-                .entry((r.query, r.name.clone()))
-                .or_default()
-                .push_back(r.clone());
+            g.push(r.clone());
         }
         g
+    }
+
+    pub(crate) fn push(&mut self, record: GraphRec) {
+        self.queues
+            .entry((record.query, record.name.clone()))
+            .or_default()
+            .push_back(record);
     }
 
     /// The next recorded answer, or `None` when the recording has no more.

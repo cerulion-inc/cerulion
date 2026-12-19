@@ -28,6 +28,10 @@ scheduling (drain, staging, chunk timing) lives in `cerulion_bagd`.
   appears mid-run is recorded from that moment. Top-level, never in the arena -
   a pending chunk can be discarded, and the tables must never name a channel the
   data section did not receive. Tables commit only AFTER the bytes are durable.
+- `graph run --record` registers `__cerulion/output_commits` on the first
+  native callback receipt. Each 40-byte record identifies its rank, step,
+  node and graph output index and gives the before/after port commit counters.
+  The receipt is separate from both the scheduler trace and the user frame.
 - A failed write is TERMINAL: the writer latches `BagError::Poisoned` and
   refuses every later call. The ONE exemption is a chunk `writev` that made zero
   progress (the file is untouched, and the recorder's salvage retry needs it);

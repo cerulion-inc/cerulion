@@ -149,6 +149,12 @@ pub fn step_boundary_flags(global_level: u32) -> Result<StepBoundaryFlags, u32> 
 ///   ring; `bagd` co-stamps the ring's header rank uniformly at drain time).
 pub const RECORD_TYPE_READ_OUTCOME: u32 = 6;
 
+/// Private ring envelope for a native output commit range. The recorder writes
+/// this to its own MCAP channel, never to the scheduler trace. `global_level`
+/// identifies the graph output; the low and high halves of `duration_ns` are
+/// the commit counters immediately before and after this callback.
+pub const OUTPUT_COMMIT_RECEIPT_KIND: u32 = u32::from_le_bytes(*b"OutC");
+
 /// Record kind: the fire that STOPPED a node (`trace_format` 12). Pushed on
 /// the node's ring directly after that fire's FIRE record, so the stop's
 /// position among the node's fires of the step is the number of the node's

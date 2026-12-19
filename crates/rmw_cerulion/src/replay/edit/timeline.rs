@@ -493,6 +493,7 @@ mod tests {
                     node: "/cell/rpc".into(),
                 }),
                 Record::Output(OutputRec {
+                    origin: None,
                     k: 5,
                     thread: 0,
                     entity: 1,

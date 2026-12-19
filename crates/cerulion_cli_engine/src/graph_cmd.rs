@@ -8549,6 +8549,7 @@ pub fn graph_run_worker(
                 // refused keeps it (see the reasoning there).
                 if records {
                     configure_recording_runtime_mp(&mut runtime);
+                    runtime.record_native_output_commits();
                 }
                 tracing::info!(
                     group = %plan.group,
@@ -23186,6 +23187,7 @@ fn run_graph_recording(run: RecordingRun) -> CliResult<()> {
         )
     })?;
     runtime.set_trace_ring_producer(trace_producer, &node_ids);
+    runtime.record_native_output_commits();
 
     // ---- (4) Prepare the recording dir + the bagd inputs (out path, ready
     // sentinel, topics-json, env.json) — the shared `prepare_recording_inputs`

@@ -15,6 +15,13 @@ use clap_complete::engine::{ArgValueCandidates, ArgValueCompleter, PathCompleter
 
 use crate::completion;
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum GraphSchedule {
+    Pinned,
+    Rederive,
+}
+
 /// Clap-parseable mirror of the engine's [`EngineTimeSource`].
 /// The engine crate does not depend on `clap`, so the
 /// `ValueEnum` lives here and maps 1:1 to the canonical engine enum.
@@ -710,6 +717,8 @@ impl Commands {
                 Ros2Action::Attach { .. }
                 | Ros2Action::Run { .. }
                 | Ros2Action::Launch { .. } => LongRunning,
+                #[cfg(unix)]
+                Ros2Action::Resim { .. } | Ros2Action::ResimWorker { .. } => LongRunning,
                 Ros2Action::Migrate { .. } => OneShot,
             },
             // The removed-`ros`-family stub and the hidden `pair` stub never
@@ -843,6 +852,36 @@ pub enum TraceAction {
 /// `ros2_run_e2e_test`).
 #[derive(Subcommand)]
 pub enum Ros2Action {
+    /// Replay a graph offline with edited ROS processes and capture their actual outputs.
+    #[cfg(unix)]
+    Resim {
+        /// Name of the workspace graph.
+        #[arg(add = ArgValueCandidates::new(completion::graph_names))]
+        graph: String,
+        /// Versioned recording index whose ros_logs keys are ROS graph node IDs.
+        #[arg(long)]
+        replay_deliveries: PathBuf,
+        /// Original MCAP containing graph boundary frames.
+        #[arg(long)]
+        input_bag: PathBuf,
+        /// New MCAP file for the graph's actual emissions.
+        #[arg(long)]
+        record_out: PathBuf,
+        /// Reuse recorded delivery slots or derive downstream turns for extra emissions.
+        #[arg(long, value_enum)]
+        schedule: GraphSchedule,
+        /// Start the edited suffix at this time in ROS seconds.
+        #[arg(long, value_name = "ROS_SEC", value_hint = clap::ValueHint::Other)]
+        resume_at: Option<String>,
+    },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ResimWorker {
+        graph: PathBuf,
+        #[arg(value_hint = clap::ValueHint::Other)]
+        id: String,
+        input: PathBuf,
+    },
     /// Run a ROS 2 executable on Cerulion transport. Arguments go to `ros2 run`
     /// verbatim, except a leading `--adopt-take`, which this verb REFUSES (exit 69).
     ///

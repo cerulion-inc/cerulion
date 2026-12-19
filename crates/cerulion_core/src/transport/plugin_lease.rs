@@ -37,6 +37,17 @@ impl PluginWireLayout {
     /// Check the entire frame structure before consuming a commit sequence.
     /// The payload is borrowed in place; no bytes are copied or retained.
     pub fn accepts(self, frame: &[u8], total_size: u32) -> bool {
+        self.accepts_frame::<false>(frame, total_size)
+    }
+
+    /// Check an incoming frame. The ROS bridge writes the empty table's
+    /// payload-relative position; native publishers count from the header.
+    /// Only a fixed schema has no entries whose position could change.
+    pub(crate) fn accepts_read(self, frame: &[u8], total_size: u32) -> bool {
+        self.accepts_frame::<true>(frame, total_size)
+    }
+
+    fn accepts_frame<const READING: bool>(self, frame: &[u8], total_size: u32) -> bool {
         let Some(prefix) = self.prefix_len() else {
             return false;
         };
@@ -48,8 +59,11 @@ impl PluginWireLayout {
             return false;
         };
         if header.schema_hash != self.schema_hash
-            || header.offset_table_offset != WireHeader::SIZE as u32 + self.fixed_size
             || header.offset_table_count != self.variable_fields
+            || (header.offset_table_offset != WireHeader::SIZE as u32 + self.fixed_size
+                && !(READING
+                    && self.variable_fields == 0
+                    && header.offset_table_offset == self.fixed_size))
         {
             return false;
         }
@@ -85,6 +99,48 @@ impl PluginWireLayout {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod input_layout_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_empty_table_on_input_accepts_the_payload_relative_offset() {
+        let fixed = PluginWireLayout {
+            schema_hash: 17,
+            fixed_size: 4,
+            variable_fields: 0,
+            alignment: 4,
+        };
+        let dynamic = PluginWireLayout {
+            variable_fields: 1,
+            ..fixed
+        };
+        let mut bytes = [0u8; 52];
+        let mut header = WireHeader::new(17, 0, 0);
+        header.total_size = 44;
+        for (offset, reading, writing) in [
+            (44, true, true),
+            (4, true, false),
+            (0, false, false),
+            (5, false, false),
+        ] {
+            header.offset_table_offset = offset;
+            header.write_to_buf(&mut bytes);
+            assert_eq!(fixed.accepts_read(&bytes[..44], 44), reading);
+            assert_eq!(fixed.accepts(&bytes[..44], 44), writing);
+        }
+        header.total_size = 52;
+        header.offset_table_count = 1;
+        for (offset, accepted) in [(44, true), (4, false)] {
+            header.offset_table_offset = offset;
+            header.write_to_buf(&mut bytes);
+            assert_eq!(dynamic.accepts_read(&bytes, 52), accepted);
+            assert_eq!(dynamic.accepts(&bytes, 52), accepted);
+            assert!(!fixed.accepts_read(&bytes, 52));
+        }
     }
 }
 

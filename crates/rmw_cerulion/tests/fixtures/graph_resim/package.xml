@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>graph_resim_fixture</name>
+  <version>0.0.0</version>
+  <description>Offline replay graph with independent clock and transform executors.</description>
+  <maintainer email="noreply@cerulion.com">Cerulion</maintainer>
+  <license>AGPL-3.0-only</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>rosgraph_msgs</depend>
+  <depend>tf2_msgs</depend>
+  <depend>tf2_ros</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

@@ -411,7 +411,7 @@ unsafe fn take_request_live(
                 return;
             }
             if bridge.unflatten(payload, ros_request) {
-                crate::replay::capture_take_body(payload, envelope.sequence, 0);
+                crate::replay::capture_take_body(payload, envelope.sequence, 0, 0);
                 got = Some(envelope);
                 crate::decode_failure_latch::report_decode_success(
                     &data.decode_failures,
@@ -883,7 +883,7 @@ unsafe fn take_response_live(
                 return;
             }
             if bridge.unflatten(payload, ros_response) {
-                crate::replay::capture_take_body(payload, seq, 0);
+                crate::replay::capture_take_body(payload, seq, 0, 0);
                 got_seq = Some(seq);
                 crate::decode_failure_latch::report_decode_success(
                     &data.decode_failures,
