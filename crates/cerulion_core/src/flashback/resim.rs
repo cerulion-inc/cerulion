@@ -626,9 +626,6 @@ pub fn stated_coordination(
     }
 }
 
-/// The remedy a refusal of where a recording begins gives (the free-run
-/// refusals and the frames-begin-late form of [`ResimGap::FrameNotHeld`]): a
-/// recording taken from the run's first step needs no resume.
 /// What to do about a capture that cannot resume mid-run because its run had
 /// more than one state ring.
 ///
@@ -643,6 +640,9 @@ pub const MULTI_RING_ADVICE: &str = "Resuming a capture mid-run is not supported
      --record` and give that recording to `cerulion bag play --resim all`. To play this \
      capture's recorded messages as they are, use `cerulion bag play` on it";
 
+/// The remedy a refusal of where a recording begins gives (the free-run
+/// refusals and the frames-begin-late form of [`ResimGap::FrameNotHeld`]): a
+/// recording taken from the run's first step needs no resume.
 const RECORD_FROM_THE_FIRST_STEP: &str =
     "record the run from its first step with `cerulion graph run --record`";
 
