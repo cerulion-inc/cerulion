@@ -180,11 +180,17 @@ Open one with `cerulion bag info`. Beyond the frames, a capture carries:
 
 | Attachment | What it holds |
 |---|---|
+| `__cerulion/capture_recorder_health.json` | Recorder totals at capture close, including observations before the retained window. For each topic, `frames_lost` counts missing wire sequences and `gap_events` counts distinct gaps. A gap does not identify its cause. `frames_recorded` counts continuous writes and stays zero without `--record`. |
 | `__cerulion/flashback.json` | What the capture was ABOUT: `causes[]` (each with the `detail` your `--note` became), the window it claimed (`span_ms`) against the window it achieved (`achieved_span_ms`), a `handoff` object saying what this recorder was given, and `anchor.resimmable`, whether `bag play --resim all --verify` can judge this bag: its trace, its checkpoint and every frame its trace reads are in it. |
 | `__cerulion/state_coverage.json` | The node-state side: which nodes have an anchor, and which were skipped and why. Absent when the recorder had nothing to say about the state plane. |
 | `graph.yaml`, `env.json` | The graph as executed and the environment it ran in. Bare names, not `__cerulion/`-prefixed: that namespace is reserved for manifests the recorder mints itself. |
 | `__cerulion/recorder.json` | The host that wrote the bag, so a reader can warn about cross-architecture float skew, and the replay contract its trace is judged under (`trace_format`, `coordination`, `node_external`, `node_inputs`). A run that could not write it into its run directory warns, and a capture of it that carries the trace carries no `graph.yaml` either, so `anchor.resimmable` is false. A capture whose `recorder.json` cannot be read as a JSON object, or stamps a `coordination` this build does not know, is not resimmable either, since `bag play --resim` refuses it. |
 | `__cerulion/trace_manifest_rank<N>.json` | Which node ids the rank's trace records refer to. `bag play --resim` needs it to resolve a FIRE to a node. |
+
+The first sequence a tap sees sets its baseline. Frames before attachment
+and frames that age out of the window do not count as gaps. A zero count
+does not prove a complete capture. Check `gap_detection_disabled_reason`
+for topics with multiple publishers or nonmonotonic sequences.
 
 `anchor.resimmable` is the field to read first: a plain `true`/`false`, always
 present. (The three-valued one is `cerulion flashback`'s own verdict LINE, which

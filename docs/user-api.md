@@ -4471,6 +4471,10 @@ capture the recent past. These size that window and its retention. All are
 read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
 
+Even without `--record`, the capture's `__cerulion/capture_recorder_health.json`
+reports per-topic wire sequence gaps observed since the recorder attached.
+Window retention cuts do not count as gaps.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
