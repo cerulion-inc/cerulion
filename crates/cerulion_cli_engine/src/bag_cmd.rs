@@ -14749,6 +14749,7 @@ mod state_section {
             window_cap_bytes: Some(335_544_320),
             truncated_frames: Some(63_451),
             topics_with_no_frames: Some(4),
+            ..Default::default()
         };
         let out = render_flashback_section(&FlashbackReading::Present(Box::new(short.clone())));
         assert!(out.contains("flashback capture #7"), "{out}");

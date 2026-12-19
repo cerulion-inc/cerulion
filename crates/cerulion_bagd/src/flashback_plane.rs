@@ -2800,6 +2800,34 @@ pub struct FlashbackManifest {
     /// Tapped topics contributing NO frame to the achieved range.
     #[serde(default)]
     pub topics_with_no_frames: Option<u64>,
+    /// Recorded triggers in the order they were retained. None means no list was recorded.
+    #[serde(default)]
+    pub causes: Option<Vec<FlashbackTrigger>>,
+    /// The recorder's replay evidence. Its presence does not imply a checkpoint was embedded.
+    #[serde(default)]
+    pub anchor: Option<FlashbackReplayEvidence>,
+}
+
+/// A trigger recorded in a Flashback capture.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FlashbackTrigger {
+    /// Wire name of the trigger kind. New kinds remain readable.
+    pub kind: String,
+    /// What triggered the capture, if the trigger named a subject.
+    pub subject: String,
+    /// Recorded trigger detail, including an operator note on a manual capture.
+    pub detail: String,
+}
+
+/// The recorder's replay assessment, as carried in the manifest's anchor object.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FlashbackReplayEvidence {
+    /// Recorded eligibility. None means no verdict was recorded.
+    pub resimmable: Option<bool>,
+    /// The recorded reason for the verdict.
+    pub resimmable_reason: Option<String>,
+    /// The end of the range the verdict covers, on the recorded gating clock.
+    pub resim_covered_through_ns: Option<u64>,
 }
 
 pub(crate) fn render_capture_manifest(m: &CaptureManifest<'_>, plane: &FlashbackPlane) -> Vec<u8> {
@@ -3155,6 +3183,22 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("the manifest must be valid JSON: {e}\n{text}"));
         assert_eq!(parsed["causes_dropped_exact"], serde_json::json!(false));
+
+        let manifest: FlashbackManifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            manifest.causes.unwrap(),
+            [FlashbackTrigger {
+                kind: "process_fault".into(),
+                subject: "p1".into(),
+                detail: "worker \"p1\" died\nSIGSEGV".into(),
+            }]
+        );
+        let replay = manifest.anchor.unwrap();
+        assert_eq!(replay.resimmable, Some(false));
+        assert!(replay
+            .resimmable_reason
+            .unwrap()
+            .contains("no scheduler trace"));
     }
 
     /// The exact half of the same claim — without this, the arm above passes
@@ -3739,9 +3783,8 @@ mod tests {
     /// blocks are what makes a manifest self-describing, a reader that has to
     /// tell "no per-rank block because k=1" from "no per-rank block because this
     /// bag predates them" has to guess, and the readers of this bag consume them
-    /// unconditionally. Every typed reader tolerates the addition by construction
-    /// (`FlashbackManifest` names no `anchor` field and sets no
-    /// `deny_unknown_fields`), which
+    /// unconditionally. Typed inspection ignores the per-rank keys in the
+    /// `anchor` object, which
     /// [`a_two_rank_manifest_joins_the_per_rank_block_to_the_untouched_scalars`]
     /// asserts.
     ///
@@ -4190,9 +4233,11 @@ mod tests {
                 "{label}: the LOWER endpoint is still its own field: {text}"
             );
 
-            let reason = parsed["anchor"]["resimmable_reason"]
-                .as_str()
-                .unwrap_or_default();
+            let manifest: FlashbackManifest = serde_json::from_str(&text).unwrap();
+            let replay = manifest.anchor.unwrap();
+            assert_eq!(replay.resimmable, Some(true));
+            assert_eq!(replay.resim_covered_through_ns, Some(9_876));
+            let reason = replay.resimmable_reason.unwrap();
             assert!(
                 reason.contains("9876 ns"),
                 "{label}: the operator-facing sentence names the range too: {reason}"
