@@ -24103,6 +24103,142 @@ mod pre_close_drain_marker_tests {
         }
     }
 
+    fn check_capture_gaps(window_only: bool, paced: bool) {
+        let mgr = isolated_manager("gaps", 2);
+        let topic = "/preclose/gaps";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("continuous.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        cfg.flashback = Some(settings(dir.path(), window_only));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        // Roll one batch out of retention before opening the capture.
+        let start = 31_000_000_000;
+        publisher.publish_raw(&frame(39, 8)).unwrap();
+        assert!(rec.drain_taps().unwrap());
+        rec.harvest_window(1);
+        for seq in 40..=47 {
+            publisher.publish_raw(&frame(seq, 8)).unwrap();
+            if paced || seq == 40 || seq == 43 {
+                assert!(rec.drain_taps().unwrap());
+                rec.harvest_window(start + u64::from(seq));
+            }
+        }
+        if !window_only {
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(start + 48);
+            rec.ensure_writer(true).unwrap();
+            rec.flush_threaded(true).unwrap();
+        }
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("sequence gaps"),
+        };
+        let _ = rec.decide_flashback_request(&request, start + 50);
+        let path = rec
+            .flashback
+            .as_ref()
+            .unwrap()
+            .active_path()
+            .unwrap()
+            .to_owned();
+        rec.service_flashback(start + 51 + POST_WINDOW_NS);
+        let summary = rec.finalize().unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        let index = mcap::Summary::read(&bytes)
+            .unwrap()
+            .expect("finalized MCAP");
+        let sequences: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|m| m.channel.topic == topic)
+            .map(|m| {
+                assert_eq!(m.data.as_ref(), frame(m.sequence, 8));
+                m.sequence
+            })
+            .collect();
+        let health_index = index
+            .attachment_indexes
+            .iter()
+            .find(|a| a.name == CAPTURE_RECORDER_HEALTH_ATTACHMENT)
+            .unwrap();
+        let attachment = mcap::read::attachment(&bytes, health_index).unwrap();
+        let health: RecordHealth = serde_json::from_slice(&attachment.data).unwrap();
+        let (expected, lost, events): (&[u32], _, _) = if paced {
+            (&[40, 41, 42, 43, 44, 45, 46, 47], 0, 0)
+        } else {
+            // The two-slot queue keeps the last two frames of each burst.
+            (&[40, 42, 43, 46, 47], 3, 2)
+        };
+        let row = &health.topics[topic];
+        assert_eq!(sequences, expected);
+        assert_eq!((row.frames_lost, row.gap_events), (lost, events));
+        assert_eq!((row.first_seq, row.last_seq), (Some(39), Some(47)));
+        assert_eq!(summary.frames_lost, lost);
+        assert_eq!(summary.record_health.topics[topic].gap_events, events);
+        assert_eq!(row.frames_recorded, if window_only { 0 } else { 6 });
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_paced_window() {
+        check_capture_gaps(true, true);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_saturated_window() {
+        check_capture_gaps(true, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_count_once_with_continuous_recording() {
+        check_capture_gaps(false, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_keep_wrapping_and_shared_sequences_separate() {
+        let mgr = isolated_manager("streams", 8);
+        let single = "/preclose/wrapping";
+        let shared = "/preclose/shared";
+        let mut a = mgr
+            .create_publisher(single, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut b = mgr
+            .create_publisher(shared, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut multi = TapSpec::attach(shared);
+        multi.multi_publisher = true;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("unused.mcap"),
+            vec![TapSpec::attach(single), multi],
+        );
+        cfg.attached_mid_run = true;
+        cfg.flashback = Some(settings(dir.path(), true));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        for (seq, other) in [(u32::MAX, 10), (0, 40), (2, 90)] {
+            a.publish_raw(&frame(seq, 8)).unwrap();
+            b.publish_raw(&frame(other, 8)).unwrap();
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(other.into());
+        }
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.frames_lost, 1);
+        let rows = &summary.record_health.topics;
+        assert_eq!((rows[single].frames_lost, rows[single].gap_events), (1, 1));
+        assert_eq!((rows[shared].frames_lost, rows[shared].gap_events), (0, 0));
+        assert_eq!(summary.record_coverage.tapped[single].prefix_lost, None);
+    }
+
     /// What one arm does to the tap between the clean pass and the close.
     enum Stimulus {
         /// Arm the one-shot receive fault: the pre-close pass's first
