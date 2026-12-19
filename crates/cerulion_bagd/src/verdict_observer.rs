@@ -135,26 +135,61 @@
 //! used consistently inside its own subsystem and neither is ever compared to the
 //! other.
 //!
-//! # What is deliberately NOT here
+//! # Capture settings
 //!
-//! No new CLI flag, YAML key or env var. `CERULION_FLASHBACK=off` already kills
-//! the plane and therefore this trigger; `CERULION_FLASHBACK_MAX_PER_HOUR`
-//! already throttles it; `CERULION_TOPIC_LIVENESS=off` already disables the
-//! record book, and an operator who turned liveness off getting no verdicts is
-//! the same answer the desk gives.
+//! Stall exclusions apply to automatic stall capture requests only. They do
+//! not change liveness observations or window retention.
+//!
+//! `CERULION_FLASHBACK=off` disables the capture plane.
+//! `CERULION_FLASHBACK_MAX_PER_HOUR` caps automatic captures.
+//! `CERULION_TOPIC_LIVENESS=off` disables the record book and its verdicts.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use cerulion_core::flashback::switch::{TriggerPosture, TriggerSwitch};
 use cerulion_core::flashback::trigger::{CaptureRequest, TriggerKind};
 use cerulion_core::monitor::{
-    Alert, MonitorEngine, MonitorRow, MonitorSample, MONITOR_SAMPLE_INTERVAL_NS,
+    Alert, MonitorCondition, MonitorEngine, MonitorRow, MonitorSample, MONITOR_SAMPLE_INTERVAL_NS,
 };
 use cerulion_core::transport::liveness::{
     read_liveness, DrainObservation, TopicLiveness, TopicLivenessObserver,
 };
 use cerulion_core::transport::TransportManager;
+
+pub(crate) const FLASHBACK_STALL_EXCLUDE_TOPICS_ENV: &str =
+    "CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS";
+
+pub(crate) fn parse_stall_exclusions(raw: Option<&OsStr>) -> BTreeSet<String> {
+    let Some(raw) = raw else {
+        return BTreeSet::new();
+    };
+    let Some(raw) = raw.to_str() else {
+        tracing::warn!(
+            env = FLASHBACK_STALL_EXCLUDE_TOPICS_ENV,
+            "flashback: ignoring stall exclusions because the list is not valid UTF-8"
+        );
+        return BTreeSet::new();
+    };
+    let mut topics = BTreeSet::new();
+    for topic in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+    {
+        if topic.contains('*') {
+            tracing::warn!(
+                env = FLASHBACK_STALL_EXCLUDE_TOPICS_ENV,
+                topic,
+                "flashback: ignoring a stall exclusion; use an exact topic name"
+            );
+        } else {
+            topics.insert(topic.to_owned());
+        }
+    }
+    topics
+}
 
 /// The trigger kind everything this module mints belongs to.
 ///
@@ -332,7 +367,8 @@ pub struct VerdictObserver {
     actions: u64,
     /// This robot's per-condition POSTURE (decisions 110-B + 112-G).
     posture: TriggerPosture,
-    /// Captures WITHHELD by that posture, ever. Unconditional; nothing resets it.
+    stall_exclusions: BTreeSet<String>,
+    /// Captures withheld by the trigger switches or stall exclusions.
     ///
     /// Its own counter rather than a share of `actions`, because a robot whose
     /// `silent` rows are firing steadily and being withheld reads, on every other
@@ -357,6 +393,14 @@ impl VerdictObserver {
     /// here; a test hands one built by hand, which is what keeps the posture arms
     /// free of `set_var` and therefore parallel-safe.
     pub fn with_posture(manager: Arc<TransportManager>, posture: TriggerPosture) -> Self {
+        Self::with_stall_exclusions(manager, posture, BTreeSet::new())
+    }
+
+    pub(crate) fn with_stall_exclusions(
+        manager: Arc<TransportManager>,
+        posture: TriggerPosture,
+        stall_exclusions: BTreeSet<String>,
+    ) -> Self {
         Self {
             liveness: TopicLivenessObserver::new(Arc::clone(&manager)),
             manager,
@@ -366,6 +410,7 @@ impl VerdictObserver {
             passes: 0,
             actions: 0,
             posture,
+            stall_exclusions,
             withheld: 0,
         }
     }
@@ -525,10 +570,16 @@ impl VerdictObserver {
         let mut actions = Vec::new();
         for sample in samples {
             for alert in self.engine.observe(sample) {
-                match admit_action(&alert, self.posture) {
+                let stall_excluded = alert.condition == MonitorCondition::Stalled
+                    && alert.cleared_at_ms.is_none()
+                    && self.stall_exclusions.contains(&alert.topic);
+                let action = if stall_excluded {
+                    None
+                } else {
+                    admit_action(&alert, self.posture)
+                };
+                match action {
                     Some(action) => actions.push(action),
-                    // WITHHELD by this robot's posture. Counted, never silent —
-                    // see the field.
                     None => self.withheld += 1,
                 }
             }
@@ -542,7 +593,7 @@ impl VerdictObserver {
         self.posture
     }
 
-    /// Captures withheld by the posture since this observer opened. Never reset.
+    /// Captures withheld by trigger switches or stall exclusions since this observer opened.
     pub fn withheld(&self) -> u64 {
         self.withheld
     }
@@ -613,6 +664,21 @@ mod tests {
     use cerulion_core::flashback::channel::MAX_FLASHBACK_SUBJECT_LEN;
     use cerulion_core::monitor::MonitorCondition;
     use cerulion_core::LivenessState;
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn stall_exclusions_accept_only_exact_names() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(parse_stall_exclusions(None).is_empty());
+        assert!(parse_stall_exclusions(Some(OsStr::from_bytes(b"/camera/\xff"))).is_empty());
+        assert!(logs_contain("the list is not valid UTF-8"));
+        assert_eq!(
+            parse_stall_exclusions(Some(OsStr::new(" /cam/a, ,*, /cam/*,/cam/a,/cam/b "))),
+            BTreeSet::from(["/cam/a".to_owned(), "/cam/b".to_owned()])
+        );
+        assert!(logs_contain("use an exact topic name"));
+    }
 
     /// A RAISED alert, hand-built — the engine's own shape, minted here so these
     /// arms are oracles rather than a re-run of the engine's tests.
