@@ -32,7 +32,7 @@ firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
 
 - `cargo test -p cerulion_bagd -- --test-threads=1` - serial for a process-GLOBAL panic
   hook, not SHM (each test builds an isolated transport).
-- Rendezvous on `topic_subscriber_count`, never `sleep(...)`: a data-only tap has no back-fill.
+- Wait for `topic_subscriber_count`, never sleep. Only window-only taps may receive history.
 - No wall-clock assertion bands: verdicts and frame-set relations only; every wait is a condition under a seconds-scale ceiling.
 
 ## Gotchas

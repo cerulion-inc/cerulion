@@ -27,7 +27,7 @@
 //! graph, the environment and the scheduler trace, and that is the recording
 //! `cerulion bag play --resim` can re-execute.
 //!
-//! Each tap is a [`DataOnlySubscriber`], which is never sent late-joiner history:
+//! Each continuous recording tap is a [`DataOnlySubscriber`] requesting zero history:
 //! the bag holds the frames published from the moment the tap attached onward.
 //!
 //! Every recorded message's `log_time` and `publish_time` is the wire
@@ -65,18 +65,10 @@
 // Maintainer notes. These continue the module docs above as plain comments, so the
 // rendered front page stays a summary while the detail stays next to the code.
 //
-// No late-joiner history, in detail. A `DataOnlySubscriber` has no notifier and so
-// sends no `SubscriberConnected` event, the signal iceoryx2 publishers use to
-// replay their history ring to a late joiner. The recorder therefore captures ONLY
-// frames published from the moment it attaches onward: any frame a publisher
-// emitted BEFORE the tap attached (including whatever is sitting in the
-// publisher's history ring at attach time) is ABSENT from the bag. `bagd_cli_run`
-// warns about this once per run, gated on tap MODE: only ATTACH-mode taps
-// (`TapSpec.exact == None`, the standalone `--topic` shape, joining already-running
-// publishers) are named. `graph run --record` reaches the same fn as a
-// `--topics-json` subprocess, but its taps are all EXACT-mode and the supervisor
-// holds GO until the taps-ready handshake, so there is no pre-attach history to
-// lose and it stays silent.
+// The absence of a listener only affects notifications. A publisher can send
+// retained frames when it updates connections. Continuous taps explicitly set
+// history_request(0), including when they also feed Flashback. Window-only taps
+// keep the transport default.
 //
 // Record-time producer labels. Several publishers can write ONE topic
 // (`multi_publisher_topics`), and the wire header's `sequence` is a PER-PUBLISHER
@@ -764,20 +756,6 @@ impl TapSpec {
             multi_publisher: false,
         }
     }
-}
-
-/// The ATTACH-mode topics (`exact == None`) among `taps` — exactly the
-/// topics the once-per-run pre-attach-history warn in `bagd_cli_run` names.
-/// Empty ⇒ the warn is suppressed: every tap is exact-mode, the
-/// `graph run --record` subprocess shape, whose supervisor holds GO until the
-/// taps-ready handshake (no pre-attach history to lose). The gate is tap MODE,
-/// never the CLI arg shape — a `--topics-json` file carrying attach-mode taps
-/// still warns for those taps.
-fn attach_mode_topics(taps: &[TapSpec]) -> Vec<&str> {
-    taps.iter()
-        .filter(|t| t.exact.is_none())
-        .map(|t| t.topic.as_str())
-        .collect()
 }
 
 /// The current [`RecordedTopic::format`] contract version.
@@ -2229,39 +2207,6 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => args.topics.into_iter().map(TapSpec::attach).collect(),
     };
-
-    // The recorder taps DATA-ONLY (a `DataOnlySubscriber` has no
-    // notifier, so it sends no `SubscriberConnected` event and never requests
-    // iceoryx2 late-joiner history). An ATTACH-MODE tap (`exact == None`) joins
-    // an already-running publisher, so any frame emitted BEFORE the tap
-    // attached — including whatever sits in the publisher's history ring — is
-    // NOT captured in the bag. Warn ONCE per run, naming exactly the
-    // attach-mode topics. Gate on tap MODE, not the CLI arg shape:
-    // `graph run --record` reaches this same fn as a `cerulion bagd
-    // --topics-json` SUBPROCESS (spawn_bagd_recorder), but its taps are all
-    // EXACT-mode and its supervisor holds GO until the taps-ready handshake —
-    // provably no pre-attach history to lose — so it must stay silent here.
-    // NOTE: this warn is gated on the DECLARED tap set, and a
-    // DISCOVERED tap is attach-mode by construction — so on the path where the
-    // caveat is MOST true (a producer that has been streaming for hours before
-    // the recorder ever saw it) the warn stayed silent, because `config.taps`
-    // holds no attach-mode entry. Discovery is announced separately, per topic,
-    // as it happens (`rescan_discovery` logs each find with `attached_late`), and
-    // the coverage manifest records `attached_late` durably per topic — which is
-    // strictly more informative than one run-level line naming a set that does
-    // not exist yet at this point in startup. The gate is left as-is
-    // deliberately; the real fix was to make the per-topic record carry it,
-    // which `TappedTopic::attached_late` does.
-    let attach_topics = attach_mode_topics(&taps);
-    if !attach_topics.is_empty() {
-        tracing::warn!(
-            topics = ?attach_topics,
-            "bagd attaches DATA-ONLY: it does not request late-joiner history, so frames \
-             published BEFORE this recorder attached (incl. any already in a publisher's \
-             history ring) are NOT in the bag. Only frames from attach onward are recorded — \
-             start bagd before the publishers if you need the earliest frames."
-        );
-    }
 
     let mut attachments = parse_attachments(&args.attach)?;
     // The recorder-identity handoff comes in on its own PATH-only
@@ -4708,25 +4653,14 @@ pub struct TappedTopic {
     /// capture carries no `record_health.json` at all. Said here as well as on
     /// the flag, because the JSON key is where a reader lands.
     pub frames_recorded: u64,
-    /// Whether the tap attached AFTER the recording started — i.e. it was
-    /// discovered by a RESCAN rather than present at arm time.
+    /// The recorder joined a running graph for this declared topic, or found
+    /// the topic on a rescan after arming. Neither case proves a frame was lost.
+    /// Continuous recording excludes earlier frames. Window-only taps may
+    /// receive retained frames, without proving coverage from the first frame.
     ///
-    /// A `true` here is an explicit NO-BACK-FILL marker: this topic is covered
-    /// only from the moment its tap attached, and whatever its producer emitted
-    /// before that is absent from the bag. A data-only tap requests no
-    /// late-joiner history, so there is no mechanism by which it could be
-    /// otherwise — and claiming full coverage for such a topic would be exactly
-    /// the silent dishonesty live discovery closes.
-    ///
-    /// SCOPE of `false`. For a DECLARED tap it means what it says:
-    /// `graph run --record` arms the recorder before releasing the graph to step
-    /// 0, so arm time IS recording start. For a DISCOVERED tap found by the
-    /// ARM-TIME scan it means only "present before this recorder armed" — on the
-    /// shared default namespace that producer may have been streaming for hours
-    /// (another graph, an external publisher), and those earlier frames are not
-    /// in the bag either. Read `false` on a `source: discovered` row as "not
-    /// discovered by a rescan", not as "covered from its first frame". The row
-    /// carries `source` precisely so the two cases are distinguishable.
+    /// A false value alone does not establish that the tap preceded publication.
+    /// Only declared taps with [`RecordCoverage::armed_before_producers`] have
+    /// that guarantee. A source discovered at arm time may already be streaming.
     pub attached_late: bool,
     /// Frames this topic's producer committed BEFORE the first frame in
     /// this bag — a wire-PROVEN head loss. `None` means NO such loss is proven,
@@ -5852,10 +5786,7 @@ struct TapState {
     /// How this topic entered the tap set (caller-named vs discovered
     /// by live enumeration) — reported per topic in the coverage manifest.
     source: TapSource,
-    /// The tap attached after the recording had already started (a
-    /// RESCAN find rather than an arm-time one), so this topic is covered only
-    /// from its attach instant onward. The manifest carries this as an explicit
-    /// no-back-fill marker.
+    /// See [`TappedTopic::attached_late`].
     attached_late: bool,
     /// Frames this tap handed to the writer that were NOT written.
     ///
@@ -10861,8 +10792,7 @@ struct Recorder {
     /// half. A non-terminal reason (budget, a failed attach) is overwritten by a
     /// later scan's verdict and REMOVED entirely if a retry succeeds.
     discovery_ledger: BTreeMap<String, UntappedReason>,
-    /// The ARM-TIME scan is done, so every later find is a LATE attach
-    /// (covered from its attach instant only, never back-filled).
+    /// The arm-time scan is done, so every later find is a late attach.
     discovery_armed: bool,
     /// At least one enumeration SUCCEEDED. The coverage manifest's
     /// `enumerated` flag is this, not the config intent.
@@ -11262,8 +11192,7 @@ fn ring_head_gate(attached_mid_run: bool, ring_rank: u32) -> HeadStepGate {
 /// wrong, and makes the choice something a test can assert on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TapDepthMode {
-    /// The explicit `--record` recorder: CEILING-DEEP, unchanged since the first recorder.
-    /// Lossless-by-provisioning — the replay-grade loss boundary.
+    /// Continuous recording uses the full queue depth and requests zero history.
     Ceiling,
     /// The always-on WINDOW-ONLY recorder: a per-topic byte budget over the real
     /// slot layout. Bounded standing footprint, declared and reported.
@@ -11276,8 +11205,7 @@ enum TapDepthMode {
 /// ONE expression, called by both `open_tap` sites, so an arm-time tap and a
 /// rescan-discovered one on the same recorder can never land on different
 /// contracts. Pure so the gate itself is oracle-testable without a transport —
-/// which matters because the two arms are behaviourally identical on a topic
-/// whose ceiling already sits under the budgeted depth.
+/// which matters because both modes can produce the same queue depth.
 ///
 /// A recorder with NO flashback plane, and a `--record` recorder that has one,
 /// both take `Ceiling`. That is the structural split: the budget is a
@@ -11338,18 +11266,10 @@ fn open_tap(
     // No per-cycle listener drain and no socket buffer deepening are
     // needed.
     //
-    // It is also what makes live discovery safe on a topic nothing knows the
-    // schema of: `create_data_only_subscriber` takes a NAME and nothing else
-    // (every Cerulion data service is `publish_subscribe::<[u8]>()`; the schema
-    // identity rides INSIDE the payload's wire header), so a discovered topic is
-    // tappable without any type knowledge and its schema is learned from the
-    // first frame exactly as an attach-mode tap's is.
-    //
-    // TWO constructors, chosen by MODE. The
-    // `--record` arm is byte-identical to what it has always been — that is what
-    // makes this a split rather than a flag-day on the replay-grade path.
+    // Both constructors open a byte service by name. A discovered topic learns
+    // its schema from the first frame's wire header.
     let sub = match depth_mode {
-        TapDepthMode::Ceiling => mgr.create_data_only_subscriber(topic)?,
+        TapDepthMode::Ceiling => mgr.create_continuous_recording_tap(topic)?,
         TapDepthMode::Budgeted { budget_bytes } => {
             mgr.create_data_only_subscriber_budgeted(topic, budget_bytes)?
         }
@@ -12317,6 +12237,7 @@ impl Recorder {
         // to step 0, so a runtime-registered producer does not exist yet. That is
         // precisely why the later enumerations are the load-bearing half.
         rec.rescan_discovery(mgr);
+        rec.warn_about_history(&rec.taps);
         // Every node the opened rings DECLARE, into the anchor
         // retention. Recorded at OPEN rather than when an anchor lands, because
         // the rank whose absence a capture most needs to report is the one that
@@ -12348,6 +12269,27 @@ impl Recorder {
         // Returns immediately: nothing about the recording waits on it.
         rec.start_schema_resolver();
         Ok(rec)
+    }
+
+    fn warn_about_history(&self, taps: &[TapState]) {
+        if self.window_only() {
+            return;
+        }
+        let topics: Vec<_> = taps
+            .iter()
+            .filter(|tap| {
+                self.tap_basis(tap) == crate::absorbance::LossCountingBasis::PrefixInvisible
+            })
+            .map(|tap| tap.topic.as_str())
+            .collect();
+        if !topics.is_empty() {
+            tracing::warn!(
+                topics = ?topics,
+                "Continuous recording excludes retained frames sent before the recorder connected. \
+                 State such as /tf_static or the robot description may be missing if published only \
+                 before then. Start recording before publication or republish after connection."
+            );
+        }
     }
 
     /// Start the background RESOLVE-OR-DEMAND resolver.
@@ -13327,13 +13269,9 @@ impl Recorder {
             },
         );
 
-        let mut added = 0usize;
+        let first_new = self.taps.len();
         for topic in decision.attach {
-            // A tap opened after the recording started covers its topic only
-            // from HERE — the frames its producer already emitted are gone (a
-            // data-only tap requests no late-joiner history). `attached_late`
-            // carries that into the manifest rather than letting the row imply
-            // full coverage.
+            // A late attachment cannot establish coverage before it opened.
             let attached_late = self.discovery_armed;
             match open_tap(
                 mgr,
@@ -13368,7 +13306,6 @@ impl Recorder {
                         r.note_topic(&topic);
                     }
                     self.taps.push(tap);
-                    added += 1;
                 }
                 Err(e) => {
                     let reason = UntappedReason::AttachFailed {
@@ -13414,8 +13351,11 @@ impl Recorder {
         // window closes by the wall going quiet, not by scans accumulating -
         // which is what lets an event-driven enumeration, silent on a settled
         // machine, release the hold at all.
-        if added > 0 {
+        if self.taps.len() > first_new {
             self.discovery_last_add = Some(Instant::now());
+            if self.discovery_armed {
+                self.warn_about_history(&self.taps[first_new..]);
+            }
         }
     }
 
@@ -14398,8 +14338,8 @@ impl Recorder {
             if tap.learned.is_none() {
                 tracing::warn!(
                     topic = %tap.topic,
-                    "bagd creating bag with a PLACEHOLDER schema for a topic that never sent a \
-                     message (schema_hash 0, name \"unknown\")"
+                    "bagd creating bag with a PLACEHOLDER schema because the recorder has not \
+                     observed a schema on this topic (schema_hash 0, name \"unknown\")"
                 );
             }
         }
@@ -20450,12 +20390,6 @@ mod attach_warn_gate_tests {
         )
     }
 
-    /// The once-per-run pre-attach-history warn names EXACTLY the attach-mode
-    /// taps: all-exact (the `graph run --record` subprocess shape) ⇒ empty ⇒
-    /// warn suppressed; mixed ⇒ only the attach names; all-attach (standalone
-    /// `--topic`) ⇒ all. Hand oracle — kills both polarity inversions (warn on
-    /// graph-record / silent on standalone) and an arg-shape-based gate (a
-    /// topics-json file carrying attach taps must still warn).
     #[test]
     fn the_discovery_default_follows_who_chose_the_tap_set() {
         // The single line the whole discovery fix is gated on. ON for an INFERRED
@@ -23375,8 +23309,7 @@ mod attach_warn_gate_tests {
         discovered.source = TapSource::Discovered;
         assert_eq!(prove_prefix_loss(&discovered), None);
 
-        // (3) ATTACHED LATE: coverage begins at the attach instant by
-        //     construction — a data-only tap requests no back-fill.
+        // (3) Late attachment cannot establish coverage from the first frame.
         let mut late = qualifying_evidence();
         late.attached_late = true;
         assert_eq!(prove_prefix_loss(&late), None);
@@ -23653,23 +23586,6 @@ mod attach_warn_gate_tests {
             Ok(())
         });
     }
-
-    #[test]
-    fn attach_mode_topics_gates_the_warn_by_tap_mode_not_arg_shape() {
-        let all_exact = vec![exact_spec("/a"), exact_spec("/b")];
-        assert!(attach_mode_topics(&all_exact).is_empty());
-
-        let mixed = vec![
-            exact_spec("/a"),
-            TapSpec::attach("/cam/raw"),
-            exact_spec("/b"),
-            TapSpec::attach("/imu"),
-        ];
-        assert_eq!(attach_mode_topics(&mixed), vec!["/cam/raw", "/imu"]);
-
-        let all_attach = vec![TapSpec::attach("/x"), TapSpec::attach("/y")];
-        assert_eq!(attach_mode_topics(&all_attach), vec!["/x", "/y"]);
-    }
 }
 
 // ===========================================================================
@@ -23778,6 +23694,99 @@ mod tap_listener_drain_tests {
                 .collect();
             assert_eq!(frames, [expected]);
         }
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn continuous_taps_skip_retained_frames_at_arm_and_after_file_open() {
+        let mgr = isolated_manager();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("history.mcap");
+        let mut cfg = BagdConfig::new(out.clone(), vec![TapSpec::attach("/initial")]);
+        cfg.discover_live = true;
+        cfg.status_period = None;
+
+        let frame = |seq| {
+            let mut bytes = [0; WireHeader::SIZE + 1];
+            let mut header = WireHeader::new(7, seq, 1000 + u64::from(seq));
+            header.total_size = bytes.len() as u32;
+            header.write_to_buf(&mut bytes);
+            bytes[WireHeader::SIZE] = seq as u8;
+            bytes
+        };
+        let retained = |topic| {
+            let mut publisher = mgr
+                .create_publisher(topic, MaxSliceLen::const_new(64), 2)
+                .unwrap();
+            for seq in [0, 1] {
+                assert_eq!(publisher.publish_raw(&frame(seq)).unwrap(), 0);
+            }
+            publisher
+        };
+        let mut initial = retained("/initial");
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        assert_eq!(initial.publish_raw(&frame(2)).unwrap(), 1);
+        rec.drain_taps().unwrap();
+        rec.ensure_writer(true).unwrap();
+        rec.flush_threaded(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() {
+            assert!(Instant::now() < deadline, "writer did not open the bag");
+            std::thread::yield_now();
+        }
+
+        let mut late = retained("/late");
+        rec.rescan_discovery(&mgr);
+        rec.rescan_discovery(&mgr);
+        logs_assert(|lines| {
+            let warnings: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("excludes retained"))
+                .collect();
+            if warnings.len() == 2
+                && warnings[0].contains("/initial")
+                && warnings[1].contains("/late")
+                && !warnings[1].contains("/initial")
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected one warning per new tap set, got {warnings:?}"
+                ))
+            }
+        });
+        assert_eq!(mgr.topic_subscriber_count_checked("/late"), Some(1));
+        let mut observer = mgr.create_data_only_subscriber("/late").unwrap();
+        for seq in [2, 3] {
+            assert_eq!(late.publish_raw(&frame(seq)).unwrap(), 2);
+        }
+        rec.drain_taps().unwrap();
+        rec.finalize().unwrap();
+
+        // The same publisher supplies its history to a normal data-only observer.
+        let mut samples = Vec::new();
+        for seq in 0..4 {
+            assert_eq!(observer.drain_owned(1, &mut samples).unwrap(), 1);
+            assert_eq!(samples.pop().unwrap().payload(), frame(seq));
+        }
+        let bytes = std::fs::read(out).unwrap();
+        let frames: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(|message| {
+                let m = message.unwrap();
+                assert_eq!(m.data.as_ref(), frame(m.sequence));
+                (m.channel.topic.clone(), m.sequence)
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                ("/initial".into(), 2),
+                ("/late".into(), 2),
+                ("/late".into(), 3)
+            ]
+        );
     }
 
     /// Call-site pin: the recorder's taps are DATA-ONLY subscribers
@@ -24158,6 +24167,69 @@ mod pre_close_drain_marker_tests {
             tap_budget_bytes: cerulion_core::flashback::DEFAULT_FLASHBACK_TAP_BUDGET_MB
                 * 1024
                 * 1024,
+        }
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn flashback_includes_retained_frames_only_in_window_only_mode() {
+        for window_only in [true, false] {
+            let mgr = isolated_manager("history", 16);
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = mgr
+                .create_publisher("/first", MaxSliceLen::const_new(64), 0)
+                .unwrap();
+            let mut late = mgr
+                .create_publisher("/late", MaxSliceLen::const_new(64), 1)
+                .unwrap();
+            assert_eq!(late.publish_raw(&frame(0, 1)).unwrap(), 0);
+            let mut cfg = BagdConfig::new(
+                dir.path().join("continuous.mcap"),
+                vec![TapSpec::attach("/first")],
+            );
+            cfg.flashback = Some(settings(dir.path(), window_only));
+            cfg.discover_live = true;
+            cfg.armed_before_producers = true;
+            let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+            assert_eq!(first.publish_raw(&frame(0, 1)).unwrap(), 1);
+            assert_eq!(late.publish_raw(&frame(1, 1)).unwrap(), 1);
+            rec.drain_taps().unwrap();
+            rec.harvest_window(STARTED_NS / 2);
+            let request = FlashbackRequestFrame {
+                request_id: mint_request_id(),
+                request: CaptureRequest::manual("history"),
+            };
+            let _ = rec.decide_flashback_request(&request, STARTED_NS);
+            let path = rec
+                .flashback
+                .as_ref()
+                .unwrap()
+                .active_path()
+                .unwrap()
+                .to_owned();
+            let due = STARTED_NS + POST_WINDOW_NS + 1;
+            rec.service_flashback(due);
+            rec.resolve_flashback_at_shutdown(due + 1);
+            let bytes = std::fs::read(path).unwrap();
+            let frames: Vec<_> = mcap::MessageStream::new(&bytes)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|m| m.channel.topic == "/late")
+                .map(|m| m.sequence)
+                .collect();
+            if window_only {
+                assert_eq!(frames, [0, 1]);
+                assert!(!logs_contain("excludes retained"));
+            } else {
+                assert_eq!(frames, [1]);
+                logs_assert(|lines| {
+                    match lines.iter().find(|line| line.contains("excludes retained")) {
+                        Some(line) if line.contains("/late") && !line.contains("/first") => Ok(()),
+                        other => Err(format!("expected only the discovered topic, got {other:?}")),
+                    }
+                });
+            }
         }
     }
 

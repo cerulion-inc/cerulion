@@ -125,10 +125,8 @@ fn settings(dir: &Path, window_only: bool, tap_budget_bytes: u64) -> FlashbackSe
 
 /// Run one recorder over one already-provisioned topic and return its summary.
 ///
-/// `publish` frames are sent AFTER the taps-ready handshake, which is the
-/// rendezvous every arm in this crate owes a recorder it spawns: a data-only tap
-/// requests no late-joiner history, so anything published before `setup` returns
-/// is not late, it is gone.
+/// Send frames after the taps-ready handshake. Neither tap mode guarantees
+/// delivery of a frame sent before attachment.
 ///
 /// The recorder is then held open until its OWN status feed reports it has
 /// observed a frame, so no arm below is racing the drive loop. The predicate is

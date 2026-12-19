@@ -319,9 +319,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   listener, no notifier) and is un-attachable to a WaitSet BY TYPE (durable
   compile_fail doctest in `subscriber.rs`). Capture taps (recorder, gateway egress,
   liveness) are data-only so a producer's `number_of_listeners()` never grows and zero
-  failed notifies is structural. Taps have NO history: frames published before
-  tap-attach are gone (drop-to-live is correct for remote viewing; tests must
-  attach-then-publish). Per-tap errors are per-topic NON-FATAL: forward the partial
+  failed notifies is structural. A publisher can deliver retained frames on a
+  connection update without a listener. Only `create_continuous_recording_tap`
+  sets `history_request(0)` among these data-only constructors.
+  Per-tap errors are per-topic NON-FATAL: forward the partial
   drain, drop the tap, re-attach fresh.
 - `DataOnlySubscriber::has_samples()` MUST stay non-consuming: the gateway's
   one-budget-per-pass egress drain closes its liveness baseline on this emptiness query

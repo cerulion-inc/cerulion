@@ -15,9 +15,9 @@
 //! * **Nothing may be published, and no wall may be started, before the
 //!   recorder's READY-FILE appears.** `run_bagd` writes that sentinel the moment
 //!   `Recorder::setup` returns — which is where the data-only TAPS attach and
-//!   where the flashback plane's own clock begins — so before it, a frame lands
-//!   in no queue at all (a tap requests no late-joiner history, so the frame is
-//!   not late, it is GONE) and a wall started at `thread::spawn` measures a
+//!   where the flashback plane's own clock begins — so before it, a frame may
+//!   precede its tap. A window-only tap cannot count on retained frames.
+//!   A wall started at `thread::spawn` measures a
 //!   stretch of time the recorder has not lived through. Both failed on main CI:
 //!   `a_capture_from_a_run_with_no_state_ring_...` failed at "a
 //!   capture with no anchor still carries its frames" (its six frames published

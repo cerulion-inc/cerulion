@@ -962,13 +962,16 @@ written.
 
 ### Loss is reported, never hidden
 
-A data-only tap has no listener, so it is never sent late-joiner history: it
-records only what is published after it attaches. The summary reports bagd's own
-per-topic accounting, rendered from its **per-tap** health record so that:
+Continuous recording requests zero history from each publisher. It excludes
+retained frames sent before the recorder connected to that topic. For example,
+if a publisher sent `/tf_static` or the robot description only at startup,
+the bag may lack that state. Start recording before the first publication or
+republish the state after the recorder connects.
 
-- a **selected-but-silent** topic still gets a row (you can tell "never
-  selected" from "selected but nothing arrived"; on a `-a` capture that is the
-  difference between a working robot and a dead sensor);
+The summary reports what the recorder observed on each topic:
+
+- a **selected-but-silent** topic still gets a row. Zero frames means the
+  recorder observed none. It does not prove the publisher sent nothing;
 - a topic whose loss detection was **disabled** shows `?` rather than `0`.
   bagd zeroes the counters as unattributable when a wire-sequence anomaly
   disables gap detection, and when a topic is declared multi-publisher it never
@@ -1104,10 +1107,11 @@ missing frames are not recoverable from that bag.
 - **`source`**: `declared` (the caller named it) vs `discovered` (live-service
   enumeration found it). A discovered tap is attach-mode by construction, so it
   learns its schema from the first frame.
-- **`attached_late`**: the tap attached *after* the recording started, so its
-  topic is covered only from that instant. A data-only tap requests no
-  late-joiner history, so there is no mechanism by which it could be otherwise;
-  the marker exists so the row cannot be read as full coverage.
+- **`attached_late`**: the tap joined after recording started or the recorder
+  joined a running graph. The marker does not count missing frames. Even a
+  topic present at startup may have published before the recorder connected.
+  Continuous recording excludes those earlier frames. A window-only Flashback
+  may include retained frames, but cannot guarantee the start of the stream.
 - **`untapped`**: every live producer that is NOT in the bag, with its reason:
   `excluded_internal`, `remote_mirror`, `budget_exhausted`,
   `appeared_after_bag_creation`, `attach_failed`. The first two are exclusions
@@ -1132,7 +1136,7 @@ The advice about widening the window applies to the older recorder:
 record coverage: 2 topic(s) tapped (1 declared, 1 discovered); live-service enumeration RAN.
 TOPIC                                       FRAMES  TAPPED VIA
 /imu                                           400  declared
-/lowstate                                       91  discovered  [attached after the recording started — no back-fill]
+/lowstate                                       91  discovered  [attached after the recording started; no back-fill guaranteed]
 coverage: INCOMPLETE — 1 live producer(s) existed that this bag does NOT contain:
   /camera/h264                             appeared_after_bag_creation
   appeared_after_bag_creation: MCAP channels are registered when the bag is created and are immutable afterwards, so a producer that appears later can be given no channel. Hold bag creation open longer by setting `CERULION_RECORD_DISCOVERY_SETTLE_MS=<ms>` in the recording's environment — that reaches every path, including `cerulion graph run --record`, which builds the recorder's command line itself. `cerulion bagd --discovery-settle-ms <ms>` is the same knob for a recorder you invoke by hand.
@@ -1857,7 +1861,7 @@ holding those `.msg` files, or point `DDS_BRIDGE_CONFIG` at a config whose
 | A channel behind by more than 16 of its own deltas fast-forwards at up to 4x its recorded rate until it catches up | The deficit is carried in full so alignment is preserved; only the RATE is bounded, using the channel's own cadence. Routine write-batching deficits fall inside the free window and cost no wall time | None: inherent to the trade-off (the alternative is an unbounded backlog dump) |
 | The 4x bound does not apply to a channel whose consecutive stamps are identical | There is no recorded cadence to divide; such frames publish as fast as the loop runs | None: faithful to the recording (it says those frames were simultaneous) |
 | bagd's **declared** tap attach is all-or-nothing, so the preflight narrows but cannot close the exit-between-probe-and-attach window | The preflight probe is itself a TOCTOU: a producer can exit between it and bagd's own attach. (A DISCOVERED tap is deliberately not all-or-nothing: an inference is not a request, so its failed open is ledgered as `attach_failed` and retried, never fatal) | None: the declared attach fails as a whole, so start the recorder once every declared producer is stable |
-| **With discovery on**, a topic that starts later can miss its first frames | Discovery continues after the file opens. A data-only tap has no history. The recorder adds the channel to the open file and marks the topic `attached_late` in `record_coverage.json` | If the first frame matters, wait for the recorder to attach before publishing. The settle window controls initial file creation only |
+| **With discovery on**, a topic that starts later can miss its first frames | Discovery continues after the file opens. Continuous recording requests zero history. The recorder adds the channel to the open file and marks the topic `attached_late` in `record_coverage.json` | If the first frame matters, wait for the recorder to attach before publishing. The settle window controls initial file creation only |
 | **With discovery OFF** (which is `cerulion bag record` always, and any recorder run under `CERULION_RECORD_DISCOVERY=off`), a topic that appears mid-recording is neither recorded NOR named | `bag record` sets `discover_live = false` (it owns its own selection policy), and that flag short-circuits discovery entirely, so nothing is watching for the topic and there is nothing to write into `untapped` either. The bag records `enumerated: false`, which is the accurate form of "nobody looked", but it cannot name what it did not look for | Nothing widens a window that is not open. Re-run the capture with the producer already live, or use `graph run --record` (where discovery is on) if you need the recorder to pick up producers that register after it arms. `--discovery-settle-ms` is **inert** here: the hold is released immediately when discovery is off |
 | A non-finalized bag cannot be played | The zero-copy frame walk needs the summary footer | None: only a finalized bag is playable |
 | A type NEITHER this machine NOR the bag defines still renders nothing | Nothing anywhere knows it: the bag can only carry what its recording machine could resolve | Re-record from a workspace that holds the `.msg` files |

@@ -30,8 +30,8 @@
 //! one day, one arm at a time, never reproducing locally. The cause
 //! is the same in every case and it is not a margin: `run_bagd` attaches its
 //! data-only TAPS and opens its flashback RESPONDER inside `Recorder::setup`, so
-//! anything published before setup returns is delivered to NOBODY — a tap
-//! requests no late-joiner history, and iceoryx2 keeps none for a control
+//! a frame can precede its tap. A window-only tap cannot count on retained
+//! frames, and iceoryx2 keeps none for a control
 //! subscriber that attaches later. A loaded runner widens that window; nothing
 //! narrows it.
 //!
@@ -295,9 +295,8 @@ fn shutdown_warning_names_the_attachments_in_finalized_bags() {
 /// request crosses the real channel, and a readable bag lands on disk carrying
 /// frames the request never sent.
 ///
-/// The frames are published BEFORE the request, which is the whole point of a
-/// black box and the one thing no ordinary recording can do: a tap has no
-/// back-fill, so every frame in this bag got there by having been RETAINED.
+/// The frames are published after the tap attaches but before the request.
+/// The window must retain them until the capture.
 #[test]
 fn a_manual_request_captures_the_window_that_was_already_held() {
     let mgr = make_manager(64);
@@ -1434,7 +1433,7 @@ fn a_recorder_with_no_flashback_settings_answers_nothing_and_writes_its_bag() {
     // THE fix for this arm's CI failure: it failed on "it
     // still records exactly as it did before flashback", which is
     // `summary.messages > 0` — every frame below had been published into a topic
-    // whose tap did not exist yet, and a data-only tap has no back-fill.
+    // whose continuous recording tap did not exist yet.
     await_bagd_ready(&ready, "the no-flashback control arm");
 
     for seq in 0..5u32 {

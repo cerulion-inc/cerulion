@@ -94,9 +94,10 @@ upstream `mcap` crate, never only our own reader; the format claim is
 
 - Taps are **listener-less `DataOnlySubscriber`s**; they add no event-service
   load to the producer and are structurally un-attachable to a wait set.
-  A data-only tap has **no back-fill**: frames published before the tap
-  attached are gone, which is why tests rendezvous on `topic_subscriber_count`
-  (a condition poll) rather than a sleep.
+  Continuous recording, including recording with Flashback, sets
+  `history_request(0)`. Window-only taps may receive retained frames when
+  the publisher updates connections. Neither mode guarantees earlier frames.
+  Tests rendezvous on `topic_subscriber_count` rather than a sleep.
 - **bagd never evicts.** Both `room == 0` arms of the tap drain WAIT. The
   recording loss boundary is the topic's own provisioned SHM queue depth; no
   recorder-side policy discards a frame it has seen.

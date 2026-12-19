@@ -119,8 +119,11 @@ name, an `_N` suffix is appended.
 
 ### What a capture covers
 
-A fresh recorder can start before any sources are live. A source is recorded
-once its tap connects. Frames sent before the tap connects cannot be recovered.
+A fresh recorder can start before any sources are live. With continuous
+recording enabled, Flashback uses the same taps as the continuous bag.
+They request zero history and exclude frames sent before each tap connects.
+A window-only recorder may receive retained frames, but it cannot guarantee
+that the window includes the start of the stream.
 If the discovery worker stops responding, the capture's `record_coverage.json`
 reports incomplete coverage, even if no missing source could be named.
 
@@ -480,10 +483,10 @@ apart is not supported, so the capture is stamped not resimmable, and
 the run with `cerulion graph run --record`. A capture of that shape written by
 2.1.0 or earlier can claim `anchor.resimmable: true`.
 
-**Coverage starts when the tap attaches.** With live discovery on, a new
-topic can join a continuous recording even after the file opens. Check
-`attached_late` in `record_coverage.json`. Neither a continuous recording
-nor a Flashback can recover frames sent before the tap attached.
+**Check when each tap connected.** With live discovery on, a new topic can
+join a continuous recording even after the file opens. Check `attached_late`
+in `record_coverage.json`. If you need one-time state such as `/tf_static`,
+start recording before publication or republish it after the tap connects.
 
 ---
 
