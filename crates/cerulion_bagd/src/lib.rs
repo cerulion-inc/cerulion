@@ -2603,8 +2603,8 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
              frames_lost cannot see, having no baseline to compare against yet); headerless frames \
              carry fabricated seq/time 0; untapped counts LIVE producers absent from the bag \
              entirely; mirrors_established=Some(false) means a topic IN the bag may be another \
-             robot's mirrored stream — see the record_health.json + record_coverage.json \
-             attachments"
+             robot's mirrored stream. See the attachment fields in the finalization warning \
+             above, if listed"
         );
     } else {
         tracing::info!(
@@ -19474,7 +19474,15 @@ pub fn run_bagd(
                 || summary.frames_lost > 0
                 || coverage_incomplete
             {
+                let wrote_continuous = !summary.bag_paths.is_empty();
+                let wrote_flashback = rec
+                    .flashback
+                    .as_ref()
+                    .is_some_and(|plane| plane.stats().captures_written > 0);
                 tracing::warn!(
+                    continuous_health_attachment = wrote_continuous.then_some(RECORD_HEALTH_ATTACHMENT),
+                    flashback_health_attachment = wrote_flashback.then_some(CAPTURE_RECORDER_HEALTH_ATTACHMENT),
+                    coverage_attachment = (wrote_continuous || wrote_flashback).then_some(RECORD_COVERAGE_ATTACHMENT),
                     files = summary.bag_paths.len(),
                     messages = summary.messages,
                     chunks = summary.chunks,
@@ -19493,8 +19501,8 @@ pub fn run_bagd(
                      compare against yet); headerless frames carry fabricated seq/time 0; \
                      untapped counts LIVE producers absent from the bag entirely; \
                      mirrors_established=Some(false) means a topic IN the bag may be another \
-                     robot's mirrored stream — see the record_health.json + \
-                     record_coverage.json attachments"
+                     robot's mirrored stream. See the listed health and coverage attachments, \
+                     if any"
                 );
             } else {
                 // Clean finalize: `debug!`. The same counters print once more
