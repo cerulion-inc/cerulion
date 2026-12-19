@@ -172,6 +172,16 @@ alongside them. The
 [environment-variable reference](user-api.md#environment-variables) lists the
 same switches.
 
+If a topic publishes only on request, set `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS`
+to its exact name before starting the run. For example, run
+`export CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS=/camera/image` to prevent normal
+silence on `/camera/image` from starting a `STALL` capture. Separate multiple
+names with commas. Wildcards are ignored with a warning.
+
+The topic can still appear in a capture started by another trigger, and all
+other topics still use stall detection. `CERULION_FLASHBACK_ON_STALL=off`
+disables automatic stall captures for every topic.
+
 ---
 
 ## What a capture says about itself
