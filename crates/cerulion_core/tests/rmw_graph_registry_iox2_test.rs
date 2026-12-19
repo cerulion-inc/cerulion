@@ -114,6 +114,79 @@ fn gather(reader: &TransportManager, own: Option<u128>, window: Duration) -> Rmw
 
 #[test]
 #[serial]
+fn a_missing_or_malformed_marker_does_not_hide_another_publisher() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_pub");
+    let tm = manager("publisher", &root.config());
+    let reader = manager("reader", &root.config()).open_rmw_graph_writer();
+    let writer = tm.open_rmw_graph_writer();
+    let mut config = tm.default_topic_config();
+    config.max_publishers = Some(2);
+    let port = tm
+        .create_publisher_with_topic_config("/points", MaxSliceLen::const_new(256), 0, config)
+        .unwrap();
+    let record = EndpointRecord {
+        node_name: "source".into(),
+        node_namespace: "/arm".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: port.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 8,
+            provisioned_depth: 0,
+        },
+    };
+    let read = || {
+        let mut records = Vec::new();
+        reader.append_remote_publishers("/points", &mut records);
+        records
+            .into_iter()
+            .map(|r| r.endpoint_gid)
+            .collect::<Vec<_>>()
+    };
+    writer.add("/points", &record.type_name).unwrap();
+    assert!(read().is_empty(), "a topic pair alone carries no identity");
+    writer.advertise_publisher("/points", &record).unwrap();
+    let node = raw_node(&root.config());
+    let data = node
+        .service_builder(&"/points/data".try_into().unwrap())
+        .publish_subscribe::<[u8]>()
+        .open()
+        .unwrap();
+    let other = data
+        .publisher_builder()
+        .initial_max_slice_len(256)
+        .create()
+        .unwrap();
+    let name = format!("/__cerulion/rmw_publisher/v1/{:032x}", other.id().value());
+    let _malformed = node
+        .service_builder(&name.as_str().try_into().unwrap())
+        .event()
+        .create()
+        .unwrap();
+    assert_eq!(read(), [record.endpoint_gid]);
+    writer.withdraw_publisher(record.endpoint_gid);
+    assert!(
+        read().is_empty(),
+        "a data port alone is not a ROS publisher"
+    );
+    let stranger = manager("stranger", &root.config()).open_rmw_graph_writer();
+    stranger.advertise_publisher("/points", &record).unwrap();
+    assert!(
+        read().is_empty(),
+        "the marker must belong to the data port owner"
+    );
+    stranger.withdraw_publisher(record.endpoint_gid);
+    writer.advertise_publisher("/other", &record).unwrap();
+    assert!(read().is_empty(), "the topic must match the data service");
+}
+
+#[test]
+#[serial]
 fn registry_services_never_list_as_topics_while_a_writer_is_live() {
     let root = IsolatedRoot::mint("rg_a");
     let tm = manager("names_w", &root.config());
