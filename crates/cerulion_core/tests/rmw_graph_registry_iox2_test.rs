@@ -806,25 +806,41 @@ fn hostile_frames_are_skipped_and_the_frames_after_them_still_count() {
     ];
     let valid = encode_snapshot(raw_id, 1, [("/raw/ok", "pkg/msg/Ok")]).expect("encode");
 
-    // The gather's subscriber exists only while it runs, so the raw peer
-    // must keep sending through the gather. The thread is joined before any
-    // assertion.
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                for frame in hostile.iter().chain(valid.iter()) {
-                    let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
-                    sample.write_from_slice(frame).send().expect("send");
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    let doorbell_name: ServiceName = RMW_GRAPH_DOORBELL_SERVICE_NAME
+        .try_into()
+        .expect("service name");
+    let doorbell = node
+        .service_builder(&doorbell_name)
+        .event()
+        .open()
+        .expect("the writer created the doorbell");
+    let rings = doorbell.listener_builder().create().expect("raw listener");
+
+    // Keep the raw publisher listed until the gather finishes.
+    let got = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            assert!(
+                rings.timed_wait(|_| {}, SETTLE_WINDOW).expect("doorbell") > 0,
+                "the gather did not ring after opening its subscriber"
+            );
+            assert_eq!(
+                raw.number_of_connected_subscribers().expect("connections"),
+                1,
+                "the raw publisher must be connected to the gather subscriber"
+            );
+            for (index, frame) in hostile.iter().chain(&valid).enumerate() {
+                let sample = raw.loan_slice_uninit(frame.len()).expect("loan");
+                assert_eq!(
+                    sample.write_from_slice(frame).send().expect("send"),
+                    1,
+                    "raw frame {index} must reach the gather subscriber"
+                );
             }
-        })
-    };
-    let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
-    stop.store(true, Ordering::Relaxed);
-    sender.join().expect("sender thread");
+        });
+        let got = reader.gather_rmw_graph(None, RmwGraphGatherWindow::fixed(SETTLE_WINDOW));
+        sender.join().expect("sender thread");
+        got
+    });
 
     assert_eq!(
         got.expect("gather"),
