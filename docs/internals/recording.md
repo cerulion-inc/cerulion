@@ -75,7 +75,11 @@ library size cap counts the pending attachment. Earlier definitions take
 precedence, and each new channel's replay grade uses the merged catalog,
 including nested types. If a definition disagrees with a wire hash, omit the
 hash binding so readers cannot infer decodability from the name alone. Keep
-the channel descriptor. With discovery off, the catalog is written at open.
+the channel descriptor. A workspace override supplies its own layout for
+catalog bindings. The replay grade still checks built-in names against the
+compiled types. Workspace YAML needs its original document and binding;
+opaque YAML can keep only an unambiguous original binding. With discovery
+off, the catalog is written at open.
 
 Independent-oracle rule: round-trip and crash tests re-read every bag with the
 upstream `mcap` crate, never only our own reader; the format claim is

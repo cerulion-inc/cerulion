@@ -6353,63 +6353,18 @@ fn resolve_recording_schemas(
 /// Earlier channels keep their definitions when a later resolver round supplies
 /// a different type or dependency.
 fn grade_recording_schemas(
+    workspace: Option<&cerulion_bag::BagSchemaCatalog>,
     pruned: &mut cerulion_bag::BagSchemaCatalog,
     topics: &[TopicSchema],
     descriptors: &mut BTreeMap<String, schema_resolve::ChannelDescriptor>,
 ) {
-    // WHAT RENDERS NOWHERE is the question this reports, and a NAME does not
-    // answer it. The older version filtered on `schema_name == "unknown"`,
-    // which the ladder now clears for exactly the channels whose text this
-    // machine does not have — so stamping a name SILENCED the one record-time
-    // line that carried the remedy, on the population the remedy is for. The
-    // predicate is therefore describability, not naming: a channel is fine if
-    // it is a built-in (every reader compiles those) or the bag ships its text.
-    // SELF-CONSISTENCY, not doc-presence. Asking only "is there a doc under that
-    // name" cannot see the failure that matters: a closure can carry a doc for
-    // every name and still recompute to a DIFFERENT hash than the one stamped on
-    // the channel, because a nested type's definition travelled from a machine
-    // other than the one whose definition the recorder verified against. A
-    // reader has exactly this corpus and nothing else, so the question the grade
-    // must answer is whether THIS closure reproduces THIS channel's identity.
-    let bag_corpus = schema_resolve::corpus_from_bag_closure(&pruned.docs);
-    let describes = |name: &str, wire_hash: u64| {
-        // A built-in needs no text — every reader compiles it — but it is still
-        // held to the same standard: the corpus this binary compiled must agree
-        // with the hash on the wire, or the name is not one a reader can use.
-        match bag_corpus.identity_of(name) {
-            Some((h, _)) => h == wire_hash,
-            // NO CLAIM EITHER WAY is not the same as a NEGATIVE claim, and
-            // collapsing the two was a live regression. `corpus_from_bag_closure`
-            // parses `.msg` text only — the workspace YAML parser lives in
-            // `cerulion_cli_engine`, which depends on THIS crate — so a channel
-            // named from a `schemas/<name>.yaml` (the documented first-class
-            // workspace format, what `cerulion schema create` writes) resolved to
-            // nothing here and was reported UNDESCRIBABLE: `replay_grade`
-            // Observability, `is_incomplete()` escalated, and a run printing
-            // "every channel records a bare wire hash, so the bag renders nothing
-            // on any machine" — false on both halves, for a bag whose text is
-            // right there in the attachment and which `bag_cmd`'s own reader
-            // calls "genuinely decodable HERE". A/B-measured with only the
-            // encoding tag flipped.
-            //
-            // So a doc this recorder CANNOT re-parse counts as describable: the
-            // recomputation checked nothing, and a grade must not assert what it
-            // did not check. A doc it CAN parse gets no such benefit — a `.msg`
-            // that failed to parse, or that parsed to the wrong identity, is
-            // evidence, and evidence is what this predicate is for.
-            None => pruned.docs.iter().any(|d| {
-                d.qualified == name && matches!(d.encoding, cerulion_core::SchemaEncoding::Yaml)
-            }),
-        }
-    };
-    // A reader joins a hash to a document by name. Keep name-only bindings,
-    // but never point a hash at text that describes a different layout.
+    let hashes = schema_resolve::recording_doc_hashes(&pruned.docs, workspace);
+    // A missing document is a name-only binding. A present document must
+    // reproduce the binding, or readers would infer the wrong layout.
     pruned.hashes.retain(|binding| {
-        describes(&binding.qualified, binding.schema_hash)
-            || !pruned
-                .docs
-                .iter()
-                .any(|doc| doc.qualified == binding.qualified)
+        hashes
+            .get(binding.qualified.as_str())
+            .is_none_or(|hash| *hash == Some(binding.schema_hash))
     });
     let mut unnamed: Vec<&str> = Vec::new();
     let mut textless: Vec<&str> = Vec::new();
@@ -6418,7 +6373,15 @@ fn grade_recording_schemas(
             continue;
         }
         let named = t.schema_name != ATTACH_MODE_SCHEMA_NAME;
-        let reachable = named && describes(t.schema_name.as_str(), t.schema_hash);
+        // The viewer refuses overrides of compiled names. Keep a valid
+        // workspace binding for other readers without upgrading that grade.
+        let reachable = named
+            && match schema_resolve::builtin_identity(&t.schema_name) {
+                Some((hash, _)) => hash == t.schema_hash,
+                None => {
+                    hashes.get(t.schema_name.as_str()).copied().flatten() == Some(t.schema_hash)
+                }
+            };
         descriptors.insert(
             t.topic.clone(),
             schema_resolve::ChannelDescriptor {
@@ -14418,7 +14381,12 @@ impl Recorder {
             &mut topics,
             &mut sources,
         );
-        grade_recording_schemas(&mut catalog, &topics, &mut descriptors);
+        grade_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
+            &mut catalog,
+            &topics,
+            &mut descriptors,
+        );
         self.resolved_catalog = Arc::new(catalog);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
@@ -14740,6 +14708,7 @@ impl Recorder {
             ));
         }
         grade_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
             Arc::make_mut(&mut self.resolved_catalog),
             &topics,
             &mut self.schema_descriptors,
@@ -18405,7 +18374,12 @@ impl Recorder {
             &mut topics,
             &mut sources,
         );
-        grade_recording_schemas(&mut catalog, &topics, &mut descriptors);
+        grade_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
+            &mut catalog,
+            &topics,
+            &mut descriptors,
+        );
         CaptureChannelSet {
             channels: topics,
             catalog,

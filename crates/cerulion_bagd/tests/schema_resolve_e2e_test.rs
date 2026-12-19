@@ -1393,28 +1393,13 @@ fn a_peers_definition_of_a_vendored_type_never_reaches_the_bag() {
     );
 }
 
-/// A workspace schema the recorder cannot RE-PARSE is still describable.
-///
-/// `schemas/<name>.yaml` is the documented first-class workspace format — what
-/// `cerulion schema create` writes — and `build_schema_docs` ships those docs
-/// with a TRUTHFUL recomputed hash. The recorder's own re-parse cannot read
-/// them: the YAML parser lives in `cerulion_cli_engine`, which depends on this
-/// crate. So the recomputation returns NOTHING for such a name, and reading that
-/// absence as a NEGATIVE verdict made a correctly-named channel whose text is
-/// right there in the attachment grade `Observability` — escalating
-/// `is_incomplete()` and printing "every channel records a bare wire hash, so
-/// the bag renders nothing on any machine", false on both halves.
-///
-/// A/B with ONLY the encoding tag flipped, both arms in one body, because the
-/// claim is that the two are indistinguishable to the grade: the recorder
-/// checked nothing about the YAML doc, and a grade must not assert what it did
-/// not check. The MSG arm is the anti-tautology half — without it, "YAML grades
-/// Full" is satisfied by a predicate that grades everything Full.
+/// Preserve an unambiguous original binding for opaque workspace YAML.
+/// A parseable document that disagrees with the wire is a different case.
 #[test]
 fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
     const NAME: &str = "yaml_msgs/Thing";
     const MSG_TEXT: &str = "float64 a\nfloat64 b\n";
-    // What `cerulion schema create` writes — the recorder has no parser for it.
+    // Opaque to the workspace parser, which requires a top-level schemas map.
     const YAML_TEXT: &str =
         "name: Thing\npackage: yaml_msgs\nfields:\n  - a: float64\n  - b: float64\n";
 
@@ -1428,15 +1413,18 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
     // them is the encoding tag on the doc.
     let hash = parsed[0].schema_hash();
 
-    // A `.msg` the recorder CAN parse and which FAILS — the third arm, and the
-    // one that keeps the YAML fallback SCOPED. "Not checked" earns the benefit
-    // of the doubt; "checked, and the check failed" does not. Without this arm a
-    // fallback widened to any-doc-at-all passes every other test in this file.
+    const STALE_YAML: &str = "schemas:\n  yaml_msgs/Thing:\n    fields:\n      uint32 x:\n";
     const BROKEN_MSG_TEXT: &str = "float64[[ x\n";
 
     for (label, encoding, text, expect_full) in [
         ("msg", cerulion_core::SchemaEncoding::Msg, MSG_TEXT, true),
         ("yaml", cerulion_core::SchemaEncoding::Yaml, YAML_TEXT, true),
+        (
+            "stale-yaml",
+            cerulion_core::SchemaEncoding::Yaml,
+            STALE_YAML,
+            false,
+        ),
         (
             "broken-msg",
             cerulion_core::SchemaEncoding::Msg,
@@ -1497,11 +1485,7 @@ fn a_workspace_schema_the_recorder_cannot_reparse_is_still_describable() {
         assert_eq!(
             coverage.replay_grade,
             Some(expected),
-            "[{label}] a channel named from a doc the bag CARRIES is describable when the \
-             recorder could not CHECK it (the YAML arm — 'not checked' is not a negative \
-             verdict), and NOT describable when the recorder checked and the check failed \
-             (the broken-msg arm — that is evidence, and it is what keeps the fallback \
-             scoped to the encodings this crate has no parser for)"
+            "[{label}] the grade must agree with the binding"
         );
         assert_eq!(
             coverage.is_incomplete(),
@@ -1689,18 +1673,117 @@ fn a_peer_whose_doc_disagrees_with_the_wire_cannot_rename_the_channel() {
 }
 
 #[test]
+fn a_declared_workspace_override_keeps_its_own_binding() {
+    use cerulion_core::SchemaEncoding;
+
+    check_override(
+        SchemaEncoding::Msg,
+        "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n",
+    );
+    check_override(SchemaEncoding::Yaml, "schemas:\n  geometry_msgs/Vector3:\n    fields:\n      float64 x:\n      float64 y:\n      float64 z:\n      float64 w:\n");
+}
+
+fn check_override(encoding: cerulion_core::SchemaEncoding, text: &str) {
+    use native_ros2_messages::geometry_msgs::Vector3;
+
+    let name = "geometry_msgs/Vector3";
+    let hash = match encoding {
+        cerulion_core::SchemaEncoding::Msg => {
+            cerulion_core::codegen::parse_rosmsg(text, "Vector3", Some("geometry_msgs")).unwrap()
+        }
+        cerulion_core::SchemaEncoding::Yaml => cerulion_core::dynamic::parse_yaml_schemas(text)
+            .unwrap()
+            .remove(0),
+    }
+    .schema_hash();
+    assert_ne!(hash, Vector3::SCHEMA_HASH);
+    let mgr = make_manager(16);
+    let topic = unique_topic("shadow");
+    let builtin = unique_topic("native");
+    let out = unique_out("shadow");
+    let ready = unique_out("shadow_ready");
+    let mut publisher = producer(&mgr, &topic);
+    let mut native = producer(&mgr, &builtin);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let declared = cerulion_bag::TopicSchema {
+        topic: topic.clone(),
+        schema_name: name.into(),
+        schema_hash: hash,
+        wire_fixed_size: 32,
+    };
+    let mut cfg = cfg_for(
+        out.clone(),
+        vec![TapSpec::exact(&topic, declared), TapSpec::attach(&builtin)],
+        ready.clone(),
+    );
+    cfg.discover_live = false;
+    cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+        vec![cerulion_core::SchemaDoc {
+            qualified: name.into(),
+            encoding,
+            text: text.into(),
+            deps: vec![],
+        }],
+        [hash, Vector3::SCHEMA_HASH]
+            .map(|schema_hash| cerulion_core::SchemaHashName {
+                qualified: name.into(),
+                schema_hash,
+            })
+            .into(),
+    ));
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    await_bagd_ready(&ready, "workspace override");
+    assert_eq!(
+        native
+            .publish_raw(&build_frame(Vector3::SCHEMA_HASH, 0, 1000, &[0; 24]))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        publisher
+            .publish_raw(&build_frame(hash, 0, 1000, &[0; 32]))
+            .unwrap(),
+        1
+    );
+    finish(handle, &shutdown);
+    assert_eq!(descriptor_of(&out, &topic), (name.into(), 32, hash));
+    let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
+    assert_eq!(catalog.docs[0].text, text);
+    assert_eq!(catalog.name_for_hash(hash), Some(name));
+    assert_eq!(catalog.name_for_hash(Vector3::SCHEMA_HASH), None);
+    assert_eq!(read_coverage(&out).replay_grade, Some(ReplayGrade::Partial));
+}
+
+#[test]
 #[serial_test::serial]
 fn a_late_conflicting_type_cannot_claim_full_replay() {
-    check_late_conflict(false);
+    check_late_schema(false, None, "uint64 x\n");
 }
 
 #[test]
 #[serial_test::serial]
 fn a_late_conflicting_dependency_cannot_claim_full_replay() {
-    check_late_conflict(true);
+    check_late_schema(true, None, "uint64 x\n");
+    check_late_schema(true, None, "uint32 x\n");
 }
 
-fn check_late_conflict(nested: bool) {
+const YAML_LEAF: &str = "schemas:\n  probe/Leaf:\n    fields:\n      uint32 x:\n";
+
+#[test]
+#[serial_test::serial]
+fn late_schema_must_match_the_workspace_yaml() {
+    check_late_schema(false, Some(YAML_LEAF), "uint64 x\n");
+    check_late_schema(false, Some(YAML_LEAF), "uint32 x\n");
+}
+
+#[test]
+#[serial_test::serial]
+fn late_schema_must_match_the_nested_workspace_yaml() {
+    check_late_schema(true, Some(YAML_LEAF), "uint64 x\n");
+    check_late_schema(true, Some(YAML_LEAF), "uint32 x\n");
+}
+
+fn check_late_schema(nested: bool, yaml: Option<&str>, new: &str) {
     use cerulion_core::codegen::{parse_rosmsg, resolve_fixed_nested};
 
     const WAIT: Duration = Duration::from_secs(15);
@@ -1708,7 +1791,7 @@ fn check_late_conflict(nested: bool) {
     let late = unique_topic("second");
     let local = unique_topic("local");
     let old = "uint32 x\n";
-    let new = "uint64 x\n";
+    let matching = new == old;
     let root = "probe/Leaf leaf\n";
     let old_hash = parse_rosmsg(old, "Leaf", Some("probe"))
         .unwrap()
@@ -1720,7 +1803,7 @@ fn check_late_conflict(nested: bool) {
     assert!(resolve_fixed_nested(&mut types).is_empty());
     let late_type = &types[usize::from(nested)];
     let late_hash = late_type.schema_hash();
-    assert_ne!(old_hash, late_hash);
+    assert_eq!(old_hash == late_hash, matching && !nested);
     let leaf = |robot: &str, topic, text: &str| ServedType {
         robot: robot.into(),
         topic,
@@ -1764,6 +1847,24 @@ fn check_late_conflict(nested: bool) {
     );
     cfg.schema_demand = WAIT * 3;
     cfg.schema_wait = WAIT;
+    if let Some(text) = yaml {
+        let schema = cerulion_core::dynamic::parse_yaml_schemas(text)
+            .unwrap()
+            .remove(0);
+        assert_eq!(schema.schema_hash(), old_hash);
+        cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+            vec![cerulion_core::SchemaDoc {
+                qualified: schema.qualified_name(),
+                encoding: cerulion_core::SchemaEncoding::Yaml,
+                text: text.into(),
+                deps: vec![],
+            }],
+            vec![cerulion_core::SchemaHashName {
+                schema_hash: old_hash,
+                qualified: schema.qualified_name(),
+            }],
+        ));
+    }
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     await_bagd_ready(&ready, "schema conflict");
 
@@ -1786,9 +1887,15 @@ fn check_late_conflict(nested: bool) {
     assert!(wait_for_file(&out, WAIT));
     let mut second = producer(&mgr, &late);
     wait_for_round(2);
+    let size = if matching { 4 } else { 8 };
     assert_eq!(
         second
-            .publish_raw(&build_frame(late_hash, 0, 1001, &43u64.to_le_bytes()))
+            .publish_raw(&build_frame(
+                late_hash,
+                0,
+                1001,
+                &43u64.to_le_bytes()[..size]
+            ))
             .unwrap(),
         1
     );
@@ -1801,7 +1908,7 @@ fn check_late_conflict(nested: bool) {
     );
     assert_eq!(
         descriptor_of(&out, &late),
-        (late_type.qualified_name(), 8, late_hash)
+        (late_type.qualified_name(), size as u32, late_hash)
     );
     let docs = bag_schema_docs(&out);
     assert_eq!(
@@ -1809,11 +1916,22 @@ fn check_late_conflict(nested: bool) {
             .find(|d| d.qualified == "probe/Leaf")
             .unwrap()
             .text,
-        old
+        yaml.unwrap_or(old)
     );
     assert_eq!(coverage.tapped[&late].frames_recorded, 1);
-    assert_eq!(coverage.replay_grade, Some(ReplayGrade::Partial));
+    // Workspace YAML names are package-less. Even the same leaf layout
+    // cannot resolve a package-qualified reference in a ROS message.
+    let reachable = matching && !(nested && yaml.is_some());
+    let expected = if reachable {
+        ReplayGrade::Full
+    } else {
+        ReplayGrade::Partial
+    };
+    assert_eq!(coverage.replay_grade, Some(expected));
     let catalog = BagReader::open(&out).unwrap().schema_catalog().unwrap();
     assert_eq!(catalog.name_for_hash(old_hash), Some("probe/Leaf"));
-    assert_eq!(catalog.name_for_hash(late_hash), None);
+    assert_eq!(
+        catalog.name_for_hash(late_hash),
+        reachable.then_some(late_type.qualified_name().as_str())
+    );
 }

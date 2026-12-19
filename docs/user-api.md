@@ -4464,6 +4464,9 @@ Another local publisher can still use that topic.
 If a new channel needs a different definition of a type already in the file,
 the recorder keeps the earlier definition. It records the new channel's name,
 wire hash and frames without linking the hash to an incompatible definition.
+The bag keeps a workspace override of a built-in type, but the viewer
+refuses overrides of built-in names. A matching name alone cannot link
+a new wire hash to a workspace YAML definition.
 
 One more recording switch is read by the RUN (each process that writes scheduler
 trace records), not by the recorder: `CERULION_READ_LOG_FOLD=off` stops runs of

@@ -201,29 +201,78 @@ impl ReplayGrade {
     }
 }
 
-/// Build the corpus a READER of this bag would have: the ROS 2 types every
-/// reader compiles in, plus exactly the docs the bag ships.
-///
-/// This is what turns "the bag carries a doc under that name" — a question that
-/// cannot see a definition arriving from the wrong machine — into "this closure
-/// reproduces this channel's recorded identity", which is the only claim
-/// `replay_grade` is entitled to make.
-///
-/// Built-ins go FIRST, so the dedupe keeps the VENDORED definition on a name a
-/// shipped doc also declares — which mirrors what a reader gets: a reader
-/// resolves a vendored name from its own compiled corpus, and `bag_cmd`'s
-/// `bag_doc_is_viewable` says so directly by returning `false` for any
-/// built-in-named doc, whatever the bag carries under it.
-///
-/// SCOPE, and it is load-bearing: [`schemas_from_docs`] parses `.msg` text only,
-/// because the workspace YAML parser lives in `cerulion_cli_engine`, which
-/// depends on this crate. So a YAML-encoded doc contributes NOTHING here, and a
-/// caller must read its absence as "not checked" rather than "not describable".
-/// See the `describes` predicate in `grade_recording_schemas`.
-pub(crate) fn corpus_from_bag_closure(docs: &[SchemaDoc]) -> ResolvedCorpus {
+/// Recompute bindings against the definitions actually shipped. A workspace
+/// can override a built-in, including one nested inside another custom type.
+/// Even an unreadable override must not silently fall back to the built-in.
+pub(crate) fn recording_doc_hashes<'a>(
+    docs: &'a [SchemaDoc],
+    workspace: Option<&cerulion_bag::BagSchemaCatalog>,
+) -> BTreeMap<&'a str, Option<u64>> {
+    let mut hashes: BTreeMap<_, _> = docs
+        .iter()
+        .map(|doc| (doc.qualified.as_str(), None))
+        .collect();
+    if docs.is_empty() {
+        return hashes;
+    }
     let mut schemas = builtin_schemas();
+    schemas.retain(|s| !hashes.contains_key(s.qualified_name().as_str()));
     schemas.extend(schemas_from_docs(docs));
-    ResolvedCorpus::build(schemas)
+    // Workspace files may contain multiple entries. Resolve only the entry
+    // selected by the catalog key, hashing its original spelling.
+    let mut yaml_names = BTreeMap::new();
+    for doc in docs.iter().filter(|d| d.encoding == SchemaEncoding::Yaml) {
+        let Some(local) = workspace.filter(|c| c.docs.contains(doc)) else {
+            continue;
+        };
+        let name = doc.qualified.as_str();
+        match cerulion_core::dynamic::parse_yaml_schemas(&doc.text) {
+            Ok(entries) => {
+                if let Some(schema) = entries
+                    .into_iter()
+                    .find(|s| s.name.replace("::", "/") == name)
+                {
+                    yaml_names.insert(name, schema.name.clone());
+                    schemas.push(schema);
+                }
+            }
+            Err(_) => {
+                // Opaque workspace YAML keeps its original binding only if
+                // unambiguous. Never infer another one from a peer's name.
+                let mut original = local.hashes.iter().filter(|h| h.qualified == name);
+                if let (Some(binding), None) = (original.next(), original.next()) {
+                    hashes.insert(name, Some(binding.schema_hash));
+                }
+            }
+        }
+    }
+    let corpus = ResolvedCorpus::build(schemas);
+    for doc in docs {
+        let name = doc.qualified.as_str();
+        let hash = match doc.encoding {
+            SchemaEncoding::Msg => corpus.identity_of(name).map(|(h, _)| h),
+            SchemaEncoding::Yaml => {
+                let Some(key) = yaml_names.get(name) else {
+                    continue;
+                };
+                corpus
+                    .identity_of(key)
+                    .map(|(h, _)| h)
+                    .filter(|&h| workspace.and_then(|c| c.name_for_hash(h)) == Some(name))
+            }
+        };
+        hashes.insert(name, hash);
+    }
+    hashes
+}
+
+/// A reader's compiled types are independent of workspace overrides. In
+/// particular a custom Vector3 must not change the identity of built-in Twist.
+pub(crate) fn builtin_identity(name: &str) -> Option<(u64, u32)> {
+    static BUILTINS: std::sync::OnceLock<ResolvedCorpus> = std::sync::OnceLock::new();
+    BUILTINS
+        .get_or_init(|| ResolvedCorpus::build(builtin_schemas()))
+        .identity_of(name)
 }
 
 /// Every qualified name in the ROS 2 corpus this binary compiled in.
@@ -231,9 +280,8 @@ pub(crate) fn corpus_from_bag_closure(docs: &[SchemaDoc]) -> ResolvedCorpus {
 /// A channel named with one of these needs no text in the bag: every reader
 /// links the same generated types, and `bag_cmd`'s `bag_doc_is_viewable`
 /// refuses a built-in-named doc outright for that reason. It is therefore the
-/// one class where "no doc in the bag" is not "renders nowhere" — and, read the
-/// other way, the one class whose text must never TRAVEL, which is what the
-/// closure walk in `promoted_served_closure` uses this set for.
+/// one class where "no doc in the bag" is not "renders nowhere". A peer
+/// must never supply the text of a built-in. The workspace may override it.
 pub(crate) fn builtin_qualified_names() -> BTreeSet<String> {
     native_ros2_messages::BUILTIN_MSGS
         .iter()
@@ -463,8 +511,7 @@ pub(crate) fn builtin_schemas() -> Vec<MessageSchema> {
 }
 
 /// Parse served [`SchemaDoc`]s into schemas, skipping (loudly, at debug) any
-/// that will not parse. Only `Msg` docs are understood here — a `Yaml` doc needs
-/// `cerulion_cli_engine`'s workspace parser, which this crate cannot reach.
+/// that will not parse. Demand resolution verifies ROS messages only.
 fn schemas_from_docs(docs: &[SchemaDoc]) -> Vec<MessageSchema> {
     let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
@@ -484,8 +531,7 @@ fn schemas_from_docs(docs: &[SchemaDoc]) -> Vec<MessageSchema> {
             }
             SchemaEncoding::Yaml => tracing::debug!(
                 qualified = %doc.qualified,
-                "bagd cannot parse a YAML schema doc (that parser lives in the CLI engine, \
-                 which depends on this crate) — this type stays unresolved"
+                "bagd uses the workspace catalog for YAML bindings"
             ),
         }
     }
