@@ -4,9 +4,8 @@ Core: wire/codegen/iceoryx2/scheduler/graph/gateway.
 
 ## Invariants
 - Producers exclude before ports; exports pin local source/policy leases, mirrors/announces opposite leases until withdrawal. `collect_remote_run_entries` hides private v2 ids/counts, public v1; local reads both. No frame checks.
-
-- ONE read path: iceoryx2 queue receive, no bypass/raw-handle read;
-  fused chains may serve their just-committed frame in-process.
+- RMW: match marker/port owners.
+- Read only via iceoryx2 queue receive, never raw handles. Fused chains may serve the just-committed frame in-process.
 - LAN defaults to Paired; fixtures select Open. Locators/login never open it.
 - FFI signature/error-meaning changes bump `CERULION_ABI_VERSION` or misload cdylibs.
 - Native plugins: check boundary major/full stable layout, ignore compiler provenance.
