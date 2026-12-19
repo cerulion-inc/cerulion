@@ -221,6 +221,13 @@ target, after the covered range (`anchor.resim_covered_through_ns`), and
 them. A capture that leaves some rank with no complete step while another rank
 keeps one is not resimmable, and `anchor.resimmable_reason` names the rank.
 
+If a single-worker bag still carries a final boundary with no other trace
+records for that step and no evidence of a successor, `--verify` stops before
+that step. The verdict names the unverified step, and the JSON report records
+it as `covered_range.unverified_final_step`. A pass covers only the preceding
+steps. The bag keeps its original frames and trace. If the trace proves no
+complete step, verification refuses the bag.
+
 Each worker rank's trace begins at that rank's own checkpoint, or, for a rank
 that kept none, where its retained trace begins, so the ranks of one capture can
 begin at different steps. A capture of a free-run graph with several worker
