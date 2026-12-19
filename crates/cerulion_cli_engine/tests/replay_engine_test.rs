@@ -31440,6 +31440,74 @@ fn write_free_run_backlog_bag(
     bag
 }
 
+/// Replay through the real injector and recover the input identities from the
+/// relay's recorded output. Each external payload is `sequence * 10 + 1`.
+fn replay_backlog_reads(bag: &std::path::Path) -> (ReplayOutcome, Vec<u32>) {
+    let out = bag.with_extension("out.mcap");
+    let (outcome, _) = ri_replay_stamped(
+        bag,
+        ext_relay_factories,
+        replay_engine::ReplayPurpose::Resim,
+        None,
+        None,
+        None,
+        RecordHealthReport::Absent,
+        Some(out.clone()),
+    );
+    let outcome = outcome.expect("the replay completes");
+    assert_eq!(outcome.record_out.as_deref(), out.to_str());
+    assert_eq!(
+        outcome.coordination.mode,
+        replay_engine::CoordinationMode::FreeRun
+    );
+    assert!(!outcome.coordination.inferred);
+
+    let frames = drv_record_out_frames(&out);
+    let reads = frames["/xr/relay/out"]
+        .iter()
+        .map(|&(x, _, _)| {
+            let sequence = ((x - 101.0) / 10.0) as u32;
+            assert_eq!(x, f64::from(sequence) * 10.0 + 101.0);
+            sequence
+        })
+        .collect();
+    (outcome, reads)
+}
+
+fn assert_backlog_steered(outcome: &ReplayOutcome) {
+    assert!(
+        outcome.injection_stand_downs.is_empty(),
+        "{:?}",
+        outcome.injection_stand_downs
+    );
+    assert_eq!(outcome.injection_coverage.len(), 1);
+    let coverage = &outcome.injection_coverage[0];
+    assert_eq!((coverage.rank, coverage.topic.as_str()), (0, CP4_EXT_TOPIC));
+    assert!(coverage.uncovered_edges.is_empty(), "{coverage:?}");
+    assert_eq!(coverage.unconsumed_frames, 0, "{coverage:?}");
+    assert!(
+        outcome.injection_anomalies.is_empty(),
+        "{:?}",
+        outcome.injection_anomalies
+    );
+    assert!(outcome.passed, "{:?}", outcome.divergence_classes);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (1, 1));
+}
+
+#[test]
+#[serial]
+fn single_worker_read_cursor_steers_from_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
+    let bag = dir.path().join("from_start.mcap");
+    write_bag_with_coordination(&rec, &bag, replay_engine::CoordinationMode::FreeRun);
+
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    assert!(outcome.resume.is_none());
+    assert_eq!(delivered, [0, 1, 2, 3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
+
 #[test]
 #[serial]
 fn a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix() {
