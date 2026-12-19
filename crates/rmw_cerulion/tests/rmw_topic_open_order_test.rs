@@ -361,6 +361,70 @@ unsafe fn take_point(subscription: *mut ffi::rmw_subscription_t) -> Option<f64> 
 
 #[test]
 #[serial]
+fn keep_last_requires_safe_overflow_on_the_opened_service() {
+    use iceoryx2::service::port_factory::PortFactory as _;
+
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = point_ts(&format!("Overflow{suffix}"));
+        let (_, node) = setup_node(&format!("overflow_{suffix}"));
+        let rt = runtime::runtime().expect("runtime");
+        let config = rt.transport.iox_config();
+        let raw = iceoryx2::node::NodeBuilder::new()
+            .config(&config)
+            .create::<iceoryx2::service::ipc::Service>()
+            .expect("topic owner");
+        let name = format!("/rmw_open_order/overflow/{suffix}");
+        let topic = CString::new(name.as_str()).unwrap();
+        let service = raw
+            .service_builder(&format!("{name}/data").as_str().try_into().unwrap())
+            .publish_subscribe::<[u8]>()
+            .subscriber_max_buffer_size(16)
+            .enable_safe_overflow(false)
+            .create_with_attributes(
+                &cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap(),
+            )
+            .expect("non-overflowing service");
+        assert!(!service.static_config().has_safe_overflow());
+        let opts = std::mem::zeroed();
+        for q in [volatile(1), transient_local(3), volatile(200)] {
+            let before = ffi::rcl_error_asks();
+            let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &q, &opts);
+            assert!(sub.is_null(), "cannot evict the oldest sample");
+            assert_eq!(ffi::rcl_error_asks(), before + 1);
+            let error = ffi::last_rcl_error_text().unwrap();
+            assert!(
+                error.contains(&name) && error.contains("KEEP_LAST"),
+                "{error}"
+            );
+            assert!(error.contains("enable-safe-overflow"), "{error}");
+            assert_eq!(service.dynamic_config().number_of_subscribers(), 0);
+            let mut arr = std::mem::zeroed();
+            assert_eq!(
+                rmw_get_subscriptions_info_by_topic(
+                    node,
+                    &mut malloc_allocator(),
+                    topic.as_ptr(),
+                    false,
+                    &mut arr,
+                ),
+                RMW_RET_OK
+            );
+            assert_eq!(arr.size, 0);
+        }
+        for q in [keep_all(volatile(1)), volatile(0)] {
+            let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &q, &opts);
+            assert!(!sub.is_null());
+            assert_eq!(service.dynamic_config().number_of_subscribers(), 1);
+            assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        }
+        assert!(!service.static_config().has_safe_overflow());
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
 fn live_readers_keep_independent_queues_in_either_open_order() {
     unsafe {
         let mut system = volatile(2);

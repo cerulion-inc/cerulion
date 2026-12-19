@@ -2715,12 +2715,13 @@ pub unsafe extern "C" fn rmw_create_subscription(
         let mut topic_config = rt.transport.default_topic_config();
         let requested_depth = (*qos).depth;
         let limit = topic_config.subscriber_max_buffer_size;
-        let provisioned_depth =
-            if (*qos).history == ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST && requested_depth != 0 {
-                requested_depth.min(limit)
-            } else {
-                limit
-            };
+        let keep_last =
+            (*qos).history == ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST && requested_depth != 0;
+        let provisioned_depth = if keep_last {
+            requested_depth.min(limit)
+        } else {
+            limit
+        };
         // Whichever endpoint creates the service sizes its port caps, so the
         // subscription carries the publisher's floors too, the subscriber
         // floor from the same per-type slice ceiling the publisher uses.
@@ -2799,7 +2800,13 @@ pub unsafe extern "C" fn rmw_create_subscription(
             tracing::error!(topic = %topic, error = %error, "subscription scope admission failed");
             return std::ptr::null_mut();
         }
-        let subscriber = match rt.transport.create_subscriber_with_history_request(
+        let create = if keep_last {
+            TransportManager::create_keep_last_subscriber
+        } else {
+            TransportManager::create_subscriber_with_history_request
+        };
+        let subscriber = match create(
+            &rt.transport,
             &topic,
             topic_config,
             provisioned_depth,
@@ -2807,6 +2814,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
         ) {
             Ok(s) => s,
             Err(e) => {
+                if matches!(e, TransportError::SafeOverflowRequired { .. }) {
+                    let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
+                }
                 tracing::error!(topic = %topic, error = %e, "subscription creation failed");
                 return std::ptr::null_mut();
             }
