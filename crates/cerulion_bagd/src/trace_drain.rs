@@ -343,15 +343,6 @@ impl TraceDrainState {
     /// ring's steps widened the window. That is the trade the paragraph above
     /// already takes deliberately.
     ///
-    /// The divergence is also not reachable as a WRONG VERDICT on the shipping
-    /// recorder, which is worth stating because it bounds what the rule can cost
-    /// today: with ONE ring the capture-wide bounds ARE that ring's bounds, and
-    /// with several, `write_capture` passes `required_nodes_known: false` (the
-    /// node map is resolvable only from a single ring), so the judge refuses
-    /// with `AmbiguousNodeMap` whatever this answers. What the choice decides
-    /// today is therefore WHICH refusal an operator reads — and a hole with two
-    /// step numbers is the more actionable one.
-    ///
     /// The judge re-asks `TraceGap::spans` over the SAME capture-wide bounds
     /// (`ResimFacts::{min,max}_recorded_step`, built the same way from the same
     /// records), so the selection here and the decision there cannot drift.

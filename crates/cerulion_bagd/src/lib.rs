@@ -3748,8 +3748,8 @@ pub struct RecordCoverage {
     /// `false` and renders a window as a continuous recording. A
     /// [`RECORD_COVERAGE_VERSION`] bump would not help — `bag_cmd`'s reader never
     /// consults the version — and the old reader's alternative was no manifest at
-    /// all, so it is still strictly better off. `replay` never reads this field
-    /// in either direction.
+    /// all, so it is still strictly better off. Replay also uses a positive
+    /// window marker to refuse mixed starts without a Flashback manifest.
     ///
     /// Additive and skipped at `false`, so every `--record` manifest stays
     /// byte-identical and no [`RECORD_COVERAGE_VERSION`] bump is needed (the
@@ -9092,15 +9092,9 @@ fn map_ring_err(ring_name: &str, e: ShmRingError) -> BagdError {
 ///
 /// # The two facts this has to get right
 ///
-/// `rings_declared` is the number of DISTINCT rings the checkpoint's anchors came
-/// from, because a restore engine refuses `> 1`: from state record format
-/// version 1 a state record carries its producer's rank, but the restore
-/// reader's index table is keyed by `node_idx` alone and its assembler groups
-/// parts by `(run_id, step, node_idx)`, so two workers both numbering their
-/// nodes from zero collide in THOSE keys before the coverage manifest's ring to
-/// rank join can be consulted. Reporting the recorder's ring COUNT instead would
-/// make a single-ring capture off a multi-rank run look ambiguous, and a
-/// multi-ring one look exact.
+/// `rings_declared` counts only rings that contributed checkpoints. Their
+/// records provide the rank for each ring, so a reader can resolve local
+/// node indices even when several rings number their first node zero.
 ///
 /// A node whose id the ring's manifest could not resolve is reported under
 /// `unattributed_indices`, never invented: an anchor nobody can name is one no
@@ -9128,14 +9122,8 @@ fn map_ring_err(ring_name: &str, e: ShmRingError) -> BagdError {
 /// this closes the REPORTING gap rather than duplicating that judgement.
 ///
 /// A seeded row carries a `node_idx` ONLY when its ring contributed to this
-/// checkpoint. `node_idx` is scoped to one ring's manifest and every ring
-/// numbers its nodes from 0, so publishing an index from a ring whose records
-/// are NOT in this bag would put a colliding entry in the reader's
-/// `node_idx → node` table and let a present record resolve to an absent node —
-/// the confident mis-attribution `replay_state` refuses a multi-ring bag to
-/// avoid. Seeds also never MODIFY a row an anchor already wrote: that row's
-/// index is backed by records this bag carries, and a declaration is weaker
-/// evidence than a record.
+/// checkpoint. Only contributing rings have a rank in this manifest.
+/// A seed never overwrites a row backed by records.
 fn build_capture_state_coverage(
     checkpoints: &[&anchor_window::Checkpoint],
     armed: Option<state_coverage::StateArmCoverage>,
@@ -9257,8 +9245,7 @@ fn build_capture_state_coverage(
             };
             slot.insert(StateNodeCoverage {
                 ring: ring.clone(),
-                // See the fn docs: an index from a ring that contributed no
-                // records to this bag would collide in the reader's index table.
+                // An absent ring has no rank to pair with the index.
                 node_idx: contributed.then_some(idx as u32),
                 ..Default::default()
             });
@@ -9793,33 +9780,10 @@ struct TraceRingCoverage {
     unreadable: usize,
 }
 
-/// Deliberately NOT bundled into a spec struct, unlike `RecordingInputSpec`,
-/// which clippy's ceiling also forced. That bundling RETIRED a real
-/// hazard — two adjacent `&str`s (`graph_name`, `graph_file`) that legitimately
-/// differ, so a silent swap compiled clean. Nothing here has that shape: every
-/// parameter is a distinct type, and this function is a pure ADAPTER whose arg
-/// list IS the fact list it flattens into `ResimFacts`, so a struct would be a
-/// second shape of the same data one line from its only use.
-///
-/// `required_nodes_known` in particular stays a CALLER's argument rather than
-/// being derived here from the ring identities, even though it could be: it must
-/// move in lockstep with `trim_node_ids`, which is built at the call site, and
-/// separating the two is exactly the drift its comment there warns about.
-/// Is the bag's embedded graph attachment USABLE — present, UTF-8, parseable
-/// and valid — and if not, WHY?
-///
-/// The three steps used to be `.ok()` / `.is_ok()` in one chain, so every
-/// failure collapsed to `graph_attachment_present: false` carrying no reason.
-/// An operator reading a capture that claims `resimmable: false` had nothing
-/// to act on: an attachment that is missing, one that is truncated, one whose
-/// graph carries a key the format no longer defines and one that fails
-/// validation all looked identical — and the last two are exactly the
-/// shape of an older bag, which is FIXABLE if you are told about it.
-///
-/// The verdict is unchanged; only the silence is. Each failure now says which
-/// step failed and carries the underlying error, at `warn!` — the judge runs
-/// once per capture, not on a hot path.
-fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
+/// Validate the embedded graph once for both replay eligibility and port evidence.
+fn capture_graph(
+    attachments: &[(String, Vec<u8>)],
+) -> Option<cerulion_core::graph::config::GraphConfig> {
     let Some((_, bytes)) = attachments
         .iter()
         .find(|(name, _)| name == GRAPH_ATTACHMENT)
@@ -9827,7 +9791,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
         // Not an anomaly: `cerulion bagd` takes `--attach` and `--ring`
         // independently, so a standalone recorder legitimately has none. The
         // verdict says so; there is nothing to report.
-        return false;
+        return None;
     };
     let yaml = match std::str::from_utf8(bytes) {
         Ok(y) => y,
@@ -9838,7 +9802,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
                 "bag's embedded graph attachment is not valid UTF-8 — captures from this bag \
                  are reported as not resimmable, and `bag play --resim` will refuse it"
             );
-            return false;
+            return None;
         }
     };
     let config = match cerulion_core::graph::parse_graph(yaml) {
@@ -9876,7 +9840,7 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
                      but an undefined key. Re-record from the current graph"
                 );
             }
-            return false;
+            return None;
         }
     };
     if let Err(e) = cerulion_core::graph::validate_graph(&config) {
@@ -9886,16 +9850,55 @@ fn graph_attachment_usable(attachments: &[(String, Vec<u8>)]) -> bool {
             "bag's embedded graph attachment parsed but failed validation — captures from \
              this bag are reported as not resimmable"
         );
-        return false;
+        return None;
     }
-    true
+    Some(config)
+}
+
+fn rank_io(
+    graph: Option<&cerulion_core::graph::config::GraphConfig>,
+    per: &trace_window::RankTrim,
+    trace_format: u32,
+) -> cerulion_core::flashback::resim::RankIo {
+    use cerulion_core::flashback::resim::RankIo;
+    use cerulion_core::trace_ring::{SINGLE_TAKE_MIN_TRACE_FORMAT, SUPPORTED_TRACE_FORMAT};
+    let Some(graph) = graph else {
+        return RankIo::Unverified;
+    };
+    if per.uncertain_reads || per.executed_nodes.is_empty() {
+        return RankIo::Unverified;
+    }
+    let mut inputs = 0;
+    for id in &per.executed_nodes {
+        let Some(node) = graph.nodes.iter().find(|n| n.id == *id) else {
+            return RankIo::Unverified;
+        };
+        if node.ros2.is_some() || !node.outputs.is_empty() {
+            return RankIo::Unverified;
+        }
+        inputs += node.inputs.len();
+    }
+    match inputs {
+        0 if per.identified_reads == 0 => RankIo::NoPorts,
+        1 if per.executed_nodes.len() == 1
+            && !per.unmatched_fire
+            && per.pending_fire.is_none()
+            && per.identified_reads > 0
+            && (SINGLE_TAKE_MIN_TRACE_FORMAT..=SUPPORTED_TRACE_FORMAT).contains(&trace_format) =>
+        {
+            RankIo::RecordedInputs {
+                frames: per.identified_reads,
+            }
+        }
+        _ => RankIo::Unverified,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn judge_capture_resimmable(
     trimmed: &crate::trace_window::TrimmedTrace,
     anchor: &flashback_plane::AnchorReport,
-    anchor_facts: &[cerulion_core::state_restore::AnchorFact],
+    anchor_facts: &BTreeMap<u32, Vec<cerulion_core::state_restore::AnchorFact>>,
     state_rings_declared: usize,
     attachments: &[(String, Vec<u8>)],
     required_nodes_known: bool,
@@ -9924,18 +9927,42 @@ fn judge_capture_resimmable(
         .iter()
         .find(|(name, _)| name == RECORDER_JSON_ATTACHMENT)
         .map(|(_, bytes)| bytes.as_slice());
+    use cerulion_core::flashback::resim::{RankFacts, RecordedCoordination};
+    let graph = capture_graph(attachments);
+    let coordination = cerulion_core::flashback::resim::recorded_coordination(recorder_json);
+    let trace_format = cerulion_core::flashback::resim::recorded_trace_format(recorder_json);
+    let ranked = (coordination == RecordedCoordination::FreeRun && worker_manifest_ranks.len() > 1)
+        .then(|| {
+            trimmed
+                .per_rank
+                .iter()
+                .map(|(&rank, per)| {
+                    let anchors = anchor_facts.get(&rank).map_or(&[][..], Vec::as_slice);
+                    let io = rank_io(graph.as_ref(), per, trace_format);
+                    (
+                        rank,
+                        RankFacts {
+                            executed_nodes: &per.executed_nodes,
+                            anchors,
+                            io,
+                        },
+                    )
+                })
+                .collect()
+        });
     cerulion_core::flashback::resim::judge_resimmable(
         &cerulion_core::flashback::resim::ResimFacts {
             trace_records: trimmed.records.len(),
             departure_records: trimmed.departures,
             rank_first_steps: &rank_first_steps,
+            ranked: ranked.as_ref(),
             // The contract the capture's own `recorder.json` states, the stamp
             // `bag play --resim` reads off the same attachment. No document
             // reads as an unstamped recording.
-            coordination: cerulion_core::flashback::resim::recorded_coordination(recorder_json),
+            coordination,
             // The stamp the same document states, which words an unknown stop
             // cause as `bag play --resim` words it.
-            trace_format: cerulion_core::flashback::resim::recorded_trace_format(recorder_json),
+            trace_format,
             // The hole this recorder watched open in its own
             // read of the ring, and the edges of the record stream that has to
             // straddle it for this capture to be holding it. Measured HERE, over
@@ -9973,8 +10000,9 @@ fn judge_capture_resimmable(
             // `source:` names no producer, a depth below 1 — does the same). The
             // rule the whole shared judge exists for is that the verdict runs
             // the GATE's predicate, so it runs all three steps here.
-            graph_attachment_present: graph_attachment_usable(attachments),
-            required_nodes_known,
+            graph_attachment_present: graph.is_some(),
+            required_nodes_known: required_nodes_known
+                && (ranked.is_some() || worker_manifest_ranks.len() == 1),
             worker_manifest_ranks,
             first_record_refusal,
             state_rings_declared,
@@ -9996,7 +10024,7 @@ fn judge_capture_resimmable(
             // while another rank kept one. The recorder alone can say so: the
             // bag carries no record of a rank's removed steps.
             ranks_without_a_kept_step: &trimmed.ranks_without_a_kept_step,
-            anchor_facts,
+            anchor_facts: anchor_facts.get(&0).map_or(&[][..], Vec::as_slice),
             // The first frame a kept read consumed that the window does not
             // hold. The recorder alone knows it: its taps hold frames from the
             // moment they attached, while it can read the trace and the checkpoint
@@ -16853,13 +16881,6 @@ impl Recorder {
         // an acceptable conservatism while only a `--record` run held rings;
         // now every multi-process run does, so it would be the DEFAULT verdict
         // on the smallest shape there is.
-        //
-        // Built from ONE filtered vector, and `required_nodes_known` below is
-        // derived from the SAME one. `required_nodes_known` is deliberately NOT
-        // relaxed here: it gates the anchor-completeness REFUSAL, that refusal
-        // belongs to the reader work, and relaxing it in the same commit that
-        // fills the table would turn a conservative refusal into an acceptance
-        // whose reader is not ready for it.
         let worker_rings: Vec<&RingIdentity> = self
             .ring_identities
             .iter()
@@ -16869,7 +16890,8 @@ impl Recorder {
             .iter()
             .map(|r| (r.rank, r.node_ids.clone()))
             .collect();
-        let required_nodes_known = worker_rings.len() == 1;
+        let required_nodes_known =
+            !worker_rings.is_empty() && worker_rings.len() == trim_node_ids.len();
 
         let Some(closed) = self.flashback.as_mut().and_then(|p| p.finish_capture()) else {
             return;
@@ -17099,45 +17121,32 @@ impl Recorder {
                     // nothing: it can satisfy no required node, and inventing an id
                     // for it would let a capture claim coverage of a node that does
                     // not exist.
-                    let facts: Vec<cerulion_core::state_restore::AnchorFact> = checkpoints
-                        .iter()
-                        .flat_map(|checkpoint| {
-                            checkpoint.anchors.iter().map(move |a| (*checkpoint, a))
-                        })
-                        .filter_map(|(checkpoint, a)| {
-                            let node = a.node.clone()?;
-                            Some(cerulion_core::state_restore::AnchorFact {
-                                // Each fact carries ITS OWN member's run and
-                                // step, never the folded scalar: the ranks may
-                                // sit at different steps, and stamping one rank's
-                                // step onto another rank's anchor would describe
-                                // a checkpoint that was never taken.
+                    use cerulion_core::state_restore::{AnchorFact, AnchorOutcome};
+                    let mut facts: BTreeMap<u32, Vec<AnchorFact>> = BTreeMap::new();
+                    for checkpoint in &checkpoints {
+                        for a in &checkpoint.anchors {
+                            let (Some(node), Some(rank)) =
+                                (&a.node, anchor_window::producer_rank(&a.records))
+                            else {
+                                continue;
+                            };
+                            let outcome = match a.kind {
+                                anchor_window::AnchorKind::Complete => AnchorOutcome::Complete,
+                                anchor_window::AnchorKind::Skipped => {
+                                    let Some(cause) = a.skip_cause() else {
+                                        continue;
+                                    };
+                                    AnchorOutcome::Skipped(cause)
+                                }
+                            };
+                            facts.entry(rank).or_default().push(AnchorFact {
                                 run_id: checkpoint.run_id,
                                 step: checkpoint.step,
-                                node,
-                                outcome: match a.kind {
-                                    anchor_window::AnchorKind::Complete => {
-                                        cerulion_core::state_restore::AnchorOutcome::Complete
-                                    }
-                                    // The cause is READ from the skip record rather
-                                    // than assumed — `plan_restore` renders it into
-                                    // the sentence an operator reads, so a wrong one
-                                    // would send them after the wrong problem. A
-                                    // skip whose record cannot be read reports the
-                                    // anchor MISSING (absent from the facts), which
-                                    // is the conservative direction.
-                                    anchor_window::AnchorKind::Skipped => match a.skip_cause() {
-                                        Some(cause) => {
-                                            cerulion_core::state_restore::AnchorOutcome::Skipped(
-                                                cause,
-                                            )
-                                        }
-                                        None => return None,
-                                    },
-                                },
-                            })
-                        })
-                        .collect();
+                                node: node.clone(),
+                                outcome,
+                            });
+                        }
+                    }
                     // The FOLD, and the rule it follows: counts SUM over the
                     // ranks, the two instants take the CONSERVATIVE extreme, and
                     // the fit is the worst rank's. No scalar is ever one ring's
@@ -17302,20 +17311,8 @@ impl Recorder {
                 // written, so such a capture stays byte-identical to an older
                 // one.
                 //
-                // The ring count handed to the verdict is the SAME
-                // number the coverage manifest is written with, and it used to be
-                // a literal `0`. That put the capture's own two answers out of
-                // step on the ordinary multi-process no-anchor path: the bag said
-                // `rings_declared: N` while the judge was told `0`, so it skipped
-                // the `MultiRingAmbiguous` arm and reported whatever came next —
-                // an ANCHOR-shaped reason — against a replay that refuses at
-                // `read_bag_anchors` on the very count in the bag. The judge reads
-                // the manifest's number because the manifest is what resim reads.
-                //
-                // Read off `self.cfg.state_rings` rather than off the Embedded
-                // arm's discovered-ring set, for the reason that arm cannot be
-                // used here: with no checkpoint there is nothing to discover
-                // rings FROM, and what resim consults is the DECLARED count.
+                // With no checkpoint, the coverage manifest and the judge
+                // both use the declared ring count.
                 Err(reason) => (
                     None,
                     observed_arm
@@ -17323,7 +17320,7 @@ impl Recorder {
                         .map(|arm| build_arm_only_state_coverage(arm, self.cfg.state_rings.len())),
                     flashback_plane::AnchorReport::Absent(reason),
                     format!("none ({})", reason.as_wire()),
-                    (Vec::new(), self.cfg.state_rings.len()),
+                    (BTreeMap::new(), self.cfg.state_rings.len()),
                 ),
             };
         // Strictly never frames-only, by design.
@@ -17469,20 +17466,7 @@ impl Recorder {
                 &anchor_facts,
                 rings_seen,
                 &attachments,
-                // The node map is KNOWN iff exactly one WORKER trace ring supplied
-                // it. Computed beside `trim_node_ids`, from the SAME filtered
-                // vector, so the two cannot drift: the pairing is what stops an
-                // empty node list being read as "no node executed", and relaxing the
-                // count without moving `trim_node_ids` in lockstep would turn a
-                // conservative refusal into a VACUOUS acceptance.
-                //
-                // **The departure ring is excluded from BOTH.** Before that,
-                // a ONE-worker-group multi-process run (rank 0 plus the departure
-                // ring) reported `AmbiguousNodeMap` for a ring that by construction
-                // names no node, conservative in the safe direction, and tolerable
-                // while only a `--record` run held rings. With every multi-process
-                // run holding them it would be the DEFAULT verdict on the smallest
-                // deployment there is.
+                // One node table per worker, excluding the departure ring.
                 required_nodes_known,
                 // The worker roster `run_replay`'s gate 5 checks for
                 // contiguity, built by the rule that gate uses, see
@@ -29118,10 +29102,10 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_retired_key_is_offered_the_migrate_remedy() {
-        let usable = graph_attachment_usable(&atts(
+        let usable = capture_graph(&atts(
             "nodes:\n  - id: a\n    type: t\n    policy:\n      period_ms: 10\n",
         ));
-        assert!(!usable, "the verdict is unchanged — only the advice moved");
+        assert!(usable.is_none());
         logs_assert(|lines: &[&str]| {
             let offers: Vec<&&str> = lines
                 .iter()
@@ -29146,8 +29130,8 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn real_yaml_damage_is_not_offered_a_remedy_that_would_refuse_it() {
-        let usable = graph_attachment_usable(&atts("nodes: [\n"));
-        assert!(!usable);
+        let usable = capture_graph(&atts("nodes: [\n"));
+        assert!(usable.is_none());
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines
                 .iter()
@@ -29174,8 +29158,8 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_healthy_graph_attachment_says_nothing_at_all() {
-        let usable = graph_attachment_usable(&atts("prefix: p\nnodes:\n  - id: a\n    type: t\n"));
-        assert!(usable, "this graph parses AND validates");
+        let usable = capture_graph(&atts("prefix: p\nnodes:\n  - id: a\n    type: t\n"));
+        assert!(usable.is_some(), "this graph parses AND validates");
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines
                 .iter()
@@ -29193,7 +29177,7 @@ mod judge_remedy_tests {
     #[test]
     #[traced_test]
     fn a_bag_with_no_graph_attachment_is_silent() {
-        assert!(!graph_attachment_usable(&[]));
+        assert!(capture_graph(&[]).is_none());
         logs_assert(|lines: &[&str]| {
             let warns: Vec<&&str> = lines.iter().filter(|l| l.contains("WARN")).collect();
             if !warns.is_empty() {
@@ -29335,7 +29319,7 @@ mod frame_coverage_judge_tests {
         judge_capture_resimmable(
             &trimmed,
             &report,
-            &anchors,
+            &BTreeMap::from([(0, anchors)]),
             1,
             &[(
                 GRAPH_ATTACHMENT.to_string(),
@@ -29382,6 +29366,155 @@ mod frame_coverage_judge_tests {
                 }),
             },
         })
+    }
+
+    fn sink_trace(kind: ReadOutcomeKind, popped: u32) -> Vec<TraceRingRecord> {
+        use cerulion_core::trace_ring::{RECORD_TYPE_FIRE, RECORD_TYPE_STEP_BOUNDARY};
+        let mut records = Vec::new();
+        for rec in lockstep() {
+            if rec.record_type == RECORD_TYPE_STEP_BOUNDARY
+                || (rec.record_type == RECORD_TYPE_FIRE && rec.node_idx == TICKER)
+            {
+                records.push(rec);
+            }
+            if rec.step > 0
+                && (rec.record_type == RECORD_TYPE_STEP_BOUNDARY || rec.node_idx == RELAY)
+            {
+                let rec = if rec.record_type == cerulion_core::trace_ring::RECORD_TYPE_READ_OUTCOME
+                {
+                    TraceRingRecord::read_outcome(
+                        rec.step,
+                        0,
+                        0,
+                        kind,
+                        Some(rec.step as u32),
+                        ReadRun::once(popped),
+                        ReadSiteRole::Drain,
+                    )
+                } else {
+                    rec
+                };
+                records.push(TraceRingRecord {
+                    reserved: 1,
+                    node_idx: 0,
+                    ..rec
+                });
+                if rec.step == 1 && rec.record_type == RECORD_TYPE_FIRE {
+                    records.push(TraceRingRecord {
+                        reserved: 1,
+                        ..TraceRingRecord::read_outcome_producer(
+                            1,
+                            0,
+                            0,
+                            Some(1),
+                            w(),
+                            ReadSiteRole::Drain,
+                        )
+                    });
+                }
+            }
+        }
+        records
+    }
+
+    fn inspect_sink(records: &[TraceRingRecord], origin: FrameOrigin, format: u32) -> String {
+        let trace = trace_window::keep_all(
+            records.iter().copied(),
+            &BTreeMap::from([
+                (0, vec!["ticker".to_string()]),
+                (1, vec!["relay".to_string()]),
+            ]),
+        );
+        let held = held_frames_by_writer(&window(1..=5, origin), &Default::default());
+        let graph = b"prefix: p
+nodes:
+  - id: ticker
+    type: t
+    outputs:
+      - name: cmd
+        schema: geometry_msgs/Vector3
+  - id: relay
+    type: t
+    inputs:
+      - name: inp
+        source: ticker/cmd
+";
+        let attachments = [
+            (GRAPH_ATTACHMENT.to_string(), graph.to_vec()),
+            (
+                RECORDER_JSON_ATTACHMENT.to_string(),
+                serde_json::to_vec(
+                    &serde_json::json!({"coordination":"free_run","trace_format":format}),
+                )
+                .unwrap(),
+            ),
+        ];
+        judge_capture_resimmable(
+            &trace,
+            &flashback_plane::AnchorReport::Absent(anchor_window::NoAnchorReason::NothingRetained),
+            &BTreeMap::new(),
+            0,
+            &attachments,
+            true,
+            &[0, 1],
+            None,
+            None,
+            TraceRingCoverage {
+                declared: 2,
+                unreadable: 0,
+            },
+            &[],
+            true,
+            cerulion_core::flashback::resim::first_frame_gap(&trace.named_frames, &held),
+        )
+        .unwrap_err()
+        .reason()
+    }
+
+    #[test]
+    fn a_recorded_drain_cannot_rule_out_an_unrecorded_single_take_before_format_13() {
+        let records = sink_trace(ReadOutcomeKind::Served, 1);
+        for format in [8, 9, 10, 11, 12] {
+            let reason = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), format);
+            assert!(
+                reason.starts_with("PARTIAL UNVERIFIED"),
+                "{format}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trigger_drain_must_identify_one_frame_per_fire() {
+        let inspect = |popped| {
+            inspect_sink(
+                &sink_trace(ReadOutcomeKind::DrainedBatch, popped),
+                FrameOrigin::Labeled(TICKER_ID),
+                13,
+            )
+        };
+        assert!(inspect(1).starts_with("PARTIAL RECONSTRUCTED"));
+        assert!(inspect(2).starts_with("PARTIAL UNVERIFIED"));
+        let mut deferred = sink_trace(ReadOutcomeKind::DrainedBatch, 1);
+        deferred.last_mut().unwrap().step += 1;
+        let reason = inspect_sink(&deferred, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(reason.starts_with("PARTIAL UNVERIFIED"), "{reason}");
+    }
+
+    #[test]
+    fn a_missing_sink_checkpoint_needs_every_identified_input() {
+        let mut records = sink_trace(ReadOutcomeKind::Served, 1);
+        let complete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(complete.starts_with("PARTIAL RECONSTRUCTED"), "{complete}");
+        assert!(complete.contains("5 input frame(s)"), "{complete}");
+        let foreign = inspect_sink(&records, FrameOrigin::Labeled(OTHER_ID), 13);
+        assert!(foreign.starts_with("PARTIAL UNVERIFIED"), "{foreign}");
+        assert!(
+            foreign.contains("rank 1 starts at step 1") && foreign.contains("sequence 1"),
+            "{foreign}"
+        );
+        records.pop();
+        let incomplete = inspect_sink(&records, FrameOrigin::Labeled(TICKER_ID), 13);
+        assert!(incomplete.starts_with("PARTIAL UNVERIFIED"), "{incomplete}");
     }
 
     /// The defect: the capture resumes at step 1 off the step-0 checkpoint and
@@ -29718,12 +29851,11 @@ mod ranks_begin_apart_judge_tests {
         judge_capture_resimmable(
             &trimmed,
             &report,
-            &anchors,
+            &BTreeMap::from([(shape.anchored.unwrap_or(0), anchors)]),
             // The checkpoint's anchors come from the one anchored rank's ring.
             usize::from(shape.anchored.is_some()),
             &attachments,
-            // The production rule: the node map is known iff one worker ring.
-            shape.worker_ranks.len() == 1,
+            true,
             shape.worker_ranks,
             cerulion_core::trace_ring::first_trace_record_refusal(
                 trimmed.records.iter(),
@@ -29815,64 +29947,42 @@ mod ranks_begin_apart_judge_tests {
         assert_eq!(firsts(rank_1_keeps_no_boundary()), [(0, Some(0))]);
     }
 
-    /// The free-run stamp: ranks that begin apart, in either direction, are
-    /// refused by name, and a rank 0 that resumes mid-run beside a peer that
-    /// begins past step 0 reads the replay's own free-run mid-run refusal.
     #[test]
-    fn a_free_run_capture_whose_ranks_begin_apart_is_refused_by_name() {
-        let reason = |shape: Shape| match verdict(&shape, Stamp::FreeRun) {
-            Err(gap @ ResimGap::MixedStart(_)) => gap.reason(),
-            other => panic!("expected MixedStart, got {other:?}"),
-        };
-        assert_eq!(
-            reason(rank_1_begins_later()),
-            "worker rank 1 of this free-run capture begins at step 6 while rank 0 begins at \
-             step 0, and re-executing a rank that begins past step 0 beside one that begins at \
-             step 0 is not supported: record the run from its first step with `cerulion graph \
-             run --record`"
-        );
-        assert_eq!(
-            reason(rank_0_begins_later()),
-            "worker rank 0 of this free-run capture begins at step 6 while rank 1 begins at \
-             step 0, and re-executing a rank that begins past step 0 beside one that begins at \
-             step 0 is not supported: record the run from its first step with `cerulion graph \
-             run --record`"
-        );
-        assert_eq!(
-            reason(rank_1_begins_later_of_three()),
-            "worker rank 1 of this free-run capture begins at step 6 while ranks 0 and 2 begin \
-             at step 0, and re-executing a rank that begins past step 0 beside one that begins \
-             at step 0 is not supported: record the run from its first step with `cerulion \
-             graph run --record`"
-        );
-        let past = verdict(&both_begin_past_step_0(), Stamp::FreeRun);
-        assert_eq!(
-            past,
-            Err(ResimGap::FreeRunResumeUnsupported {
-                first_step: 6,
-                ranks: 2
-            })
-        );
-        assert!(past.is_err_and(|gap| gap.reason().starts_with(
-            "this capture is stamped `coordination: free_run`, its recording begins MID-RUN \
-             (its first recorded STEP_BOUNDARY is step 6, not step 0), and it holds 2 worker ranks"
-        )));
-        // One capture, judged twice, is one verdict.
-        for shape in [
-            rank_1_begins_later,
-            rank_0_begins_later,
-            rank_1_begins_later_of_three,
-            rank_1_keeps_no_boundary,
-            both_begin_past_step_0,
+    fn free_run_workers_use_their_own_steps_and_anchors() {
+        for (shape, expected) in [
+            (
+                rank_1_begins_later(),
+                "rank 1 starts at step 6 with checkpoint 5 complete",
+            ),
+            (
+                rank_0_begins_later(),
+                "rank 0 starts at step 6 with checkpoint 5 complete",
+            ),
+            (
+                rank_1_begins_later_of_three(),
+                "rank 2 starts at step 0 from startup",
+            ),
         ] {
-            assert_eq!(
-                verdict(&shape(), Stamp::FreeRun),
-                verdict(&shape(), Stamp::FreeRun)
-            );
+            let gap = verdict(&shape, Stamp::FreeRun).unwrap_err();
+            assert!(gap.reason().contains(expected), "{gap:?}");
+            assert!(gap.reason().starts_with("Checkpoints complete"), "{gap:?}");
+            assert_eq!(verdict(&shape, Stamp::FreeRun), Err(gap));
         }
+        let reason = verdict(&both_begin_past_step_0(), Stamp::FreeRun)
+            .unwrap_err()
+            .reason();
+        assert!(reason.starts_with("PARTIAL RECONSTRUCTED"), "{reason}");
+        assert!(
+            reason.contains("rank 0 starts at step 6 with checkpoint 5 complete"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("rank 1 starts at step 2 but cannot resume from checkpoint 1"),
+            "{reason}"
+        );
+        assert!(reason.contains("no inputs or outputs"), "{reason}");
     }
 
-    /// The documents that state no readable contract.
     const UNREADABLE: [Stamp; 2] = [Stamp::Unknown, Stamp::NotJson];
 
     /// Under the lockstep stamp, a document with no stamp or no document, the
