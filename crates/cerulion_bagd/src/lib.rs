@@ -2591,7 +2591,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             prefix_lost,
             untapped,
             mirrors_established = ?summary.record_coverage.mirrors_established,
-            "bagd recording complete WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+            "bagd recording complete WITH ANOMALIES: frames_lost counts missing wire sequences, \
              and ANY dropped_unwritten frames were drained but never written (a dead or errored \
              writer thread) — neither is in the bag; prefix_lost frames were committed before a \
              tap's FIRST recorded frame, so they are missing from the HEAD of that topic (a loss \
@@ -3504,9 +3504,8 @@ pub struct BagdSummary {
     /// terminal log lines so the degradation is visible at both ends of a
     /// long run.
     pub status_unavailable: bool,
-    /// Total frames LOST to tap-queue overflow across all taps (sum of
-    /// `record_health.json`'s per-topic `frames_lost`). `> 0` means the bag is
-    /// silently missing frames — the terminal log escalates to a WARN.
+    /// Sum of per-topic wire sequence gap sizes across all taps.
+    /// A nonzero count escalates the terminal log to a warning.
     pub frames_lost: u64,
     /// The machine-readable per-recording health report also embedded
     /// as the [`RECORD_HEALTH_ATTACHMENT`] bag attachment.
@@ -5073,11 +5072,10 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
-    /// Frames recorded on this topic (the per-topic count bagd already tracks).
+    /// Frames written to the continuous recording. Zero on a window-only run.
     pub frames_recorded: u64,
-    /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
-    /// tap drained them (silent loss). `0` when healthy or when detection is
-    /// disabled.
+    /// Missing wire sequences between observations on this tap, across the
+    /// recorder run. A gap alone does not identify where frames went missing.
     pub frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     pub gap_events: u64,
@@ -5741,9 +5739,8 @@ struct TapState {
     /// Drive-loop passes on which this tap's staging was already full,
     /// so the drain STOPPED for it (never blocked, never evicted).
     ///
-    /// The recorder-side half of the overload story. Per-topic `frames_lost`
-    /// says the topic's own queue overflowed; this says WHY the recorder was
-    /// not taking frames out of it. Zero on every healthy run.
+    /// Unlike `frames_lost`, this measures pressure on the recorder's staging
+    /// buffer even when the topic queue absorbs the backlog.
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
@@ -5995,9 +5992,8 @@ impl GapDisableReason {
 /// The pure per-tap wire-sequence gap + reconciliation state
 /// machine. Owns NO transport — every field is plain data, so the whole thing is
 /// oracle-testable in isolation (see `unit_tests`). Fed one committed wire
-/// `sequence` at a time via [`GapObserver::observe`]; the flush commit path and
-/// the durable-prefix salvage path both call it, so their accounting is
-/// identical by construction.
+/// `sequence` at a time via [`GapObserver::observe`] when the writer takes
+/// a batch or a window-only recorder moves it into the window.
 #[derive(Debug, Clone)]
 struct GapObserver {
     topic: String,
@@ -6007,8 +6003,7 @@ struct GapObserver {
     /// reset to `None` is exactly the silent-loss suspect the
     /// `baseline_resets_after_first` probe below counts).
     last_seq: Option<u32>,
-    /// Sum of gap sizes on this topic (frames iceoryx2 reclaimed before bagd's
-    /// tap drained them — the silent-loss count). Zeroed if detection disables.
+    /// Sum of gap sizes on this topic. A non-monotonic sequence clears it.
     frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     gap_events: u64,
@@ -6167,9 +6162,8 @@ impl GapObserver {
                         got_seq = seq,
                         lost,
                         frames_lost = self.frames_lost,
-                        "bagd tap LOST frames: wire sequence gap detected — the recorder tap \
-                         fell behind and iceoryx2 reclaimed samples before drain; the bag is \
-                         MISSING frames on this topic (warned once per topic, counted always)"
+                        "bagd tap LOST frames: wire sequence gap detected on this topic \
+                         (warned once per topic, counted always)"
                     );
                 }
             }
@@ -6283,16 +6277,8 @@ impl TapState {
             .unwrap_or_else(|| self.placeholder_schema())
     }
 
-    /// Observe one COMMITTED frame's wire
-    /// `sequence` — the threaded flush commit path (`flush_threaded`, after the
-    /// frames truly leave the drain side). Delegates to the pure
-    /// [`GapObserver::observe`], which mirrors the successful-flush commit
-    /// semantics (baseline/consecutive advance quietly, a gap counts + warns
-    /// once, a non-monotone observation disables detection and zeroes the
-    /// counts) and layers the first/last-seq + `baseline_resets_after_first`
-    /// probes. Without a shared observer the salvage re-flush would seed gap
-    /// detection from a STALE `last_seq` and count an already-committed prefix
-    /// as a FALSE forward gap.
+    /// Observe a sequence once when its frame leaves staging for good.
+    /// A window copy or a deferred writer flush leaves the frame staged.
     fn observe_committed_seq(&mut self, seq: u32) {
         self.gap.observe(seq);
     }
@@ -6741,11 +6727,7 @@ fn note_headerless(tap: &mut TapState, hl: u64) {
     }
 }
 
-/// The outcome of observing one wire `sequence` against the previous
-/// one on a tap. A graph-owned topic has exactly one publisher (single-writer),
-/// so its per-topic sequences are strictly consecutive; a gap means the tap's
-/// bounded queue overflowed and iceoryx2 reclaimed the missing samples before
-/// bagd drained them (the silent-loss bug).
+/// The relation between consecutive wire sequence observations on one tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeqObservation {
     /// The first sequence seen — establishes the baseline (no false gap on the
@@ -17960,7 +17942,13 @@ impl Recorder {
                 if tap.held.is_empty() {
                     continue;
                 }
-                plane.harvest(idx, now_ns, std::mem::take(&mut tap.held));
+                let batch = std::mem::take(&mut tap.held);
+                for frame in &batch.frames {
+                    if let Some((seq, _)) = frame.header {
+                        tap.observe_committed_seq(seq);
+                    }
+                }
+                plane.harvest(idx, now_ns, batch);
                 tap.window_harvested = 0;
             } else {
                 // A `--record` tap's staging is emptied at a FLUSH, not here, so
@@ -19475,7 +19463,7 @@ pub fn run_bagd(
                     prefix_lost = summary.record_coverage.prefix_lost_total(),
                     untapped,
                     mirrors_established = ?summary.record_coverage.mirrors_established,
-                    "bagd finalized WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+                    "bagd finalized WITH ANOMALIES: frames_lost counts missing wire sequences, \
                      and ANY dropped_unwritten frames were drained but never written (a dead or \
                      errored writer thread) — neither is in the bag; prefix_lost frames were \
                      committed before a tap's FIRST recorded frame, so they are missing from the \
