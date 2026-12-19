@@ -81,7 +81,7 @@ pub enum RankIo {
     NoPorts,
     /// The trace identifies every input and the worker has no outputs.
     RecordedInputs {
-        /// Input frames identified by writer and sequence and held in the window.
+        /// Input frames identified by writer and sequence. The window check tests their presence.
         frames: usize,
     },
 }
@@ -901,11 +901,15 @@ pub enum ResimGap {
     /// `BagNoStepBoundaries`.
     NoBoundary,
     /// Free-run worker ranks that begin apart: one at step 0 and another past
-    /// it. See [`MixedStart`]. Asked ahead of `run_replay`'s order: see the
-    /// module docs.
+    /// it. Used when no per-worker checkpoint facts are available.
     MixedStart(MixedStart),
     /// The worker starts can be inspected, but the engine cannot resume them.
-    RankedStarts(BTreeMap<u32, RankStart>),
+    RankedStarts {
+        /// Start evidence in worker order.
+        starts: BTreeMap<u32, RankStart>,
+        /// A missing frame also prevents a reconstruction claim.
+        frame_gap: Option<FrameGap>,
+    },
     /// Free-run worker ranks that attach a trace manifest and keep no step
     /// boundary: resim's `RankWithoutBoundaryStream`, which its free-run rank
     /// plan raises for the lowest worker rank whose manifest has no boundary
@@ -1283,24 +1287,26 @@ impl ResimGap {
                                  state are in the bag and readable"
                 .to_string(),
             Self::MixedStart(start) => start.sentence(),
-            Self::RankedStarts(starts) => {
-                let label = if starts.values().any(|s| {
-                    matches!(
-                        s,
-                        RankStart::Unavailable {
-                            io: RankIo::Unverified,
-                            ..
-                        }
-                    )
-                }) {
-                    "PARTIAL UNVERIFIED"
-                } else if starts
+            Self::RankedStarts { starts, frame_gap } => {
+                let partial = starts
                     .values()
-                    .any(|s| matches!(s, RankStart::Unavailable { .. }))
-                {
-                    "PARTIAL RECONSTRUCTED"
-                } else {
+                    .any(|s| matches!(s, RankStart::Unavailable { .. }));
+                let label = if !partial {
                     "Checkpoints complete"
+                } else if frame_gap.is_some()
+                    || starts.values().any(|s| {
+                        matches!(
+                            s,
+                            RankStart::Unavailable {
+                                io: RankIo::Unverified,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    "PARTIAL UNVERIFIED"
+                } else {
+                    "PARTIAL RECONSTRUCTED"
                 };
                 let mut reports = Vec::new();
                 for (rank, start) in starts {
@@ -1319,7 +1325,7 @@ impl ResimGap {
                                 RankIo::NoPorts => {
                                     "the graph and trace show no inputs or outputs to reconstruct"
                                 }
-                                RankIo::RecordedInputs { frames } => &format!("{frames} recorded input frames are present and the worker has no outputs"),
+                                RankIo::RecordedInputs { frames } => &format!("the trace identifies {frames} input frame(s) by writer and sequence and the worker has no outputs"),
                                 RankIo::Unverified => {
                                     "the recorded steps do not prove every input and output"
                                 }
@@ -1329,8 +1335,14 @@ impl ResimGap {
                     };
                     reports.push(format!("rank {rank} {detail}"));
                 }
+                if let Some(gap) = frame_gap {
+                    reports.push(format!(
+                        "a frame read at step {} is missing (writer {}, sequence {})",
+                        gap.step, gap.writer, gap.sequence
+                    ));
+                }
                 format!(
-                    "{label}: {}. Multi-worker resume is not supported",
+                    "{label}: {}. Multi-worker resume from separate state rings is not supported",
                     reports.join("; ")
                 )
             }
@@ -1363,10 +1375,7 @@ impl ResimGap {
                 "this capture drained {rings} state rings{}. From state record format version 1 \
                  a state record carries its producer's rank and the coverage manifest carries the \
                  ring to rank join, so a bag of that format does say which ring each record came \
-                 from. What is rankless is the READER: its index table is keyed by node \
-                 index alone, and its assembler groups parts by run, step and node index, and \
-                 neither of those keys carries a rank. Every ring numbers its own nodes from 0, \
-                 so two producers' first nodes would collide before any join could be consulted. \
+                 from. Replay cannot resume several checkpoint streams. \
                  {MULTI_RING_ADVICE}",
                 render_rank_hole(ranks_missing, recorder_roster(*rank_space_walked))
             ),
@@ -1734,16 +1743,18 @@ pub fn judge_resimmable(facts: &ResimFacts<'_>) -> Result<(), ResimGap> {
             }
         }
         rank_without_a_step()?;
-        frames_held()?;
         if let Some(workers) = ranked {
             if facts.rank_first_steps.values().any(|&step| step != 0) {
                 if !facts.required_nodes_known {
                     return Err(ResimGap::AmbiguousNodeMap);
                 }
-                return Err(ResimGap::RankedStarts(inspect_starts(facts, workers)?));
+                return Err(ResimGap::RankedStarts {
+                    starts: inspect_starts(facts, workers)?,
+                    frame_gap: facts.frame_gap.clone(),
+                });
             }
         }
-        return Ok(());
+        return frames_held();
     }
     // 5. `MultiRingAmbiguous`. A property of the MANIFEST, so it is asked before
     //    anything about a particular step's records — the same ordering
@@ -1765,32 +1776,8 @@ pub fn judge_resimmable(facts: &ResimFacts<'_>) -> Result<(), ResimGap> {
             ranks: facts.worker_manifest_ranks.len(),
         });
     }
-    // 5b. The node map, and it belongs BELOW the ring count — this is the
-    //     third time this arm has moved, so the reasoning is worth stating in
-    //     full rather than by reference.
-    //
-    //     `run_replay` has NO node-map gate of its own: it demuxes by rank
-    //     because it HAS the rank tables (`load_rank_tables`), so the question
-    //     this arm answers is a RECORDER limitation, not a replay one. That
-    //     makes its position a pure question of "what does resim refuse FIRST on
-    //     a bag that trips both?" — and the answer is `read_bag_anchors`, which
-    //     refuses `rings_declared > 1` at its first statement
-    //     (`replay_state.rs`), reached from `resolve_resume` BEFORE
-    //     `resolve_run_at` or `plan_restore` (`replay_engine.rs`).
-    //
-    //     A multi-PROCESS capture trips both at once — several trace rings leave
-    //     the node map unresolvable AND several state rings are declared — so
-    //     this is the ordinary shape rather than a corner: the judge reported
-    //     `AmbiguousNodeMap` while the replay it predicts refuses
-    //     `MultiRingAmbiguous`, two different first refusals for one bag, which
-    //     is the divergence this shared judge exists to prevent.
-    //
-    //     Its previous home (above the ring count) was argued on the grounds
-    //     that "the node map is what the anchor-coverage questions are phrased
-    //     in, so it sits with the other manifest properties that gate them". The
-    //     ring count is one of those same manifest properties and resim asks it
-    //     first, so that argument places this arm here just as well — the two
-    //     are adjacent either way, and only one order matches the replay.
+    // 5b. In the single-stream plan, check the node map after the
+    //     replay engine's ring and coordination refusals.
     if !facts.required_nodes_known {
         return Err(ResimGap::AmbiguousNodeMap);
     }
@@ -3511,10 +3498,13 @@ mod tests {
         };
         assert_eq!(
             inspect(std::slice::from_ref(&checkpoint), RankIo::Unverified),
-            ResimGap::RankedStarts(BTreeMap::from([
-                (0, RankStart::FromStartup),
-                (1, RankStart::Checkpoint { step: 4 })
-            ]))
+            ResimGap::RankedStarts {
+                starts: BTreeMap::from([
+                    (0, RankStart::FromStartup),
+                    (1, RankStart::Checkpoint { step: 4 })
+                ]),
+                frame_gap: None
+            }
         );
         for bad in [
             fact("relay", 3, AnchorOutcome::Complete),
