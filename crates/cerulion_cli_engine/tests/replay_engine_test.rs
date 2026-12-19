@@ -15418,6 +15418,51 @@ fn write_stamped_checkpoint_bag(
 
 #[test]
 #[serial]
+fn discovered_state_rings_are_inspectable_but_only_one_can_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid = make_mid_run(&checkpoint_reference(), CP_FIRST_STEP);
+    let mut coverage: StateCoverage =
+        serde_json::from_slice(&checkpoint_coverage(0, Some(CHECKPOINT_NODE_IDX))).unwrap();
+    for rank in [0, 1] {
+        coverage.ring_ranks.insert(format!("r{rank}"), rank);
+        coverage.ranks_discovered.push(rank);
+        let bag = dir.path().join(format!("discovered-{rank}.mcap"));
+        let state = state_records(
+            CHECKPOINT_RUN,
+            CP_FIRST_STEP - 1,
+            CHECKPOINT_NODE_IDX,
+            &anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP),
+        );
+        coverage.records = state.len() as u64;
+        write_checkpoint_bag(
+            &mid,
+            &bag,
+            &state,
+            Some(&serde_json::to_vec(&coverage).unwrap()),
+            None,
+        );
+        let reader = cerulion_bag::BagReader::open(&bag).unwrap();
+        let anchors = cerulion_cli_engine::replay_state::read_bag_anchors(&reader).unwrap();
+        assert_eq!(anchors.node_ranks[CP_NODE], 0);
+        assert_eq!(
+            anchors.blobs_at(CHECKPOINT_RUN, CP_FIRST_STEP - 1)[CP_NODE],
+            anchor_blob(CHECKPOINT_SHAPE, CP_FIRST_STEP)
+        );
+        let result = replay(&bag, checkpoint_factories, None, None);
+        if rank == 0 {
+            let outcome = result.unwrap();
+            assert!(outcome.passed);
+            assert_eq!(outcome.resume.unwrap().first_replay_step, CP_FIRST_STEP);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("2 state rings"), "{err}");
+        }
+    }
+}
+
+#[test]
+#[serial]
 fn a_mid_run_bag_resumes_from_its_anchor_and_replays_byte_exact() {
     // THE headline. The recording begins at step 3, so the replay executes
     // steps 3..5 only, and everything it must get right is observable in one
@@ -26477,25 +26522,45 @@ fn a_flashback_capture_cannot_start_a_late_rank_fresh() {
     let mut rec = record_uniform(mp_three_source_yaml(), mp_three_source_factories, &[], 3);
     rec.messages.get_mut("/mp/src_b/out").unwrap().remove(0);
     let dir = tempfile::tempdir().unwrap();
-    let bag = dir.path().join("late-worker.mcap");
-    ri_ranked_bag_cut(
-        &rec,
-        &bag,
-        mp_rank_of,
-        2,
-        &[],
-        ri_free_run_recorder_json(),
-        |ranks| ranks[1].retain(|r| r.step >= 1),
-        Some(serde_json::json!({"seq": 7, "anchor": {"embedded": false}})),
-    );
-    let err = replay(&bag, mp_three_source_factories, None, None)
-        .expect_err("rank 1 has no startup history");
-    assert_eq!(err.exit_code(), 2);
-    assert!(
-        err.to_string()
-            .contains("rank 1 of this free-run capture begins at step 1"),
-        "{err}"
-    );
+    let coverage = cerulion_bagd::RecordCoverage {
+        version: cerulion_bagd::RECORD_COVERAGE_VERSION,
+        window_capture: true,
+        ..Default::default()
+    };
+    for (name, data) in [
+        (
+            "__cerulion/flashback.json",
+            br#"{"seq":7,"anchor":{"embedded":false}}"#.to_vec(),
+        ),
+        (
+            cerulion_bagd::RECORD_COVERAGE_ATTACHMENT,
+            serde_json::to_vec(&coverage).unwrap(),
+        ),
+    ] {
+        let bag = dir.path().join("late-worker.mcap");
+        write_multi_rank_bag_impl(
+            &rec,
+            mp_rank_of,
+            2,
+            MpLayout::PerStepBatches,
+            &bag,
+            |ranks| ranks[1].retain(|r| r.step >= 1),
+            None,
+            Some(ri_free_run_recorder_json()),
+            None,
+            &[],
+            ProducerAttributionFixture::default(),
+            None,
+            &[(name, &data)],
+        );
+        let err = replay(&bag, mp_three_source_factories, None, None).expect_err(name);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string()
+                .contains("rank 1 of this free-run capture begins at step 1"),
+            "{name}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -259,7 +259,9 @@ node that ran on that worker. A worker starting at step 0 needs no checkpoint.
 - `PARTIAL RECONSTRUCTED` means a worker lacks state but the bag accounts
   for its inputs and outputs. Inspection can prove this for native nodes
   with no ports and no reads, or a single native sink with one input, no
-  outputs and one identified frame per fire. Each frame must be in the bag
+  outputs and one identified frame per fire. The sink requires a supported
+  trace format of 13 or later because earlier formats can omit single takes.
+  Each frame, including a single-frame trigger drain, must be in the bag
   under the recorded writer and sequence.
 - `PARTIAL UNVERIFIED` means the bag does not prove every input and output
   for a worker missing state, or a required frame is missing.
@@ -489,8 +491,9 @@ apart is not supported, so the capture is stamped not resimmable, and
 the run with `cerulion graph run --record`. A capture of that shape written by
 2.1.0 or earlier can claim `anchor.resimmable: true`. Replay checks the recorded
 steps before running any worker. It refuses a Flashback capture with mixed
-starts even when the stored verdict says otherwise. A continuous free-run
-recording can still include a worker that joined late.
+starts even when the stored verdict says otherwise. The Flashback manifest
+or `window_capture: true` in `record_coverage.json` identifies a capture.
+A continuous free-run recording can still include a worker that joined late.
 
 **A topic that first publishes mid-recording gets no channel.** A
 bag's channel set is fixed when the bag is created, so a producer that appears
