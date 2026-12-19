@@ -26473,6 +26473,33 @@ fn a_free_run_bag_with_ragged_heads_is_not_refused_by_the_head_gate() {
 
 #[test]
 #[serial]
+fn a_flashback_capture_cannot_start_a_late_rank_fresh() {
+    let mut rec = record_uniform(mp_three_source_yaml(), mp_three_source_factories, &[], 3);
+    rec.messages.get_mut("/mp/src_b/out").unwrap().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("late-worker.mcap");
+    ri_ranked_bag_cut(
+        &rec,
+        &bag,
+        mp_rank_of,
+        2,
+        &[],
+        ri_free_run_recorder_json(),
+        |ranks| ranks[1].retain(|r| r.step >= 1),
+        Some(serde_json::json!({"seq": 7, "anchor": {"embedded": false}})),
+    );
+    let err = replay(&bag, mp_three_source_factories, None, None)
+        .expect_err("rank 1 has no startup history");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("rank 1 of this free-run capture begins at step 1"),
+        "{err}"
+    );
+}
+
+#[test]
+#[serial]
 fn a_lockstep_bag_with_ragged_heads_is_still_refused_by_the_head_gate() {
     // The control for the free-run ragged-heads arm above — same bytes, one stamp apart.
     let steps = 3usize;

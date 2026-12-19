@@ -455,7 +455,10 @@ another's begins at step 0, the ranks begin apart. Re-executing ranks that begin
 apart is not supported, so the capture is stamped not resimmable, and
 `anchor.resimmable_reason` names each rank and the step it begins at. Record
 the run with `cerulion graph run --record`. A capture of that shape written by
-2.1.0 or earlier can claim `anchor.resimmable: true`.
+2.1.0 or earlier can claim `anchor.resimmable: true`. Replay checks the recorded
+steps before running any worker. It refuses a Flashback capture with mixed
+starts even when the stored verdict says otherwise. A continuous free-run
+recording can still include a worker that joined late.
 
 **A topic that first publishes mid-recording gets no channel.** A
 bag's channel set is fixed when the bag is created, so a producer that appears
