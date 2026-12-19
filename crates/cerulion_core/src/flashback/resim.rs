@@ -1197,9 +1197,9 @@ impl ResimGap {
                  refuse it as inconsistent. The frames, the state and the other ranks' trace are \
                  in the bag and readable"
             ),
-            Self::NoBoundary => "this capture's trace carries no step-boundary record, so nothing \
-                                 says which step a resume would begin at. The frames and the \
-                                 state are in the bag and readable"
+            Self::NoBoundary => "this capture's trace carries no step-boundary record for worker \
+                                 rank 0, so it cannot tell which step a resume would begin at. \
+                                 The frames and the state are in the bag and readable"
                 .to_string(),
             Self::MixedStart(start) => start.sentence(),
             Self::RankWithoutBoundaryStream { ranks } => {
@@ -3160,15 +3160,24 @@ mod tests {
         ));
     }
 
-    /// A trace with records but no boundary says exactly that, rather than
-    /// borrowing the empty-trace message.
     #[test]
-    fn a_trace_with_no_boundary_is_its_own_refusal() {
+    fn a_trace_missing_the_rank_zero_boundary_names_the_starting_worker() {
         let nodes = vec!["a".to_string()];
-        let anchors = vec![fact("a", 40, AnchorOutcome::Complete)];
-        let mut facts = healthy(&nodes, &anchors);
-        facts.rank_first_steps = &NO_FIRST_STEP;
-        assert_eq!(judge_resimmable(&facts), Err(ResimGap::NoBoundary));
+        for first_steps in [by_rank(&[(1, 41)]), BTreeMap::new()] {
+            let facts = ResimFacts {
+                trace_rings_declared: 2,
+                ..free_run(&nodes, &[], &first_steps)
+            };
+            let gap = judge_resimmable(&facts).expect_err("rank 0 has no resume step");
+            assert_eq!(gap, ResimGap::NoBoundary, "{first_steps:?}");
+            assert_eq!(
+                gap.reason(),
+                "this capture's trace carries no step-boundary record for worker rank 0, so it \
+                 cannot tell which step a resume would begin at. The frames and the state are in \
+                 the bag and readable",
+                "{first_steps:?}"
+            );
+        }
     }
 
     /// The multi-process shape: several state rings ⇒ `node_idx` is ambiguous.
