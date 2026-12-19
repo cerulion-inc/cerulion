@@ -727,18 +727,21 @@ impl ChildState {
                 let ms: u64 = timeout_ms.parse().expect("timeout_ms");
                 let ctx_addr = self.context as usize;
                 let node_addr = self.node as usize;
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let baseline = rmw_cerulion::test_seams::rmw_wait_block_entries();
                 let handle = std::thread::spawn(move || {
-                    let _ = ready_tx.send(());
                     wait_graph_guard_once(
                         ctx_addr as *mut ffi::rmw_context_t,
                         node_addr as *mut ffi::rmw_node_t,
                         ms,
                     )
                 });
-                ready_rx.recv().expect("waiter thread started");
-                // Give the waiter thread a moment to enter poll(2) inside rmw_wait.
-                std::thread::sleep(Duration::from_millis(15));
+                assert!(
+                    rmw_cerulion::test_seams::wait_until_rmw_wait_blocks(
+                        baseline,
+                        Duration::from_secs(5),
+                    ),
+                    "background waiter did not reach rmw_wait's blocking boundary"
+                );
                 self.pending_wait = Some(handle);
                 "waiting".into()
             }
@@ -2093,4 +2096,58 @@ fn replay_mode_is_isolated_from_live_remote_graph_transitions() {
     assert_eq!(replayed.ask("shutdown"), "ok");
     replayed.exit_without_destroying();
     live_pub.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn remote_publisher_orderly_shutdown_and_abrupt_exit_both_wake_blocked_wait_set() {
+    let root = IsolatedRoot::mint("rgxw6");
+    let p = prefix("w6");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    // 1. Orderly rmw_shutdown with a live publisher (never explicitly destroyed).
+    let mut pub_shutdown = Child::spawn(&root, "pub_shutdown");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_shutdown.ask(&format!("pub {p}/orderly Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/orderly=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_shutdown.ask("shutdown"), "ok");
+    let woke_shutdown = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_shutdown.starts_with("woke:"),
+        "orderly rmw_shutdown must wake blocked wait set, got {woke_shutdown}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+    pub_shutdown.exit_without_destroying();
+
+    // 2. Abrupt process::exit(0) with a live publisher (bypasses rmw_shutdown
+    //    and rmw_destroy_publisher completely).
+    let mut pub_abrupt = Child::spawn(&root, "pub_abrupt");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(pub_abrupt.ask(&format!("pub {p}/abrupt Point")), "ok");
+    let woke_add2 = listener.ask("join_wait_graph_guard");
+    assert!(woke_add2.starts_with("woke:"), "got {woke_add2}");
+    assert_eq!(
+        listener.ask(&format!("list {p}")),
+        format!("{p}/abrupt=rmw_gx/msg/Point")
+    );
+
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    pub_abrupt.exit_without_destroying();
+    let woke_exit = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_exit.starts_with("woke:"),
+        "abrupt publisher process exit must wake blocked wait set, got {woke_exit}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+
+    listener.exit_without_destroying();
 }

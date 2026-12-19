@@ -1018,10 +1018,21 @@ pub fn live_context_count() -> usize {
 /// and — final context only — the destructive clear all run under ONE
 /// lock scope, so no concurrent init/grant-install can interleave the
 /// decision and the clear.
-pub(crate) fn context_ended(context: *const crate::ffi::rmw_context_t) -> bool {
+/// Outcome of [`context_ended`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextEndOutcome {
+    /// Context was not in the live set (already shut down: the rmw.h no-op).
+    NotLive,
+    /// Context was shut down, and at least one other context remains live.
+    Intermediate,
+    /// Context was the last live context in this process.
+    Final,
+}
+
+pub(crate) fn context_ended(context: *const crate::ffi::rmw_context_t) -> ContextEndOutcome {
     let mut live = lifecycle_lock();
     if !live.remove(&context_key(context)) {
-        return false;
+        return ContextEndOutcome::NotLive;
     }
     heaphook::log_hook_counters();
     let final_context = live.is_empty();
@@ -1042,7 +1053,11 @@ pub(crate) fn context_ended(context: *const crate::ffi::rmw_context_t) -> bool {
         clear_release_callback();
     }
     log_shutdown_summary_locked(final_context);
-    true
+    if final_context {
+        ContextEndOutcome::Final
+    } else {
+        ContextEndOutcome::Intermediate
+    }
 }
 
 /// The process-wide proof line at `rmw_shutdown` (beside

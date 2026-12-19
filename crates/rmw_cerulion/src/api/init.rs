@@ -377,9 +377,15 @@ pub unsafe extern "C" fn rmw_shutdown(context: *mut ffi::rmw_context_t) -> rmw_r
         // still-live context's frees need (an unkeyed
         // count would let that repeat drive the count to zero under a live
         // context).
-        if !crate::adopt_take::context_ended(context) {
-            tracing::debug!("rmw_shutdown on an already-shut-down context — the rmw.h no-op");
-            return RMW_RET_OK;
+        match crate::adopt_take::context_ended(context) {
+            crate::adopt_take::ContextEndOutcome::NotLive => {
+                tracing::debug!("rmw_shutdown on an already-shut-down context — the rmw.h no-op");
+                return RMW_RET_OK;
+            }
+            crate::adopt_take::ContextEndOutcome::Intermediate => {}
+            crate::adopt_take::ContextEndOutcome::Final => {
+                runtime::retire_graph_registry();
+            }
         }
         // Delivery log: flush what is recorded. Replay: write the verdict so far.
         crate::replay::on_shutdown();

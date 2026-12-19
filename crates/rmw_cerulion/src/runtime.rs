@@ -285,6 +285,19 @@ pub fn notify_graph_change() {
     }
 }
 
+/// Retire this process's cross-process graph registry writer on final context
+/// shutdown: drops the writer's publisher port and notifies remote watchers so
+/// already-blocked listeners wake immediately even if endpoints were not
+/// individually destroyed before `rmw_shutdown`. Safe across subsequent
+/// `rmw_init` calls (the writer lazily re-opens on the next endpoint create).
+pub fn retire_graph_registry() {
+    if let Some(rt) = RUNTIME.get() {
+        if let Some(writer) = &rt.graph_registry {
+            writer.retire();
+        }
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Install the crate's stderr tracing subscriber (idempotent).

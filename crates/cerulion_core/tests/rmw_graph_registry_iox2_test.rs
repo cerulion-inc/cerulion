@@ -1533,3 +1533,126 @@ fn change_watcher_wakes_on_remote_transitions_and_ignores_steady_state_and_self(
     assert_eq!(solo_watcher.wakes(), 0);
     assert_eq!(solo_wakes.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+#[serial]
+fn change_service_and_port_error_arms_degrade_cleanly_and_recover() {
+    use cerulion_core::transport::rmw_graph_registry::{
+        RMW_GRAPH_CHANGE_MAX_LISTENERS, RMW_GRAPH_CHANGE_MAX_NOTIFIERS,
+        RMW_GRAPH_CHANGE_SERVICE_NAME,
+    };
+
+    // 1. Incompatible pre-existing change service: watcher start returns Err
+    //    and writer degrades cleanly while still publishing snapshots.
+    {
+        let root = IsolatedRoot::mint("rg_ce1");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let _incompatible = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(1)
+            .max_notifiers(1)
+            .open_or_create()
+            .expect("incompatible change service");
+
+        let watcher_tm = manager("ce1_r", &root.config());
+        let err = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect_err("watcher must refuse incompatible change service");
+        assert!(
+            matches!(err, TransportError::Internal { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        let writer_tm = manager("ce1_w", &root.config());
+        let writer = writer_tm.open_rmw_graph_writer();
+        writer
+            .add("/degraded", "std_msgs/msg/String")
+            .expect("add must still succeed when change service is incompatible");
+        assert_eq!(writer.change_notifies_sent(), 0);
+        assert_eq!(
+            gather(&watcher_tm, None, SETTLE_WINDOW),
+            settled(&[("/degraded", &["std_msgs/msg/String"])])
+        );
+    }
+
+    // 2. Listener slot exhaustion: watch_rmw_graph_changes fails cleanly and
+    //    recovers once a slot frees.
+    {
+        let root = IsolatedRoot::mint("rg_ce2");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let service = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .max_nodes(RMW_GRAPH_MAX_NODES)
+            .open_or_create()
+            .expect("change service");
+        let mut held_listeners: Vec<_> = (0..RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .map(|_| service.listener_builder().create().expect("hold listener"))
+            .collect();
+
+        let watcher_tm = manager("ce2_r", &root.config());
+        let err = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect_err("exhausted listener slots must fail");
+        assert!(matches!(err, TransportError::Internal { .. }));
+
+        held_listeners.pop();
+        let watcher = watcher_tm
+            .watch_rmw_graph_changes(|| {})
+            .expect("watcher recovers once a listener slot is free");
+        assert_eq!(watcher.wakes(), 0);
+    }
+
+    // 3. Notifier slot exhaustion: writer degrades on first add and recovers
+    //    on the next add once a notifier slot frees.
+    {
+        let root = IsolatedRoot::mint("rg_ce3");
+        let holder = raw_node(&root.config());
+        let name: ServiceName = RMW_GRAPH_CHANGE_SERVICE_NAME
+            .try_into()
+            .expect("service name");
+        let service = holder
+            .service_builder(&name)
+            .event()
+            .max_listeners(RMW_GRAPH_CHANGE_MAX_LISTENERS)
+            .max_notifiers(RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .max_nodes(RMW_GRAPH_MAX_NODES)
+            .open_or_create()
+            .expect("change service");
+        let mut held_notifiers: Vec<_> = (0..RMW_GRAPH_CHANGE_MAX_NOTIFIERS)
+            .map(|_| service.notifier_builder().create().expect("hold notifier"))
+            .collect();
+
+        let watcher_tm = manager("ce3_r", &root.config());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let _watcher = watcher_tm
+            .watch_rmw_graph_changes(move || {
+                let _ = tx.send(());
+            })
+            .expect("watcher");
+
+        let writer_tm = manager("ce3_w", &root.config());
+        let writer = writer_tm.open_rmw_graph_writer();
+        writer
+            .add("/first", "std_msgs/msg/String")
+            .expect("add degrades cleanly when notifier slots are full");
+        assert_eq!(writer.change_notifies_sent(), 0);
+
+        held_notifiers.pop();
+        writer
+            .add("/second", "std_msgs/msg/String")
+            .expect("second add retries change notifier open");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("watcher wakes once notifier recovers");
+        assert!(writer.change_notifies_sent() >= 1);
+    }
+}

@@ -1101,18 +1101,58 @@ impl WriterState {
         if !should_notify_remote_watchers(total_listeners, local_watchers) {
             return;
         }
-        match ports.notifier.notify() {
-            Ok(_) => {
-                notifies_sent.fetch_add(1, Ordering::Relaxed);
-                report_recovery(&mut self.change_failures, "change_notify");
+        apply_change_notify_result(
+            ports
+                .notifier
+                .notify()
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}")),
+            &mut self.change_failures,
+            notifies_sent,
+        );
+    }
+}
+
+/// Apply the outcome of one change-service notification to its failure latch
+/// and counter. Split out so unit tests can exercise both the failure and
+/// recovery arms deterministically.
+fn apply_change_notify_result(
+    result: Result<(), String>,
+    latch: &mut FailureRegimeLatch,
+    notifies_sent: &AtomicU64,
+) {
+    match result {
+        Ok(()) => {
+            notifies_sent.fetch_add(1, Ordering::Relaxed);
+            report_recovery(latch, "change_notify");
+        }
+        Err(e) => {
+            report_failure(latch, "change_notify", &e);
+        }
+    }
+}
+
+/// Apply the outcome of one watcher listener drain to its failure latch, wake
+/// counter, and callback. Returns `true` when the caller should back off
+/// (drain error) so a permanently readable fd cannot spin a core.
+fn apply_watch_drain_result(
+    result: Result<u64, String>,
+    latch: &mut FailureRegimeLatch,
+    wakes: &AtomicU64,
+    mut on_change: impl FnMut(),
+) -> bool {
+    match result {
+        Ok(count) => {
+            report_recovery(latch, "change_watch_drain");
+            if count > 0 {
+                wakes.fetch_add(1, Ordering::Relaxed);
+                on_change();
             }
-            Err(e) => {
-                report_failure(
-                    &mut self.change_failures,
-                    "change_notify",
-                    &format!("{e:?}"),
-                );
-            }
+            false
+        }
+        Err(e) => {
+            report_failure(latch, "change_watch_drain", &e);
+            true
         }
     }
 }
@@ -1347,10 +1387,12 @@ impl RmwGraphWriter {
             Err(e) => report_failure(&mut slot.failures, "pump", &e.to_string()),
         }
     }
-}
 
-impl Drop for RmwGraphWriter {
-    fn drop(&mut self) {
+    /// Retire this writer on orderly shutdown: stop its pump, clear its
+    /// recorded pairs, release its registry publisher port, and notify remote
+    /// watchers if any pairs were live. Safe to call before a later `add`,
+    /// which lazily re-opens the ports and pump.
+    pub fn retire(&self) {
         // Stop the pump first so no background send races teardown.
         if let Some(handle) = self
             .pump
@@ -1363,6 +1405,8 @@ impl Drop for RmwGraphWriter {
         }
         let mut state = self.shared.lock();
         let had_pairs = !state.pairs.is_empty();
+        state.pairs.clear();
+        state.snapshot_changed();
         // Drop the registry publisher BEFORE notifying watchers so a watcher
         // that immediately gathers no longer lists this writer.
         state.ports = None;
@@ -1373,17 +1417,27 @@ impl Drop for RmwGraphWriter {
     }
 }
 
+impl Drop for RmwGraphWriter {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Change watcher (writer -> watcher cross-process graph guard wake)
 // ---------------------------------------------------------------------------
 
 /// Background watcher on [`RMW_GRAPH_CHANGE_SERVICE_NAME`] that invokes a
-/// callback whenever a remote [`RmwGraphWriter`] transitions its graph.
+/// callback whenever a remote [`RmwGraphWriter`] transitions its graph or
+/// exits abruptly.
 ///
 /// Blocks in `poll(2)` on Unix with a local shutdown doorbell (zero CPU in
 /// steady state, immediate teardown on drop without waking other processes).
 /// Drains every queued notification per wake so bursts coalesce into a single
-/// callback invocation rather than a wake storm.
+/// callback invocation rather than a wake storm. On Linux (`pidfd_open`) and
+/// macOS (`kqueue` `EVFILT_PROC` `NOTE_EXIT`), also monitors live remote writer
+/// PIDs in the same kernel wait so abrupt publisher exits wake blocked
+/// listeners immediately.
 pub struct RmwGraphChangeWatcher {
     exit: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -1405,7 +1459,7 @@ impl std::fmt::Debug for RmwGraphChangeWatcher {
 /// counter BEFORE dropping `listener` so
 /// `number_of_listeners() >= local_watchers` always holds.
 struct LocalWatcherGuard {
-    _transport: Arc<TransportManager>,
+    transport: Arc<TransportManager>,
     node_id: u128,
     listener: Option<Listener<CerService>>,
 }
@@ -1415,7 +1469,7 @@ impl LocalWatcherGuard {
         let node_id = transport.node.id().value();
         add_local_watcher(node_id);
         Self {
-            _transport: transport,
+            transport,
             node_id,
             listener: Some(listener),
         }
@@ -1466,6 +1520,7 @@ impl RmwGraphChangeWatcher {
                 #[cfg(unix)]
                 watch_loop(
                     &exit_t,
+                    &guard.transport,
                     guard.listener(),
                     shutdown_t.as_deref(),
                     &wakes_t,
@@ -1513,9 +1568,281 @@ impl Drop for RmwGraphChangeWatcher {
     }
 }
 
+/// Live remote writer processes currently listed on
+/// [`RMW_GRAPH_REGISTRY_SERVICE_NAME`], as `node_id -> pid`. Excludes this
+/// process's own node/pid and nodes already reported `NodeState::Dead`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remote_writer_pids(node: &Node<CerService>, own_node_id: u128) -> BTreeMap<u128, libc::pid_t> {
+    let Ok(factory) = open_registry_service(node) else {
+        return BTreeMap::new();
+    };
+    let dead = dead_nodes(node.config());
+    let own_pid = std::process::id();
+    let mut live = BTreeMap::new();
+    factory.dynamic_config().list_publishers(|details| {
+        let node_id = details.node_id.value();
+        if node_id == own_node_id || dead.contains(&node_id) {
+            return CallbackProgression::Continue;
+        }
+        if let Ok(pid) = details.node_id.pid::<CerService>() {
+            let raw = pid.value();
+            if raw > 0 && raw as u32 != own_pid {
+                live.insert(node_id, raw as libc::pid_t);
+            }
+        }
+        CallbackProgression::Continue
+    });
+    live
+}
+
+/// macOS kernel process-exit monitor backed by a single `kqueue` fd
+/// (`EVFILT_PROC` + `NOTE_EXIT` + `EV_ONESHOT`), directly pollable in
+/// `FdWakeSet` with zero idle CPU.
+#[cfg(target_os = "macos")]
+struct ProcessExitMonitor {
+    kq: std::os::unix::io::RawFd,
+    watched: BTreeMap<u128, libc::pid_t>,
+    dead_fired: BTreeSet<u128>,
+}
+
+#[cfg(target_os = "macos")]
+impl ProcessExitMonitor {
+    fn new() -> Option<Self> {
+        // SAFETY: `kqueue` takes no pointers and returns a fresh fd or -1.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        // SAFETY: `kq` is a valid owned fd.
+        unsafe {
+            let flags = libc::fcntl(kq, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(kq, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        Some(Self {
+            kq,
+            watched: BTreeMap::new(),
+            dead_fired: BTreeSet::new(),
+        })
+    }
+
+    fn poll_fds(&self) -> [std::os::unix::io::RawFd; 1] {
+        [self.kq]
+    }
+
+    /// Synchronize watched PIDs against `live_writers`. Returns `true` if any
+    /// newly-observed writer had already exited (`ESRCH`) before registration.
+    fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> bool {
+        let mut already_exited = false;
+        let stale: Vec<(u128, libc::pid_t)> = self
+            .watched
+            .iter()
+            .filter(|(id, _)| !live_writers.contains_key(id))
+            .map(|(&id, &pid)| (id, pid))
+            .collect();
+        for (id, pid) in stale {
+            self.watched.remove(&id);
+            let ev = libc::kevent {
+                ident: pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: single stack `kevent` passed by pointer with count 1.
+            unsafe {
+                libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+        }
+        for (&node_id, &pid) in live_writers {
+            if self.watched.contains_key(&node_id) || self.dead_fired.contains(&node_id) {
+                continue;
+            }
+            let ev = libc::kevent {
+                ident: pid as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: single stack `kevent` passed by pointer with count 1.
+            let rc =
+                unsafe { libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            if rc == 0 {
+                self.watched.insert(node_id, pid);
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                self.dead_fired.insert(node_id);
+                already_exited = true;
+            }
+        }
+        already_exited
+    }
+
+    /// Drain all queued `NOTE_EXIT` events without blocking. Returns the count
+    /// of exited remote writer processes observed.
+    fn drain_exits(&mut self) -> usize {
+        let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut total = 0usize;
+        loop {
+            // SAFETY: `events` is valid for `events.len()` entries; `zero` is non-blocking.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &zero,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for ev in &events[..n as usize] {
+                let pid = ev.ident as libc::pid_t;
+                let exited_ids: Vec<u128> = self
+                    .watched
+                    .iter()
+                    .filter(|(_, &p)| p == pid)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in exited_ids {
+                    self.watched.remove(&id);
+                    self.dead_fired.insert(id);
+                }
+                total += 1;
+            }
+            if (n as usize) < events.len() {
+                break;
+            }
+        }
+        total
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ProcessExitMonitor {
+    fn drop(&mut self) {
+        // SAFETY: `kq` is owned exclusively by this monitor.
+        unsafe {
+            libc::close(self.kq);
+        }
+    }
+}
+
+/// Linux kernel process-exit monitor backed by `pidfd_open(2)` fds watched
+/// directly in `FdWakeSet` (`poll(2)`), zero idle CPU.
+#[cfg(target_os = "linux")]
+struct ProcessExitMonitor {
+    /// Ordered list of `(node_id, pidfd)` matching indices `2..` in `FdWakeSet`.
+    watched: Vec<(u128, std::os::unix::io::RawFd)>,
+    dead_fired: BTreeSet<u128>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessExitMonitor {
+    fn new() -> Option<Self> {
+        Some(Self {
+            watched: Vec::new(),
+            dead_fired: BTreeSet::new(),
+        })
+    }
+
+    /// Synchronize watched `pidfd`s against `live_writers`. Returns
+    /// `(fd_set_changed, already_exited)`.
+    fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> (bool, bool) {
+        let mut changed = false;
+        let mut already_exited = false;
+        let mut idx = 0;
+        while idx < self.watched.len() {
+            let (node_id, fd) = self.watched[idx];
+            if !live_writers.contains_key(&node_id) {
+                self.watched.swap_remove(idx);
+                // SAFETY: `fd` is owned exclusively by this monitor.
+                unsafe {
+                    libc::close(fd);
+                }
+                changed = true;
+            } else {
+                idx += 1;
+            }
+        }
+        for (&node_id, &pid) in live_writers {
+            if self.dead_fired.contains(&node_id)
+                || self.watched.iter().any(|&(id, _)| id == node_id)
+            {
+                continue;
+            }
+            // SAFETY: `pidfd_open(pid, PIDFD_NONBLOCK)` takes scalar arguments
+            // and returns a fresh fd or -1.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_open,
+                    pid as libc::c_long,
+                    libc::PIDFD_NONBLOCK as libc::c_long,
+                ) as std::os::unix::io::RawFd
+            };
+            if fd >= 0 {
+                self.watched.push((node_id, fd));
+                changed = true;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                self.dead_fired.insert(node_id);
+                already_exited = true;
+            }
+        }
+        (changed, already_exited)
+    }
+
+    /// Consume fired indices `>= 2` from `FdWakeSet::fired()`, closing each
+    /// exited `pidfd` so it cannot re-fire. Returns the number of exits.
+    fn consume_fired(&mut self, fired: &[usize]) -> usize {
+        let mut to_remove: Vec<usize> = fired
+            .iter()
+            .filter_map(|&fi| fi.checked_sub(2))
+            .filter(|&i| i < self.watched.len())
+            .collect();
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        let count = to_remove.len();
+        for i in to_remove.into_iter().rev() {
+            let (node_id, fd) = self.watched.remove(i);
+            self.dead_fired.insert(node_id);
+            // SAFETY: `fd` is owned exclusively by this monitor.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        count
+    }
+
+    fn fds(&self) -> impl Iterator<Item = std::os::unix::io::RawFd> + '_ {
+        self.watched.iter().map(|&(_, fd)| fd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProcessExitMonitor {
+    fn drop(&mut self) {
+        for (_, fd) in self.watched.drain(..) {
+            // SAFETY: each `fd` is owned exclusively by this monitor.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn watch_loop(
     exit: &AtomicBool,
+    transport: &TransportManager,
     listener: &Listener<CerService>,
     shutdown: Option<&crate::wake::Doorbell>,
     wakes: &AtomicU64,
@@ -1529,9 +1856,37 @@ fn watch_loop(
     // SAFETY: `listener` stays live for the entire duration of `watch_loop` and
     // is never closed while watched by `wake_set`.
     let listener_fd = unsafe { listener.file_descriptor().native_handle() };
+    let shutdown_fd = shutdown.poll_fd();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let own_node_id = transport.node.id().value();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = transport;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut exit_monitor = ProcessExitMonitor::new();
+
     let mut wake_set = crate::wake::FdWakeSet::new();
     wake_set.watch(listener_fd);
-    wake_set.watch(shutdown.poll_fd());
+    wake_set.watch(shutdown_fd);
+
+    #[cfg(target_os = "macos")]
+    if let Some(mon) = &mut exit_monitor {
+        for fd in mon.poll_fds() {
+            wake_set.watch(fd);
+        }
+        let live = remote_writer_pids(&transport.node, own_node_id);
+        let _ = mon.sync(&live);
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(mon) = &mut exit_monitor {
+        let live = remote_writer_pids(&transport.node, own_node_id);
+        let _ = mon.sync(&live);
+        for fd in mon.fds() {
+            wake_set.watch(fd);
+        }
+    }
+
     let mut drain_failures = FailureRegimeLatch::new();
 
     while !exit.load(Ordering::Acquire) {
@@ -1546,20 +1901,68 @@ fn watch_loop(
                     break;
                 }
             }
+            let mut should_fire = false;
             if wake_set.fired().contains(&0) {
-                match listener.try_wait(|_| {}) {
-                    Ok(count) => {
-                        report_recovery(&mut drain_failures, "change_watch_drain");
-                        if count > 0 {
-                            wakes.fetch_add(1, Ordering::Relaxed);
-                            on_change();
-                        }
-                    }
-                    Err(e) => {
-                        report_failure(&mut drain_failures, "change_watch_drain", &e.to_string());
-                        std::thread::sleep(WATCHER_ERROR_BACKOFF);
+                let mut local_fired = false;
+                let backoff = apply_watch_drain_result(
+                    listener.try_wait(|_| {}).map_err(|e| e.to_string()),
+                    &mut drain_failures,
+                    wakes,
+                    || {
+                        local_fired = true;
+                        on_change();
+                    },
+                );
+                if backoff {
+                    std::thread::sleep(WATCHER_ERROR_BACKOFF);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(mon) = &mut exit_monitor {
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    if mon.sync(&live) && !local_fired {
+                        should_fire = true;
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(mon) = &mut exit_monitor {
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    let (changed, already_exited) = mon.sync(&live);
+                    if changed {
+                        wake_set.clear();
+                        wake_set.watch(listener_fd);
+                        wake_set.watch(shutdown_fd);
+                        for fd in mon.fds() {
+                            wake_set.watch(fd);
+                        }
+                    }
+                    if already_exited && !local_fired {
+                        should_fire = true;
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if wake_set.fired().contains(&2) {
+                if let Some(mon) = &mut exit_monitor {
+                    if mon.drain_exits() > 0 {
+                        should_fire = true;
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(mon) = &mut exit_monitor {
+                if mon.consume_fired(wake_set.fired()) > 0 {
+                    wake_set.clear();
+                    wake_set.watch(listener_fd);
+                    wake_set.watch(shutdown_fd);
+                    for fd in mon.fds() {
+                        wake_set.watch(fd);
+                    }
+                    should_fire = true;
+                }
+            }
+            if should_fire {
+                wakes.fetch_add(1, Ordering::Relaxed);
+                on_change();
             }
         }
     }
@@ -2445,6 +2848,65 @@ mod tests {
             None,
             "non-hex rejected"
         );
+    }
+
+    #[test]
+    fn change_notify_and_watch_drain_error_arms_latch_and_recover() {
+        let mut notify_latch = FailureRegimeLatch::new();
+        let sent = AtomicU64::new(0);
+        apply_change_notify_result(
+            Err("injected notify error".into()),
+            &mut notify_latch,
+            &sent,
+        );
+        apply_change_notify_result(
+            Err("injected notify error".into()),
+            &mut notify_latch,
+            &sent,
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        assert_eq!(notify_latch.total_failures(), 2);
+        assert!(notify_latch.is_failing());
+
+        apply_change_notify_result(Ok(()), &mut notify_latch, &sent);
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        assert!(!notify_latch.is_failing());
+        assert_eq!(notify_latch.total_failures(), 2);
+
+        let mut drain_latch = FailureRegimeLatch::new();
+        let wakes = AtomicU64::new(0);
+        let callbacks = AtomicU64::new(0);
+        let cb = || {
+            callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(
+            apply_watch_drain_result(
+                Err("injected drain error".into()),
+                &mut drain_latch,
+                &wakes,
+                &cb
+            ),
+            "drain error must request backoff"
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert!(drain_latch.is_failing());
+        assert_eq!(drain_latch.total_failures(), 1);
+
+        assert!(
+            !apply_watch_drain_result(Ok(0), &mut drain_latch, &wakes, &cb),
+            "zero-event drain recovers without invoking callback"
+        );
+        assert!(!drain_latch.is_failing());
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+
+        assert!(
+            !apply_watch_drain_result(Ok(5), &mut drain_latch, &wakes, &cb),
+            "batched events coalesce to one wake and one callback"
+        );
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
     }
 
     #[test]
