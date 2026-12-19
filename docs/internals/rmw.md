@@ -1276,12 +1276,17 @@ with rmw-specific additions:
   writes the caller's count. It needs the workspace's iceoryx2 fork
   (`Publisher::number_of_connected_subscribers`), and this crate does not build against a
   release without it. Pin: `tests/rmw_matched_count_test.rs`.
-- **Endpoint info by topic.** `rmw_get_publishers_info_by_topic` and live
-  `rmw_count_publishers` use `publisher_records`. It copies the local records, drops the
-  graph lock and appends remote records from the same topic's data ports. Only a live
-  matching owner can supply a publisher record. Older writers without metadata still
-  list topic names. No publisher query rings the topic registry doorbell. Replay has
-  no graph writer: endpoint info stays local and counts follow the replay log.
+- **Endpoint info by topic.** `rmw_get_publishers_info_by_topic` uses `publisher_records`
+  and live `rmw_count_publishers` uses the count-only `count_publishers` path with a
+  borrowed topic key (`validate_ros_topic`), counting local publishers under the graph
+  read lock without cloning `EndpointRecord`s and counting matching remote markers
+  without building owned records or strings. Both apply the same marker inclusion rules
+  via `Service::details` + `Service::list` without opening `{topic}/data`, so full topic
+  node slots do not hide remote publishers. Lookup failures return `RMW_RET_ERROR` rather
+  than `RMW_RET_OK` with partial results. Only a live matching owner can supply a
+  publisher record. Older writers without metadata still list topic names. No publisher
+  query rings the topic registry doorbell. Replay has no graph writer: endpoint info
+  stays local and counts follow the replay log.
   Subscription info and counts stay local. Out-arrays are filled through the
   caller's rcutils allocator, and every allocation-failure path rolls back cleanly
   (`RMW_RET_BAD_ALLOC`, zeroed out-params, every prior allocation freed exactly once).

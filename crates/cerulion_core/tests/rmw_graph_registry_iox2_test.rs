@@ -142,7 +142,13 @@ fn a_missing_or_malformed_marker_does_not_hide_another_publisher() {
     };
     let read = || {
         let mut records = Vec::new();
-        reader.append_remote_publishers("/points", &mut records);
+        reader
+            .append_remote_publishers("/points", &mut records)
+            .expect("publisher lookup");
+        let count = reader
+            .count_remote_publishers("/points")
+            .expect("publisher count");
+        assert_eq!(count, records.len(), "count and info must agree");
         records
             .into_iter()
             .map(|r| r.endpoint_gid)
@@ -183,6 +189,157 @@ fn a_missing_or_malformed_marker_does_not_hide_another_publisher() {
     stranger.withdraw_publisher(record.endpoint_gid);
     writer.advertise_publisher("/other", &record).unwrap();
     assert!(read().is_empty(), "the topic must match the data service");
+}
+
+#[test]
+#[serial]
+fn publisher_lookup_reads_remote_publishers_when_data_service_node_slots_are_full() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+    use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+
+    let root = IsolatedRoot::mint("rg_full");
+    let pub_a = manager("full_a", &root.config());
+    let pub_b = manager("full_b", &root.config());
+    let reader_tm = manager("full_r", &root.config());
+    let writer_a = pub_a.open_rmw_graph_writer();
+    let writer_b = pub_b.open_rmw_graph_writer();
+    let reader = reader_tm.open_rmw_graph_writer();
+
+    // Pre-create `/full/data` with max_nodes = 2 so pub_a and pub_b fill every
+    // node slot on the data service.
+    {
+        let seed_node = raw_node(&root.config());
+        let data_name: ServiceName = "/full/data".try_into().unwrap();
+        let attrs =
+            cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap();
+        let _seed = seed_node
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .max_nodes(2)
+            .max_publishers(2)
+            .max_subscribers(2)
+            .subscriber_max_buffer_size(16)
+            .subscriber_max_borrowed_samples(4)
+            .history_size(16)
+            .enable_safe_overflow(true)
+            .create_with_attributes(&attrs)
+            .unwrap();
+        let mut cfg = pub_a.default_topic_config();
+        cfg.max_publishers = Some(2);
+        let port_a = pub_a
+            .create_publisher_with_topic_config("/full", MaxSliceLen::const_new(256), 0, cfg)
+            .unwrap();
+        // Hold port_a by returning it out of the block after dropping seed_node.
+        let gid_a = port_a.publisher_id().to_le_bytes();
+        let rec_a = EndpointRecord {
+            node_name: "node_a".into(),
+            node_namespace: "/".into(),
+            type_name: "geometry_msgs/msg/Point".into(),
+            endpoint_gid: gid_a,
+            qos: QosSnapshot {
+                reliability: 1,
+                durability: 2,
+                history: 1,
+                requested_depth: 8,
+                provisioned_depth: 0,
+            },
+        };
+        writer_a.advertise_publisher("/full", &rec_a).unwrap();
+        drop(_seed);
+        drop(seed_node);
+
+        let mut cfg_b = pub_b.default_topic_config();
+        cfg_b.max_publishers = Some(2);
+        let port_b = pub_b
+            .create_publisher_with_topic_config("/full", MaxSliceLen::const_new(256), 0, cfg_b)
+            .unwrap();
+        let gid_b = port_b.publisher_id().to_le_bytes();
+        let rec_b = EndpointRecord {
+            node_name: "node_b".into(),
+            node_namespace: "/".into(),
+            type_name: "geometry_msgs/msg/Point".into(),
+            endpoint_gid: gid_b,
+            qos: QosSnapshot {
+                reliability: 1,
+                durability: 2,
+                history: 1,
+                requested_depth: 8,
+                provisioned_depth: 0,
+            },
+        };
+        writer_b.advertise_publisher("/full", &rec_b).unwrap();
+
+        // Anti-vacuity: opening `/full/data` from a third node really fails
+        // with ExceedsMaxNumberOfNodes.
+        let probe = raw_node(&root.config());
+        let data_name: ServiceName = "/full/data".try_into().unwrap();
+        assert!(matches!(
+            probe
+                .service_builder(&data_name)
+                .publish_subscribe::<[u8]>()
+                .open(),
+            Err(PublishSubscribeOpenError::ExceedsMaxNumberOfNodes)
+        ));
+
+        let mut records = Vec::new();
+        reader
+            .append_remote_publishers("/full", &mut records)
+            .expect("marker discovery must succeed on a full topic");
+        let count = reader
+            .count_remote_publishers("/full")
+            .expect("marker count must succeed on a full topic");
+        assert_eq!(count, 2);
+        let mut expected = [gid_a, gid_b];
+        expected.sort();
+        let got: Vec<[u8; 16]> = records.iter().map(|r| r.endpoint_gid).collect();
+        assert_eq!(got, expected);
+
+        // Own node is excluded when pub_a queries: only pub_b is remote.
+        assert_eq!(writer_a.count_remote_publishers("/full").unwrap(), 1);
+        let mut from_a = Vec::new();
+        writer_a
+            .append_remote_publishers("/full", &mut from_a)
+            .unwrap();
+        assert_eq!(from_a.len(), 1);
+        assert_eq!(from_a[0].endpoint_gid, gid_b);
+
+        // Withdrawing the marker hides the publisher even while the data port
+        // remains alive (e.g. pinned by an outstanding loan).
+        writer_a.withdraw_publisher(gid_a);
+        assert_eq!(reader.count_remote_publishers("/full").unwrap(), 1);
+        let mut after_withdraw = Vec::new();
+        reader
+            .append_remote_publishers("/full", &mut after_withdraw)
+            .unwrap();
+        assert_eq!(after_withdraw.len(), 1);
+        assert_eq!(after_withdraw[0].endpoint_gid, gid_b);
+
+        drop(port_b);
+        drop(port_a);
+    }
+}
+
+#[test]
+#[serial]
+fn publisher_lookup_surfaces_errors_and_treats_absence_as_empty() {
+    let root = IsolatedRoot::mint("rg_err");
+    let reader = manager("err_r", &root.config()).open_rmw_graph_writer();
+
+    // Non-existent topic is a legitimate empty result.
+    let mut records = Vec::new();
+    assert!(reader
+        .append_remote_publishers("/absent", &mut records)
+        .is_ok());
+    assert!(records.is_empty());
+    assert_eq!(reader.count_remote_publishers("/absent").unwrap(), 0);
+
+    // Invalid/overlong topic name surfaces an error rather than Ok(0).
+    let overlong = format!("/{}", "a".repeat(300));
+    assert!(reader
+        .append_remote_publishers(&overlong, &mut records)
+        .is_err());
+    assert!(reader.count_remote_publishers(&overlong).is_err());
 }
 
 #[test]

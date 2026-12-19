@@ -495,6 +495,18 @@ impl std::error::Error for RosNameError {}
 /// for a name not starting with `/`; [`RosNameError::EmptySegment`] for a
 /// lone `/`, a trailing `/`, or a `//` inside.
 pub fn ros_topic_to_cerulion(ros_name: &str) -> Result<String, RosNameError> {
+    validate_ros_topic(ros_name).map(str::to_string)
+}
+
+/// Validate a fully-qualified ROS topic or service name without allocating.
+/// See [`ros_topic_to_cerulion`] for the full naming contract.
+///
+/// # Errors
+///
+/// [`RosNameError::Empty`] for an empty name; [`RosNameError::NoLeadingSlash`]
+/// for a name not starting with `/`; [`RosNameError::EmptySegment`] for a
+/// lone `/`, a trailing `/`, or a `//` inside.
+pub fn validate_ros_topic(ros_name: &str) -> Result<&str, RosNameError> {
     if ros_name.is_empty() {
         return Err(RosNameError::Empty);
     }
@@ -506,7 +518,7 @@ pub fn ros_topic_to_cerulion(ros_name: &str) -> Result<String, RosNameError> {
     if segments.split('/').any(str::is_empty) {
         return Err(RosNameError::EmptySegment);
     }
-    Ok(ros_name.to_string())
+    Ok(ros_name)
 }
 
 /// Guard condition state: a flag the waitset probes, set by

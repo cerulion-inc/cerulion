@@ -384,6 +384,61 @@ impl ChildState {
                 self.publishers.insert(topic.to_string(), p);
                 "ok".into()
             }
+            ["cap_pub", topic, type_name, max_nodes] => {
+                let max_nodes: usize = max_nodes.parse().expect("max_nodes");
+                let config = child_iceoryx_config().expect("the isolated root");
+                let seed_node = NodeBuilder::new()
+                    .config(&sweep_node_config(&config))
+                    .create::<CerService>()
+                    .expect("seed node");
+                let data_name: ServiceName = format!("{topic}/data")
+                    .as_str()
+                    .try_into()
+                    .expect("data service name");
+                let attrs =
+                    cerulion_core::transport::wire_header_attribute::data_service_specifier()
+                        .expect("wire header specifier");
+                let _seed = seed_node
+                    .service_builder(&data_name)
+                    .publish_subscribe::<[u8]>()
+                    .max_nodes(max_nodes)
+                    .max_publishers(max_nodes)
+                    .max_subscribers(max_nodes)
+                    .subscriber_max_buffer_size(16)
+                    .subscriber_max_borrowed_samples(4)
+                    .history_size(16)
+                    .enable_safe_overflow(true)
+                    .create_with_attributes(&attrs)
+                    .expect("create node-capped data service");
+                let ts = self.ts(type_name);
+                let topic_c = CString::new(*topic).expect("topic");
+                let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+                let p = rmw_create_publisher(self.node, ts, topic_c.as_ptr(), &qos, &opts);
+                assert!(!p.is_null(), "create publisher on capped {topic}");
+                self.publishers.insert(topic.to_string(), p);
+                "ok".into()
+            }
+            ["open_data_full", topic] => {
+                use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+                let config = child_iceoryx_config().expect("the isolated root");
+                let probe_node = NodeBuilder::new()
+                    .config(&sweep_node_config(&config))
+                    .create::<CerService>()
+                    .expect("probe node");
+                let data_name: ServiceName = format!("{topic}/data")
+                    .as_str()
+                    .try_into()
+                    .expect("data service name");
+                match probe_node
+                    .service_builder(&data_name)
+                    .publish_subscribe::<[u8]>()
+                    .open()
+                {
+                    Err(PublishSubscribeOpenError::ExceedsMaxNumberOfNodes) => "full".into(),
+                    Ok(_) => "opened".into(),
+                    Err(other) => format!("err:{other:?}"),
+                }
+            }
             ["sub", topic, type_name] => {
                 let ts = self.ts(type_name);
                 let topic_c = CString::new(*topic).expect("topic");
@@ -951,6 +1006,48 @@ fn publisher_queries_follow_live_ports_without_listing_topics_first() {
     first.exit_without_destroying();
     assert_eq!(late.ask(&query), "");
     assert_eq!(late.ask(&format!("native {topic}")), "ok");
+    assert_eq!(reader.ask(&query), "");
+}
+
+#[test]
+#[serial]
+fn publisher_queries_report_remote_publishers_when_topic_node_slots_are_full() {
+    let root = IsolatedRoot::mint("rgxfull");
+    let topic = prefix("full_nodes");
+    let query = format!("publishers {topic}");
+    let mut pub_a = Child::spawn(&root, "pub_a");
+    let mut pub_b = Child::spawn(&root, "pub_b");
+    let mut reader = Child::spawn(&root, "reader");
+
+    // Two node slots on `{topic}/data`: pub_a creates the capped service and
+    // attaches (releasing its temporary seed node), then pub_b takes the second
+    // and final node slot.
+    assert_eq!(pub_a.ask(&format!("cap_pub {topic} Point 2")), "ok");
+    assert_eq!(pub_b.ask(&format!("pub {topic} Point")), "ok");
+
+    // Anti-vacuity: confirm the data service has zero free node slots for a
+    // separate process.
+    assert_eq!(reader.ask(&format!("open_data_full {topic}")), "full");
+
+    let row =
+        |child: &mut Child| format!("rmw_gx/msg/Point={}", child.ask(&format!("gid {topic}")));
+    let a = row(&mut pub_a);
+    let b = row(&mut pub_b);
+    assert_ne!(a, b);
+    let mut expected = [a.clone(), b];
+    expected.sort();
+
+    // A separate process with no endpoint on the full topic must still see both
+    // live remote publishers via both rmw_count_publishers and
+    // rmw_get_publishers_info_by_topic.
+    assert_eq!(reader.ask(&query), expected.join(";"));
+
+    // Destroying one publisher removes it immediately while keeping the other.
+    assert_eq!(pub_b.ask(&format!("unpub {topic}")), "ok");
+    assert_eq!(reader.ask(&query), a);
+
+    // Process exit without destroy clears the remaining publisher.
+    pub_a.exit_without_destroying();
     assert_eq!(reader.ask(&query), "");
 }
 

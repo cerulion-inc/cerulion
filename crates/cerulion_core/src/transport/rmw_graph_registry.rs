@@ -1232,6 +1232,7 @@ static GATHER_DOORBELL_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureR
 static MALFORMED_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 static RECEIVE_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 static NODE_LIST_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+static PUBLISHER_LOOKUP_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
 
 /// `(publisher_id, owner_node_id)` of every publisher on the supplied service.
 fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u128)> {
@@ -1245,7 +1246,7 @@ fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u12
 
 /// Requested QoS plus the retention depth reported to ROS. The JSON field
 /// names are part of the publisher marker's versioned attribute format.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QosSnapshot {
     /// `rmw_qos_reliability_policy_t` value, as REQUESTED.
     pub reliability: u32,
@@ -1277,14 +1278,122 @@ pub struct EndpointRecord {
 
 type PublisherMarker = iceoryx2::service::port_factory::event::PortFactory<CerService>;
 
+const PUBLISHER_MARKER_PREFIX: &str = "/__cerulion/rmw_publisher/v1/";
+
 fn publisher_marker_name(id: u128) -> TransportResult<ServiceName> {
-    service_name(&format!("/__cerulion/rmw_publisher/v1/{id:032x}"))
+    service_name(&format!("{PUBLISHER_MARKER_PREFIX}{id:032x}"))
+}
+
+fn data_service_name(topic: &str) -> TransportResult<ServiceName> {
+    const SUFFIX: &[u8] = b"/data";
+    let total = topic.len().saturating_add(SUFFIX.len());
+    let mut buf = [0u8; 512];
+    if total <= buf.len() {
+        buf[..topic.len()].copy_from_slice(topic.as_bytes());
+        buf[topic.len()..total].copy_from_slice(SUFFIX);
+        if let Ok(name) = std::str::from_utf8(&buf[..total]) {
+            return service_name(name);
+        }
+    }
+    Err(TransportError::Internal {
+        reason: format!("rmw publisher discovery: invalid topic service name '{topic}/data'"),
+    })
+}
+
+fn parse_publisher_marker_id(service_name: &str) -> Option<u128> {
+    let hex = service_name.strip_prefix(PUBLISHER_MARKER_PREFIX)?;
+    if hex.len() != 32
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    u128::from_str_radix(hex, 16).ok()
 }
 
 fn publisher_error(reason: impl std::fmt::Debug) -> TransportError {
     TransportError::Internal {
         reason: format!("rmw publisher discovery: {reason:?}"),
     }
+}
+
+struct PublisherMarkerRef<'a> {
+    endpoint_gid: [u8; 16],
+    node_name: &'a str,
+    node_namespace: &'a str,
+    type_name: &'a str,
+    qos: QosSnapshot,
+}
+
+fn parse_publisher_marker<'a>(
+    details: &'a iceoryx2::service::ServiceDetails<CerService>,
+    topic: &str,
+    own_node_id: u128,
+    data_nodes: &[NodeState<CerService>],
+) -> Option<PublisherMarkerRef<'a>> {
+    use iceoryx2::service::static_config::messaging_pattern::MessagingPattern;
+    if !matches!(
+        details.static_details.messaging_pattern(),
+        MessagingPattern::Event(_)
+    ) {
+        return None;
+    }
+    let id = parse_publisher_marker_id(details.static_details.name().as_str())?;
+    let dynamic = details.dynamic_details.as_ref()?;
+    let [NodeState::Alive(view)] = dynamic.nodes.as_slice() else {
+        return None;
+    };
+    let owner = view.id().value();
+    if owner == own_node_id {
+        return None;
+    }
+    if !data_nodes
+        .iter()
+        .any(|state| matches!(state, NodeState::Alive(node) if node.id().value() == owner))
+    {
+        return None;
+    }
+    let attributes = details.static_details.attributes();
+    let field = |key: &str| -> Option<&'a str> {
+        let key = key.try_into().ok()?;
+        if attributes.number_of_key_values(&key) != 1 {
+            return None;
+        }
+        let value = attributes.key_value(&key, 0)?;
+        let text = std::str::from_utf8(value.as_bytes()).ok()?;
+        if text.contains('\0') {
+            return None;
+        }
+        Some(text)
+    };
+    if field("topic")? != topic {
+        return None;
+    }
+    let node_name = field("name")?;
+    let node_namespace = field("namespace")?;
+    let type_name = field("type")?;
+    let qos: QosSnapshot = serde_json::from_str(field("qos")?).ok()?;
+    Some(PublisherMarkerRef {
+        endpoint_gid: id.to_le_bytes(),
+        node_name,
+        node_namespace,
+        type_name,
+        qos,
+    })
+}
+
+/// Test seam for proving the marker inclusion predicate allocates no heap
+/// memory on real iceoryx2 service details.
+#[cfg(any(test, feature = "test-helpers"))]
+#[must_use]
+pub fn matches_publisher_marker_for_test(
+    details: &iceoryx2::service::ServiceDetails<CerService>,
+    topic: &str,
+    own_node_id: u128,
+    data_nodes: &[NodeState<CerService>],
+) -> bool {
+    parse_publisher_marker(details, topic, own_node_id, data_nodes).is_some()
 }
 
 impl RmwGraphWriter {
@@ -1333,101 +1442,117 @@ impl RmwGraphWriter {
             .remove(&u128::from_le_bytes(gid));
     }
 
-    /// Read only the data ports of this topic. No request to a writer or
-    /// subscription to a data stream is needed.
-    pub fn append_remote_publishers(&self, topic: &str, records: &mut Vec<EndpointRecord>) {
-        static FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
-        match self.read_publishers(topic, records) {
-            Ok(()) => report_recovery(&mut lock_regime_latch(&FAILURES), "publisher lookup"),
-            Err(error) => report_failure(
-                &mut lock_regime_latch(&FAILURES),
-                "publisher lookup",
-                &error.to_string(),
-            ),
-        }
-    }
-
-    fn read_publishers(
+    /// Append live remote publishers on `topic`, sorted by `endpoint_gid`,
+    /// without opening `{topic}/data` or joining its node slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if service inspection or listing fails. Absence of
+    /// `{topic}/data` is a legitimate empty result (`Ok(())`).
+    pub fn append_remote_publishers(
         &self,
         topic: &str,
         records: &mut Vec<EndpointRecord>,
     ) -> TransportResult<()> {
-        use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
-        let node = &self.transport.node;
-        let name = service_name(&format!("{topic}/data"))?;
-        let service = match node
-            .service_builder(&name)
-            .publish_subscribe::<[u8]>()
-            .open()
-        {
-            Ok(service) => service,
-            Err(PublishSubscribeOpenError::DoesNotExist) => return Ok(()),
-            Err(error) => return Err(publisher_error(error)),
-        };
-        super::wire_header_attribute::check_opened(topic, service.attributes())
-            .map_err(publisher_error)?;
         let start = records.len();
-        let mut status = Ok(());
-        for (id, owner) in listed_writers(&service) {
-            if owner == node.id().value() {
-                continue;
+        let outcome = self.visit_remote_publishers(topic, |marker| {
+            records.push(EndpointRecord {
+                node_name: marker.node_name.to_owned(),
+                node_namespace: marker.node_namespace.to_owned(),
+                type_name: marker.type_name.to_owned(),
+                endpoint_gid: marker.endpoint_gid,
+                qos: marker.qos,
+            });
+        });
+        match outcome {
+            Ok(()) => {
+                records[start..].sort_unstable_by_key(|record| record.endpoint_gid);
+                report_recovery(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                );
+                Ok(())
             }
-            match read_publisher(node, topic, id, owner) {
-                Ok(Some(record)) => records.push(record),
-                Ok(None) => (),
-                Err(error) => status = Err(error),
+            Err(error) => {
+                records.truncate(start);
+                report_failure(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                    &error.to_string(),
+                );
+                Err(error)
             }
         }
-        records[start..].sort_unstable_by_key(|record| record.endpoint_gid);
-        status
     }
-}
 
-fn read_publisher(
-    node: &Node<CerService>,
-    topic: &str,
-    id: u128,
-    owner: u128,
-) -> TransportResult<Option<EndpointRecord>> {
-    use iceoryx2::service::{messaging_pattern::MessagingPattern, Service};
-    let Some(details) = CerService::details(
-        &publisher_marker_name(id)?,
-        node.config(),
-        MessagingPattern::Event,
-    )
-    .map_err(publisher_error)?
-    else {
-        // Native publishers and older RMWs have no ROS endpoint record.
-        return Ok(None);
-    };
-    let Some(dynamic) = details.dynamic_details else {
-        return Ok(None);
-    };
-    if !matches!(dynamic.nodes.as_slice(), [NodeState::Alive(view)] if view.id().value() == owner) {
-        return Ok(None);
-    }
-    let attributes = details.static_details.attributes();
-    let field = |key: &str| {
-        let key = key.try_into().map_err(publisher_error)?;
-        let value = attributes
-            .key_value(&key, 0)
-            .ok_or_else(|| publisher_error("missing publisher attribute"))?;
-        let text = std::str::from_utf8(value.as_bytes()).map_err(publisher_error)?;
-        if text.contains('\0') || attributes.number_of_key_values(&key) != 1 {
-            return Err(publisher_error("invalid publisher attribute"));
+    /// Count live remote publishers on `topic` using the exact same inclusion
+    /// rules as [`Self::append_remote_publishers`], without constructing owned
+    /// [`EndpointRecord`]s or strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if service inspection or listing fails. Absence of
+    /// `{topic}/data` is a legitimate empty result (`Ok(0)`).
+    pub fn count_remote_publishers(&self, topic: &str) -> TransportResult<usize> {
+        let mut count = 0usize;
+        let outcome = self.visit_remote_publishers(topic, |_| {
+            count += 1;
+        });
+        match outcome {
+            Ok(()) => {
+                report_recovery(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                );
+                Ok(count)
+            }
+            Err(error) => {
+                report_failure(
+                    &mut lock_regime_latch(&PUBLISHER_LOOKUP_FAILURES),
+                    "publisher lookup",
+                    &error.to_string(),
+                );
+                Err(error)
+            }
         }
-        Ok(text)
-    };
-    if field("topic")? != topic {
-        return Err(publisher_error("publisher topic mismatch"));
     }
-    Ok(Some(EndpointRecord {
-        node_name: field("name")?.to_owned(),
-        node_namespace: field("namespace")?.to_owned(),
-        type_name: field("type")?.to_owned(),
-        endpoint_gid: id.to_le_bytes(),
-        qos: serde_json::from_str(field("qos")?).map_err(publisher_error)?,
-    }))
+
+    fn visit_remote_publishers<F>(&self, topic: &str, mut on_match: F) -> TransportResult<()>
+    where
+        F: FnMut(PublisherMarkerRef<'_>),
+    {
+        use iceoryx2::service::{messaging_pattern::MessagingPattern, Service};
+        let node = &self.transport.node;
+        let own_node_id = node.id().value();
+        let data_name = data_service_name(topic)?;
+        let Some(data_details) = CerService::details(
+            &data_name,
+            node.config(),
+            MessagingPattern::PublishSubscribe,
+        )
+        .map_err(publisher_error)?
+        else {
+            return Ok(());
+        };
+        let Some(dynamic) = data_details.dynamic_details else {
+            return Ok(());
+        };
+        let has_remote_alive = dynamic.nodes.iter().any(
+            |state| matches!(state, NodeState::Alive(view) if view.id().value() != own_node_id),
+        );
+        if !has_remote_alive {
+            return Ok(());
+        }
+        CerService::list(node.config(), |details| {
+            if let Some(marker) =
+                parse_publisher_marker(&details, topic, own_node_id, &dynamic.nodes)
+            {
+                on_match(marker);
+            }
+            CallbackProgression::Continue
+        })
+        .map_err(publisher_error)
+    }
 }
 
 /// The ids of the nodes iceoryx2 reports `Dead`. Reads only; never reaps.
@@ -1710,6 +1835,37 @@ mod tests {
         assert_ne!(
             RMW_GRAPH_REGISTRY_SERVICE_NAME,
             RMW_GRAPH_DOORBELL_SERVICE_NAME
+        );
+    }
+
+    #[test]
+    fn parse_publisher_marker_id_accepts_canonical_hex_and_rejects_malformed() {
+        let id = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}{id:032x}")),
+            Some(id)
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}{id:032X}")),
+            None,
+            "uppercase hex is not canonical"
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!("{PUBLISHER_MARKER_PREFIX}0123")),
+            None,
+            "short hex rejected"
+        );
+        assert_eq!(
+            parse_publisher_marker_id("/other/0123456789abcdeffedcba9876543210"),
+            None,
+            "wrong prefix rejected"
+        );
+        assert_eq!(
+            parse_publisher_marker_id(&format!(
+                "{PUBLISHER_MARKER_PREFIX}zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+            )),
+            None,
+            "non-hex rejected"
         );
     }
 

@@ -11,7 +11,7 @@ ROS 2/MoveIt 2 on zero-copy SHM (cdylib + rlib); C ABI tests run in-process, onl
 - Reject hostile/over-bound counts BEFORE resize/alloc in codecs. NEVER write a destination the build cannot fill: takes/`rmw_deserialize` read nested census first (`rmw_schema_mismatch_test`).
 - Failure paths: unconditional counters + flood-latched logs + decade re-announcements.
 - ROS names verbatim (`/chatter` ⇔ `/chatter/data`), relative refused, no alias. Eligible publishers register best-effort, never unregister. Claim excluded topic/service-family guards before ports; retain for process lifetime. Ingress = subs only; egress = pubs only.
-- Count the publisher info records. Drop markers even for quarantined ports. Never read or write markers in replay.
+- Count and info share marker rules (count builds no records). Drop markers for quarantined ports. No markers in replay.
 - Windowed borrows: NEVER link `cerulion_heaphook` (2nd malloc interposer); dlsym per-symbol (`src/heaphook.rs`). Thread's FIRST borrow owns window; wrong-thread finish copies + HOLDS slot till thread borrows again (destroy/poison LEAKS slot + `PublisherData`); quarantine retires at slot REUSE. Every degrade = copy path, never failed publish.
 - NEVER export an entry point whose types a distro lacks: cfg `extern "C"` fn out WHOLE, never stub (`rmw_absent_export_table_test`, lane `nm` audit).
 - NEVER strip `ROS_DISTRO` around a fixture: Kilted+ `.so` refuses it (`every_ros_distro_strip_is_declared`).

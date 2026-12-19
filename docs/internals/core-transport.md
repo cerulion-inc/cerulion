@@ -624,10 +624,13 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   `rmw_get_topic_names_and_types` (`docs/internals/rmw.md`).
   An RMW publisher holds an event service named `/__cerulion/rmw_publisher/v1/<port id>`
   with the data port ID in hexadecimal. The static attributes carry the topic, type,
-  node name, namespace and QoS. Readers match the data port owner to the marker's live
-  node without opening a listener or waiting for a writer. Destroy drops the marker
-  even if an outstanding loan keeps the data port alive. Neither topic frames nor
-  native ports alone identify ROS publishers.
+  node name, namespace and QoS. Readers inspect `{topic}/data` via `Service::details` and
+  list marker services via `Service::list` without opening `{topic}/data` or taking a
+  node slot, matching each marker's live owner node against `{topic}/data`'s live nodes.
+  Lookup failures propagate as errors rather than silent partial results; absence of
+  `{topic}/data` is an empty result. Destroy drops the marker even if an outstanding loan
+  keeps the data port alive. Neither topic frames nor native ports alone identify ROS
+  publishers.
 - Run registry (`transport/run_registry.rs`, `/__cerulion/runs`): exactly one record per
   run for its whole life: no register/unregister, only `set_state` (`Live` → `Ending`).
   `Ending` is a LAST WORD, not a durable state: a fresh-subscriber poll structurally
