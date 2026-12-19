@@ -345,19 +345,10 @@ pub const DEFAULT_SCHEMA_WAIT_MS: u64 = 5000;
 ///
 /// # Why a dedicated window exists at all
 ///
-/// A tapped topic can only be RECORDED if it has a channel, and MCAP channels
-/// are registered when the bag is created and are immutable afterwards. So the
-/// set of topics a recording can contain is frozen at bag creation, and any
-/// discovery that happens later can only REPORT, never record.
-///
-/// The obvious candidate for that window — `--schema-wait-timeout-ms` — cannot
-/// serve, and the first implementation shipped believing it could. That
-/// grace is a force-create DEADLINE (`start.elapsed() >= schema_wait`), not a
-/// hold-open: `ensure_writer` creates the bag as soon as every tap's schema is
-/// KNOWN. On the `graph run --record` path every tap comes from `--topics-json`
-/// and is EXACT-mode, so every schema is known at construction, so the bag was
-/// created on drive-loop pass 1 — before any rescan could run. Discovery was
-/// therefore structurally INERT on the one path it was built for.
+/// This wait lets the initial channels share schema resolution at file open.
+/// A schema deadline alone does not hold an exact-mode recording open:
+/// every declared schema is already known. Discovery continues after open,
+/// but a tap can only receive frames published after attachment.
 ///
 /// # The cost, stated plainly
 ///
@@ -469,11 +460,6 @@ const RUN_OBSERVE_INTERVAL: Duration = Duration::from_millis(250);
 /// iceoryx2 service directory is silent on a settled machine, so a rule phrased
 /// as "N consecutive enumerations found nothing" could never be satisfied there
 /// and every plain recording would pay the full cap.
-///
-/// That matters on the flagship robot path: if the window closes too early,
-/// DDS discovery has not yet delivered the bridge's first runtime route, every
-/// route lands `appeared_after_bag_creation`, and the recording is empty of the
-/// data it was started for.
 ///
 /// Derived from the enumeration cadence and the quiet threshold so the
 /// constants cannot drift apart; CLAMPED to `discovery_settle` at the use site,
@@ -1266,12 +1252,9 @@ pub struct BagdArgs {
     /// Cap, in milliseconds, on how long bag creation waits for the set of
     /// live topics to settle.
     ///
-    /// A topic can only be RECORDED if it has a channel, and MCAP channels are
-    /// registered at bag creation and immutable afterwards. So this window
-    /// decides whether a producer that appears shortly after the recorder arms
-    /// is recorded or merely reported. It closes early once discovery goes
-    /// quiet, so a graph whose live set never changes pays only the short
-    /// quiet floor rather than this cap. `0` disables the wait.
+    /// The initial set closes early once discovery goes quiet. Later topics
+    /// join the same bag from the moment their taps attach. `0` disables
+    /// the wait without disabling discovery.
     ///
     /// This is NOT `--schema-wait-timeout-ms`, which governs schema learning on
     /// topics that are already tapped and cannot widen the discovery window.
@@ -1968,12 +1951,8 @@ fn report_flashback_complaint(env: &str, complaint: Option<String>) {
 /// Discovery re-check: the environment override for the discovery SETTLE window,
 /// in milliseconds.
 ///
-/// The escape-hatch argument that justified [`RECORD_DISCOVERY_ENV`] applies
-/// verbatim here and was originally granted to only one flag: `graph run
-/// --record` builds bagd's argv internally, so `--discovery-settle-ms` is
-/// unreachable from the ONE path where discovery is on by default. That left the
-/// remedy printed for `appeared_after_bag_creation` — "widen the pre-creation
-/// window" — naming a knob the operator hitting it could not turn.
+/// `graph run --record` builds the recorder command itself, so this is the
+/// way to set the initial discovery wait on that path.
 ///
 /// `0` disables the hold entirely (the pre-hold timing). An unparseable value is
 /// LOUD and ignored, never a silent fallback to a different window.
@@ -2810,7 +2789,7 @@ pub struct BagdConfig {
     pub flashback: Option<flashback_plane::FlashbackSettings>,
     /// The RECORDING MACHINE's schema knowledge — every custom type it
     /// can resolve, with its verbatim text and its `schema_hash` → name binding.
-    /// The recorder does two things with it, both at bag-creation time:
+    /// The recorder does two things with it, at channel registration and file close:
     ///
     /// 1. NAMES an attach-mode channel. A wire frame carries a hash and no name,
     ///    so an attach tap can only record `"unknown"`; when the hash resolves
@@ -2838,8 +2817,8 @@ pub struct BagdConfig {
     /// "record what EXISTS" (Principle #2, data is truth).
     ///
     /// When `true` (the default) the recorder enumerates the live iceoryx2
-    /// service directory on its own SHM root at arm time and every
-    /// [`DISCOVERY_RESCAN_INTERVAL`], and taps every producer it finds that is
+    /// service directory on its own SHM root at arm time and on changes,
+    /// and taps every eligible producer it finds that is
     /// not already tapped and not [`EXCLUDED_TOPIC_PREFIXES`]-internal. This is
     /// what makes a DYNAMICALLY-registered producer recordable: the graph
     /// declaration cannot name one, so before live discovery it was skipped silently
@@ -2885,9 +2864,7 @@ pub struct BagdConfig {
     /// `schema_wait` and what the hold costs).
     ///
     /// Ignored entirely when [`discover_live`](Self::discover_live) is `false`.
-    /// `Duration::ZERO` disables the hold, restoring the pre-hold timing: the bag
-    /// is created as early as it ever was, and anything discovered later is
-    /// REPORTED rather than recorded.
+    /// `Duration::ZERO` disables the initial hold but not live discovery.
     pub discovery_settle: Duration,
     /// How long the background schema resolver keeps TRYING the
     /// networked rungs of the RESOLVE-OR-DEMAND ladder.
@@ -3515,15 +3492,8 @@ pub struct BagdSummary {
     /// [`RECORD_COVERAGE_ATTACHMENT`] bag attachment — what was tapped, and what
     /// live producer was NOT, with the reason.
     pub record_coverage: RecordCoverage,
-    /// The wall duration from drive-loop entry to BAG CREATION — i.e.
-    /// how long the channel set stayed OPEN, and so how long a newly-appearing
-    /// producer still had a chance of being RECORDED rather than merely
-    /// reported.
-    ///
-    /// Measured against the drive loop's OWN clock — the same origin the settle
-    /// predicate compares its `elapsed` to — and stamped at the one instant the
-    /// tap set becomes final, inside the recorder's `ensure_writer`, before any
-    /// channel is registered.
+    /// Time from drive-loop entry until the recorder selects the initial
+    /// channels, before the writer opens the file. Later taps can still join.
     ///
     /// # It is a WALL, not a settle-window readout
     ///
@@ -3565,9 +3535,7 @@ pub struct BagdSummary {
     /// observer-side anchor (a poll of the ready-file) that is strictly LATER
     /// than the recorder's own origin by an unbounded, load-dependent amount —
     /// so an external measurement reads SHORT under load, never long. That is
-    /// not merely a test-harness problem: a bridge route landing
-    /// `appeared_after_bag_creation` is an operator asking how big the window
-    /// they missed was, and this is the answer.
+    /// why this duration is measured inside the recorder.
     ///
     /// `None` when no bag was ever created (creation failed) or when the
     /// recorder never entered its drive loop.
@@ -6597,8 +6565,7 @@ fn merge_schema_closures(
 /// Run the RESOLVE-OR-DEMAND ladder over every channel and
 /// stamp what it verifies.
 ///
-/// Called at the ONE instant a channel's descriptor can still change — bag
-/// creation — and it is where the peer's answer meets the wire hash. The rungs
+/// Called when a channel is registered, before its first message. The rungs
 /// themselves are the pure [`schema_resolve::resolve_channel_schema`]; this is
 /// only the plumbing that gathers each channel's evidence and applies the
 /// verdict.
@@ -7109,6 +7076,9 @@ fn write_producer_record(
 /// after the write lands.
 struct WriteBatch {
     per_tap: Vec<StagedFrames>,
+    // Register before writing any frame in this batch, including on a deferred send.
+    registrations: Vec<(usize, TopicSchema)>,
+    catalog: Option<Arc<cerulion_bag::BagSchemaCatalog>>,
     /// Per tap, a `CatchUpPrefix` OWED — `Some(prefix_origin)` when
     /// this tap armed labeling by observing a second publisher and the run of
     /// frames before the arming frame has not been attributed yet.
@@ -7242,7 +7212,8 @@ struct WriterInit {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
+    catalog_at_close: bool,
     ring_manifest_attachments: Vec<(String, Vec<u8>)>,
     attachments: Vec<(String, Vec<u8>)>,
     topic_names: Vec<String>,
@@ -7312,7 +7283,8 @@ struct WriterCore {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
+    catalog_at_close: bool,
     /// Pre-serialized `(name, json)` trace-ring manifest attachments, written
     /// into EVERY file (including rotation siblings). Serialized once at spawn
     /// so this thread never touches drain-side state.
@@ -7337,7 +7309,7 @@ struct WriterCore {
     /// The node-state ring consumers this thread drains
     /// zero-copy onto `__cerulion/state`, each with the ledger that judges it.
     state_rings: Vec<SendStateRing>,
-    /// The `__cerulion/state` channel id, resolved once at create — the write
+    /// The `__cerulion/state` channel id, resolved once per file. The write
     /// path must not pay a name lookup per record.
     state_channel_id: u16,
     /// The state channel's own message sequence (monotonic; independent of any
@@ -7397,12 +7369,7 @@ struct WriterCore {
     /// Total frozen-burst markers emitted (writer-side truth,
     /// surfaced via [`WriterOutcome`] for the finalize summary + tests).
     frozen_burst_markers: u64,
-    /// The `__cerulion/frame_producers` channel id, resolved ONCE at
-    /// create — the label path must not pay a name lookup per record. Reserved
-    /// and registered in every bag, so it cannot fail for a bag this writer
-    /// created. Carried across rotation unchanged, exactly like
-    /// [`state_channel_id`](Self::state_channel_id): a rotation sibling is
-    /// created from the same `created_topics`, so the id is the same number.
+    /// Cached for the current file, like `state_channel_id`.
     frame_producers_channel_id: u16,
     /// The producer-label channel's own message sequence (monotonic;
     /// independent of every tap's wire sequence, exactly like
@@ -7535,7 +7502,11 @@ impl WriterCore {
         for (name, bytes) in &init.attachments {
             writer.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        writer.write_schema_catalog(&init.schema_catalog)?;
+        // The catalog is a single attachment. Seal it when this file closes,
+        // after all late topics have contributed their definitions.
+        if !init.catalog_at_close {
+            writer.write_schema_catalog(&init.schema_catalog)?;
+        }
         tracing::info!(path = %display_bag_path(Some(&init.path), init.display_dir.as_deref()), file_index = 0u32, "bagd opened bag file");
         let ring_rank_bytes = init
             .rings
@@ -7560,6 +7531,7 @@ impl WriterCore {
             compression: init.compression,
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
+            catalog_at_close: init.catalog_at_close,
             ring_manifest_attachments: init.ring_manifest_attachments,
             attachments: init.attachments,
             topic_names: init.topic_names,
@@ -7650,6 +7622,22 @@ impl WriterCore {
     /// slow drain today.
     fn write_batch(&mut self, batch: &WriteBatch) -> Result<(), BagdError> {
         self.maybe_stall();
+        if !batch.registrations.is_empty() {
+            // A silent tap can have a lower index than the first one to speak.
+            let n = batch.per_tap.len();
+            self.topic_names.resize_with(n, String::new);
+            self.frozen_burst.resize(n, FrozenBurstTracker::default());
+            self.frame_ordinals.resize(n, 0);
+            self.label_channel_unresolved_reported.resize(n, false);
+            for (idx, topic) in &batch.registrations {
+                self.writer.register_topic(topic)?;
+                self.topic_names[*idx].clone_from(&topic.topic);
+                self.created_topics.push(topic.clone());
+            }
+            if let Some(catalog) = &batch.catalog {
+                self.schema_catalog.clone_from(catalog);
+            }
+        }
         // TEST SEAM: panic the writer thread mid-run — on the
         // second batch, once at least one has written — so the drain-side
         // dead-writer accounting (a `Disconnected` hand-off folds as
@@ -8012,6 +8000,9 @@ impl WriterCore {
             // Position of the next message in this batch's write ORDER.
             let mut pos = 0u64;
             for (idx, samples) in batch.per_tap.iter().enumerate() {
+                if samples.is_empty() {
+                    continue;
+                }
                 let topic = topic_names[idx].as_str();
                 // This tap's DATA channel — the id a producer record
                 // ANNOTATES. Resolved per tap per batch rather than cached in a
@@ -8672,8 +8663,7 @@ impl WriterCore {
         // than fixed because rotation is unreachable from any shipped
         // flag, so no bag in the wild carries the caveat; a PR that re-exposes
         // the size cap owns deciding whether the ordinal is per-file or
-        // per-recording, and `frame_producers_channel_id` is safe across the roll
-        // either way (the sibling is created from the same `created_topics`).
+        // per-recording.
         let path = rotated_path(&self.out, self.file_index);
         let cfg = BagWriterConfig {
             chunk_max_bytes: self.chunk_max_bytes,
@@ -8688,7 +8678,14 @@ impl WriterCore {
         for (name, bytes) in &self.attachments {
             next.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        next.write_schema_catalog(&self.schema_catalog)?;
+        if self.catalog_at_close {
+            self.writer.write_schema_catalog(&self.schema_catalog)?;
+        } else {
+            next.write_schema_catalog(&self.schema_catalog)?;
+        }
+        // Reserved IDs follow the initial user channels, which can grow on rotation.
+        self.state_channel_id = next.state_channel_id();
+        self.frame_producers_channel_id = next.frame_producers_channel_id();
         let prev = std::mem::replace(&mut self.writer, next);
         // An outgoing file carries no
         // marker saying it is an earlier file of a rotated recording. That
@@ -8709,6 +8706,9 @@ impl WriterCore {
         coverage_bytes: &[u8],
         state_coverage_bytes: Option<&[u8]>,
     ) -> Result<(), BagdError> {
+        if self.catalog_at_close {
+            self.writer.write_schema_catalog(&self.schema_catalog)?;
+        }
         self.writer.write_attachment(
             RECORD_HEALTH_ATTACHMENT,
             "application/json",
@@ -8860,6 +8860,8 @@ fn writer_thread_main(
     };
     let empty_batch = WriteBatch {
         per_tap: Vec::new(),
+        registrations: Vec::new(),
+        catalog: None,
         // No taps, so no producer catch-up can be owed.
         catch_up: Vec::new(),
     };
@@ -10699,12 +10701,9 @@ struct Recorder {
     /// discards every batch, so every later successful hand-off is nonetheless a
     /// drop — counted `dropped_unwritten`, warned once.
     writer_errored_warned: bool,
-    /// The pruned schema provenance for THIS recording, resolved once
-    /// at bag creation from `cfg.schema_catalog` and the hashes the taps learned.
-    /// Written into every bag file (rotation included, so each file is
-    /// self-describing). Empty when the CLI handed no catalog, or when nothing
-    /// resolved — and an empty one writes nothing at all.
-    resolved_catalog: cerulion_bag::BagSchemaCatalog,
+    /// Resolved channels waiting for their first batch to enter the writer queue.
+    pending_channels: Vec<(usize, TopicSchema)>,
+    resolved_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     /// Topics the discovery walk must not re-consider — every tapped
     /// topic plus every topic already given a TERMINAL untapped verdict. Keeps
     /// an incumbent tap undisturbed and a settled verdict from being re-logged
@@ -10889,7 +10888,7 @@ struct Recorder {
     /// `None` only when the thread could not be spawned (loud) — the recorder
     /// then behaves exactly as it did before the resolver existed.
     schema_resolver: Option<schema_resolve::SchemaResolver>,
-    /// Which rung named each channel, decided ONCE at bag creation and
+    /// Which rung named each channel, decided at registration and
     /// reported per topic in the coverage manifest.
     schema_sources: BTreeMap<String, schema_resolve::SchemaSource>,
     /// Per channel, whether it ended up NAMED and whether a reader can
@@ -11640,15 +11639,11 @@ fn report_absorbance(
 ///
 /// It states BOTH gates rather than attributing the wall to the settle window,
 /// because creation waits for the LATER of the hold releasing and every declared
-/// tap's schema being known — see [`BagdSummary::channel_set_closed_after`]. It
-/// names no flag: this is an every-run `info!`, not a problem report, and the
-/// remedy that belongs to a specific state is printed by the report for that
-/// state (`appeared_after_bag_creation`).
+/// tap's schema being known. See [`BagdSummary::channel_set_closed_after`].
 const CHANNEL_SET_CLOSED_DISCOVERY_ON_MSG: &str =
-    "bagd CHANNEL SET CLOSED: bag creation stayed open this long after arming — the live-topic \
-     settle window and every declared tap's schema learning both gate it, whichever bound last. A \
-     producer appearing after this point can only be REPORTED (see record_coverage.json), not \
-     recorded";
+    "bagd CHANNEL SET CLOSED: the initial channels waited for the live-topic settle window and \
+     schema learning. Discovery continues. New topics record from attachment only. See \
+     record_coverage.json for coverage";
 
 /// The channel-set-closed line for a run with live-topic discovery OFF.
 ///
@@ -11679,10 +11674,8 @@ const INGRESS_HOLD_STALLED_MSG: &str =
 /// stalled arm is tested first). This bag is expected to be incomplete.
 const INGRESS_HOLD_CEILING_MSG: &str =
     "bagd INGRESS BUILD STILL RUNNING AT THE CEILING: a process on this machine is STILL opening \
-     runtime ingress routes, but bag creation cannot be held open any longer — a bag that is \
-     never created is worse than one missing late topics. Routes opened from now on can only be \
-     REPORTED (see record_coverage.json), not recorded. If this robot's bridge legitimately takes \
-     this long to come up, record it once the graph is up rather than at launch";
+     runtime ingress routes. New routes record from attachment only. Check record_coverage.json \
+     for late taps. To start with the existing routes, record it once the graph is up";
 
 /// The hold was still open when the recording was asked to stop. A
 /// SIGINT must never wait out a discovery window — the same rule the discovery
@@ -12006,8 +11999,8 @@ impl Recorder {
                         error = %e,
                         "bagd could not open the ingress-build progress channel — if a graph on \
                          this machine is still opening runtime ingress routes (a `ros2 attach` \
-                         bridge on a cold DDS bus), this recording may freeze its channel set \
-                         before those routes exist, and they will be REPORTED rather than recorded"
+                         bridge on a cold DDS bus), recording may start before those routes exist. \
+                         New routes record only from the time their taps attach"
                     );
                     None
                 }
@@ -12153,7 +12146,8 @@ impl Recorder {
             status_pub,
             status_unavailable,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             rings_unavailable,
             state_rings,
             state_rings_unavailable,
@@ -13224,11 +13218,6 @@ impl Recorder {
     /// enumeration cadence while no scan arrives; it costs one attach attempt
     /// per refused topic and nothing at all when there is none.
     ///
-    /// The decision is the same `plan_and_attach` a scan takes, so a retry
-    /// after the bag exists settles the topic exactly as a scan would. A
-    /// SETTLED topic (in `discovery_known`, which is where a verdict reached
-    /// after the bag exists goes) keeps its reason but is not retried again.
-    ///
     /// Returns how many topics it re-planned.
     fn retry_refused_attaches(&mut self, mgr: &TransportManager) -> usize {
         if !self.cfg.discover_live {
@@ -13255,9 +13244,7 @@ impl Recorder {
     /// `live` is a full enumeration when a scan calls this and the retryable
     /// topics alone when `retry_refused_attaches` does. The prune below keeps a
     /// verdict only for a topic in `live` or a terminal one. A retry's `live`
-    /// holds every unsettled non-terminal verdict, and settled ones (kept out
-    /// of it) only exist once the bag does, when the first plan has already
-    /// settled or pruned every non-terminal verdict, so a retry prunes nothing.
+    /// holds every non-terminal verdict, so a retry prunes nothing.
     fn plan_and_attach(&mut self, mgr: &TransportManager, live: &[String]) {
         let bag_created = self.bag_exists();
         let discovered_taps = self
@@ -13337,37 +13324,8 @@ impl Recorder {
         }
 
         for (topic, reason) in decision.skipped {
-            // A topic that was live all along and merely failed
-            // to ATTACH must not be re-labelled "appeared after bag creation".
-            // That verdict is terminal, so it would overwrite the true reason
-            // (and its transport error) permanently, and its remedy — widen the
-            // discovery window — cannot help a tap that could not be opened.
-            // Keep the substantive prior reason and simply stop re-deciding it.
-            let reason = match (&reason, self.discovery_ledger.get(&topic)) {
-                (UntappedReason::AppearedAfterBagCreation, Some(prior)) if !prior.is_terminal() => {
-                    prior.clone()
-                }
-                _ => reason,
-            };
-            let terminal_now = reason.is_terminal() || bag_created;
-            if terminal_now {
-                // Settled: never re-decide, never re-log.
+            if reason.is_terminal() {
                 self.discovery_known.insert(topic.clone());
-                if reason == UntappedReason::AppearedAfterBagCreation {
-                    tracing::warn!(
-                        topic = %topic,
-                        "bagd found a LIVE producer that appeared after the bag was created — it \
-                         is NOT in this recording (MCAP channels are registered at bag creation \
-                         and are immutable afterwards). To widen the pre-creation discovery \
-                         window set CERULION_RECORD_DISCOVERY_SETTLE_MS, which reaches EVERY \
-                         path: neither verb that turns discovery on by default accepts a settle \
-                         flag of its own — `cerulion graph run --record` builds this recorder's \
-                         command line itself, and `cerulion bag record --run` assembles the \
-                         config in-process without spawning one at all. Pass \
-                         --discovery-settle-ms when running `cerulion bagd` by hand. Named in \
-                         the coverage manifest."
-                    );
-                }
             }
             self.discovery_ledger.insert(topic, reason);
         }
@@ -13678,24 +13636,8 @@ impl Recorder {
             .all(|t| t.learned.is_some())
     }
 
-    /// The bag has been created — i.e. the writer thread that owns the
-    /// [`BagWriter`] has been spawned.
-    ///
-    /// This used to check TWO places (`self.writer` for the inline
-    /// path, `self.writer_handle` for the threaded one). There is one write path
-    /// now, so there is one place to look.
-    ///
-    /// FIVE callers, listed exhaustively because changing this predicate's
-    /// meaning reaches all of them: `rescan_discovery` (a topic found after
-    /// creation can only be reported), `drain_taps`' schema-learning gate (a
-    /// topic that first speaks AFTER creation keeps its placeholder channel),
-    /// `salvage_held_on_error` (the bag-exists scope, so a PRE-creation error does
-    /// not declare held frames lost when the salvage can still hand them to a
-    /// writer it is about to spawn), `ensure_writer`'s idempotence guard, and
-    /// the flush trigger in `drive_loop`.
-    ///
-    /// It no longer gates an eviction: the pre-writer
-    /// drop-oldest probe that was this predicate's other caller is retired.
+    /// The continuous writer has started. Its initial channels are fixed,
+    /// but discovery can still register additional channels.
     fn bag_exists(&self) -> bool {
         self.writer_handle.is_some()
     }
@@ -13789,7 +13731,6 @@ impl Recorder {
                 return Ok(false);
             }
         }
-        let writer_exists = self.bag_exists();
         // Every tap starts the pass NOT REACHED; each exit below overwrites it,
         // so after an error-aborted pass the taps past the error still read so
         // (what a capture close consults: `taps_left_undrained_after_pass`).
@@ -14180,14 +14121,10 @@ impl Recorder {
                 };
                 v.note_drain(&tap.topic, obs);
             }
-            // Learn the attach-mode schema from the first frame ever staged —
-            // but ONLY before the bag exists. Registered channels are
-            // immutable and rotation reuses the created set verbatim, so a
-            // topic that first speaks AFTER bag creation keeps its hash-0
-            // placeholder forever; say so LOUDLY once instead of logging a
-            // misleading "learned".
+            // Only a registered placeholder is immutable. A newly attached
+            // tap can still learn its wire hash even if the file is open.
             if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
-                if writer_exists {
+                if self.schema_sources.contains_key(&tap.topic) {
                     if !tap.placeholder_stuck_warned {
                         tap.placeholder_stuck_warned = true;
                         tracing::warn!(
@@ -14385,36 +14322,12 @@ impl Recorder {
         if !force && !self.learned_all() {
             return Ok(());
         }
-        // THIS is the instant the channel set closes — every early
-        // return above is a pass that left it open, and everything below only
-        // registers what is now final. Stamped here rather than after creation
-        // because on the threaded path the writer thread creates the bag FILE
-        // concurrently, so a stamp taken after `spawn_writer_thread` returns can
-        // post-date the file it is meant to date. Against the drive loop's own
-        // origin, so the number and `discovery_hold_active`'s `elapsed` cannot
-        // drift; `None` when the drive loop never ran (a directly-finalized
-        // recorder), which is the correct answer rather than a fabricated zero.
+        // Stamp initial selection before the writer thread can open the file.
         if let Some(start) = self.drive_start {
             let held = start.elapsed();
             self.channel_set_closed_after = Some(held);
             self.log_channel_set_closed(held);
         }
-        // There is no write-path re-decision here any more.
-        //
-        // There used to be, and it was a real defect. The tap set
-        // is FINAL at this instant, and discovery typically adds taps that are
-        // NOT recording-provisioned (an `ros2 attach` bridge route is created at
-        // its producer's default borrow floor of 2), so this is where the run
-        // was re-decided — monotone toward INLINE, because the old writer
-        // thread required EVERY tap to afford three concurrent in-flight
-        // batches of borrowed samples. A single discovered topic at
-        // borrow 2 moved all 75 taps onto the drain thread, at one frame per
-        // topic per pass, and the recording lost 17,720 of ~71,000 frames.
-        //
-        // Copy-at-drain removed the premise: the recorder holds no borrow
-        // between drain and write, so the writer thread costs a topic nothing
-        // and there is one write path for every producer whatever budget it
-        // was created with.
         for tap in &self.taps {
             if tap.learned.is_none() {
                 tracing::warn!(
@@ -14444,23 +14357,15 @@ impl Recorder {
             .unwrap_or_default();
         let mut sources = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
-        self.resolved_catalog = resolve_recording_schemas(
+        self.resolved_catalog = Arc::new(resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
             &mut sources,
             &mut descriptors,
-        );
+        ));
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
-        // AFTER the ladder, deliberately. This line is a verdict about the
-        // durable artifact ("this bag is not replay-grade"), and it used to run
-        // BEFORE the ladder over tap MODE — so it fired identically whether the
-        // ladder had named every channel or none, which is exactly the
-        // distinction `replay_grade` exists to draw, and it pointed the reader at
-        // `all_channels_exact`, whose own doc then contradicted the
-        // `replay_grade` in the same manifest.
-        self.announce_bag_grade();
         // The writer thread creates + owns the bag (the `!Send`
         // `BagWriter` never crosses the boundary). This is now the only
         // path.
@@ -14486,31 +14391,7 @@ impl Recorder {
         }
     }
 
-    /// State the bag's REPLAY GRADE over the FINAL tap set, at the one
-    /// instant the channel set is closed.
-    ///
-    /// A discovered tap is attach-mode by construction (its schema is learned
-    /// from the wire, so its channel carries the hash with the name
-    /// `"unknown"`), so a `graph run --record` run whose declared taps were all
-    /// exact still produces an observability-grade bag the moment discovery
-    /// attaches anything. The earlier banner was computed from
-    /// `config.taps` before `Recorder::setup` ran and said the opposite.
-    /// Announce the bag's grade over what its channels can actually be
-    /// READ with, at the one instant the channel set closes.
-    ///
-    /// This used to count ATTACH-MODE taps and conclude "not replay-grade" — a
-    /// claim the replay grade falsifies, since an attach-mode channel the
-    /// ladder names and carries a definition for is exactly as readable as a
-    /// declared one. It also pointed at `all_channels_exact`, which keeps its
-    /// v1 TAP-MODE meaning and so disagrees with the `replay_grade` in the same
-    /// manifest. Both are now read off the descriptors this run really produced.
-    ///
-    /// THREE arms, because the empty channel set is its own answer and not the
-    /// happy one: a bag with zero channels makes NO replay claim, which is what
-    /// `build_record_coverage` already reports by leaving `replay_grade` at
-    /// `None`. `total == 0` used to fall into the REPLAY-GRADE arm through a
-    /// `total == 0 ||` short-circuit, which put this run's loudest claim beside
-    /// its own manifest's silence.
+    /// Report the same final descriptors used for the coverage attachment.
     fn announce_bag_grade(&self) {
         let total = self.schema_descriptors.len();
         let undescribable = self
@@ -14656,6 +14537,7 @@ impl Recorder {
             compression: self.cfg.compression,
             created_topics: topics,
             schema_catalog: self.resolved_catalog.clone(),
+            catalog_at_close: self.cfg.discover_live,
             ring_manifest_attachments,
             attachments: self.cfg.attachments.clone(),
             topic_names: self.taps.iter().map(|t| t.topic.clone()).collect(),
@@ -14758,6 +14640,54 @@ impl Recorder {
         Ok(())
     }
 
+    /// Resolve late taps on their first batch. Only finalization may give a
+    /// still silent tap a placeholder. A registered descriptor never changes.
+    fn prepare_late_channels(&mut self, finalizing: bool) {
+        if self.schema_sources.len() == self.taps.len() {
+            return;
+        }
+        let (indices, mut topics): (Vec<_>, Vec<_>) = self
+            .taps
+            .iter()
+            .enumerate()
+            .filter(|(_, tap)| {
+                (finalizing || !tap.held.is_empty())
+                    && !self.schema_sources.contains_key(&tap.topic)
+            })
+            .map(|(i, tap)| (i, tap.registration_schema()))
+            .unzip();
+        if topics.is_empty() {
+            return;
+        }
+        let answers = self
+            .schema_resolver
+            .as_ref()
+            .map(|r| r.answers())
+            .unwrap_or_default();
+        let mut extra = resolve_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
+            &answers,
+            &mut topics,
+            &mut self.schema_sources,
+            &mut self.schema_descriptors,
+        );
+        if !extra.is_empty() {
+            // The writer may still hold the preceding catalog for an earlier file.
+            extra
+                .docs
+                .extend(self.resolved_catalog.docs.iter().cloned());
+            extra
+                .hashes
+                .extend(self.resolved_catalog.hashes.iter().cloned());
+            self.resolved_catalog = Arc::new(cerulion_bag::BagSchemaCatalog::new(
+                extra.docs,
+                extra.hashes,
+            ));
+        }
+        self.pending_channels
+            .extend(indices.into_iter().zip(topics));
+    }
+
     /// Hand one flush's held samples to the writer thread (gap detection
     /// and counters commit on THIS drain thread). The drain thread NEVER blocks
     /// on the live path.
@@ -14781,7 +14711,7 @@ impl Recorder {
     /// quiet (no-stall) run produces byte-identical bag content to the original
     /// inline path.
     fn flush_threaded(&mut self, blocking: bool) -> Result<(), BagdError> {
-        if !self.has_pending() {
+        if !self.has_pending() && self.pending_channels.is_empty() {
             return Ok(());
         }
         // Pass 1: take each tap's held batch and gather (n, bytes, headerless)
@@ -14789,6 +14719,7 @@ impl Recorder {
         // it commits below ONLY when the frames actually leave the drain side, so
         // a DEFERRED (channel-full) batch that goes back into its taps does not
         // advance `last_seq` (it re-sequences when it truly flushes a later cycle).
+        self.prepare_late_channels(false);
         let mut per_tap: Vec<StagedFrames> = Vec::with_capacity(self.taps.len());
         // This is a 5-tuple: `(frames, bytes, headerless,
         // producer_labels, owed_catch_up)`. The last is a BOOL rather than the
@@ -14835,7 +14766,13 @@ impl Recorder {
         // already been sent, and that fact rides `meta`'s last field — folded into
         // the tuple the same loop already builds rather than kept as a second,
         // per-flush clone of the vector.
-        let batch = WriteBatch { per_tap, catch_up };
+        let batch = WriteBatch {
+            per_tap,
+            catch_up,
+            catalog: (!self.pending_channels.is_empty() && !self.resolved_catalog.is_empty())
+                .then(|| self.resolved_catalog.clone()),
+            registrations: std::mem::take(&mut self.pending_channels),
+        };
 
         // Defer-not-drop A/B control (test seam): force the drop-newest
         // behavior so a regression pin can compare the two.
@@ -14873,6 +14810,7 @@ impl Recorder {
                     let WriterMsg::Batch(returned) = msg else {
                         unreachable!("non-blocking flush only sends WriterMsg::Batch");
                     };
+                    self.pending_channels = returned.registrations;
                     for (i, samples) in returned.per_tap.into_iter().enumerate() {
                         // Every restored frame was HARVESTED
                         // before the flush attempted it (the window harvests each
@@ -14943,7 +14881,13 @@ impl Recorder {
                 }
                 // `_` drops the returned batch, releasing its SHM borrows (the
                 // force-drop A/B control OR a disconnected/dead writer).
-                Err(TrySendError::Full(_)) => (false, false),
+                Err(TrySendError::Full(msg)) => {
+                    // The forced-drop control drops frames, never channel definitions.
+                    if let WriterMsg::Batch(returned) = msg {
+                        self.pending_channels = returned.registrations;
+                    }
+                    (false, false)
+                }
                 Err(TrySendError::Disconnected(_)) => (false, true),
             }
         };
@@ -15096,7 +15040,9 @@ impl Recorder {
         // Placed ahead of the final flush so an adopted ring's records still ride the
         // last write pass, and so the whole stream stays FIFO.
         let undelivered = self.flush_pending_state_ring_handoffs_at_finalize();
+        self.prepare_late_channels(true);
         self.flush_threaded(true)?;
+        self.announce_bag_grade();
         // FREEZE the drive span before anything reads it. The health
         // stamp and the summary are built microseconds apart, and a span read
         // live at each would differ between the two — a cross-surface equality
@@ -19001,7 +18947,7 @@ impl Recorder {
                                 first_seq: t.gap.first_seq,
                             }),
                             // WHICH rung named this channel. `None`
-                            // until bag creation has run the ladder.
+                            // until this channel has run the ladder.
                             schema_source: self.schema_sources.get(&t.topic).cloned(),
                         },
                     )
@@ -19011,28 +18957,7 @@ impl Recorder {
         }
     }
 
-    /// The TERMINAL coverage account — the line that makes
-    /// "recording complete" impossible to print while live producers went
-    /// unrecorded in silence.
-    ///
-    /// Untapped producers escalate the line to a WARN naming every one of them
-    /// with its reason; a fully-covered recording states its coverage at info.
-    /// EXCLUDED-internal names (`/bagd/status` and the reserved namespace) are
-    /// counted but not enumerated — they are not a coverage gap, and listing
-    /// them on every run would train the operator to skim the line that matters.
-    /// Name every schema answer that arrived TOO LATE to be used.
-    ///
-    /// MCAP channels freeze at bag creation, so an answer the resolver publishes
-    /// after `ensure_writer` has read it can change nothing — the same boundary
-    /// live discovery reports as `appeared_after_bag_creation` for a producer. Left
-    /// silent, a run whose demand succeeded ten milliseconds too late is
-    /// indistinguishable from one where no peer had the type at all, and those
-    /// have opposite remedies.
-    ///
-    /// PER-VERB, per the repo's rule: the lever that would have helped is the
-    /// window that holds bag creation open, and that window only exists when
-    /// discovery was requested. A run without one is told the fact and named no
-    /// flag it cannot use.
+    /// A resolver answer cannot change a channel already written to MCAP.
     fn report_late_schema_answers(&self) {
         let Some(resolver) = self.schema_resolver.as_ref() else {
             return;
@@ -19050,29 +18975,12 @@ impl Recorder {
         if late.is_empty() {
             return;
         }
-        if self.cfg.discover_live {
-            tracing::warn!(
-                count = late.len(),
-                topics = ?late,
-                "bagd resolved these topics' schemas AFTER the channel set had already closed, \
-                 so the answers could not be used — MCAP channels are registered at bag creation \
-                 and are immutable afterwards. They record as \"unknown\". Hold bag creation open \
-                 longer by setting `CERULION_RECORD_DISCOVERY_SETTLE_MS=<ms>` in the recording's \
-                 environment — that reaches every path, including `cerulion graph run --record`, \
-                 which builds the recorder's command line itself. `cerulion bagd \
-                 --discovery-settle-ms <ms>` is the same knob for a recorder you invoke by hand"
-            );
-        } else {
-            tracing::warn!(
-                count = late.len(),
-                topics = ?late,
-                "bagd resolved these topics' schemas AFTER the channel set had already closed, \
-                 so the answers could not be used — MCAP channels are registered at bag creation \
-                 and are immutable afterwards. They record as \"unknown\". This run held bag \
-                 creation open for nothing (live-topic discovery was off), so the answer simply \
-                 did not arrive in time"
-            );
-        }
+        tracing::warn!(
+            count = late.len(),
+            topics = ?late,
+            "bagd has schema candidates for channels already registered as unknown. \
+             Their descriptors cannot change in this file"
+        );
     }
 
     /// The terminal ROLL-UP: which topics were
@@ -19372,11 +19280,7 @@ pub fn run_bagd(
     // replay-grade — warning "observability-grade" there would be misleading.
     // The grade of the DECLARED tap set only. It is deliberately NOT
     // the grade of the bag: discovery can still add attach-mode channels, and
-    // the final verdict is stated at bag creation (`announce_bag_grade`), where
-    // the channel set is closed, and recorded durably in `record_coverage.json`.
-    // Claiming "every channel carries a full schema descriptor" HERE, before
-    // `Recorder::setup` has even run its arm-time scan, was a claim about a bag
-    // that did not exist yet.
+    // the final verdict includes channels added up to finalization.
     let any_attach = config.taps.iter().any(|t| t.exact.is_none());
     if any_attach {
         // This was reworded from a VERDICT into what it can actually be at
@@ -19388,12 +19292,12 @@ pub fn run_bagd(
         tracing::info!(
             "bagd has ATTACH-MODE taps among the DECLARED set: their descriptors are not known \
              yet — only the wire schema_hash arrives with the frames. The recorder resolves what \
-             it can at bag creation and states the bag's grade there"
+             it can at registration and states the bag's grade at finalization"
         );
     } else {
         tracing::info!(
             "bagd's DECLARED taps are all EXACT mode (replay-grade); the bag's final grade is \
-             stated at bag creation, since discovery may add attach-mode channels"
+             stated at finalization, since discovery may add attach-mode channels"
         );
     }
 
@@ -19679,18 +19583,12 @@ fn drive_loop(
         // statements describe different axes and do not conflict (see
         // `e2e_test::shutdown_with_queued_overflow_frame_lands_without_eviction`,
         // whose header says the same thing from the other side).
-        // HOLD bag creation open while the live topic set is still
-        // settling. This is the whole mechanism — a topic can only be RECORDED
-        // if it has a channel, channels are frozen at bag creation, and on the
-        // `graph run --record` path every declared tap is exact-mode so
-        // `learned_all()` is true from the first pass. Without this hold the bag
-        // is created on pass 1 and discovery can only ever report.
-        //
+        // Settle the initial channel set. Later taps join on their first batch.
         // Shutdown always wins: a SIGINT must never wait out a discovery window.
         //
         // A walk the enumerator still owes also holds: that is positive
         // evidence the live topic set is moving, and releasing on the quiet
-        // boundary while the answer is in flight omits the very producer the
+        // boundary while the answer is in flight delays attachment to the producer the
         // event was about. The flag is read HERE, before `next_scan` below: a
         // `false` is ordered after the scan the worker published before
         // clearing it, so that scan is taken and applied this pass. The hold
@@ -19977,7 +19875,8 @@ impl Recorder {
             status_pub: None,
             status_unavailable: false,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             state_rings: Vec::new(),
             state_rings_unavailable: Vec::new(),
             state_ring_names: BTreeSet::new(),
@@ -21103,7 +21002,7 @@ mod attach_warn_gate_tests {
     #[test]
     fn the_ingress_hold_release_arms_each_describe_only_their_own_outcome() {
         // Only the CEILING arm may predict loss, and it must say what to do.
-        assert!(INGRESS_HOLD_CEILING_MSG.contains("REPORTED"));
+        assert!(INGRESS_HOLD_CEILING_MSG.contains("from attachment only"));
         assert!(INGRESS_HOLD_CEILING_MSG.contains("record_coverage.json"));
         assert!(
             INGRESS_HOLD_CEILING_MSG.contains("STILL"),
@@ -21209,7 +21108,7 @@ mod attach_warn_gate_tests {
 
         // The discovery-ON arm is the ANTI-TAUTOLOGY half: without it, deleting
         // every clause from both arms would pass the assertions above.
-        assert!(CHANNEL_SET_CLOSED_DISCOVERY_ON_MSG.contains("REPORTED"));
+        assert!(CHANNEL_SET_CLOSED_DISCOVERY_ON_MSG.contains("from attachment only"));
         assert!(CHANNEL_SET_CLOSED_DISCOVERY_ON_MSG.contains("record_coverage.json"));
         // It must state BOTH gates: the wall is `max(settle release, schema
         // learning)`, so attributing it to the settle window alone is the same
@@ -23861,11 +23760,9 @@ mod refused_attach_retry_tests {
         assert_eq!(rec.retry_refused_attaches(&mgr), 0);
     }
 
-    /// After the bag exists: the retry SETTLES the refused topic (a tap opened
-    /// now would have no channel), keeps its reason, and never retries it again.
     #[test]
     #[serial]
-    fn after_the_bag_exists_the_retry_settles_a_refused_attach_once() {
+    fn a_refused_tap_can_attach_after_creation_when_a_slot_opens() {
         let mgr = isolated_manager();
         let declared = "/retry/declared_b";
         let crowded = "/retry/crowded_b";
@@ -23887,17 +23784,8 @@ mod refused_attach_retry_tests {
             1,
             "the first retry after creation must still look at the refused topic"
         );
-        assert!(
-            !tapped(&rec, crowded),
-            "a topic attached after the bag exists would have no channel"
-        );
-        assert!(
-            matches!(
-                rec.discovery_ledger.get(crowded),
-                Some(UntappedReason::AttachFailed { .. })
-            ),
-            "the true reason must survive the settle, not become appeared-after-creation"
-        );
+        assert!(tapped(&rec, crowded));
+        assert!(!rec.discovery_ledger.contains_key(crowded));
         assert!(rec.discovery_known.contains(crowded));
         assert_eq!(
             rec.retry_refused_attaches(&mgr),

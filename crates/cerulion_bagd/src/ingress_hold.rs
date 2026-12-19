@@ -19,9 +19,8 @@
 //!   multi-second gaps;
 //! * the settle releases after
 //!   [`DISCOVERY_SETTLE_MIN`](crate::DISCOVERY_SETTLE_MIN) (500 ms) with
-//!   nothing new discovered, so ANY gap over half a second closes it - and
-//!   channels are frozen at bag creation, so a route that opens afterwards can
-//!   only ever be REPORTED.
+//!   nothing new discovered. A gap can end the initial wait even as more
+//!   routes are opening. Later routes join the bag only from attachment.
 //!
 //! **Raising the settle cap cannot fix this.** The cap is a CEILING; the quiet
 //! rule releases far below it, and it is the quiet rule that fires in a gap.
