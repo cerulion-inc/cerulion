@@ -4513,6 +4513,10 @@ The checkpoint reader refuses conflicting worker assignments. It checks
 local indices against the trace when the bag maps state rings to workers.
 Even complete checkpoints do not enable multi-worker resume.
 
+Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
+If a topic recovers and stalls again during that time, the recorder retries
+once at expiry if the stall is still open. A continuous stall does not repeat.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |

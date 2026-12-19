@@ -56,4 +56,6 @@ Only ignored firehose benches measure high-rate loss.
 - Mid-run attach uses `open_at_live`; from-start uses `open` on every state ring and refuses lapped rings.
   Departure rings (`rank == u32::MAX`) pass through without a head gate.
 - Stall exclusions affect raises only. Keep liveness, frames and recovery.
+- Only a refractory stall gets a retry. Keep one deadline per subject on the
+  recorder clock, apply clears first and preserve the monitor's verdict time.
 Read docs/internals/recording.md before editing drain pacing, discovery/settle, coverage or binding.
