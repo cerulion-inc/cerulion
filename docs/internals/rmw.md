@@ -1209,7 +1209,9 @@ with rmw-specific additions:
 - **Live subscriptions.** Positive KEEP_LAST depths size the reader's port up to
   the transport's default subscriber buffer. Zero and all other history policies
   use that buffer in full. The service ceiling and history floor do not depend on
-  this choice. A mismatch warns once at creation. Endpoint info and
+  this choice. A positive KEEP_LAST request requires safe overflow on the
+  opened data service. A refusal reaches rcl before any subscriber port or
+  graph entry exists. A depth mismatch warns once at creation. Endpoint info and
   `rmw_subscription_get_actual_qos` report the port depth. The getter's other
   fields still use the default profile. The live reader test in
   `rmw_topic_open_order_test` drains simultaneous readers through empty in both

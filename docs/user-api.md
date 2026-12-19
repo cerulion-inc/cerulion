@@ -2888,6 +2888,13 @@ transport limit of 16. For example, if two messages arrive while a depth-one
 reader is busy, its next take returns the newer message. A deeper reader on
 the same topic can still take both in order.
 
+Positive `KEEP_LAST` depths require safe overflow on the topic. Without it,
+a full queue can block the publisher or discard the newest message. If the
+topic has safe overflow disabled, subscription creation fails. To use
+`KEEP_LAST`, set `defaults.publish-subscribe.enable-safe-overflow = true`
+in the topic creator's `iceoryx2.toml` and recreate the topic. Changing only
+the reader's settings cannot change an existing topic.
+
 A depth of zero and history policies other than `KEEP_LAST` use the transport
 default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
 the request, creation warns with both values. Subscription endpoint info and
