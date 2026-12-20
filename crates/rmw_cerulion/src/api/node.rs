@@ -172,7 +172,8 @@ pub unsafe extern "C" fn rmw_publisher_assert_liveliness(
     RMW_RET_OK
 }
 
-/// All acked: SHM delivery is synchronous at send; nothing to wait for.
+/// Best effort needs no acknowledgment. A shared-memory send does not
+/// report peer receipt, so a reliable wait is unsupported.
 ///
 /// # Safety
 /// `publisher` must be a valid publisher.
@@ -181,10 +182,24 @@ pub unsafe extern "C" fn rmw_publisher_wait_for_all_acked(
     publisher: *const ffi::rmw_publisher_t,
     _wait_timeout: ffi::rmw_time_t,
 ) -> rmw_ret_t {
-    if publisher.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || unsafe {
+        let Some(publisher) = publisher.as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        if !ffi::is_our_identifier(publisher.implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = publisher.data.cast::<runtime::PublisherData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        if data.best_effort {
+            return RMW_RET_OK;
+        }
+        let _ = ffi::rcutils_set_error_state_cstr(
+            c"rmw_cerulion does not support waiting for publisher acknowledgments",
+        );
+        ffi::RMW_RET_UNSUPPORTED
+    })
 }
 
 /// # Safety
