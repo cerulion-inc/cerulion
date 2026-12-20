@@ -1337,6 +1337,19 @@ fn publisher_error(reason: impl std::fmt::Debug) -> TransportError {
     }
 }
 
+/// Stack capacity for live remote `(publisher_id, owner_node_id)` pairs
+/// collected during a publisher lookup. Topics with more simultaneous remote
+/// publishers than this fall back to a non-allocating re-scan via
+/// `Service::list_publish_subscribe_publishers`.
+#[cfg(iceoryx2_list_publish_subscribe_publishers)]
+const STACK_PUBLISHER_PORT_CAP: usize = 64;
+
+fn is_alive_data_node(data_nodes: &[NodeState<CerService>], node_id: u128) -> bool {
+    data_nodes
+        .iter()
+        .any(|state| matches!(state, NodeState::Alive(node) if node.id().value() == node_id))
+}
+
 struct PublisherMarkerRef<'a> {
     endpoint_gid: [u8; 16],
     node_name: &'a str,
@@ -1345,33 +1358,38 @@ struct PublisherMarkerRef<'a> {
     qos: QosSnapshot,
 }
 
-fn parse_publisher_marker<'a>(
+fn parse_publisher_marker<'a, F>(
     details: &'a iceoryx2::service::ServiceDetails<CerService>,
     topic: &str,
     own_node_id: u128,
     data_nodes: &[NodeState<CerService>],
-) -> Option<PublisherMarkerRef<'a>> {
+    mut owns_publisher_port: F,
+) -> TransportResult<Option<PublisherMarkerRef<'a>>>
+where
+    F: FnMut(u128, u128) -> TransportResult<bool>,
+{
     use iceoryx2::service::static_config::messaging_pattern::MessagingPattern;
     if !matches!(
         details.static_details.messaging_pattern(),
         MessagingPattern::Event(_)
     ) {
-        return None;
+        return Ok(None);
     }
-    let id = parse_publisher_marker_id(details.static_details.name().as_str())?;
-    let dynamic = details.dynamic_details.as_ref()?;
+    let Some(id) = parse_publisher_marker_id(details.static_details.name().as_str()) else {
+        return Ok(None);
+    };
+    let Some(dynamic) = details.dynamic_details.as_ref() else {
+        return Ok(None);
+    };
     let [NodeState::Alive(view)] = dynamic.nodes.as_slice() else {
-        return None;
+        return Ok(None);
     };
     let owner = view.id().value();
     if owner == own_node_id {
-        return None;
+        return Ok(None);
     }
-    if !data_nodes
-        .iter()
-        .any(|state| matches!(state, NodeState::Alive(node) if node.id().value() == owner))
-    {
-        return None;
+    if !is_alive_data_node(data_nodes, owner) {
+        return Ok(None);
     }
     let attributes = details.static_details.attributes();
     let field = |key: &str| -> Option<&'a str> {
@@ -1386,20 +1404,34 @@ fn parse_publisher_marker<'a>(
         }
         Some(text)
     };
-    if field("topic")? != topic {
-        return None;
+    if field("topic") != Some(topic) {
+        return Ok(None);
     }
-    let node_name = field("name")?;
-    let node_namespace = field("namespace")?;
-    let type_name = field("type")?;
-    let qos: QosSnapshot = serde_json::from_str(field("qos")?).ok()?;
-    Some(PublisherMarkerRef {
+    if !owns_publisher_port(id, owner)? {
+        return Ok(None);
+    }
+    let Some(node_name) = field("name") else {
+        return Ok(None);
+    };
+    let Some(node_namespace) = field("namespace") else {
+        return Ok(None);
+    };
+    let Some(type_name) = field("type") else {
+        return Ok(None);
+    };
+    let Some(qos_raw) = field("qos") else {
+        return Ok(None);
+    };
+    let Ok(qos) = serde_json::from_str::<QosSnapshot>(qos_raw) else {
+        return Ok(None);
+    };
+    Ok(Some(PublisherMarkerRef {
         endpoint_gid: id.to_le_bytes(),
         node_name,
         node_namespace,
         type_name,
         qos,
-    })
+    }))
 }
 
 /// Test seam for proving the marker inclusion predicate allocates no heap
@@ -1411,8 +1443,14 @@ pub fn matches_publisher_marker_for_test(
     topic: &str,
     own_node_id: u128,
     data_nodes: &[NodeState<CerService>],
+    data_publishers: &[(u128, u128)],
 ) -> bool {
-    parse_publisher_marker(details, topic, own_node_id, data_nodes).is_some()
+    parse_publisher_marker(details, topic, own_node_id, data_nodes, |id, owner| {
+        Ok(data_publishers.contains(&(id, owner)))
+    })
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 impl RmwGraphWriter {
@@ -1562,15 +1600,95 @@ impl RmwGraphWriter {
         if !has_remote_alive {
             return Ok(());
         }
-        CerService::list(node.config(), |details| {
-            if let Some(marker) =
-                parse_publisher_marker(&details, topic, own_node_id, &dynamic.nodes)
-            {
-                on_match(marker);
+
+        #[cfg(iceoryx2_list_publish_subscribe_publishers)]
+        let (stack_pubs, stack_len, overflowed) = {
+            let mut stack_pubs = [(0u128, 0u128); STACK_PUBLISHER_PORT_CAP];
+            let mut stack_len = 0usize;
+            let mut overflowed = false;
+            let exists = CerService::list_publish_subscribe_publishers(
+                &data_name,
+                node.config(),
+                |pub_details| {
+                    let owner_id = pub_details.node_id.value();
+                    if owner_id == own_node_id || !is_alive_data_node(&dynamic.nodes, owner_id) {
+                        return CallbackProgression::Continue;
+                    }
+                    let pair = (pub_details.publisher_id.value(), owner_id);
+                    if stack_len < STACK_PUBLISHER_PORT_CAP {
+                        stack_pubs[stack_len] = pair;
+                        stack_len += 1;
+                    } else {
+                        overflowed = true;
+                    }
+                    CallbackProgression::Continue
+                },
+            )
+            .map_err(publisher_error)?;
+            if !exists || stack_len == 0 {
+                return Ok(());
             }
-            CallbackProgression::Continue
+            (stack_pubs, stack_len, overflowed)
+        };
+
+        let mut lookup_error: Option<TransportError> = None;
+        CerService::list(node.config(), |details| {
+            let parsed = parse_publisher_marker(
+                &details,
+                topic,
+                own_node_id,
+                &dynamic.nodes,
+                |pub_id, owner_id| {
+                    #[cfg(iceoryx2_list_publish_subscribe_publishers)]
+                    {
+                        if stack_pubs[..stack_len].contains(&(pub_id, owner_id)) {
+                            return Ok(true);
+                        }
+                        if !overflowed {
+                            return Ok(false);
+                        }
+                        let mut found = false;
+                        let exists = CerService::list_publish_subscribe_publishers(
+                            &data_name,
+                            node.config(),
+                            |pub_details| {
+                                if pub_details.publisher_id.value() == pub_id
+                                    && pub_details.node_id.value() == owner_id
+                                {
+                                    found = true;
+                                    CallbackProgression::Stop
+                                } else {
+                                    CallbackProgression::Continue
+                                }
+                            },
+                        )
+                        .map_err(publisher_error)?;
+                        Ok(exists && found)
+                    }
+                    #[cfg(not(iceoryx2_list_publish_subscribe_publishers))]
+                    {
+                        let _ = (pub_id, owner_id);
+                        Ok(true)
+                    }
+                },
+            );
+            match parsed {
+                Ok(Some(marker)) => {
+                    on_match(marker);
+                    CallbackProgression::Continue
+                }
+                Ok(None) => CallbackProgression::Continue,
+                Err(err) => {
+                    lookup_error = Some(err);
+                    CallbackProgression::Stop
+                }
+            }
         })
-        .map_err(publisher_error)
+        .map_err(publisher_error)?;
+        if let Some(err) = lookup_error {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 

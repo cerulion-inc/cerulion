@@ -193,6 +193,159 @@ fn a_missing_or_malformed_marker_does_not_hide_another_publisher() {
 
 #[test]
 #[serial]
+fn subscriber_only_node_cannot_spoof_publisher_markers_even_on_full_topic() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+    use iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
+
+    let root = IsolatedRoot::mint("rg_spoof");
+    let pub_a = manager("spoof_pub_a", &root.config());
+    let pub_b = manager("spoof_pub_b", &root.config());
+    let sub_only = manager("spoof_sub", &root.config());
+    let reader = manager("spoof_reader", &root.config()).open_rmw_graph_writer();
+    let writer_a = pub_a.open_rmw_graph_writer();
+    let writer_b = pub_b.open_rmw_graph_writer();
+    let sub_writer = sub_only.open_rmw_graph_writer();
+
+    let qos = QosSnapshot {
+        reliability: 1,
+        durability: 2,
+        history: 1,
+        requested_depth: 8,
+        provisioned_depth: 0,
+    };
+
+    // Pre-create `/spoof/data` with max_nodes = 3 so pub_a, pub_b, and
+    // sub_only fill every node slot on the data service.
+    let seed_node = raw_node(&root.config());
+    let data_name: ServiceName = "/spoof/data".try_into().unwrap();
+    let attrs = cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap();
+    let seed = seed_node
+        .service_builder(&data_name)
+        .publish_subscribe::<[u8]>()
+        .max_nodes(3)
+        .max_publishers(2)
+        .max_subscribers(2)
+        .subscriber_max_buffer_size(16)
+        .subscriber_max_borrowed_samples(4)
+        .history_size(16)
+        .enable_safe_overflow(true)
+        .create_with_attributes(&attrs)
+        .unwrap();
+
+    let mut cfg = pub_a.default_topic_config();
+    cfg.max_publishers = Some(2);
+    let port_a = pub_a
+        .create_publisher_with_topic_config("/spoof", MaxSliceLen::const_new(256), 0, cfg)
+        .unwrap();
+    drop(seed);
+    drop(seed_node);
+
+    let port_b = pub_b
+        .create_publisher_with_topic_config("/spoof", MaxSliceLen::const_new(256), 0, cfg)
+        .unwrap();
+    // Attach sub_only to `/spoof/data` as a subscriber-only node (no publisher
+    // port on `/spoof`).
+    let _sub = sub_only.create_subscriber("/spoof").unwrap();
+
+    // Anti-vacuity: `/spoof/data` is genuinely full at max_nodes = 3.
+    let probe = raw_node(&root.config());
+    assert!(matches!(
+        probe
+            .service_builder(&data_name)
+            .publish_subscribe::<[u8]>()
+            .open(),
+        Err(PublishSubscribeOpenError::ExceedsMaxNumberOfNodes)
+    ));
+
+    let gid_a = port_a.publisher_id().to_le_bytes();
+    let gid_b = port_b.publisher_id().to_le_bytes();
+    let gid_fake = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff01u128.to_le_bytes();
+
+    let rec_a = EndpointRecord {
+        node_name: "real_pub_a".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_a,
+        qos,
+    };
+    writer_a.advertise_publisher("/spoof", &rec_a).unwrap();
+
+    // sub_only is alive on `/spoof/data`, so it attempts to spoof:
+    // 1) pub_b's real publisher GID (owned by pub_b, not sub_only), and
+    // 2) an arbitrary fake GID with no publisher port on `/spoof/data`.
+    let spoof_real_gid = EndpointRecord {
+        node_name: "spoof_real".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_b,
+        qos,
+    };
+    let spoof_fake_gid = EndpointRecord {
+        node_name: "spoof_fake".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_fake,
+        qos,
+    };
+    sub_writer
+        .advertise_publisher("/spoof", &spoof_real_gid)
+        .unwrap();
+    sub_writer
+        .advertise_publisher("/spoof", &spoof_fake_gid)
+        .unwrap();
+
+    let mut records = Vec::new();
+    reader
+        .append_remote_publishers("/spoof", &mut records)
+        .expect("publisher lookup must succeed on a full topic");
+    let count = reader
+        .count_remote_publishers("/spoof")
+        .expect("publisher count must succeed on a full topic");
+    assert_eq!(
+        count, 1,
+        "only real_pub_a may be counted; subscriber-only spoofed markers must be ignored"
+    );
+    assert_eq!(
+        records.iter().map(|r| r.endpoint_gid).collect::<Vec<_>>(),
+        vec![gid_a],
+        "only real_pub_a may be listed; subscriber-only spoofed markers must be rejected"
+    );
+
+    // Once sub_only withdraws its spoof and pub_b advertises its own marker,
+    // both real publishers are discovered even while `/spoof/data` stays full.
+    sub_writer.withdraw_publisher(gid_b);
+    let rec_b = EndpointRecord {
+        node_name: "real_pub_b".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: gid_b,
+        qos,
+    };
+    writer_b.advertise_publisher("/spoof", &rec_b).unwrap();
+
+    records.clear();
+    reader
+        .append_remote_publishers("/spoof", &mut records)
+        .expect("publisher lookup after real advertise");
+    let count = reader
+        .count_remote_publishers("/spoof")
+        .expect("publisher count after real advertise");
+    assert_eq!(count, 2);
+    let mut expected = [gid_a, gid_b];
+    expected.sort();
+    assert_eq!(
+        records.iter().map(|r| r.endpoint_gid).collect::<Vec<_>>(),
+        expected
+    );
+
+    drop(_sub);
+    drop(port_b);
+    drop(port_a);
+}
+
+#[test]
+#[serial]
 fn publisher_lookup_reads_remote_publishers_when_data_service_node_slots_are_full() {
     use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
     use cerulion_core::wire::MaxSliceLen;

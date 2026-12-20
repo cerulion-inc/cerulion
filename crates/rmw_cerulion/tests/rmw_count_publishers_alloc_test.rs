@@ -422,6 +422,21 @@ fn rmw_count_publishers_does_not_allocate_endpoint_records_for_local_or_remote_p
             .expect("data details")
             .expect("data exists");
             let data_nodes = data_details.dynamic_details.expect("dynamic").nodes;
+            let mut data_publishers = Vec::new();
+            let exists =
+                iceoryx2::service::ipc_threadsafe::Service::list_publish_subscribe_publishers(
+                    &data_name,
+                    &iox_cfg,
+                    |pub_details| {
+                        data_publishers.push((
+                            pub_details.publisher_id.value(),
+                            pub_details.node_id.value(),
+                        ));
+                        iceoryx2::prelude::CallbackProgression::Continue
+                    },
+                )
+                .expect("data publishers");
+            assert!(exists, "data service must exist");
             let mut remote_marker = None;
             iceoryx2::service::ipc_threadsafe::Service::list(&iox_cfg, |d| {
                 if cerulion_core::transport::rmw_graph_registry::matches_publisher_marker_for_test(
@@ -429,6 +444,7 @@ fn rmw_count_publishers_does_not_allocate_endpoint_records_for_local_or_remote_p
                     shared_topic,
                     0,
                     &data_nodes,
+                    &data_publishers,
                 ) {
                     remote_marker = Some(d);
                     return iceoryx2::prelude::CallbackProgression::Stop;
@@ -445,6 +461,7 @@ fn rmw_count_publishers_does_not_allocate_endpoint_records_for_local_or_remote_p
                     shared_topic,
                     0,
                     &data_nodes,
+                    &data_publishers,
                 );
             let marker_allocs = ALLOCATOR.disable();
             assert!(matched, "real publisher marker must match");
