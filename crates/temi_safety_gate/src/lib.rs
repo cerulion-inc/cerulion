@@ -219,6 +219,17 @@ pub struct SafetyInputsUpdate {
     pub safety_interlock: Option<bool>,
 }
 
+impl SafetyInputsUpdate {
+    /// Whether this update carries a complete snapshot of all three local
+    /// safety conditions (`physical_hardware_estop`, `local_user_override`,
+    /// and `safety_interlock`).
+    pub const fn is_complete_snapshot(&self) -> bool {
+        self.physical_hardware_estop.is_some()
+            && self.local_user_override.is_some()
+            && self.safety_interlock.is_some()
+    }
+}
+
 /// Remote OpsHost e-stop transition published on `/temi/remote_estop`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteEstopSignal {
@@ -356,6 +367,7 @@ pub struct SafetyGate {
     last_cmd: Option<TeleopCommandRequested>,
     last_heartbeat_ns: Option<u64>,
     last_safety_transition_ns: Option<u64>,
+    safety_inputs_lost: bool,
     require_fresh_heartbeat: bool,
 }
 
@@ -438,8 +450,28 @@ impl SafetyGate {
             last_cmd: None,
             last_heartbeat_ns: None,
             last_safety_transition_ns: None,
+            safety_inputs_lost: false,
             require_fresh_heartbeat: true,
         }
+    }
+
+    /// Latch a fail-closed stop when one or more `/temi/safety_inputs` frames
+    /// were dropped/overrun before `tick()` could inspect them.
+    ///
+    /// Motion stays halted and incoming teleop commands are refused until a
+    /// complete [`SafetyInputsUpdate`] snapshot (all three local safety fields
+    /// present) restores the full local safety state.
+    pub fn on_safety_inputs_dropped(&mut self, stamp_ns: u64) {
+        self.safety_inputs_lost = true;
+        self.require_fresh_heartbeat = true;
+        self.last_cmd = None;
+        self.record_safety_transition(stamp_ns);
+    }
+
+    /// Whether the gate is currently latched fail-closed due to dropped
+    /// `/temi/safety_inputs` frames awaiting a complete safety snapshot.
+    pub fn is_safety_inputs_lost(&self) -> bool {
+        self.safety_inputs_lost
     }
 
     fn record_safety_transition(&mut self, stamp_ns: u64) {
@@ -545,6 +577,18 @@ impl SafetyGate {
         if let Some(active) = update.safety_interlock {
             transitioned |= self.set_safety_interlock_at(active, stamp_ns);
         }
+        if self.safety_inputs_lost {
+            if update.is_complete_snapshot() {
+                self.safety_inputs_lost = false;
+                transitioned = true;
+                self.record_safety_transition(stamp_ns);
+            } else {
+                // Partial update cannot restore state after dropped frames:
+                // stay latched fail-closed.
+                self.require_fresh_heartbeat = true;
+                self.last_cmd = None;
+            }
+        }
         transitioned
     }
 
@@ -555,10 +599,11 @@ impl SafetyGate {
 
     /// Record a freshly received teleop command at monotonic time `now_ns`.
     ///
-    /// Commands received while any Level 1..=4 stop/override/interlock is active
-    /// do not arm motion for later replay.
+    /// Commands received while any Level 1..=4 stop/override/interlock or
+    /// dropped-safety-inputs latch is active do not arm motion for later replay.
     pub fn on_teleop_command(&mut self, cmd: TeleopCommandRequested, now_ns: u64) {
-        if self.conditions.physical_hardware_estop
+        if self.safety_inputs_lost
+            || self.conditions.physical_hardware_estop
             || self.conditions.remote_opshost_estop
             || self.conditions.local_user_override
             || self.conditions.safety_interlock
@@ -668,7 +713,11 @@ impl SafetyGate {
     /// command and state snapshot.
     pub fn evaluate(&self, now_ns: u64) -> (TeleopCommandApplied, TemiStateSnapshot) {
         let deadman_expired = self.is_deadman_expired(now_ns);
-        let precedence = resolve_precedence(self.conditions, deadman_expired);
+        let precedence = if self.safety_inputs_lost {
+            PrecedenceLevel::PhysicalHardwareEstop
+        } else {
+            resolve_precedence(self.conditions, deadman_expired)
+        };
         let heartbeat_age_ms = self
             .last_heartbeat_ns
             .map(|last| now_ns.saturating_sub(last) / 1_000_000);
@@ -862,6 +911,20 @@ impl TemiSafetyGateNode {
         let mut events = [TimedGateEvent::remote_estop(0, 0, RemoteEstopSignal { engaged: false });
             MAX_TICK_EVENTS];
         let mut event_count = 0usize;
+
+        // 0. If `/temi/safety_inputs` dropped/overran frames before this tick,
+        //    latch fail-closed BEFORE processing surviving frames so partial
+        //    updates cannot clear a lost physical stop, while a surviving
+        //    complete snapshot restores the full safety state.
+        let safety_inputs_dropped = self.safety_inputs.dropped();
+        if safety_inputs_dropped > 0 {
+            tracing::warn!(
+                topic = TOPIC_SAFETY_INPUTS,
+                dropped = safety_inputs_dropped,
+                "safety_inputs frames dropped; latching fail-closed stop until complete snapshot"
+            );
+            self.gate.on_safety_inputs_dropped(0);
+        }
 
         // 1. Collect recorded local safety condition updates (Levels 1, 3, 4).
         for (idx, frame) in self.safety_inputs.iter().enumerate() {
@@ -1243,6 +1306,124 @@ mod tests {
         assert_eq!(applied.y, -0.1);
         assert!(applied.smart);
         assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn dropped_safety_inputs_latch_fail_closed_until_complete_snapshot() {
+        // Simulate >16 `/temi/safety_inputs` frames arriving between ticks:
+        // an earlier `physical_hardware_estop: Some(true)` was evicted from the
+        // 16-frame accumulator while later partial updates to other fields
+        // survived, along with a fresh movement command.
+        let mut gate = SafetyGate::new();
+        gate.on_safety_inputs_dropped(0);
+        let mut tick1 = [
+            TimedGateEvent::safety_inputs(
+                8_000_000_100,
+                0,
+                SafetyInputsUpdate {
+                    local_user_override: Some(false),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::safety_inputs(
+                8_000_000_110,
+                1,
+                SafetyInputsUpdate {
+                    safety_interlock: Some(false),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::teleop_cmd(8_000_000_120, 0, cmd(0.4, 0.1, false, Some(5.0), 50)),
+        ];
+        gate.process_timed_events(&mut tick1, 8_000_000_150);
+        let (applied, state) = gate.evaluate(8_000_000_150);
+        assert!(gate.is_safety_inputs_lost());
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.x, 0.0);
+        assert_eq!(applied.y, 0.0);
+        assert_eq!(applied.precedence, PrecedenceLevel::PhysicalHardwareEstop);
+
+        // A fresh movement command on a subsequent tick is still refused while
+        // only partial updates have arrived.
+        let mut tick2 = [TimedGateEvent::teleop_cmd(
+            8_000_000_200,
+            0,
+            cmd(0.35, 0.0, false, None, 51),
+        )];
+        gate.process_timed_events(&mut tick2, 8_000_000_220);
+        let (applied, state) = gate.evaluate(8_000_000_220);
+        assert!(gate.is_safety_inputs_lost());
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::PhysicalHardwareEstop);
+
+        // CerulionState snapshot/restore preserves `safety_inputs_lost`.
+        let mut buf = [0u8; 4096];
+        let mut sink = BoundedSink::new(&mut buf);
+        gate.cer_capture(&mut sink).expect("capture state");
+        let len = sink.written().len();
+        let mut cursor = StateCursor::new(&buf[..len]);
+        let restored = SafetyGate::cer_read(&mut cursor).expect("restore state");
+        assert!(restored.is_safety_inputs_lost());
+        assert_eq!(restored, gate);
+
+        // A complete snapshot (all 3 fields present) restores safety state;
+        // a command at/before the snapshot is still refused, and only a fresh
+        // command strictly after the complete snapshot resumes clamped motion.
+        let mut tick3 = [
+            TimedGateEvent::teleop_cmd(8_000_000_250, 0, cmd(0.3, 0.0, false, None, 52)),
+            TimedGateEvent::safety_inputs(
+                8_000_000_260,
+                0,
+                SafetyInputsUpdate {
+                    physical_hardware_estop: Some(false),
+                    local_user_override: Some(false),
+                    safety_interlock: Some(false),
+                },
+            ),
+        ];
+        gate.process_timed_events(&mut tick3, 8_000_000_280);
+        let (applied, state) = gate.evaluate(8_000_000_280);
+        assert!(!gate.is_safety_inputs_lost());
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        let mut tick4 = [TimedGateEvent::teleop_cmd(
+            8_000_000_290,
+            0,
+            cmd(0.25, -0.1, false, Some(10.0), 53),
+        )];
+        gate.process_timed_events(&mut tick4, 8_000_000_300);
+        let (applied, state) = gate.evaluate(8_000_000_300);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.25);
+        assert_eq!(applied.y, -0.1);
+        assert_eq!(applied.seq, 53);
+
+        // Also verify that when dropped frames occur and a surviving frame in
+        // the SAME tick IS a complete snapshot, the snapshot restores state
+        // cleanly (while still refusing pre-snapshot commands).
+        let mut gate_same_tick = SafetyGate::new();
+        gate_same_tick.on_safety_inputs_dropped(0);
+        let mut same_tick = [
+            TimedGateEvent::safety_inputs(
+                9_000_000_100,
+                0,
+                SafetyInputsUpdate {
+                    physical_hardware_estop: Some(false),
+                    local_user_override: Some(false),
+                    safety_interlock: Some(false),
+                },
+            ),
+            TimedGateEvent::teleop_cmd(9_000_000_120, 0, cmd(0.3, 0.0, false, None, 54)),
+        ];
+        gate_same_tick.process_timed_events(&mut same_tick, 9_000_000_150);
+        let (applied, state) = gate_same_tick.evaluate(9_000_000_150);
+        assert!(!gate_same_tick.is_safety_inputs_lost());
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.3);
+        assert_eq!(applied.seq, 54);
     }
 
     #[test]
