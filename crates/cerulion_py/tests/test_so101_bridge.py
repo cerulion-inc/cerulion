@@ -1504,3 +1504,135 @@ def test_sync_stop_and_partial_bind_failure_release_native_handles_on_owning_thr
     assert dropped_tids == [created_tids[0]]
     assert fail_adapter._state_pub is None
     assert fail_adapter.bound_thread_id is None
+
+
+def test_state_read_and_publish_errors_still_enforce_watchdog_torque_release() -> None:
+    """State-read (So101ProtocolError, So101BusError) and publish/recording failures enforce watchdog."""
+
+    class _FaultingReadBus(MockSo101Bus):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_error: Exception | None = None
+
+        def read_present_positions(self, servo_ids: Any = None) -> dict[int, int]:
+            if self.read_error is not None:
+                raise self.read_error
+            return super().read_present_positions(servo_ids)
+
+    class _FaultingPublishAdapter(InMemoryTopicAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.publish_error: Exception | None = None
+
+        def publish_joint_state(self, sample: JointStateSample) -> None:
+            if self.publish_error is not None:
+                raise self.publish_error
+            super().publish_joint_state(sample)
+
+    # (a) Repeated So101ProtocolError on state read: stays energized before timeout, releases at timeout.
+    bus_a = _FaultingReadBus()
+    topics_a = _FaultingPublishAdapter()
+    with So101Bridge(bus_a, topics_a, command_timeout_s=0.2) as bridge_a:
+        topics_a.push_command(
+            JointCommand(stamp_ns=1_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge_a.step(now_ns=1_000_000_000)
+        assert bridge_a.torque_active is True
+
+        bus_a.read_error = So101ProtocolError("bad checksum on servo 1")
+        with pytest.raises(So101ProtocolError, match="bad checksum"):
+            bridge_a.step(now_ns=1_100_000_000)
+        assert bridge_a.torque_active is True
+
+        with pytest.raises(So101ProtocolError, match="bad checksum"):
+            bridge_a.step(now_ns=1_200_000_000)
+        assert bridge_a.torque_active is False
+        assert all(not v for v in bus_a.torque_states.values())
+
+    # (b) Repeated So101BusError on state read with auto_reconnect=False: releases at timeout.
+    bus_b = _FaultingReadBus()
+    topics_b = _FaultingPublishAdapter()
+    with So101Bridge(bus_b, topics_b, command_timeout_s=0.2, auto_reconnect=False) as bridge_b:
+        topics_b.push_command(
+            JointCommand(stamp_ns=2_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge_b.step(now_ns=2_000_000_000)
+        assert bridge_b.torque_active is True
+
+        bus_b.read_error = So101BusError("transient bus read error")
+        with pytest.raises(So101BusError):
+            bridge_b.step(now_ns=2_150_000_000)
+        assert bridge_b.torque_active is True
+
+        with pytest.raises(So101BusError):
+            bridge_b.step(now_ns=2_250_000_000)
+        assert bridge_b.torque_active is False
+        assert all(not v for v in bus_b.torque_states.values())
+
+    # (c) Repeated publish/recording failure: stays energized before timeout, releases at timeout.
+    bus_c = _FaultingReadBus()
+    topics_c = _FaultingPublishAdapter()
+    with So101Bridge(bus_c, topics_c, command_timeout_s=0.2) as bridge_c:
+        topics_c.push_command(
+            JointCommand(stamp_ns=3_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge_c.step(now_ns=3_000_000_000)
+        assert bridge_c.torque_active is True
+
+        topics_c.publish_error = RuntimeError("bag write disk full")
+        with pytest.raises(RuntimeError, match="bag write disk full"):
+            bridge_c.step(now_ns=3_100_000_000)
+        assert bridge_c.torque_active is True
+
+        with pytest.raises(RuntimeError, match="bag write disk full"):
+            bridge_c.step(now_ns=3_200_000_000)
+        assert bridge_c.torque_active is False
+        assert all(not v for v in bus_c.torque_states.values())
+
+
+def test_teleop_leader_torque_off_error_and_generic_fault_release_follower_torque() -> None:
+    """Leader So101TorqueOffError and generic read/publish faults immediately release follower torque."""
+    # (a) Leader torque unexpectedly turns ON and refuses to turn OFF (So101TorqueOffError).
+    leader_bus = MockSo101Bus()
+    follower_bus = MockSo101Bus()
+    follower = So101Bridge(follower_bus, InMemoryTopicAdapter(), limit_mode="clamp")
+    with So101TeleopBridge(leader_bus, follower, leader_topics=InMemoryTopicAdapter()) as teleop:
+        leader_bus.set_present_positions({1: 2200})
+        teleop.step(now_ns=1_000_000_000)
+        assert follower.torque_active is True
+        assert follower_bus.torque_states[1] is True
+
+        # Engage leader torque and make servo 1 permanently stuck ON.
+        leader_bus.set_torque_enabled([1], True)
+        leader_bus.sticky_torque_off_remaining[1] = -1
+        with pytest.raises(So101TorqueOffError):
+            teleop.step(now_ns=1_020_000_000)
+        assert follower.torque_active is False
+        assert all(not v for v in follower_bus.torque_states.values())
+        leader_bus.sticky_torque_off_remaining[1] = 0
+
+    # (b) Generic unexpected exception during leader read also releases follower torque immediately.
+    class _RuntimeErrorLeaderBus(MockSo101Bus):
+        def __init__(self) -> None:
+            super().__init__()
+            self.boom = False
+
+        def read_present_positions(self, servo_ids: Any = None) -> dict[int, int]:
+            if self.boom:
+                raise RuntimeError("unexpected serial driver crash")
+            return super().read_present_positions(servo_ids)
+
+    leader_bus_b = _RuntimeErrorLeaderBus()
+    follower_bus_b = MockSo101Bus()
+    follower_b = So101Bridge(follower_bus_b, InMemoryTopicAdapter(), limit_mode="clamp")
+    with So101TeleopBridge(leader_bus_b, follower_b, leader_topics=InMemoryTopicAdapter()) as teleop_b:
+        leader_bus_b.set_present_positions({1: 2200})
+        teleop_b.step(now_ns=2_000_000_000)
+        assert follower_b.torque_active is True
+
+        leader_bus_b.boom = True
+        with pytest.raises(RuntimeError, match="unexpected serial driver crash"):
+            teleop_b.step(now_ns=2_020_000_000)
+        assert follower_b.torque_active is False
+        assert all(not v for v in follower_bus_b.torque_states.values())
+        leader_bus_b.boom = False

@@ -1926,41 +1926,45 @@ class So101Bridge:
             else _validate_non_negative_int(now_ns, "now_ns")
         )
         with self._lock:
+            watchdog_checked = False
             try:
-                sample, raw_pos = self._read_state_sample(ts_ns)
-            except So101BusError:
-                self._try_reconnect()
-                sample, raw_pos = self._read_state_sample(ts_ns)
-
-            self._topics.publish_joint_state(sample)
-
-            cmd = command
-            if cmd is None and poll_command:
                 try:
-                    cmd = self._topics.poll_joint_command()
-                except Exception:
-                    # Malformed/undecodable commands must never hold torque past watchdog timeout.
-                    self._enforce_watchdog_locked(ts_ns)
-                    raise
-            if cmd is not None:
-                if self._estopped:
-                    if self._torque_active:
-                        self.disable_torque_verified()
-                    return sample
-                try:
-                    self.apply_command(cmd, now_ns=ts_ns, _fresh_positions_ticks=raw_pos)
-                except So101SafetyError:
-                    # Rejected commands must never keep stale torque alive past watchdog timeout.
-                    self._enforce_watchdog_locked(ts_ns)
-                    raise
+                    sample, raw_pos = self._read_state_sample(ts_ns)
                 except So101BusError:
                     self._try_reconnect()
-                    raise
-                return sample
+                    sample, raw_pos = self._read_state_sample(ts_ns)
 
-            # Idle / watchdog enforcement: never hold torque after command_timeout_s.
-            self._enforce_watchdog_locked(ts_ns)
-            return sample
+                self._topics.publish_joint_state(sample)
+
+                cmd = command
+                if cmd is None and poll_command:
+                    cmd = self._topics.poll_joint_command()
+                if cmd is not None:
+                    if self._estopped:
+                        if self._torque_active:
+                            self.disable_torque_verified()
+                        return sample
+                    try:
+                        self.apply_command(cmd, now_ns=ts_ns, _fresh_positions_ticks=raw_pos)
+                    except So101BusError:
+                        self._try_reconnect()
+                        raise
+                    return sample
+
+                # Idle / watchdog enforcement: never hold torque after command_timeout_s.
+                watchdog_checked = True
+                self._enforce_watchdog_locked(ts_ns)
+                return sample
+            except BaseException:
+                # Enforce the torque watchdog on every error exit (state read,
+                # publish/recording, command poll/decode, or command rejection)
+                # without masking the original exception.
+                if not watchdog_checked and self._bus.is_connected:
+                    try:
+                        self._enforce_watchdog_locked(ts_ns)
+                    except BaseException:
+                        pass
+                raise
 
     def start_background(self) -> None:
         """Start a background thread stepping the bridge at ``rate_hz``."""
@@ -2189,58 +2193,55 @@ class So101TeleopBridge:
                 raw_pos = self._leader_bus.read_present_positions(self._leader_servo_ids)
                 raw_vel = self._leader_bus.read_present_velocities(self._leader_servo_ids)
                 raw_load = self._leader_bus.read_present_loads(self._leader_servo_ids)
-            except (So101BusError, So101ProtocolError):
-                # Leader dropped or failed: release follower torque immediately so it never hangs energized.
+
+                names: list[str] = []
+                positions: list[float] = []
+                velocities: list[float] = []
+                efforts: list[float] = []
+                for cal in self._leader_calibrations:
+                    if cal.servo_id not in raw_pos:
+                        raise So101BusError(f"missing leader position for servo {cal.servo_id}")
+                    names.append(cal.name)
+                    positions.append(cal.ticks_to_rad(raw_pos[cal.servo_id]))
+                    velocities.append(cal.direction * float(raw_vel.get(cal.servo_id, 0.0)))
+                    efforts.append(float(raw_load.get(cal.servo_id, 0.0)))
+
+                leader_sample = JointStateSample(
+                    stamp_ns=ts_ns,
+                    frame_id=self._leader_frame_id,
+                    name=tuple(names),
+                    position=tuple(positions),
+                    velocity=tuple(velocities),
+                    effort=tuple(efforts),
+                )
+                cmd = JointCommand(
+                    stamp_ns=ts_ns,
+                    frame_id=self._leader_frame_id,
+                    name=leader_sample.name,
+                    position=leader_sample.position,
+                )
+                if self._leader_topics is not None:
+                    self._leader_topics.publish_joint_state(leader_sample)
+                    self._leader_topics.publish_joint_command(self._command_topic, cmd)
+                else:
+                    self._follower._topics.publish_joint_command(self._command_topic, cmd)
+
+                if not self._follower.is_estopped:
+                    self._follower.apply_command(cmd, now_ns=ts_ns)
+                # Skip polling in follower.step() so the teleop command we just published
+                # and applied is never polled back and executed a second time in the same cycle.
+                follower_sample = self._follower.step(now_ns=ts_ns, poll_command=False)
+                return leader_sample, follower_sample
+            except BaseException:
+                # Any leader fault (including So101TorqueOffError), publish failure, or
+                # follower error must release follower torque immediately without masking
+                # the original exception.
                 if self._follower.torque_active:
                     try:
                         self._follower.disable_torque_verified()
                     except BaseException:
                         pass
                 raise
-
-            names: list[str] = []
-            positions: list[float] = []
-            velocities: list[float] = []
-            efforts: list[float] = []
-            for cal in self._leader_calibrations:
-                if cal.servo_id not in raw_pos:
-                    if self._follower.torque_active:
-                        try:
-                            self._follower.disable_torque_verified()
-                        except BaseException:
-                            pass
-                    raise So101BusError(f"missing leader position for servo {cal.servo_id}")
-                names.append(cal.name)
-                positions.append(cal.ticks_to_rad(raw_pos[cal.servo_id]))
-                velocities.append(cal.direction * float(raw_vel.get(cal.servo_id, 0.0)))
-                efforts.append(float(raw_load.get(cal.servo_id, 0.0)))
-
-            leader_sample = JointStateSample(
-                stamp_ns=ts_ns,
-                frame_id=self._leader_frame_id,
-                name=tuple(names),
-                position=tuple(positions),
-                velocity=tuple(velocities),
-                effort=tuple(efforts),
-            )
-            cmd = JointCommand(
-                stamp_ns=ts_ns,
-                frame_id=self._leader_frame_id,
-                name=leader_sample.name,
-                position=leader_sample.position,
-            )
-            if self._leader_topics is not None:
-                self._leader_topics.publish_joint_state(leader_sample)
-                self._leader_topics.publish_joint_command(self._command_topic, cmd)
-            else:
-                self._follower._topics.publish_joint_command(self._command_topic, cmd)
-
-            if not self._follower.is_estopped:
-                self._follower.apply_command(cmd, now_ns=ts_ns)
-            # Skip polling in follower.step() so the teleop command we just published
-            # and applied is never polled back and executed a second time in the same cycle.
-            follower_sample = self._follower.step(now_ns=ts_ns, poll_command=False)
-            return leader_sample, follower_sample
 
 
 __all__ = [
