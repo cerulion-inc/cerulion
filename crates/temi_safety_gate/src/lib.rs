@@ -899,6 +899,9 @@ pub struct TemiSafetyGateNode {
 
     #[cerulion(reconstruct)]
     malformed_cmd_latch: FailureRegimeLatch,
+
+    #[cerulion(reconstruct)]
+    dropped_safety_inputs_latch: FailureRegimeLatch,
 }
 
 #[cerulion_node_impl]
@@ -918,12 +921,41 @@ impl TemiSafetyGateNode {
         //    complete snapshot restores the full safety state.
         let safety_inputs_dropped = self.safety_inputs.dropped();
         if safety_inputs_dropped > 0 {
-            tracing::warn!(
-                topic = TOPIC_SAFETY_INPUTS,
-                dropped = safety_inputs_dropped,
-                "safety_inputs frames dropped; latching fail-closed stop until complete snapshot"
-            );
             self.gate.on_safety_inputs_dropped(0);
+            match self.dropped_safety_inputs_latch.on_failure() {
+                RegimeDecision::Loud => {
+                    tracing::warn!(
+                        topic = TOPIC_SAFETY_INPUTS,
+                        dropped = safety_inputs_dropped,
+                        total_failures = self.dropped_safety_inputs_latch.total_failures(),
+                        "safety_inputs frames dropped; latching fail-closed stop until complete snapshot"
+                    );
+                }
+                RegimeDecision::StillFailing { total, suppressed } => {
+                    tracing::warn!(
+                        topic = TOPIC_SAFETY_INPUTS,
+                        dropped = safety_inputs_dropped,
+                        total_failures = total,
+                        suppressed,
+                        "safety_inputs frame drops continue"
+                    );
+                }
+                RegimeDecision::Suppressed { suppressed } => {
+                    tracing::debug!(
+                        topic = TOPIC_SAFETY_INPUTS,
+                        dropped = safety_inputs_dropped,
+                        suppressed,
+                        "suppressed repeated safety_inputs drop warning"
+                    );
+                }
+            }
+        } else if let Some(suppressed) = self.dropped_safety_inputs_latch.on_success() {
+            tracing::info!(
+                topic = TOPIC_SAFETY_INPUTS,
+                total_failures = self.dropped_safety_inputs_latch.total_failures(),
+                suppressed,
+                "safety_inputs drop regime recovered"
+            );
         }
 
         // 1. Collect recorded local safety condition updates (Levels 1, 3, 4).
@@ -1306,6 +1338,24 @@ mod tests {
         assert_eq!(applied.y, -0.1);
         assert!(applied.smart);
         assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn dropped_safety_inputs_latch_suppresses_repeated_overruns_and_recovers() {
+        let mut latch = FailureRegimeLatch::default();
+        assert_eq!(latch.on_failure(), RegimeDecision::Loud);
+        assert!(matches!(
+            latch.on_failure(),
+            RegimeDecision::Suppressed { suppressed: 1 }
+        ));
+        assert!(matches!(
+            latch.on_failure(),
+            RegimeDecision::Suppressed { suppressed: 2 }
+        ));
+        assert_eq!(latch.total_failures(), 3);
+        assert_eq!(latch.on_success(), Some(2));
+        assert_eq!(latch.on_success(), None);
+        assert_eq!(latch.on_failure(), RegimeDecision::Loud);
     }
 
     #[test]
