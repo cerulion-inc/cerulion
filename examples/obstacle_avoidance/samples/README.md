@@ -33,4 +33,4 @@ cerulion bag play "$BAG" --resim all --verify
 
 Expected verdict: `replay PASS` (exit 0), with `2/2 topic(s) matched byte-for-byte and were credited`.
 
-Note: if you replay on a different OS or CPU architecture than the recording host (aarch64 macOS), Cerulion prints an advisory host-mismatch warning; the `obstacle_avoidance` graph still replays byte-for-byte.
+Note: this sample was recorded and verified on aarch64 macOS. Replaying on another OS or CPU architecture prints an advisory host-mismatch warning.
