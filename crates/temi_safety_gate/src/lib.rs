@@ -377,6 +377,9 @@ pub enum GateEventKind {
 pub struct TimedGateEvent {
     /// Frame wire timestamp in nanoseconds (`0` when unstamped).
     pub stamp_ns: u64,
+    /// Effective sort timestamp computed per tick to preserve FIFO order on
+    /// inputs with mixed stamped and unstamped frames.
+    sort_stamp_ns: u64,
     /// Deterministic source rank for equal timestamps:
     /// `0` = local safety inputs, `1` = remote e-stop, `2` = teleop command.
     pub kind_rank: u8,
@@ -391,6 +394,7 @@ impl TimedGateEvent {
     pub const fn safety_inputs(stamp_ns: u64, index: u8, update: SafetyInputsUpdate) -> Self {
         Self {
             stamp_ns,
+            sort_stamp_ns: stamp_ns,
             kind_rank: 0,
             index,
             kind: GateEventKind::SafetyInputs(update),
@@ -401,6 +405,7 @@ impl TimedGateEvent {
     pub const fn remote_estop(stamp_ns: u64, index: u8, signal: RemoteEstopSignal) -> Self {
         Self {
             stamp_ns,
+            sort_stamp_ns: stamp_ns,
             kind_rank: 1,
             index,
             kind: GateEventKind::RemoteEstop(signal),
@@ -411,30 +416,11 @@ impl TimedGateEvent {
     pub const fn teleop_cmd(stamp_ns: u64, index: u8, cmd: TeleopCommandRequested) -> Self {
         Self {
             stamp_ns,
+            sort_stamp_ns: stamp_ns,
             kind_rank: 2,
             index,
             kind: GateEventKind::TeleopCmd(cmd),
         }
-    }
-
-    /// Fail-safe sort key within one tick:
-    /// - Stamped events sort chronologically by `stamp_ns`.
-    /// - Unstamped commands (`stamp_ns == 0`) sort first (`0`) so any stop or
-    ///   pre-clear condition in the same tick wipes or rejects them.
-    /// - Unstamped safety updates (`stamp_ns == 0`) sort last (`u64::MAX`) so
-    ///   no command in the same tick can slip in after an unstamped clear.
-    const fn sort_key(&self) -> (u64, u8, u8) {
-        let sort_stamp = match self.kind {
-            GateEventKind::SafetyInputs(_) | GateEventKind::RemoteEstop(_) => {
-                if self.stamp_ns == 0 {
-                    u64::MAX
-                } else {
-                    self.stamp_ns
-                }
-            }
-            GateEventKind::TeleopCmd(_) => self.stamp_ns,
-        };
-        (sort_stamp, self.kind_rank, self.index)
     }
 }
 
@@ -587,28 +573,62 @@ impl SafetyGate {
     }
 
     /// Process a batch of safety updates, remote e-stop transitions, and teleop
-    /// commands in chronological order.
+    /// commands in chronological order while preserving per-input FIFO arrival
+    /// order when timestamps are missing.
     ///
     /// Rejects any command whose timestamp is not strictly after the latest
-    /// stop or clear transition, and fail-safe rejects unstamped commands when
-    /// a stop or clear transition occurred in the same tick.
+    /// stop or clear transition, and fail-safe rejects commands in the same
+    /// tick as an unstamped stop/clear transition.
     pub fn process_timed_events(&mut self, events: &mut [TimedGateEvent], eval_now_ns: u64) {
-        events.sort_unstable_by_key(TimedGateEvent::sort_key);
+        // 1. Group by input and FIFO arrival index so mixed stamped/unstamped
+        //    frames on any single input preserve their arrival order.
+        events.sort_unstable_by_key(|event| (event.kind_rank, event.index));
+        let mut last_rank = u8::MAX;
+        let mut carry_stamp = 0u64;
+        for event in events.iter_mut() {
+            if event.kind_rank != last_rank {
+                last_rank = event.kind_rank;
+                carry_stamp = 0;
+            }
+            let effective = if event.stamp_ns == 0 {
+                carry_stamp
+            } else {
+                event.stamp_ns.max(carry_stamp)
+            };
+            event.sort_stamp_ns = effective;
+            carry_stamp = effective;
+        }
+
+        // 2. Merge across inputs chronologically with deterministic tie-breakers.
+        events.sort_unstable_by_key(|event| (event.sort_stamp_ns, event.kind_rank, event.index));
         let mut tick_had_safety_transition = false;
+        let mut tick_had_unstamped_safety_transition = false;
         for event in events.iter() {
             match event.kind {
                 GateEventKind::SafetyInputs(update) => {
                     if self.apply_safety_inputs_at(update, event.stamp_ns) {
                         tick_had_safety_transition = true;
+                        if event.stamp_ns == 0 {
+                            tick_had_unstamped_safety_transition = true;
+                            self.require_fresh_heartbeat = true;
+                            self.last_cmd = None;
+                        }
                     }
                 }
                 GateEventKind::RemoteEstop(sig) => {
                     if self.set_remote_opshost_estop_at(sig.engaged, event.stamp_ns) {
                         tick_had_safety_transition = true;
+                        if event.stamp_ns == 0 {
+                            tick_had_unstamped_safety_transition = true;
+                            self.require_fresh_heartbeat = true;
+                            self.last_cmd = None;
+                        }
                     }
                 }
                 GateEventKind::TeleopCmd(cmd) => {
-                    let stale_against_safety = if event.stamp_ns == 0 {
+                    let stale_against_safety = if tick_had_unstamped_safety_transition {
+                        true
+                    } else if event.stamp_ns == 0 {
                         tick_had_safety_transition
                     } else {
                         self.last_safety_transition_ns
@@ -1213,6 +1233,69 @@ mod tests {
         assert_eq!(applied.y, -0.1);
         assert!(applied.smart);
         assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn mixed_stamped_and_unstamped_safety_updates_preserve_arrival_order() {
+        // Case A: Unstamped engage followed by stamped clear in one tick must
+        // end cleared (not reversed into clear-then-engage), reject any command
+        // queued in that same tick, and allow a fresh post-clear command next tick.
+        let mut gate = SafetyGate::new();
+        let mut tick1 = [
+            TimedGateEvent::remote_estop(0, 0, RemoteEstopSignal { engaged: true }),
+            TimedGateEvent::remote_estop(6_000_000_120, 1, RemoteEstopSignal { engaged: false }),
+            TimedGateEvent::teleop_cmd(6_000_000_110, 0, cmd(0.4, 0.0, true, None, 30)),
+        ];
+        gate.process_timed_events(&mut tick1, 6_000_000_150);
+        let (applied, state) = gate.evaluate(6_000_000_150);
+        assert!(
+            !state.conditions.remote_opshost_estop,
+            "unstamped engage + stamped clear must leave remote e-stop cleared"
+        );
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        let mut tick2 = [TimedGateEvent::teleop_cmd(
+            6_000_000_160,
+            0,
+            cmd(0.3, -0.1, false, None, 31),
+        )];
+        gate.process_timed_events(&mut tick2, 6_000_000_200);
+        let (applied, state) = gate.evaluate(6_000_000_200);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.3);
+        assert_eq!(applied.seq, 31);
+
+        // Case B: Stamped engage followed by unstamped clear in one tick must
+        // also preserve FIFO arrival order, end cleared, reject same-tick
+        // commands, and allow a fresh post-clear command on the next tick.
+        let mut gate = SafetyGate::new();
+        let mut tick1 = [
+            TimedGateEvent::remote_estop(7_000_000_100, 0, RemoteEstopSignal { engaged: true }),
+            TimedGateEvent::remote_estop(0, 1, RemoteEstopSignal { engaged: false }),
+            TimedGateEvent::teleop_cmd(7_000_000_110, 0, cmd(0.4, 0.0, true, None, 32)),
+        ];
+        gate.process_timed_events(&mut tick1, 7_000_000_150);
+        let (applied, state) = gate.evaluate(7_000_000_150);
+        assert!(
+            !state.conditions.remote_opshost_estop,
+            "stamped engage + unstamped clear must leave remote e-stop cleared"
+        );
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        let mut tick2 = [TimedGateEvent::teleop_cmd(
+            7_000_000_160,
+            0,
+            cmd(0.25, 0.05, false, None, 33),
+        )];
+        gate.process_timed_events(&mut tick2, 7_000_000_200);
+        let (applied, state) = gate.evaluate(7_000_000_200);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.25);
+        assert_eq!(applied.seq, 33);
     }
 
     #[test]
