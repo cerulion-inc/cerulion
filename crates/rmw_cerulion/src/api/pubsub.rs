@@ -2710,24 +2710,18 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 return std::ptr::null_mut();
             }
         };
-        // The subscriber-slot reporting rule: `create_subscriber` forwards
-        // the transport DEFAULTS — the caller's `depth`/`history` are read
-        // exactly once, below, to fill an introspection record, and are never
-        // applied to the iceoryx2 queue (the port buffer passed below is the
-        // transport default; the depth only sizes the history request). So the
-        // depth this endpoint really got is the transport's default subscriber
-        // buffer, and that is what endpoint info reports instead of
-        // echoing an ask that changed nothing.
-        let requested_depth = (*qos).depth;
-        let provisioned_depth = rt.transport.subscriber_buffer_size();
-        // Same create-config shape as `create_subscriber` (the
-        // transport defaults; see the note above), plus the port floors on
-        // every type and, for loanable (plain) types, the create-leg borrow
-        // floor, so a subscription-first create also mints the service loan-ready
-        // (order-independent with the publisher-side floor; the core keeps
-        // the OPEN leg requirement-free, so a pre-existing smaller service
-        // still attaches).
+        // Size only this reader's port. The shared service must still admit
+        // deeper readers and publishers regardless of who opens it first.
         let mut topic_config = rt.transport.default_topic_config();
+        let requested_depth = (*qos).depth;
+        let limit = topic_config.subscriber_max_buffer_size;
+        let keep_last =
+            (*qos).history == ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST && requested_depth != 0;
+        let provisioned_depth = if keep_last {
+            requested_depth.min(limit)
+        } else {
+            limit
+        };
         // Whichever endpoint creates the service sizes its port caps, so the
         // subscription carries the publisher's floors too, the subscriber
         // floor from the same per-type slice ceiling the publisher uses.
@@ -2806,7 +2800,13 @@ pub unsafe extern "C" fn rmw_create_subscription(
             tracing::error!(topic = %topic, error = %error, "subscription scope admission failed");
             return std::ptr::null_mut();
         }
-        let subscriber = match rt.transport.create_subscriber_with_history_request(
+        let create = if keep_last {
+            TransportManager::create_keep_last_subscriber
+        } else {
+            TransportManager::create_subscriber_with_history_request
+        };
+        let subscriber = match create(
+            &rt.transport,
             &topic,
             topic_config,
             provisioned_depth,
@@ -2814,6 +2814,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
         ) {
             Ok(s) => s,
             Err(e) => {
+                if matches!(e, TransportError::SafeOverflowRequired { .. }) {
+                    let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
+                }
                 tracing::error!(topic = %topic, error = %e, "subscription creation failed");
                 return std::ptr::null_mut();
             }
@@ -2869,18 +2872,14 @@ pub unsafe extern "C" fn rmw_create_subscription(
                  sequences serve SHM in place; the app's free() releases each sample"
             );
         }
-        // The ask is DROPPED on this path, so say so at create time
-        // rather than letting the introspection API report the request back as
-        // though it had been honoured.
         if requested_depth != provisioned_depth {
             tracing::warn!(
                 topic = %topic,
                 requested_depth,
                 provisioned_depth,
-                "requested QoS depth differs from the depth Cerulion provisioned — \
-                 an rmw subscription's requested depth is NOT applied to its queue, \
-                 so the queue is the transport default; endpoint info reports \
-                 the provisioned depth"
+                "requested QoS depth differs from the depth Cerulion provisioned: \
+                 the subscription uses the transport limit for oversized KEEP_LAST \
+                 requests, zero depth and other history policies"
             );
         }
 
@@ -2901,6 +2900,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
         let data = Box::new(SubscriptionData {
             topic: topic.clone(),
             type_name,
+            provisioned_depth,
             bridge,
             inner: std::sync::Mutex::new(SubscriptionInner {
                 subscriber,
@@ -5137,11 +5137,22 @@ pub unsafe extern "C" fn rmw_subscription_get_actual_qos(
     subscription: *const ffi::rmw_subscription_t,
     qos: *mut ffi::rmw_qos_profile_t,
 ) -> rmw_ret_t {
-    if subscription.is_null() || qos.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    *qos = default_actual_qos();
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || {
+        if subscription.is_null() || qos.is_null() {
+            return RMW_RET_INVALID_ARGUMENT;
+        }
+        if !ffi::is_our_identifier((*subscription).implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = (*subscription).data.cast::<SubscriptionData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        *qos = ffi::rmw_qos_profile_t {
+            depth: data.provisioned_depth,
+            ..default_actual_qos()
+        };
+        RMW_RET_OK
+    })
 }
 
 // Content-filtered topics arrived with Humble: on an older distro
