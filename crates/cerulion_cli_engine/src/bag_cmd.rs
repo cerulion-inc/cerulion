@@ -2500,7 +2500,7 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
                 .coverage_shortfall_ms
                 .unwrap_or_else(|| claimed.saturating_sub(achieved));
             out.push_str(&format!(
-                "  covers {:.1}s of the {:.1}s it claims\n",
+                "  covers {:.1}s of the {:.1}s it claims (recorder clock)\n",
                 achieved as f64 / 1000.0,
                 claimed as f64 / 1000.0
             ));
@@ -2512,7 +2512,10 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
                 // nobody published in each produce one with NOTHING evicted —
                 // and the byte-ceiling remediation is then wrong twice over,
                 // sending an operator to raise a cap that never bound.
-                out.push_str(&format!("  SHORT BY {:.1}s\n", shortfall as f64 / 1000.0));
+                out.push_str(&format!(
+                    "  SHORT BY {:.1}s (recorder clock)\n",
+                    shortfall as f64 / 1000.0
+                ));
                 // …and the CAUSE, only on the manifest's own evidence. `None`
                 // here is an older bag, which makes no claim either way,
                 // so it gets no causal sentence rather than a guessed one.
@@ -2762,9 +2765,13 @@ pub fn render_state_coverage(state: &cerulion_bagd::StateCoverage) -> String {
         ));
     }
     for (node, n) in &state.nodes {
-        let last = match n.last_complete_step {
-            Some(s) => format!("last complete anchor at step {s}"),
-            None => "NO complete anchor".to_string(),
+        // `None` with complete anchors counted is a bag written before the step
+        // was recorded: the anchors are there, only their step is not known, so
+        // the line says that rather than claiming there is none.
+        let last = match (n.last_complete_step, n.anchors_complete) {
+            (Some(s), _) => format!("last complete anchor at step {s}"),
+            (None, 0) => "NO complete anchor".to_string(),
+            (None, _) => "step of its last complete anchor is unknown".to_string(),
         };
         out.push_str(&format!(
             "  {}: {} complete{} — {last}.\n",
@@ -3838,7 +3845,10 @@ pub fn render_scan(
         scan.channels.len()
     ));
     match scan.span_ns {
-        Some(ns) => out.push_str(&format!("; span {:.3}s\n", ns as f64 / 1e9)),
+        Some(ns) => out.push_str(&format!(
+            "; span {:.3}s by frame timestamps\n",
+            ns as f64 / 1e9
+        )),
         None => out.push('\n'),
     }
     if !scan.finalized {
@@ -13654,6 +13664,35 @@ mod state_section {
         assert!(!out.contains("INCOMPLETE"), "{out}");
     }
 
+    /// A node whose complete anchors are counted but whose step the bag did not
+    /// record is said to have an UNKNOWN step, never "NO complete anchor": that
+    /// phrase is for a node that truly has none, and printing it for a node with
+    /// a saved checkpoint tells an operator the incident is uncovered.
+    #[test]
+    fn a_node_with_complete_anchors_and_no_step_is_not_called_anchorless() {
+        let s = state_of(&[
+            ("scanner", node(1, 0, 0, None)),
+            ("controller", node(1, 0, 0, Some(4500))),
+            ("starved", node(0, 0, 0, None)),
+        ]);
+        let out = render_state_coverage_section(&StateCoverageReading::Present(Box::new(s)));
+        assert!(
+            out.contains(
+                "scanner: 1 complete \u{2014} step of its last complete anchor is unknown."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("controller: 1 complete \u{2014} last complete anchor at step 4500."),
+            "{out}"
+        );
+        assert!(
+            out.contains("starved: 0 complete \u{2014} NO complete anchor."),
+            "{out}"
+        );
+        assert_eq!(out.matches("NO complete anchor").count(), 1, "{out}");
+    }
+
     /// A node with NO anchor is named as such, and the incomplete verdict fires
     /// only once an armed plane was seen.
     ///
@@ -14805,8 +14844,14 @@ mod state_section {
         };
         let out = render_flashback_section(&FlashbackReading::Present(Box::new(short.clone())));
         assert!(out.contains("flashback capture #7"), "{out}");
-        assert!(out.contains("covers 2.0s of the 45.0s it claims"), "{out}");
-        assert!(out.contains("SHORT BY 43.0s"), "{out}");
+        assert!(
+            out.contains("covers 2.0s of the 45.0s it claims (recorder clock)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("SHORT BY 43.0s (recorder clock)"),
+            "the shortfall names the clock it is measured on: {out}"
+        );
         // …with the ceiling that caused it and the lever that moves it — this
         // manifest carries the EVIDENCE (`truncated_frames: 63451`), which is
         // what earns the causal sentence.
