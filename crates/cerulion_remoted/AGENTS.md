@@ -22,6 +22,7 @@ One endpoint: public key=EndpointId, 32-byte pairing seed; wire/2+ops/1.
 - Metadata: namespace-checked netd snapshots or `SchemaSource`; no startup. Recheck CAP_OBSERVE/privacy after awaits; schema-only reads hold no leases.
 - Declared imports need Reliable/send_queue, native capacity one and one live writer; observers keep best-effort/all writers; proxies carry the flag. Never re-export mirrors.
 - Same-user outbound shares endpoint/runtime/node; pre-dial key/namespace gate. Metadata per-call; validation refusals keep readers/idle fence; cleanup errors fence control. Retire only outbound.
+- `OpsHost::EmbeddedTeleop` (`EmbeddedTeleopProfile`) requires paired-only posture (`lan_access: "paired"`, never `"open"`), allowlists only `engage-estop`, `clear-estop`, and `topic-publish` on configured canonical `allowed_topics`, syncs the e-stop hook on both engage and clear, and passes `shutdown` to `watched_with_shutdown` on both injected-transport and default publish paths.
 
 ## Tests
 - `wire_plane_test`: `-- --test-threads=1`; parallel tests hit macOS's 256-fd soft limit and iceoryx service/port errors.

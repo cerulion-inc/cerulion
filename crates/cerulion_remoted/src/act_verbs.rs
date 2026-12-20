@@ -675,42 +675,53 @@ impl TopicPublishVerb {
             // The publish loop polls the running flag in the subscriber wait,
             // between frames and in the linger, and sends each frame through
             // send_unless_blocked.
-            watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
-                publish::publish_message_gated(
-                    &req,
-                    &walker,
-                    &name,
-                    running,
-                    |_| (),
-                    |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
-                        SendGateOutcome::Sent => {}
-                        SendGateOutcome::Estop => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::Estop);
-                        }
-                        SendGateOutcome::LeaseLost => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseLost);
-                        }
-                        SendGateOutcome::LeaseHeld {
-                            held_by,
-                            role,
-                            fencing_token,
-                        } => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseHeld {
+            watched_with_shutdown(
+                &self.lease,
+                TOPIC_PUBLISH,
+                Some(deadline),
+                self.shutdown.as_ref(),
+                |running| {
+                    publish::publish_message_gated(
+                        &req,
+                        &walker,
+                        &name,
+                        running,
+                        |_| (),
+                        |send| match send_unless_blocked(
+                            &self.lease,
+                            caller_id,
+                            admitted_token,
+                            send,
+                        ) {
+                            SendGateOutcome::Sent => {}
+                            SendGateOutcome::Estop => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::Estop);
+                            }
+                            SendGateOutcome::LeaseLost => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseLost);
+                            }
+                            SendGateOutcome::LeaseHeld {
                                 held_by,
                                 role,
                                 fencing_token,
-                            });
-                        }
-                        SendGateOutcome::LeaseRequired => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseRequired);
-                        }
-                    },
-                )
-            })
+                            } => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseHeld {
+                                    held_by,
+                                    role,
+                                    fencing_token,
+                                });
+                            }
+                            SendGateOutcome::LeaseRequired => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseRequired);
+                            }
+                        },
+                    )
+                },
+            )
         };
         let stop = send_stop.or(stop);
         let sent = report.as_ref().map_or(0, |r| r.frames);
@@ -1652,6 +1663,39 @@ mod tests {
             },
         );
         assert_eq!(stop, Some(Stop::Shutdown));
+    }
+
+    #[test]
+    fn default_topic_publish_path_aborts_immediately_on_shutdown() {
+        let l = lease();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&shutdown);
+        let verb = TopicPublishVerb::new(l).with_shutdown_flag(shutdown);
+        let topic = format!("/c1_act/default_shutdown_{}", std::process::id());
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = verb
+            .execute(&json!({
+                "topic": topic,
+                "type": "std_msgs/msg/String",
+                "message": {"data": "hello"},
+                "wait_subscribers_s": 5.0
+            }))
+            .expect_err("default publish path must abort when shutdown flag fires");
+        let elapsed = started.elapsed();
+        trigger_thread.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "default publish path waited {elapsed:?} instead of aborting on shutdown"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("shutting down"),
+            "expected shutdown error, got: {msg}"
+        );
     }
 
     #[test]

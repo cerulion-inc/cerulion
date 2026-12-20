@@ -347,14 +347,95 @@ pub fn resolve_precedence(conditions: SafetyConditions, deadman_expired: bool) -
 /// and 6-level precedence with safe recovery.
 ///
 /// Derives [`CerulionState`] so mid-run node snapshots capture and restore the
-/// complete gate state (conditions, active command, heartbeat timestamp, and
-/// recovery latch) for deterministic Replay = Live.
+/// complete gate state (conditions, active command, heartbeat timestamp, latest
+/// safety transition timestamp, and recovery latch) for deterministic
+/// Replay = Live.
 #[derive(Debug, Clone, PartialEq, CerulionState)]
 pub struct SafetyGate {
     conditions: SafetyConditions,
     last_cmd: Option<TeleopCommandRequested>,
     last_heartbeat_ns: Option<u64>,
+    last_safety_transition_ns: Option<u64>,
     require_fresh_heartbeat: bool,
+}
+
+/// One decoded input event drained during a [`TemiSafetyGateNode`] tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GateEventKind {
+    /// Local safety condition update (Levels 1, 3, 4).
+    SafetyInputs(SafetyInputsUpdate),
+    /// Remote OpsHost e-stop latch transition (Level 2).
+    RemoteEstop(RemoteEstopSignal),
+    /// Incoming operator teleop command (Level 6 / watchdog refresh).
+    TeleopCmd(TeleopCommandRequested),
+}
+
+/// Input frame annotated with its wire timestamp and deterministic tie-breakers
+/// so [`TemiSafetyGateNode`] processes safety transitions and teleop commands
+/// in arrival order rather than clearing stops before older queued commands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimedGateEvent {
+    /// Frame wire timestamp in nanoseconds (`0` when unstamped).
+    pub stamp_ns: u64,
+    /// Deterministic source rank for equal timestamps:
+    /// `0` = local safety inputs, `1` = remote e-stop, `2` = teleop command.
+    pub kind_rank: u8,
+    /// Per-input FIFO index within the tick's accumulator batch.
+    pub index: u8,
+    /// Decoded event payload.
+    pub kind: GateEventKind,
+}
+
+impl TimedGateEvent {
+    /// Create a timed local safety-inputs event.
+    pub const fn safety_inputs(stamp_ns: u64, index: u8, update: SafetyInputsUpdate) -> Self {
+        Self {
+            stamp_ns,
+            kind_rank: 0,
+            index,
+            kind: GateEventKind::SafetyInputs(update),
+        }
+    }
+
+    /// Create a timed remote OpsHost e-stop event.
+    pub const fn remote_estop(stamp_ns: u64, index: u8, signal: RemoteEstopSignal) -> Self {
+        Self {
+            stamp_ns,
+            kind_rank: 1,
+            index,
+            kind: GateEventKind::RemoteEstop(signal),
+        }
+    }
+
+    /// Create a timed teleop command event.
+    pub const fn teleop_cmd(stamp_ns: u64, index: u8, cmd: TeleopCommandRequested) -> Self {
+        Self {
+            stamp_ns,
+            kind_rank: 2,
+            index,
+            kind: GateEventKind::TeleopCmd(cmd),
+        }
+    }
+
+    /// Fail-safe sort key within one tick:
+    /// - Stamped events sort chronologically by `stamp_ns`.
+    /// - Unstamped commands (`stamp_ns == 0`) sort first (`0`) so any stop or
+    ///   pre-clear condition in the same tick wipes or rejects them.
+    /// - Unstamped safety updates (`stamp_ns == 0`) sort last (`u64::MAX`) so
+    ///   no command in the same tick can slip in after an unstamped clear.
+    const fn sort_key(&self) -> (u64, u8, u8) {
+        let sort_stamp = match self.kind {
+            GateEventKind::SafetyInputs(_) | GateEventKind::RemoteEstop(_) => {
+                if self.stamp_ns == 0 {
+                    u64::MAX
+                } else {
+                    self.stamp_ns
+                }
+            }
+            GateEventKind::TeleopCmd(_) => self.stamp_ns,
+        };
+        (sort_stamp, self.kind_rank, self.index)
+    }
 }
 
 impl Default for SafetyGate {
@@ -370,57 +451,115 @@ impl SafetyGate {
             conditions: SafetyConditions::default(),
             last_cmd: None,
             last_heartbeat_ns: None,
+            last_safety_transition_ns: None,
             require_fresh_heartbeat: true,
         }
     }
 
+    fn record_safety_transition(&mut self, stamp_ns: u64) {
+        if stamp_ns > 0 {
+            self.last_safety_transition_ns = Some(
+                self.last_safety_transition_ns
+                    .map_or(stamp_ns, |prev| prev.max(stamp_ns)),
+            );
+        }
+    }
+
+    fn apply_condition_change(flag: &mut bool, active: bool) -> bool {
+        let transitioned = active || *flag;
+        *flag = active;
+        transitioned
+    }
+
     /// Update Level 1: Physical / Hardware E-Stop.
     pub fn set_physical_hardware_estop(&mut self, active: bool) {
+        self.set_physical_hardware_estop_at(active, 0);
+    }
+
+    fn set_physical_hardware_estop_at(&mut self, active: bool, stamp_ns: u64) -> bool {
+        let transitioned =
+            Self::apply_condition_change(&mut self.conditions.physical_hardware_estop, active);
         if active {
             self.require_fresh_heartbeat = true;
             self.last_cmd = None;
         }
-        self.conditions.physical_hardware_estop = active;
+        if transitioned {
+            self.record_safety_transition(stamp_ns);
+        }
+        transitioned
     }
 
     /// Update Level 2: Remote / OpsHost E-Stop latch.
     pub fn set_remote_opshost_estop(&mut self, active: bool) {
+        self.set_remote_opshost_estop_at(active, 0);
+    }
+
+    fn set_remote_opshost_estop_at(&mut self, active: bool, stamp_ns: u64) -> bool {
+        let transitioned =
+            Self::apply_condition_change(&mut self.conditions.remote_opshost_estop, active);
         if active {
             self.require_fresh_heartbeat = true;
             self.last_cmd = None;
         }
-        self.conditions.remote_opshost_estop = active;
+        if transitioned {
+            self.record_safety_transition(stamp_ns);
+        }
+        transitioned
     }
 
     /// Update Level 3: Local user override (touch / screen / voice / physical).
     pub fn set_local_user_override(&mut self, active: bool) {
+        self.set_local_user_override_at(active, 0);
+    }
+
+    fn set_local_user_override_at(&mut self, active: bool, stamp_ns: u64) -> bool {
+        let transitioned =
+            Self::apply_condition_change(&mut self.conditions.local_user_override, active);
         if active {
             self.require_fresh_heartbeat = true;
             self.last_cmd = None;
         }
-        self.conditions.local_user_override = active;
+        if transitioned {
+            self.record_safety_transition(stamp_ns);
+        }
+        transitioned
     }
 
     /// Update Level 4: Safety interlock (obstacle / cliff / dock-charging).
     pub fn set_safety_interlock(&mut self, active: bool) {
+        self.set_safety_interlock_at(active, 0);
+    }
+
+    fn set_safety_interlock_at(&mut self, active: bool, stamp_ns: u64) -> bool {
+        let transitioned =
+            Self::apply_condition_change(&mut self.conditions.safety_interlock, active);
         if active {
             self.require_fresh_heartbeat = true;
             self.last_cmd = None;
         }
-        self.conditions.safety_interlock = active;
+        if transitioned {
+            self.record_safety_transition(stamp_ns);
+        }
+        transitioned
     }
 
     /// Apply a partial local safety-inputs update.
     pub fn apply_safety_inputs(&mut self, update: SafetyInputsUpdate) {
+        self.apply_safety_inputs_at(update, 0);
+    }
+
+    fn apply_safety_inputs_at(&mut self, update: SafetyInputsUpdate, stamp_ns: u64) -> bool {
+        let mut transitioned = false;
         if let Some(active) = update.physical_hardware_estop {
-            self.set_physical_hardware_estop(active);
+            transitioned |= self.set_physical_hardware_estop_at(active, stamp_ns);
         }
         if let Some(active) = update.local_user_override {
-            self.set_local_user_override(active);
+            transitioned |= self.set_local_user_override_at(active, stamp_ns);
         }
         if let Some(active) = update.safety_interlock {
-            self.set_safety_interlock(active);
+            transitioned |= self.set_safety_interlock_at(active, stamp_ns);
         }
+        transitioned
     }
 
     /// Current safety conditions.
@@ -445,6 +584,43 @@ impl SafetyGate {
         self.last_cmd = Some(cmd);
         self.last_heartbeat_ns = Some(now_ns);
         self.require_fresh_heartbeat = false;
+    }
+
+    /// Process a batch of safety updates, remote e-stop transitions, and teleop
+    /// commands in chronological order.
+    ///
+    /// Rejects any command whose timestamp is not strictly after the latest
+    /// stop or clear transition, and fail-safe rejects unstamped commands when
+    /// a stop or clear transition occurred in the same tick.
+    pub fn process_timed_events(&mut self, events: &mut [TimedGateEvent], eval_now_ns: u64) {
+        events.sort_unstable_by_key(TimedGateEvent::sort_key);
+        let mut tick_had_safety_transition = false;
+        for event in events.iter() {
+            match event.kind {
+                GateEventKind::SafetyInputs(update) => {
+                    if self.apply_safety_inputs_at(update, event.stamp_ns) {
+                        tick_had_safety_transition = true;
+                    }
+                }
+                GateEventKind::RemoteEstop(sig) => {
+                    if self.set_remote_opshost_estop_at(sig.engaged, event.stamp_ns) {
+                        tick_had_safety_transition = true;
+                    }
+                }
+                GateEventKind::TeleopCmd(cmd) => {
+                    let stale_against_safety = if event.stamp_ns == 0 {
+                        tick_had_safety_transition
+                    } else {
+                        self.last_safety_transition_ns
+                            .is_some_and(|safety_ts| event.stamp_ns <= safety_ts)
+                    };
+                    if stale_against_safety {
+                        continue;
+                    }
+                    self.on_teleop_command(cmd, eval_now_ns);
+                }
+            }
+        }
     }
 
     /// Whether the 300 ms monotonic deadman watchdog is expired at `now_ns`.
@@ -649,35 +825,51 @@ pub struct TemiSafetyGateNode {
 #[cerulion_node_impl]
 impl TemiSafetyGateNode {
     fn tick(&mut self) -> Result<(), NodeError> {
+        const MAX_TICK_EVENTS: usize = 48; // 3 inputs x cap = 16
+
         NODE_TICK_COUNT.fetch_add(1, Ordering::SeqCst);
         let now_ns = self.now_ns();
+        let mut events = [TimedGateEvent::remote_estop(0, 0, RemoteEstopSignal { engaged: false });
+            MAX_TICK_EVENTS];
+        let mut event_count = 0usize;
 
-        // 1. Drain recorded local safety condition updates (Levels 1, 3, 4).
-        for frame in self.safety_inputs.iter() {
+        // 1. Collect recorded local safety condition updates (Levels 1, 3, 4).
+        for (idx, frame) in self.safety_inputs.iter().enumerate() {
+            let stamp_ns = frame.wire_timestamp_ns();
             if let Ok(raw) = frame.data() {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     if let Ok(update) = serde_json::from_str::<SafetyInputsUpdate>(trimmed) {
-                        self.gate.apply_safety_inputs(update);
+                        if event_count < MAX_TICK_EVENTS {
+                            events[event_count] =
+                                TimedGateEvent::safety_inputs(stamp_ns, idx as u8, update);
+                            event_count += 1;
+                        }
                     }
                 }
             }
         }
 
-        // 2. Drain recorded remote OpsHost e-stop transitions (Level 2).
-        for frame in self.remote_estop.iter() {
+        // 2. Collect recorded remote OpsHost e-stop transitions (Level 2).
+        for (idx, frame) in self.remote_estop.iter().enumerate() {
+            let stamp_ns = frame.wire_timestamp_ns();
             if let Ok(raw) = frame.data() {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     if let Ok(sig) = serde_json::from_str::<RemoteEstopSignal>(trimmed) {
-                        self.gate.set_remote_opshost_estop(sig.engaged);
+                        if event_count < MAX_TICK_EVENTS {
+                            events[event_count] =
+                                TimedGateEvent::remote_estop(stamp_ns, idx as u8, sig);
+                            event_count += 1;
+                        }
                     }
                 }
             }
         }
 
-        // 3. Drain freshly delivered teleop commands (Level 6 / watchdog refresh).
-        for frame in self.cmd_requested.iter() {
+        // 3. Collect freshly delivered teleop commands (Level 6 / watchdog refresh).
+        for (idx, frame) in self.cmd_requested.iter().enumerate() {
+            let stamp_ns = frame.wire_timestamp_ns();
             if let Ok(raw) = frame.data() {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
@@ -693,7 +885,11 @@ impl TemiSafetyGateNode {
                                 "malformed teleop command regime recovered"
                             );
                         }
-                        self.gate.on_teleop_command(cmd, now_ns);
+                        if event_count < MAX_TICK_EVENTS {
+                            events[event_count] =
+                                TimedGateEvent::teleop_cmd(stamp_ns, idx as u8, cmd);
+                            event_count += 1;
+                        }
                     }
                     Err(error) => match self.malformed_cmd_latch.on_failure() {
                         RegimeDecision::Loud => {
@@ -724,6 +920,12 @@ impl TemiSafetyGateNode {
                 }
             }
         }
+
+        // 4. Process all collected inputs in chronological arrival order so an
+        //    older command queued before/during a stop or override cannot
+        //    restart motion when the stop clears in the same 50 ms tick.
+        self.gate
+            .process_timed_events(&mut events[..event_count], now_ns);
 
         let (applied, state) = self.gate.evaluate(now_ns);
         self.cmd_applied
@@ -906,6 +1108,135 @@ mod tests {
             restored.evaluate(5_400_000_000),
             gate.evaluate(5_400_000_000)
         );
+    }
+
+    #[test]
+    fn old_command_queued_during_same_tick_override_or_estop_cannot_restart_motion() {
+        // Case 1: Stamped movement command arrives during a local override that
+        // clears before the next 50 ms tick. Must NOT restart motion.
+        let mut gate = SafetyGate::new();
+        let mut batch = [
+            TimedGateEvent::safety_inputs(
+                1_000_000_100,
+                0,
+                SafetyInputsUpdate {
+                    local_user_override: Some(true),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::safety_inputs(
+                1_000_000_120,
+                1,
+                SafetyInputsUpdate {
+                    local_user_override: Some(false),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::teleop_cmd(1_000_000_110, 0, cmd(0.4, 0.1, true, Some(5.0), 10)),
+        ];
+        gate.process_timed_events(&mut batch, 1_000_000_150);
+        let (applied, state) = gate.evaluate(1_000_000_150);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.x, 0.0);
+        assert_eq!(applied.y, 0.0);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        // Case 2: Command with missing timestamp (0) queued in the same tick as
+        // a remote e-stop engage + clear must NOT restart motion.
+        let mut gate = SafetyGate::new();
+        let mut batch = [
+            TimedGateEvent::remote_estop(2_000_000_100, 0, RemoteEstopSignal { engaged: true }),
+            TimedGateEvent::remote_estop(2_000_000_120, 1, RemoteEstopSignal { engaged: false }),
+            TimedGateEvent::teleop_cmd(0, 0, cmd(0.3, -0.2, true, None, 11)),
+        ];
+        gate.process_timed_events(&mut batch, 2_000_000_150);
+        let (applied, state) = gate.evaluate(2_000_000_150);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        // Case 3: Unstamped override engage + clear in the same tick as a
+        // stamped command must NOT restart motion.
+        let mut gate = SafetyGate::new();
+        let mut batch = [
+            TimedGateEvent::safety_inputs(
+                0,
+                0,
+                SafetyInputsUpdate {
+                    local_user_override: Some(true),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::safety_inputs(
+                0,
+                1,
+                SafetyInputsUpdate {
+                    local_user_override: Some(false),
+                    ..Default::default()
+                },
+            ),
+            TimedGateEvent::teleop_cmd(3_000_000_110, 0, cmd(0.35, 0.0, true, None, 12)),
+        ];
+        gate.process_timed_events(&mut batch, 3_000_000_150);
+        let (applied, state) = gate.evaluate(3_000_000_150);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        // Case 4: Delayed command arriving in a subsequent tick with a
+        // timestamp <= the latest clear is rejected; a strictly newer command
+        // after the clear resumes clamped motion.
+        let mut gate = SafetyGate::new();
+        let mut tick1 = [
+            TimedGateEvent::remote_estop(4_000_000_100, 0, RemoteEstopSignal { engaged: true }),
+            TimedGateEvent::remote_estop(4_000_000_120, 1, RemoteEstopSignal { engaged: false }),
+        ];
+        gate.process_timed_events(&mut tick1, 4_000_000_150);
+
+        let mut tick2_stale = [
+            TimedGateEvent::teleop_cmd(4_000_000_110, 0, cmd(0.4, 0.0, true, None, 13)),
+            TimedGateEvent::teleop_cmd(4_000_000_120, 1, cmd(0.4, 0.0, true, None, 14)),
+        ];
+        gate.process_timed_events(&mut tick2_stale, 4_000_000_200);
+        let (applied, state) = gate.evaluate(4_000_000_200);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        let mut tick3_fresh = [TimedGateEvent::teleop_cmd(
+            4_000_000_121,
+            0,
+            cmd(0.25, -0.1, false, Some(10.0), 15),
+        )];
+        gate.process_timed_events(&mut tick3_fresh, 4_000_000_250);
+        let (applied, state) = gate.evaluate(4_000_000_250);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.25);
+        assert_eq!(applied.y, -0.1);
+        assert!(applied.smart);
+        assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn redundant_false_safety_status_frames_do_not_disrupt_active_teleop() {
+        let mut gate = SafetyGate::new();
+        let mut batch = [
+            TimedGateEvent::safety_inputs(
+                0,
+                0,
+                SafetyInputsUpdate {
+                    physical_hardware_estop: Some(false),
+                    local_user_override: Some(false),
+                    safety_interlock: Some(false),
+                },
+            ),
+            TimedGateEvent::remote_estop(0, 0, RemoteEstopSignal { engaged: false }),
+            TimedGateEvent::teleop_cmd(5_000_000_100, 0, cmd(0.3, 0.1, true, None, 20)),
+        ];
+        gate.process_timed_events(&mut batch, 5_000_000_150);
+        let (applied, state) = gate.evaluate(5_000_000_150);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(applied.x, 0.3);
+        assert_eq!(applied.y, 0.1);
     }
 
     #[test]
