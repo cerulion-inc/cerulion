@@ -5327,6 +5327,20 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     //     rank's clock, which it then skips). Root cause first — the same
     //     precedence the exit codes use.
     let plans = build_rank_plans(coordination, &config, &rank_tables, &boundary_summaries)?;
+    let rank_first_steps: BTreeMap<u32, u64> =
+        plans.iter().map(|p| (p.rank(), p.first_step())).collect();
+    // A rolling capture can omit startup. A continuous recording can have a late join.
+    if coordination == CoordinationMode::FreeRun && plans.len() > 1 {
+        if let Some(start) = cerulion_core::flashback::resim::mixed_start(&rank_first_steps) {
+            if coverage.as_ref().is_some_and(|c| c.window_capture)
+                || crate::replay_state::is_flashback_capture(&recorded_messages.reader)
+            {
+                return Err(ReplayError::StateRestore {
+                    reason: start.sentence(),
+                });
+            }
+        }
+    }
     let driver_feeds = plan_driver_topic_feeds(
         &config,
         &classes,
@@ -5516,8 +5530,6 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     } else {
         Vec::new()
     };
-    let rank_first_steps: BTreeMap<u32, u64> =
-        plans.iter().map(|p| (p.rank(), p.first_step())).collect();
     // ── 4a. The BAG SIDE of the read-log enforcement, for EVERY rank, BEFORE
     //        the first pass ────────────────────────────────────────────────
     //
@@ -8631,17 +8643,9 @@ fn resolve_resume(
     if first.step == 0 {
         return Ok(None); // from start: the constructor's state IS the state.
     }
-    // The MANIFEST-level refusals come first, in the order the capture judge
-    // (`cerulion_core::flashback::resim::judge_resimmable`) asks them, so a
-    // capture's `resimmable_reason` and this resim's first refusal are the SAME
-    // sentence on every shape: the state-ring ambiguity (a property of the
-    // state coverage) before anything about a particular step's records, then
-    // the rank-count gate below. `read_bag_anchors` reads only the state
-    // channel, so hoisting it above the rank tables changes no plan, only
-    // which of two refusals a malformed bag reads first (a bag fault now
-    // precedes an internal manifest-drift report, never the reverse).
+    // Inspection can separate workers, but this plan still has one clock.
     let anchors =
-        crate::replay_state::read_bag_anchors(&recorded_messages.reader).map_err(|refusal| {
+        crate::replay_state::read_resume_anchors(&recorded_messages.reader).map_err(|refusal| {
             ReplayError::StateRestore {
                 reason: refusal.to_string(),
             }
@@ -8671,10 +8675,6 @@ fn resolve_resume(
     // Keyed on the EXPLICIT stamp: an absent `coordination` key resolves to
     // `Lockstep` (`RecorderInfo::coordination`), so no unstamped bag can
     // reach this arm and no lockstep resume is affected.
-    // Ordered AFTER the state-ring refusal above on purpose: a real multi-rank
-    // capture declares several state rings and reads `MultiRingAmbiguous` here
-    // and in its own manifest alike; this arm is the backstop for the
-    // multi-rank free-run bag whose state plane declares nothing to refuse on.
     if coordination == CoordinationMode::FreeRun && rank_tables.len() > 1 {
         return Err(ReplayError::FreeRunResumeUnsupported {
             first_step: first.step,
