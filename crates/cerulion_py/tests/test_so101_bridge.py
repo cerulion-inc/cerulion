@@ -1372,3 +1372,135 @@ def test_background_worker_releases_native_handles_on_owning_thread() -> None:
     assert adapter._state_pub is None
     assert adapter._cmd_sub is None
     assert adapter._cmd_pubs == {}
+
+
+def test_background_restart_registers_topics_on_new_factory_bag_writer() -> None:
+    """Regression [so101.py:1508]: restarting background loop registers topics on new BagWriter."""
+    writers: list[Any] = []
+    recorded_events: list[threading.Event] = [threading.Event(), threading.Event()]
+
+    class _StrictBagWriter:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.registered_topics: set[str] = set()
+            self.messages: list[tuple[str, bytes]] = []
+            self.closed = False
+
+        def register_topic(self, topic: str, *args: Any) -> int:
+            if topic in self.registered_topics:
+                raise RuntimeError(f"topic {topic!r} already registered")
+            self.registered_topics.add(topic)
+            return len(self.registered_topics)
+
+        def write_message(
+            self,
+            topic: str,
+            frame: bytes,
+            *,
+            log_time_ns: int | None = None,
+            publish_time_ns: int | None = None,
+        ) -> None:
+            if topic not in self.registered_topics:
+                raise RuntimeError(f"unregistered topic {topic!r}")
+            self.messages.append((topic, bytes(frame)))
+            recorded_events[self.idx].set()
+
+        def finalize(self) -> None:
+            self.closed = True
+
+    def _factory() -> _StrictBagWriter:
+        w = _StrictBagWriter(len(writers))
+        writers.append(w)
+        return w
+
+    adapter = NativeTopicAdapter(_FakeSession(), bag_writer_factory=_factory)
+    bus = MockSo101Bus()
+    with So101Bridge(bus, adapter, rate_hz=100.0) as bridge:
+        # First background run.
+        bridge.start_background()
+        assert recorded_events[0].wait(timeout=2.0)
+        bridge.stop_background()
+        assert bridge.background_error is None
+        assert len(writers) == 1
+        assert writers[0].closed is True
+
+        # Second background run: factory creates a new writer whose topics must be registered.
+        bridge.start_background()
+        assert recorded_events[1].wait(timeout=2.0)
+        bridge.stop_background()
+        assert bridge.background_error is None
+        assert len(writers) == 2
+        assert DEFAULT_JOINT_STATES_TOPIC in writers[1].registered_topics
+        assert DEFAULT_JOINT_COMMANDS_TOPIC in writers[1].registered_topics
+        assert len(writers[1].messages) >= 1
+        assert writers[1].closed is True
+
+
+def test_sync_stop_and_partial_bind_failure_release_native_handles_on_owning_thread() -> None:
+    """Regression [so101.py:2000]: sync close and mid-bind errors both drop handles on owning thread."""
+    created_tids: list[int] = []
+    dropped_tids: list[int] = []
+
+    class _TrackedPub:
+        def __init__(self) -> None:
+            self.schema_hash = SO101_JSON_SCHEMA_HASH
+            created_tids.append(threading.get_ident())
+
+        def publish(self, payload: Any, timestamp_ns: int | None = None) -> None:
+            return None
+
+        def __del__(self) -> None:
+            dropped_tids.append(threading.get_ident())
+
+    class _TrackedSub:
+        def __init__(self) -> None:
+            created_tids.append(threading.get_ident())
+
+        def try_receive(self) -> Any:
+            return None
+
+        def __del__(self) -> None:
+            dropped_tids.append(threading.get_ident())
+
+    class _SyncSession:
+        def publisher(self, topic: str, schema_hash: int | None = None, *, schema: Any = None) -> _TrackedPub:
+            return _TrackedPub()
+
+        def subscriber(self, topic: str, depth: int = 1, *, schema: Any = None) -> _TrackedSub:
+            return _TrackedSub()
+
+    # (a) Synchronous caller-thread bridge releases handles on stop().
+    main_tid = threading.get_ident()
+    sync_adapter = NativeTopicAdapter(_SyncSession())
+    with So101Bridge(MockSo101Bus(), sync_adapter) as bridge:
+        bridge.step(now_ns=1_000)
+        assert sync_adapter.bound_thread_id == main_tid
+    assert sync_adapter.bound_thread_id is None
+    assert sync_adapter._state_pub is None
+    assert sync_adapter._cmd_sub is None
+    assert dropped_tids == [main_tid, main_tid]
+
+    # (b) Mid-bind failure (publisher created, subscriber raises) cleans up publisher on worker thread.
+    created_tids.clear()
+    dropped_tids.clear()
+    failed_event = threading.Event()
+
+    class _FailSubSession:
+        def publisher(self, topic: str, schema_hash: int | None = None, *, schema: Any = None) -> _TrackedPub:
+            return _TrackedPub()
+
+        def subscriber(self, topic: str, depth: int = 1, *, schema: Any = None) -> Any:
+            failed_event.set()
+            raise RuntimeError("subscriber creation failed")
+
+    fail_adapter = NativeTopicAdapter(_FailSubSession())
+    with So101Bridge(MockSo101Bus(), fail_adapter, rate_hz=100.0) as fail_bridge:
+        fail_bridge.start_background()
+        assert failed_event.wait(timeout=2.0)
+        fail_bridge.stop_background()
+        assert isinstance(fail_bridge.background_error, RuntimeError)
+    assert len(created_tids) == 1
+    assert created_tids[0] != main_tid
+    assert dropped_tids == [created_tids[0]]
+    assert fail_adapter._state_pub is None
+    assert fail_adapter.bound_thread_id is None

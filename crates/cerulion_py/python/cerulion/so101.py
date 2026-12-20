@@ -1294,35 +1294,43 @@ class NativeTopicAdapter:
                 "to NativeTopicAdapter for background mode"
             )
 
-        if self._bag_writer is None and self._bag_writer_factory is not None:
-            self._bag_writer = self._bag_writer_factory()
-            self._bag_writer_thread_id = current_tid
-            self._owns_bag_writer = True
+        try:
+            if self._bag_writer is None and self._bag_writer_factory is not None:
+                self._bag_writer = self._bag_writer_factory()
+                self._bag_writer_thread_id = current_tid
+                self._owns_bag_writer = True
 
-        session, schema = self._resolve_session_and_schema()
-        if schema is not None:
-            self._state_pub = session.publisher(self._state_topic, schema=schema)
-            self._cmd_sub = session.subscriber(
-                self._command_topic, depth=self._subscriber_depth, schema=schema
-            )
-            cerulion_hash = getattr(schema, "__cerulion_schema_hash__", None)
-            if isinstance(cerulion_hash, int):
-                self._schema_hash = cerulion_hash
+            session, schema = self._resolve_session_and_schema()
+            if schema is not None:
+                self._state_pub = session.publisher(self._state_topic, schema=schema)
+                self._cmd_sub = session.subscriber(
+                    self._command_topic, depth=self._subscriber_depth, schema=schema
+                )
+                cerulion_hash = getattr(schema, "__cerulion_schema_hash__", None)
+                if isinstance(cerulion_hash, int):
+                    self._schema_hash = cerulion_hash
+                else:
+                    pub_hash = getattr(self._state_pub, "schema_hash", None)
+                    if isinstance(pub_hash, int):
+                        self._schema_hash = pub_hash
             else:
-                pub_hash = getattr(self._state_pub, "schema_hash", None)
-                if isinstance(pub_hash, int):
-                    self._schema_hash = pub_hash
-        else:
-            self._state_pub = session.publisher(
-                self._state_topic, schema_hash=self._schema_hash
-            )
-            self._cmd_sub = session.subscriber(
-                self._command_topic, depth=self._subscriber_depth
-            )
+                self._state_pub = session.publisher(
+                    self._state_topic, schema_hash=self._schema_hash
+                )
+                self._cmd_sub = session.subscriber(
+                    self._command_topic, depth=self._subscriber_depth
+                )
 
-        self._register_bag_topic(self._state_topic)
-        self._register_bag_topic(self._command_topic)
-        self._bound_thread_id = current_tid
+            self._register_bag_topic(self._state_topic)
+            self._register_bag_topic(self._command_topic)
+            self._bound_thread_id = current_tid
+        except BaseException:
+            self._state_pub = None
+            self._cmd_sub = None
+            self._cmd_pubs.clear()
+            self._bound_thread_id = None
+            self.close_owned_bag_writer()
+            raise
 
     def _next_sequence(self, topic: str) -> int:
         seq = self._seq_by_topic.get(topic, 0)
@@ -1506,6 +1514,7 @@ class NativeTopicAdapter:
         self._bag_writer = None
         self._owns_bag_writer = False
         self._bag_writer_thread_id = None
+        self._registered_bag_topics.clear()
         if not getattr(writer, "closed", False):
             finalize_fn = getattr(writer, "finalize", None)
             if callable(finalize_fn):
