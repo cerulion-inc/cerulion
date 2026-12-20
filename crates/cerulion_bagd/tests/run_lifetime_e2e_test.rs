@@ -1630,6 +1630,7 @@ fn a_stalled_capture_writer_cannot_hold_shutdown_open_when_the_run_vanishes() {
     ));
     // The capture writer will block before writing anything, and stay blocked.
     let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let _guard = StallAndShutdownGuard::new(Arc::clone(&gate), Arc::clone(&shutdown));
     gate.engaged.store(true, Ordering::Release);
     cfg.fault_inject_capture_stall_gate = Some(Arc::clone(&gate));
 
@@ -1761,6 +1762,7 @@ fn a_run_vanished_capture_accepted_after_the_loop_exits_is_written_not_merely_pr
         cerulion_core::flashback::switch::TriggerPosture::default(),
     ));
     let gate = Arc::new(cerulion_bagd::WriterStallGate::default());
+    let _guard = StallAndShutdownGuard::new(Arc::clone(&gate), Arc::clone(&shutdown));
     gate.engaged.store(true, Ordering::Release);
     cfg.fault_inject_capture_stall_gate = Some(Arc::clone(&gate));
 

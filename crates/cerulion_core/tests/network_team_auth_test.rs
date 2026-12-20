@@ -278,11 +278,28 @@ impl Landing {
 /// closed early; [`Landing::delivered`] holds that order on every run. Panics
 /// when `from` does not see the queryable, or the query does not arrive,
 /// within 10 s.
-fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
+fn puts_then_query(from: &dyn Sender, to: &zenoh::Session, link: &str, stage: &str) -> Landing {
+    struct QueryFinalizeGuard {
+        sent_at: Instant,
+        finalized_in: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
+    }
+    impl Drop for QueryFinalizeGuard {
+        fn drop(&mut self) {
+            if let Ok(mut slot) = self.finalized_in.lock() {
+                *slot = Some(self.sent_at.elapsed());
+            }
+        }
+    }
+
     let n = NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let topic = format!("/team/sentinel_{n}");
     let key = NetworkManager::data_key(&topic);
     let query_key = format!("{SENTINEL_PREFIX}/{n}");
+    let session = from.zenoh_session();
+    let peers_at_entry = (
+        session.info().peers_zid().wait().count(),
+        to.info().peers_zid().wait().count(),
+    );
     let (tx, rx) = mpsc::channel();
     let frames = tx.clone();
     let _sub = to
@@ -299,7 +316,6 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
         })
         .wait()
         .unwrap();
-    let session = from.zenoh_session();
     let publisher = session.declare_publisher(key).wait().unwrap();
     let querier = session.declare_querier(query_key).wait().unwrap();
     let seen = querier.matching_listener().wait().unwrap();
@@ -311,14 +327,43 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
         {
             Some(status) if status.matching() => break,
             Some(_) => {}
-            None => panic!("the sender sees the receiver's queryable within 10 s"),
+            None => panic!(
+                "{link} ({stage}): the sender sees the receiver's queryable within 10 s \
+                 (peers_at_entry={peers_at_entry:?}, peers_at_timeout=({}, {}))",
+                session.info().peers_zid().wait().count(),
+                to.info().peers_zid().wait().count(),
+            ),
         }
     }
     let routed = publisher.matching_status().wait().unwrap().matching();
+    let peers_at_send = (
+        session.info().peers_zid().wait().count(),
+        to.info().peers_zid().wait().count(),
+    );
     for seq in 0..FRAMES {
         from.put_frame(&topic, frame(seq));
     }
-    querier.get().callback(|_| {}).wait().unwrap();
+    let ok_replies = std::sync::Arc::new(AtomicU64::new(0));
+    let err_replies = std::sync::Arc::new(AtomicU64::new(0));
+    let finalized_in = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let ok_cb = ok_replies.clone();
+    let err_cb = err_replies.clone();
+    let guard = QueryFinalizeGuard {
+        sent_at: Instant::now(),
+        finalized_in: finalized_in.clone(),
+    };
+    querier
+        .get()
+        .callback(move |r| {
+            let _keep_guard = &guard;
+            if r.result().is_ok() {
+                ok_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                err_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .wait()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut arrived = Vec::new();
     loop {
@@ -332,7 +377,19 @@ fn puts_then_query(from: &dyn Sender, to: &zenoh::Session) -> Landing {
                 arrived.push(Arrival::Query);
                 return Landing { routed, arrived };
             }
-            Err(_) => panic!("the query reaches the receiver within 10 s, after {arrived:?}"),
+            Err(_) => {
+                let finalized = finalized_in.lock().ok().and_then(|s| *s);
+                panic!(
+                    "{link} ({stage}): the query reaches the receiver within 10 s, after {arrived:?} \
+                     (routed={routed}, peers_at_entry={peers_at_entry:?}, \
+                     peers_at_send={peers_at_send:?}, peers_at_timeout=({}, {}), \
+                     query_finalized_in={finalized:?}, reply_counts=({} ok, {} err))",
+                    session.info().peers_zid().wait().count(),
+                    to.info().peers_zid().wait().count(),
+                    ok_replies.load(std::sync::atomic::Ordering::Relaxed),
+                    err_replies.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
         }
     }
 }
@@ -371,7 +428,7 @@ fn only_a_writer_role_delivers_to_a_robot() {
             "{link}: viewer links"
         );
         assert_eq!(
-            puts_then_query(&viewer, robot.session().unwrap()),
+            puts_then_query(&viewer, robot.session().unwrap(), link, "viewer -> robot"),
             Landing::never_routed(),
             "{link}: the robot declares no subscriber to a viewer, and a viewer's frames never \
              reach it"
@@ -386,7 +443,12 @@ fn only_a_writer_role_delivers_to_a_robot() {
             "{link}: operator links"
         );
         assert_eq!(
-            puts_then_query(&operator, robot.session().unwrap()),
+            puts_then_query(
+                &operator,
+                robot.session().unwrap(),
+                link,
+                "operator -> robot"
+            ),
             Landing::delivered(),
             "{link}: an operator's frames reach the robot, in order, ahead of its query"
         );
@@ -495,13 +557,13 @@ fn a_robot_drops_a_viewer_put_on_ingress() {
         let (robot, locator) = robot_declaring_to_all(link, acme.machine(TeamRole::Robot, 1));
         let operator = raw_dialer(acme.machine(TeamRole::Operator, 3), &locator);
         assert_eq!(
-            puts_then_query(&operator, &robot),
+            puts_then_query(&operator, &robot, link, "raw operator -> robot"),
             Landing::delivered(),
             "{link}: an operator's raw puts arrive, in order, ahead of its query"
         );
         let viewer = raw_dialer(acme.machine(TeamRole::Viewer, 2), &locator);
         assert_eq!(
-            puts_then_query(&viewer, &robot),
+            puts_then_query(&viewer, &robot, link, "raw viewer -> robot"),
             Landing::dropped_on_ingress(),
             "{link}: the robot's ingress rules drop a viewer's puts it routed to"
         );
@@ -918,7 +980,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             "{link}: the cross session completes the handshake with a next-CA chain"
         );
         assert_eq!(
-            puts_then_query(&attacker, &cross),
+            puts_then_query(&attacker, &cross, link, "forged dialer -> cross"),
             Landing::dropped_on_ingress(),
             "{link}: and drops every put from a current-generation name"
         );
@@ -932,7 +994,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             .expect("cross session opens");
         let attacker = forged_dialer(g2.machine(TeamRole::Viewer, 7), &forged, &wrong_locator);
         assert_eq!(
-            puts_then_query(&attacker, &wrong),
+            puts_then_query(&attacker, &wrong, link, "forged dialer -> g2-policy cross"),
             Landing::delivered(),
             "{link}: control, a cross session naming g2 takes the forged robot's puts"
         );
@@ -946,7 +1008,7 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
             .unwrap();
         let g3_raw = zenoh::open(g3_config).wait().unwrap();
         assert_eq!(
-            puts_then_query(&g3_raw, &cross),
+            puts_then_query(&g3_raw, &cross, link, "g3 robot -> cross"),
             Landing::delivered(),
             "{link}: control, a g3 robot's puts reach the g2 cross session"
         );
@@ -998,7 +1060,12 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
         );
         assert!(peer, "{link}: the cross dialer completes the handshake");
         assert_eq!(
-            puts_then_query(&forged_listener, &cross_dialer),
+            puts_then_query(
+                &forged_listener,
+                &cross_dialer,
+                link,
+                "forged listener -> cross dialer"
+            ),
             Landing::dropped_on_ingress(),
             "{link}: and drops every put from the forged listener"
         );
@@ -1010,7 +1077,12 @@ fn a_next_ca_cannot_claim_a_current_generation_name() {
         .wait()
         .expect("cross dialer opens");
         assert_eq!(
-            puts_then_query(&forged_listener, &wrong_dialer),
+            puts_then_query(
+                &forged_listener,
+                &wrong_dialer,
+                link,
+                "forged listener -> g2-policy cross dialer"
+            ),
             Landing::delivered(),
             "{link}: control, a cross dialer naming g2 takes the forged listener's puts"
         );
