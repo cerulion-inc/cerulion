@@ -117,25 +117,25 @@ def _g1_mjcf() -> str:
         return f"""
         <body name="{side}_hip_pitch_link" pos="0 {hy} -0.05">
           <inertial pos="0 0 -0.05" mass="1.2" diaginertia="0.005 0.005 0.005"/>
-          <joint name="{side}_hip_pitch" type="hinge" axis="0 1 0" range="-1.5 1.5" damping="1.5"/>
+          <joint name="{side}_hip_pitch" type="hinge" axis="0 1 0" range="-1.5 1.5" damping="4.0"/>
           <body name="{side}_hip_roll_link" pos="0 0 0">
             <inertial pos="0 0 -0.05" mass="0.8" diaginertia="0.003 0.003 0.003"/>
-            <joint name="{side}_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6" damping="1.5"/>
+            <joint name="{side}_hip_roll" type="hinge" axis="1 0 0" range="-0.6 0.6" damping="4.0"/>
             <body name="{side}_hip_yaw_link" pos="0 0 -0.05">
               <inertial pos="0 0 -0.15" mass="2.2" diaginertia="0.015 0.015 0.005"/>
-              <joint name="{side}_hip_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8" damping="1.0"/>
+              <joint name="{side}_hip_yaw" type="hinge" axis="0 0 1" range="-0.8 0.8" damping="2.0"/>
               <geom type="capsule" fromto="0 0 0 0 0 -0.32" size="0.045"/>
               <body name="{side}_knee_link" pos="0 0 -0.32">
                 <inertial pos="0 0 -0.16" mass="1.8" diaginertia="0.012 0.012 0.004"/>
-                <joint name="{side}_knee" type="hinge" axis="0 1 0" range="-0.1 2.2" damping="1.5"/>
+                <joint name="{side}_knee" type="hinge" axis="0 1 0" range="-0.1 2.2" damping="4.0"/>
                 <geom type="capsule" fromto="0 0 0 0 0 -0.32" size="0.038"/>
                 <body name="{side}_ankle_pitch_link" pos="0 0 -0.32">
                   <inertial pos="0 0 -0.02" mass="0.4" diaginertia="0.002 0.002 0.002"/>
-                  <joint name="{side}_ankle_pitch" type="hinge" axis="0 1 0" range="-0.8 0.8" damping="1.0"/>
+                  <joint name="{side}_ankle_pitch" type="hinge" axis="0 1 0" range="-0.8 0.8" damping="4.0"/>
                   <body name="{side}_foot_link" pos="0 0 -0.03">
-                    <inertial pos="0.02 0 0" mass="0.7" diaginertia="0.004 0.004 0.004"/>
-                    <joint name="{side}_ankle_roll" type="hinge" axis="1 0 0" range="-0.4 0.4" damping="1.0"/>
-                    <geom type="box" pos="0.02 0 -0.015" size="0.11 0.055 0.015" friction="1.2 0.01 0.001"/>
+                    <inertial pos="0 0 0" mass="0.7" diaginertia="0.004 0.004 0.004"/>
+                    <joint name="{side}_ankle_roll" type="hinge" axis="1 0 0" range="-0.4 0.4" damping="4.0"/>
+                    <geom type="box" pos="0 0 -0.015" size="0.14 0.075 0.015" friction="1.2 0.01 0.001"/>
                   </body>
                 </body>
               </body>
@@ -197,10 +197,13 @@ def _g1_mjcf() -> str:
     return f"""
     <mujoco model="unitree_g1_headless">
       <compiler angle="radian"/>
-      <option timestep="0.005" gravity="0 0 -9.81" integrator="implicitfast"/>
+      <default>
+        <joint armature="0.05"/>
+      </default>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
       <worldbody>
         <geom name="floor" type="plane" size="10 10 0.1" friction="1.2 0.01 0.001"/>
-        <body name="pelvis" pos="0 0 0.79">
+        <body name="pelvis" pos="0 0 0.80">
           <freejoint name="root"/>
           <inertial pos="0 0 0" mass="5.0" diaginertia="0.06 0.06 0.05"/>
           <geom type="box" size="0.09 0.12 0.06"/>
@@ -417,16 +420,11 @@ def main() -> int:
     else:
         model = mujoco.MjModel.from_xml_string(_g1_mjcf())
         n_act = 29
+        # Neutral upright stance: keeps CoM centered over the symmetric double-foot
+        # support polygon for sustained open-loop PD standing stability.
         q_target = [0.0] * n_act
-        # Slight natural knee/hip bend for stable upright stance
-        q_target[0] = -0.15  # L_hip_pitch
-        q_target[3] = 0.30   # L_knee
-        q_target[4] = -0.15  # L_ankle_pitch
-        q_target[6] = -0.15  # R_hip_pitch
-        q_target[9] = 0.30   # R_knee
-        q_target[10] = -0.15 # R_ankle_pitch
-        kp = [140.0] * 12 + [120.0] * 3 + [40.0] * 14
-        kd = [10.0] * 12 + [8.0] * 3 + [3.0] * 14
+        kp = [180.0] * 12 + [120.0] * 3 + [30.0] * 14
+        kd = [6.0] * 12 + [4.0] * 3 + [1.0] * 14
 
     data = mujoco.MjData(model)
     assert model.nu == n_act, f"expected {n_act} actuators, got {model.nu}"
