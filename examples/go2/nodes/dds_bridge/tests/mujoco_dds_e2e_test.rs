@@ -115,6 +115,29 @@ impl Drop for SimChildGuard {
     }
 }
 
+struct PumpThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PumpThreadGuard {
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            h.join().expect("pump thread joins");
+        }
+    }
+}
+
+impl Drop for PumpThreadGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn load_unitree_schemas_for_walker() -> Vec<MessageSchema> {
     let dir = schemas_dir();
     let mut out = Vec::new();
@@ -257,6 +280,10 @@ fn run_mujoco_bridge_capture(
             pump.run_helper_iteration();
         }
     });
+    let pump_guard = PumpThreadGuard {
+        stop,
+        handle: Some(pump_thread),
+    };
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut odom_seen: Option<OdomSnapshot> = None;
@@ -301,8 +328,7 @@ fn run_mujoco_bridge_capture(
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    stop.store(true, Ordering::SeqCst);
-    pump_thread.join().expect("pump thread joins");
+    pump_guard.stop_and_join();
 
     let odom = odom_seen.unwrap_or_else(|| {
         panic!(
