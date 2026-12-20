@@ -14,7 +14,7 @@ ROS 2/MoveIt 2 on zero-copy SHM (cdylib + rlib); C ABI tests run in-process, onl
 - Windowed borrows: NEVER link `cerulion_heaphook` (2nd malloc interposer); dlsym per-symbol (`src/heaphook.rs`). Thread's FIRST borrow owns window; wrong-thread finish copies + HOLDS slot till thread borrows again (destroy/poison LEAKS slot + `PublisherData`); quarantine retires at slot REUSE. Every degrade = copy path, never failed publish.
 - NEVER export an entry point whose types a distro lacks: cfg `extern "C"` fn out WHOLE, never stub (`rmw_absent_export_table_test`, lane `nm` audit).
 - NEVER strip `ROS_DISTRO` around a fixture: Kilted+ `.so` refuses it (`every_ros_distro_strip_is_declared`).
-- Delivery replay: structural edits live in `replay/edit`, never live transport; match endpoint ownership, align companions by wire stamps, and request shutdown only after closing capture and releasing locks. Resume plans keep original indices, check v2 schema hashes, grade pre-roll separately, run state hooks unlocked, validate all shapes before restore, verify timer phases, and keep full-replay identity strict.
+- Delivery replay: structural edits live in `replay/edit`, never live transport; match endpoint ownership, align companions by wire stamps, and request shutdown only after closing capture and releasing locks. Graph replay acknowledges a grant only after the matching take and return of the same executor to its wait set. Graph workers share one inherited lease and never write a per-log edit report. Resume plans keep original indices, check v2 schema hashes, grade pre-roll separately, run state hooks unlocked, validate all shapes before restore, verify timer phases, and keep full-replay identity strict.
 
 ## Testing
 

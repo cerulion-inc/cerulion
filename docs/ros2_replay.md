@@ -72,6 +72,36 @@ Edit replay writes `<log>.edit.json` with its status, provenance, deviations, al
 
 Once the timeline ends and the executor returns from its last callback, edit replay drains or drops pending inputs, finalizes the output bag, writes the report and requests normal shutdown. Each `/clock` update gives the executor a turn to check ROS time timers, including the last update. As in verification, a callback that holds a turn for more than 5 s while another executor thread waits trips the watchdog, writes `refused`, and requests shutdown. Under `cerulion ros2 run --edit`, the CLI supervises the child process group, exits `0` when the report finishes with `complete`, exits `1` when the report finishes with `refused` or `capture_failed`, and otherwise returns the child exit code (or `128 + signal`) or fails if shutdown exceeds the 5 s grace period. Check the report for skipped inputs, early shutdown or capture failure before using the bag.
 
+## Replay an edited graph
+
+Use `cerulion ros2 resim` when an unchanged downstream process must consume an edited process's new output. Record the boundary topics in a Cerulion MCAP and record deliveries in each ROS process during the same run. Keep the original deliveries and bag together. Change the parameters in the workspace graph, then run:
+
+```bash
+cerulion ros2 resim pipeline --replay-deliveries recording-index.yaml \
+  --input-bag inputs.mcap --record-out edited.mcap --schedule rederive
+```
+
+The command reads `graphs/pipeline.yaml`. The recording index names the ROS process IDs from that graph. Paths in the index are relative to the index file:
+
+```yaml
+version: 1
+ros_logs:
+  perception: perception.rdl.mcap
+  planner: planner.rdl.mcap
+```
+
+Each ROS entry must name one installed package executable. A launch file does not identify an individual process. Keep the executable or Python script and the ROS distribution compatible with the recording. Record topic schemas as well as message bytes. Replay refuses ambiguous writers, missing boundary frames, and deliveries that cannot be attributed to a recorded publish.
+
+Choose a schedule explicitly. With `pinned`, a subscriber consumes the edited emission for its original delivery slot. A missing emission leaves that slot empty. Extra emissions go into the output bag. With `rederive`, extra emissions also trigger downstream callbacks. Both modes use one private transport namespace for the graph. Replay grants an epoch's `/clock` deliveries, then `/tf_static` and `/tf`, then data. The executor that took a granted message must finish its callback and enter the same wait set again. Replay refuses a shared clock or TF executor when it cannot establish callback order. It also refuses finite executor waits and guards that a clock callback triggers on another wait set: either can run application timers that RMW cannot identify or order.
+
+The output file must be new. `edited.mcap.edit.json` reports the first difference, changed, missing, extra or reordered outputs, and which downstream deliveries completed. A process exit or a callback that fails to return stops the graph. Read the process and topic in the error before retrying. Use a new output name for each run.
+
+For a graph cut, pass `--resume-at <ROS_SECONDS>`. The coordinator checks each participant's recorded state or observed pre-roll before it releases an edited delivery. The output bag contains only suffix emissions. A process-local `anchor:N` cannot identify a graph cut.
+
+A graph query inside a recorded callback receives that callback's recorded answers, in call order. A new callback without a recorded query answer cannot infer discovery state from the private replay namespace. Replay stops and names the query.
+
+A native participant needs one unthrottled FIFO input trigger, fixed-size schemas, and a rank trace from startup. Use `graph run --record` to retain the input frames, writer identity and each callback's output counts. A callback may publish several times on one port. Replay refuses emissions on multiple ports in the same native callback because the recording does not order them. A native suffix verifies its historical pre-roll before it opens the edited graph.
+
 ## Resuming after a code edit
 
 To compare a rebuilt node from a point in a recording, give ROS time in seconds or a zero-based anchor number:
@@ -156,9 +186,9 @@ Service servers and clients are replayed like subscriptions: requests and respon
 - That a node is deterministic. A verdict of `identical` proves that this recording replays; a race that did not fire while recording stays hidden.
 - That any ROS 2 process replays. Only processes that meet C1 to C6 do; the others are named where the rmw can see them, and otherwise diverge.
 - That a process with more than one ROS context replays. The verdict is written at the first `rmw_shutdown`, so a context shut down while another keeps running ends the comparison there.
-- That a launch replays as a whole. Each process replays alone, against its own log; processes that feed each other are not replayed together.
+- That a launch file replays as a whole. Single-process replay consumes its own delivery log. Use `ros2 resim` with individually named graph executables for coupled processes.
 - That replay covers `EventsExecutor`, rclcpp intra-process communication or loaned takes. A replay turns loans off (rclcpp then takes by copy, the same message).
-- That every distro is runtime-tested. The tests run on ROS 2 Humble, with rclpy nodes, the stock `demo_nodes_cpp` executables and rclcpp nodes on ROS time. Foxy, Jazzy and Lyrical builds compile the same code.
+- That every distro is runtime-tested. The single-process tests run on ROS 2 Humble with rclpy nodes, the stock `demo_nodes_cpp` executables and rclcpp nodes on ROS time. The graph replay tests run on Humble and Jazzy. Foxy and Lyrical also compile the RMW.
 - That two replays write byte-identical verdict files in every field. `guards_not_triggered_live` counts recorded-ready guard conditions with no live trigger when served; the last windows carry the shutdown guards the recording's Ctrl-C triggered, so the count can differ by one between replays of an rclcpp log.
 
 ## Files

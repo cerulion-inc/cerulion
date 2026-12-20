@@ -6,8 +6,8 @@ name: rmw distro lanes
 # refused).
 # Each lane asserts the distro's KNOWN state through tools/ci/rmw-distros/gate.sh, so the lane is
 # green while the state is true and turns red the moment the truth moves in either direction.
-# The per-distro lanes run on PRs and pushes to main that touch the rmw path (the crate, its
-# in-tree dependencies, the workspace manifests); the emulated aarch64 Foxy job runs on manual
+# Humble and Jazzy also run the offline graph replay fixture with the CLI and a native node.
+# The lanes run on changes to those builds and their workspace dependencies; emulated Foxy runs on manual
 # dispatch only. No lane is a required context on main, so a
 # path-filtered lane that does not run can never leave a PR pending.
 
@@ -15,24 +15,50 @@ on:
   pull_request:
     paths:
       - 'crates/rmw_cerulion/**'
+      - 'crates/cerulion_bag*/**'
+      - 'crates/cerulion_cli*/**'
       - 'crates/cerulion_core/**'
-      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_dds/**'
+      - 'crates/cerulion_discovery/**'
       - 'crates/cerulion_heaphook/**'
+      - 'crates/cerulion_hygiene/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_mdns/**'
+      - 'crates/cerulion_msgio/**'
+      - 'crates/cerulion_netd/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
+      - 'crates/cerulion_telemetry/**'
       - 'crates/native_ros2_messages/**'
+      - 'crates/test_fixtures/test_node_resim_increment/**'
       - 'tools/ci/rmw-distros/**'
       - '.github/workflows/rmw-distros.yml'
+      - '.cargo/config.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
   push:
     branches: [main]
     paths:
       - 'crates/rmw_cerulion/**'
+      - 'crates/cerulion_bag*/**'
+      - 'crates/cerulion_cli*/**'
       - 'crates/cerulion_core/**'
-      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_dds/**'
+      - 'crates/cerulion_discovery/**'
       - 'crates/cerulion_heaphook/**'
+      - 'crates/cerulion_hygiene/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_mdns/**'
+      - 'crates/cerulion_msgio/**'
+      - 'crates/cerulion_netd/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
+      - 'crates/cerulion_telemetry/**'
       - 'crates/native_ros2_messages/**'
+      - 'crates/test_fixtures/test_node_resim_increment/**'
       - 'tools/ci/rmw-distros/**'
       - '.github/workflows/rmw-distros.yml'
+      - '.cargo/config.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
   workflow_dispatch:
@@ -127,7 +153,26 @@ jobs:
             cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-
             cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-
       - name: Gate (expected state for this distro)
+        id: distro_gate
         run: bash tools/ci/rmw-distros/gate.sh "${{ matrix.distro }}"
+
+      - name: Offline ROS and native graph replay
+        if: >-
+          !cancelled() && (steps.distro_gate.outcome == 'success' || steps.distro_gate.outcome == 'failure')
+          && (matrix.distro == 'humble' || matrix.distro == 'jazzy')
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          set -eo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cmake libssl-dev "ros-$ROS_DISTRO-ament-cmake" "ros-$ROS_DISTRO-rclcpp" \
+            "ros-$ROS_DISTRO-rclpy" "ros-$ROS_DISTRO-std-msgs" \
+            "ros-$ROS_DISTRO-rosgraph-msgs" "ros-$ROS_DISTRO-tf2-ros"
+          # shellcheck source=/dev/null
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          cargo build --locked --release -p rmw_cerulion -p cerulion_cli -p test_node_resim_increment
+          timeout --kill-after=15s 8m crates/rmw_cerulion/tests/fixtures/graph_resim/run.sh \
+            target/release "$RUNNER_TEMP/graph-resim"
 
       # `gh` and `jq` are on every hosted runner image and on NEITHER of the
       # ros:<distro>-ros-base images this lane runs in, so the prune step below

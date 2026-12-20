@@ -123,6 +123,8 @@ pub mod fd_limit;
 pub mod fire_tap;
 #[allow(missing_docs)]
 pub mod graph;
+#[cfg(unix)]
+pub mod graph_replay;
 #[allow(missing_docs)]
 pub mod iceoryx_logger;
 // The ONE `CERULION_*` boolean kill-switch GRAMMAR (`0` disables,

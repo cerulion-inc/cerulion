@@ -11,7 +11,7 @@ fn usage(message: impl std::fmt::Display) -> CliError {
     CliError::Validation(format!("{DELIVERY_FLAG_USAGE_PREFIX} {message}"))
 }
 
-fn seconds(value: &str) -> Option<i64> {
+pub(crate) fn seconds(value: &str) -> Option<i64> {
     let digits = value.strip_prefix('-').unwrap_or(value);
     let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
     if whole.is_empty()

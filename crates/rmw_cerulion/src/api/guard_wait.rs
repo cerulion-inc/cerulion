@@ -1735,7 +1735,9 @@ pub unsafe extern "C" fn rmw_destroy_wait_set(wait_set: *mut ffi::rmw_wait_set_t
     if !ffi::is_our_identifier((*wait_set).implementation_identifier) {
         return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
     }
-    drop(Box::from_raw((*wait_set).data as *mut WaitSetData));
+    let data = Box::from_raw((*wait_set).data as *mut WaitSetData);
+    crate::replay::retired_wait_set(&data.replay_owner);
+    drop(data);
     drop(Box::from_raw(wait_set));
     RMW_RET_OK
 }

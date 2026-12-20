@@ -366,7 +366,7 @@ impl FrameCheck {
                     raw,
                     Some(layout.schema_hash),
                 )?;
-                if !layout.accepts(raw, header.total_size)
+                if !layout.accepts_read(raw, header.total_size)
                     || raw.as_ptr().align_offset(layout.alignment as usize) != 0
                 {
                     return Err(TransportError::Deserialization {
