@@ -23,6 +23,7 @@ Default `-- --test-threads=1`: SHM singleton, global registries, one `#[traced_t
 
 ## Gotchas
 
+- Ack OK: BEST_EFFORT
 - build.rs: bindgen over ROS headers (`AMENT_PREFIX_PATH`/`CERULION_RMW_SYS_INCLUDE`), else vendored (headerless warns; SET prefix without headers ERRORS); `RMW_RET_*` consts shadow bindgen's. Era gate: `wrapper.h`, `cerulion_has_*` cfgs + claim derive from SELECTED bindings; `era_check.rs` FAILS build on mismatch or reserved marker; init exports refuse first.
 - `install_tracing()` installs stderr subscriber (`rmw_cerulion=warn,cerulion_core=warn`), never a 2nd.
 - Element-body framing has NO wire version signal: publisher + desk walker deploy TOGETHER; skew degrades nested arrays to opaque text, never wrong decode.
