@@ -1,8 +1,9 @@
 # cerulion_core
 
-Core: wire/codegen/iceoryx2/scheduler/graph/gateway.
+Wire/codegen/iceoryx2/scheduler/graph/gateway.
 
 ## Invariants
+- Flashback: per-worker checkpoints. Partial never permits replay.
 - Producers exclude before ports; exports pin local source/policy leases, mirrors/announces opposite leases until withdrawal. `collect_remote_run_entries` hides private v2 ids/counts, public v1; local reads both. No frame checks.
 - RMW: match marker/port owners.
 - Read only via iceoryx2 queue receive, never raw handles. Fused chains may serve the just-committed frame in-process.
@@ -11,8 +12,7 @@ Core: wire/codegen/iceoryx2/scheduler/graph/gateway.
 - Native plugins: check boundary major/full stable layout, ignore compiler provenance.
 - Never `#[cfg(feature)]`-gate a FIELD crossing the cdylib boundary: layouts differ. Fields stay; only setters gated.
 - Raw SHM has no pointers (String/Vec/HashMap); strings/bytes use slot-backed offsets.
-- Wire `sequence` is consumed at COMMIT (`OutputProxy::Drop`), never at loan: a discarded
-  loan burns no sequence, so streams stay gap-free.
+- Wire `sequence` advances at COMMIT (`OutputProxy::Drop`), never on loan or discard.
 - A publisher drains its OWN event listener on every notifying path (iceoryx2 delivers
   notifies to self); skipping it saturates the socket, floods logs.
 - New flood-suppression sites reuse `transport::failure_regime_latch`, never hand-rolled;
