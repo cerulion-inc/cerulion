@@ -777,7 +777,8 @@ re_grpc_server = { git = "https://github.com/cerulion-inc/re_grpc_server", rev =
 # registering a node slot so remote publisher discovery can verify publisher
 # port ownership even when a topic is at `max_nodes`. The fork's `iceoryx2`
 # sets `DEP_ICEORYX2_LIST_PUBLISH_SUBSCRIBE_PUBLISHERS`, from which
-# `cerulion_core`'s build script derives `iceoryx2_list_publish_subscribe_publishers`.
+# `cerulion_core`'s build script derives `iceoryx2_list_publish_subscribe_publishers`;
+# against the released iceoryx2, unverified remote publisher markers fail closed.
 #
 # SCOPE: this reaches THIS workspace's builds only. `[patch.crates-io]` does not
 # follow our published crates, so anyone depending on a released `cerulion_core`

@@ -1667,8 +1667,13 @@ impl RmwGraphWriter {
                     }
                     #[cfg(not(iceoryx2_list_publish_subscribe_publishers))]
                     {
+                        // Without `Service::list_publish_subscribe_publishers`,
+                        // we cannot prove that `owner_id` owns publisher port
+                        // `pub_id` on `{topic}/data` without joining the
+                        // service; fail closed rather than trust an unverified
+                        // marker.
                         let _ = (pub_id, owner_id);
-                        Ok(true)
+                        Ok(false)
                     }
                 },
             );
