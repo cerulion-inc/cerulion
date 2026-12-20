@@ -827,6 +827,45 @@ fn injector_slot_for(cache: &SharedInjectorCache, topic: &str) -> SharedInjector
     )
 }
 
+fn ensure_cached_injector_locked<'a>(
+    guard: &'a mut Option<CachedInjector>,
+    manager: &TransportManager,
+    topic: &str,
+    schema_hash: u64,
+    required_len: u32,
+) -> Result<&'a CachedInjector, VerbError> {
+    let matches = guard.as_ref().is_some_and(|cached| {
+        cached.schema_hash == schema_hash && cached.max_slice_len >= required_len
+    });
+    if !matches {
+        // Drop any incompatible or smaller cached injector BEFORE opening the
+        // replacement so at most one cached publisher slot is ever held per topic.
+        let prior_seq = guard.take().map_or(0, |old| {
+            if old.schema_hash == schema_hash {
+                old.sequence.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            }
+        });
+        let target_len = required_len.max(CACHED_INJECTOR_MIN_SLICE_LEN);
+        let slot = MaxSliceLen::try_new(target_len).ok_or_else(|| {
+            VerbError::Encode(format!(
+                "a {target_len}-byte frame passes the u32 size field"
+            ))
+        })?;
+        let injector = manager
+            .create_ingress_injector_with(topic, schema_hash, slot, FullQueueSend::Discard)
+            .map_err(VerbError::from)?;
+        *guard = Some(CachedInjector {
+            schema_hash,
+            max_slice_len: target_len,
+            injector,
+            sequence: std::sync::atomic::AtomicU32::new(prior_seq),
+        });
+    }
+    Ok(guard.as_ref().expect("cached injector populated"))
+}
+
 fn ensure_cached_injector(
     slot_lock: &SharedInjectorSlot,
     manager: &TransportManager,
@@ -835,35 +874,7 @@ fn ensure_cached_injector(
     required_len: u32,
 ) -> Result<(), VerbError> {
     let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_some_and(|cached| {
-        cached.schema_hash == schema_hash && cached.max_slice_len >= required_len
-    }) {
-        return Ok(());
-    }
-    // Drop any incompatible or smaller cached injector BEFORE opening the
-    // replacement so at most one cached publisher slot is ever held per topic.
-    let prior_seq = guard.take().map_or(0, |old| {
-        if old.schema_hash == schema_hash {
-            old.sequence.load(std::sync::atomic::Ordering::Relaxed)
-        } else {
-            0
-        }
-    });
-    let target_len = required_len.max(CACHED_INJECTOR_MIN_SLICE_LEN);
-    let slot = MaxSliceLen::try_new(target_len).ok_or_else(|| {
-        VerbError::Encode(format!(
-            "a {target_len}-byte frame passes the u32 size field"
-        ))
-    })?;
-    let injector = manager
-        .create_ingress_injector_with(topic, schema_hash, slot, FullQueueSend::Discard)
-        .map_err(VerbError::from)?;
-    *guard = Some(CachedInjector {
-        schema_hash,
-        max_slice_len: target_len,
-        injector,
-        sequence: std::sync::atomic::AtomicU32::new(prior_seq),
-    });
+    ensure_cached_injector_locked(&mut guard, manager, topic, schema_hash, required_len)?;
     Ok(())
 }
 
@@ -947,28 +958,43 @@ fn publish_on_manager(
         send_gate(&mut || {
             // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`;
             // `slot_lock` never acquires `self.lease` or sleeps.
-            let guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.as_ref() {
-                header.sequence = cached
-                    .sequence
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .wrapping_add(1);
-                header.timestamp_ns = manager.clock().now_ns();
-                header.write_to_buf(&mut frame[..WireHeader::SIZE]);
-                let before = cached.injector.subscriber_count().unwrap_or(0);
-                let outcome = cached.injector.reinject_raw(&frame);
-                let after = cached.injector.subscriber_count().unwrap_or(0);
-                sent = Some((outcome, before.min(after)));
+            // Recheck schema_hash and max_slice_len under `slot_lock` so an
+            // overlapping publish of a different type cannot cause `reinject_raw`
+            // to reject a valid stop/teleop command with SchemaMismatch.
+            let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ensure_cached_injector_locked(
+                &mut guard,
+                manager,
+                topic,
+                header.schema_hash,
+                required_len,
+            ) {
+                Ok(cached) => {
+                    header.sequence = cached
+                        .sequence
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    header.timestamp_ns = manager.clock().now_ns();
+                    header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+                    let before = cached.injector.subscriber_count().unwrap_or(0);
+                    let outcome = cached.injector.reinject_raw(&frame);
+                    let after = cached.injector.subscriber_count().unwrap_or(0);
+                    sent = Some(Ok((outcome, before.min(after))));
+                }
+                Err(error) => {
+                    sent = Some(Err(error));
+                }
             }
         });
         match sent {
             None => break,
-            Some((ReinjectOutcome::Injected { recipients }, attached)) => {
+            Some(Err(error)) => return Err(error),
+            Some(Ok((ReinjectOutcome::Injected { recipients }, attached))) => {
                 frames += 1;
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }
-            Some((other, _)) => {
+            Some(Ok((other, _))) => {
                 return Err(VerbError::Internal(format!(
                     "publishing frame {} on '{topic}' failed: {other:?}",
                     frames + 1
@@ -1962,13 +1988,19 @@ mod tests {
             .with_single_shot_only()
             .with_transport(Arc::clone(&manager));
 
-        // Publish a wrong message type (std_msgs/Bool) first.
-        let _wrong = verb.execute(&json!({
+        // Publish a wrong message type (std_msgs/Bool) first and prove it
+        // populates the topic cache before the valid std_msgs/String publish
+        // replaces it.
+        let wrong = verb.execute(&json!({
             "topic": topic,
             "type": "std_msgs/msg/Bool",
             "message": {"data": true},
             "wait_subscribers_s": 0.0
         }));
+        assert!(
+            wrong.is_ok(),
+            "initial std_msgs/Bool publish should populate the topic cache: {wrong:?}"
+        );
 
         // A valid std_msgs/String stop command immediately afterward must drop
         // any incompatible cached injector and succeed without slot exhaustion.
@@ -1993,5 +2025,155 @@ mod tests {
             string_frames, 1,
             "subscriber must receive the valid std_msgs/String command"
         );
+    }
+
+    #[test]
+    fn deterministic_slot_replacement_during_subscriber_wait_rechecks_schema_under_send_lock() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_wait_swap_{}", std::process::id());
+        let cache = Arc::new(SharedInjectorCache::default());
+        let running = Arc::new(AtomicBool::new(true));
+
+        let mgr_a = Arc::clone(&manager);
+        let cache_a = Arc::clone(&cache);
+        let topic_a = topic.clone();
+        let running_a = Arc::clone(&running);
+        let string_thread = std::thread::spawn(move || {
+            let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+            publish_on_manager(
+                &mgr_a,
+                &cache_a,
+                &topic_a,
+                r#"{"data":"{\"x\":0.0,\"y\":0.0,\"seq\":99}"}"#,
+                1,
+                Duration::ZERO,
+                Duration::from_secs(3),
+                &walker,
+                "std_msgs/String",
+                &running_a,
+                |send| send(),
+            )
+        });
+
+        // Wait until the String publish has populated the topic slot and
+        // entered the subscriber wait.
+        let wait_populated = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_populated {
+            let populated = {
+                let map = cache.lock().unwrap();
+                map.get(&topic)
+                    .is_some_and(|slot| slot.lock().unwrap().is_some())
+            };
+            if populated {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Replace the cached slot with a std_msgs/Bool injector while the
+        // String publish is still waiting for a subscriber.
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let bool_report = publish_on_manager(
+            &manager,
+            &cache,
+            &topic,
+            r#"{"data":true}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/Bool",
+            &running,
+            |send| send(),
+        )
+        .expect("std_msgs/Bool publish replaces the cached slot");
+        assert_eq!(bool_report.frames, 1);
+
+        // Attach a subscriber so the String publish exits its subscriber wait
+        // and proceeds into the send critical section.
+        let _sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let string_report = string_thread
+            .join()
+            .expect("String publish thread did not panic")
+            .expect("String publish must recheck schema under send lock and succeed");
+        assert_eq!(string_report.frames, 1);
+    }
+
+    #[test]
+    fn overlapping_mixed_type_publishes_do_not_reject_valid_stop_requests() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_mixed_race_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let probe = message_frame(&walker, "std_msgs/String", r#"{"data":"probe"}"#, 0).unwrap();
+        let string_schema_hash = WireHeader::read_from_buf(&probe).unwrap().schema_hash;
+
+        // Occupy 1 of the 2 default publisher slots with an external publisher.
+        let _external_pub = manager
+            .create_ingress_injector_with(
+                &topic,
+                string_schema_hash,
+                MaxSliceLen::try_new(4096).unwrap(),
+                FullQueueSend::Discard,
+            )
+            .expect("external publisher occupies slot 1");
+        let _sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = Arc::new(
+            TopicPublishVerb::new(lease())
+                .with_allowed_topics(allowed)
+                .with_single_shot_only()
+                .with_transport(Arc::clone(&manager)),
+        );
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 5;
+        for round in 0..ROUNDS {
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for i in 0..THREADS {
+                let verb = Arc::clone(&verb);
+                let topic = topic.clone();
+                let barrier = Arc::clone(&barrier);
+                let is_stop = i % 2 == 0;
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let args = if is_stop {
+                        json!({
+                            "topic": topic,
+                            "type": "std_msgs/msg/String",
+                            "message": {"data": "{\"x\":0.0,\"y\":0.0,\"seq\":1}"},
+                            "wait_subscribers_s": 0.0
+                        })
+                    } else {
+                        json!({
+                            "topic": topic,
+                            "type": "std_msgs/msg/Bool",
+                            "message": {"data": true},
+                            "wait_subscribers_s": 0.0
+                        })
+                    };
+                    (is_stop, verb.execute(&args))
+                }));
+            }
+            for (i, handle) in handles.into_iter().enumerate() {
+                let (is_stop, res) = handle.join().expect("worker thread did not panic");
+                if is_stop {
+                    let ok = res.unwrap_or_else(|e| {
+                        panic!("round {round} worker {i} valid std_msgs/String stop failed: {e}")
+                    });
+                    assert_eq!(ok["frames"], 1);
+                }
+            }
+        }
     }
 }
