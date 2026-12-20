@@ -9174,7 +9174,10 @@ fn build_capture_state_coverage(
     // `rings` is what `rings_declared` counts, `ring_ranks` is the join a reader
     // resolves `node_idx` through, and both are wrong by a factor of k if only
     // one member is walked.
-    for anchor in checkpoints.iter().flat_map(|c| c.anchors.iter()) {
+    for (checkpoint, anchor) in checkpoints
+        .iter()
+        .flat_map(|c| c.anchors.iter().map(move |anchor| (*c, anchor)))
+    {
         rings.insert(anchor.ring.as_str());
         if let Some(rank) = producer_rank(&anchor.records) {
             match ring_ranks.get(&anchor.ring) {
@@ -9202,6 +9205,10 @@ fn build_capture_state_coverage(
             node_idx: Some(anchor.node_idx),
             anchors_complete: complete,
             anchors_skipped: 1 - complete,
+            // The step the checkpoint holding this COMPLETE anchor was taken at.
+            // A SKIP covers no step, so a node with only skips stays `None`,
+            // which is the one case `bag info` may call "NO complete anchor".
+            last_complete_step: is_complete.then_some(checkpoint.step),
             // PAYLOAD bytes of COMPLETE anchors only. The field
             // means "how much STATE does this node's coverage account for", and
             // a SKIP carries none — it is one record saying a node was voided,
@@ -9242,6 +9249,7 @@ fn build_capture_state_coverage(
                     }
                     held.anchors_complete += entry.anchors_complete;
                     held.anchors_skipped += entry.anchors_skipped;
+                    held.last_complete_step = held.last_complete_step.max(entry.last_complete_step);
                     held.bytes += entry.bytes;
                 }
             },
@@ -27378,6 +27386,32 @@ mod capture_coverage_tests {
             selection.selected.values().map(|m| &m.checkpoint).collect();
         let (bytes, _rings) = build_capture_state_coverage(&checkpoints, armed, declared);
         serde_json::from_slice(&bytes).expect("the capture manifest must be valid JSON")
+    }
+
+    /// A node whose complete anchor sits in the checkpoint taken at step 42
+    /// reports step 42 as its last complete step, so `bag info` can print it
+    /// instead of "NO complete anchor". A node with only a skip has no complete
+    /// anchor and no step.
+    #[test]
+    fn a_complete_anchor_publishes_the_step_of_its_checkpoint() {
+        let cov = coverage_of(vec![
+            complete("r0", Some("scanner"), 0, &[1u8; 16]),
+            skip("r0", Some("starved"), 1),
+        ]);
+        assert_eq!(cov.nodes["scanner"].anchors_complete, 1);
+        assert_eq!(cov.nodes["scanner"].last_complete_step, Some(42));
+        assert_eq!(cov.nodes["starved"].anchors_complete, 0);
+        assert_eq!(
+            cov.nodes["starved"].last_complete_step, None,
+            "a skip covers no step: {cov:?}"
+        );
+
+        // The same node on two rings merges its tallies and keeps its step.
+        let merged = coverage_of(vec![
+            complete("r0", Some("dup"), 0, &[1u8; 16]),
+            skip("r1", Some("dup"), 0),
+        ]);
+        assert_eq!(merged.nodes["dup"].last_complete_step, Some(42));
     }
 
     fn arm_word() -> state_coverage::StateArmCoverage {
