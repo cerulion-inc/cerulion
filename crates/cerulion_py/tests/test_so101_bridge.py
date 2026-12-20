@@ -8,7 +8,6 @@ import struct
 import subprocess
 import sys
 import threading
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -554,31 +553,65 @@ def test_latched_estop_blocks_writes_and_serializes_against_concurrent_commands(
         assert bridge.is_estopped is False
         assert bridge.torque_active is False
 
-        # [G1/D1] Stress concurrent commands from a worker thread while calling estop().
-        stop_flood = threading.Event()
+        # [G1/D1] Deterministic barrier-driven overlap between in-flight apply_command() and estop().
+        in_flight_entered = threading.Event()
+        release_in_flight = threading.Event()
+        estop_started = threading.Event()
+        pause_once = [True]
+        orig_write = bus.write_goal_positions
 
-        def _flood() -> None:
-            i = 0
-            while not stop_flood.is_set():
-                i += 1
-                try:
-                    bridge.apply_command(
-                        JointCommand(stamp_ns=500 + i, name=("shoulder_pan",), position=(0.1,)),
-                        now_ns=500 + i,
-                    )
-                except So101SafetyError:
-                    pass
+        def _blocking_write(ticks_by_id: Any) -> None:
+            if pause_once[0]:
+                pause_once[0] = False
+                in_flight_entered.set()
+                assert release_in_flight.wait(timeout=2.0)
+            orig_write(ticks_by_id)
 
-        worker = threading.Thread(target=_flood, daemon=True)
-        worker.start()
-        time.sleep(0.02)
-        bridge.estop(reason="concurrent halt")
-        # Immediately after estop() returns, torque must be OFF and remain OFF.
+        setattr(bus, "write_goal_positions", _blocking_write)
+        cmd_errors: list[BaseException] = []
+        estop_errors: list[BaseException] = []
+
+        def _run_in_flight_command() -> None:
+            try:
+                bridge.apply_command(
+                    JointCommand(stamp_ns=500, name=("shoulder_pan",), position=(0.1,)),
+                    now_ns=500,
+                )
+            except BaseException as exc:
+                cmd_errors.append(exc)
+
+        def _run_estop() -> None:
+            try:
+                estop_started.set()
+                bridge.estop(reason="concurrent halt")
+            except BaseException as exc:
+                estop_errors.append(exc)
+
+        cmd_thread = threading.Thread(target=_run_in_flight_command, daemon=True)
+        estop_thread = threading.Thread(target=_run_estop, daemon=True)
+        cmd_thread.start()
+        assert in_flight_entered.wait(timeout=2.0)
+        estop_thread.start()
+        assert estop_started.wait(timeout=2.0)
+        release_in_flight.set()
+
+        cmd_thread.join(timeout=2.0)
+        estop_thread.join(timeout=2.0)
+        assert not cmd_thread.is_alive()
+        assert not estop_thread.is_alive()
+        assert cmd_errors == []
+        assert estop_errors == []
+
+        assert bridge.is_estopped is True
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
-        time.sleep(0.02)
-        stop_flood.set()
-        worker.join(timeout=2.0)
+
+        # Any subsequent command after estop must be rejected and never re-energize torque.
+        with pytest.raises(So101SafetyError, match="e-stop is latched"):
+            bridge.apply_command(
+                JointCommand(stamp_ns=501, name=("shoulder_pan",), position=(0.12,)),
+                now_ns=501,
+            )
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
@@ -928,20 +961,32 @@ def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
 
     # [G10/D5] Unbound NativeTopicAdapter binds cleanly to the worker thread,
     # and cross-thread calls from the main thread raise So101Error.
-    bg_session = _FakeSession()
+    bound_event = threading.Event()
+
+    class _SignalingSession(_FakeSession):
+        def publisher(
+            self,
+            topic: str,
+            schema_hash: int | None = None,
+            *,
+            schema: Any = None,
+        ) -> _FakePublisher:
+            pub = super().publisher(topic, schema_hash=schema_hash, schema=schema)
+            bound_event.set()
+            return pub
+
+    bg_session = _SignalingSession()
     bg_adapter = NativeTopicAdapter(bg_session)
     bg_bus = MockSo101Bus()
     with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
         bg_bridge.start_background()
-        deadline = time.monotonic() + 1.0
-        while bg_adapter.bound_thread_id is None and time.monotonic() < deadline:
-            time.sleep(0.01)
+        assert bound_event.wait(timeout=2.0)
+        bg_bridge.stop_background()
+        assert bg_bridge.background_error is None
         assert bg_adapter.bound_thread_id is not None
         assert bg_adapter.bound_thread_id != threading.get_ident()
         with pytest.raises(So101Error, match="bound to thread"):
             bg_adapter.publish_joint_state(sample)
-        bg_bridge.stop_background()
-        assert bg_bridge.background_error is None
 
 
 def test_deterministic_replay_matches_hand_computed_oracle_values() -> None:
@@ -1089,6 +1134,7 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
     created_tids: list[int] = []
     finalized_tids: list[int] = []
     worker_bags: list[_FakeBagWriter] = []
+    two_recorded = threading.Event()
 
     class _ThreadCheckedBagWriter(_FakeBagWriter):
         def __init__(self) -> None:
@@ -1108,6 +1154,8 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
             super().write_message(
                 topic, frame, log_time_ns=log_time_ns, publish_time_ns=publish_time_ns
             )
+            if len(self.messages) >= 2:
+                two_recorded.set()
 
         def finalize(self) -> None:
             assert threading.get_ident() == self.owner_tid
@@ -1124,9 +1172,7 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
     bg_bus = MockSo101Bus()
     with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
         bg_bridge.start_background()
-        deadline = time.monotonic() + 1.0
-        while (not worker_bags or len(worker_bags[0].messages) < 2) and time.monotonic() < deadline:
-            time.sleep(0.01)
+        assert two_recorded.wait(timeout=2.0)
         bg_bridge.stop_background()
         assert bg_bridge.background_error is None
 
