@@ -518,6 +518,10 @@ for native flags.
 surface (nothing is forwarded, nothing is exec()'d) and carries no platform
 restriction of its own; it runs wherever the clang engine binary does.
 
+With `rmw_cerulion`, publisher counts and publisher details by topic include
+other processes on the same host that share publisher metadata. Subscription
+queries stay local. See [ROS 2 compatibility](ros2_compatibility.md) for limits.
+
 Use `--record-deliveries <DIR>` with `run` or `launch`. With `run`, add
 `--anchor-every <SEC>` to set the capture interval for registered state hooks.
 Use `run --replay-deliveries <LOG>` for a full replay. Add
