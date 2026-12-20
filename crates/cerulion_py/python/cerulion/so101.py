@@ -1182,11 +1182,14 @@ class NativeTopicAdapter:
         use_typed_schema: bool = False,
         subscriber_depth: int = 4,
         bag_writer: Any | None = None,
+        bag_writer_factory: Callable[[], Any] | None = None,
     ) -> None:
         if not isinstance(state_topic, str) or not state_topic.strip():
             raise ValueError("state_topic must be a non-empty string")
         if not isinstance(command_topic, str) or not command_topic.strip():
             raise ValueError("command_topic must be a non-empty string")
+        if bag_writer is not None and bag_writer_factory is not None:
+            raise ValueError("bag_writer and bag_writer_factory are mutually exclusive")
 
         self._session = session
         self._state_topic = state_topic
@@ -1196,6 +1199,11 @@ class NativeTopicAdapter:
         self._schema_hash = int(schema_hash)
         self._subscriber_depth = subscriber_depth
         self._bag_writer = bag_writer
+        self._bag_writer_factory = bag_writer_factory
+        self._bag_writer_thread_id: int | None = (
+            threading.get_ident() if bag_writer is not None else None
+        )
+        self._owns_bag_writer = False
         self._closed = False
 
         # Lazily bound on first publish/poll on the owning thread.
@@ -1222,6 +1230,11 @@ class NativeTopicAdapter:
     def bound_thread_id(self) -> int | None:
         """Thread id owning the native handles, or ``None`` while unbound."""
         return self._bound_thread_id
+
+    @property
+    def bag_writer_thread_id(self) -> int | None:
+        """Thread id owning the ``BagWriter``, or ``None`` if none or deferred via factory."""
+        return self._bag_writer_thread_id
 
     def _resolve_session_and_schema(self) -> tuple[Any, Any | None]:
         session = self._session
@@ -1270,15 +1283,35 @@ class NativeTopicAdapter:
                 )
             return
 
+        if (
+            self._bag_writer is not None
+            and self._bag_writer_thread_id is not None
+            and self._bag_writer_thread_id != current_tid
+        ):
+            raise So101Error(
+                f"BagWriter was created on thread {self._bag_writer_thread_id} "
+                f"and cannot be used from thread {current_tid}; pass bag_writer_factory "
+                "to NativeTopicAdapter for background mode"
+            )
+
+        if self._bag_writer is None and self._bag_writer_factory is not None:
+            self._bag_writer = self._bag_writer_factory()
+            self._bag_writer_thread_id = current_tid
+            self._owns_bag_writer = True
+
         session, schema = self._resolve_session_and_schema()
         if schema is not None:
             self._state_pub = session.publisher(self._state_topic, schema=schema)
             self._cmd_sub = session.subscriber(
                 self._command_topic, depth=self._subscriber_depth, schema=schema
             )
-            pub_hash = getattr(self._state_pub, "schema_hash", None)
-            if isinstance(pub_hash, int):
-                self._schema_hash = pub_hash
+            cerulion_hash = getattr(schema, "__cerulion_schema_hash__", None)
+            if isinstance(cerulion_hash, int):
+                self._schema_hash = cerulion_hash
+            else:
+                pub_hash = getattr(self._state_pub, "schema_hash", None)
+                if isinstance(pub_hash, int):
+                    self._schema_hash = pub_hash
         else:
             self._state_pub = session.publisher(
                 self._state_topic, schema_hash=self._schema_hash
@@ -1306,9 +1339,9 @@ class NativeTopicAdapter:
         seq = self._next_sequence(topic)
         stamp_ns = sample_or_cmd.stamp_ns
         if self._schema is not None:
-            # Prefer real cerulion typed frame encoding when available.
-            schemas_obj = getattr(self._schema, "_schemas", None)
-            schema_name = getattr(self._schema, "_schema_name", None)
+            # Real cerulion Message subclasses carry __cerulion_schemas__ and __cerulion_schema__.
+            schemas_obj = getattr(self._schema, "__cerulion_schemas__", None)
+            schema_name = getattr(self._schema, "__cerulion_schema__", None)
             if schemas_obj is not None and isinstance(schema_name, str):
                 typed_mod: Any = importlib.import_module("cerulion._typed")
                 return bytes(
@@ -1329,16 +1362,9 @@ class NativeTopicAdapter:
                         sequence=seq,
                     )
                 )
-            payload = (
-                raw_payload
-                if raw_payload is not None
-                else sample_or_cmd.to_json().encode("utf-8")
-            )
-            return build_wire_frame(
-                self._schema_hash,
-                payload,
-                sequence=seq,
-                timestamp_ns=stamp_ns,
+            raise So101Error(
+                "typed schema does not expose Cerulion wire-frame encoding "
+                "(__cerulion_schemas__/__cerulion_schema__ or encode_frame) for BagWriter"
             )
 
         payload = (
@@ -1467,8 +1493,26 @@ class NativeTopicAdapter:
             latest_cmd = cmd
         return latest_cmd
 
+    def close_owned_bag_writer(self) -> None:
+        """Finalize a factory-created ``BagWriter`` on its owning thread."""
+        if not self._owns_bag_writer or self._bag_writer is None:
+            return
+        if (
+            self._bag_writer_thread_id is not None
+            and self._bag_writer_thread_id != threading.get_ident()
+        ):
+            return
+        writer = self._bag_writer
+        self._bag_writer = None
+        self._owns_bag_writer = False
+        if not getattr(writer, "closed", False):
+            finalize_fn = getattr(writer, "finalize", None)
+            if callable(finalize_fn):
+                finalize_fn()
+
     def close(self) -> None:
         self._closed = True
+        self.close_owned_bag_writer()
 
 
 class So101Bridge:
@@ -1833,8 +1877,20 @@ class So101Bridge:
             self._last_command_ns = ts_ns
             return ticks_by_id
 
-    def step(self, *, now_ns: int | None = None) -> JointStateSample:
-        """Execute one deterministic control cycle: read state, publish, poll/apply or watchdog."""
+    def step(
+        self,
+        *,
+        now_ns: int | None = None,
+        command: JointCommand | None = None,
+        poll_command: bool = True,
+    ) -> JointStateSample:
+        """Execute one deterministic control cycle: read state, publish, apply/poll or watchdog.
+
+        When ``command`` is provided, it is applied directly without polling the
+        command topic. When ``poll_command`` is ``False`` and ``command`` is
+        ``None``, no command is polled and only state publishing and watchdog
+        enforcement run.
+        """
         ts_ns = (
             time.monotonic_ns()
             if now_ns is None
@@ -1849,7 +1905,9 @@ class So101Bridge:
 
             self._topics.publish_joint_state(sample)
 
-            cmd = self._topics.poll_joint_command()
+            cmd = command
+            if cmd is None and poll_command:
+                cmd = self._topics.poll_joint_command()
             if cmd is not None:
                 if self._estopped:
                     if self._torque_active:
@@ -1880,6 +1938,13 @@ class So101Bridge:
                 f"topic adapter is already bound to thread {bound_tid}; "
                 "pass an unbound NativeTopicAdapter to start_background()"
             )
+        bag_tid = getattr(self._topics, "bag_writer_thread_id", None)
+        if bag_tid is not None:
+            raise So101Error(
+                f"topic adapter holds a BagWriter created on thread {bag_tid}; "
+                "pass bag_writer_factory to NativeTopicAdapter instead of bag_writer "
+                "when using start_background()"
+            )
         if not self._started:
             self.start()
         self._bg_stop.clear()
@@ -1901,6 +1966,13 @@ class So101Bridge:
                     if self._bus.is_connected and self._torque_active:
                         try:
                             self.disable_torque_verified()
+                        except BaseException as exc:
+                            if self._bg_error is None:
+                                self._bg_error = exc
+                    close_owned = getattr(self._topics, "close_owned_bag_writer", None)
+                    if callable(close_owned):
+                        try:
+                            close_owned()
                         except BaseException as exc:
                             if self._bg_error is None:
                                 self._bg_error = exc
@@ -2124,7 +2196,9 @@ class So101TeleopBridge:
 
             if not self._follower.is_estopped:
                 self._follower.apply_command(cmd, now_ns=ts_ns)
-            follower_sample = self._follower.step(now_ns=ts_ns)
+            # Skip polling in follower.step() so the teleop command we just published
+            # and applied is never polled back and executed a second time in the same cycle.
+            follower_sample = self._follower.step(now_ns=ts_ns, poll_command=False)
             return leader_sample, follower_sample
 
 

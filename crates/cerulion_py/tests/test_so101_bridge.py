@@ -1005,3 +1005,208 @@ def test_deterministic_replay_matches_hand_computed_oracle_values() -> None:
     assert last_sample.position[5] == pytest.approx(
         (2198 - 2048) * STS3215_RAD_PER_TICK
     )
+
+
+def test_teleop_step_applies_command_once_even_on_shared_loopback_adapters() -> None:
+    """Regression [4991398247]: teleop command must execute ONCE per step, not twice."""
+
+    class _LoopbackInMemoryAdapter(InMemoryTopicAdapter):
+        def publish_joint_command(self, topic: str, command: JointCommand) -> None:
+            super().publish_joint_command(topic, command)
+            # Simulate real pub/sub loopback where publishing also enqueues for subscriber.
+            self.push_command(command)
+
+    # (a) Shared loopback InMemoryTopicAdapter.
+    leader_bus_a = MockSo101Bus()
+    follower_bus_a = MockSo101Bus()
+    shared_mem = _LoopbackInMemoryAdapter()
+    follower_a = So101Bridge(follower_bus_a, shared_mem, limit_mode="clamp")
+    with So101TeleopBridge(leader_bus_a, follower_a) as teleop_a:
+        leader_bus_a.set_present_positions({1: 3500})
+        _, follower_sample_a = teleop_a.step(now_ns=1_000)
+        pan_cal = follower_a.calibrations[0]
+        # Must move by ONLY ONE max_step_rad (0.15 rad), NOT two (0.30 rad).
+        assert follower_sample_a.position[0] == pytest.approx(
+            pan_cal.max_step_rad, abs=STS3215_RAD_PER_TICK
+        )
+        assert len(shared_mem.published_commands) == 1
+
+    # (b) Shared loopback NativeTopicAdapter on a FakeSession delivering pub -> sub.
+    class _LoopbackSession(_FakeSession):
+        def publisher(
+            self,
+            topic: str,
+            schema_hash: int | None = None,
+            *,
+            schema: Any = None,
+        ) -> _FakePublisher:
+            session_ref = self
+
+            class _LoopbackPub(_FakePublisher):
+                def publish(self, payload: Any, timestamp_ns: int | None = None) -> None:
+                    super().publish(payload, timestamp_ns)
+                    sub = session_ref.subscribers.get(self.topic)
+                    if sub is not None and isinstance(payload, bytes):
+                        sub.queue.append(_FakeFrame(payload, timestamp_ns=timestamp_ns or 0))
+
+            pub = _LoopbackPub(topic, schema=schema, schema_hash=schema_hash)
+            self.publishers[topic] = pub
+            return pub
+
+    leader_bus_b = MockSo101Bus()
+    follower_bus_b = MockSo101Bus()
+    loop_session = _LoopbackSession()
+    loop_bag = _FakeBagWriter()
+    native_adapter = NativeTopicAdapter(loop_session, bag_writer=loop_bag)
+    follower_b = So101Bridge(follower_bus_b, native_adapter, limit_mode="clamp")
+    with So101TeleopBridge(leader_bus_b, follower_b) as teleop_b:
+        leader_bus_b.set_present_positions({1: 3500})
+        _, follower_sample_b = teleop_b.step(now_ns=2_000)
+        pan_cal = follower_b.calibrations[0]
+        assert follower_sample_b.position[0] == pytest.approx(
+            pan_cal.max_step_rad, abs=STS3215_RAD_PER_TICK
+        )
+        cmd_bag_msgs = [m for m in loop_bag.messages if m[0] == DEFAULT_JOINT_COMMANDS_TOPIC]
+        assert len(cmd_bag_msgs) == 1
+
+
+def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() -> None:
+    """Regression [4991398252]: BagWriter is thread-bound; factory creates/finalizes on worker."""
+    session = _FakeSession()
+    main_bag = _FakeBagWriter()
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        NativeTopicAdapter(session, bag_writer=main_bag, bag_writer_factory=lambda: _FakeBagWriter())
+
+    # (a) Unbound adapter holding a main-thread BagWriter must be rejected by start_background().
+    precreated_adapter = NativeTopicAdapter(session, bag_writer=main_bag)
+    assert precreated_adapter.bound_thread_id is None
+    assert precreated_adapter.bag_writer_thread_id == threading.get_ident()
+    with pytest.raises(So101Error, match="bag_writer_factory"):
+        So101Bridge(MockSo101Bus(), precreated_adapter).start_background()
+
+    # (b) bag_writer_factory creates, writes, and finalizes BagWriter on the worker thread.
+    created_tids: list[int] = []
+    finalized_tids: list[int] = []
+    worker_bags: list[_FakeBagWriter] = []
+
+    class _ThreadCheckedBagWriter(_FakeBagWriter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.owner_tid = threading.get_ident()
+            created_tids.append(self.owner_tid)
+
+        def write_message(
+            self,
+            topic: str,
+            frame: bytes,
+            *,
+            log_time_ns: int | None = None,
+            publish_time_ns: int | None = None,
+        ) -> None:
+            assert threading.get_ident() == self.owner_tid
+            super().write_message(
+                topic, frame, log_time_ns=log_time_ns, publish_time_ns=publish_time_ns
+            )
+
+        def finalize(self) -> None:
+            assert threading.get_ident() == self.owner_tid
+            self.closed = True
+            finalized_tids.append(threading.get_ident())
+
+    def _make_bag() -> _ThreadCheckedBagWriter:
+        w = _ThreadCheckedBagWriter()
+        worker_bags.append(w)
+        return w
+
+    bg_adapter = NativeTopicAdapter(_FakeSession(), bag_writer_factory=_make_bag)
+    assert bg_adapter.bag_writer_thread_id is None
+    bg_bus = MockSo101Bus()
+    with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
+        bg_bridge.start_background()
+        deadline = time.monotonic() + 1.0
+        while (not worker_bags or len(worker_bags[0].messages) < 2) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        bg_bridge.stop_background()
+        assert bg_bridge.background_error is None
+
+    assert len(created_tids) == 1
+    assert created_tids[0] != threading.get_ident()
+    assert created_tids[0] == bg_adapter.bound_thread_id
+    assert finalized_tids == [created_tids[0]]
+    assert worker_bags[0].closed is True
+    assert len(worker_bags[0].messages) >= 2
+
+
+def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression [4991365915]: typed mode uses __cerulion_schemas__/__cerulion_schema__."""
+    expected_hash = 0xAABBCCDDEEFF0011
+    fake_schemas = object()
+    recorded_calls: list[tuple[Any, ...]] = []
+
+    def _fake_encode_message(
+        schemas: Any,
+        name: str,
+        values: dict[str, Any],
+        timestamp_ns: int,
+        sequence: int = 0,
+    ) -> bytearray:
+        recorded_calls.append((schemas, name, values, timestamp_ns, sequence))
+        return bytearray(
+            build_wire_frame(
+                expected_hash,
+                b"\x01\x02\x03\x04typed-binary-body",
+                sequence=sequence,
+                timestamp_ns=timestamp_ns,
+                offset_table_offset=40,
+                offset_table_count=4,
+            )
+        )
+
+    fake_typed_mod = SimpleNamespace(_encode_message=_fake_encode_message)
+    monkeypatch.setitem(sys.modules, "cerulion._typed", fake_typed_mod)
+
+    class _RealLikeJointState:
+        __cerulion_schemas__ = fake_schemas
+        __cerulion_schema__ = "sensor_msgs/JointState"
+        __cerulion_schema_hash__ = expected_hash
+
+    session = _FakeSession()
+    bag = _FakeBagWriter()
+    adapter = NativeTopicAdapter(session, schema=_RealLikeJointState, bag_writer=bag)
+    sample = JointStateSample(
+        stamp_ns=9_000_000_042,
+        frame_id="so101_base",
+        name=("shoulder_pan",),
+        position=(0.12,),
+    )
+    adapter.publish_joint_state(sample)
+
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0][0] is fake_schemas
+    assert recorded_calls[0][1] == "sensor_msgs/JointState"
+    assert recorded_calls[0][3] == 9_000_000_042
+    assert recorded_calls[0][4] == 0
+
+    raw_wire = bag.messages[0][1]
+    schema_hash, total_size, off_tbl, off_cnt, seq, ts_ns, step_tag = struct.unpack_from(
+        "<QIIIIQQ", raw_wire
+    )
+    assert schema_hash == expected_hash
+    assert total_size == len(raw_wire)
+    assert off_tbl == 40
+    assert off_cnt == 4
+    assert seq == 0
+    assert ts_ns == 9_000_000_042
+    assert step_tag == 0
+    assert raw_wire[SO101_WIRE_HEADER_SIZE:] == b"\x01\x02\x03\x04typed-binary-body"
+
+    # A typed schema without Cerulion wire encoding must fail loudly rather than writing JSON.
+    class _UnencodableSchema:
+        pass
+
+    bad_adapter = NativeTopicAdapter(_FakeSession(), schema=_UnencodableSchema, bag_writer=_FakeBagWriter())
+    with pytest.raises(So101Error, match="wire-frame encoding"):
+        bad_adapter.publish_joint_state(sample)
