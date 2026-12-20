@@ -8,6 +8,7 @@ ROS 2/MoveIt 2 on zero-copy SHM (cdylib + rlib); C ABI tests run in-process, onl
 - Allocate/free on SAME side with SAME allocator: rcl out-params via `rcutils_allocator_t`, bridge/rosidl containers via libc `malloc`/`free`.
 - No `Box<dyn>`/`Arc<dyn>` across cdylib seam - dispatch via `AnyBridge`.
 - Lock entity mutexes with `runtime::lock_unpoisoned` (poison wedges entity; torn SHM risks UAF); `unsafe impl Send` newtypes hold under theirs.
+- Positive KEEP_LAST requires safe overflow on the opened service. Size and report each port independently of publisher history.
 - Reject hostile/over-bound counts BEFORE resize/alloc in codecs. NEVER write a destination the build cannot fill: takes/`rmw_deserialize` read nested census first (`rmw_schema_mismatch_test`).
 - Failure paths: unconditional counters + flood-latched logs + decade re-announcements.
 - ROS names verbatim (`/chatter` ⇔ `/chatter/data`), relative refused, no alias. Eligible publishers register best-effort, never unregister. Claim excluded topic/service-family guards before ports; retain for process lifetime. Ingress = subs only; egress = pubs only.
@@ -22,6 +23,7 @@ Default `-- --test-threads=1`: SHM singleton, global registries, one `#[traced_t
 
 ## Gotchas
 
+- Ack OK: BEST_EFFORT
 - build.rs: bindgen over ROS headers (`AMENT_PREFIX_PATH`/`CERULION_RMW_SYS_INCLUDE`), else vendored (headerless warns; SET prefix without headers ERRORS); `RMW_RET_*` consts shadow bindgen's. Era gate: `wrapper.h`, `cerulion_has_*` cfgs + claim derive from SELECTED bindings; `era_check.rs` FAILS build on mismatch or reserved marker; init exports refuse first.
 - `install_tracing()` installs stderr subscriber (`rmw_cerulion=warn,cerulion_core=warn`), never a 2nd.
 - Element-body framing has NO wire version signal: publisher + desk walker deploy TOGETHER; skew degrades nested arrays to opaque text, never wrong decode.

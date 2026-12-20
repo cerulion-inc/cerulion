@@ -483,6 +483,14 @@ pub(crate) struct TrimmedTrace {
 /// docs on those fields apply here unchanged; what differs is the scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RankTrim {
+    /// Single-frame reads whose writer and sequence are in the held-frame check.
+    pub identified_reads: usize,
+    /// A read without an exact frame identity prevents an input reconstruction.
+    pub uncertain_reads: bool,
+    /// Single-input proof requires a matching read for each fire in order.
+    pub pending_fire: Option<(u64, u32)>,
+    /// A fire had no matching read before the next fire.
+    pub unmatched_fire: bool,
     /// The step of this rank's FIRST kept step-boundary record.
     ///
     /// The capture judge reads rank 0's as the step a resume begins at, since
@@ -920,7 +928,27 @@ fn walk(
                     kept_writer.insert(key, token);
                 }
             }
+            let before = out.named_frames.len();
             name_consumed_frame(&mut out.named_frames, &mut kept_writer, key, kind, &rec);
+            use cerulion_core::trace_ring as tr;
+            if kind != tr::READ_OUTCOME_PRODUCER {
+                let per = out.per_rank.entry(rank).or_default();
+                let trigger_drain = kind == tr::READ_OUTCOME_DRAINED_BATCH
+                    && tr::read_site_role(rec.global_level)
+                        == cerulion_core::read_outcome::ReadSiteRole::Drain;
+                if (trigger_drain
+                    || matches!(kind, tr::READ_OUTCOME_SERVED | tr::READ_OUTCOME_TAKEN))
+                    && key.2 == 0
+                    && out.named_frames.len() > before
+                    && per.pending_fire.take() == Some((rec.step, rec.node_idx))
+                    && tr::unpack_read_outcome_popped(rec.duration_ns) == 1
+                    && tr::unpack_read_outcome_run(rec.duration_ns) == 1
+                {
+                    per.identified_reads += 1;
+                } else {
+                    per.uncertain_reads = true;
+                }
+            }
         }
         if rec.is_departure_boundary() {
             out.departures += 1;
@@ -965,6 +993,7 @@ fn walk(
                 .and_then(|ids| ids.get(rec.node_idx as usize))
             {
                 let per = out.per_rank.entry(rank).or_default();
+                per.unmatched_fire |= per.pending_fire.replace((rec.step, rec.node_idx)).is_some();
                 if !per.executed_nodes.iter().any(|n| n == name) {
                     per.executed_nodes.push(name.clone());
                 }

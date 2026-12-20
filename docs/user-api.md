@@ -525,6 +525,10 @@ Use `run --replay-deliveries <LOG>` for a full replay. Add
 `--preroll <SEC>` to choose the warmup duration. A resumed match is marked in
 the verdict. See [ROS 2 replay](ros2_replay.md#resuming-after-a-code-edit).
 
+With `rmw_cerulion`, a reliable publisher's `wait_for_all_acked()` call in
+`rclcpp` can throw. See [publisher acknowledgments](ros2_compatibility.md#publisher-acknowledgments)
+before using the wait to decide when to close a publisher.
+
 | Command | Effect |
 |---|---|
 | `ros2 run [ARGS...]` | `ros2 run demo_nodes_cpp talker` becomes `cerulion ros2 run demo_nodes_cpp talker`; nothing else changes. Stages the child environment: `RMW_IMPLEMENTATION=rmw_cerulion`, the Cerulion lib dir prepended to `LD_LIBRARY_PATH`, a minimal ament prefix (whose `lib/librmw_cerulion.so` links the built cdylib) prepended to `AMENT_PREFIX_PATH`, and an automatic `LD_PRELOAD` of `libcerulion_heaphook.so`, which the Linux packages install beside the binary (one `info` line names the injected path; `CERULION_ROS2_PRELOAD=off` disables). Outside edit replay it then **`exec`s** `ros2 run [ARGS...]`. The `cerulion` process BECOMES `ros2`: stdio, Ctrl+C and the exit code all flow through the kernel untouched. Nodes started this way find each other by topic name on the shared-memory plane, but the ros2 CLI graph tools (`ros2 topic list`, `ros2 topic echo`, `ros2 node list`, rqt) do not see Cerulion topics (the rmw's discovery is process-local); inspect them with `cerulion topic list` / `cerulion topic echo`. The rmw cdylib is looked for next to the `cerulion` binary (the Linux packages install it there; in a checkout `cargo build -p rmw_cerulion` puts it there); `CERULION_LIB_DIR` points elsewhere. **Exit codes** are the verb's own only when it never got to `exec`: **69** `librmw_cerulion.so` missing (on Linux the message names the install routes and the override; on macOS it says ROS 2 Jazzy has no macOS binaries and the verbs need a Linux machine), or `--adopt-take` given at all (see below), **127** `ros2` not on `PATH`, **1** any other pre-exec failure, **2** clap's own usage error (bare `cerulion ros2`) or `CERULION_RMW_ADOPT_TAKE` set in the environment WITHOUT `--adopt-take`; a successful `exec` inherits `ros2`'s exit code. A bad package name, a missing launch file or a wrong flag are `ros2`'s own errors, reported by `ros2` itself. **`--adopt-take` is REFUSED by this verb: exit 69.** It is a leading Cerulion flag and is refused even after a delivery flag. It asks for zero-copy plain takes: a take of a forgeable type serves the shared-memory bytes IN PLACE instead of copying them, and the application's own `free` of each sequence releases the sample. That needs `libcerulion_heaphook.so` loaded IN THE NODE, and the launcher hands the hook over as an inherited descriptor (`LD_PRELOAD` names `/proc/self/fd/<N>`, never the hook's path, so no name is resolved a second time between validation and `exec`), but `ros2 run`/`ros2 launch` are a Python CLI that spawns the node as a FURTHER subprocess with `close_fds=True`, so that descriptor is already closed when the node's loader reads `LD_PRELOAD`. The hook would not load and every take would be served by copy, after this verb had already reported success, so the verb refuses at launch instead, naming the cause and the alternative; no two-hop-safe binding scheme exists. **To get zero-copy plain takes, launch the node executable DIRECTLY**: one hop keeps the preload. Run this in a shell that has already sourced your ROS 2 setup; each path variable is PREPENDED to the sourced value, exactly as this verb stages it, because replacing them would drop the distro's own ament index and libraries: `LD_PRELOAD=<lib dir>/libcerulion_heaphook.so${LD_PRELOAD:+:$LD_PRELOAD} LD_LIBRARY_PATH=<lib dir>${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} AMENT_PREFIX_PATH=<ament prefix>${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH} RMW_IMPLEMENTATION=rmw_cerulion CERULION_RMW_ADOPT_TAKE=1 <install>/lib/<pkg>/<executable>`. The refusal message prints that line with your actual paths filled in **when those paths can carry it**. When they cannot, it prints no command at all and says why instead: `LD_PRELOAD` is split by the loader on spaces AND colons (`LD_LIBRARY_PATH` and `AMENT_PREFIX_PATH` on colons), and a path whose bytes are not valid UTF-8 cannot be rendered as text without silently rewriting it, so a pasted command would start the node WITHOUT the hook, or point at a location that does not exist. Quoting does not help: the shell hands the variable through intact and the loader splits its value. Relocate the library to a path with no space, no colon and valid UTF-8 (for example beside the `cerulion` binary), then run the verb again to get the command. Adoption is **Linux/GNU only** either way: the hook interposes glibc's `malloc`/`free`. Two environment variables belong to the child, not to this verb: **`CERULION_RMW_ADOPT_TAKE`** is read by `rmw_cerulion`; this verb does not set it (the flag refuses), and setting it yourself here is refused (exit 2) rather than honoured as a request nothing validated; set it on a node you launch DIRECTLY, with the hook preloaded; and **`CERULION_RMW_ADOPT_TAKE_BUDGET`** (a positive integer) caps how many samples one subscription may hold adopted at once, defaulting to the built-in borrow budget; an unusable value warns and uses the default (once per subscription that reads it, not once per process: creates are rare and each is its own report). |
@@ -2885,6 +2889,25 @@ it as a supervised child on the same staged environment `cerulion ros2 run`
 uses (`RMW_IMPLEMENTATION=rmw_cerulion`), so its topics land on the shared
 transport beside the native nodes'.
 
+With `rmw_cerulion`, each subscription has its own live queue. A positive
+`KEEP_LAST` depth keeps that many pending messages per publisher, up to the
+transport limit of 16. For example, if two messages arrive while a depth-one
+reader is busy, its next take returns the newer message. A deeper reader on
+the same topic can still take both in order.
+
+Positive `KEEP_LAST` depths require safe overflow on the topic. Without it,
+a full queue can block the publisher or discard the newest message. If the
+topic has safe overflow disabled, subscription creation fails. To use
+`KEEP_LAST`, set `defaults.publish-subscribe.enable-safe-overflow = true`
+in the topic creator's `iceoryx2.toml` and recreate the topic. Changing only
+the reader's settings cannot change an existing topic.
+
+A depth of zero and history policies other than `KEEP_LAST` use the transport
+default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
+the request, creation warns with both values. Subscription endpoint info and
+`rmw_subscription_get_actual_qos` report the live queue depth. Durability and
+publisher history separately limit what a late subscriber receives.
+
 ```yaml
 nodes:
   - id: detector              # native, unchanged
@@ -4477,6 +4500,14 @@ graph. See `docs/flashback.md`.
 For a saved Flashback, `cerulion bag info` reports
 [channel coverage](flashback.md#what-a-capture-covers) separately from the
 first observable frames on late taps.
+
+For free-run captures with several workers that need a mid-run start,
+`anchor.resimmable_reason` reports each worker's first step and checkpoint
+coverage. Missing state is `PARTIAL RECONSTRUCTED` only when the capture
+proves all affected inputs and outputs, otherwise `PARTIAL UNVERIFIED`.
+The checkpoint reader refuses conflicting worker assignments. It checks
+local indices against the trace when the bag maps state rings to workers.
+Even complete checkpoints do not enable multi-worker resume.
 
 | Variable | Meaning |
 |---|---|

@@ -567,29 +567,74 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
         "fixture must NOT hold a notifier — the adversarial case rings no event"
     );
 
-    let handle = spawn_echo(topic.clone());
-
-    // Publish N DISTINCT payloads steadily WITHOUT notifying, across a
-    // window spanning several ~1s heartbeats; the observer must
-    // drain-on-timeout to display them. 200ms cadence × 12 frames stays
-    // far below the 16-deep fixture queue between drains — NO overflow,
-    // so accumulate-all means ALL of them display (the overflow/loss case
-    // is the gap-marker test below).
-    const N: u32 = 12;
-    std::thread::sleep(Duration::from_millis(400));
-    for seq in 0..N {
-        writer.publish(&build_string_frame(
-            seq,
-            5_000 + seq as u64,
-            &format!("obs-drain-{seq}"),
-        ));
-        std::thread::sleep(Duration::from_millis(200));
+    struct EchoOutput {
+        bytes: Vec<u8>,
+        last_document: String,
+        drained: std::sync::mpsc::Sender<()>,
     }
-    // A full heartbeat after the last publish so the final timeout drain runs.
-    std::thread::sleep(Duration::from_millis(1200));
+
+    impl std::io::Write for EchoOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            if self.bytes.ends_with(self.last_document.as_bytes()) {
+                let _ = self.drained.send(());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const N: u32 = 12;
+    let _network = EnvGuard::set("CERULION_NETWORK", "off");
+    let (drained, completed) = std::sync::mpsc::channel();
+    let handle = ObserverThread::spawn(move |running| {
+        let mut output = EchoOutput {
+            bytes: Vec::new(),
+            last_document: format!("data: \"obs-drain-{}\"\n---\n", N - 1),
+            drained,
+        };
+        let res = topic_echo(
+            &topic,
+            None,
+            running,
+            &mut output,
+            cerulion_cli_engine::topic_cmd::DEFAULT_ECHO_TRUNCATE_LENGTH,
+        );
+        (
+            res,
+            String::from_utf8(output.bytes).expect("echo output is UTF-8"),
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let connected = writer.await_connected(1, deadline, || handle.is_finished());
+    let final_drain = if connected {
+        // The 200 ms cadence queues several frames per heartbeat within the 16-frame buffer.
+        for seq in 0..N {
+            let reached = writer.publish(&build_string_frame(
+                seq,
+                5_000 + seq as u64,
+                &format!("obs-drain-{seq}"),
+            ));
+            assert_eq!(reached, 1, "frame {seq} must reach the echo subscriber");
+            if seq + 1 < N {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Some(completed.recv_timeout(Duration::from_millis(1400)))
+    } else {
+        None
+    };
 
     let (res, out) = handle.finish();
     res.expect("topic_echo must return Ok");
+    assert!(
+        connected,
+        "the echo subscriber must connect before the first send: {out}"
+    );
 
     // Hand oracle: EVERY distinct payload displayed EXACTLY once even though
     // NO event was ever fired — the timeout drain accumulates ALL frames
@@ -608,6 +653,9 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
         N as usize,
         "exactly the {N} published frames must display; got:\n{out}"
     );
+    final_drain
+        .expect("connected branch must have awaited final drain")
+        .expect("the last non-notified document must display before echo is stopped");
 }
 
 // ─────────────────────────────────────────────────────────────────────

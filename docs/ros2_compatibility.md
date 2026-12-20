@@ -113,6 +113,25 @@ Known limits:
 - **Platforms:** 64-bit Linux and macOS only (`README.md`, Install; `introspection_cpp.rs` lines 172 to 176). No Windows. The released rmw library is Linux only (x86_64 and arm64, built on Ubuntu 24.04); the macOS run in section 2 used a library built by hand against RoboStack headers, which no package ships.
 - **Two vendored message types hash-skew against a stock Jazzy robot** (`control_msgs/PidState`, `control_msgs/SteeringControllerStatus`; `docs/internals/native-ros2-messages.md` lines 145 to 148); resolving the schema from the robot through the attach wire rung is the remedy.
 
+### Publisher acknowledgments
+
+`rmw_cerulion` cannot confirm that a peer received a sample.
+`rmw_publisher_wait_for_all_acked` returns `RMW_RET_UNSUPPORTED` for reliable
+publishers. The same applies to `SYSTEM_DEFAULT` and, where available,
+`BEST_AVAILABLE`. Only an explicit `BEST_EFFORT` publisher returns
+`RMW_RET_OK` immediately because it requires no acknowledgment.
+
+In `rclcpp`, `wait_for_all_acked()` can throw on an unsupported wait.
+Handle the exception separately from a timeout, which returns `false`.
+On Jazzy, `ros2 bag play --wait-for-all-acked` logs the error and can
+still exit successfully.
+
+A match shows a connection. It does not guarantee that the last sample stays
+available after the publisher closes. If the last sample matters, keep the
+publisher alive until the receiving application confirms that sample.
+A peer acknowledgment would not prove that the application took the sample
+or that a recorder saved it to disk.
+
 ### Exact replay of one process
 
 `rmw_cerulion` can record what one ROS 2 process consumed and replay that process alone against the recording, with a verdict that names the first divergent node, topic and window (`docs/ros2_replay.md`). It is runtime-tested on Humble only (rclpy nodes, rclcpp nodes on ROS time with the clock thread, and the stock `demo_nodes_cpp` executables); Foxy, Jazzy and Lyrical builds compile the same code. Single-threaded executors only: a multi-threaded executor is refused by name where the rmw can see it (not an rclcpp `MultiThreadedExecutor` whose callbacks finish in microseconds, which runs as one thread), and loaned takes are turned off during a replay. Five graph queries are answered from the recording; the others are answered live.
