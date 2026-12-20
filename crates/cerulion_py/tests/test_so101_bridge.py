@@ -960,8 +960,8 @@ def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
         So101Bridge(MockSo101Bus(), adapter).start_background()
 
     # [G10/D5] Unbound NativeTopicAdapter binds cleanly to the worker thread,
-    # and cross-thread calls from the main thread raise So101Error.
-    bound_event = threading.Event()
+    # rejects cross-thread calls while bound, and releases handles on worker exit.
+    published_event = threading.Event()
 
     class _SignalingSession(_FakeSession):
         def publisher(
@@ -971,8 +971,13 @@ def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
             *,
             schema: Any = None,
         ) -> _FakePublisher:
-            pub = super().publisher(topic, schema_hash=schema_hash, schema=schema)
-            bound_event.set()
+            class _SignalingPub(_FakePublisher):
+                def publish(self, payload: Any, timestamp_ns: int | None = None) -> None:
+                    super().publish(payload, timestamp_ns)
+                    published_event.set()
+
+            pub = _SignalingPub(topic, schema=schema, schema_hash=schema_hash)
+            self.publishers[topic] = pub
             return pub
 
     bg_session = _SignalingSession()
@@ -980,13 +985,15 @@ def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
     bg_bus = MockSo101Bus()
     with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
         bg_bridge.start_background()
-        assert bound_event.wait(timeout=2.0)
-        bg_bridge.stop_background()
-        assert bg_bridge.background_error is None
-        assert bg_adapter.bound_thread_id is not None
-        assert bg_adapter.bound_thread_id != threading.get_ident()
+        assert published_event.wait(timeout=2.0)
+        worker_tid = bg_adapter.bound_thread_id
+        assert worker_tid is not None
+        assert worker_tid != threading.get_ident()
         with pytest.raises(So101Error, match="bound to thread"):
             bg_adapter.publish_joint_state(sample)
+        bg_bridge.stop_background()
+        assert bg_bridge.background_error is None
+        assert bg_adapter.bound_thread_id is None
 
 
 def test_deterministic_replay_matches_hand_computed_oracle_values() -> None:
@@ -1178,8 +1185,9 @@ def test_bag_writer_thread_affinity_rejects_precreated_and_supports_factory() ->
 
     assert len(created_tids) == 1
     assert created_tids[0] != threading.get_ident()
-    assert created_tids[0] == bg_adapter.bound_thread_id
     assert finalized_tids == [created_tids[0]]
+    assert bg_adapter.bound_thread_id is None
+    assert bg_adapter.bag_writer_thread_id is None
     assert worker_bags[0].closed is True
     assert len(worker_bags[0].messages) >= 2
 
@@ -1256,3 +1264,111 @@ def test_native_topic_adapter_uses_real_cerulion_message_schema_attributes(
     bad_adapter = NativeTopicAdapter(_FakeSession(), schema=_UnencodableSchema, bag_writer=_FakeBagWriter())
     with pytest.raises(So101Error, match="wire-frame encoding"):
         bad_adapter.publish_joint_state(sample)
+
+
+def test_poll_decode_error_still_enforces_watchdog_torque_release() -> None:
+    """Regression [so101.py:1910]: poll/decode errors must not bypass the torque watchdog."""
+
+    class _FailingPollAdapter(InMemoryTopicAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_poll = False
+
+        def poll_joint_command(self) -> JointCommand | None:
+            if self.fail_poll:
+                raise ValueError("malformed command payload")
+            return super().poll_joint_command()
+
+    bus = MockSo101Bus()
+    topics = _FailingPollAdapter()
+    with So101Bridge(bus, topics, command_timeout_s=0.2) as bridge:
+        topics.push_command(
+            JointCommand(stamp_ns=1_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge.step(now_ns=1_000_000_000)
+        assert bridge.torque_active is True
+        assert bus.torque_states[1] is True
+
+        # Within watchdog window: poll error propagates and torque stays active.
+        topics.fail_poll = True
+        with pytest.raises(ValueError, match="malformed command payload"):
+            bridge.step(now_ns=1_100_000_000)
+        assert bridge.torque_active is True
+
+        # Past command_timeout_s: poll error still propagates AND torque is released verified.
+        with pytest.raises(ValueError, match="malformed command payload"):
+            bridge.step(now_ns=1_250_000_000)
+        assert bridge.torque_active is False
+        assert all(not v for v in bus.torque_states.values())
+
+
+def test_background_worker_releases_native_handles_on_owning_thread() -> None:
+    """Regression [so101.py:1975]: worker drops thread-bound native handles before exit."""
+    created_tids: dict[str, int] = {}
+    dropped_tids: dict[str, int] = {}
+    published_once = threading.Event()
+
+    class _TrackedHandle:
+        def __init__(self, kind: str) -> None:
+            self._kind = kind
+            created_tids[kind] = threading.get_ident()
+
+        def __del__(self) -> None:
+            dropped_tids[self._kind] = threading.get_ident()
+
+    class _TrackedPub(_TrackedHandle):
+        def __init__(self) -> None:
+            super().__init__("pub")
+            self.schema_hash = SO101_JSON_SCHEMA_HASH
+
+        def publish(self, payload: Any, timestamp_ns: int | None = None) -> None:
+            published_once.set()
+
+    class _TrackedSub(_TrackedHandle):
+        def __init__(self) -> None:
+            super().__init__("sub")
+
+        def try_receive(self) -> Any:
+            return None
+
+    class _NonRetainingSession:
+        """Does not keep strong refs so refcount hits 0 when adapter releases handles."""
+
+        def publisher(
+            self,
+            topic: str,
+            schema_hash: int | None = None,
+            *,
+            schema: Any = None,
+        ) -> _TrackedPub:
+            return _TrackedPub()
+
+        def subscriber(
+            self,
+            topic: str,
+            depth: int = 1,
+            *,
+            schema: Any = None,
+        ) -> _TrackedSub:
+            return _TrackedSub()
+
+    adapter = NativeTopicAdapter(_NonRetainingSession())
+    bus = MockSo101Bus()
+    with So101Bridge(bus, adapter, rate_hz=100.0) as bridge:
+        bridge.start_background()
+        assert published_once.wait(timeout=2.0)
+        # Calling release_native_handles() from the wrong thread must refuse (return False).
+        assert adapter.release_native_handles() is False
+        bridge.stop_background()
+        assert bridge.background_error is None
+
+    main_tid = threading.get_ident()
+    assert set(created_tids) == {"pub", "sub"}
+    assert set(dropped_tids) == {"pub", "sub"}
+    assert created_tids["pub"] != main_tid
+    assert dropped_tids["pub"] == created_tids["pub"]
+    assert dropped_tids["sub"] == created_tids["sub"]
+    assert adapter.bound_thread_id is None
+    assert adapter._state_pub is None
+    assert adapter._cmd_sub is None
+    assert adapter._cmd_pubs == {}

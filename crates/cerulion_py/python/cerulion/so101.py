@@ -1505,14 +1505,34 @@ class NativeTopicAdapter:
         writer = self._bag_writer
         self._bag_writer = None
         self._owns_bag_writer = False
+        self._bag_writer_thread_id = None
         if not getattr(writer, "closed", False):
             finalize_fn = getattr(writer, "finalize", None)
             if callable(finalize_fn):
                 finalize_fn()
 
+    def release_native_handles(self) -> bool:
+        """Drop thread-bound native handles on the thread that created them.
+
+        Native ``Publisher`` and ``Subscriber`` objects are ``#[pyclass(unsendable)]``
+        and must be released on their owning thread before that thread exits.
+        Returns ``True`` if handles were released (or none were bound), or
+        ``False`` when called from a different thread than ``bound_thread_id``.
+        """
+        if self._bound_thread_id is None:
+            return True
+        if self._bound_thread_id != threading.get_ident():
+            return False
+        self._state_pub = None
+        self._cmd_sub = None
+        self._cmd_pubs.clear()
+        self._bound_thread_id = None
+        return True
+
     def close(self) -> None:
         self._closed = True
         self.close_owned_bag_writer()
+        self.release_native_handles()
 
 
 class So101Bridge:
@@ -1907,7 +1927,12 @@ class So101Bridge:
 
             cmd = command
             if cmd is None and poll_command:
-                cmd = self._topics.poll_joint_command()
+                try:
+                    cmd = self._topics.poll_joint_command()
+                except Exception:
+                    # Malformed/undecodable commands must never hold torque past watchdog timeout.
+                    self._enforce_watchdog_locked(ts_ns)
+                    raise
             if cmd is not None:
                 if self._estopped:
                     if self._torque_active:
@@ -1973,6 +1998,13 @@ class So101Bridge:
                     if callable(close_owned):
                         try:
                             close_owned()
+                        except BaseException as exc:
+                            if self._bg_error is None:
+                                self._bg_error = exc
+                    release_handles = getattr(self._topics, "release_native_handles", None)
+                    if callable(release_handles):
+                        try:
+                            release_handles()
                         except BaseException as exc:
                             if self._bg_error is None:
                                 self._bg_error = exc
