@@ -36,10 +36,7 @@ use rmw_cerulion::*;
 
 const ROS_TYPE_DOUBLE: u8 = 2;
 
-/// The transport's default subscriber queue depth — the depth the
-/// SUBSCRIPTION round-trip arm below is really provisioned, since a
-/// subscription's requested depth is never applied to its queue at all
-/// and its queue depth IS its retention.
+/// The transport's default subscriber queue depth.
 ///
 /// NOT the publisher arm's oracle. The earlier slot-depth reporting rule reported a publisher's
 /// subscriber-slot CEILING (which for a TRANSIENT_LOCAL depth-5 publisher is
@@ -425,16 +422,7 @@ fn subscription_endpoint_info_round_trips_all_fields() {
             info.qos_profile.durability,
             ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE
         );
-        // A subscription's requested depth is never applied to its
-        // iceoryx2 queue, so the true number here is the
-        // transport default it really got — reporting the 7 it asked for would
-        // be an echo of the request, on the endpoint class where the ask
-        // changed nothing at all.
-        assert_eq!(
-            info.qos_profile.depth, DEFAULT_PROVISIONED_DEPTH,
-            "a subscription reports the queue depth it really got, never the \
-             requested 7"
-        );
+        assert_eq!(info.qos_profile.depth, 7);
 
         assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
@@ -605,6 +593,32 @@ fn destroy_removes_endpoint_entry() {
         assert!(arr2.info_array.is_null());
 
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+fn subscription_actual_qos_rejects_invalid_handles_without_writing() {
+    unsafe {
+        let mut actual = default_qos();
+        actual.depth = 123;
+        let mut sub: ffi::rmw_subscription_t = std::mem::zeroed();
+        sub.implementation_identifier = c"other_rmw".as_ptr();
+        assert_eq!(
+            rmw_subscription_get_actual_qos(&sub, &mut actual),
+            ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION
+        );
+        sub.implementation_identifier = ffi::implementation_identifier_ptr();
+        for handle in [std::ptr::null(), &sub] {
+            assert_eq!(
+                rmw_subscription_get_actual_qos(handle, &mut actual),
+                ffi::RMW_RET_INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(
+            rmw_subscription_get_actual_qos(&sub, std::ptr::null_mut()),
+            ffi::RMW_RET_INVALID_ARGUMENT
+        );
+        assert_eq!(actual.depth, 123);
     }
 }
 

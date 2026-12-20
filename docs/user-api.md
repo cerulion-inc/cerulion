@@ -518,12 +518,20 @@ for native flags.
 surface (nothing is forwarded, nothing is exec()'d) and carries no platform
 restriction of its own; it runs wherever the clang engine binary does.
 
+With `rmw_cerulion`, publisher counts and publisher details by topic include
+other processes on the same host that share publisher metadata. Subscription
+queries stay local. See [ROS 2 compatibility](ros2_compatibility.md) for limits.
+
 Use `--record-deliveries <DIR>` with `run` or `launch`. With `run`, add
 `--anchor-every <SEC>` to set the capture interval for registered state hooks.
 Use `run --replay-deliveries <LOG>` for a full replay. Add
 `--resume-at <ROS_SEC|anchor:N>` to compare a suffix after a code edit, and
 `--preroll <SEC>` to choose the warmup duration. A resumed match is marked in
 the verdict. See [ROS 2 replay](ros2_replay.md#resuming-after-a-code-edit).
+
+With `rmw_cerulion`, a reliable publisher's `wait_for_all_acked()` call in
+`rclcpp` can throw. See [publisher acknowledgments](ros2_compatibility.md#publisher-acknowledgments)
+before using the wait to decide when to close a publisher.
 
 | Command | Effect |
 |---|---|
@@ -2885,6 +2893,25 @@ it as a supervised child on the same staged environment `cerulion ros2 run`
 uses (`RMW_IMPLEMENTATION=rmw_cerulion`), so its topics land on the shared
 transport beside the native nodes'.
 
+With `rmw_cerulion`, each subscription has its own live queue. A positive
+`KEEP_LAST` depth keeps that many pending messages per publisher, up to the
+transport limit of 16. For example, if two messages arrive while a depth-one
+reader is busy, its next take returns the newer message. A deeper reader on
+the same topic can still take both in order.
+
+Positive `KEEP_LAST` depths require safe overflow on the topic. Without it,
+a full queue can block the publisher or discard the newest message. If the
+topic has safe overflow disabled, subscription creation fails. To use
+`KEEP_LAST`, set `defaults.publish-subscribe.enable-safe-overflow = true`
+in the topic creator's `iceoryx2.toml` and recreate the topic. Changing only
+the reader's settings cannot change an existing topic.
+
+A depth of zero and history policies other than `KEEP_LAST` use the transport
+default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
+the request, creation warns with both values. Subscription endpoint info and
+`rmw_subscription_get_actual_qos` report the live queue depth. Durability and
+publisher history separately limit what a late subscriber receives.
+
 ```yaml
 nodes:
   - id: detector              # native, unchanged
@@ -4477,6 +4504,14 @@ graph. See `docs/flashback.md`.
 For a saved Flashback, `cerulion bag info` reports
 [channel coverage](flashback.md#what-a-capture-covers) separately from the
 first observable frames on late taps.
+
+For free-run captures with several workers that need a mid-run start,
+`anchor.resimmable_reason` reports each worker's first step and checkpoint
+coverage. Missing state is `PARTIAL RECONSTRUCTED` only when the capture
+proves all affected inputs and outputs, otherwise `PARTIAL UNVERIFIED`.
+The checkpoint reader refuses conflicting worker assignments. It checks
+local indices against the trace when the bag maps state rings to workers.
+Even complete checkpoints do not enable multi-worker resume.
 
 | Variable | Meaning |
 |---|---|

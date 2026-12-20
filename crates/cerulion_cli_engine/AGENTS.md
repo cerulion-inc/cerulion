@@ -1,19 +1,19 @@
 # cerulion_cli_engine
 
-Clap delegates; bound helper tests. Writers hold `workspace_lock::WorkspaceLock` (`<root>/.cerulion/workspace.lock`) through check/write: reentrant UNIX flock with wsd; others wait (one warn); no-op elsewhere.
-Reads: `acquire_read` creates nothing, refuses same-thread re-entry; all
-refuse symlinked `.cerulion`. Only `acquire_and_track_gitignore` edits
-tracked `.gitignore` when creating `.cerulion/`; polls use
+Clap delegates; bound helper tests. Writers hold `workspace_lock::WorkspaceLock` (`.cerulion/workspace.lock`) through check/write: reentrant Unix flock with wsd; others wait (warn once); no-op elsewhere.
+`acquire_read`: no creation or same-thread re-entry. Reject symlinked `.cerulion`. Only
+`acquire_and_track_gitignore` edits tracked `.gitignore` on creation. Poll via
 `acquire_interruptibly(root, interrupted)` -> `AcquireError` (no `From`); per-root; `--workspace` selects COLCON.
 Ports: `graph_cmd::stage_declared_node`.
 ## Rules
+- Check rank ownership pre-assembly. No fresh late Flashback starts.
 - Engine checks; CLI UX. See docs/internals/fleet.md.
 - Sessions: literal argv; network refusal before lookup/spawn.
 - Catalogs bind account/key; resolve collisions. Paired skips implicit LAN; Open/locators/scan keep it; diagnose broken pairs. Refresh<=2s, save<=1s; enroll/renew<=2s once/process, existing keys, no browser. Cache debug. Unread catalogs prove no absence; unpaired account keys need login; warn on failed registration.
 - Scope precedes ports: off/inert excludes all, strict non-egress. Drop after ports/workers; recorder I/O absolute; output/status keep spelling.
 - Paired graph producers need serving_authority; canonical ingress before GO retains pinned demands; refuse schema/QoS/writer mismatches.
 - Observers pin source/hash/channel; busy=unknown. Loss re-demands, graph rechecks identity. Epoch errors retain trust and route latches on reconnect.
-- Paired starts are quiet; Open warns for every plan using the daemon's posture.
+- Paired: quiet. Open: warn per plan using daemon posture.
 - `account_robot_access`: only netd opens WAN. Probes 4s/500ms per robot, no pair/demand; catalogs 4s, coalesce keys. LAN/account merge only on robot ID AND key. Auth keeps `/v1/me.account_id`; pairing maps via `account_identity::pairing_account_id`. Login checks mapping/challenge/registration/leaf/key before writing; `device-chain.json` commits LAST.
 - `node build` uses Cargo's rustc/MSRV, no pin; load checks the frozen boundary, never compiler provenance.
 - Android libs: <target>/<triple>/<profile>, then <target>/<profile>; viz refuses before connect/spawn; account TLS: system roots, no JVM.
@@ -26,7 +26,7 @@ Ports: `graph_cmd::stage_declared_node`.
 - iceoryx2 namespace prefixes must be prefix-free: fixed-length hashes and
   `Config::global_config().clone()`, never `Config::default()`.
 - Interrupted waits check running; retry<=MAX_CONSECUTIVE_WAIT_ERRORS, never sleep-retry errors. Foreign SIGINT: child_signals (exec inherits ignore/blocks), self_exe excepted.
-- For `templates.rs` changes, regenerate at repo root:
+- `templates.rs`: regenerate at root:
   `cargo run -p cerulion_cli_engine --example dump_raw_ffi_emit > crates/test_fixtures/test_node_raw_ffi_template_cdylib/src/lib.rs`.
 ## Dependencies
 Binary deps: checkout/exact registry pins; checks: cli dossier §11.

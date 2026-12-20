@@ -135,6 +135,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   created, a native publisher's declared history does not reach native subscribers either.
   Data-only taps (`bag record`, the viz daemon) do not read the attribute and take the
   service history either way.
+- `create_keep_last_subscriber` checks the opened service's safe overflow
+  setting before attaching the subscriber. The creator's setting determines
+  whether a full queue replaces its oldest sample. The reader's local config
+  may differ. Other subscriber constructors keep the service's queue policy.
 - A data publisher whose own history request is above 0 is created with the iceoryx2 port
   name `cerulion.retains` (`transport::RETAINING_PUBLISHER_NAME`, set in `finish_publisher`,
   the one place every data publisher is built); a publisher that asks for none keeps the
@@ -622,6 +626,15 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   `rmw_cerulion`: one writer per process
   (`Runtime::graph_registry`, none in a replay) and one gather per
   `rmw_get_topic_names_and_types` (`docs/internals/rmw.md`).
+  An RMW publisher holds an event service named `/__cerulion/rmw_publisher/v1/<port id>`
+  with the data port ID in hexadecimal. The static attributes carry the topic, type,
+  node name, namespace and QoS. Readers inspect `{topic}/data` via `Service::details` and
+  list marker services via `Service::list` without opening `{topic}/data` or taking a
+  node slot, matching each marker's live owner node against `{topic}/data`'s live nodes.
+  Lookup failures propagate as errors rather than silent partial results; absence of
+  `{topic}/data` is an empty result. Destroy drops the marker even if an outstanding loan
+  keeps the data port alive. Neither topic frames nor native ports alone identify ROS
+  publishers.
 - Run registry (`transport/run_registry.rs`, `/__cerulion/runs`): exactly one record per
   run for its whole life: no register/unregister, only `set_state` (`Live` → `Ending`).
   `Ending` is a LAST WORD, not a durable state: a fresh-subscriber poll structurally
