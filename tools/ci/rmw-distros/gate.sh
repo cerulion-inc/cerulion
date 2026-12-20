@@ -403,12 +403,8 @@ case "$expect" in
         # both are installed here.
         # -------------------------------------------------------------------
         if rclcpp_pairs_run "$distro"; then
-            for pkg in demo-nodes-cpp demo-nodes-py; do
-                if [ ! -d "/opt/ros/$distro/lib/${pkg//-/_}" ]; then
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ros-$distro-$pkg" >/dev/null 2>&1 \
-                        || { echo "GATE FAIL: $distro rclcpp pair - could not install ros-$distro-$pkg"; exit 1; }
-                fi
-            done
+            bash "$(dirname "$0")/apt_install.sh" demos \
+                || { echo "GATE FAIL: $distro rclcpp pairs require a fresh signed snapshot and both demo packages"; exit 1; }
             PAIR_SECS="${RCLCPP_PAIR_SECS:-15}"
             PAIR_MIN_HEARD="${RCLCPP_PAIR_MIN_HEARD:-3}"
             PAIRS_EXPECTED=3
