@@ -194,7 +194,7 @@ pub enum AnchorReadRefusal {
             ),
         },
         if *from_a_capture {
-            "Fix: capture a single-process run to get a resimmable bag"
+            cerulion_core::flashback::resim::MULTI_RING_ADVICE
         } else {
             "Fix: replay a recording of a single rank (`cerulion graph run --record \
              --single-process`)"
@@ -1303,8 +1303,17 @@ mod tests {
         // never contains the words "this recording", so the remedy is pinned
         // positively here and the recording's remedy is pinned in the control.
         assert!(
-            refusal.contains("a single-process run to get a resimmable bag"),
-            "a capture is told how to get a resimmable capture: {refusal}"
+            refusal.contains(cerulion_core::flashback::resim::MULTI_RING_ADVICE),
+            "a capture is told what actually works: {refusal}"
+        );
+        assert!(
+            refusal.contains("record it from its first step with `cerulion graph run --record`"),
+            "advice that re-executes the run from its first step: {refusal}"
+        );
+        assert!(
+            !refusal.contains("to get a resimmable bag"),
+            "and never the old advice to capture a single-process run, which yields a capture \
+             with no scheduler trace: {refusal}"
         );
         assert!(
             !refusal.contains("replay a recording of a single rank"),
@@ -1332,7 +1341,7 @@ mod tests {
         let opening = "this capture drained 2 state rings";
         assert!(stored.starts_with(opening), "{stored}");
         assert!(
-            stored.contains("a single-process run to get a resimmable bag"),
+            stored.contains(cerulion_core::flashback::resim::MULTI_RING_ADVICE),
             "and the same remedy, so the journey carries one: {stored}"
         );
 
