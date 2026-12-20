@@ -482,6 +482,7 @@ fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
 pub struct TopicPublishVerb {
     lease: EstopLease,
     allowed_topics: Option<BTreeSet<String>>,
+    single_shot_only: bool,
     transport: Option<Arc<TransportManager>>,
     shutdown: Option<Arc<AtomicBool>>,
 }
@@ -494,6 +495,7 @@ impl TopicPublishVerb {
         Self {
             lease: lease.into(),
             allowed_topics: None,
+            single_shot_only: false,
             transport: None,
             shutdown: None,
         }
@@ -502,6 +504,13 @@ impl TopicPublishVerb {
     /// Restrict `topic-publish` to canonical topics in `allowed_topics`.
     pub(crate) fn with_allowed_topics(mut self, allowed_topics: BTreeSet<String>) -> Self {
         self.allowed_topics = Some(allowed_topics);
+        self
+    }
+
+    /// Reject server-side repeat loops (`times > 1`) so every teleop heartbeat
+    /// requires a fresh request from a connected desk.
+    pub(crate) fn with_single_shot_only(mut self) -> Self {
+        self.single_shot_only = true;
         self
     }
 
@@ -553,6 +562,13 @@ impl TopicPublishVerb {
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| usage("`times` must be an integer of at least 1".to_string()))?,
         };
+        if self.single_shot_only && times > 1 {
+            return Err(usage(
+                "embedded teleop requires single-shot publishes (`times` must be 1); send a fresh \
+                 request for each heartbeat"
+                    .to_string(),
+            ));
+        }
         let rate_hz = match args.get("rate_hz") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -1663,6 +1679,33 @@ mod tests {
             },
         );
         assert_eq!(stop, Some(Stop::Shutdown));
+    }
+
+    #[test]
+    fn embedded_teleop_single_shot_rejects_server_side_repeats() {
+        let allowed = BTreeSet::from(["/teleop/cmd_requested".to_string()]);
+        let verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(allowed)
+            .with_single_shot_only();
+
+        for (times, rate_hz) in [(2u64, 5.0f64), (450, 5.0)] {
+            let err = verb
+                .execute(&json!({
+                    "topic": "/teleop/cmd_requested",
+                    "type": "std_msgs/msg/String",
+                    "message": {"data": "{\"x\":0.2,\"y\":0.0,\"seq\":1}"},
+                    "times": times,
+                    "rate_hz": rate_hz,
+                    "wait_subscribers_s": 0.0
+                }))
+                .expect_err("embedded teleop must refuse server-side repeats (times > 1)");
+            let msg = err.to_string();
+            assert_eq!(class_of(err), "usage");
+            assert!(
+                msg.contains("single-shot"),
+                "expected single-shot refusal message, got: {msg}"
+            );
+        }
     }
 
     #[test]

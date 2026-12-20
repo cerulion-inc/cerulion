@@ -601,43 +601,53 @@ impl SafetyGate {
 
         // 2. Merge across inputs chronologically with deterministic tie-breakers.
         events.sort_unstable_by_key(|event| (event.sort_stamp_ns, event.kind_rank, event.index));
-        let mut tick_had_safety_transition = false;
         let mut tick_had_unstamped_safety_transition = false;
         for event in events.iter() {
             match event.kind {
                 GateEventKind::SafetyInputs(update) => {
-                    if self.apply_safety_inputs_at(update, event.stamp_ns) {
-                        tick_had_safety_transition = true;
-                        if event.stamp_ns == 0 {
-                            tick_had_unstamped_safety_transition = true;
-                            self.require_fresh_heartbeat = true;
-                            self.last_cmd = None;
-                        }
+                    if self.apply_safety_inputs_at(update, event.stamp_ns) && event.stamp_ns == 0 {
+                        tick_had_unstamped_safety_transition = true;
+                        self.require_fresh_heartbeat = true;
+                        self.last_cmd = None;
                     }
                 }
                 GateEventKind::RemoteEstop(sig) => {
-                    if self.set_remote_opshost_estop_at(sig.engaged, event.stamp_ns) {
-                        tick_had_safety_transition = true;
-                        if event.stamp_ns == 0 {
-                            tick_had_unstamped_safety_transition = true;
-                            self.require_fresh_heartbeat = true;
-                            self.last_cmd = None;
-                        }
+                    if self.set_remote_opshost_estop_at(sig.engaged, event.stamp_ns)
+                        && event.stamp_ns == 0
+                    {
+                        tick_had_unstamped_safety_transition = true;
+                        self.require_fresh_heartbeat = true;
+                        self.last_cmd = None;
                     }
                 }
                 GateEventKind::TeleopCmd(cmd) => {
-                    let stale_against_safety = if tick_had_unstamped_safety_transition {
-                        true
-                    } else if event.stamp_ns == 0 {
-                        tick_had_safety_transition
-                    } else {
-                        self.last_safety_transition_ns
-                            .is_some_and(|safety_ts| event.stamp_ns <= safety_ts)
-                    };
+                    // Fail closed on unstamped commands: without a wire
+                    // timestamp we cannot verify command age against the 300 ms
+                    // deadman watchdog or safety transition ordering.
+                    if event.stamp_ns == 0 {
+                        continue;
+                    }
+                    let stale_against_safety = tick_had_unstamped_safety_transition
+                        || self
+                            .last_safety_transition_ns
+                            .is_some_and(|safety_ts| event.stamp_ns <= safety_ts);
                     if stale_against_safety {
                         continue;
                     }
-                    self.on_teleop_command(cmd, eval_now_ns);
+                    // Judge expiry from the command's actual wire timestamp so
+                    // a graph pause (> 300 ms) cannot make an old queued
+                    // command appear fresh.
+                    if eval_now_ns.saturating_sub(event.stamp_ns) > DEADMAN_TIMEOUT_NS {
+                        continue;
+                    }
+                    let heartbeat_ns = event.stamp_ns.min(eval_now_ns);
+                    if self
+                        .last_heartbeat_ns
+                        .is_some_and(|prev| heartbeat_ns < prev)
+                    {
+                        continue;
+                    }
+                    self.on_teleop_command(cmd, heartbeat_ns);
                 }
             }
         }
@@ -1233,6 +1243,66 @@ mod tests {
         assert_eq!(applied.y, -0.1);
         assert!(applied.smart);
         assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn expired_queued_command_after_graph_pause_is_refused_and_preserves_true_age() {
+        // Case 1: Movement command arrives at t = 1_000 ms, then the graph
+        // pauses for 301 ms before ticking at t = 1_301 ms. The queued command
+        // is already expired (> 300 ms old) and must be refused with stop/zero.
+        let mut gate = SafetyGate::new();
+        let mut batch = [TimedGateEvent::teleop_cmd(
+            1_000_000_000,
+            0,
+            cmd(0.4, 0.2, false, Some(10.0), 40),
+        )];
+        gate.process_timed_events(&mut batch, 1_301_000_000);
+        let (applied, state) = gate.evaluate(1_301_000_000);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.x, 0.0);
+        assert_eq!(applied.y, 0.0);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        // Case 2: Command stamped at t = 2_000 ms, tick runs at t = 2_200 ms
+        // (200 ms old -> still fresh). Heartbeat must record 2_000 ms (not
+        // 2_200 ms), so the watchdog expires at t = 2_301 ms (301 ms after
+        // command creation) instead of granting a fresh 300 ms window.
+        let mut gate = SafetyGate::new();
+        let mut batch = [TimedGateEvent::teleop_cmd(
+            2_000_000_000,
+            0,
+            cmd(0.3, -0.1, false, None, 41),
+        )];
+        gate.process_timed_events(&mut batch, 2_200_000_000);
+        let (applied, state) = gate.evaluate(2_200_000_000);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+        assert_eq!(state.heartbeat_age_ms, Some(200));
+
+        // Exactly 300 ms after command stamp (2_300 ms): still active.
+        let (applied, state) = gate.evaluate(2_300_000_000);
+        assert!(!applied.stop_movement && !state.motion_halted);
+        assert_eq!(state.heartbeat_age_ms, Some(300));
+
+        // 301 ms after command stamp (2_301 ms): watchdog expires.
+        let (applied, state) = gate.evaluate(2_301_000_000);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.x, 0.0);
+        assert_eq!(applied.y, 0.0);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
+
+        // Case 3: Unstamped command (stamp_ns == 0) fails closed so an
+        // unverified-age frame cannot arm motion.
+        let mut gate = SafetyGate::new();
+        let mut batch = [TimedGateEvent::teleop_cmd(
+            0,
+            0,
+            cmd(0.35, 0.0, true, None, 42),
+        )];
+        gate.process_timed_events(&mut batch, 3_000_000_000);
+        let (applied, state) = gate.evaluate(3_000_000_000);
+        assert!(applied.stop_movement && state.motion_halted);
+        assert_eq!(applied.precedence, PrecedenceLevel::DeadmanWatchdogTimeout);
     }
 
     #[test]

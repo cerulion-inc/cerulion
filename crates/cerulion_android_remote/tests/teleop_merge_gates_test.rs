@@ -599,45 +599,29 @@ nodes:
         "non-allowlisted topic must be refused: {bad_topic_resp:?}"
     );
 
-    // Finding #9: Stopping the runtime aborts an in-flight repeated teleop publish.
-    let repeated_task = rt.spawn({
-        let paired = paired.clone();
-        let addr = address.clone();
-        async move {
-            ops_call(
-                &paired,
-                addr,
-                "topic-publish",
-                json!({
-                    "topic": TOPIC_CMD_REQUESTED,
-                    "type": "std_msgs/String",
-                    "message": {"data": "{\"x\":0.1,\"y\":0.0,\"seq\":40}"},
-                    "times": 50,
-                    "rate_hz": 5.0,
-                    "wait_subscribers_s": 0.0
-                }),
-            )
-            .await
-        }
-    });
-    std::thread::sleep(Duration::from_millis(120));
+    // Embedded teleop refuses server-side repeat loops (times > 1) so a
+    // disconnected desk cannot keep refreshing the 300 ms deadman watchdog.
+    let repeated_resp = rt.block_on(ops_call(
+        &paired,
+        address.clone(),
+        "topic-publish",
+        json!({
+            "topic": TOPIC_CMD_REQUESTED,
+            "type": "std_msgs/String",
+            "message": {"data": "{\"x\":0.1,\"y\":0.0,\"seq\":40}"},
+            "times": 50,
+            "rate_hz": 5.0,
+            "wait_subscribers_s": 0.0
+        }),
+    ));
+    assert!(
+        repeated_resp.is_err(),
+        "embedded teleop must refuse server-side repeat loops (times > 1): {repeated_resp:?}"
+    );
 
-    // Stop runtime to abort repeated publish and finalize the MCAP bag.
+    // Stop runtime and finalize the MCAP bag.
     *RUNTIME_ESTOP_SENDER.lock().unwrap() = None;
     runtime.lock().unwrap().stop().expect("runtime stop");
-
-    let aborted = rt.block_on(bounded("aborted repeated publish", repeated_task));
-    match aborted {
-        Ok(Err(msg)) => assert!(
-            msg.contains("shutting down")
-                || msg.contains("closed")
-                || msg.contains("eof")
-                || msg.contains("QuicOpsStream"),
-            "unexpected abort reason: {msg}"
-        ),
-        Ok(Ok(val)) => panic!("in-flight repeated publish should have been aborted on stop: {val}"),
-        Err(join_err) => panic!("repeated publish task panicked: {join_err}"),
-    }
 
     // Gate 7 & Finding #5: Verify all MCAP topics (including recorded `/temi/remote_estop`)
     // and prove replaying recorded e-stop transitions in a fresh SafetyGate reproduces

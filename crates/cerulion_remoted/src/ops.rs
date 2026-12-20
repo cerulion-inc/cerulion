@@ -710,7 +710,8 @@ fn verb_registry(
                 clear = clear.with_estop_notifier(notifier);
             }
             let mut topic_publish = crate::act_verbs::TopicPublishVerb::new(lease)
-                .with_allowed_topics(allowed_publish_topics);
+                .with_allowed_topics(allowed_publish_topics)
+                .with_single_shot_only();
             if let Some(manager) = transport {
                 topic_publish = topic_publish.with_transport(manager);
             }
