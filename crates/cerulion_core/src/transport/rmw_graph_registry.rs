@@ -1931,6 +1931,36 @@ impl Drop for ProcessExitMonitor {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn startup_sync_exit_monitor(
+    mon: &mut ProcessExitMonitor,
+    wake_set: &mut crate::wake::FdWakeSet,
+    live: &BTreeMap<u128, libc::pid_t>,
+    exit: &AtomicBool,
+    wakes: &AtomicU64,
+    on_change: &(impl Fn() + Send),
+) {
+    #[cfg(target_os = "macos")]
+    let startup_exited = {
+        for fd in mon.poll_fds() {
+            wake_set.watch(fd);
+        }
+        mon.sync(live)
+    };
+    #[cfg(target_os = "linux")]
+    let startup_exited = {
+        let (_, exited) = mon.sync(live);
+        for fd in mon.fds() {
+            wake_set.watch(fd);
+        }
+        exited
+    };
+    if startup_exited && !exit.load(Ordering::Acquire) {
+        wakes.fetch_add(1, Ordering::Relaxed);
+        on_change();
+    }
+}
+
 #[cfg(unix)]
 fn watch_loop(
     exit: &AtomicBool,
@@ -1961,22 +1991,10 @@ fn watch_loop(
     wake_set.watch(listener_fd);
     wake_set.watch(shutdown_fd);
 
-    #[cfg(target_os = "macos")]
-    if let Some(mon) = &mut exit_monitor {
-        for fd in mon.poll_fds() {
-            wake_set.watch(fd);
-        }
-        let live = remote_writer_pids(&transport.node, own_node_id);
-        let _ = mon.sync(&live);
-    }
-
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(mon) = &mut exit_monitor {
         let live = remote_writer_pids(&transport.node, own_node_id);
-        let _ = mon.sync(&live);
-        for fd in mon.fds() {
-            wake_set.watch(fd);
-        }
+        startup_sync_exit_monitor(mon, &mut wake_set, &live, exit, wakes, on_change);
     }
 
     let mut drain_failures = FailureRegimeLatch::new();
@@ -3905,5 +3923,75 @@ mod tests {
         // Removed from registry: pruned from dead_fired.
         assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
         assert!(mon.dead_fired.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn startup_sync_forwards_already_exited_writer_without_double_firing() {
+        let dead_pid = spawn_exited_pid();
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut wake_set = crate::wake::FdWakeSet::new();
+        let exit = AtomicBool::new(false);
+        let wakes = AtomicU64::new(0);
+        let callbacks = AtomicU64::new(0);
+        let cb = || {
+            callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+
+        // Writer listed in the initial snapshot has already exited (ESRCH):
+        // startup sync must forward one wake before entering the wait loop.
+        let dead_live = BTreeMap::from([(77u128, dead_pid)]);
+        startup_sync_exit_monitor(&mut mon, &mut wake_set, &dead_live, &exit, &wakes, &cb);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(mon.dead_fired, BTreeSet::from([77u128]));
+
+        // Subsequent sync while still listed does not double-fire, and once the
+        // writer leaves the registry it is pruned cleanly without firing again.
+        assert!(!sync_already_exited(&mut mon, &dead_live));
+        assert_eq!(mon.dead_fired, BTreeSet::from([77u128]));
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
+
+        // A live writer on startup does not fire a spurious wake.
+        let mut live_mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut live_wake_set = crate::wake::FdWakeSet::new();
+        let live_wakes = AtomicU64::new(0);
+        let live_callbacks = AtomicU64::new(0);
+        let live_cb = || {
+            live_callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        let live_map = BTreeMap::from([(88u128, std::process::id() as libc::pid_t)]);
+        startup_sync_exit_monitor(
+            &mut live_mon,
+            &mut live_wake_set,
+            &live_map,
+            &exit,
+            &live_wakes,
+            &live_cb,
+        );
+        assert_eq!(live_wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(live_callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(live_mon.watched.len(), 1);
+
+        // If shutdown was already signaled, startup sync suppresses on_change.
+        let exited = AtomicBool::new(true);
+        let mut stop_mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+        let mut stop_wake_set = crate::wake::FdWakeSet::new();
+        let stop_wakes = AtomicU64::new(0);
+        let stop_callbacks = AtomicU64::new(0);
+        let stop_cb = || {
+            stop_callbacks.fetch_add(1, Ordering::Relaxed);
+        };
+        startup_sync_exit_monitor(
+            &mut stop_mon,
+            &mut stop_wake_set,
+            &dead_live,
+            &exited,
+            &stop_wakes,
+            &stop_cb,
+        );
+        assert_eq!(stop_wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(stop_callbacks.load(Ordering::Relaxed), 0);
     }
 }
