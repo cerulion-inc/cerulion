@@ -1728,3 +1728,98 @@ fn stale_epoch_remove_after_retire_does_not_delete_new_epoch_registration() {
         .expect("epoch2 remove wakes watcher");
     assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial]
+fn watcher_wakes_when_remote_publisher_exits_during_appearance_on_change() {
+    use cerulion_core::testing::{CHILD_IOX2_PREFIX_ENV, CHILD_IOX2_ROOT_ENV};
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::AtomicUsize;
+
+    let root = IsolatedRoot::mint("rg_rc");
+    let watcher_tm = manager("race_r", &root.config());
+
+    let (first_wake_tx, first_wake_rx) = std::sync::mpsc::channel::<()>();
+    let (kill_done_tx, kill_done_rx) = std::sync::mpsc::channel::<()>();
+    let (second_wake_tx, second_wake_rx) = std::sync::mpsc::channel::<()>();
+    let kill_done_rx = Arc::new(std::sync::Mutex::new(kill_done_rx));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+
+    // Order the child's abrupt exit INSIDE the first `on_change` callback:
+    // if `watch_loop` refreshed `ProcessExitMonitor` only after `on_change`,
+    // the child would already be dead before its PID was watched and the
+    // second (removal) wake would never arrive.
+    let watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let prev = wake_count_cb.fetch_add(1, Ordering::SeqCst);
+            if prev == 0 {
+                let _ = first_wake_tx.send(());
+                let _ = kill_done_rx
+                    .lock()
+                    .expect("kill_done_rx lock")
+                    .recv_timeout(Duration::from_secs(10));
+            } else {
+                let _ = second_wake_tx.send(());
+            }
+        })
+        .expect("start change watcher");
+
+    let exe = std::env::current_exe().expect("running test binary");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "subprocess_child_holds_a_graph_writer",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_IOX2_ROOT_ENV, &root.root)
+        .env(CHILD_IOX2_PREFIX_ENV, &root.prefix)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn child writer");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains(CHILD_READY) {
+                let _ = ready_tx.send(());
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    // Wait for both the child's ready line and the first `on_change` callback.
+    ready_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("child writer must report ready");
+    first_wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("appearance must invoke first on_change");
+
+    // Listener queries the graph while the child is still alive and sees its topic.
+    assert_eq!(
+        gather(&watcher_tm, None, SETTLE_WINDOW),
+        settled(&[(CHILD_TOPIC, &[CHILD_TYPE])])
+    );
+
+    // Child exits abruptly with SIGKILL (no change-service notification) while
+    // `on_change` #1 is still in flight.
+    child.kill().expect("SIGKILL child writer");
+    let _ = child.wait();
+
+    // Release `on_change` #1 and assert the blocked listener still gets a removal wake.
+    kill_done_tx.send(()).expect("release first on_change");
+    second_wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abrupt exit during appearance on_change must still wake blocked listener");
+    assert!(watcher.wakes() >= 2);
+    assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
+}

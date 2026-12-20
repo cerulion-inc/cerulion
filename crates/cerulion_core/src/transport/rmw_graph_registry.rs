@@ -1684,9 +1684,10 @@ impl ProcessExitMonitor {
     }
 
     /// Synchronize watched PIDs against `live_writers`. Returns `true` if any
-    /// newly-observed writer had already exited (`ESRCH`) before registration.
+    /// previously-watched writer is no longer listed or any newly-observed
+    /// writer had already exited (`ESRCH`) before registration.
     fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> bool {
-        let mut already_exited = false;
+        let mut exited = false;
         self.dead_fired.retain(|id| live_writers.contains_key(id));
         let stale: Vec<(u128, libc::pid_t)> = self
             .watched
@@ -1708,6 +1709,7 @@ impl ProcessExitMonitor {
             unsafe {
                 libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
             }
+            exited = true;
         }
         for (&node_id, &pid) in live_writers {
             if pid <= 0 || self.watched.contains_key(&node_id) || self.dead_fired.contains(&node_id)
@@ -1729,10 +1731,10 @@ impl ProcessExitMonitor {
                 self.watched.insert(node_id, pid);
             } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 self.dead_fired.insert(node_id);
-                already_exited = true;
+                exited = true;
             }
         }
-        already_exited
+        exited
     }
 
     /// Drain all queued `NOTE_EXIT` events without blocking. Returns the count
@@ -1810,10 +1812,12 @@ impl ProcessExitMonitor {
     }
 
     /// Synchronize watched `pidfd`s against `live_writers`. Returns
-    /// `(fd_set_changed, already_exited)`.
+    /// `(fd_set_changed, exited)` where `exited` is `true` if any
+    /// previously-watched writer is no longer listed or any newly-observed
+    /// writer had already exited (`ESRCH`) before registration.
     fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> (bool, bool) {
         let mut changed = false;
-        let mut already_exited = false;
+        let mut exited = false;
         self.dead_fired.retain(|id| live_writers.contains_key(id));
         let mut idx = 0;
         while idx < self.watched.len() {
@@ -1825,6 +1829,7 @@ impl ProcessExitMonitor {
                     libc::close(fd);
                 }
                 changed = true;
+                exited = true;
             } else {
                 idx += 1;
             }
@@ -1850,10 +1855,10 @@ impl ProcessExitMonitor {
                 changed = true;
             } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 self.dead_fired.insert(node_id);
-                already_exited = true;
+                exited = true;
             }
         }
-        (changed, already_exited)
+        (changed, exited)
     }
 
     /// Consume fired indices `>= 2` from `FdWakeSet::fired()`, closing each
@@ -1957,45 +1962,12 @@ fn watch_loop(
                     break;
                 }
             }
+            let listener_fired = wake_set.fired().contains(&0);
             let mut should_fire = false;
-            if wake_set.fired().contains(&0) {
-                let mut local_fired = false;
-                let backoff = apply_watch_drain_result(
-                    listener.try_wait(|_| {}).map_err(|e| e.to_string()),
-                    &mut drain_failures,
-                    wakes,
-                    || {
-                        local_fired = true;
-                        on_change();
-                    },
-                );
-                if backoff {
-                    std::thread::sleep(WATCHER_ERROR_BACKOFF);
-                }
-                #[cfg(target_os = "macos")]
-                if let Some(mon) = &mut exit_monitor {
-                    let live = remote_writer_pids(&transport.node, own_node_id);
-                    if mon.sync(&live) && !local_fired {
-                        should_fire = true;
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(mon) = &mut exit_monitor {
-                    let live = remote_writer_pids(&transport.node, own_node_id);
-                    let (changed, already_exited) = mon.sync(&live);
-                    if changed {
-                        wake_set.clear();
-                        wake_set.watch(listener_fd);
-                        wake_set.watch(shutdown_fd);
-                        for fd in mon.fds() {
-                            wake_set.watch(fd);
-                        }
-                    }
-                    if already_exited && !local_fired {
-                        should_fire = true;
-                    }
-                }
-            }
+
+            // Consume pending exit notifications BEFORE refreshing `exit_monitor`
+            // or rebuilding `wake_set`, so fired indices and queued `NOTE_EXIT`
+            // events are never discarded.
             #[cfg(target_os = "macos")]
             if wake_set.fired().contains(&2) {
                 if let Some(mon) = &mut exit_monitor {
@@ -2014,6 +1986,61 @@ fn watch_loop(
                         wake_set.watch(fd);
                     }
                     should_fire = true;
+                }
+            }
+
+            if listener_fired {
+                let mut change_drained = false;
+                let backoff = apply_watch_drain_result(
+                    listener.try_wait(|_| {}).map_err(|e| e.to_string()),
+                    &mut drain_failures,
+                    wakes,
+                    || {
+                        change_drained = true;
+                    },
+                );
+                if backoff {
+                    std::thread::sleep(WATCHER_ERROR_BACKOFF);
+                    if exit.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                // Refresh watched processes BEFORE calling `on_change()` so any
+                // writer still alive when `on_change()` wakes the listener is
+                // already armed in `exit_monitor` / `wake_set`, and any writer
+                // that disappeared before `remote_writer_pids()` is reported.
+                #[cfg(target_os = "macos")]
+                if let Some(mon) = &mut exit_monitor {
+                    if mon.drain_exits() > 0 {
+                        should_fire = true;
+                    }
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    if mon.sync(&live) {
+                        should_fire = true;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(mon) = &mut exit_monitor {
+                    let live = remote_writer_pids(&transport.node, own_node_id);
+                    let (changed, exited) = mon.sync(&live);
+                    if changed {
+                        wake_set.clear();
+                        wake_set.watch(listener_fd);
+                        wake_set.watch(shutdown_fd);
+                        for fd in mon.fds() {
+                            wake_set.watch(fd);
+                        }
+                    }
+                    if exited {
+                        should_fire = true;
+                    }
+                }
+                if change_drained {
+                    // `apply_watch_drain_result` already incremented `wakes` for
+                    // this batch; coalesce any exit observed in the same pass
+                    // into this single `on_change()` invocation.
+                    should_fire = false;
+                    on_change();
                 }
             }
             if should_fire {
@@ -3002,7 +3029,9 @@ mod tests {
         assert!(!invalid_exited);
         assert!(!mon.dead_fired.contains(&2002));
 
-        // 3. Live PID registration and clean pruning when the writer leaves.
+        // 3. Live PID registration and pruning when the writer leaves:
+        //    removing a previously-watched writer reports an exit once and
+        //    does not re-fire on subsequent empty syncs.
         let live_pid = std::process::id() as libc::pid_t;
         let live_map = BTreeMap::from([(3003u128, live_pid)]);
         #[cfg(target_os = "macos")]
@@ -3010,8 +3039,9 @@ mod tests {
             assert!(!mon.sync(&live_map));
             assert_eq!(mon.watched.len(), 1);
             assert_eq!(mon.drain_exits(), 0);
-            assert!(!mon.sync(&BTreeMap::new()));
+            assert!(mon.sync(&BTreeMap::new()));
             assert!(mon.watched.is_empty());
+            assert!(!mon.sync(&BTreeMap::new()));
         }
         #[cfg(target_os = "linux")]
         {
@@ -3019,8 +3049,10 @@ mod tests {
             assert!(changed && !exited);
             assert_eq!(mon.watched.len(), 1);
             let (pruned, exited_after_prune) = mon.sync(&BTreeMap::new());
-            assert!(pruned && !exited_after_prune);
+            assert!(pruned && exited_after_prune);
             assert!(mon.watched.is_empty());
+            let (changed_again, exited_again) = mon.sync(&BTreeMap::new());
+            assert!(!changed_again && !exited_again);
         }
     }
 
