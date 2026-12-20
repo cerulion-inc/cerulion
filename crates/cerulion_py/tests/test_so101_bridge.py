@@ -1636,3 +1636,85 @@ def test_teleop_leader_torque_off_error_and_generic_fault_release_follower_torqu
         assert follower_b.torque_active is False
         assert all(not v for v in follower_bus_b.torque_states.values())
         leader_bus_b.boom = False
+
+
+def test_watchdog_torque_off_failure_surfaces_with_original_error_chained() -> None:
+    """Failed verified torque-off on step error surfaces So101TorqueOffError from original error."""
+
+    class _FailingPollAdapter(InMemoryTopicAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_poll = False
+
+        def poll_joint_command(self) -> JointCommand | None:
+            if self.fail_poll:
+                raise ValueError("malformed command JSON")
+            return super().poll_joint_command()
+
+    # (a) Rejected command (So101SafetyError) past timeout + stuck servo -> So101TorqueOffError
+    #     with original So101SafetyError attached as __cause__.
+    bus_a = MockSo101Bus()
+    topics_a = _FailingPollAdapter()
+    with So101Bridge(bus_a, topics_a, limit_mode="reject", command_timeout_s=0.2) as bridge_a:
+        topics_a.push_command(
+            JointCommand(stamp_ns=1_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge_a.step(now_ns=1_000_000_000)
+        assert bridge_a.torque_active is True
+
+        bus_a.sticky_torque_off_remaining[1] = -1
+        topics_a.push_command(
+            JointCommand(stamp_ns=1_250_000_000, name=("shoulder_pan",), position=(9.9,))
+        )
+        with pytest.raises(So101TorqueOffError) as exc_info_a:
+            bridge_a.step(now_ns=1_250_000_000)
+        assert exc_info_a.value.failed_servo_ids == (1,)
+        assert isinstance(exc_info_a.value.__cause__, So101SafetyError)
+        assert "outside" in str(exc_info_a.value.__cause__)
+        bus_a.sticky_torque_off_remaining[1] = 0
+
+    # (b) Malformed polled command past timeout + stuck servo -> So101TorqueOffError
+    #     with original ValueError attached as __cause__; when torque-off succeeds,
+    #     original ValueError propagates.
+    bus_b = MockSo101Bus()
+    topics_b = _FailingPollAdapter()
+    with So101Bridge(bus_b, topics_b, command_timeout_s=0.2) as bridge_b:
+        topics_b.push_command(
+            JointCommand(stamp_ns=2_000_000_000, name=("shoulder_pan",), position=(0.05,))
+        )
+        bridge_b.step(now_ns=2_000_000_000)
+
+        bus_b.sticky_torque_off_remaining[1] = -1
+        topics_b.fail_poll = True
+        with pytest.raises(So101TorqueOffError) as exc_info_b:
+            bridge_b.step(now_ns=2_250_000_000)
+        assert exc_info_b.value.failed_servo_ids == (1,)
+        assert isinstance(exc_info_b.value.__cause__, ValueError)
+        assert "malformed command JSON" in str(exc_info_b.value.__cause__)
+
+        # Once the servo can release, the original ValueError propagates and torque is OFF.
+        bus_b.sticky_torque_off_remaining[1] = 0
+        with pytest.raises(ValueError, match="malformed command JSON"):
+            bridge_b.step(now_ns=2_300_000_000)
+        assert bridge_b.torque_active is False
+        assert all(not v for v in bus_b.torque_states.values())
+
+
+def test_teleop_follower_torque_off_failure_surfaces_with_leader_error_chained() -> None:
+    """When leader faults and follower torque-off fails, So101TorqueOffError chains leader error."""
+    leader_bus = MockSo101Bus()
+    follower_bus = MockSo101Bus()
+    follower = So101Bridge(follower_bus, InMemoryTopicAdapter(), limit_mode="clamp")
+    with So101TeleopBridge(leader_bus, follower, leader_topics=InMemoryTopicAdapter()) as teleop:
+        leader_bus.set_present_positions({1: 2200})
+        teleop.step(now_ns=1_000_000_000)
+        assert follower.torque_active is True
+
+        leader_bus.fail_next_reads = 1
+        follower_bus.sticky_torque_off_remaining[1] = -1
+        with pytest.raises(So101TorqueOffError) as exc_info:
+            teleop.step(now_ns=1_020_000_000)
+        assert exc_info.value.failed_servo_ids == (1,)
+        assert isinstance(exc_info.value.__cause__, So101BusError)
+        assert "injected read failure" in str(exc_info.value.__cause__)
+        follower_bus.sticky_torque_off_remaining[1] = 0

@@ -1895,10 +1895,12 @@ class So101Bridge:
                     self._energized_servos.update(newly_energized)
                     self._bus.set_torque_enabled(newly_energized, True)
                 self._bus.write_goal_positions(ticks_by_id)
-            except BaseException:
+            except BaseException as exc:
                 if self._bus.is_connected:
                     try:
                         self.disable_torque_verified()
+                    except So101TorqueOffError as torque_err:
+                        raise torque_err from exc
                     except BaseException:
                         pass
                 raise
@@ -1955,13 +1957,17 @@ class So101Bridge:
                 watchdog_checked = True
                 self._enforce_watchdog_locked(ts_ns)
                 return sample
-            except BaseException:
+            except BaseException as exc:
                 # Enforce the torque watchdog on every error exit (state read,
-                # publish/recording, command poll/decode, or command rejection)
-                # without masking the original exception.
+                # publish/recording, command poll/decode, or command rejection).
+                # If verified torque-off fails, surface So101TorqueOffError with
+                # the original error chained as __cause__ so a caller loop
+                # catching command errors never misses an energized arm.
                 if not watchdog_checked and self._bus.is_connected:
                     try:
                         self._enforce_watchdog_locked(ts_ns)
+                    except So101TorqueOffError as torque_err:
+                        raise torque_err from exc
                     except BaseException:
                         pass
                 raise
@@ -2232,13 +2238,16 @@ class So101TeleopBridge:
                 # and applied is never polled back and executed a second time in the same cycle.
                 follower_sample = self._follower.step(now_ns=ts_ns, poll_command=False)
                 return leader_sample, follower_sample
-            except BaseException:
+            except BaseException as exc:
                 # Any leader fault (including So101TorqueOffError), publish failure, or
-                # follower error must release follower torque immediately without masking
-                # the original exception.
+                # follower error must release follower torque immediately. If follower
+                # torque-off itself fails, surface So101TorqueOffError with the
+                # original fault chained as __cause__.
                 if self._follower.torque_active:
                     try:
                         self._follower.disable_torque_verified()
+                    except So101TorqueOffError as torque_err:
+                        raise torque_err from exc
                     except BaseException:
                         pass
                 raise
