@@ -62,6 +62,10 @@ DEFAULT_RATE_HZ = 50.0
 DEFAULT_COMMAND_TIMEOUT_S = 0.5
 DEFAULT_TORQUE_OFF_RETRIES = 5
 
+# Cerulion 40-byte wire header layout (<QIIIIQQ) matching cerulion._bag.Record.
+SO101_WIRE_HEADER_SIZE = 40
+_WIRE_HEADER_STRUCT = struct.Struct("<QIIIIQQ")
+
 # Deterministic raw wire schema hash used when NativeTopicAdapter runs in JSON mode.
 SO101_JSON_SCHEMA_HASH = 0x534F3130315F4A53
 
@@ -73,7 +77,7 @@ class So101Error(Exception):
 
 
 class So101ProtocolError(So101Error):
-    """Malformed Feetech STS3215 packet, bad checksum, or truncated response."""
+    """Malformed Feetech STS3215 packet, bad checksum, hardware error bit, or truncated reply."""
 
 
 class So101BusError(So101Error):
@@ -142,6 +146,42 @@ def _validate_non_negative_int(value: Any, label: str) -> int:
     return value
 
 
+def build_wire_frame(
+    schema_hash: int,
+    payload: bytes | bytearray | memoryview,
+    *,
+    sequence: int = 0,
+    timestamp_ns: int = 0,
+    offset_table_offset: int = 0,
+    offset_table_count: int = 0,
+    step_tag: int = 0,
+) -> bytes:
+    """Wrap ``payload`` in a 40-byte Cerulion wire header for ``BagWriter.write_message``."""
+    body = bytes(payload)
+    total_size = SO101_WIRE_HEADER_SIZE + len(body)
+    header = _WIRE_HEADER_STRUCT.pack(
+        int(schema_hash) & 0xFFFFFFFFFFFFFFFF,
+        total_size,
+        int(offset_table_offset),
+        int(offset_table_count),
+        int(sequence) & 0xFFFFFFFF,
+        int(timestamp_ns) & 0xFFFFFFFFFFFFFFFF,
+        int(step_tag) & 0xFFFFFFFFFFFFFFFF,
+    )
+    return header + body
+
+
+def _is_valid_wire_frame(raw: bytes, expected_schema_hash: int | None = None) -> bool:
+    if len(raw) < SO101_WIRE_HEADER_SIZE:
+        return False
+    schema_hash, total_size = struct.unpack_from("<QI", raw)
+    if total_size != len(raw):
+        return False
+    if expected_schema_hash is not None and schema_hash != expected_schema_hash:
+        return False
+    return True
+
+
 def ticks_to_rad(
     ticks: int,
     *,
@@ -199,7 +239,11 @@ def encode_sts3215_packet(
 ) -> bytes:
     """Encode a Feetech STS3215 instruction packet with header and checksum."""
     sid = _validate_servo_id(servo_id, allow_broadcast=True)
-    if isinstance(instruction, bool) or not isinstance(instruction, int) or not 0 <= instruction <= 0xFF:
+    if (
+        isinstance(instruction, bool)
+        or not isinstance(instruction, int)
+        or not 0 <= instruction <= 0xFF
+    ):
         raise ValueError(f"instruction must be in [0, 255], got {instruction!r}")
     param_bytes = bytes(params)
     length = len(param_bytes) + 2
@@ -559,6 +603,69 @@ class So101ServoBus(Protocol):
     def read_torque_enabled(self, servo_ids: Sequence[int]) -> dict[int, bool]: ...
 
 
+def _disable_torque_verified_on_bus(
+    bus: So101ServoBus,
+    servo_ids: Sequence[int],
+    *,
+    max_retries: int,
+    retry_delay_s: float = 0.0,
+    label: str = "servo",
+) -> None:
+    """Disable torque on every servo with per-servo fault isolation and readback verification.
+
+    A single silent or failing servo never prevents sending torque-off to the
+    remaining servos on the bus. Unresolved or failing servos are retried up to
+    ``max_retries`` times before raising ``So101TorqueOffError``.
+    """
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+        raise ValueError("max_retries must be an int >= 1")
+    remaining = list(servo_ids)
+    last_errors: dict[int, str] = {}
+    for attempt in range(1, max_retries + 1):
+        # Step 1: send torque-off to all remaining servos, isolating per-servo failures.
+        try:
+            bus.set_torque_enabled(remaining, False)
+        except (So101BusError, So101ProtocolError):
+            for sid in remaining:
+                try:
+                    bus.set_torque_enabled([sid], False)
+                except (So101BusError, So101ProtocolError) as exc:
+                    last_errors[sid] = str(exc)
+
+        # Step 2: read back torque status, isolating per-servo failures.
+        states: dict[int, bool] = {}
+        try:
+            states = bus.read_torque_enabled(remaining)
+        except (So101BusError, So101ProtocolError):
+            for sid in remaining:
+                try:
+                    per_servo = bus.read_torque_enabled([sid])
+                    states[sid] = per_servo.get(sid, True)
+                except (So101BusError, So101ProtocolError) as exc:
+                    states[sid] = True
+                    last_errors[sid] = str(exc)
+
+        next_remaining: list[int] = []
+        for sid in remaining:
+            if states.get(sid, True):
+                next_remaining.append(sid)
+            else:
+                last_errors.pop(sid, None)
+        remaining = next_remaining
+        if not remaining:
+            return
+        if attempt < max_retries and retry_delay_s > 0.0:
+            time.sleep(retry_delay_s)
+
+    detail = f" (errors: {last_errors})" if last_errors else ""
+    raise So101TorqueOffError(
+        f"failed to verify torque-off for {label}(s) {remaining} "
+        f"after {max_retries} attempt(s){detail}",
+        failed_servo_ids=remaining,
+        attempts=max_retries,
+    )
+
+
 class MockSo101Bus:
     """Deterministic in-memory Feetech STS3215 simulator for tests and offline dry runs."""
 
@@ -590,6 +697,7 @@ class MockSo101Bus:
             )
             for sid in self._servo_ids
         }
+        self._goal_positions: dict[int, int] = dict(self._positions)
         self._velocities: dict[int, float] = {sid: 0.0 for sid in self._servo_ids}
         self._loads: dict[int, float] = {sid: 0.0 for sid in self._servo_ids}
         self._torque_enabled: dict[int, bool] = {sid: False for sid in self._servo_ids}
@@ -598,6 +706,9 @@ class MockSo101Bus:
         self.sticky_torque_off_remaining: dict[int, int] = {
             int(sid): int(count) for sid, count in (sticky_torque_off_retries or {}).items()
         }
+        self.fail_torque_servo_ids: set[int] = set()
+        self.fail_torque_enable_on_servo: int | None = None
+        self.missing_position_servo_ids: set[int] = set()
         self.fail_connect_count: int = 0
         self.fail_next_reads: int = 0
         self.fail_next_writes: int = 0
@@ -613,6 +724,10 @@ class MockSo101Bus:
         return dict(self._positions)
 
     @property
+    def goal_positions(self) -> dict[int, int]:
+        return dict(self._goal_positions)
+
+    @property
     def torque_states(self) -> dict[int, bool]:
         return dict(self._torque_enabled)
 
@@ -622,6 +737,13 @@ class MockSo101Bus:
             if sid not in self._positions:
                 raise KeyError(f"unknown servo_id {sid}")
             self._positions[sid] = _validate_tick(tick, f"ticks_by_id[{sid}]")
+
+    def set_stale_goal_positions(self, ticks_by_id: Mapping[int, int]) -> None:
+        """Plant stale goal register values without moving present positions."""
+        for sid, tick in ticks_by_id.items():
+            if sid not in self._goal_positions:
+                raise KeyError(f"unknown servo_id {sid}")
+            self._goal_positions[sid] = _validate_tick(tick, f"ticks_by_id[{sid}]")
 
     def inject_disconnect(self) -> None:
         """Simulate an unexpected serial cable drop."""
@@ -638,6 +760,18 @@ class MockSo101Bus:
             if sid not in self._positions:
                 raise So101BusError(f"unknown servo_id {sid}")
         return ids
+
+    def _apply_goal_to_position(self, sid: int) -> None:
+        current = self._positions[sid]
+        goal = self._goal_positions[sid]
+        delta = goal - current
+        if self._max_ticks_per_write is not None and abs(delta) > self._max_ticks_per_write:
+            step = self._max_ticks_per_write if delta > 0 else -self._max_ticks_per_write
+            next_tick = current + step
+        else:
+            next_tick = goal
+        self._velocities[sid] = (next_tick - current) * STS3215_RAD_PER_TICK
+        self._positions[sid] = next_tick
 
     def connect(self) -> None:
         self.calls.append(("connect", None))
@@ -661,7 +795,11 @@ class MockSo101Bus:
         if self.fail_next_reads > 0:
             self.fail_next_reads -= 1
             raise So101BusError("injected read failure")
-        return {sid: self._positions[sid] for sid in ids}
+        return {
+            sid: self._positions[sid]
+            for sid in ids
+            if sid not in self.missing_position_servo_ids
+        }
 
     def read_present_velocities(
         self, servo_ids: Sequence[int] | None = None
@@ -690,24 +828,28 @@ class MockSo101Bus:
             self.fail_next_writes -= 1
             raise So101BusError("injected write failure")
         for sid, goal in validated.items():
-            current = self._positions[sid]
-            delta = goal - current
-            if self._max_ticks_per_write is not None and abs(delta) > self._max_ticks_per_write:
-                step = self._max_ticks_per_write if delta > 0 else -self._max_ticks_per_write
-                next_tick = current + step
-            else:
-                next_tick = goal
-            self._velocities[sid] = (next_tick - current) * STS3215_RAD_PER_TICK
-            self._positions[sid] = next_tick
+            self._goal_positions[sid] = goal
+            if self._torque_enabled[sid]:
+                self._apply_goal_to_position(sid)
 
     def set_torque_enabled(self, servo_ids: Sequence[int], enabled: bool) -> None:
         self._require_connected()
         ids = self._resolve_ids(servo_ids)
         flag = bool(enabled)
         self.calls.append(("set_torque_enabled", (ids, flag)))
+        failed: list[int] = []
         for sid in ids:
+            if sid in self.fail_torque_servo_ids:
+                failed.append(sid)
+                continue
             if flag:
+                if self.fail_torque_enable_on_servo == sid:
+                    raise So101BusError(f"injected torque-enable failure on servo {sid}")
+                was_enabled = self._torque_enabled[sid]
                 self._torque_enabled[sid] = True
+                if not was_enabled and self._goal_positions[sid] != self._positions[sid]:
+                    # Mirror real STS3215 behavior: enabling torque moves toward goal register.
+                    self._apply_goal_to_position(sid)
             else:
                 sticky = self.sticky_torque_off_remaining.get(sid, 0)
                 if sticky < 0:
@@ -718,11 +860,16 @@ class MockSo101Bus:
                     self._torque_enabled[sid] = True
                 else:
                     self._torque_enabled[sid] = False
+        if failed:
+            raise So101BusError(f"injected torque error on servo(s) {failed}")
 
     def read_torque_enabled(self, servo_ids: Sequence[int]) -> dict[int, bool]:
         self._require_connected()
         ids = self._resolve_ids(servo_ids)
         self.calls.append(("read_torque_enabled", ids))
+        for sid in ids:
+            if sid in self.fail_torque_servo_ids:
+                raise So101BusError(f"injected torque read failure on servo {sid}")
         return {sid: self._torque_enabled[sid] for sid in ids}
 
 
@@ -845,6 +992,10 @@ class FeetechSerialBus:
                 raise So101ProtocolError(
                     f"servo id mismatch: requested {servo_id}, received {reply.servo_id}"
                 )
+            if reply.error != 0:
+                raise So101ProtocolError(
+                    f"servo {servo_id} reported hardware error status {reply.error:#04x}"
+                )
             return reply
         except (So101BusError, So101ProtocolError):
             raise
@@ -864,7 +1015,11 @@ class FeetechSerialBus:
         self._transact(servo_id, STS3215_INST_WRITE, bytes((address,)) + data, expect_reply=True)
 
     def _resolve_ids(self, servo_ids: Sequence[int] | None) -> tuple[int, ...]:
-        return self._servo_ids if servo_ids is None else tuple(_validate_servo_id(s) for s in servo_ids)
+        return (
+            self._servo_ids
+            if servo_ids is None
+            else tuple(_validate_servo_id(s) for s in servo_ids)
+        )
 
     def read_present_positions(self, servo_ids: Sequence[int] | None = None) -> dict[int, int]:
         ids = self._resolve_ids(servo_ids)
@@ -916,6 +1071,19 @@ class FeetechSerialBus:
         ids = self._resolve_ids(servo_ids)
         payload = b"\x01" if enabled else b"\x00"
         with self._lock:
+            if not enabled:
+                # Per-servo fault isolation: one failing servo must never skip disabling the rest.
+                failed: dict[int, str] = {}
+                for sid in ids:
+                    try:
+                        self._write_register(sid, STS3215_REG_TORQUE_ENABLE, payload)
+                    except (So101BusError, So101ProtocolError) as exc:
+                        failed[sid] = str(exc)
+                if failed:
+                    raise So101BusError(
+                        f"failed to disable torque on servo(s) {sorted(failed)}: {failed}"
+                    )
+                return
             for sid in ids:
                 self._write_register(sid, STS3215_REG_TORQUE_ENABLE, payload)
 
@@ -923,17 +1091,27 @@ class FeetechSerialBus:
         ids = self._resolve_ids(servo_ids)
         with self._lock:
             result: dict[int, bool] = {}
+            failed: dict[int, str] = {}
             for sid in ids:
-                raw = self._read_register(sid, STS3215_REG_TORQUE_ENABLE, 1)
-                result[sid] = raw[0] != 0
+                try:
+                    raw = self._read_register(sid, STS3215_REG_TORQUE_ENABLE, 1)
+                    result[sid] = raw[0] != 0
+                except (So101BusError, So101ProtocolError) as exc:
+                    failed[sid] = str(exc)
+            if failed:
+                raise So101BusError(
+                    f"failed to read torque state on servo(s) {sorted(failed)}: {failed}"
+                )
             return result
 
 
 @runtime_checkable
 class CerulionTopicAdapter(Protocol):
-    """Transport adapter for publishing joint states and polling joint commands."""
+    """Transport adapter for publishing joint states, publishing commands, and polling commands."""
 
     def publish_joint_state(self, sample: JointStateSample) -> None: ...
+
+    def publish_joint_command(self, topic: str, command: JointCommand) -> None: ...
 
     def poll_joint_command(self) -> JointCommand | None: ...
 
@@ -945,6 +1123,7 @@ class InMemoryTopicAdapter:
 
     def __init__(self) -> None:
         self.published_states: list[JointStateSample] = []
+        self.published_commands: list[tuple[str, JointCommand]] = []
         self.recorded_commands: list[JointCommand] = []
         self._commands: deque[JointCommand] = deque()
         self.closed: bool = False
@@ -953,14 +1132,18 @@ class InMemoryTopicAdapter:
         """Enqueue an incoming ``JointCommand`` for the bridge to poll."""
         self._commands.append(command)
 
-    def record_command(self, command: JointCommand) -> None:
-        """Record a command sample (used by teleop/recording pipelines)."""
-        self.recorded_commands.append(command)
-
     def publish_joint_state(self, sample: JointStateSample) -> None:
         if self.closed:
             raise So101Error("InMemoryTopicAdapter is closed")
         self.published_states.append(sample)
+
+    def publish_joint_command(self, topic: str, command: JointCommand) -> None:
+        if self.closed:
+            raise So101Error("InMemoryTopicAdapter is closed")
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError("topic must be a non-empty string")
+        self.published_commands.append((topic, command))
+        self.recorded_commands.append(command)
 
     def poll_joint_command(self) -> JointCommand | None:
         if self.closed or not self._commands:
@@ -978,16 +1161,14 @@ class InMemoryTopicAdapter:
 class NativeTopicAdapter:
     """Topic adapter binding ``So101Bridge`` to ``cerulion.Session`` and optional ``BagWriter``.
 
-    Supports two wire modes:
-    - Typed mode (``schema`` provided or ``use_typed_schema=True`` when
-      ``cerulion.msgs.sensor_msgs.JointState`` is available): publishes and
-      receives ``sensor_msgs/JointState`` dictionaries/views.
-    - Raw JSON wire mode (fallback or ``use_typed_schema=False``): publishes
-      UTF-8 JSON payloads tagged with ``schema_hash``.
+    Native ``Publisher`` and ``Subscriber`` objects are thread-bound
+    (``#[pyclass(unsendable)]``). This adapter creates them lazily on first use
+    and records the owning thread id so cross-thread access raises a clear
+    ``So101Error``. Pass an unbound ``NativeTopicAdapter`` to
+    ``So101Bridge.start_background()`` so the worker thread owns the native handles.
 
-    When ``bag_writer`` is supplied, published states and polled commands are
-    also recorded via ``bag_writer.write_message(...)`` for Flashback/MCAP
-    replay.
+    When ``bag_writer`` is supplied, published states and commands are written
+    as complete 40-byte-header Cerulion wire frames matching ``BagWriter.write_message``.
     """
 
     def __init__(
@@ -1006,54 +1187,24 @@ class NativeTopicAdapter:
             raise ValueError("state_topic must be a non-empty string")
         if not isinstance(command_topic, str) or not command_topic.strip():
             raise ValueError("command_topic must be a non-empty string")
-        if session is None:
-            import cerulion
-
-            connect_fn = getattr(cerulion, "connect", None)
-            if connect_fn is None:
-                raise So101Error(
-                    "cerulion._native is not available; pass an explicit session or use InMemoryTopicAdapter"
-                )
-            session = connect_fn()
-
-        resolved_schema = schema
-        if resolved_schema is None and use_typed_schema:
-            import cerulion
-
-            msgs_mod = getattr(cerulion, "msgs", None)
-            sensor_msgs = getattr(msgs_mod, "sensor_msgs", None) if msgs_mod is not None else None
-            resolved_schema = getattr(sensor_msgs, "JointState", None)
-            if resolved_schema is None:
-                raise So101Error(
-                    "sensor_msgs.JointState schema is not available in this environment"
-                )
 
         self._session = session
         self._state_topic = state_topic
         self._command_topic = command_topic
-        self._schema = resolved_schema
+        self._schema = schema
+        self._use_typed_schema = bool(use_typed_schema)
         self._schema_hash = int(schema_hash)
+        self._subscriber_depth = subscriber_depth
         self._bag_writer = bag_writer
         self._closed = False
 
-        if self._schema is not None:
-            self._state_pub = session.publisher(state_topic, schema=self._schema)
-            self._cmd_sub = session.subscriber(
-                command_topic, depth=subscriber_depth, schema=self._schema
-            )
-        else:
-            self._state_pub = session.publisher(state_topic, schema_hash=self._schema_hash)
-            self._cmd_sub = session.subscriber(command_topic, depth=subscriber_depth)
-
-        if self._bag_writer is not None:
-            register_fn = getattr(self._bag_writer, "register_topic", None)
-            if callable(register_fn):
-                if self._schema is not None:
-                    register_fn(state_topic, self._schema)
-                    register_fn(command_topic, self._schema)
-                else:
-                    register_fn(state_topic, "sensor_msgs/JointState", self._schema_hash)
-                    register_fn(command_topic, "sensor_msgs/JointState", self._schema_hash)
+        # Lazily bound on first publish/poll on the owning thread.
+        self._bound_thread_id: int | None = None
+        self._state_pub: Any | None = None
+        self._cmd_sub: Any | None = None
+        self._cmd_pubs: dict[str, Any] = {}
+        self._registered_bag_topics: set[str] = set()
+        self._seq_by_topic: dict[str, int] = {}
 
     @property
     def state_topic(self) -> str:
@@ -1065,16 +1216,150 @@ class NativeTopicAdapter:
 
     @property
     def is_typed(self) -> bool:
-        return self._schema is not None
+        return self._schema is not None or self._use_typed_schema
 
-    def _record_bag_payload(self, topic: str, payload: bytes, stamp_ns: int) -> None:
+    @property
+    def bound_thread_id(self) -> int | None:
+        """Thread id owning the native handles, or ``None`` while unbound."""
+        return self._bound_thread_id
+
+    def _resolve_session_and_schema(self) -> tuple[Any, Any | None]:
+        session = self._session
+        if session is None:
+            import cerulion
+
+            connect_fn = getattr(cerulion, "connect", None)
+            if connect_fn is None:
+                raise So101Error(
+                    "cerulion._native is not available; pass an explicit session or use InMemoryTopicAdapter"
+                )
+            session = connect_fn()
+            self._session = session
+
+        if self._schema is None and self._use_typed_schema:
+            import cerulion
+
+            msgs_mod = getattr(cerulion, "msgs", None)
+            sensor_msgs = getattr(msgs_mod, "sensor_msgs", None) if msgs_mod is not None else None
+            resolved = getattr(sensor_msgs, "JointState", None)
+            if resolved is None:
+                raise So101Error(
+                    "sensor_msgs.JointState schema is not available in this environment"
+                )
+            self._schema = resolved
+        return session, self._schema
+
+    def _register_bag_topic(self, topic: str) -> None:
+        if self._bag_writer is None or topic in self._registered_bag_topics:
+            return
+        register_fn = getattr(self._bag_writer, "register_topic", None)
+        if callable(register_fn):
+            if self._schema is not None:
+                register_fn(topic, self._schema)
+            else:
+                register_fn(topic, "sensor_msgs/JointState", self._schema_hash)
+        self._registered_bag_topics.add(topic)
+
+    def _ensure_bound(self) -> None:
+        current_tid = threading.get_ident()
+        if self._bound_thread_id is not None:
+            if self._bound_thread_id != current_tid:
+                raise So101Error(
+                    f"NativeTopicAdapter is bound to thread {self._bound_thread_id} "
+                    f"and cannot be used from thread {current_tid}"
+                )
+            return
+
+        session, schema = self._resolve_session_and_schema()
+        if schema is not None:
+            self._state_pub = session.publisher(self._state_topic, schema=schema)
+            self._cmd_sub = session.subscriber(
+                self._command_topic, depth=self._subscriber_depth, schema=schema
+            )
+            pub_hash = getattr(self._state_pub, "schema_hash", None)
+            if isinstance(pub_hash, int):
+                self._schema_hash = pub_hash
+        else:
+            self._state_pub = session.publisher(
+                self._state_topic, schema_hash=self._schema_hash
+            )
+            self._cmd_sub = session.subscriber(
+                self._command_topic, depth=self._subscriber_depth
+            )
+
+        self._register_bag_topic(self._state_topic)
+        self._register_bag_topic(self._command_topic)
+        self._bound_thread_id = current_tid
+
+    def _next_sequence(self, topic: str) -> int:
+        seq = self._seq_by_topic.get(topic, 0)
+        self._seq_by_topic[topic] = seq + 1
+        return seq
+
+    def _encode_wire_frame(
+        self,
+        topic: str,
+        sample_or_cmd: JointStateSample | JointCommand,
+        *,
+        raw_payload: bytes | None = None,
+    ) -> bytes:
+        seq = self._next_sequence(topic)
+        stamp_ns = sample_or_cmd.stamp_ns
+        if self._schema is not None:
+            # Prefer real cerulion typed frame encoding when available.
+            schemas_obj = getattr(self._schema, "_schemas", None)
+            schema_name = getattr(self._schema, "_schema_name", None)
+            if schemas_obj is not None and isinstance(schema_name, str):
+                typed_mod: Any = importlib.import_module("cerulion._typed")
+                return bytes(
+                    typed_mod._encode_message(
+                        schemas_obj,
+                        schema_name,
+                        sample_or_cmd.to_ros_dict(),
+                        stamp_ns,
+                        sequence=seq,
+                    )
+                )
+            encode_fn = getattr(self._schema, "encode_frame", None)
+            if callable(encode_fn):
+                return bytes(
+                    encode_fn(
+                        sample_or_cmd.to_ros_dict(),
+                        timestamp_ns=stamp_ns,
+                        sequence=seq,
+                    )
+                )
+            payload = (
+                raw_payload
+                if raw_payload is not None
+                else sample_or_cmd.to_json().encode("utf-8")
+            )
+            return build_wire_frame(
+                self._schema_hash,
+                payload,
+                sequence=seq,
+                timestamp_ns=stamp_ns,
+            )
+
+        payload = (
+            raw_payload if raw_payload is not None else sample_or_cmd.to_json().encode("utf-8")
+        )
+        return build_wire_frame(
+            self._schema_hash,
+            payload,
+            sequence=seq,
+            timestamp_ns=stamp_ns,
+        )
+
+    def _record_bag_frame(self, topic: str, wire_frame: bytes, stamp_ns: int) -> None:
         if self._bag_writer is None:
             return
         if getattr(self._bag_writer, "closed", False):
             return
+        self._register_bag_topic(topic)
         self._bag_writer.write_message(
             topic,
-            payload,
+            wire_frame,
             log_time_ns=stamp_ns,
             publish_time_ns=stamp_ns,
         )
@@ -1082,17 +1367,46 @@ class NativeTopicAdapter:
     def publish_joint_state(self, sample: JointStateSample) -> None:
         if self._closed:
             raise So101Error("NativeTopicAdapter is closed")
+        self._ensure_bound()
+        assert self._state_pub is not None
         if self._schema is not None:
-            ros_dict = sample.to_ros_dict()
-            self._state_pub.publish(ros_dict, timestamp_ns=sample.stamp_ns)
+            self._state_pub.publish(sample.to_ros_dict(), timestamp_ns=sample.stamp_ns)
             if self._bag_writer is not None:
-                self._record_bag_payload(
-                    self._state_topic, sample.to_json().encode("utf-8"), sample.stamp_ns
-                )
+                wire = self._encode_wire_frame(self._state_topic, sample)
+                self._record_bag_frame(self._state_topic, wire, sample.stamp_ns)
         else:
             raw = sample.to_json().encode("utf-8")
             self._state_pub.publish(raw, timestamp_ns=sample.stamp_ns)
-            self._record_bag_payload(self._state_topic, raw, sample.stamp_ns)
+            if self._bag_writer is not None:
+                wire = self._encode_wire_frame(self._state_topic, sample, raw_payload=raw)
+                self._record_bag_frame(self._state_topic, wire, sample.stamp_ns)
+
+    def publish_joint_command(self, topic: str, command: JointCommand) -> None:
+        if self._closed:
+            raise So101Error("NativeTopicAdapter is closed")
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError("topic must be a non-empty string")
+        self._ensure_bound()
+        assert self._session is not None
+        pub = self._cmd_pubs.get(topic)
+        if pub is None:
+            if self._schema is not None:
+                pub = self._session.publisher(topic, schema=self._schema)
+            else:
+                pub = self._session.publisher(topic, schema_hash=self._schema_hash)
+            self._cmd_pubs[topic] = pub
+
+        if self._schema is not None:
+            pub.publish(command.to_ros_dict(), timestamp_ns=command.stamp_ns)
+            if self._bag_writer is not None:
+                wire = self._encode_wire_frame(topic, command)
+                self._record_bag_frame(topic, wire, command.stamp_ns)
+        else:
+            raw = command.to_json().encode("utf-8")
+            pub.publish(raw, timestamp_ns=command.stamp_ns)
+            if self._bag_writer is not None:
+                wire = self._encode_wire_frame(topic, command, raw_payload=raw)
+                self._record_bag_frame(topic, wire, command.stamp_ns)
 
     def _decode_frame(self, frame: Any) -> tuple[JointCommand, bytes]:
         try:
@@ -1113,7 +1427,9 @@ class NativeTopicAdapter:
                     velocity=tuple(float(v) for v in getattr(view, "velocity", ())),
                     effort=tuple(float(v) for v in getattr(view, "effort", ())),
                 )
-                raw = bytes(frame.raw) if hasattr(frame, "raw") else cmd.to_json().encode("utf-8")
+                raw = bytes(frame.raw) if hasattr(frame, "raw") else b""
+                if not _is_valid_wire_frame(raw, self._schema_hash):
+                    raw = self._encode_wire_frame(self._command_topic, cmd)
                 return cmd, raw
 
             if hasattr(frame, "to_bytes"):
@@ -1125,7 +1441,11 @@ class NativeTopicAdapter:
             else:
                 raise So101ProtocolError(f"unsupported frame type {type(frame).__name__}")
             cmd = JointCommand.from_json(raw_payload)
-            raw_for_bag = bytes(frame.raw) if hasattr(frame, "raw") else raw_payload
+            raw_for_bag = bytes(frame.raw) if hasattr(frame, "raw") else b""
+            if not _is_valid_wire_frame(raw_for_bag, self._schema_hash):
+                raw_for_bag = self._encode_wire_frame(
+                    self._command_topic, cmd, raw_payload=raw_payload
+                )
             return cmd, raw_for_bag
         finally:
             release_fn = getattr(frame, "release", None)
@@ -1135,13 +1455,15 @@ class NativeTopicAdapter:
     def poll_joint_command(self) -> JointCommand | None:
         if self._closed:
             return None
+        self._ensure_bound()
+        assert self._cmd_sub is not None
         latest_cmd: JointCommand | None = None
         while True:
             frame = self._cmd_sub.try_receive()
             if frame is None:
                 break
-            cmd, raw_for_bag = self._decode_frame(frame)
-            self._record_bag_payload(self._command_topic, raw_for_bag, cmd.stamp_ns)
+            cmd, wire_frame = self._decode_frame(frame)
+            self._record_bag_frame(self._command_topic, wire_frame, cmd.stamp_ns)
             latest_cmd = cmd
         return latest_cmd
 
@@ -1154,15 +1476,17 @@ class So101Bridge:
 
     Safety invariants:
     - Torque starts OFF and is never held while idle.
-    - ``disable_torque_verified()`` reads back every servo's torque register and
-      retries until all report OFF, raising ``So101TorqueOffError`` otherwise.
+    - ``disable_torque_verified()`` reads back every servo's torque register with
+      per-servo fault isolation and retries until all report OFF, raising
+      ``So101TorqueOffError`` otherwise.
     - Non-finite (NaN/Inf) targets raise ``So101SafetyError`` before any write.
     - Joint limits are enforced in ``clamp`` or ``reject`` mode, and every step
-      is slew-limited by ``JointCalibration.max_step_rad``.
-    - ``estop()`` latches immediately, disables torque verified, and blocks all
-      goal writes until ``clear_estop()`` is called.
+      is slew-limited by ``JointCalibration.max_step_rad`` from fresh feedback.
+    - Uncommanded joints are never energized on partial commands.
+    - ``estop()`` latches immediately under a shared lock, disables torque
+      verified, and blocks all goal writes until ``clear_estop()`` is called.
     - Command watchdog (``command_timeout_s``) automatically runs verified
-      torque-off when commands go stale.
+      torque-off when commands go stale (including when invalid commands arrive).
     """
 
     def __init__(
@@ -1220,12 +1544,13 @@ class So101Bridge:
         self._auto_reconnect = bool(auto_reconnect)
         self._max_reconnect_attempts = max_reconnect_attempts
 
+        self._lock = threading.RLock()
         self._started = False
         self._estopped = False
         self._estop_reason = ""
         self._torque_active = False
+        self._energized_servos: set[int] = set()
         self._last_command_ns: int | None = None
-        self._last_positions_rad: dict[int, float] = {}
         self._reconnect_count = 0
 
         self._bg_stop = threading.Event()
@@ -1246,15 +1571,18 @@ class So101Bridge:
 
     @property
     def is_estopped(self) -> bool:
-        return self._estopped
+        with self._lock:
+            return self._estopped
 
     @property
     def estop_reason(self) -> str:
-        return self._estop_reason
+        with self._lock:
+            return self._estop_reason
 
     @property
     def torque_active(self) -> bool:
-        return self._torque_active
+        with self._lock:
+            return self._torque_active
 
     @property
     def reconnect_count(self) -> int:
@@ -1265,53 +1593,55 @@ class So101Bridge:
         return self._bg_error
 
     def disable_torque_verified(self, max_retries: int | None = None) -> None:
-        """Disable torque on every servo and verify via readback until all report OFF."""
+        """Disable torque on every servo with per-servo fault isolation and readback check."""
         retries = self._torque_off_retries if max_retries is None else max_retries
-        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 1:
-            raise ValueError("max_retries must be an int >= 1")
-        remaining = list(self._servo_ids)
-        for attempt in range(1, retries + 1):
-            self._bus.set_torque_enabled(remaining, False)
-            states = self._bus.read_torque_enabled(remaining)
-            remaining = [sid for sid in remaining if states.get(sid, True)]
-            if not remaining:
-                self._torque_active = False
-                return
-            if attempt < retries and self._torque_off_retry_delay_s > 0.0:
-                time.sleep(self._torque_off_retry_delay_s)
-        raise So101TorqueOffError(
-            f"failed to verify torque-off for servo(s) {remaining} after {retries} attempt(s)",
-            failed_servo_ids=remaining,
-            attempts=retries,
-        )
+        with self._lock:
+            _disable_torque_verified_on_bus(
+                self._bus,
+                self._servo_ids,
+                max_retries=retries,
+                retry_delay_s=self._torque_off_retry_delay_s,
+                label="servo",
+            )
+            self._torque_active = False
+            self._energized_servos.clear()
 
     def start(self) -> None:
         """Connect the servo bus and verify all servos start with torque OFF."""
-        if not self._bus.is_connected:
-            self._bus.connect()
-        self.disable_torque_verified()
-        self._last_command_ns = None
-        self._started = True
+        with self._lock:
+            if not self._bus.is_connected:
+                self._bus.connect()
+            self.disable_torque_verified()
+            self._last_command_ns = None
+            self._started = True
 
     def stop(self) -> None:
         """Stop any background loop, verify torque OFF on all servos, and disconnect."""
-        self.stop_background()
-        torque_error: BaseException | None = None
+        bg_stop_error: BaseException | None = None
         try:
-            if self._bus.is_connected:
-                self.disable_torque_verified()
+            self.stop_background()
         except BaseException as exc:
-            torque_error = exc
-        finally:
-            self._started = False
-            self._last_command_ns = None
+            bg_stop_error = exc
+
+        torque_error: BaseException | None = None
+        with self._lock:
             try:
                 if self._bus.is_connected:
-                    self._bus.disconnect()
+                    self.disable_torque_verified()
+            except BaseException as exc:
+                torque_error = exc
             finally:
-                self._topics.close()
+                self._started = False
+                self._last_command_ns = None
+                try:
+                    if self._bus.is_connected:
+                        self._bus.disconnect()
+                finally:
+                    self._topics.close()
         if torque_error is not None:
             raise torque_error
+        if bg_stop_error is not None:
+            raise bg_stop_error
 
     def __enter__(self) -> Self:
         self.start()
@@ -1330,20 +1660,23 @@ class So101Bridge:
                 raise
 
     def estop(self, reason: str = "") -> None:
-        """Engage the latched e-stop and immediately perform verified torque-off."""
-        self._estopped = True
-        self._estop_reason = reason
-        self._last_command_ns = None
-        if self._bus.is_connected:
-            self.disable_torque_verified()
-        else:
-            self._torque_active = False
+        """Engage the latched e-stop under the bridge lock and immediately disable torque."""
+        with self._lock:
+            self._estopped = True
+            self._estop_reason = reason
+            self._last_command_ns = None
+            if self._bus.is_connected:
+                self.disable_torque_verified()
+            else:
+                self._torque_active = False
+                self._energized_servos.clear()
 
     def clear_estop(self) -> None:
         """Clear the latched e-stop. Torque remains OFF until a fresh valid command."""
-        self._estopped = False
-        self._estop_reason = ""
-        self._last_command_ns = None
+        with self._lock:
+            self._estopped = False
+            self._estop_reason = ""
+            self._last_command_ns = None
 
     def _try_reconnect(self) -> None:
         if not self._auto_reconnect or self._max_reconnect_attempts == 0:
@@ -1365,7 +1698,7 @@ class So101Bridge:
             f"failed to reconnect SO-101 bus after {self._max_reconnect_attempts} attempt(s): {last_exc}"
         ) from last_exc
 
-    def _read_state_sample(self, now_ns: int) -> JointStateSample:
+    def _read_state_sample(self, now_ns: int) -> tuple[JointStateSample, dict[int, int]]:
         raw_pos = self._bus.read_present_positions(self._servo_ids)
         raw_vel = self._bus.read_present_velocities(self._servo_ids)
         raw_load = self._bus.read_present_loads(self._servo_ids)
@@ -1377,12 +1710,11 @@ class So101Bridge:
             if cal.servo_id not in raw_pos:
                 raise So101BusError(f"missing position reading for servo {cal.servo_id}")
             pos_rad = cal.ticks_to_rad(raw_pos[cal.servo_id])
-            self._last_positions_rad[cal.servo_id] = pos_rad
             names.append(cal.name)
             positions.append(pos_rad)
             velocities.append(cal.direction * float(raw_vel.get(cal.servo_id, 0.0)))
             efforts.append(float(raw_load.get(cal.servo_id, 0.0)))
-        return JointStateSample(
+        sample = JointStateSample(
             stamp_ns=now_ns,
             frame_id=self._frame_id,
             name=tuple(names),
@@ -1390,6 +1722,7 @@ class So101Bridge:
             velocity=tuple(velocities),
             effort=tuple(efforts),
         )
+        return sample, raw_pos
 
     def _validate_and_plan_ticks(
         self,
@@ -1411,7 +1744,12 @@ class So101Bridge:
             cal = self._cal_by_name.get(joint_name)
             if cal is None:
                 raise So101SafetyError(f"unknown joint {joint_name!r}")
+            if cal.servo_id not in current_rad_by_id:
+                raise So101BusError(
+                    f"missing fresh position feedback for servo {cal.servo_id} ({joint_name!r})"
+                )
             target = _validate_finite_float(raw_target, f"command[{joint_name!r}]")
+            # 1. Enforce soft limits on the requested target FIRST.
             if target < cal.min_rad or target > cal.max_rad:
                 if self._limit_mode == "reject":
                     raise So101SafetyError(
@@ -1419,72 +1757,129 @@ class So101Bridge:
                         f"[{cal.min_rad:.4f}, {cal.max_rad:.4f}]"
                     )
                 target = cal.clamp_rad(target)
-            current = current_rad_by_id.get(cal.servo_id, target)
+            # 2. Slew-limit from fresh present position toward clamped target.
+            # Never re-clamp after slew: if present_rad is outside soft limits,
+            # stepping by max_step_rad toward the safe region prevents an abrupt jump.
+            current = current_rad_by_id[cal.servo_id]
             delta = target - current
             if abs(delta) > cal.max_step_rad:
                 target = current + (cal.max_step_rad if delta > 0.0 else -cal.max_step_rad)
-                target = cal.clamp_rad(target)
             ticks_by_id[cal.servo_id] = cal.rad_to_ticks(target, clamp=True)
         return ticks_by_id
+
+    def _enforce_watchdog_locked(self, ts_ns: int) -> None:
+        if self._torque_active:
+            if (
+                self._last_command_ns is None
+                or (ts_ns - self._last_command_ns) >= self._command_timeout_ns
+            ):
+                self.disable_torque_verified()
+                self._last_command_ns = None
 
     def apply_command(
         self,
         command: JointCommand,
         *,
         now_ns: int | None = None,
+        _fresh_positions_ticks: Mapping[int, int] | None = None,
     ) -> dict[int, int]:
-        """Validate, limit, slew-clamp, and write a ``JointCommand`` to the servos."""
-        ts_ns = time.monotonic_ns() if now_ns is None else _validate_non_negative_int(now_ns, "now_ns")
-        if not self._bus.is_connected:
-            raise So101BusError("cannot apply command while SO-101 bus is disconnected")
-        if not self._last_positions_rad:
-            raw_pos = self._bus.read_present_positions(self._servo_ids)
-            for cal in self._calibrations:
-                if cal.servo_id in raw_pos:
-                    self._last_positions_rad[cal.servo_id] = cal.ticks_to_rad(raw_pos[cal.servo_id])
-        ticks_by_id = self._validate_and_plan_ticks(command, self._last_positions_rad)
-        if not self._torque_active:
-            self._bus.set_torque_enabled(self._servo_ids, True)
-            self._torque_active = True
-        self._bus.write_goal_positions(ticks_by_id)
-        self._last_command_ns = ts_ns
-        return ticks_by_id
+        """Validate, limit, slew-clamp from fresh feedback, and write a ``JointCommand``."""
+        ts_ns = (
+            time.monotonic_ns()
+            if now_ns is None
+            else _validate_non_negative_int(now_ns, "now_ns")
+        )
+        with self._lock:
+            if not self._bus.is_connected:
+                raise So101BusError("cannot apply command while SO-101 bus is disconnected")
+            if self._estopped:
+                detail = f" ({self._estop_reason})" if self._estop_reason else ""
+                raise So101SafetyError(f"e-stop is latched{detail}; call clear_estop() to resume")
+
+            # Always plan slew against fresh present positions, never stale cached state.
+            raw_pos = (
+                dict(_fresh_positions_ticks)
+                if _fresh_positions_ticks is not None
+                else self._bus.read_present_positions(self._servo_ids)
+            )
+            current_rad_by_id = {
+                cal.servo_id: cal.ticks_to_rad(raw_pos[cal.servo_id])
+                for cal in self._calibrations
+                if cal.servo_id in raw_pos
+            }
+            ticks_by_id = self._validate_and_plan_ticks(command, current_rad_by_id)
+
+            # Only energize commanded servos; seed their goal registers with fresh
+            # present positions BEFORE enabling torque so stale goals never cause a jump.
+            newly_energized = [
+                sid for sid in ticks_by_id if sid not in self._energized_servos
+            ]
+            try:
+                if newly_energized:
+                    seed_present = {sid: raw_pos[sid] for sid in newly_energized}
+                    self._bus.write_goal_positions(seed_present)
+                    self._torque_active = True
+                    self._energized_servos.update(newly_energized)
+                    self._bus.set_torque_enabled(newly_energized, True)
+                self._bus.write_goal_positions(ticks_by_id)
+            except BaseException:
+                if self._bus.is_connected:
+                    try:
+                        self.disable_torque_verified()
+                    except BaseException:
+                        pass
+                raise
+
+            self._last_command_ns = ts_ns
+            return ticks_by_id
 
     def step(self, *, now_ns: int | None = None) -> JointStateSample:
-        """Execute one deterministic control cycle: read state, publish, poll/apply command or watchdog."""
-        ts_ns = time.monotonic_ns() if now_ns is None else _validate_non_negative_int(now_ns, "now_ns")
-        try:
-            sample = self._read_state_sample(ts_ns)
-        except So101BusError:
-            self._try_reconnect()
-            sample = self._read_state_sample(ts_ns)
-
-        self._topics.publish_joint_state(sample)
-
-        cmd = self._topics.poll_joint_command()
-        if cmd is not None:
-            if self._estopped:
-                if self._torque_active:
-                    self.disable_torque_verified()
-                return sample
+        """Execute one deterministic control cycle: read state, publish, poll/apply or watchdog."""
+        ts_ns = (
+            time.monotonic_ns()
+            if now_ns is None
+            else _validate_non_negative_int(now_ns, "now_ns")
+        )
+        with self._lock:
             try:
-                self.apply_command(cmd, now_ns=ts_ns)
+                sample, raw_pos = self._read_state_sample(ts_ns)
             except So101BusError:
                 self._try_reconnect()
-                raise
-            return sample
+                sample, raw_pos = self._read_state_sample(ts_ns)
 
-        # Idle / watchdog enforcement: never hold torque after command_timeout_s.
-        if self._torque_active:
-            if self._last_command_ns is None or (ts_ns - self._last_command_ns) >= self._command_timeout_ns:
-                self.disable_torque_verified()
-                self._last_command_ns = None
-        return sample
+            self._topics.publish_joint_state(sample)
+
+            cmd = self._topics.poll_joint_command()
+            if cmd is not None:
+                if self._estopped:
+                    if self._torque_active:
+                        self.disable_torque_verified()
+                    return sample
+                try:
+                    self.apply_command(cmd, now_ns=ts_ns, _fresh_positions_ticks=raw_pos)
+                except So101SafetyError:
+                    # Rejected commands must never keep stale torque alive past watchdog timeout.
+                    self._enforce_watchdog_locked(ts_ns)
+                    raise
+                except So101BusError:
+                    self._try_reconnect()
+                    raise
+                return sample
+
+            # Idle / watchdog enforcement: never hold torque after command_timeout_s.
+            self._enforce_watchdog_locked(ts_ns)
+            return sample
 
     def start_background(self) -> None:
         """Start a background thread stepping the bridge at ``rate_hz``."""
         if self._bg_thread is not None and self._bg_thread.is_alive():
             return
+        bound_tid = getattr(self._topics, "bound_thread_id", None)
+        if bound_tid is not None:
+            raise So101Error(
+                f"topic adapter is already bound to thread {bound_tid}; "
+                "pass an unbound NativeTopicAdapter to start_background()"
+            )
         if not self._started:
             self.start()
         self._bg_stop.clear()
@@ -1502,12 +1897,13 @@ class So101Bridge:
             except BaseException as exc:
                 self._bg_error = exc
             finally:
-                if self._bus.is_connected and self._torque_active:
-                    try:
-                        self.disable_torque_verified()
-                    except BaseException as exc:
-                        if self._bg_error is None:
-                            self._bg_error = exc
+                with self._lock:
+                    if self._bus.is_connected and self._torque_active:
+                        try:
+                            self.disable_torque_verified()
+                        except BaseException as exc:
+                            if self._bg_error is None:
+                                self._bg_error = exc
 
         self._bg_thread = threading.Thread(
             target=_loop, name="cerulion-so101-bridge", daemon=True
@@ -1515,12 +1911,20 @@ class So101Bridge:
         self._bg_thread.start()
 
     def stop_background(self, *, timeout_s: float = 2.0) -> None:
-        """Stop the background loop thread if running."""
+        """Stop the background loop thread if running; keeps handle if join times out."""
         self._bg_stop.set()
         thread = self._bg_thread
-        self._bg_thread = None
-        if thread is not None and thread.is_alive():
+        if thread is None:
+            return
+        if thread is threading.current_thread():
+            return
+        if thread.is_alive():
             thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            raise So101Error(
+                f"SO-101 background thread did not stop within {timeout_s:.3f}s"
+            )
+        self._bg_thread = None
 
 
 class So101TeleopBridge:
@@ -1539,6 +1943,7 @@ class So101TeleopBridge:
         *,
         leader_calibrations: Sequence[JointCalibration] | None = None,
         leader_topics: CerulionTopicAdapter | None = None,
+        command_topic: str = DEFAULT_JOINT_COMMANDS_TOPIC,
         leader_frame_id: str = "so101_leader_base",
         torque_off_retries: int = DEFAULT_TORQUE_OFF_RETRIES,
     ) -> None:
@@ -1548,6 +1953,8 @@ class So101TeleopBridge:
             or torque_off_retries < 1
         ):
             raise ValueError("torque_off_retries must be an int >= 1")
+        if not isinstance(command_topic, str) or not command_topic.strip():
+            raise ValueError("command_topic must be a non-empty string")
         self._leader_bus = leader_bus
         self._follower = follower
         self._leader_calibrations = _validate_calibrations(
@@ -1557,8 +1964,10 @@ class So101TeleopBridge:
             c.servo_id for c in self._leader_calibrations
         )
         self._leader_topics = leader_topics
+        self._command_topic = command_topic
         self._leader_frame_id = leader_frame_id
         self._torque_off_retries = torque_off_retries
+        self._lock = threading.RLock()
         self._started = False
 
     @property
@@ -1570,48 +1979,47 @@ class So101TeleopBridge:
         return self._follower
 
     def disable_leader_torque_verified(self, max_retries: int | None = None) -> None:
-        """Verify that every leader servo has torque OFF."""
+        """Verify that every leader servo has torque OFF with per-servo fault isolation."""
         retries = self._torque_off_retries if max_retries is None else max_retries
-        remaining = list(self._leader_servo_ids)
-        for _ in range(retries):
-            self._leader_bus.set_torque_enabled(remaining, False)
-            states = self._leader_bus.read_torque_enabled(remaining)
-            remaining = [sid for sid in remaining if states.get(sid, True)]
-            if not remaining:
-                return
-        raise So101TorqueOffError(
-            f"leader servo(s) {remaining} failed verified torque-off after {retries} attempt(s)",
-            failed_servo_ids=remaining,
-            attempts=retries,
-        )
+        with self._lock:
+            _disable_torque_verified_on_bus(
+                self._leader_bus,
+                self._leader_servo_ids,
+                max_retries=retries,
+                label="leader servo",
+            )
 
     def start(self) -> None:
         """Connect leader and follower, verifying torque OFF on both."""
-        if not self._leader_bus.is_connected:
-            self._leader_bus.connect()
-        self.disable_leader_torque_verified()
-        if not self._follower.is_started:
-            self._follower.start()
-        self._started = True
+        with self._lock:
+            if not self._leader_bus.is_connected:
+                self._leader_bus.connect()
+            self.disable_leader_torque_verified()
+            if not self._follower.is_started:
+                self._follower.start()
+            self._started = True
 
     def stop(self) -> None:
-        """Verify torque OFF on both arms and disconnect cleanly."""
+        """Stop follower FIRST, then leader; always attempt both even if one raises."""
         errors: list[BaseException] = []
-        try:
-            if self._leader_bus.is_connected:
-                self.disable_leader_torque_verified()
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            if self._leader_bus.is_connected:
-                self._leader_bus.disconnect()
-            if self._leader_topics is not None:
-                self._leader_topics.close()
-        try:
-            self._follower.stop()
-        except BaseException as exc:
-            errors.append(exc)
-        self._started = False
+        with self._lock:
+            try:
+                self._follower.stop()
+            except BaseException as exc:
+                errors.append(exc)
+            try:
+                if self._leader_bus.is_connected:
+                    self.disable_leader_torque_verified()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                try:
+                    if self._leader_bus.is_connected:
+                        self._leader_bus.disconnect()
+                finally:
+                    if self._leader_topics is not None:
+                        self._leader_topics.close()
+            self._started = False
         if errors:
             raise errors[0]
 
@@ -1632,62 +2040,92 @@ class So101TeleopBridge:
                 raise
 
     def estop(self, reason: str = "") -> None:
-        """Engage follower e-stop and re-verify leader torque OFF."""
-        if self._leader_bus.is_connected:
-            self.disable_leader_torque_verified()
-        self._follower.estop(reason=reason)
+        """Engage follower e-stop FIRST, then re-verify leader torque OFF."""
+        errors: list[BaseException] = []
+        with self._lock:
+            try:
+                self._follower.estop(reason=reason)
+            except BaseException as exc:
+                errors.append(exc)
+            try:
+                if self._leader_bus.is_connected:
+                    self.disable_leader_torque_verified()
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
 
     def clear_estop(self) -> None:
         """Clear follower e-stop."""
-        self._follower.clear_estop()
+        with self._lock:
+            self._follower.clear_estop()
 
     def step(self, *, now_ns: int | None = None) -> tuple[JointStateSample, JointStateSample]:
         """Read leader state, ensure leader torque stays OFF, and mirror to follower."""
-        ts_ns = time.monotonic_ns() if now_ns is None else _validate_non_negative_int(now_ns, "now_ns")
-        leader_torque = self._leader_bus.read_torque_enabled(self._leader_servo_ids)
-        if any(leader_torque.get(sid, False) for sid in self._leader_servo_ids):
-            self.disable_leader_torque_verified()
-
-        raw_pos = self._leader_bus.read_present_positions(self._leader_servo_ids)
-        raw_vel = self._leader_bus.read_present_velocities(self._leader_servo_ids)
-        raw_load = self._leader_bus.read_present_loads(self._leader_servo_ids)
-
-        names: list[str] = []
-        positions: list[float] = []
-        velocities: list[float] = []
-        efforts: list[float] = []
-        for cal in self._leader_calibrations:
-            if cal.servo_id not in raw_pos:
-                raise So101BusError(f"missing leader position for servo {cal.servo_id}")
-            names.append(cal.name)
-            positions.append(cal.ticks_to_rad(raw_pos[cal.servo_id]))
-            velocities.append(cal.direction * float(raw_vel.get(cal.servo_id, 0.0)))
-            efforts.append(float(raw_load.get(cal.servo_id, 0.0)))
-
-        leader_sample = JointStateSample(
-            stamp_ns=ts_ns,
-            frame_id=self._leader_frame_id,
-            name=tuple(names),
-            position=tuple(positions),
-            velocity=tuple(velocities),
-            effort=tuple(efforts),
+        ts_ns = (
+            time.monotonic_ns()
+            if now_ns is None
+            else _validate_non_negative_int(now_ns, "now_ns")
         )
-        if self._leader_topics is not None:
-            self._leader_topics.publish_joint_state(leader_sample)
+        with self._lock:
+            try:
+                leader_torque = self._leader_bus.read_torque_enabled(self._leader_servo_ids)
+                if any(leader_torque.get(sid, False) for sid in self._leader_servo_ids):
+                    self.disable_leader_torque_verified()
 
-        cmd = JointCommand(
-            stamp_ns=ts_ns,
-            frame_id=self._leader_frame_id,
-            name=leader_sample.name,
-            position=leader_sample.position,
-        )
-        if isinstance(self._leader_topics, InMemoryTopicAdapter):
-            self._leader_topics.record_command(cmd)
+                raw_pos = self._leader_bus.read_present_positions(self._leader_servo_ids)
+                raw_vel = self._leader_bus.read_present_velocities(self._leader_servo_ids)
+                raw_load = self._leader_bus.read_present_loads(self._leader_servo_ids)
+            except (So101BusError, So101ProtocolError):
+                # Leader dropped or failed: release follower torque immediately so it never hangs energized.
+                if self._follower.torque_active:
+                    try:
+                        self._follower.disable_torque_verified()
+                    except BaseException:
+                        pass
+                raise
 
-        if not self._follower.is_estopped:
-            self._follower.apply_command(cmd, now_ns=ts_ns)
-        follower_sample = self._follower.step(now_ns=ts_ns)
-        return leader_sample, follower_sample
+            names: list[str] = []
+            positions: list[float] = []
+            velocities: list[float] = []
+            efforts: list[float] = []
+            for cal in self._leader_calibrations:
+                if cal.servo_id not in raw_pos:
+                    if self._follower.torque_active:
+                        try:
+                            self._follower.disable_torque_verified()
+                        except BaseException:
+                            pass
+                    raise So101BusError(f"missing leader position for servo {cal.servo_id}")
+                names.append(cal.name)
+                positions.append(cal.ticks_to_rad(raw_pos[cal.servo_id]))
+                velocities.append(cal.direction * float(raw_vel.get(cal.servo_id, 0.0)))
+                efforts.append(float(raw_load.get(cal.servo_id, 0.0)))
+
+            leader_sample = JointStateSample(
+                stamp_ns=ts_ns,
+                frame_id=self._leader_frame_id,
+                name=tuple(names),
+                position=tuple(positions),
+                velocity=tuple(velocities),
+                effort=tuple(efforts),
+            )
+            cmd = JointCommand(
+                stamp_ns=ts_ns,
+                frame_id=self._leader_frame_id,
+                name=leader_sample.name,
+                position=leader_sample.position,
+            )
+            if self._leader_topics is not None:
+                self._leader_topics.publish_joint_state(leader_sample)
+                self._leader_topics.publish_joint_command(self._command_topic, cmd)
+            else:
+                self._follower._topics.publish_joint_command(self._command_topic, cmd)
+
+            if not self._follower.is_estopped:
+                self._follower.apply_command(cmd, now_ns=ts_ns)
+            follower_sample = self._follower.step(now_ns=ts_ns)
+            return leader_sample, follower_sample
 
 
 __all__ = [
@@ -1700,6 +2138,7 @@ __all__ = [
     "SO101_JOINT_NAMES",
     "SO101_JSON_SCHEMA_HASH",
     "SO101_SERVO_IDS",
+    "SO101_WIRE_HEADER_SIZE",
     "STS3215_BROADCAST_ID",
     "STS3215_CENTER_TICK",
     "STS3215_DEFAULT_BAUDRATE",
@@ -1734,6 +2173,7 @@ __all__ = [
     "So101TeleopBridge",
     "So101TorqueOffError",
     "Sts3215Packet",
+    "build_wire_frame",
     "decode_sts3215_packet",
     "decode_sts3215_signed",
     "default_so101_calibrations",

@@ -7,6 +7,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from cerulion.so101 import (
     SO101_JOINT_NAMES,
     SO101_JSON_SCHEMA_HASH,
     SO101_SERVO_IDS,
+    SO101_WIRE_HEADER_SIZE,
     STS3215_CENTER_TICK,
     STS3215_INST_PING,
     STS3215_INST_READ,
@@ -50,6 +52,7 @@ from cerulion.so101 import (
     So101TeleopBridge,
     So101TorqueOffError,
     Sts3215Packet,
+    build_wire_frame,
     decode_sts3215_packet,
     decode_sts3215_signed,
     default_so101_calibrations,
@@ -58,6 +61,27 @@ from cerulion.so101 import (
     sts3215_checksum,
     ticks_to_rad,
 )
+
+
+def _assert_valid_wire_frame(
+    raw: bytes,
+    *,
+    expected_schema_hash: int,
+    expected_timestamp_ns: int,
+    expected_sequence: int | None = None,
+) -> bytes:
+    """Assert ``raw`` is a valid 40-byte-header Cerulion wire frame and return its payload."""
+    assert len(raw) >= SO101_WIRE_HEADER_SIZE
+    schema_hash, total_size, _off_tbl, _off_cnt, seq, ts_ns, step_tag = struct.unpack_from(
+        "<QIIIIQQ", raw
+    )
+    assert schema_hash == expected_schema_hash
+    assert total_size == len(raw)
+    assert ts_ns == expected_timestamp_ns
+    assert step_tag == 0
+    if expected_sequence is not None:
+        assert seq == expected_sequence
+    return raw[SO101_WIRE_HEADER_SIZE:]
 
 
 def test_exports_and_pure_python_import_without_native() -> None:
@@ -138,23 +162,19 @@ def test_encoder_math_and_calibration_direction_offset() -> None:
 
 
 def test_sts3215_packet_encode_decode_checksum_and_signed() -> None:
-    # Hand-computed PING packet for servo 1: FF FF 01 02 01 FB
     ping = encode_sts3215_packet(1, STS3215_INST_PING)
     assert ping == bytes((0xFF, 0xFF, 0x01, 0x02, 0x01, 0xFB))
     assert sts3215_checksum(bytes((0x01, 0x02, 0x01))) == 0xFB
 
-    # Hand-computed status packet from servo 3 returning 2 bytes [0x00, 0x08] (tick 2048).
     body = bytes((0x03, 0x04, 0x00, 0x00, 0x08))
     frame = b"\xff\xff" + body + bytes((sts3215_checksum(body),))
     decoded = decode_sts3215_packet(frame)
     assert decoded == Sts3215Packet(servo_id=3, error=0, params=b"\x00\x08")
 
-    # Corrupted checksum must be rejected.
     bad_crc = frame[:-1] + bytes((frame[-1] ^ 0xFF,))
     with pytest.raises(So101ProtocolError, match="checksum mismatch"):
         decode_sts3215_packet(bad_crc)
 
-    # Bad header and truncated frames must be rejected.
     with pytest.raises(So101ProtocolError, match="header"):
         decode_sts3215_packet(b"\x00\xff\x01\x02\x00\xfc")
     with pytest.raises(So101ProtocolError, match="too short"):
@@ -162,7 +182,6 @@ def test_sts3215_packet_encode_decode_checksum_and_signed() -> None:
     with pytest.raises(So101ProtocolError, match="length mismatch"):
         decode_sts3215_packet(frame + b"\x00")
 
-    # Sign-magnitude decoding for Feetech speed (bit 15) and load (bit 10).
     assert decode_sts3215_signed(250, sign_bit=15) == 250
     assert decode_sts3215_signed((1 << 15) | 250, sign_bit=15) == -250
     assert decode_sts3215_signed(500, sign_bit=10) == 500
@@ -175,6 +194,8 @@ class _FakeSerialPort:
     def __init__(self) -> None:
         self.is_open = True
         self.closed = False
+        self.silent_servo_ids: set[int] = set()
+        self.error_bits_by_servo: dict[int, int] = {}
         self.registers: dict[int, bytearray] = {
             sid: bytearray(0x50) for sid in SO101_SERVO_IDS
         }
@@ -190,13 +211,15 @@ class _FakeSerialPort:
 
     def write(self, data: bytes) -> int:
         pkt = decode_sts3215_packet(data)
-        # Note: in instruction packets, pkt.error holds the instruction byte.
+        if pkt.servo_id in self.silent_servo_ids:
+            return len(data)
         inst = pkt.error
+        err_byte = self.error_bits_by_servo.get(pkt.servo_id, 0x00)
         reg_mem = self.registers[pkt.servo_id]
         if inst == STS3215_INST_READ:
             addr, length = pkt.params[0], pkt.params[1]
             reply_params = bytes(reg_mem[addr : addr + length])
-            reply = encode_sts3215_packet(pkt.servo_id, 0x00, reply_params)
+            reply = encode_sts3215_packet(pkt.servo_id, err_byte, reply_params)
             self._rx.extend(reply)
         elif inst == STS3215_INST_WRITE:
             addr = pkt.params[0]
@@ -204,7 +227,7 @@ class _FakeSerialPort:
             reg_mem[addr : addr + len(payload)] = payload
             if addr == STS3215_REG_GOAL_POSITION and len(payload) == 2:
                 reg_mem[STS3215_REG_PRESENT_POSITION : STS3215_REG_PRESENT_POSITION + 2] = payload
-            reply = encode_sts3215_packet(pkt.servo_id, 0x00, b"")
+            reply = encode_sts3215_packet(pkt.servo_id, err_byte, b"")
             self._rx.extend(reply)
         return len(data)
 
@@ -218,7 +241,7 @@ class _FakeSerialPort:
         self.closed = True
 
 
-def test_feetech_serial_bus_framing_and_port_release() -> None:
+def test_feetech_serial_bus_framing_error_byte_and_fault_isolation() -> None:
     fake_port = _FakeSerialPort()
     bus = FeetechSerialBus(
         "/dev/tty.fake-so101",
@@ -229,18 +252,26 @@ def test_feetech_serial_bus_framing_and_port_release() -> None:
     assert bus.is_connected is True
 
     assert bus.read_present_positions([1, 2]) == {1: 2048, 2: 2048}
-    vels = bus.read_present_velocities([1])
-    assert vels[1] == pytest.approx(-128 * STS3215_RAD_PER_TICK)
-    loads = bus.read_present_loads([1])
-    assert loads[1] == pytest.approx(0.25)
+    assert bus.read_present_velocities([1])[1] == pytest.approx(-128 * STS3215_RAD_PER_TICK)
+    assert bus.read_present_loads([1])[1] == pytest.approx(0.25)
 
-    bus.set_torque_enabled([1, 2], True)
-    assert bus.read_torque_enabled([1, 2]) == {1: True, 2: True}
+    bus.set_torque_enabled([1, 2, 3], True)
+    assert bus.read_torque_enabled([1, 2, 3]) == {1: True, 2: True, 3: True}
     bus.write_goal_positions({1: 2200, 2: 1900})
     assert bus.read_present_positions([1, 2]) == {1: 2200, 2: 1900}
 
-    bus.set_torque_enabled([1, 2], False)
-    assert bus.read_torque_enabled([1, 2]) == {1: False, 2: False}
+    # Regression [G12]: non-zero servo hardware error bit must raise So101ProtocolError.
+    fake_port.error_bits_by_servo[1] = 0x04
+    with pytest.raises(So101ProtocolError, match="servo 1.*0x04"):
+        bus.read_present_positions([1])
+    fake_port.error_bits_by_servo.clear()
+
+    # Regression [G2/D2]: one silent servo during torque-off must not skip disabling the others.
+    fake_port.silent_servo_ids.add(2)
+    with pytest.raises(So101BusError, match="2"):
+        bus.set_torque_enabled([1, 2, 3], False)
+    assert fake_port.registers[1][STS3215_REG_TORQUE_ENABLE] == 0
+    assert fake_port.registers[3][STS3215_REG_TORQUE_ENABLE] == 0
 
     bus.disconnect()
     assert bus.is_connected is False
@@ -273,17 +304,14 @@ def test_state_publish_command_poll_limits_slew_and_non_finite_rejection() -> No
     bus = MockSo101Bus()
     topics = InMemoryTopicAdapter()
     with So101Bridge(bus, topics, limit_mode="clamp") as bridge:
-        # Torque must start OFF while idle.
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
-        # Step with no command keeps torque OFF and publishes state.
         s0 = bridge.step(now_ns=1_000_000_000)
         assert s0.name == SO101_JOINT_NAMES
         assert len(topics.published_states) == 1
         assert bridge.torque_active is False
 
-        # Push an out-of-range target: clamp mode clamps to max_rad and then slew-clamps to max_step_rad.
         topics.push_command(
             JointCommand(
                 stamp_ns=1_020_000_000,
@@ -295,10 +323,8 @@ def test_state_publish_command_poll_limits_slew_and_non_finite_rejection() -> No
         assert bridge.torque_active is True
         pan_cal = bridge.calibrations[0]
         pan_pos_rad = pan_cal.ticks_to_rad(bus.positions[1])
-        # Started at 0.0 rad, max_step_rad=0.15 => moved by at most 0.15 rad.
         assert pan_pos_rad == pytest.approx(pan_cal.max_step_rad, abs=STS3215_RAD_PER_TICK)
 
-        # NaN, +Inf, -Inf, and bool targets must be rejected before any bus write.
         prev_writes = [c for c in bus.calls if c[0] == "write_goal_positions"]
         for bad_val in (float("nan"), float("inf"), float("-inf"), True):
             with pytest.raises(So101SafetyError):
@@ -312,9 +338,89 @@ def test_state_publish_command_poll_limits_slew_and_non_finite_rejection() -> No
                 )
         assert len([c for c in bus.calls if c[0] == "write_goal_positions"]) == len(prev_writes)
 
-    # Context-manager exit verifies torque OFF and disconnects.
     assert all(not v for v in bus.torque_states.values())
     assert bus.is_connected is False
+
+
+def test_stale_goal_never_moves_uncommanded_joints_on_torque_enable() -> None:
+    """Regression [G3/D3]: partial command must not energize or jump uncommanded joints."""
+    bus = MockSo101Bus()
+    # Plant stale goal registers far from present (2048) on servos 1 and 2 while torque is OFF.
+    bus.set_stale_goal_positions({1: 3500, 2: 3500})
+    topics = InMemoryTopicAdapter()
+    with So101Bridge(bus, topics, limit_mode="clamp") as bridge:
+        bridge.apply_command(
+            JointCommand(stamp_ns=100, name=("shoulder_pan",), position=(0.05,)),
+            now_ns=100,
+        )
+        # Servo 1 moved safely to ~0.05 rad (NOT stale 3500).
+        pan_cal = bridge.calibrations[0]
+        assert bus.positions[1] == pan_cal.rad_to_ticks(0.05)
+        assert bus.torque_states[1] is True
+        # Uncommanded servo 2 stayed OFF and stayed at 2048 (never jumped to stale 3500).
+        assert bus.torque_states[2] is False
+        assert bus.positions[2] == STS3215_CENTER_TICK
+
+
+def test_slew_plans_from_fresh_feedback_and_rejects_missing_feedback() -> None:
+    """Regression [G4/D8]: apply_command reads fresh positions and rejects missing joints."""
+    bus = MockSo101Bus()
+    topics = InMemoryTopicAdapter()
+    with So101Bridge(bus, topics, limit_mode="clamp") as bridge:
+        # Externally move joint 1 to 1.0 rad without calling step().
+        pan_cal = bridge.calibrations[0]
+        bus.set_present_positions({1: pan_cal.rad_to_ticks(1.0)})
+        bridge.apply_command(
+            JointCommand(stamp_ns=100, name=("shoulder_pan",), position=(1.5,)),
+            now_ns=100,
+        )
+        # Must slew from fresh 1.0 rad by max_step_rad (0.15) -> 1.15 rad, NOT from stale 0.0 -> 0.15.
+        assert pan_cal.ticks_to_rad(bus.positions[1]) == pytest.approx(
+            1.15, abs=STS3215_RAD_PER_TICK
+        )
+
+        # Missing feedback for a commanded joint must raise, not fall back to target.
+        bus.missing_position_servo_ids.add(1)
+        with pytest.raises(So101BusError, match="missing fresh position feedback"):
+            bridge.apply_command(
+                JointCommand(stamp_ns=200, name=("shoulder_pan",), position=(1.2,)),
+                now_ns=200,
+            )
+
+
+def test_soft_limit_clamp_never_overrides_slew_bound() -> None:
+    """Regression [G5]: starting outside soft limits must step by max_step_rad, not jump."""
+    bus = MockSo101Bus()
+    pan_cal = default_so101_calibrations()[0]  # min_rad=-1.92, max_step_rad=0.15
+    bus.set_present_positions({1: pan_cal.rad_to_ticks(-2.5)})
+    topics = InMemoryTopicAdapter()
+    with So101Bridge(bus, topics, limit_mode="clamp") as bridge:
+        bridge.apply_command(
+            JointCommand(stamp_ns=100, name=("shoulder_pan",), position=(0.0,)),
+            now_ns=100,
+        )
+        # Must move from -2.5 toward 0.0 by +0.15 => -2.35 rad, NOT jump to -1.92 rad.
+        actual_rad = pan_cal.ticks_to_rad(bus.positions[1])
+        assert actual_rad == pytest.approx(-2.35, abs=STS3215_RAD_PER_TICK)
+
+
+def test_failed_torque_enable_disables_already_energized_servos() -> None:
+    """Regression [G6]: mid-enable failure must immediately disable torque on all servos."""
+    bus = MockSo101Bus()
+    bus.fail_torque_enable_on_servo = 2
+    topics = InMemoryTopicAdapter()
+    with So101Bridge(bus, topics) as bridge:
+        with pytest.raises(So101BusError, match="injected torque-enable failure on servo 2"):
+            bridge.apply_command(
+                JointCommand(
+                    stamp_ns=100,
+                    name=("shoulder_pan", "shoulder_lift"),
+                    position=(0.05, 0.05),
+                ),
+                now_ns=100,
+            )
+        assert bridge.torque_active is False
+        assert all(not v for v in bus.torque_states.values())
 
 
 def test_strict_limit_mode_rejects_out_of_range_and_unknown_joints() -> None:
@@ -340,13 +446,12 @@ def test_strict_limit_mode_rejects_out_of_range_and_unknown_joints() -> None:
                 ),
                 now_ns=100,
             )
-        # Never enabled torque because every command was rejected pre-write.
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
 
-def test_verified_torque_off_retries_sticky_servo_and_raises_on_stuck() -> None:
-    # Servo 3 requires 2 extra torque-off writes before reading False; servo 5 requires 1.
+def test_verified_torque_off_retries_sticky_and_isolates_failing_servo() -> None:
+    """Tests sticky retries, stuck error, and [G2/D2] per-servo fault isolation."""
     bus = MockSo101Bus(sticky_torque_off_retries={3: 2, 5: 1})
     topics = InMemoryTopicAdapter()
     bus.connect()
@@ -363,10 +468,9 @@ def test_verified_torque_off_retries_sticky_servo_and_raises_on_stuck() -> None:
         )
         if not enabled
     ]
-    # Attempt 1: all 6; Attempt 2: (3, 5); Attempt 3: (3,)
     assert torque_off_calls == [SO101_SERVO_IDS, (3, 5), (3,)]
 
-    # Now simulate a permanently stuck servo (-1) and verify So101TorqueOffError.
+    # Permanently stuck servo raises So101TorqueOffError.
     stuck_bus = MockSo101Bus(sticky_torque_off_retries={4: -1})
     stuck_bus.connect()
     stuck_bus.set_torque_enabled(SO101_SERVO_IDS, True)
@@ -376,29 +480,48 @@ def test_verified_torque_off_retries_sticky_servo_and_raises_on_stuck() -> None:
     assert exc_info.value.failed_servo_ids == (4,)
     assert exc_info.value.attempts == 3
 
+    # [G2/D2] Faulting servo 2 must not prevent disabling servos 1, 3, 4, 5, 6.
+    fault_bus = MockSo101Bus()
+    fault_bus.connect()
+    fault_bus.set_torque_enabled(SO101_SERVO_IDS, True)
+    fault_bus.fail_torque_servo_ids.add(2)
+    fault_bridge = So101Bridge(fault_bus, InMemoryTopicAdapter(), torque_off_retries=2)
+    with pytest.raises(So101TorqueOffError) as fault_exc:
+        fault_bridge.disable_torque_verified()
+    assert fault_exc.value.failed_servo_ids == (2,)
+    for sid in (1, 3, 4, 5, 6):
+        assert fault_bus.torque_states[sid] is False
 
-def test_watchdog_timeout_auto_disables_torque_verified() -> None:
+
+def test_watchdog_timeout_including_when_invalid_commands_are_rejected() -> None:
+    """Tests idle watchdog and regression [D7] (rejected commands must not skip watchdog)."""
     bus = MockSo101Bus()
     topics = InMemoryTopicAdapter()
-    with So101Bridge(bus, topics, command_timeout_s=0.2) as bridge:
+    with So101Bridge(bus, topics, limit_mode="reject", command_timeout_s=0.2) as bridge:
         topics.push_command(
             JointCommand(stamp_ns=1_000_000_000, name=("shoulder_pan",), position=(0.05,))
         )
         bridge.step(now_ns=1_000_000_000)
         assert bridge.torque_active is True
-        assert all(bus.torque_states.values())
+        assert bus.torque_states[1] is True
 
         # Within 200ms watchdog window: torque stays active.
         bridge.step(now_ns=1_150_000_000)
         assert bridge.torque_active is True
 
-        # At 200ms elapsed with no new command: watchdog disables torque verified.
-        bridge.step(now_ns=1_200_000_000)
+        # [D7] At +250ms, push an invalid command (out-of-range in reject mode).
+        # The command is rejected AND the watchdog still disables torque!
+        topics.push_command(
+            JointCommand(stamp_ns=1_250_000_000, name=("shoulder_pan",), position=(9.9,))
+        )
+        with pytest.raises(So101SafetyError, match="outside"):
+            bridge.step(now_ns=1_250_000_000)
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
 
-def test_latched_estop_blocks_writes_until_explicit_clear() -> None:
+def test_latched_estop_blocks_writes_and_serializes_against_concurrent_commands() -> None:
+    """Tests latched e-stop and regression [G1/D1] (lock prevents estop vs command race)."""
     bus = MockSo101Bus()
     topics = InMemoryTopicAdapter()
     with So101Bridge(bus, topics) as bridge:
@@ -414,14 +537,12 @@ def test_latched_estop_blocks_writes_until_explicit_clear() -> None:
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
-        # Direct apply_command raises So101SafetyError while latched.
         with pytest.raises(So101SafetyError, match="e-stop is latched"):
             bridge.apply_command(
                 JointCommand(stamp_ns=200, name=("shoulder_pan",), position=(0.2,)),
                 now_ns=200,
             )
 
-        # Polled commands during step() are ignored and torque remains OFF.
         topics.push_command(
             JointCommand(stamp_ns=300, name=("shoulder_pan",), position=(0.2,))
         )
@@ -429,19 +550,41 @@ def test_latched_estop_blocks_writes_until_explicit_clear() -> None:
         assert bridge.torque_active is False
         assert all(not v for v in bus.torque_states.values())
 
-        # Clearing e-stop unlatches but does NOT turn torque back on until a fresh command.
         bridge.clear_estop()
         assert bridge.is_estopped is False
         assert bridge.torque_active is False
 
-        topics.push_command(
-            JointCommand(stamp_ns=400, name=("shoulder_pan",), position=(0.12,))
-        )
-        bridge.step(now_ns=400)
-        assert bridge.torque_active is True
+        # [G1/D1] Stress concurrent commands from a worker thread while calling estop().
+        stop_flood = threading.Event()
+
+        def _flood() -> None:
+            i = 0
+            while not stop_flood.is_set():
+                i += 1
+                try:
+                    bridge.apply_command(
+                        JointCommand(stamp_ns=500 + i, name=("shoulder_pan",), position=(0.1,)),
+                        now_ns=500 + i,
+                    )
+                except So101SafetyError:
+                    pass
+
+        worker = threading.Thread(target=_flood, daemon=True)
+        worker.start()
+        time.sleep(0.02)
+        bridge.estop(reason="concurrent halt")
+        # Immediately after estop() returns, torque must be OFF and remain OFF.
+        assert bridge.torque_active is False
+        assert all(not v for v in bus.torque_states.values())
+        time.sleep(0.02)
+        stop_flood.set()
+        worker.join(timeout=2.0)
+        assert bridge.torque_active is False
+        assert all(not v for v in bus.torque_states.values())
 
 
-def test_disconnect_reconnect_recovery_and_background_loop() -> None:
+def test_disconnect_reconnect_background_loop_and_stop_timeout_keeps_thread() -> None:
+    """Tests reconnect recovery, background loop, and regression [G11]."""
     bus = MockSo101Bus()
     topics = InMemoryTopicAdapter()
     with So101Bridge(bus, topics, auto_reconnect=True, max_reconnect_attempts=2) as bridge:
@@ -452,28 +595,45 @@ def test_disconnect_reconnect_recovery_and_background_loop() -> None:
         assert bridge.torque_active is False
         assert len(sample.position) == 6
 
-        # If reconnect attempts are exhausted, So101BusError propagates.
         bus.disconnect_on_next_read = True
         bus.fail_connect_count = 3
         with pytest.raises(So101BusError, match="failed to reconnect"):
             bridge.step(now_ns=600)
 
-    # Background loop runs and cleanly shuts down with torque OFF.
-    bg_bus = MockSo101Bus()
-    bg_topics = InMemoryTopicAdapter()
-    with So101Bridge(bg_bus, bg_topics, rate_hz=100.0) as bg_bridge:
-        bg_bridge.start_background()
-        deadline = time.monotonic() + 1.0
-        while len(bg_topics.published_states) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        bg_bridge.stop_background()
-        assert bg_bridge.background_error is None
-        assert len(bg_topics.published_states) >= 2
-    assert all(not v for v in bg_bus.torque_states.values())
-    assert bg_bus.is_connected is False
+    # [G11] If stop_background() times out while worker is still alive, keep _bg_thread.
+    entered_read = threading.Event()
+    release_read = threading.Event()
+
+    class _BlockingMockBus(MockSo101Bus):
+        def read_present_positions(self, servo_ids: Any = None) -> dict[int, int]:
+            entered_read.set()
+            release_read.wait(timeout=2.0)
+            return super().read_present_positions(servo_ids)
+
+    blk_bus = _BlockingMockBus()
+    blk_topics = InMemoryTopicAdapter()
+    blk_bridge = So101Bridge(blk_bus, blk_topics, rate_hz=100.0)
+    blk_bridge.start()
+    blk_bridge.start_background()
+    assert entered_read.wait(timeout=1.0)
+    first_thread = blk_bridge._bg_thread
+    assert first_thread is not None
+
+    with pytest.raises(So101Error, match="did not stop"):
+        blk_bridge.stop_background(timeout_s=0.02)
+    # Handle must NOT have been dropped, and start_background() must not spawn a second worker.
+    assert blk_bridge._bg_thread is first_thread
+    blk_bridge.start_background()
+    assert blk_bridge._bg_thread is first_thread
+
+    release_read.set()
+    blk_bridge.stop()
+    assert blk_bridge._bg_thread is None
+    assert blk_bus.is_connected is False
 
 
-def test_teleop_bridge_keeps_leader_torque_off_and_mirrors_with_limits() -> None:
+def test_teleop_bridge_safety_fault_order_leader_drop_and_command_publishing() -> None:
+    """Tests teleop mirroring plus regressions [G7/D4], [G8], and [G13]."""
     leader_bus = MockSo101Bus()
     follower_bus = MockSo101Bus()
     leader_topics = InMemoryTopicAdapter()
@@ -488,31 +648,42 @@ def test_teleop_bridge_keeps_leader_torque_off_and_mirrors_with_limits() -> None
         assert all(not v for v in leader_bus.torque_states.values())
         assert all(not v for v in follower_bus.torque_states.values())
 
-        # Move leader shoulder_pan well past one step (and even past soft limit).
-        leader_bus.set_present_positions({1: 3500})
-        # Even if something externally toggles leader torque ON, step() enforces OFF.
+        # Simulate external fault toggling leader torque ON while leader arm is at 3500.
         leader_bus.set_torque_enabled([1], True)
+        leader_bus.set_present_positions({1: 3500})
 
         leader_sample, follower_sample = teleop.step(now_ns=10_000)
         assert all(not v for v in leader_bus.torque_states.values())
         assert follower.torque_active is True
-        # Follower slew-clamped its first step toward the leader.
         pan_cal = follower.calibrations[0]
         assert follower_sample.position[0] == pytest.approx(
             pan_cal.max_step_rad, abs=STS3215_RAD_PER_TICK
         )
         assert leader_sample.position[0] > follower_sample.position[0]
 
-        # Both leader and follower topics recorded samples for Flashback/MCAP.
+        # [G13] Teleop command published via CerulionTopicAdapter.publish_joint_command().
         assert len(leader_topics.published_states) == 1
-        assert len(leader_topics.recorded_commands) == 1
-        assert len(follower_topics.published_states) == 1
+        assert len(leader_topics.published_commands) == 1
+        assert leader_topics.published_commands[0][0] == DEFAULT_JOINT_COMMANDS_TOPIC
 
-        # E-stop freezes follower and keeps leader torque OFF.
-        teleop.estop("teleop halt")
-        assert follower.is_estopped is True
+        # [G8] Leader read failure must immediately release follower torque.
+        leader_bus.fail_next_reads = 1
+        with pytest.raises(So101BusError):
+            teleop.step(now_ns=20_000)
+        assert follower.torque_active is False
         assert all(not v for v in follower_bus.torque_states.values())
-        assert all(not v for v in leader_bus.torque_states.values())
+
+        # Re-energize follower, then inject leader torque-off fault for [G7/D4].
+        teleop.step(now_ns=30_000)
+        assert follower.torque_active is True
+        leader_bus.fail_torque_servo_ids.add(1)
+        with pytest.raises(So101TorqueOffError):
+            teleop.estop("teleop halt")
+        # Follower MUST be estopped and de-energized even though leader failed!
+        assert follower.is_estopped is True
+        assert follower.torque_active is False
+        assert all(not v for v in follower_bus.torque_states.values())
+        leader_bus.fail_torque_servo_ids.clear()
 
     assert leader_bus.is_connected is False
     assert follower_bus.is_connected is False
@@ -543,7 +714,7 @@ class _FakePublisher:
     def __init__(self, topic: str, *, schema: Any = None, schema_hash: int | None = None) -> None:
         self.topic = topic
         self.schema = schema
-        self.schema_hash = schema_hash
+        self.schema_hash = schema_hash if schema_hash is not None else 0x1122334455667788
         self.published: list[tuple[Any, int | None]] = []
 
     def publish(self, payload: Any, timestamp_ns: int | None = None) -> None:
@@ -610,48 +781,91 @@ class _FakeBagWriter:
         self.messages.append((topic, bytes(frame), log_time_ns, publish_time_ns))
 
 
-def test_native_topic_adapter_raw_json_and_bag_recording() -> None:
+def test_native_topic_adapter_raw_wire_frames_and_teleop_recording() -> None:
+    """Tests raw NativeTopicAdapter plus regressions [G9/D6] and [G13]."""
     session = _FakeSession()
     bag = _FakeBagWriter()
     adapter = NativeTopicAdapter(session, bag_writer=bag)
     assert adapter.state_topic == DEFAULT_JOINT_STATES_TOPIC
     assert adapter.command_topic == DEFAULT_JOINT_COMMANDS_TOPIC
     assert adapter.is_typed is False
-    assert session.publishers[DEFAULT_JOINT_STATES_TOPIC].schema_hash == SO101_JSON_SCHEMA_HASH
-    assert len(bag.registered) == 2
+    # Lazily unbound until first use.
+    assert adapter.bound_thread_id is None
 
     bus = MockSo101Bus()
     with So101Bridge(bus, adapter) as bridge:
+        # First step binds native handles on this thread.
+        bridge.step(now_ns=1_000)
+        assert adapter.bound_thread_id == threading.get_ident()
+        assert session.publishers[DEFAULT_JOINT_STATES_TOPIC].schema_hash == SO101_JSON_SCHEMA_HASH
+
         sub = session.subscribers[DEFAULT_JOINT_COMMANDS_TOPIC]
-        stale = _FakeFrame(
-            JointCommand(stamp_ns=1_000, name=("shoulder_pan",), position=(0.02,)).to_json().encode()
-        )
-        latest = _FakeFrame(
-            JointCommand(stamp_ns=2_000, name=("shoulder_pan",), position=(0.10,)).to_json().encode()
-        )
+        stale_json = JointCommand(stamp_ns=1_500, name=("shoulder_pan",), position=(0.02,)).to_json().encode()
+        latest_json = JointCommand(stamp_ns=2_000, name=("shoulder_pan",), position=(0.10,)).to_json().encode()
+        stale = _FakeFrame(stale_json)
+        latest = _FakeFrame(latest_json)
         sub.queue.append(stale)
         sub.queue.append(latest)
 
         bridge.step(now_ns=2_000)
-
-        # Both frames released (no BorrowLimitExceeded leak) and latest command won.
         assert stale.released is True
         assert latest.released is True
-        pub = session.publishers[DEFAULT_JOINT_STATES_TOPIC]
-        assert len(pub.published) == 1
-        assert pub.published[0][1] == 2_000
-        # Bag recorded 1 state + 2 polled commands.
-        assert [m[0] for m in bag.messages] == [
-            DEFAULT_JOINT_STATES_TOPIC,
-            DEFAULT_JOINT_COMMANDS_TOPIC,
-            DEFAULT_JOINT_COMMANDS_TOPIC,
-        ]
         assert bus.positions[1] == bridge.calibrations[0].rad_to_ticks(0.10)
 
+        # [G9/D6] Every message written to BagWriter must be a valid 40-byte wire frame.
+        assert len(bag.messages) == 4  # 2 states + 2 polled commands
+        state_topic, state_wire, state_log_ns, state_pub_ns = bag.messages[0]
+        assert state_topic == DEFAULT_JOINT_STATES_TOPIC
+        assert state_log_ns == 1_000 and state_pub_ns == 1_000
+        state_payload = _assert_valid_wire_frame(
+            state_wire,
+            expected_schema_hash=SO101_JSON_SCHEMA_HASH,
+            expected_timestamp_ns=1_000,
+            expected_sequence=0,
+        )
+        assert JointStateSample.from_json(state_payload).stamp_ns == 1_000
 
-def test_native_topic_adapter_typed_sensor_msgs_joint_state_contract() -> None:
+        cmd_topic, cmd_wire, cmd_log_ns, _ = bag.messages[-1]
+        assert cmd_topic == DEFAULT_JOINT_COMMANDS_TOPIC
+        assert cmd_log_ns == 2_000
+        cmd_payload = _assert_valid_wire_frame(
+            cmd_wire,
+            expected_schema_hash=SO101_JSON_SCHEMA_HASH,
+            expected_timestamp_ns=2_000,
+        )
+        assert JointCommand.from_json(cmd_payload).position == (0.10,)
+
+        # [G13] publish_joint_command writes wire frame to BagWriter and publishes on Session.
+        teleop_cmd = JointCommand(stamp_ns=3_000, name=("gripper",), position=(0.5,))
+        adapter.publish_joint_command("/teleop/commands", teleop_cmd)
+        assert "/teleop/commands" in session.publishers
+        t_topic, t_wire, t_log_ns, _ = bag.messages[-1]
+        assert t_topic == "/teleop/commands"
+        assert t_log_ns == 3_000
+        t_payload = _assert_valid_wire_frame(
+            t_wire,
+            expected_schema_hash=SO101_JSON_SCHEMA_HASH,
+            expected_timestamp_ns=3_000,
+            expected_sequence=0,
+        )
+        assert JointCommand.from_json(t_payload) == teleop_cmd
+
+
+def test_native_topic_adapter_typed_wire_frames_and_thread_affinity() -> None:
+    """Tests typed NativeTopicAdapter plus regressions [G9/D6] and [G10/D5]."""
+    typed_hash = 0x1122334455667788
+
     class _FakeJointStateSchema:
-        pass
+        @staticmethod
+        def encode_frame(
+            ros_dict: dict[str, Any], *, timestamp_ns: int, sequence: int
+        ) -> bytes:
+            return build_wire_frame(
+                typed_hash,
+                f"typed:{ros_dict['name'][0]}".encode(),
+                sequence=sequence,
+                timestamp_ns=timestamp_ns,
+            )
 
     session = _FakeSession()
     bag = _FakeBagWriter()
@@ -663,20 +877,6 @@ def test_native_topic_adapter_typed_sensor_msgs_joint_state_contract() -> None:
         bag_writer=bag,
     )
     assert adapter.is_typed is True
-    assert session.publishers["/arm/joint_states"].schema is _FakeJointStateSchema
-
-    typed_view = SimpleNamespace(
-        header=SimpleNamespace(
-            stamp=SimpleNamespace(sec=5, nanosec=250),
-            frame_id="so101_base",
-        ),
-        name=["shoulder_pan"],
-        position=[0.08],
-        velocity=[],
-        effort=[],
-    )
-    frame = _FakeFrame(raw_bytes=b"wire-frame-bytes", typed_view=typed_view)
-    session.subscribers["/arm/joint_commands"].queue.append(frame)
 
     sample = JointStateSample(
         stamp_ns=5_000_000_250,
@@ -688,7 +888,29 @@ def test_native_topic_adapter_typed_sensor_msgs_joint_state_contract() -> None:
     published_dict, ts = session.publishers["/arm/joint_states"].published[0]
     assert ts == 5_000_000_250
     assert published_dict["header"]["stamp"] == {"sec": 5, "nanosec": 250}
-    assert published_dict["name"] == ["shoulder_pan"]
+    state_payload = _assert_valid_wire_frame(
+        bag.messages[0][1],
+        expected_schema_hash=typed_hash,
+        expected_timestamp_ns=5_000_000_250,
+        expected_sequence=0,
+    )
+    assert state_payload == b"typed:shoulder_pan"
+
+    typed_view = SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=5, nanosec=250),
+            frame_id="so101_base",
+        ),
+        name=["shoulder_pan"],
+        position=[0.08],
+        velocity=[],
+        effort=[],
+    )
+    valid_wire = build_wire_frame(
+        typed_hash, b"typed-cmd-body", sequence=7, timestamp_ns=5_000_000_250
+    )
+    frame = _FakeFrame(raw_bytes=valid_wire, typed_view=typed_view)
+    session.subscribers["/arm/joint_commands"].queue.append(frame)
 
     polled = adapter.poll_joint_command()
     assert frame.released is True
@@ -698,10 +920,59 @@ def test_native_topic_adapter_typed_sensor_msgs_joint_state_contract() -> None:
         name=("shoulder_pan",),
         position=(0.08,),
     )
-    assert bag.messages[-1] == ("/arm/joint_commands", b"wire-frame-bytes", 5_000_000_250, 5_000_000_250)
+    assert bag.messages[-1] == ("/arm/joint_commands", valid_wire, 5_000_000_250, 5_000_000_250)
+
+    # [G10/D5] Already-bound NativeTopicAdapter must be rejected by start_background().
+    with pytest.raises(So101Error, match="already bound"):
+        So101Bridge(MockSo101Bus(), adapter).start_background()
+
+    # [G10/D5] Unbound NativeTopicAdapter binds cleanly to the worker thread,
+    # and cross-thread calls from the main thread raise So101Error.
+    bg_session = _FakeSession()
+    bg_adapter = NativeTopicAdapter(bg_session)
+    bg_bus = MockSo101Bus()
+    with So101Bridge(bg_bus, bg_adapter, rate_hz=100.0) as bg_bridge:
+        bg_bridge.start_background()
+        deadline = time.monotonic() + 1.0
+        while bg_adapter.bound_thread_id is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert bg_adapter.bound_thread_id is not None
+        assert bg_adapter.bound_thread_id != threading.get_ident()
+        with pytest.raises(So101Error, match="bound to thread"):
+            bg_adapter.publish_joint_state(sample)
+        bg_bridge.stop_background()
+        assert bg_bridge.background_error is None
 
 
-def test_deterministic_replay_two_runs_bit_identical() -> None:
+def test_deterministic_replay_matches_hand_computed_oracle_values() -> None:
+    """Tests determinism plus regression [G14] (independently derived oracle ticks)."""
+    # Hand-computed oracle for 12-bit STS3215 (4096 ticks/rev, center=2048, max_ticks_per_write=50):
+    # shoulder_pan (id=1, max_step_rad=0.15):
+    #   step 0: target=0.10 rad -> round(2048 + 0.10 / (2*pi/4096)) = 2048 + 65 = 2113;
+    #           slew-limited by MockSo101Bus max_ticks_per_write=50 -> pos=2098 (0.0767 rad)
+    #   step 1: target=0.20 rad -> delta=0.1233 <= 0.15 -> goal=round(2048 + 130.38)=2178;
+    #           bus slews 2098+50 -> pos=2148 (0.1534 rad)
+    #   step 2: target=0.30 rad -> delta=0.1466 <= 0.15 -> goal=round(2048 + 195.57)=2244;
+    #           bus slews 2148+50 -> pos=2198 (0.2301 rad)
+    # elbow_flex (id=3, max_step_rad=0.15):
+    #   step 0: target=-0.05 rad -> goal=round(2048 - 32.59)=2015; |delta|=33 <= 50 -> pos=2015
+    #   step 1: target=-0.10 rad -> goal=round(2048 - 65.19)=1983; |delta|=32 <= 50 -> pos=1983
+    #   step 2: target=-0.15 rad -> goal=round(2048 - 97.78)=1950; |delta|=33 <= 50 -> pos=1950
+    # gripper (id=6, max_step_rad=0.25):
+    #   step 0: target=0.20 rad -> goal=round(2048 + 130.38)=2178; bus slews +50 -> pos=2098
+    #   step 1: target=0.40 rad -> current=0.0767, delta=0.3233 > 0.25 -> clamped=0.3267 -> goal=2261;
+    #           bus slews 2098+50 -> pos=2148
+    #   step 2: target=0.60 rad -> current=0.1534, delta=0.4466 > 0.25 -> clamped=0.4034 -> goal=2311;
+    #           bus slews 2148+50 -> pos=2198
+    expected_final_ticks = {
+        1: 2198,
+        2: 2048,
+        3: 1950,
+        4: 2048,
+        5: 2048,
+        6: 2198,
+    }
+
     def _run_once() -> tuple[list[str], dict[int, int]]:
         bus = MockSo101Bus(max_ticks_per_write=50)
         topics = InMemoryTopicAdapter()
@@ -717,10 +988,20 @@ def test_deterministic_replay_two_runs_bit_identical() -> None:
                         )
                     )
                 bridge.step(now_ns=ts)
-            # Trigger deterministic watchdog torque-off at +200ms.
             bridge.step(now_ns=400_000_000)
         return [s.to_json() for s in topics.published_states], bus.positions
 
     run_a = _run_once()
     run_b = _run_once()
     assert run_a == run_b
+    assert run_a[1] == expected_final_ticks
+    last_sample = JointStateSample.from_json(run_a[0][-1])
+    assert last_sample.position[0] == pytest.approx(
+        (2198 - 2048) * STS3215_RAD_PER_TICK
+    )
+    assert last_sample.position[2] == pytest.approx(
+        (1950 - 2048) * STS3215_RAD_PER_TICK
+    )
+    assert last_sample.position[5] == pytest.approx(
+        (2198 - 2048) * STS3215_RAD_PER_TICK
+    )
