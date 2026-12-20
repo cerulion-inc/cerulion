@@ -31,7 +31,6 @@ Wire/codegen/iceoryx2/scheduler/graph/gateway.
   dashes. Never bulk-rewrite strings; removing a dash lowers its ledger line.
 
 ## Testing
-
 - Global TransportManager binaries run ALONE (`-- --test-threads=1` locally,
   nextest-fenced in CI); per-test SHM roots isolate data, but global counters serialize.
 - CI shards 4 ways: `./tools/scripts/ci_test_shard.sh cerulion_core <n> 4 [--with <pkg>]`
@@ -41,13 +40,12 @@ Wire/codegen/iceoryx2/scheduler/graph/gateway.
   parallel-safe, no fence. Re-bless trybuild (`node_macro_ui`, `test_node_macro_cdylib`) from CI's output.
 
 ## Traps
-
-- `#[traced_test]` needs tracing-test's `no-env-filter` feature (on the dev-dep) or
+- `#[traced_test]` needs tracing-test's `no-env-filter` feature (dev-dep) or
   production events silently vanish. `GraphRuntime` is `!Debug` - use `match`.
 - macOS iceoryx2 select() aborts when any fd NUMBER >= 1024 enters a WaitSet.
 - Per-frame byte-identity: publish in lockstep + `try_receive_one` (drain-all keeps newest).
 
-Read first (`docs/internals/`): `core-transport.md` (transport/latch/gateway), `core-scheduler-graph.md`
+Read (`docs/internals/`): `core-transport.md` (transport/latch/gateway), `core-scheduler-graph.md`
 (scheduler/graph/determinism), `core-testing.md`, `core-dynamic.md`.
 - Declared ingress precreates SingleWriter at full consumer capacity; imports
   require native capacity one. Ordinary producerless absolute sources remain External.
