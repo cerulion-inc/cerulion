@@ -296,34 +296,45 @@ enum Stop {
     },
     /// Strict `require_lease` mode became active with no lease held.
     LeaseRequired,
+    /// The embedded host runtime is shutting down.
+    Shutdown,
     /// The deadline passed.
     Deadline,
 }
 
 /// Run `op` with a running flag that a watcher thread clears when, given
-/// one, `deadline` passes or the e-stop on `lease` engages, checked every
-/// [`ESTOP_POLL`] in that order. The watcher reads the clock first and the
-/// e-stop through [`estop_reads_engaged`], which does not wait for the
-/// lease's lock, so a deadline stop never waits on the lease. The watcher
-/// ends with `op`. Returns what `op` returned and why the flag was cleared,
-/// if it was. With the e-stop engaged or an engage counted when this is
-/// called, `op` runs with the flag already cleared and no watcher.
-fn watched<R>(
+/// one, `deadline` passes, `shutdown` is set, or the e-stop on `lease` engages,
+/// checked every [`ESTOP_POLL`] in that order.
+fn watched_with_shutdown<R>(
     lease: &EstopLease,
     verb: &'static str,
     deadline: Option<Instant>,
+    shutdown: Option<&Arc<AtomicBool>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
+    if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return (op(&AtomicBool::new(false)), Some(Stop::Shutdown));
+    }
     if refuse_under_estop(lease, verb).is_err() {
         return (op(&AtomicBool::new(false)), Some(Stop::Estop));
     }
     let running = Arc::new(AtomicBool::new(true));
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (running, done, lease) = (running.clone(), done.clone(), lease.clone());
+        let (running, done, lease, shutdown) = (
+            running.clone(),
+            done.clone(),
+            lease.clone(),
+            shutdown.cloned(),
+        );
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let stop = if deadline.is_some_and(|at| Instant::now() >= at) {
+                let stop = if shutdown
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                {
+                    Some(Stop::Shutdown)
+                } else if deadline.is_some_and(|at| Instant::now() >= at) {
                     Some(Stop::Deadline)
                 } else if estop_reads_engaged(&lease) {
                     Some(Stop::Estop)
@@ -334,7 +345,7 @@ fn watched<R>(
                     running.store(false, std::sync::atomic::Ordering::Relaxed);
                     return stop;
                 }
-                std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop watch for one act verb, ends with it
+                std::thread::sleep(ESTOP_POLL); // ALLOW: e-stop/shutdown watch for one act verb, ends with it
             }
             None
         })
@@ -345,6 +356,15 @@ fn watched<R>(
     };
     let stop = watcher.join().unwrap_or(Some(Stop::Estop));
     (out, stop)
+}
+
+fn watched<R>(
+    lease: &EstopLease,
+    verb: &'static str,
+    deadline: Option<Instant>,
+    op: impl FnOnce(&AtomicBool) -> R,
+) -> (R, Option<Stop>) {
+    watched_with_shutdown(lease, verb, deadline, None, op)
 }
 
 /// The e-stop on `lease` read without waiting for its lock: true when an
@@ -463,6 +483,7 @@ pub struct TopicPublishVerb {
     lease: EstopLease,
     allowed_topics: Option<BTreeSet<String>>,
     transport: Option<Arc<TransportManager>>,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl TopicPublishVerb {
@@ -474,6 +495,7 @@ impl TopicPublishVerb {
             lease: lease.into(),
             allowed_topics: None,
             transport: None,
+            shutdown: None,
         }
     }
 
@@ -487,6 +509,12 @@ impl TopicPublishVerb {
     /// singleton (used by embedded hosts running `local-transport`).
     pub(crate) fn with_transport(mut self, transport: Arc<TransportManager>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Abort in-flight waits and repeated publishes when `shutdown` is set.
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
         self
     }
 
@@ -583,45 +611,57 @@ impl TopicPublishVerb {
             let _remote_lease = manager
                 .acquire_remote_topic_lease(&canonical_topic)
                 .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
-            watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
-                publish_on_manager(
-                    manager,
-                    &canonical_topic,
-                    &message,
-                    times,
-                    period,
-                    &walker,
-                    &name,
-                    running,
-                    |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
-                        SendGateOutcome::Sent => {}
-                        SendGateOutcome::Estop => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::Estop);
-                        }
-                        SendGateOutcome::LeaseLost => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseLost);
-                        }
-                        SendGateOutcome::LeaseHeld {
-                            held_by,
-                            role,
-                            fencing_token,
-                        } => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseHeld {
+            watched_with_shutdown(
+                &self.lease,
+                TOPIC_PUBLISH,
+                Some(deadline),
+                self.shutdown.as_ref(),
+                |running| {
+                    publish_on_manager(
+                        manager,
+                        &canonical_topic,
+                        &message,
+                        times,
+                        period,
+                        wait,
+                        &walker,
+                        &name,
+                        running,
+                        |send| match send_unless_blocked(
+                            &self.lease,
+                            caller_id,
+                            admitted_token,
+                            send,
+                        ) {
+                            SendGateOutcome::Sent => {}
+                            SendGateOutcome::Estop => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::Estop);
+                            }
+                            SendGateOutcome::LeaseLost => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseLost);
+                            }
+                            SendGateOutcome::LeaseHeld {
                                 held_by,
                                 role,
                                 fencing_token,
-                            });
-                        }
-                        SendGateOutcome::LeaseRequired => {
-                            running.store(false, std::sync::atomic::Ordering::Relaxed);
-                            send_stop = Some(Stop::LeaseRequired);
-                        }
-                    },
-                )
-            })
+                            } => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseHeld {
+                                    held_by,
+                                    role,
+                                    fencing_token,
+                                });
+                            }
+                            SendGateOutcome::LeaseRequired => {
+                                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                send_stop = Some(Stop::LeaseRequired);
+                            }
+                        },
+                    )
+                },
+            )
         } else {
             servable(topic)?;
             let _remote_lease = remote_lease(topic)?;
@@ -707,6 +747,11 @@ impl TopicPublishVerb {
                     "lease_required: control lease required after {sent} of {times} frames{skipped}"
                 )))
             }
+            Some(Stop::Shutdown) => {
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the embedded host is shutting down after {sent} of {times} frames{skipped}"
+                ))))
+            }
             Some(Stop::Deadline) => {
                 return Err(verb_error(VerbError::Internal(format!(
                     "the publish was still running {} s after it started and was stopped after \
@@ -738,6 +783,7 @@ fn publish_on_manager(
     message: &str,
     times: u64,
     period: Duration,
+    wait_subscribers: Duration,
     walker: &cerulion_core::codegen::FrameWalker,
     name: &str,
     running: &AtomicBool,
@@ -759,6 +805,19 @@ fn publish_on_manager(
     let injector = manager
         .create_ingress_injector_with(topic, header.schema_hash, slot, FullQueueSend::Discard)
         .map_err(VerbError::from)?;
+
+    // Honor `wait_subscribers_s` with the same bounded, cancellable wait as
+    // `cerulion_msgio::publish::publish_message_gated`.
+    if !wait_subscribers.is_zero() {
+        let wait_until = Instant::now() + wait_subscribers;
+        while running.load(std::sync::atomic::Ordering::Relaxed)
+            && injector.subscriber_count().unwrap_or(0) == 0
+            && Instant::now() < wait_until
+        {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded subscriber wait in embedded act verb
+        }
+    }
 
     let mut frames = 0u64;
     let mut subscribers = 0usize;
@@ -1572,5 +1631,63 @@ mod tests {
             json!({"type": "std_msgs/String", "stamp_ns": 9, "sequence": 4,
                    "message": {"data": "hi"}})
         );
+    }
+
+    #[test]
+    fn watched_with_shutdown_aborts_immediately_when_shutdown_flag_fires() {
+        let l = lease();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&shutdown);
+        let (_, stop) = watched_with_shutdown(
+            &l,
+            TOPIC_PUBLISH,
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(&shutdown),
+            |running| {
+                trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(2);
+                while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        );
+        assert_eq!(stop, Some(Stop::Shutdown));
+    }
+
+    #[test]
+    fn publish_on_manager_honors_wait_subscribers_for_late_subscriber() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_wait_sub_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let running = AtomicBool::new(true);
+
+        let sub_mgr = Arc::clone(&manager);
+        let sub_topic = topic.clone();
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _sub = sub_mgr
+                .create_subscriber(&sub_topic)
+                .expect("late subscriber attaches");
+            std::thread::sleep(Duration::from_millis(300));
+        });
+
+        let report = publish_on_manager(
+            &manager,
+            &topic,
+            r#"{"data":"hello"}"#,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            &walker,
+            "std_msgs/String",
+            &running,
+            |send| send(),
+        )
+        .expect("publish_on_manager succeeds");
+        join.join().unwrap();
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.subscribers, 1);
     }
 }

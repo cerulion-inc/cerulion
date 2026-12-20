@@ -663,8 +663,8 @@ pub struct EngageEstopVerb {
     /// The robot's rcpd, sent an `estop` after each engage until it answers;
     /// `None` unless the daemon wired its rcp link in.
     rcpd: Option<Arc<RcpdEstop>>,
-    /// Optional embedded host callback notified immediately on engage.
-    estop_hook: Option<crate::host::EmbeddedEstopHook>,
+    /// Optional embedded host notifier synchronized with live lease state.
+    estop_notifier: Option<Arc<crate::host::EmbeddedEstopNotifier>>,
 }
 
 impl EngageEstopVerb {
@@ -681,7 +681,7 @@ impl EngageEstopVerb {
             lease,
             capture: Arc::new(TransportAsk::new()),
             rcpd: None,
-            estop_hook: None,
+            estop_notifier: None,
         }
     }
 
@@ -703,7 +703,7 @@ impl EngageEstopVerb {
             lease: lease.into(),
             capture,
             rcpd: None,
-            estop_hook: None,
+            estop_notifier: None,
         }
     }
 
@@ -715,9 +715,12 @@ impl EngageEstopVerb {
         self
     }
 
-    /// Wire an embedded host callback notified immediately when e-stop engages.
-    pub(crate) fn with_estop_hook(mut self, hook: crate::host::EmbeddedEstopHook) -> Self {
-        self.estop_hook = Some(hook);
+    /// Wire a synchronized embedded host e-stop notifier.
+    pub(crate) fn with_estop_notifier(
+        mut self,
+        notifier: Arc<crate::host::EmbeddedEstopNotifier>,
+    ) -> Self {
+        self.estop_notifier = Some(notifier);
         self
     }
 }
@@ -746,8 +749,8 @@ impl VerbHandler for EngageEstopVerb {
         //    verbs and RCP calls stop at once and we obtain a monotonic
         //    generation that orders downstream rcpd delivery against clears.
         let (safe, engage_gen) = self.lease.engage_in_memory(&caller.id);
-        if let Some(hook) = &self.estop_hook {
-            hook(true);
+        if let Some(notifier) = &self.estop_notifier {
+            notifier.sync();
         }
         // 2. Dispatch e-stop delivery to rcpd BEFORE any disk write/fsync so a
         //    stalled disk never delays the graph's stop frame.
@@ -805,7 +808,7 @@ impl VerbHandler for EngageEstopVerb {
 pub struct ClearEstopVerb {
     lease: EstopLease,
     rcpd: Option<Arc<RcpdEstop>>,
-    estop_hook: Option<crate::host::EmbeddedEstopHook>,
+    estop_notifier: Option<Arc<crate::host::EmbeddedEstopNotifier>>,
 }
 
 impl ClearEstopVerb {
@@ -814,7 +817,7 @@ impl ClearEstopVerb {
         ClearEstopVerb {
             lease,
             rcpd: None,
-            estop_hook: None,
+            estop_notifier: None,
         }
     }
 
@@ -825,9 +828,12 @@ impl ClearEstopVerb {
         self
     }
 
-    /// Wire an embedded host callback notified when e-stop clears.
-    pub(crate) fn with_estop_hook(mut self, hook: crate::host::EmbeddedEstopHook) -> Self {
-        self.estop_hook = Some(hook);
+    /// Wire a synchronized embedded host e-stop notifier.
+    pub(crate) fn with_estop_notifier(
+        mut self,
+        notifier: Arc<crate::host::EmbeddedEstopNotifier>,
+    ) -> Self {
+        self.estop_notifier = Some(notifier);
         self
     }
 }
@@ -889,8 +895,8 @@ impl VerbHandler for ClearEstopVerb {
                 cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
             ),
         })?;
-        if let Some(hook) = &self.estop_hook {
-            hook(false);
+        if let Some(notifier) = &self.estop_notifier {
+            notifier.sync();
         }
         tracing::warn!(
             by = %caller.id,

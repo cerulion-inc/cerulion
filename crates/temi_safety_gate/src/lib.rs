@@ -21,15 +21,21 @@
 //! - `/teleop/cmd_requested`
 //! - `/teleop/cmd_applied`
 //! - `/temi/state`
+//! - `/temi/safety_inputs` (recorded local safety condition updates)
+//! - `/temi/remote_estop` (recorded OpsHost e-stop latch transitions)
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerulion_core::prelude::*;
+use cerulion_core::state::CerulionState;
+use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
+use cerulion_core::TransportError;
 use native_ros2_messages::std_msgs::String as RosString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -40,6 +46,12 @@ pub const TOPIC_CMD_REQUESTED: &str = "/teleop/cmd_requested";
 pub const TOPIC_CMD_APPLIED: &str = "/teleop/cmd_applied";
 /// Canonical MCAP topic for robot safety state and telemetry snapshots.
 pub const TOPIC_TEMI_STATE: &str = "/temi/state";
+/// Recorded MCAP topic carrying local physical e-stop, user override, and
+/// obstacle/cliff/dock safety interlock updates into [`TemiSafetyGateNode`].
+pub const TOPIC_SAFETY_INPUTS: &str = "/temi/safety_inputs";
+/// Recorded MCAP topic carrying remote OpsHost e-stop latch transitions into
+/// [`TemiSafetyGateNode`] so replay reproduces e-stop changes identically.
+pub const TOPIC_REMOTE_ESTOP: &str = "/temi/remote_estop";
 
 /// Deadman watchdog timeout: 300 ms on a monotonic clock.
 pub const DEADMAN_TIMEOUT: Duration = Duration::from_millis(300);
@@ -59,22 +71,8 @@ pub const TILT_ANGLE_MIN_DEG: i32 = -25;
 /// Maximum `tiltAngle` in degrees.
 pub const TILT_ANGLE_MAX_DEG: i32 = 50;
 
-/// Process-wide remote E-stop flag bridged from an embedded OpsHost profile
-/// (`engage-estop` / `clear-estop`) into [`TemiSafetyGateNode`].
-static REMOTE_ESTOP_ENGAGED: AtomicBool = AtomicBool::new(false);
-
 /// Observable counter of [`TemiSafetyGateNode`] ticks executed in this process.
 static NODE_TICK_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Set the process-wide remote E-stop flag observed by [`TemiSafetyGateNode`].
-pub fn set_remote_estop_engaged(engaged: bool) {
-    REMOTE_ESTOP_ENGAGED.store(engaged, Ordering::SeqCst);
-}
-
-/// Read the process-wide remote E-stop flag.
-pub fn is_remote_estop_engaged() -> bool {
-    REMOTE_ESTOP_ENGAGED.load(Ordering::SeqCst)
-}
 
 /// Number of ticks executed by [`TemiSafetyGateNode`] instances in this process.
 pub fn node_tick_count() -> u64 {
@@ -194,7 +192,7 @@ impl PrecedenceLevel {
 }
 
 /// Safety input flags observed by the gate on each evaluation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, CerulionState)]
 pub struct SafetyConditions {
     /// Level 1: Physical / hardware E-stop engaged on the robot.
     pub physical_hardware_estop: bool,
@@ -206,8 +204,30 @@ pub struct SafetyConditions {
     pub safety_interlock: bool,
 }
 
+/// Partial update published on `/temi/safety_inputs` for local robot safety
+/// conditions (Levels 1, 3, and 4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyInputsUpdate {
+    /// Level 1: Physical / hardware E-stop engaged on the robot.
+    #[serde(default)]
+    pub physical_hardware_estop: Option<bool>,
+    /// Level 3: Local user override active (touch / screen / voice / physical).
+    #[serde(default)]
+    pub local_user_override: Option<bool>,
+    /// Level 4: Safety interlock active (obstacle / cliff / dock-charging).
+    #[serde(default)]
+    pub safety_interlock: Option<bool>,
+}
+
+/// Remote OpsHost e-stop transition published on `/temi/remote_estop`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEstopSignal {
+    /// True when the remote OpsHost e-stop latch is engaged.
+    pub engaged: bool,
+}
+
 /// Raw teleop command received on `/teleop/cmd_requested`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, CerulionState)]
 pub struct TeleopCommandRequested {
     /// Requested `skidJoy` linear x velocity.
     pub x: f64,
@@ -325,7 +345,11 @@ pub fn resolve_precedence(conditions: SafetyConditions, deadman_expired: bool) -
 
 /// Stateful safety gate enforcing the 300 ms deadman watchdog, pilot clamps,
 /// and 6-level precedence with safe recovery.
-#[derive(Debug, Clone)]
+///
+/// Derives [`CerulionState`] so mid-run node snapshots capture and restore the
+/// complete gate state (conditions, active command, heartbeat timestamp, and
+/// recovery latch) for deterministic Replay = Live.
+#[derive(Debug, Clone, PartialEq, CerulionState)]
 pub struct SafetyGate {
     conditions: SafetyConditions,
     last_cmd: Option<TeleopCommandRequested>,
@@ -384,6 +408,19 @@ impl SafetyGate {
             self.last_cmd = None;
         }
         self.conditions.safety_interlock = active;
+    }
+
+    /// Apply a partial local safety-inputs update.
+    pub fn apply_safety_inputs(&mut self, update: SafetyInputsUpdate) {
+        if let Some(active) = update.physical_hardware_estop {
+            self.set_physical_hardware_estop(active);
+        }
+        if let Some(active) = update.local_user_override {
+            self.set_local_user_override(active);
+        }
+        if let Some(active) = update.safety_interlock {
+            self.set_safety_interlock(active);
+        }
     }
 
     /// Current safety conditions.
@@ -554,23 +591,48 @@ impl SafetyGateHandle {
         let handle = self.clone();
         Arc::new(move |engaged| {
             handle.set_remote_opshost_estop(engaged);
-            set_remote_estop_engaged(engaged);
         })
     }
+}
+
+/// Serialize `value` directly into a borrowed SHM output slice with zero heap
+/// allocations on the steady-state tick path.
+fn write_json_into_slice<T: Serialize>(
+    topic: &str,
+    buf: &mut [u8],
+    value: &T,
+) -> Result<usize, TransportError> {
+    let mut cursor = Cursor::new(buf);
+    serde_json::to_writer(&mut cursor, value).map_err(|error| TransportError::Loan {
+        topic: topic.to_string(),
+        reason: format!("serialize safety gate output: {error}"),
+    })?;
+    Ok(cursor.position() as usize)
 }
 
 /// Cerulion node wrapping [`SafetyGate`] for `cerulion_android::embed_nodes!`
 /// and MCAP bag recording.
 ///
-/// Reads JSON-encoded [`TeleopCommandRequested`] messages on `cmd_requested`
-/// (wired to `/teleop/cmd_requested`), ticks at 50 ms so the 300 ms deadman
-/// watchdog fires even when no new commands arrive, and publishes JSON-encoded
-/// [`TeleopCommandApplied`] on `cmd_applied` (`/teleop/cmd_applied`) and
-/// [`TemiStateSnapshot`] on `temi_state` (`/temi/state`).
+/// All three inputs (`cmd_requested`, `safety_inputs`, `remote_estop`) use
+/// `#[input(accumulate, cap = 16)]`, so:
+/// - the 50 ms periodic safety timer ticks immediately on startup without
+///   waiting for a first command (emitting initial halted `/teleop/cmd_applied`
+///   and `/temi/state`);
+/// - every newly delivered transport frame refreshes the 300 ms deadman
+///   watchdog even when consecutive payloads are identical or omit `seq`;
+/// - all 6 precedence levels (including remote OpsHost e-stop and local
+///   physical/override/interlock stops) flow through recorded graph inputs so
+///   Replay = Live reproduces identical outputs in a fresh process.
 #[cerulion_node(period_ms = 50)]
 pub struct TemiSafetyGateNode {
-    #[input]
+    #[input(accumulate, cap = 16)]
     cmd_requested: RosString,
+
+    #[input(accumulate, cap = 16)]
+    safety_inputs: RosString,
+
+    #[input(accumulate, cap = 16)]
+    remote_estop: RosString,
 
     #[output]
     cmd_applied: RosString,
@@ -578,10 +640,10 @@ pub struct TemiSafetyGateNode {
     #[output]
     temi_state: RosString,
 
-    #[cerulion(reconstruct)]
     gate: SafetyGate,
-    has_last_seen_seq: bool,
-    last_seen_seq: u64,
+
+    #[cerulion(reconstruct)]
+    malformed_cmd_latch: FailureRegimeLatch,
 }
 
 #[cerulion_node_impl]
@@ -589,39 +651,87 @@ impl TemiSafetyGateNode {
     fn tick(&mut self) -> Result<(), NodeError> {
         NODE_TICK_COUNT.fetch_add(1, Ordering::SeqCst);
         let now_ns = self.now_ns();
-        self.gate
-            .set_remote_opshost_estop(is_remote_estop_engaged());
 
-        if let Ok(raw) = self.cmd_requested.data() {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                match serde_json::from_str::<TeleopCommandRequested>(trimmed) {
-                    Ok(cmd) => {
-                        if !self.has_last_seen_seq || self.last_seen_seq != cmd.seq {
-                            self.has_last_seen_seq = true;
-                            self.last_seen_seq = cmd.seq;
-                            self.gate.on_teleop_command(cmd, now_ns);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            topic = TOPIC_CMD_REQUESTED,
-                            error = %error,
-                            "ignoring malformed teleop command payload"
-                        );
+        // 1. Drain recorded local safety condition updates (Levels 1, 3, 4).
+        for frame in self.safety_inputs.iter() {
+            if let Ok(raw) = frame.data() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(update) = serde_json::from_str::<SafetyInputsUpdate>(trimmed) {
+                        self.gate.apply_safety_inputs(update);
                     }
                 }
             }
         }
 
-        let (applied, state) = self.gate.evaluate(now_ns);
-        let applied_json = serde_json::to_string(&applied)
-            .map_err(|error| NodeError::Logic(format!("serialize cmd_applied: {error}")))?;
-        let state_json = serde_json::to_string(&state)
-            .map_err(|error| NodeError::Logic(format!("serialize temi_state: {error}")))?;
+        // 2. Drain recorded remote OpsHost e-stop transitions (Level 2).
+        for frame in self.remote_estop.iter() {
+            if let Ok(raw) = frame.data() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(sig) = serde_json::from_str::<RemoteEstopSignal>(trimmed) {
+                        self.gate.set_remote_opshost_estop(sig.engaged);
+                    }
+                }
+            }
+        }
 
-        self.cmd_applied.data = applied_json.as_str();
-        self.temi_state.data = state_json.as_str();
+        // 3. Drain freshly delivered teleop commands (Level 6 / watchdog refresh).
+        for frame in self.cmd_requested.iter() {
+            if let Ok(raw) = frame.data() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<TeleopCommandRequested>(trimmed) {
+                    Ok(cmd) => {
+                        if let Some(suppressed) = self.malformed_cmd_latch.on_success() {
+                            tracing::info!(
+                                topic = TOPIC_CMD_REQUESTED,
+                                total_failures = self.malformed_cmd_latch.total_failures(),
+                                suppressed,
+                                "malformed teleop command regime recovered"
+                            );
+                        }
+                        self.gate.on_teleop_command(cmd, now_ns);
+                    }
+                    Err(error) => match self.malformed_cmd_latch.on_failure() {
+                        RegimeDecision::Loud => {
+                            tracing::warn!(
+                                topic = TOPIC_CMD_REQUESTED,
+                                error = %error,
+                                total_failures = self.malformed_cmd_latch.total_failures(),
+                                "ignoring malformed teleop command payload"
+                            );
+                        }
+                        RegimeDecision::StillFailing { total, suppressed } => {
+                            tracing::warn!(
+                                topic = TOPIC_CMD_REQUESTED,
+                                error = %error,
+                                total_failures = total,
+                                suppressed,
+                                "malformed teleop command payload continues"
+                            );
+                        }
+                        RegimeDecision::Suppressed { suppressed } => {
+                            tracing::debug!(
+                                topic = TOPIC_CMD_REQUESTED,
+                                suppressed,
+                                "suppressed repeated malformed teleop command payload"
+                            );
+                        }
+                    },
+                }
+            }
+        }
+
+        let (applied, state) = self.gate.evaluate(now_ns);
+        self.cmd_applied
+            .data
+            .fill_from(|buf: &mut [u8]| write_json_into_slice(TOPIC_CMD_APPLIED, buf, &applied))?;
+        self.temi_state
+            .data
+            .fill_from(|buf: &mut [u8]| write_json_into_slice(TOPIC_TEMI_STATE, buf, &state))?;
         Ok(())
     }
 }
@@ -630,6 +740,7 @@ impl TemiSafetyGateNode {
 mod tests {
     use super::*;
     use cerulion_bag::{BagReader, BagWriter, BagWriterConfig, TopicSchema};
+    use cerulion_core::state::{BoundedSink, StateCursor};
     use cerulion_core::wire::WireHeader;
 
     fn cmd(x: f64, y: f64, smart: bool, tilt: Option<f64>, seq: u64) -> TeleopCommandRequested {
@@ -770,6 +881,31 @@ mod tests {
         assert_eq!(a.y, -0.1);
         assert!(a.smart);
         assert_eq!(a.tilt_angle_deg, Some(15));
+    }
+
+    #[test]
+    fn safety_gate_state_snapshot_and_restore_round_trips_bit_identically() {
+        let mut gate = SafetyGate::new();
+        gate.on_teleop_command(cmd(0.35, -0.25, false, Some(12.0), 42), 5_000_000_000);
+        gate.set_local_user_override(false);
+
+        let mut buf = [0u8; 4096];
+        let mut sink = BoundedSink::new(&mut buf);
+        gate.cer_capture(&mut sink)
+            .expect("capture SafetyGate state");
+        let len = sink.written().len();
+
+        let mut cursor = StateCursor::new(&buf[..len]);
+        let restored = SafetyGate::cer_read(&mut cursor).expect("restore SafetyGate state");
+        assert_eq!(restored, gate);
+        assert_eq!(
+            restored.evaluate(5_100_000_000),
+            gate.evaluate(5_100_000_000)
+        );
+        assert_eq!(
+            restored.evaluate(5_400_000_000),
+            gate.evaluate(5_400_000_000)
+        );
     }
 
     #[test]

@@ -60,6 +60,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use cerud::lease::ControlLease;
@@ -126,6 +127,32 @@ impl KeyProvider for KeyFiles {
 /// or clears (`false`) the e-stop latch.
 pub type EmbeddedEstopHook = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Serializes embedded e-stop hook deliveries against the live [`EstopLease`]
+/// state so a delayed `clear-estop` thread can never overwrite a newer
+/// `engage-estop` transition with `false`.
+pub(crate) struct EmbeddedEstopNotifier {
+    lease: EstopLease,
+    hook: EmbeddedEstopHook,
+    delivery_lock: Mutex<()>,
+}
+
+impl EmbeddedEstopNotifier {
+    pub(crate) fn new(lease: EstopLease, hook: EmbeddedEstopHook) -> Self {
+        Self {
+            lease,
+            hook,
+            delivery_lock: Mutex::new(()),
+        }
+    }
+
+    /// Synchronize the host hook to the current live e-stop latch state.
+    pub(crate) fn sync(&self) {
+        let _guard = self.delivery_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let engaged = self.lease.holds();
+        (self.hook)(engaged);
+    }
+}
+
 /// Explicit opt-in embedded teleop + e-stop OpsHost profile for a library-hosted
 /// [`RemotePlane`].
 ///
@@ -137,6 +164,7 @@ pub type EmbeddedEstopHook = Arc<dyn Fn(bool) + Send + Sync>;
 pub struct EmbeddedTeleopProfile {
     allowed_publish_topics: BTreeSet<String>,
     estop_hook: Option<EmbeddedEstopHook>,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for EmbeddedTeleopProfile {
@@ -144,6 +172,7 @@ impl std::fmt::Debug for EmbeddedTeleopProfile {
         f.debug_struct("EmbeddedTeleopProfile")
             .field("allowed_publish_topics", &self.allowed_publish_topics)
             .field("has_estop_hook", &self.estop_hook.is_some())
+            .field("has_shutdown_flag", &self.shutdown.is_some())
             .finish()
     }
 }
@@ -180,6 +209,7 @@ impl EmbeddedTeleopProfile {
         Ok(Self {
             allowed_publish_topics: set,
             estop_hook: None,
+            shutdown: None,
         })
     }
 
@@ -191,6 +221,13 @@ impl EmbeddedTeleopProfile {
         self
     }
 
+    /// Attach a host shutdown flag; when set to `true`, any in-flight embedded
+    /// `topic-publish` waits and repeated sends abort immediately.
+    pub fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
     /// The canonical topics permitted for `topic-publish`.
     pub fn allowed_publish_topics(&self) -> &BTreeSet<String> {
         &self.allowed_publish_topics
@@ -199,6 +236,11 @@ impl EmbeddedTeleopProfile {
     /// The configured e-stop callback, if any.
     pub fn estop_hook(&self) -> Option<EmbeddedEstopHook> {
         self.estop_hook.clone()
+    }
+
+    /// The configured host shutdown flag, if any.
+    pub fn shutdown_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.shutdown.clone()
     }
 
     /// Reject `lan_access: open`: the embedded teleop profile requires
@@ -237,7 +279,8 @@ pub(crate) enum OpsHost {
         lease: EstopLease,
         allowed_publish_topics: BTreeSet<String>,
         transport: Option<Arc<TransportManager>>,
-        estop_hook: Option<EmbeddedEstopHook>,
+        estop_notifier: Option<Arc<EmbeddedEstopNotifier>>,
+        shutdown: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -642,10 +685,12 @@ impl BoundPlane {
                     plane.files.estop_latch_file.clone(),
                     RemotedClock::wall(),
                 );
-                let hook = profile.estop_hook();
+                let estop_notifier = profile
+                    .estop_hook()
+                    .map(|hook| Arc::new(EmbeddedEstopNotifier::new(lease.clone(), hook)));
                 if lease.holds() {
-                    if let Some(ref hook) = hook {
-                        hook(true);
+                    if let Some(ref notifier) = estop_notifier {
+                        notifier.sync();
                     }
                 }
                 tracing::info!(
@@ -659,7 +704,8 @@ impl BoundPlane {
                         lease,
                         allowed_publish_topics: profile.allowed_publish_topics().clone(),
                         transport: transport_for_ops,
-                        estop_hook: hook,
+                        estop_notifier,
+                        shutdown: profile.shutdown_flag(),
                     },
                     EMBEDDED_SERVER_NAME,
                     None,
@@ -764,5 +810,30 @@ mod tests {
             .contains("/teleop/cmd_requested"));
         assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Paired).is_ok());
         assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Open).is_err());
+    }
+
+    #[test]
+    fn stale_clear_estop_notification_cannot_overwrite_newer_engage() {
+        let lease = EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window())));
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen = Arc::clone(&observed);
+        let notifier = Arc::new(EmbeddedEstopNotifier::new(
+            lease.clone(),
+            Arc::new(move |engaged| seen.lock().unwrap().push(engaged)),
+        ));
+
+        // 1. Engage, then clear (simulate Thread A clearing and stalling before sync).
+        let _ = lease.engage_in_memory("desk-a");
+        notifier.sync();
+        let _ = lease.clear().unwrap();
+        // Before Thread A calls notifier.sync(), Thread B engages again and syncs.
+        let _ = lease.engage_in_memory("desk-b");
+        notifier.sync();
+        // Now stale Thread A resumes and calls notifier.sync().
+        notifier.sync();
+
+        let history = observed.lock().unwrap().clone();
+        assert_eq!(history, vec![true, true, true]);
+        assert!(lease.holds());
     }
 }

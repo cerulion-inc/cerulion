@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! End-to-end verification of the 8 Phase 1B merge-gating invariants over a
-//! real iroh QUIC remote plane (`cerulion/ops/1`), `EmbeddedRuntime`,
-//! `TemiSafetyGateNode`, and `cerulion_bag::BagReader`.
+//! End-to-end verification of the 8 Phase 1B merge-gating invariants plus
+//! concurrency, replay, local-override, LAN-paired coexistence, and shutdown
+//! cancellation over a real iroh QUIC remote plane (`cerulion/ops/1`),
+//! `EmbeddedRuntime`, `TemiSafetyGateNode`, and `cerulion_bag::BagReader`.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerud::client::OpsClient;
 use cerulion_android::{codes, EmbeddedRuntime, RuntimeState};
 use cerulion_bag::BagReader;
+use cerulion_core::wire::WireHeader;
 use cerulion_link::{
     alpn, build_endpoint, dial, direct_addr, open_frame_stream, Endpoint, EndpointAddr,
     EndpointConfig, EndpointId, QuicOpsStream, RelayConfig,
@@ -23,17 +25,30 @@ use cerulion_remoted::{DeviceAccountIndex, EmbeddedTeleopProfile};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use temi_safety_gate::{
-    ManualClock, PrecedenceLevel, SafetyGate, SafetyGateHandle, TeleopCommandApplied,
-    TeleopCommandRequested, TOPIC_CMD_APPLIED, TOPIC_CMD_REQUESTED, TOPIC_TEMI_STATE,
+    ManualClock, PrecedenceLevel, RemoteEstopSignal, SafetyGate, SafetyGateHandle,
+    SafetyInputsUpdate, TeleopCommandApplied, TeleopCommandRequested, TOPIC_CMD_APPLIED,
+    TOPIC_CMD_REQUESTED, TOPIC_REMOTE_ESTOP, TOPIC_SAFETY_INPUTS, TOPIC_TEMI_STATE,
 };
 use tempfile::tempdir;
 
 static HOOK_ESTOP_ENGAGED: AtomicBool = AtomicBool::new(false);
+static ESTOP_EVENTS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+/// Publishes recorded `RemoteEstopSignal` frames onto `/temi/remote_estop`
+/// whenever the OpsHost e-stop hook fires, so `TemiSafetyGateNode` observes
+/// remote e-stop transitions through a recorded MCAP input (no process-global
+/// atomic read in `tick()`).
+type EstopSender = Arc<dyn Fn(bool) + Send + Sync>;
+
+static RUNTIME_ESTOP_SENDER: Mutex<Option<EstopSender>> = Mutex::new(None);
 
 fn make_teleop_host() -> cerulion_android_remote::TeleopHost {
     cerulion_android_remote::TeleopHost::with_estop_hook(Arc::new(|engaged| {
         HOOK_ESTOP_ENGAGED.store(engaged, Ordering::SeqCst);
-        temi_safety_gate::set_remote_estop_engaged(engaged);
+        ESTOP_EVENTS.lock().unwrap().push(engaged);
+        if let Some(sender) = RUNTIME_ESTOP_SENDER.lock().unwrap().as_ref() {
+            sender(engaged);
+        }
     }))
 }
 
@@ -179,7 +194,7 @@ fn phase1b_eight_merge_gating_invariants_end_to_end() {
         JNI_VERSION_1_6
     );
     HOOK_ESTOP_ENGAGED.store(false, Ordering::SeqCst);
-    temi_safety_gate::set_remote_estop_engaged(false);
+    ESTOP_EVENTS.lock().unwrap().clear();
 
     let files = tempdir().unwrap();
     let state_root = files.path().join("plane");
@@ -193,6 +208,10 @@ nodes:
     inputs:
       - name: cmd_requested
         source: /teleop/cmd_requested
+      - name: safety_inputs
+        source: /temi/safety_inputs
+      - name: remote_estop
+        source: /temi/remote_estop
     outputs:
       - name: cmd_applied
         schema: std_msgs/String
@@ -204,7 +223,20 @@ nodes:
         max_slice_len: 4096
 "#;
 
-    let mut runtime = EmbeddedRuntime::new(files.path().to_path_buf(), ROBOT.into()).unwrap();
+    let runtime = Arc::new(Mutex::new(
+        EmbeddedRuntime::new(files.path().to_path_buf(), ROBOT.into()).unwrap(),
+    ));
+
+    // Wire the TeleopHost stop hook so it publishes recorded RemoteEstopSignal
+    // frames onto `/temi/remote_estop` inside the running EmbeddedRuntime.
+    {
+        let rt_handle = Arc::clone(&runtime);
+        *RUNTIME_ESTOP_SENDER.lock().unwrap() = Some(Arc::new(move |engaged| {
+            let payload = serde_json::to_string(&RemoteEstopSignal { engaged }).unwrap();
+            let msg = json!({"data": payload}).to_string();
+            let _ = rt_handle.lock().unwrap().publish(TOPIC_REMOTE_ESTOP, &msg);
+        }));
+    }
 
     // Gate 2a: lan_access: open MUST be rejected at config/startup when teleop is enabled.
     let open_config = json!({
@@ -222,22 +254,36 @@ nodes:
     })
     .to_string();
     let err = runtime
+        .lock()
+        .unwrap()
         .start(&open_config)
         .expect_err("lan_access: open must be rejected for teleop");
     assert_eq!(err.code(), codes::INVALID_ARGUMENT, "{err}");
     assert!(err.to_string().contains("open"), "{err}");
     assert!(EmbeddedTeleopProfile::validate_lan_access(cerulion_core::LanAccess::Open).is_err());
 
-    // Start with authenticated paired teleop + MCAP recording of all 3 topics.
+    // Start with authenticated paired teleop + LAN listener in paired mode
+    // (proves LAN gateway in paired mode does not block paired remote teleop!)
+    // + MCAP recording of all 5 topics.
     let paired_config = json!({
         "graph_yaml": graph_yaml,
+        "listen": ["tcp/127.0.0.1:0"],
+        "mdns": false,
         "lan_access": "paired",
         "publish": [
-            {"topic": TOPIC_CMD_REQUESTED, "schema": "std_msgs/String"}
+            {"topic": TOPIC_CMD_REQUESTED, "schema": "std_msgs/String"},
+            {"topic": TOPIC_SAFETY_INPUTS, "schema": "std_msgs/String"},
+            {"topic": TOPIC_REMOTE_ESTOP, "schema": "std_msgs/String"}
         ],
         "record": {
             "file": "phase1b_teleop.mcap",
-            "topics": [TOPIC_CMD_REQUESTED, TOPIC_CMD_APPLIED, TOPIC_TEMI_STATE]
+            "topics": [
+                TOPIC_CMD_REQUESTED,
+                TOPIC_CMD_APPLIED,
+                TOPIC_TEMI_STATE,
+                TOPIC_SAFETY_INPUTS,
+                TOPIC_REMOTE_ESTOP
+            ]
         },
         "subscribe": [
             {"topic": TOPIC_CMD_APPLIED, "schema": "std_msgs/String", "depth": 16},
@@ -255,10 +301,26 @@ nodes:
     })
     .to_string();
     runtime
+        .lock()
+        .unwrap()
         .start(&paired_config)
-        .expect("paired teleop runtime starts");
+        .expect("paired teleop runtime starts with paired LAN listener");
 
-    let running = runtime.status_handle().lock().unwrap().clone();
+    // Finding #7: Initial safety state is emitted immediately on startup BEFORE
+    // any teleop command has arrived.
+    let initial = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        a.stop_movement && a.precedence == PrecedenceLevel::DeadmanWatchdogTimeout
+    });
+    assert_eq!(initial.x, 0.0);
+    assert_eq!(initial.y, 0.0);
+
+    let running = runtime
+        .lock()
+        .unwrap()
+        .status_handle()
+        .lock()
+        .unwrap()
+        .clone();
     assert_eq!(running.state, RuntimeState::Running);
     let remote = running.remote.expect("remote status present");
     let address = plane_address(&remote.endpoint_id, &remote.bound_sockets);
@@ -301,7 +363,7 @@ nodes:
             "topic": TOPIC_CMD_REQUESTED,
             "type": "std_msgs/String",
             "message": {"data": clamped_req},
-            "wait_subscribers_s": 0.0
+            "wait_subscribers_s": 0.5
         }),
     ));
     assert!(
@@ -309,7 +371,7 @@ nodes:
         "paired teleop publish failed: {pub_resp:?}"
     );
 
-    let applied = poll_applied_until(&mut runtime, TOPIC_CMD_APPLIED, |a| {
+    let applied = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
         a.seq == 1 && !a.stop_movement
     });
     assert_eq!(applied.x, 0.50);
@@ -318,17 +380,108 @@ nodes:
     assert_eq!(applied.tilt_angle_deg, Some(50));
     assert_eq!(applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
 
+    // Finding #6: repeated identical payload heartbeats (omitting `seq`) keep
+    // the 300 ms watchdog alive AND a subsequent `seq`-less zero-velocity stop
+    // command is applied.
+    for _ in 0..3 {
+        let hb_resp = rt.block_on(ops_call(
+            &paired,
+            address.clone(),
+            "topic-publish",
+            json!({
+                "topic": TOPIC_CMD_REQUESTED,
+                "type": "std_msgs/String",
+                "message": {"data": "{\"x\":0.20,\"y\":0.0}"},
+                "wait_subscribers_s": 0.0
+            }),
+        ));
+        assert!(hb_resp.is_ok(), "heartbeat publish failed: {hb_resp:?}");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let hb_applied = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        !a.stop_movement && (a.x - 0.20).abs() < 1e-6 && a.seq == 0
+    });
+    assert_eq!(hb_applied.precedence, PrecedenceLevel::ActiveClampedTeleop);
+
+    let stop_no_seq = rt.block_on(ops_call(
+        &paired,
+        address.clone(),
+        "topic-publish",
+        json!({
+            "topic": TOPIC_CMD_REQUESTED,
+            "type": "std_msgs/String",
+            "message": {"data": "{\"x\":0.0,\"y\":0.0}"},
+            "wait_subscribers_s": 0.0
+        }),
+    ));
+    assert!(stop_no_seq.is_ok());
+    let zeroed = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        !a.stop_movement && a.x == 0.0 && a.y == 0.0 && a.seq == 0
+    });
+    assert_eq!(zeroed.precedence, PrecedenceLevel::ActiveClampedTeleop);
+
     // Gate 4: 300 ms monotonic deadman watchdog expiry emits stop / zero velocity.
-    let expired = poll_applied_until(&mut runtime, TOPIC_CMD_APPLIED, |a| {
+    let expired = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
         a.stop_movement && a.precedence == PrecedenceLevel::DeadmanWatchdogTimeout
     });
     assert_eq!(expired.x, 0.0);
     assert_eq!(expired.y, 0.0);
     assert!(expired.smart);
 
-    // Gate 3b (deterministic NaN/Inf) & Gate 5 (6-level precedence) verified via SafetyGateHandle.
+    // Finding #3: Local safety stops (physical e-stop, local user override,
+    // obstacle/cliff/dock safety interlock) drive TemiSafetyGateNode via
+    // `/temi/safety_inputs`.
+    let publish_safety = |update: SafetyInputsUpdate| {
+        let payload = serde_json::to_string(&update).unwrap();
+        let msg = json!({"data": payload}).to_string();
+        runtime
+            .lock()
+            .unwrap()
+            .publish(TOPIC_SAFETY_INPUTS, &msg)
+            .expect("publish safety_inputs");
+    };
+    publish_safety(SafetyInputsUpdate {
+        physical_hardware_estop: Some(true),
+        local_user_override: Some(true),
+        safety_interlock: Some(true),
+    });
+    let lvl1 = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        a.stop_movement && a.precedence == PrecedenceLevel::PhysicalHardwareEstop
+    });
+    assert_eq!(lvl1.precedence_rank, 1);
+
+    publish_safety(SafetyInputsUpdate {
+        physical_hardware_estop: Some(false),
+        local_user_override: None,
+        safety_interlock: None,
+    });
+    let lvl3 = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        a.stop_movement && a.precedence == PrecedenceLevel::LocalUserOverride
+    });
+    assert_eq!(lvl3.precedence_rank, 3);
+
+    publish_safety(SafetyInputsUpdate {
+        physical_hardware_estop: None,
+        local_user_override: Some(false),
+        safety_interlock: None,
+    });
+    let lvl4 = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        a.stop_movement && a.precedence == PrecedenceLevel::SafetyInterlock
+    });
+    assert_eq!(lvl4.precedence_rank, 4);
+
+    publish_safety(SafetyInputsUpdate {
+        physical_hardware_estop: None,
+        local_user_override: None,
+        safety_interlock: Some(false),
+    });
+    let _ = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
+        a.stop_movement && a.precedence == PrecedenceLevel::DeadmanWatchdogTimeout
+    });
+
+    // Gate 3b (deterministic NaN/Inf) via SafetyGateHandle.
     let clock = Arc::new(ManualClock::new(10_000_000_000));
-    let gate_handle = SafetyGateHandle::new(clock.clone());
+    let gate_handle = SafetyGateHandle::new(clock);
     gate_handle.on_teleop_command(TeleopCommandRequested {
         x: f64::NAN,
         y: f64::INFINITY,
@@ -343,36 +496,6 @@ nodes:
     assert!(nan_applied.smart);
     assert_eq!(nan_applied.tilt_angle_deg, Some(0));
 
-    let mut prec_gate = SafetyGate::new();
-    prec_gate.set_safety_interlock(true);
-    prec_gate.set_local_user_override(true);
-    prec_gate.set_remote_opshost_estop(true);
-    prec_gate.set_physical_hardware_estop(true);
-    assert_eq!(
-        prec_gate.evaluate(100).0.precedence,
-        PrecedenceLevel::PhysicalHardwareEstop
-    );
-    prec_gate.set_physical_hardware_estop(false);
-    assert_eq!(
-        prec_gate.evaluate(100).0.precedence,
-        PrecedenceLevel::RemoteOpsHostEstop
-    );
-    prec_gate.set_remote_opshost_estop(false);
-    assert_eq!(
-        prec_gate.evaluate(100).0.precedence,
-        PrecedenceLevel::LocalUserOverride
-    );
-    prec_gate.set_local_user_override(false);
-    assert_eq!(
-        prec_gate.evaluate(100).0.precedence,
-        PrecedenceLevel::SafetyInterlock
-    );
-    prec_gate.set_safety_interlock(false);
-    assert_eq!(
-        prec_gate.evaluate(100).0.precedence,
-        PrecedenceLevel::DeadmanWatchdogTimeout
-    );
-
     // Gate 6: Remote OpsHost engage-estop / clear-estop round-trip halts robot & gates topic-publish.
     let engage_resp = rt.block_on(ops_call(
         &paired,
@@ -383,7 +506,7 @@ nodes:
     assert!(engage_resp.is_ok(), "engage-estop failed: {engage_resp:?}");
     assert!(HOOK_ESTOP_ENGAGED.load(Ordering::SeqCst));
 
-    let estopped = poll_applied_until(&mut runtime, TOPIC_CMD_APPLIED, |a| {
+    let estopped = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
         a.stop_movement && a.precedence == PrecedenceLevel::RemoteOpsHostEstop
     });
     assert_eq!(estopped.x, 0.0);
@@ -429,7 +552,7 @@ nodes:
         resumed_pub.is_ok(),
         "topic-publish should resume after clear-estop: {resumed_pub:?}"
     );
-    let resumed = poll_applied_until(&mut runtime, TOPIC_CMD_APPLIED, |a| {
+    let resumed = poll_applied_until(&mut runtime.lock().unwrap(), TOPIC_CMD_APPLIED, |a| {
         a.seq == 3 && !a.stop_movement
     });
     assert_eq!(resumed.x, 0.25);
@@ -476,11 +599,49 @@ nodes:
         "non-allowlisted topic must be refused: {bad_topic_resp:?}"
     );
 
-    // Stop runtime to finalize the MCAP bag.
-    runtime.stop().expect("runtime stop");
+    // Finding #9: Stopping the runtime aborts an in-flight repeated teleop publish.
+    let repeated_task = rt.spawn({
+        let paired = paired.clone();
+        let addr = address.clone();
+        async move {
+            ops_call(
+                &paired,
+                addr,
+                "topic-publish",
+                json!({
+                    "topic": TOPIC_CMD_REQUESTED,
+                    "type": "std_msgs/String",
+                    "message": {"data": "{\"x\":0.1,\"y\":0.0,\"seq\":40}"},
+                    "times": 50,
+                    "rate_hz": 5.0,
+                    "wait_subscribers_s": 0.0
+                }),
+            )
+            .await
+        }
+    });
+    std::thread::sleep(Duration::from_millis(120));
 
-    // Gate 7: 3 MCAP topics (/teleop/cmd_requested, /teleop/cmd_applied, /temi/state)
-    // written to MCAP bag and verified readable.
+    // Stop runtime to abort repeated publish and finalize the MCAP bag.
+    *RUNTIME_ESTOP_SENDER.lock().unwrap() = None;
+    runtime.lock().unwrap().stop().expect("runtime stop");
+
+    let aborted = rt.block_on(bounded("aborted repeated publish", repeated_task));
+    match aborted {
+        Ok(Err(msg)) => assert!(
+            msg.contains("shutting down")
+                || msg.contains("closed")
+                || msg.contains("eof")
+                || msg.contains("QuicOpsStream"),
+            "unexpected abort reason: {msg}"
+        ),
+        Ok(Ok(val)) => panic!("in-flight repeated publish should have been aborted on stop: {val}"),
+        Err(join_err) => panic!("repeated publish task panicked: {join_err}"),
+    }
+
+    // Gate 7 & Finding #5: Verify all MCAP topics (including recorded `/temi/remote_estop`)
+    // and prove replaying recorded e-stop transitions in a fresh SafetyGate reproduces
+    // identical RemoteOpsHostEstop -> ActiveClampedTeleop outputs.
     let bag_path = files.path().join("bags").join("phase1b_teleop.mcap");
     assert!(
         bag_path.exists(),
@@ -494,18 +655,53 @@ nodes:
         .into_iter()
         .map(|c| c.topic)
         .collect();
-    for expected in [TOPIC_CMD_REQUESTED, TOPIC_CMD_APPLIED, TOPIC_TEMI_STATE] {
+    for expected in [
+        TOPIC_CMD_REQUESTED,
+        TOPIC_CMD_APPLIED,
+        TOPIC_TEMI_STATE,
+        TOPIC_SAFETY_INPUTS,
+        TOPIC_REMOTE_ESTOP,
+    ] {
         assert!(
             channels.iter().any(|topic| topic == expected),
             "MCAP bag missing channel {expected}; found {channels:?}"
         );
     }
     let mut msg_counts = std::collections::BTreeMap::new();
+    let mut replay_gate = SafetyGate::new();
+    let mut saw_replayed_remote_estop = false;
     for msg in reader.messages().expect("iterate MCAP messages") {
         let msg = msg.expect("read MCAP message");
-        *msg_counts.entry(msg.topic).or_insert(0usize) += 1;
+        *msg_counts.entry(msg.topic.clone()).or_insert(0usize) += 1;
+        if msg.topic == TOPIC_REMOTE_ESTOP && msg.data.len() > WireHeader::SIZE {
+            // Decode std_msgs/String payload by locating the JSON object.
+            let body = String::from_utf8_lossy(&msg.data[WireHeader::SIZE..]);
+            if let Some(start) = body.find('{') {
+                if let Some(end) = body.rfind('}') {
+                    if let Ok(sig) = serde_json::from_str::<RemoteEstopSignal>(&body[start..=end]) {
+                        replay_gate.set_remote_opshost_estop(sig.engaged);
+                        let (applied, _) = replay_gate.evaluate(msg.log_time);
+                        if sig.engaged {
+                            assert_eq!(applied.precedence, PrecedenceLevel::RemoteOpsHostEstop);
+                            assert!(applied.stop_movement);
+                            saw_replayed_remote_estop = true;
+                        }
+                    }
+                }
+            }
+        }
     }
-    for expected in [TOPIC_CMD_REQUESTED, TOPIC_CMD_APPLIED, TOPIC_TEMI_STATE] {
+    assert!(
+        saw_replayed_remote_estop,
+        "recorded /temi/remote_estop must replay RemoteOpsHostEstop in a fresh gate"
+    );
+    for expected in [
+        TOPIC_CMD_REQUESTED,
+        TOPIC_CMD_APPLIED,
+        TOPIC_TEMI_STATE,
+        TOPIC_SAFETY_INPUTS,
+        TOPIC_REMOTE_ESTOP,
+    ] {
         assert!(
             msg_counts.get(expected).copied().unwrap_or(0) >= 1,
             "MCAP bag had zero frames on {expected}; counts={msg_counts:?}"

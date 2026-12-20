@@ -700,18 +700,22 @@ fn verb_registry(
             lease,
             allowed_publish_topics,
             transport,
-            estop_hook,
+            estop_notifier,
+            shutdown,
         } => {
             let mut engage = EngageEstopVerb::new(lease.clone());
             let mut clear = ClearEstopVerb::new(lease.clone());
-            if let Some(hook) = estop_hook {
-                engage = engage.with_estop_hook(hook.clone());
-                clear = clear.with_estop_hook(hook);
+            if let Some(notifier) = estop_notifier {
+                engage = engage.with_estop_notifier(notifier.clone());
+                clear = clear.with_estop_notifier(notifier);
             }
             let mut topic_publish = crate::act_verbs::TopicPublishVerb::new(lease)
                 .with_allowed_topics(allowed_publish_topics);
             if let Some(manager) = transport {
                 topic_publish = topic_publish.with_transport(manager);
+            }
+            if let Some(flag) = shutdown {
+                topic_publish = topic_publish.with_shutdown_flag(flag);
             }
             verbs
                 .register(Box::new(DaemonOnlyVerb::RESTART))

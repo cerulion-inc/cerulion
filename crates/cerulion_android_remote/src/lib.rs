@@ -87,13 +87,21 @@ fn bind_with_optional_hook(
     estop_hook: Option<EmbeddedEstopHook>,
 ) -> Result<Box<dyn BoundRemote>, RemoteStartError> {
     let relay = relay_config(&start.relay)?;
+    let stopping = Arc::new(AtomicBool::new(false));
     let teleop_profile = if !start.teleop_allowed_topics.is_empty() {
+        let hook = estop_hook.ok_or_else(|| {
+            RemoteStartError::Failed(
+                "remote.teleop requires a safety-gate e-stop hook; register \
+                 cerulion_android_remote::TeleopHost::with_estop_hook(...) instead of \
+                 cerulion_android_remote::Host"
+                    .to_string(),
+            )
+        })?;
         EmbeddedTeleopProfile::validate_lan_access(start.lan_access).map_err(start_error)?;
-        let mut profile =
-            EmbeddedTeleopProfile::new(start.teleop_allowed_topics).map_err(start_error)?;
-        if let Some(hook) = estop_hook {
-            profile = profile.with_estop_hook(hook);
-        }
+        let profile = EmbeddedTeleopProfile::new(start.teleop_allowed_topics)
+            .map_err(start_error)?
+            .with_estop_hook(hook)
+            .with_shutdown_flag(Arc::clone(&stopping));
         Some(profile)
     } else {
         None
@@ -126,6 +134,7 @@ fn bind_with_optional_hook(
     Ok(Box::new(Hosted {
         endpoint_id: bound.endpoint_id().to_string(),
         bound_sockets: bound.bound_sockets(),
+        stopping,
         state: State::Bound(Box::new(bound)),
         runtime,
     }))
@@ -215,6 +224,7 @@ async fn watch(
 struct Hosted {
     endpoint_id: String,
     bound_sockets: Vec<SocketAddr>,
+    stopping: Arc<AtomicBool>,
     state: State,
     runtime: Runtime,
 }
@@ -236,7 +246,7 @@ impl BoundRemote for Hosted {
             unreachable!("the state was checked above");
         };
         let (stop, stopped) = oneshot::channel::<()>();
-        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&self.stopping);
         let task_stopping = Arc::clone(&stopping);
         // The plane serves on its own task, so a panic in it ends that task
         // and this one still reports it.
@@ -253,7 +263,13 @@ impl BoundRemote for Hosted {
     }
 
     fn stop(self: Box<Self>) -> Result<(), String> {
-        let Hosted { state, runtime, .. } = *self;
+        let Hosted {
+            stopping,
+            state,
+            runtime,
+            ..
+        } = *self;
+        stopping.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + STOP_BUDGET;
         let result = match state {
             State::Serving {
@@ -392,5 +408,32 @@ mod tests {
             panic!("a config error is a plane failure");
         };
         assert_eq!(message, "the remote plane did not bind: config: x");
+    }
+
+    #[test]
+    fn default_host_refuses_teleop_without_safety_gate_estop_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .unwrap();
+        let start = RemoteStart {
+            state_root: dir.path().join("plane"),
+            robot: "temi_test".to_string(),
+            relay: RemoteRelay::Disabled,
+            manager,
+            serving: cerulion_core::SchemaServing::default(),
+            lan_access: cerulion_core::LanAccess::Paired,
+            teleop_allowed_topics: vec!["/teleop/cmd_requested".to_string()],
+        };
+        let err = Host
+            .bind(start)
+            .err()
+            .expect("default Host must refuse teleop");
+        match err {
+            RemoteStartError::Failed(msg) => {
+                assert!(msg.contains("TeleopHost"), "{msg}");
+            }
+            other => panic!("expected Failed refusal, got {other:?}"),
+        }
     }
 }

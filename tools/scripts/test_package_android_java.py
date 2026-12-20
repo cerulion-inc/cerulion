@@ -68,6 +68,10 @@ class RealCrateAsset(unittest.TestCase):
                 "cerulion-android-java-1.1.0/java/com/cerulion",
                 "cerulion-android-java-1.1.0/java/com/cerulion/android",
                 "cerulion-android-java-1.1.0/java/com/cerulion/android/CerulionRuntime.java",
+                "cerulion-android-java-1.1.0/java/com/cerulion/android/temi",
+                "cerulion-android-java-1.1.0/java/com/cerulion/android/temi/MockTemiRobot.java",
+                "cerulion-android-java-1.1.0/java/com/cerulion/android/temi/TemiRobotAdapter.java",
+                "cerulion-android-java-1.1.0/java/com/cerulion/android/temi/TemiRobotDriver.java",
             ])
             facade = CRATE / "java" / "com" / "cerulion" / "android" / "CerulionRuntime.java"
             self.assertEqual(

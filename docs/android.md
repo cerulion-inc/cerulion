@@ -1299,6 +1299,34 @@ received, first, last, gaps, `wakes`, `queued_reads`, `timeout_drains` (which
 must be 0), and `final_read`. `final_read` must be `Woken`, which proves that a
 publisher event woke an idle subscriber across processes.
 
+### Embedded teleop and e-stop profile
+
+By default, an app hosting the paired remote plane with `cerulion_android_remote::Host` is read-only for desks: `restart`, `engage-estop`, `clear-estop`, and the act verbs are refused.
+
+To enable bidirectional teleoperation and remote emergency stop in an Android fleet app, opt in explicitly with `remote.teleop` and register `cerulion_android_remote::TeleopHost::with_estop_hook(...)` in `embed_nodes!`:
+
+```json
+{
+  "lan_access": "paired",
+  "remote": {
+    "enabled": true,
+    "relay": "disabled",
+    "state_dir": "remote",
+    "teleop": {
+      "enabled": true,
+      "allowed_topics": ["/teleop/cmd_requested"]
+    }
+  }
+}
+```
+
+Requirements and enforcement:
+
+- **Paired-only posture**: `remote.teleop.enabled` forbids `"lan_access": "open"`. Config validation and `EmbeddedTeleopProfile::validate_lan_access` reject open LAN access at startup so enterprise Wi-Fi deployments stay on authenticated paired transport only.
+- **Required safety-gate stop hook**: `cerulion_android_remote::Host` refuses startup when `remote.teleop.enabled` is true. Register `cerulion_android_remote::TeleopHost::with_estop_hook(...)` so `engage-estop` and `clear-estop` transitions are forwarded immediately to your safety gate (for example, publishing onto `/temi/remote_estop` for `temi_safety_gate::TemiSafetyGateNode`).
+- **Allowlisted OpsHost verbs**: Only `engage-estop`, `clear-estop`, and `topic-publish` restricted to `remote.teleop.allowed_topics` are enabled. `restart`, `service-call`, control-lease verbs, read act verbs, and publishes to non-allowlisted topics continue to be refused.
+- **MCAP recording and replay**: Record `/teleop/cmd_requested`, `/teleop/cmd_applied`, `/temi/state`, `/temi/safety_inputs`, and `/temi/remote_estop` so local overrides, safety interlocks, and remote e-stop transitions replay identically from the bag.
+
 ## Limits
 
 Android does not provide robust mutex recovery. Shared-memory objects and
@@ -1306,9 +1334,12 @@ abstract socket access depend on process ownership and SELinux policy. Native
 node libraries are built on a host and retain their target-triple directory
 when copied to a device. An Android app runs only the graph nodes linked into
 its native library, cannot run a graph with `process_groups` (error code 5),
-and cannot run `cerulion viz`. A desk cannot publish into an app through the
-paired remote plane, and the plane an app hosts refuses `restart`,
-`engage-estop` and the act verbs. A line
+and cannot run `cerulion viz`. Under the default `cerulion_android_remote::Host`,
+a desk cannot publish into an app through the paired remote plane, and the plane
+an app hosts refuses `restart`, `engage-estop`, `clear-estop`, and the act verbs;
+enabling `remote.teleop` with `cerulion_android_remote::TeleopHost` allowlists
+only `engage-estop`, `clear-estop`, and configured `topic-publish` topics under
+`lan_access: "paired"`. A line
 logged through the `log` crate instead of `tracing` does not reach logcat. A
 `cerulion topic list` run on the device cannot see an app's topics; read them
 from a host through the app's gateway. Emulator networking does not pass
