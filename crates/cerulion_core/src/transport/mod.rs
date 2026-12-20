@@ -977,6 +977,11 @@ pub enum FullQueueSend {
     Discard,
 }
 
+enum SubscriberQueue {
+    ServicePolicy,
+    KeepLast,
+}
+
 /// Per-topic iceoryx2 SERVICE configuration,
 /// computed by the graph runtime from the topology.
 ///
@@ -5348,7 +5353,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, true, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     /// [`Self::create_subscriber_with_buffers`] with an explicit late-joiner
@@ -5371,6 +5383,27 @@ impl TransportManager {
             buffer_size,
             true,
             Some(history_request),
+            SubscriberQueue::ServicePolicy,
+        )
+    }
+
+    /// Like [`Self::create_subscriber_with_history_request`], but requires
+    /// the service to replace the oldest pending sample when the queue fills.
+    #[must_use = "subscriber creation result must be checked"]
+    pub fn create_keep_last_subscriber(
+        &self,
+        topic: &str,
+        topic_config: TopicServiceConfig,
+        buffer_size: usize,
+        history_request: usize,
+    ) -> TransportResult<CerulionSubscriber> {
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            true,
+            Some(history_request),
+            SubscriberQueue::KeepLast,
         )
     }
 
@@ -5402,7 +5435,14 @@ impl TransportManager {
         topic_config: TopicServiceConfig,
         buffer_size: usize,
     ) -> TransportResult<CerulionSubscriber> {
-        self.create_subscriber_with_buffers_inner(topic, topic_config, buffer_size, false, None)
+        self.create_subscriber_with_buffers_inner(
+            topic,
+            topic_config,
+            buffer_size,
+            false,
+            None,
+            SubscriberQueue::ServicePolicy,
+        )
     }
 
     fn create_subscriber_with_buffers_inner(
@@ -5412,6 +5452,7 @@ impl TransportManager {
         buffer_size: usize,
         with_listener: bool,
         history_request: Option<usize>,
+        queue: SubscriberQueue,
     ) -> TransportResult<CerulionSubscriber> {
         let topic_owned = topic.to_string();
         let map_err = move |reason: String| TransportError::SubscriberCreation {
@@ -5421,6 +5462,16 @@ impl TransportManager {
         self.validate_subscriber_buffer(buffer_size, topic_config, &map_err)?;
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
+
+        // Only the service owner chose the overflow policy. Check the same
+        // handle we attach to, before a publisher can see this port.
+        if matches!(queue, SubscriberQueue::KeepLast)
+            && !data_service.static_config().has_safe_overflow()
+        {
+            return Err(TransportError::SafeOverflowRequired {
+                topic: topic.to_owned(),
+            });
+        }
 
         self.finish_subscriber(
             topic,
