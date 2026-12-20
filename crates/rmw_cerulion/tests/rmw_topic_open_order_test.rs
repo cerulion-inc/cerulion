@@ -359,6 +359,158 @@ unsafe fn take_point(subscription: *mut ffi::rmw_subscription_t) -> Option<f64> 
     taken.then_some(out.x)
 }
 
+#[test]
+#[serial]
+fn keep_last_requires_safe_overflow_on_the_opened_service() {
+    use iceoryx2::service::port_factory::PortFactory as _;
+
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = point_ts(&format!("Overflow{suffix}"));
+        let (_, node) = setup_node(&format!("overflow_{suffix}"));
+        let rt = runtime::runtime().expect("runtime");
+        let config = rt.transport.iox_config();
+        let raw = iceoryx2::node::NodeBuilder::new()
+            .config(&config)
+            .create::<iceoryx2::service::ipc::Service>()
+            .expect("topic owner");
+        let name = format!("/rmw_open_order/overflow/{suffix}");
+        let topic = CString::new(name.as_str()).unwrap();
+        let service = raw
+            .service_builder(&format!("{name}/data").as_str().try_into().unwrap())
+            .publish_subscribe::<[u8]>()
+            .subscriber_max_buffer_size(16)
+            .enable_safe_overflow(false)
+            .create_with_attributes(
+                &cerulion_core::transport::wire_header_attribute::data_service_specifier().unwrap(),
+            )
+            .expect("non-overflowing service");
+        assert!(!service.static_config().has_safe_overflow());
+        let opts = std::mem::zeroed();
+        for q in [volatile(1), transient_local(3), volatile(200)] {
+            let before = ffi::rcl_error_asks();
+            let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &q, &opts);
+            assert!(sub.is_null(), "cannot evict the oldest sample");
+            assert_eq!(ffi::rcl_error_asks(), before + 1);
+            let error = ffi::last_rcl_error_text().unwrap();
+            assert!(
+                error.contains(&name) && error.contains("KEEP_LAST"),
+                "{error}"
+            );
+            assert!(error.contains("enable-safe-overflow"), "{error}");
+            assert_eq!(service.dynamic_config().number_of_subscribers(), 0);
+            let mut arr = std::mem::zeroed();
+            assert_eq!(
+                rmw_get_subscriptions_info_by_topic(
+                    node,
+                    &mut malloc_allocator(),
+                    topic.as_ptr(),
+                    false,
+                    &mut arr,
+                ),
+                RMW_RET_OK
+            );
+            assert_eq!(arr.size, 0);
+        }
+        for q in [keep_all(volatile(1)), volatile(0)] {
+            let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &q, &opts);
+            assert!(!sub.is_null());
+            assert_eq!(service.dynamic_config().number_of_subscribers(), 1);
+            assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        }
+        assert!(!service.static_config().has_safe_overflow());
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn live_readers_keep_independent_queues_in_either_open_order() {
+    unsafe {
+        let mut system = volatile(2);
+        system.history = ffi::RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT;
+        let mut unknown = volatile(2);
+        unknown.history = ffi::RMW_QOS_POLICY_HISTORY_UNKNOWN;
+        for (profiles, depths) in [
+            ([volatile(1), volatile(3)], [1, 3]),
+            ([volatile(3), volatile(1)], [3, 1]),
+            ([transient_local(1), transient_local(3)], [1, 3]),
+            ([transient_local(3), transient_local(1)], [3, 1]),
+            ([volatile(0), keep_all(volatile(1))], [16, 16]),
+            ([system, unknown], [16, 16]),
+            ([volatile(usize::MAX), volatile(16)], [16, 16]),
+        ] {
+            let suffix = unique_suffix();
+            let ts = point_ts(&format!("Live{suffix}"));
+            let (_, node) = setup_node(&format!("live_{suffix}"));
+            let topic = CString::new(format!("/rmw_open_order/live/{suffix}")).unwrap();
+            let opts = std::mem::zeroed();
+            let readers = profiles.map(|q| {
+                let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &q, &opts);
+                assert!(!sub.is_null());
+                sub
+            });
+            let publisher = rmw_create_publisher(
+                node,
+                ts,
+                topic.as_ptr(),
+                &transient_local(16),
+                &std::mem::zeroed(),
+            );
+            assert!(!publisher.is_null());
+            for i in 0..20 {
+                let msg = CPoint {
+                    x: f64::from(i),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    rmw_publish(publisher, (&raw const msg).cast(), std::ptr::null_mut()),
+                    RMW_RET_OK
+                );
+            }
+            for (sub, depth) in readers.into_iter().zip(depths) {
+                let taken: Vec<_> = std::iter::from_fn(|| take_point(sub)).collect();
+                assert_eq!(taken, xs(20 - depth..20), "depth {depth}, order {depths:?}");
+                let mut actual = std::mem::zeroed();
+                assert_eq!(
+                    rmw_subscription_get_actual_qos(sub, &mut actual),
+                    RMW_RET_OK
+                );
+                assert_eq!(actual.depth, depth);
+            }
+            let mut arr: ffi::rmw_topic_endpoint_info_array_t = std::mem::zeroed();
+            assert_eq!(
+                rmw_get_subscriptions_info_by_topic(
+                    node,
+                    &mut malloc_allocator(),
+                    topic.as_ptr(),
+                    false,
+                    &mut arr,
+                ),
+                RMW_RET_OK
+            );
+            assert_eq!(arr.size, 2);
+            let mut reported = [0, 1].map(|i| {
+                let info = &*arr.info_array.add(i);
+                for value in [info.node_name, info.node_namespace, info.topic_type] {
+                    libc::free(value.cast_mut().cast());
+                }
+                info.qos_profile.depth
+            });
+            libc::free(arr.info_array.cast());
+            reported.sort_unstable();
+            let mut expected = depths;
+            expected.sort_unstable();
+            assert_eq!(reported, expected);
+            for sub in readers {
+                assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+            }
+            assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+            assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        }
+    }
+}
+
 /// [`drain_rmw`] of `CPoint`s until `expect` is met, returning the `x` of
 /// every message taken, in take order.
 unsafe fn drain_points(

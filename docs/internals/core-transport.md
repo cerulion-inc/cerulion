@@ -135,6 +135,10 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   created, a native publisher's declared history does not reach native subscribers either.
   Data-only taps (`bag record`, the viz daemon) do not read the attribute and take the
   service history either way.
+- `create_keep_last_subscriber` checks the opened service's safe overflow
+  setting before attaching the subscriber. The creator's setting determines
+  whether a full queue replaces its oldest sample. The reader's local config
+  may differ. Other subscriber constructors keep the service's queue policy.
 - A data publisher whose own history request is above 0 is created with the iceoryx2 port
   name `cerulion.retains` (`transport::RETAINING_PUBLISHER_NAME`, set in `finish_publisher`,
   the one place every data publisher is built); a publisher that asks for none keeps the

@@ -1244,8 +1244,19 @@ fn listed_writers(factory: &PortFactory<CerService, [u8], ()>) -> Vec<(u128, u12
     listed
 }
 
-/// Requested QoS plus the retention depth reported to ROS. The JSON field
-/// names are part of the publisher marker's versioned attribute format.
+/// Requested QoS plus the queue depth Cerulion actually provisioned for an
+/// endpoint.
+///
+/// A `TRANSIENT_LOCAL` publisher's depth is clamped and its subscriber queue
+/// ceiling raised. Each subscription has its own bounded port. Endpoint info
+/// queries serve [`Self::provisioned_depth`] rather than echoing
+/// [`Self::requested_depth`].
+///
+/// Only depth carries a provisioned value. The other three axes describe the
+/// request.
+///
+/// The JSON field names are part of the publisher marker's versioned attribute
+/// format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QosSnapshot {
     /// `rmw_qos_reliability_policy_t` value, as REQUESTED.
@@ -1254,9 +1265,17 @@ pub struct QosSnapshot {
     pub durability: u32,
     /// `rmw_qos_history_policy_t` value, as REQUESTED.
     pub history: u32,
-    /// Requested depth. Never substitute this for provisioned retention.
+    /// Requested depth. Never substitute this for [`Self::provisioned_depth`].
     pub requested_depth: usize,
-    /// Actual retention depth reported by endpoint queries.
+    /// The queue depth Cerulion actually provisioned for this endpoint:
+    ///
+    /// - PUBLISHER: the clamped retained history (`TRANSIENT_LOCAL` /
+    ///   `BEST_AVAILABLE` clamped to the transport cap; `VOLATILE` is 0), not
+    ///   the topic's `subscriber_max_buffer_size` ceiling.
+    /// - SUBSCRIPTION: the live port buffer, independent of retained history.
+    ///
+    /// This is what `rmw_get_{publishers,subscriptions}_info_by_topic`
+    /// reports. `rmw_subscription_get_actual_qos` reports the same port depth.
     pub provisioned_depth: usize,
 }
 

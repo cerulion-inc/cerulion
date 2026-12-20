@@ -1124,6 +1124,7 @@ impl TakeShadowPool {
 pub struct SubscriptionData {
     pub topic: String,
     pub type_name: String,
+    pub provisioned_depth: usize,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<SubscriptionInner>,
     /// Entity gid ([`crate::gid`]): the endpoint id reported by

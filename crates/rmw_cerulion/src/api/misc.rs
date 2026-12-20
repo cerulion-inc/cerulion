@@ -1286,8 +1286,8 @@ pub unsafe extern "C" fn rmw_get_client_names_and_types_by_node(
 /// not an echo of what the caller asked for:
 /// a `TRANSIENT_LOCAL` depth-1000 publisher reports
 /// the 16 frames it really keeps, a depth-5 one reports 5, a VOLATILE one
-/// reports 0, and a subscription reports the transport-default queue depth
-/// it really got. A create whose depth was really CLAMPED warns LOUDLY at
+/// reports 0, and a subscription reports its live queue depth.
+/// A create whose depth was really CLAMPED warns LOUDLY at
 /// create time naming both numbers, so the clamp is visible rather than
 /// concealed by a surface that repeats the request. A VOLATILE publisher's
 /// 0 is not a clamp — it is what VOLATILE means — so it reports 0 and
