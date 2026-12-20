@@ -744,11 +744,19 @@ fn service_name(name: &str) -> TransportResult<ServiceName> {
     })
 }
 
+/// Serializes iceoryx2 service `open` / `open_or_create` calls for the RMW
+/// graph registry services within this process. In iceoryx2 0.10, two threads
+/// calling `open_or_create()` concurrently on the same `Node` for a
+/// not-yet-existing service can both enter `create()` and panic inside
+/// `RegisteredServices::insert()`. Cold setup/discovery path only.
+static SERVICE_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
 /// Open the registry pub/sub service. Writers and readers both call this, so
 /// every side states the same static config and `open_or_create` agrees.
 fn open_registry_service(
     node: &Node<CerService>,
 ) -> TransportResult<PortFactory<CerService, [u8], ()>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     node.service_builder(&service_name(RMW_GRAPH_REGISTRY_SERVICE_NAME)?)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(RMW_GRAPH_QUEUE_DEPTH)
@@ -766,10 +774,32 @@ fn open_registry_service(
         })
 }
 
+/// Open an already-existing registry pub/sub service read-only (never creating
+/// it). Used by background watcher sync: if the service does not exist yet,
+/// there are no remote writers to monitor.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_existing_registry_service(
+    node: &Node<CerService>,
+) -> Option<PortFactory<CerService, [u8], ()>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let name = service_name(RMW_GRAPH_REGISTRY_SERVICE_NAME).ok()?;
+    node.service_builder(&name)
+        .publish_subscribe::<[u8]>()
+        .subscriber_max_buffer_size(RMW_GRAPH_QUEUE_DEPTH)
+        .max_subscribers(RMW_GRAPH_MAX_READERS)
+        .max_publishers(RMW_GRAPH_MAX_WRITERS)
+        .max_nodes(RMW_GRAPH_MAX_NODES)
+        .history_size(0)
+        .enable_safe_overflow(true)
+        .open()
+        .ok()
+}
+
 /// Open the doorbell event service, with the same static config on every side.
 fn open_doorbell_service(
     node: &Node<CerService>,
 ) -> TransportResult<iceoryx2::service::port_factory::event::PortFactory<CerService>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     node.service_builder(&service_name(RMW_GRAPH_DOORBELL_SERVICE_NAME)?)
         .event()
         .event_id_max_value(super::CERULION_MAX_EVENT_ID)
@@ -790,6 +820,7 @@ fn open_doorbell_service(
 fn open_change_service(
     node: &Node<CerService>,
 ) -> TransportResult<iceoryx2::service::port_factory::event::PortFactory<CerService>> {
+    let _guard = SERVICE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     node.service_builder(&service_name(RMW_GRAPH_CHANGE_SERVICE_NAME)?)
         .event()
         .event_id_max_value(super::CERULION_MAX_EVENT_ID)
@@ -1625,7 +1656,7 @@ impl Drop for RmwGraphChangeWatcher {
 /// process's own node/pid and nodes already reported `NodeState::Dead`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remote_writer_pids(node: &Node<CerService>, own_node_id: u128) -> BTreeMap<u128, libc::pid_t> {
-    let Ok(factory) = open_registry_service(node) else {
+    let Some(factory) = open_existing_registry_service(node) else {
         return BTreeMap::new();
     };
     let dead = dead_nodes(node.config());

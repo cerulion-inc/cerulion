@@ -1823,3 +1823,44 @@ fn watcher_wakes_when_remote_publisher_exits_during_appearance_on_change() {
     assert!(watcher.wakes() >= 2);
     assert_eq!(gather(&watcher_tm, None, SETTLE_WINDOW), settled(&[]));
 }
+
+#[test]
+#[serial]
+fn concurrent_watcher_start_and_writer_add_after_registry_removal_never_races() {
+    let root = IsolatedRoot::mint("rg_sr");
+    let tm = manager("sr_w", &root.config());
+    let reader = manager("sr_r", &root.config());
+
+    for i in 0..25 {
+        let topic = format!("/stress_race/{i}");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_t = Arc::clone(&barrier);
+        let tm_t = Arc::clone(&tm);
+        let topic_t = topic.clone();
+
+        let writer_thread = std::thread::spawn(move || {
+            barrier_t.wait();
+            let writer = tm_t.open_rmw_graph_writer();
+            writer
+                .add(&topic_t, "std_msgs/msg/String")
+                .expect("concurrent writer add must not race with watcher service open");
+            writer
+        });
+
+        barrier.wait();
+        let watcher = tm
+            .watch_rmw_graph_changes(|| {})
+            .expect("concurrent watcher start must not race with writer service open");
+        let writer = writer_thread.join().expect("writer thread");
+
+        assert_eq!(
+            gather(&reader, None, SETTLE_WINDOW),
+            settled(&[(topic.as_str(), &["std_msgs/msg/String"])])
+        );
+
+        // Drop both so the registry and change services are removed before the
+        // next iteration re-enters the cold creation race window.
+        drop(writer);
+        drop(watcher);
+    }
+}
