@@ -1864,3 +1864,86 @@ fn concurrent_watcher_start_and_writer_add_after_registry_removal_never_races() 
         drop(watcher);
     }
 }
+
+#[test]
+#[serial]
+fn deferred_notify_keeps_remote_watcher_quiet_until_publisher_marker_exists() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_def");
+    let pub_tm = manager("def_pub", &root.config());
+    let watcher_tm = manager("def_watch", &root.config());
+    let reader = Arc::new(watcher_tm.open_rmw_graph_writer());
+    let reader_cb = Arc::clone(&reader);
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let count = reader_cb
+                .count_remote_publishers("/marker_order")
+                .expect("remote publisher count on wake");
+            let _ = wake_tx.send(count);
+        })
+        .expect("start watcher");
+
+    let writer = pub_tm.open_rmw_graph_writer();
+    let cfg = pub_tm.default_topic_config();
+    let port = pub_tm
+        .create_publisher_with_topic_config("/marker_order", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port");
+    let record = EndpointRecord {
+        node_name: "talker".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: port.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 10,
+            provisioned_depth: 0,
+        },
+    };
+
+    // Defer remote notification until after the publisher marker is advertised:
+    // the topic pair and epoch are recorded immediately, but no watcher wakes
+    // while the marker is still absent.
+    let mut recorded_epoch = 0u64;
+    let epoch = writer
+        .add_in_epoch_recording(
+            "/marker_order",
+            &record.type_name,
+            &mut recorded_epoch,
+            false,
+        )
+        .expect("deferred add");
+    assert_ne!(epoch, 0);
+    assert_eq!(recorded_epoch, epoch);
+    assert_eq!(writer.change_notifies_sent(), 0);
+    assert!(
+        wake_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "deferred add must not wake remote watcher before publisher marker exists"
+    );
+    assert_eq!(
+        reader
+            .count_remote_publishers("/marker_order")
+            .expect("count before advertise"),
+        0
+    );
+
+    // Advertise the marker, then ring: the watcher must observe count == 1 on
+    // its very first callback without a second notification.
+    writer
+        .advertise_publisher("/marker_order", &record)
+        .expect("advertise publisher");
+    writer.notify_remote_change();
+    let seen_on_wake = wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("watcher must wake after notify_remote_change");
+    assert_eq!(
+        seen_on_wake, 1,
+        "publisher marker must already be visible when remote watcher wakes"
+    );
+    assert_eq!(writer.change_notifies_sent(), 1);
+}

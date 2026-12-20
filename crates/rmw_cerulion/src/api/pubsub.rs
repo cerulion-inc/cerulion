@@ -601,23 +601,37 @@ fn list_on_graph_registry(
         return 0;
     };
     let mut registered_epoch = 0u64;
+    let mut notified = publisher.is_none();
     contain_panic(|| {
         // `AssertUnwindSafe`: the writer recovers its own poisoned locks, and
         // `add_in_epoch_recording` writes `registered_epoch` immediately after
         // counting `(topic, type_name)` and BEFORE publish/notify, so a panic
         // in a host tracing subscriber still leaves the exact epoch needed for
-        // destroy-time removal.
+        // destroy-time removal. For publishers, defer the remote change ring
+        // until after `advertise_publisher` so woken remote watchers never
+        // observe the topic before its publisher marker exists.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let epoch = writer
-                .add_in_epoch_recording(topic, type_name, &mut registered_epoch)
+                .add_in_epoch_recording(
+                    topic,
+                    type_name,
+                    &mut registered_epoch,
+                    publisher.is_none(),
+                )
                 .map_err(|e| e.to_string())?;
             if let Some(record) = publisher {
-                writer
-                    .advertise_publisher(topic, record)
-                    .map_err(|e| e.to_string())?;
+                let advertise = writer.advertise_publisher(topic, record);
+                notified = true;
+                writer.notify_remote_change();
+                advertise.map_err(|e| e.to_string())?;
             }
             Ok::<_, String>(epoch)
         }));
+        if !notified && registered_epoch != 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                writer.notify_remote_change();
+            }));
+        }
         let error = match outcome {
             Ok(Ok(_epoch)) => {
                 report_graph_registry_success(topic);

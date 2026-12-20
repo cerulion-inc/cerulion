@@ -2060,6 +2060,15 @@ fn remote_publisher_appearance_removal_and_repeated_lifecycle_wake_blocked_wait_
             format!("{p}/chatter=rmw_gx/msg/Point"),
             "cycle {cycle}: topic must be visible immediately after wake"
         );
+        let expected_pub = format!(
+            "rmw_gx/msg/Point={}",
+            publisher.ask(&format!("gid {p}/chatter"))
+        );
+        assert_eq!(
+            listener.ask(&format!("publishers {p}/chatter")),
+            expected_pub,
+            "cycle {cycle}: publisher marker must already be visible immediately after wake"
+        );
 
         assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
         assert_eq!(publisher.ask(&format!("unpub {p}/chatter")), "ok");
@@ -2072,6 +2081,11 @@ fn remote_publisher_appearance_removal_and_repeated_lifecycle_wake_blocked_wait_
             listener.ask(&format!("list {p}")),
             "",
             "cycle {cycle}: topic must be gone immediately after removal wake"
+        );
+        assert_eq!(
+            listener.ask(&format!("publishers {p}/chatter")),
+            "",
+            "cycle {cycle}: publisher marker must be gone immediately after removal wake"
         );
     }
 

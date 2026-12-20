@@ -1307,7 +1307,7 @@ impl RmwGraphWriter {
     /// Same as [`Self::add`].
     pub fn add_in_epoch(&self, topic: &str, type_name: &str) -> Result<u64, RmwGraphFrameError> {
         let mut recorded_epoch = 0u64;
-        self.add_in_epoch_recording(topic, type_name, &mut recorded_epoch)
+        self.add_in_epoch_recording(topic, type_name, &mut recorded_epoch, true)
     }
 
     /// Same as [`Self::add_in_epoch`], also writing the registration epoch into
@@ -1315,6 +1315,10 @@ impl RmwGraphWriter {
     /// BEFORE publishing or notifying. If a host tracing subscriber panics
     /// during publish or change notification, the caller still holds the exact
     /// epoch needed to remove the counted entry on destroy.
+    ///
+    /// Pass `notify_change = false` when accompanying endpoint metadata (such
+    /// as a publisher marker via [`Self::advertise_publisher`]) must exist
+    /// before remote watchers wake, then call [`Self::notify_remote_change`].
     ///
     /// # Errors
     ///
@@ -1324,6 +1328,7 @@ impl RmwGraphWriter {
         topic: &str,
         type_name: &str,
         recorded_epoch: &mut u64,
+        notify_change: bool,
     ) -> Result<u64, RmwGraphFrameError> {
         validate_entry(topic, type_name)?;
         let mut state = self.shared.lock();
@@ -1335,8 +1340,17 @@ impl RmwGraphWriter {
         *count += 1;
         *recorded_epoch = epoch;
         let changed = *count == 1;
-        self.sync(state, changed, true);
+        self.sync(state, changed, notify_change);
         Ok(epoch)
+    }
+
+    /// Ring the cross-process graph change service once when a remote listener
+    /// is present. Used after [`Self::add_in_epoch_recording`] with
+    /// `notify_change = false` once accompanying endpoint metadata has been
+    /// published.
+    pub fn notify_remote_change(&self) {
+        let mut state = self.shared.lock();
+        state.notify_change(&self.transport, &self.shared.change_notifies_sent);
     }
 
     /// Count one less local endpoint on `(topic, type_name)`. The pair leaves
