@@ -589,10 +589,14 @@ static GRAPH_REGISTRY_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRe
 ///
 /// Best-effort and panic-contained, like [`register_dynamic_egress`]: it runs on
 /// a handle that is already built and in the local graph, so neither a refused
-/// name nor a panic may fail the create. Shared-memory failures are kept and
-/// retried inside the writer and logged there; what reaches this latch is a
-/// refused name (empty, or over the frame bound) or a caught panic.
-fn list_on_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
+/// name nor a panic may fail the create. The writer retries topic registration.
+/// A failed publisher marker leaves the topic pair intact until destroy.
+fn list_on_graph_registry(
+    rt: &runtime::Runtime,
+    topic: &str,
+    type_name: &str,
+    publisher: Option<&runtime::EndpointRecord>,
+) {
     let Some(writer) = &rt.graph_registry else {
         return;
     };
@@ -601,14 +605,20 @@ fn list_on_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
         // a panic after the count moved leaves a count that the matching
         // destroy still removes.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            writer.add(topic, type_name)
+            writer.add(topic, type_name).map_err(|e| e.to_string())?;
+            if let Some(record) = publisher {
+                writer
+                    .advertise_publisher(topic, record)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok::<_, String>(())
         }));
         let error = match outcome {
             Ok(Ok(())) => {
                 report_graph_registry_success(topic);
                 return;
             }
-            Ok(Err(error)) => error.to_string(),
+            Ok(Err(error)) => error,
             Err(payload) => format!(
                 "graph registry add panicked: {}",
                 panic_message(payload.as_ref())
@@ -621,13 +631,21 @@ fn list_on_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
 /// Count one less local endpoint on `(topic, type_name)`; the inverse of
 /// [`list_on_graph_registry`]. A pair that was never counted (its add was
 /// refused) changes nothing, so a remove never reports a recovery.
-fn unlist_from_graph_registry(rt: &runtime::Runtime, topic: &str, type_name: &str) {
+fn unlist_from_graph_registry(
+    rt: &runtime::Runtime,
+    topic: &str,
+    type_name: &str,
+    publisher: Option<[u8; 16]>,
+) {
     let Some(writer) = &rt.graph_registry else {
         return;
     };
     contain_panic(|| {
         // `AssertUnwindSafe`: see `list_on_graph_registry`.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(gid) = publisher {
+                writer.withdraw_publisher(gid);
+            }
             writer.remove(topic, type_name)
         }));
         if let Err(payload) = outcome {
@@ -670,7 +688,7 @@ fn report_graph_registry_failure(topic: &str, error: &str) {
             topic = %topic,
             error = %error,
             "rmw graph registry: an endpoint is not listed for other processes; \
-             ros2 topic list in another process does not show it. Local pub/sub is \
+             its topic may still be listed. Local pub/sub is \
              unaffected. Repeats log at debug"
         ),
         RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
@@ -1046,7 +1064,6 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // the depth this create really provisioned (the depth
         // served to ROS is the provisioned one; the other three axes are
         // the request).
-        // Process-LOCAL only.
         let node_data = &*((*node).data as *const runtime::NodeData);
         if !crate::replay::on_endpoint_schema(
             EntityKind::Publisher,
@@ -1083,9 +1100,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // same reason.
         {
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
-            GraphRegistry::add_endpoint(&mut graph.publishers, &data_ref.topic, record);
+            GraphRegistry::add_endpoint(&mut graph.publishers, &data_ref.topic, record.clone());
         }
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);
+        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, Some(&record));
         // Register for the rmw_wait event pump (TRANSIENT_LOCAL history
         // to late joiners on idle publishers).
         {
@@ -1175,7 +1192,7 @@ pub unsafe extern "C" fn rmw_destroy_publisher(
                     let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
                     GraphRegistry::remove_endpoint(&mut graph.publishers, &data.topic, &data.gid);
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, Some(data.gid));
             }
             runtime::notify_graph_change();
             // Principle #3: the adopted/copied totals'
@@ -3048,7 +3065,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
             );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name);
+        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, None);
         runtime::notify_graph_change();
         ptr
     })
@@ -3129,7 +3146,7 @@ pub unsafe extern "C" fn rmw_destroy_subscription(
                         &data.gid,
                     );
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, None);
             }
             runtime::notify_graph_change();
         }
