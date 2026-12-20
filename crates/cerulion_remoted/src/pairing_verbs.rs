@@ -663,6 +663,8 @@ pub struct EngageEstopVerb {
     /// The robot's rcpd, sent an `estop` after each engage until it answers;
     /// `None` unless the daemon wired its rcp link in.
     rcpd: Option<Arc<RcpdEstop>>,
+    /// Optional embedded host callback notified immediately on engage.
+    estop_hook: Option<crate::host::EmbeddedEstopHook>,
 }
 
 impl EngageEstopVerb {
@@ -679,6 +681,7 @@ impl EngageEstopVerb {
             lease,
             capture: Arc::new(TransportAsk::new()),
             rcpd: None,
+            estop_hook: None,
         }
     }
 
@@ -700,6 +703,7 @@ impl EngageEstopVerb {
             lease: lease.into(),
             capture,
             rcpd: None,
+            estop_hook: None,
         }
     }
 
@@ -708,6 +712,12 @@ impl EngageEstopVerb {
     /// daemon's serving core, which holds the rcp link, builds one.
     pub(crate) fn with_rcpd_estop(mut self, rcpd: Arc<RcpdEstop>) -> Self {
         self.rcpd = Some(rcpd);
+        self
+    }
+
+    /// Wire an embedded host callback notified immediately when e-stop engages.
+    pub(crate) fn with_estop_hook(mut self, hook: crate::host::EmbeddedEstopHook) -> Self {
+        self.estop_hook = Some(hook);
         self
     }
 }
@@ -736,6 +746,9 @@ impl VerbHandler for EngageEstopVerb {
         //    verbs and RCP calls stop at once and we obtain a monotonic
         //    generation that orders downstream rcpd delivery against clears.
         let (safe, engage_gen) = self.lease.engage_in_memory(&caller.id);
+        if let Some(hook) = &self.estop_hook {
+            hook(true);
+        }
         // 2. Dispatch e-stop delivery to rcpd BEFORE any disk write/fsync so a
         //    stalled disk never delays the graph's stop frame.
         if let Some(rcpd) = &self.rcpd {
@@ -792,18 +805,29 @@ impl VerbHandler for EngageEstopVerb {
 pub struct ClearEstopVerb {
     lease: EstopLease,
     rcpd: Option<Arc<RcpdEstop>>,
+    estop_hook: Option<crate::host::EmbeddedEstopHook>,
 }
 
 impl ClearEstopVerb {
     /// Build `clear-estop` over the shared daemon e-stop lease.
     pub fn new(lease: EstopLease) -> Self {
-        ClearEstopVerb { lease, rcpd: None }
+        ClearEstopVerb {
+            lease,
+            rcpd: None,
+            estop_hook: None,
+        }
     }
 
     /// Wire the daemon's rcpd e-stop coordinator so clearing the ops latch also
     /// cancels any pre-clear `estop` retries and sends `estop_clear` to rcpd.
     pub(crate) fn with_rcpd_estop(mut self, rcpd: Arc<RcpdEstop>) -> Self {
         self.rcpd = Some(rcpd);
+        self
+    }
+
+    /// Wire an embedded host callback notified when e-stop clears.
+    pub(crate) fn with_estop_hook(mut self, hook: crate::host::EmbeddedEstopHook) -> Self {
+        self.estop_hook = Some(hook);
         self
     }
 }
@@ -865,6 +889,9 @@ impl VerbHandler for ClearEstopVerb {
                 cerulion_msgio::text::VerbError::Internal(err.to_string()).to_classed(),
             ),
         })?;
+        if let Some(hook) = &self.estop_hook {
+            hook(false);
+        }
         tracing::warn!(
             by = %caller.id,
             was_engaged = outcome.was_engaged,

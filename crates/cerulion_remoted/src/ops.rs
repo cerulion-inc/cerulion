@@ -696,6 +696,36 @@ fn verb_registry(
                 .register(Box::new(DaemonOnlyVerb::TOPIC_SNAPSHOT))
                 .register(Box::new(DaemonOnlyVerb::TOPIC_ECHO_ONCE));
         }
+        OpsHost::EmbeddedTeleop {
+            lease,
+            allowed_publish_topics,
+            transport,
+            estop_hook,
+        } => {
+            let mut engage = EngageEstopVerb::new(lease.clone());
+            let mut clear = ClearEstopVerb::new(lease.clone());
+            if let Some(hook) = estop_hook {
+                engage = engage.with_estop_hook(hook.clone());
+                clear = clear.with_estop_hook(hook);
+            }
+            let mut topic_publish = crate::act_verbs::TopicPublishVerb::new(lease)
+                .with_allowed_topics(allowed_publish_topics);
+            if let Some(manager) = transport {
+                topic_publish = topic_publish.with_transport(manager);
+            }
+            verbs
+                .register(Box::new(DaemonOnlyVerb::RESTART))
+                .register(Box::new(engage))
+                .register(Box::new(clear))
+                .register(Box::new(DaemonOnlyVerb::ACQUIRE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RENEW_LEASE))
+                .register(Box::new(DaemonOnlyVerb::RELEASE_LEASE))
+                .register(Box::new(DaemonOnlyVerb::LEASE_STATUS))
+                .register(Box::new(topic_publish))
+                .register(Box::new(DaemonOnlyVerb::SERVICE_CALL))
+                .register(Box::new(DaemonOnlyVerb::TOPIC_SNAPSHOT))
+                .register(Box::new(DaemonOnlyVerb::TOPIC_ECHO_ONCE));
+        }
     }
     verbs
 }

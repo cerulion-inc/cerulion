@@ -57,12 +57,13 @@
 //!   not seen recently connects. `CERULION_REMOTED_EPOCH_RECHECK_S` sets how long
 //!   a key counts as recently seen, as on the daemon.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cerud::lease::ControlLease;
-use cerulion_core::TransportManager;
+use cerulion_core::{LanAccess, TransportManager};
 use cerulion_link::{build_endpoint, Endpoint, EndpointConfig, EndpointId, RelayConfig};
 use cerulion_pairing::verify::TrustStore;
 
@@ -121,6 +122,98 @@ impl KeyProvider for KeyFiles {
     }
 }
 
+/// Callback invoked when the embedded teleop profile's OpsHost engages (`true`)
+/// or clears (`false`) the e-stop latch.
+pub type EmbeddedEstopHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Explicit opt-in embedded teleop + e-stop OpsHost profile for a library-hosted
+/// [`RemotePlane`].
+///
+/// Allowlists ONLY `engage-estop`, `clear-estop`, and `topic-publish`
+/// restricted to `allowed_publish_topics`. Refuses `restart`, `service-call`,
+/// control-lease verbs, and read act verbs, and explicitly forbids
+/// `lan_access: open`.
+#[derive(Clone)]
+pub struct EmbeddedTeleopProfile {
+    allowed_publish_topics: BTreeSet<String>,
+    estop_hook: Option<EmbeddedEstopHook>,
+}
+
+impl std::fmt::Debug for EmbeddedTeleopProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedTeleopProfile")
+            .field("allowed_publish_topics", &self.allowed_publish_topics)
+            .field("has_estop_hook", &self.estop_hook.is_some())
+            .finish()
+    }
+}
+
+impl EmbeddedTeleopProfile {
+    /// Construct an embedded teleop profile allowlisting `allowed_publish_topics`.
+    ///
+    /// Rejects an empty list, non-canonical topics, or topics under `/__cerulion`.
+    pub fn new(
+        allowed_publish_topics: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, RemotedError> {
+        let mut set = BTreeSet::new();
+        for raw in allowed_publish_topics {
+            let topic = raw.into();
+            if !topic.starts_with('/')
+                || cerulion_core::graph::malformed_absolute_name(&topic).is_some()
+            {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' must be canonical and start with '/'"
+                )));
+            }
+            if topic == "/__cerulion" || topic.starts_with("/__cerulion/") {
+                return Err(RemotedError::Config(format!(
+                    "embedded teleop allowlist topic '{topic}' is under the reserved /__cerulion prefix"
+                )));
+            }
+            set.insert(topic);
+        }
+        if set.is_empty() {
+            return Err(RemotedError::Config(
+                "embedded teleop profile requires at least one allowlisted publish topic".into(),
+            ));
+        }
+        Ok(Self {
+            allowed_publish_topics: set,
+            estop_hook: None,
+        })
+    }
+
+    /// Attach a callback notified immediately on `engage-estop` (`true`) and
+    /// `clear-estop` (`false`), as well as on startup if a persisted latch is
+    /// already engaged.
+    pub fn with_estop_hook(mut self, hook: EmbeddedEstopHook) -> Self {
+        self.estop_hook = Some(hook);
+        self
+    }
+
+    /// The canonical topics permitted for `topic-publish`.
+    pub fn allowed_publish_topics(&self) -> &BTreeSet<String> {
+        &self.allowed_publish_topics
+    }
+
+    /// The configured e-stop callback, if any.
+    pub fn estop_hook(&self) -> Option<EmbeddedEstopHook> {
+        self.estop_hook.clone()
+    }
+
+    /// Reject `lan_access: open`: the embedded teleop profile requires
+    /// authenticated paired transport only.
+    pub fn validate_lan_access(lan_access: LanAccess) -> Result<(), RemotedError> {
+        match lan_access {
+            LanAccess::Paired => Ok(()),
+            LanAccess::Open => Err(RemotedError::Config(
+                "embedded teleop profile forbids lan_access: open; use authenticated paired transport only"
+                    .into(),
+            )),
+        }
+    }
+}
+
 /// Which ops verb set a plane serves, with what each set needs.
 pub(crate) enum OpsHost {
     /// The `cerulion-remoted` daemon: every verb. `engage-estop` engages
@@ -136,6 +229,16 @@ pub(crate) enum OpsHost {
     /// A library host: `restart`, `engage-estop` and the act verbs are refused
     /// by name, so it has no lease to engage and no rcpd to send to.
     Embedded,
+    /// Opt-in embedded teleop + e-stop host: allowlists ONLY `engage-estop`,
+    /// `clear-estop`, and `topic-publish` restricted to `allowed_publish_topics`.
+    /// Continues to refuse `restart`, `service-call`, control-lease verbs, and
+    /// read act verbs.
+    EmbeddedTeleop {
+        lease: EstopLease,
+        allowed_publish_topics: BTreeSet<String>,
+        transport: Option<Arc<TransportManager>>,
+        estop_hook: Option<EmbeddedEstopHook>,
+    },
 }
 
 impl OpsHost {
@@ -163,11 +266,14 @@ impl OpsHost {
         }
     }
 
-    /// A clone of the daemon's e-stop lease, sharing its latch and its engage
-    /// count; `None` on a library host, which has none.
+    /// A clone of the daemon's or embedded teleop host's e-stop lease, sharing
+    /// its latch and its engage count; `None` on a default library host, which
+    /// has none.
     pub(crate) fn estop_lease(&self) -> Option<EstopLease> {
         match self {
-            OpsHost::Daemon { lease, .. } => Some(lease.clone()),
+            OpsHost::Daemon { lease, .. } | OpsHost::EmbeddedTeleop { lease, .. } => {
+                Some(lease.clone())
+            }
             OpsHost::Embedded => None,
         }
     }
@@ -204,7 +310,7 @@ impl OpsHost {
     pub(crate) fn rcpd_estop(&self) -> Option<Arc<RcpdEstop>> {
         match self {
             OpsHost::Daemon { rcpd, .. } => rcpd.clone(),
-            OpsHost::Embedded => None,
+            OpsHost::Embedded | OpsHost::EmbeddedTeleop { .. } => None,
         }
     }
 }
@@ -217,6 +323,7 @@ enum HostKind {
         rcp: RcpLink,
     },
     Embedded,
+    EmbeddedTeleop(EmbeddedTeleopProfile),
 }
 
 /// The state files a plane reads and writes.
@@ -336,6 +443,19 @@ impl RemotePlane {
     /// metadata reply refuses.
     pub fn with_transport(mut self, manager: Arc<TransportManager>) -> Self {
         self.transport = Some(manager);
+        self
+    }
+
+    /// Opt this library-hosted plane into the allowlisted embedded teleop +
+    /// e-stop profile (`engage-estop`, `clear-estop`, and `topic-publish`
+    /// restricted to `profile.allowed_publish_topics()`).
+    ///
+    /// Default [`RemotePlane::new`] / [`RemotePlane::in_process`] callers that
+    /// do not invoke this method keep the read-only embedded verb set unchanged.
+    pub fn with_embedded_teleop_profile(mut self, profile: EmbeddedTeleopProfile) -> Self {
+        if !matches!(self.host, HostKind::Daemon { .. }) {
+            self.host = HostKind::EmbeddedTeleop(profile);
+        }
         self
     }
 
@@ -490,6 +610,7 @@ impl BoundPlane {
         } else {
             None
         };
+        let transport_for_ops = plane.transport.clone();
         let base = match plane.transport {
             Some(manager) => WirePlane::with_manager(plane.robot, manager),
             None => WirePlane::lazy(plane.robot),
@@ -514,6 +635,35 @@ impl BoundPlane {
                      (daemon only)"
                 );
                 (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None)
+            }
+            HostKind::EmbeddedTeleop(profile) => {
+                let lease = EstopLease::open(
+                    Arc::new(Mutex::new(ControlLease::with_default_window())),
+                    plane.files.estop_latch_file.clone(),
+                    RemotedClock::wall(),
+                );
+                let hook = profile.estop_hook();
+                if lease.holds() {
+                    if let Some(ref hook) = hook {
+                        hook(true);
+                    }
+                }
+                tracing::info!(
+                    allowed_topics = profile.allowed_publish_topics().len(),
+                    "cerulion_remoted: serving as an embedded teleop library host; \
+                     engage-estop, clear-estop and allowlisted topic-publish are enabled; \
+                     restart and service-call remain refused"
+                );
+                (
+                    OpsHost::EmbeddedTeleop {
+                        lease,
+                        allowed_publish_topics: profile.allowed_publish_topics().clone(),
+                        transport: transport_for_ops,
+                        estop_hook: hook,
+                    },
+                    EMBEDDED_SERVER_NAME,
+                    None,
+                )
             }
         };
         let result = crate::daemon::serve_core(
@@ -600,5 +750,19 @@ mod tests {
             lease.lock().unwrap().estop(),
             cerud::lease::EstopState::Clear
         ));
+    }
+
+    #[test]
+    fn embedded_teleop_profile_validates_topics_and_forbids_open_lan_access() {
+        assert!(EmbeddedTeleopProfile::new(Vec::<String>::new()).is_err());
+        assert!(EmbeddedTeleopProfile::new(["relative/topic"]).is_err());
+        assert!(EmbeddedTeleopProfile::new(["/__cerulion/internal"]).is_err());
+
+        let profile = EmbeddedTeleopProfile::new(["/teleop/cmd_requested"]).unwrap();
+        assert!(profile
+            .allowed_publish_topics()
+            .contains("/teleop/cmd_requested"));
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Paired).is_ok());
+        assert!(EmbeddedTeleopProfile::validate_lan_access(LanAccess::Open).is_err());
     }
 }

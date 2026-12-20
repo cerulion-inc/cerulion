@@ -53,6 +53,7 @@
 //! [`cerulion_msgio::text::VerbError::to_classed`]), from which a desk
 //! recovers the CLI exit code.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -62,7 +63,11 @@ use cerud::lease::EstopState;
 use cerud::transport::CallerIdentity;
 use cerud::verbs::VerbHandler;
 use cerud::{CerudError, CerudResult};
-use cerulion_msgio::text::{frame_to_json, qualified_type_name, InterfaceKind, VerbError};
+use cerulion_core::wire::{MaxSliceLen, WireHeader};
+use cerulion_core::{FullQueueSend, ReinjectOutcome, TransportManager};
+use cerulion_msgio::text::{
+    frame_to_json, message_frame, qualified_type_name, InterfaceKind, VerbError,
+};
 use cerulion_msgio::{publish, service, snapshot};
 use serde_json::{json, Value};
 
@@ -456,6 +461,8 @@ fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
 /// lock at its send.
 pub struct TopicPublishVerb {
     lease: EstopLease,
+    allowed_topics: Option<BTreeSet<String>>,
+    transport: Option<Arc<TransportManager>>,
 }
 
 impl TopicPublishVerb {
@@ -465,7 +472,22 @@ impl TopicPublishVerb {
     pub fn new(lease: impl Into<EstopLease>) -> Self {
         Self {
             lease: lease.into(),
+            allowed_topics: None,
+            transport: None,
         }
+    }
+
+    /// Restrict `topic-publish` to canonical topics in `allowed_topics`.
+    pub(crate) fn with_allowed_topics(mut self, allowed_topics: BTreeSet<String>) -> Self {
+        self.allowed_topics = Some(allowed_topics);
+        self
+    }
+
+    /// Publish through an injected [`TransportManager`] instead of the process
+    /// singleton (used by embedded hosts running `local-transport`).
+    pub(crate) fn with_transport(mut self, transport: Arc<TransportManager>) -> Self {
+        self.transport = Some(transport);
+        self
     }
 
     fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
@@ -482,6 +504,18 @@ impl TopicPublishVerb {
             )
             .map_err(CerudError::Lease)?;
         let topic = str_arg(args, "topic")?;
+        if let Some(allowed) = &self.allowed_topics {
+            let canonical = if topic.starts_with('/') {
+                topic.to_string()
+            } else {
+                format!("/{topic}")
+            };
+            if !allowed.contains(&canonical) {
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "topic '{topic}' is not in the embedded teleop publish allowlist"
+                ))));
+            }
+        }
         let type_arg = str_arg(args, "type")?;
         let message = text_arg(args, "message")?;
         let times = match args.get("times") {
@@ -521,57 +555,123 @@ impl TopicPublishVerb {
                  in the {SCHEMAS_DIR_ENV} store"
             )));
         }
-        servable(topic)?;
-        let _remote_lease = remote_lease(topic)?;
-        let req = publish::PubRequest {
-            topic,
-            message: &message,
-            times,
-            rate_hz,
-            wait_subscribers: wait,
+        let canonical_topic = if topic.starts_with('/') {
+            topic.to_string()
+        } else {
+            format!("/{topic}")
         };
         let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
-        // The publish loop polls the running flag in the subscriber wait,
-        // between frames and in the linger, and sends each frame through
-        // send_unless_blocked.
         let deadline = Instant::now() + PUBLISH_DEADLINE;
         let mut send_stop: Option<Stop> = None;
-        let (report, stop) = watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
-            publish::publish_message_gated(
-                &req,
-                &walker,
-                &name,
-                running,
-                |_| (),
-                |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
-                    SendGateOutcome::Sent => {}
-                    SendGateOutcome::Estop => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::Estop);
+        let (report, stop) = if let Some(manager) = &self.transport {
+            crate::wire::wire_servable(
+                manager,
+                &canonical_topic,
+                cerulion_core::transport::TeardownWait::Bounded,
+            )
+            .map_err(|refusal| {
+                let message = refusal.message(topic);
+                match refusal {
+                    crate::wire::SourceRefusal::Reserved => verb_error(VerbError::Usage(message)),
+                    crate::wire::SourceRefusal::Mirror
+                    | crate::wire::SourceRefusal::MarkerUnavailable(_)
+                    | crate::wire::SourceRefusal::Excluded(_) => {
+                        verb_error(VerbError::Unavailable(message))
                     }
-                    SendGateOutcome::LeaseLost => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseLost);
-                    }
-                    SendGateOutcome::LeaseHeld {
-                        held_by,
-                        role,
-                        fencing_token,
-                    } => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseHeld {
+                }
+            })?;
+            let _remote_lease = manager
+                .acquire_remote_topic_lease(&canonical_topic)
+                .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
+            watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
+                publish_on_manager(
+                    manager,
+                    &canonical_topic,
+                    &message,
+                    times,
+                    period,
+                    &walker,
+                    &name,
+                    running,
+                    |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
+                        SendGateOutcome::Sent => {}
+                        SendGateOutcome::Estop => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::Estop);
+                        }
+                        SendGateOutcome::LeaseLost => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseLost);
+                        }
+                        SendGateOutcome::LeaseHeld {
                             held_by,
                             role,
                             fencing_token,
-                        });
-                    }
-                    SendGateOutcome::LeaseRequired => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseRequired);
-                    }
-                },
-            )
-        });
+                        } => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseHeld {
+                                held_by,
+                                role,
+                                fencing_token,
+                            });
+                        }
+                        SendGateOutcome::LeaseRequired => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseRequired);
+                        }
+                    },
+                )
+            })
+        } else {
+            servable(topic)?;
+            let _remote_lease = remote_lease(topic)?;
+            let req = publish::PubRequest {
+                topic,
+                message: &message,
+                times,
+                rate_hz,
+                wait_subscribers: wait,
+            };
+            // The publish loop polls the running flag in the subscriber wait,
+            // between frames and in the linger, and sends each frame through
+            // send_unless_blocked.
+            watched(&self.lease, TOPIC_PUBLISH, Some(deadline), |running| {
+                publish::publish_message_gated(
+                    &req,
+                    &walker,
+                    &name,
+                    running,
+                    |_| (),
+                    |send| match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
+                        SendGateOutcome::Sent => {}
+                        SendGateOutcome::Estop => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::Estop);
+                        }
+                        SendGateOutcome::LeaseLost => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseLost);
+                        }
+                        SendGateOutcome::LeaseHeld {
+                            held_by,
+                            role,
+                            fencing_token,
+                        } => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseHeld {
+                                held_by,
+                                role,
+                                fencing_token,
+                            });
+                        }
+                        SendGateOutcome::LeaseRequired => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseRequired);
+                        }
+                    },
+                )
+            })
+        };
         let stop = send_stop.or(stop);
         let sent = report.as_ref().map_or(0, |r| r.frames);
         let skipped = report
@@ -626,6 +726,102 @@ impl TopicPublishVerb {
             "line": report.line(),
         }))
     }
+}
+
+/// Publish frames on an injected [`TransportManager`] (for embedded hosts
+/// running `local-transport` without a process-wide singleton), applying the
+/// same e-stop / lease `send_gate` per frame.
+#[allow(clippy::too_many_arguments)]
+fn publish_on_manager(
+    manager: &TransportManager,
+    topic: &str,
+    message: &str,
+    times: u64,
+    period: Duration,
+    walker: &cerulion_core::codegen::FrameWalker,
+    name: &str,
+    running: &AtomicBool,
+    mut send_gate: impl FnMut(&mut dyn FnMut()),
+) -> Result<publish::PubReport, VerbError> {
+    let mut frame = message_frame(walker, name, message, 0)?;
+    let mut header = WireHeader::read_from_buf(&frame)
+        .ok_or_else(|| VerbError::Encode("the encoded frame has no header".to_string()))?;
+    let slot = u32::try_from(frame.len())
+        .ok()
+        .and_then(MaxSliceLen::try_new)
+        .ok_or_else(|| {
+            VerbError::Encode(format!(
+                "a {}-byte frame passes the u32 size field",
+                frame.len()
+            ))
+        })?;
+
+    let injector = manager
+        .create_ingress_injector_with(topic, header.schema_hash, slot, FullQueueSend::Discard)
+        .map_err(VerbError::from)?;
+
+    let mut frames = 0u64;
+    let mut subscribers = 0usize;
+    let mut skipped = 0u64;
+    let mut next = Instant::now();
+    while frames < times && running.load(std::sync::atomic::Ordering::Relaxed) {
+        if frames > 0 {
+            next += period;
+            while Instant::now() < next {
+                if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let remaining = next.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded inter-frame wait in act verb
+            }
+            if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+        }
+        header.sequence = header.sequence.wrapping_add(1);
+        header.timestamp_ns = manager.clock().now_ns();
+        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+        let mut sent = None;
+        send_gate(&mut || {
+            let before = injector.subscriber_count().unwrap_or(0);
+            let outcome = injector.reinject_raw(&frame);
+            let after = injector.subscriber_count().unwrap_or(0);
+            sent = Some((outcome, before.min(after)));
+        });
+        match sent {
+            None => break,
+            Some((ReinjectOutcome::Injected { recipients }, attached)) => {
+                frames += 1;
+                subscribers = recipients;
+                skipped += attached.saturating_sub(recipients) as u64;
+            }
+            Some((other, _)) => {
+                return Err(VerbError::Internal(format!(
+                    "publishing frame {} on '{topic}' failed: {other:?}",
+                    frames + 1
+                )));
+            }
+        }
+    }
+    if frames == 0 {
+        return Err(VerbError::Internal(format!(
+            "interrupted before any frame was published on '{topic}'"
+        )));
+    }
+    // Keep the injector alive briefly so periodic subscribers drain the sample
+    // before the publisher's loan pool drops, mirroring cerulion_msgio::publish.
+    let linger_until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < linger_until && running.load(std::sync::atomic::Ordering::Relaxed) {
+        let remaining = linger_until.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded post-publish linger so subscribers drain before publisher drop
+    }
+    Ok(publish::PubReport {
+        topic: topic.to_string(),
+        type_name: name.to_string(),
+        frames,
+        subscribers,
+        skipped,
+    })
 }
 
 impl VerbHandler for TopicPublishVerb {
