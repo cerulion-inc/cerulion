@@ -1071,7 +1071,7 @@ pub unsafe extern "C" fn rmw_count_publishers(
     };
     // A relative / empty name (unreachable through rcl, which validates
     // fully-qualified names first) is REFUSED, never prefixed.
-    let Ok(key) = runtime::ros_topic_to_cerulion(topic) else {
+    let Ok(key) = runtime::validate_ros_topic(topic) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     if count.is_null() {
@@ -1081,13 +1081,15 @@ pub unsafe extern "C" fn rmw_count_publishers(
         crate::replay::log::GraphQuery::CountPublishers,
         topic,
         || {
-            let mut n = 0usize;
-            // The endpoint Vec IS the count: no parallel counter.
-            let ret = count_in(
-                move |g| g.publishers.get(&key).map(|v| v.len()).unwrap_or(0),
-                &mut n,
-            );
-            (ret, n as u64)
+            ffi::ffi_guard((RMW_RET_ERROR, 0), || {
+                let Ok(rt) = runtime::runtime() else {
+                    return (RMW_RET_ERROR, 0);
+                };
+                match count_publishers(rt, key) {
+                    Ok(total) => (RMW_RET_OK, total as u64),
+                    Err(()) => (RMW_RET_ERROR, 0),
+                }
+            })
         },
     );
     if ret == RMW_RET_OK {
@@ -1112,7 +1114,7 @@ pub unsafe extern "C" fn rmw_count_subscribers(
     };
     // A relative / empty name (unreachable through rcl, which validates
     // fully-qualified names first) is REFUSED, never prefixed.
-    let Ok(key) = runtime::ros_topic_to_cerulion(topic) else {
+    let Ok(key) = runtime::validate_ros_topic(topic) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     if count.is_null() {
@@ -1124,7 +1126,7 @@ pub unsafe extern "C" fn rmw_count_subscribers(
         || {
             let mut n = 0usize;
             let ret = count_in(
-                move |g| g.subscriptions.get(&key).map(|v| v.len()).unwrap_or(0),
+                move |g| g.subscriptions.get(key).map(|v| v.len()).unwrap_or(0),
                 &mut n,
             );
             (ret, n as u64)
@@ -1151,11 +1153,11 @@ pub unsafe extern "C" fn rmw_count_services(
         return RMW_RET_INVALID_ARGUMENT;
     };
     // Refused, never prefixed — see `rmw_count_publishers`.
-    let Ok(key) = runtime::ros_topic_to_cerulion(name) else {
+    let Ok(key) = runtime::validate_ros_topic(name) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     count_in(
-        move |g| g.services.get(&key).map(|(_, n)| *n).unwrap_or(0),
+        move |g| g.services.get(key).map(|(_, n)| *n).unwrap_or(0),
         count,
     )
 }
@@ -1175,18 +1177,16 @@ pub unsafe extern "C" fn rmw_count_clients(
         return RMW_RET_INVALID_ARGUMENT;
     };
     // Refused, never prefixed — see `rmw_count_publishers`.
-    let Ok(key) = runtime::ros_topic_to_cerulion(name) else {
+    let Ok(key) = runtime::validate_ros_topic(name) else {
         return RMW_RET_INVALID_ARGUMENT;
     };
     count_in(
-        move |g| g.clients.get(&key).map(|(_, n)| *n).unwrap_or(0),
+        move |g| g.clients.get(key).map(|(_, n)| *n).unwrap_or(0),
         count,
     )
 }
 
-// Per-node and per-topic endpoint queries: local-process registry view. Only
-// `rmw_get_topic_names_and_types` reads other processes (through the rmw graph
-// registry, which carries `(topic, type_name)` pairs and no endpoint info).
+// Per-node queries use the local registry.
 
 /// # Safety
 /// rmw ABI contract.
@@ -1396,6 +1396,34 @@ unsafe fn fill_endpoint_info_array(
     RMW_RET_OK
 }
 
+fn count_publishers(rt: &runtime::Runtime, topic: &str) -> Result<usize, ()> {
+    let local = {
+        let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
+        graph.publishers.get(topic).map_or(0, Vec::len)
+    };
+    let remote = match &rt.graph_registry {
+        Some(writer) => writer.count_remote_publishers(topic).map_err(|_| ())?,
+        None => 0,
+    };
+    local.checked_add(remote).ok_or(())
+}
+
+fn publisher_records(
+    rt: &runtime::Runtime,
+    topic: &str,
+) -> Result<Vec<runtime::EndpointRecord>, ()> {
+    let mut records = {
+        let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
+        graph.publishers.get(topic).cloned().unwrap_or_default()
+    };
+    if let Some(writer) = &rt.graph_registry {
+        writer
+            .append_remote_publishers(topic, &mut records)
+            .map_err(|_| ())?;
+    }
+    Ok(records)
+}
+
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
@@ -1416,18 +1444,12 @@ pub unsafe extern "C" fn rmw_get_publishers_info_by_topic(
         let Ok(rt) = runtime::runtime() else {
             return RMW_RET_ERROR;
         };
-        // Process-LOCAL endpoints only — cross-process endpoint discovery
-        // is not implemented (mirrors the nodes-map
-        // limitation). An unknown topic yields an empty array + OK.
         // Refused, never prefixed — see `rmw_count_publishers`.
-        let Ok(key) = runtime::ros_topic_to_cerulion(ros_topic) else {
+        let Ok(key) = runtime::validate_ros_topic(ros_topic) else {
             return RMW_RET_INVALID_ARGUMENT;
         };
-        // Clone the records out from under the read lock so the allocator
-        // call-throughs never run while holding it.
-        let records = {
-            let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
-            graph.publishers.get(&key).cloned().unwrap_or_default()
+        let Ok(records) = publisher_records(rt, key) else {
+            return RMW_RET_ERROR;
         };
         fill_endpoint_info_array(
             publishers_info,
@@ -1459,12 +1481,12 @@ pub unsafe extern "C" fn rmw_get_subscriptions_info_by_topic(
             return RMW_RET_ERROR;
         };
         // Refused, never prefixed — see `rmw_count_publishers`.
-        let Ok(key) = runtime::ros_topic_to_cerulion(ros_topic) else {
+        let Ok(key) = runtime::validate_ros_topic(ros_topic) else {
             return RMW_RET_INVALID_ARGUMENT;
         };
         let records = {
             let graph = rt.graph.read().unwrap_or_else(|e| e.into_inner());
-            graph.subscriptions.get(&key).cloned().unwrap_or_default()
+            graph.subscriptions.get(key).cloned().unwrap_or_default()
         };
         fill_endpoint_info_array(
             subscriptions_info,
