@@ -16,6 +16,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ impl SimChildGuard {
             "simulator script missing at {}",
             script.display()
         );
-        let mut child = Command::new(&py)
+        let child = Command::new(&py)
             .arg(&script)
             .arg("--robot")
             .arg(robot)
@@ -85,17 +86,25 @@ impl SimChildGuard {
                 )
             });
 
-        let stdout = child.stdout.take().expect("sim stdout piped");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
+        let mut guard = Self { child };
+        let stdout = guard.child.stdout.take().expect("sim stdout piped");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(res);
+        });
+
+        let (n, line) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("timed out after 20s waiting for READY from mujoco_dds_sim.py")
             .expect("failed reading READY line from mujoco_dds_sim.py");
         assert!(
             n > 0 && line.starts_with("READY "),
             "mujoco_dds_sim.py exited before READY (got {line:?})"
         );
-        Self { child }
+        guard
     }
 }
 

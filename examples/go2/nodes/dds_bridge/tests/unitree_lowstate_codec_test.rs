@@ -354,6 +354,39 @@ fn go2_mujoco_and_g1_bridge_configs_parse_and_partition_routes() {
     assert_eq!(g1_cfg.raw_mappings()[0].dds_topic, "/lowstate");
     assert_eq!(g1_cfg.raw_mappings()[0].ros_type, "unitree_hg/LowState");
     assert_eq!(g1_cfg.raw_mappings()[0].cerulion_topic, "/g1/lowstate");
+
+    // Verify shipped g1_bridge.yaml declares all 4 required dds_bridge ports
+    // and keeps its odom topic in sync with g1.bridge.yaml.
+    let g1_graph_path = workspace_root().join("graphs/g1_bridge.yaml");
+    let g1_graph_yaml =
+        std::fs::read_to_string(&g1_graph_path).expect("read graphs/g1_bridge.yaml");
+    let g1_graph: cerulion_core::graph::config::GraphConfig =
+        serde_yaml::from_str(&g1_graph_yaml).expect("graphs/g1_bridge.yaml parses as GraphConfig");
+    let bridge_node = g1_graph
+        .nodes
+        .iter()
+        .find(|n| n.node_type == "dds_bridge")
+        .expect("g1_bridge.yaml contains a dds_bridge node");
+    let port_names: Vec<&str> = bridge_node
+        .outputs
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert_eq!(
+        port_names,
+        vec!["cloud", "odom", "twist", "request_json"],
+        "g1_bridge.yaml must declare all four fixed dds_bridge output ports"
+    );
+    let odom_out = bridge_node
+        .outputs
+        .iter()
+        .find(|o| o.name == "odom")
+        .expect("odom output");
+    assert_eq!(
+        odom_out.topic.as_deref(),
+        Some(g1_cfg.typed_mappings()[0].1.cerulion_topic.as_str()),
+        "g1_bridge.yaml odom topic must match g1.bridge.yaml"
+    );
 }
 
 #[test]

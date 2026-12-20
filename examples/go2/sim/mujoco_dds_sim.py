@@ -80,6 +80,7 @@ def _go2_mjcf() -> str:
 
     return f"""
     <mujoco model="unitree_go2_headless">
+      <compiler angle="radian"/>
       <option timestep="0.005" gravity="0 0 -9.81" integrator="implicitfast"/>
       <worldbody>
         <geom name="floor" type="plane" size="10 10 0.1" friction="1.0 0.005 0.0001"/>
@@ -195,6 +196,7 @@ def _g1_mjcf() -> str:
 
     return f"""
     <mujoco model="unitree_g1_headless">
+      <compiler angle="radian"/>
       <option timestep="0.005" gravity="0 0 -9.81" integrator="implicitfast"/>
       <worldbody>
         <geom name="floor" type="plane" size="10 10 0.1" friction="1.2 0.01 0.001"/>
@@ -246,6 +248,24 @@ def _quat_to_rpy(w: float, x: float, y: float, z: float) -> list[float]:
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
     yaw = math.atan2(siny_cosp, cosy_cosp)
     return [float(roll), float(pitch), float(yaw)]
+
+
+def _rotate_world_to_body(quat_wxyz: list[float], vec_world: list[float]) -> list[float]:
+    """Rotate a 3D vector from world coordinates into body coordinates (R(q)^T @ v)."""
+    w, x, y, z = quat_wxyz
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm > 0.0:
+        w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    # Conjugate quaternion q^-1 = (w, -x, -y, -z)
+    ux, uy, uz = -x, -y, -z
+    vx, vy, vz = vec_world
+    tx = 2.0 * (uy * vz - uz * vy)
+    ty = 2.0 * (uz * vx - ux * vz)
+    tz = 2.0 * (ux * vy - uy * vx)
+    bx = vx + w * tx + (uy * tz - uz * ty)
+    by = vy + w * ty + (uz * tx - ux * tz)
+    bz = vz + w * tz + (ux * ty - uy * tx)
+    return [float(bx), float(by), float(bz)]
 
 
 def main() -> int:
@@ -411,6 +431,13 @@ def main() -> int:
     data = mujoco.MjData(model)
     assert model.nu == n_act, f"expected {n_act} actuators, got {model.nu}"
     for i in range(n_act):
+        jnt_id = int(model.actuator_trnid[i, 0])
+        if bool(model.jnt_limited[jnt_id]):
+            lo, hi = float(model.jnt_range[jnt_id, 0]), float(model.jnt_range[jnt_id, 1])
+            assert lo <= q_target[i] <= hi, (
+                f"standing target q_target[{i}]={q_target[i]} outside joint {jnt_id} "
+                f"range [{lo}, {hi}]"
+            )
         data.qpos[7 + i] = q_target[i]
     mujoco.mj_forward(model, data)
 
@@ -446,6 +473,7 @@ def main() -> int:
     pub_period = 1.0 / max(args.rate, 1.0)
     steps_per_pub = max(1, int(round(pub_period / dt)))
     t0 = time.monotonic()
+    next_tick = t0 + pub_period
     tick = 0
 
     while not stop:
@@ -457,6 +485,11 @@ def main() -> int:
                 lo, hi = float(model.actuator_ctrlrange[i, 0]), float(model.actuator_ctrlrange[i, 1])
                 data.ctrl[i] = max(lo, min(hi, tau))
             mujoco.mj_step(model, data)
+
+        # Recompute kinematics, accelerations, and sensors at the post-step
+        # state so qpos, qvel, qacc, sensordata, and data.time all come from
+        # the exact same integrated timestep.
+        mujoco.mj_forward(model, data)
 
         tick += 1
         sim_sec = int(data.time)
@@ -474,7 +507,8 @@ def main() -> int:
             foot_force = [0, 0, 0, 0]
 
         pos = [float(data.qpos[0]), float(data.qpos[1]), float(data.qpos[2])]
-        vel = [float(data.qvel[0]), float(data.qvel[1]), float(data.qvel[2])]
+        vel_world = [float(data.qvel[0]), float(data.qvel[1]), float(data.qvel[2])]
+        vel = _rotate_world_to_body(quat, vel_world)
         yaw_speed = float(data.qvel[5])
 
         go2_imu = Go2IMUState_(
@@ -629,7 +663,13 @@ def main() -> int:
 
         if args.duration > 0.0 and (time.monotonic() - t0) >= args.duration:
             break
-        time.sleep(pub_period)
+        now = time.monotonic()
+        sleep_s = next_tick - now
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+        next_tick += pub_period
+        if next_tick < now:
+            next_tick = now + pub_period
 
     return 0
 

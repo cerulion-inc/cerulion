@@ -63,7 +63,7 @@ jobs:
         run: |
           python3 -m venv .venv-mujoco
           .venv-mujoco/bin/pip install --upgrade pip
-          .venv-mujoco/bin/pip install mujoco cyclonedds
+          .venv-mujoco/bin/pip install -r examples/go2/sim/requirements.txt
           .venv-mujoco/bin/python -c "import mujoco, cyclonedds; print('mujoco', mujoco.__version__)"
 
       - name: Build dds_bridge tests
