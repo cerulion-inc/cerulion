@@ -21,18 +21,15 @@ use cerulion_core::transport::{TransportConfig, TransportManager};
 /// The record carries BOTH depths, under names a call site cannot mix up
 /// by accident, because they are not the same number and reporting the
 /// wrong one is the defect this exists to close.
-/// A `TRANSIENT_LOCAL` publisher's depth is clamped
-/// and its subscriber queue ceiling raised; an rmw SUBSCRIPTION's
-/// requested depth is not applied to its queue at all. Echoing the
+/// A `TRANSIENT_LOCAL` publisher's depth is clamped and its subscriber
+/// queue ceiling raised. Each subscription has its own bounded port. Echoing the
 /// REQUEST back through `rmw_get_{publishers,subscriptions}_info_by_topic`
 /// would report a number no transport ever provisioned, so that surface
 /// serves [`Self::provisioned_depth`] and a create whose request differs
 /// from what it got says so LOUDLY at create time, naming both numbers.
 ///
-/// The other three axes are the values the caller REQUESTED —
-/// the six `*_get_actual_qos` getters (and with them the
-/// actual durability / reliability / history story) do not serve provisioned
-/// values; this record carries a provisioned value for the depth axis only.
+/// Only depth carries a provisioned value. The other three axes
+/// describe the request.
 ///
 /// Plain `u32`/`usize` (not the ffi `rmw_qos_*_policy_t` aliases) keep
 /// this module decoupled from the C bindings; the aliases are `c_uint`,
@@ -60,13 +57,10 @@ pub struct QosSnapshot {
     ///   own). NOT the topic's `subscriber_max_buffer_size` ceiling,
     ///   which is a subscriber-SLOT budget rather than a depth anything
     ///   retains — reporting it would make a depth-5 publisher claim 16.
-    /// - SUBSCRIPTION: the transport's default subscriber buffer, which IS
-    ///   that endpoint's own queue depth (an rmw subscription's requested
-    ///   depth is not applied).
+    /// - SUBSCRIPTION: the live port buffer, independent of retained history.
     ///
     /// This is what `rmw_get_{publishers,subscriptions}_info_by_topic`
-    /// reports. `*_get_actual_qos` does not report it: that getter
-    /// answers a constant, not the `depth = history` rule.
+    /// reports. `rmw_subscription_get_actual_qos` reports the same port depth.
     pub provisioned_depth: usize,
 }
 
@@ -1186,6 +1180,7 @@ impl TakeShadowPool {
 pub struct SubscriptionData {
     pub topic: String,
     pub type_name: String,
+    pub provisioned_depth: usize,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<SubscriptionInner>,
     /// Entity gid ([`crate::gid`]): the endpoint id reported by
