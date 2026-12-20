@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+use std::fmt;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use cerulion_core::prelude::*;
 use cerulion_core::state::CerulionState;
 use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
-use cerulion_core::TransportError;
+use cerulion_core::transport::fill_from::SliceSource;
 use native_ros2_messages::std_msgs::String as RosString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -850,17 +851,48 @@ impl SafetyGateHandle {
     }
 }
 
-/// Serialize `value` directly into a borrowed SHM output slice with zero heap
-/// allocations on the steady-state tick path.
-fn write_json_into_slice<T: Serialize>(
-    topic: &str,
-    buf: &mut [u8],
-    value: &T,
-) -> Result<usize, TransportError> {
+/// Stack buffer capacity for serialized [`TeleopCommandApplied`] and
+/// [`TemiStateSnapshot`] JSON outputs (steady-state payloads are <280 bytes).
+const OUTPUT_JSON_BUF_BYTES: usize = 512;
+
+/// Zero-allocation error returned by [`write_json_into_slice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonSliceError {
+    BufferTooSmall,
+    SerializeFailed,
+}
+
+impl fmt::Display for JsonSliceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferTooSmall => f.write_str("safety gate JSON output buffer too small"),
+            Self::SerializeFailed => f.write_str("failed to serialize safety gate JSON output"),
+        }
+    }
+}
+
+impl std::error::Error for JsonSliceError {}
+
+impl From<JsonSliceError> for NodeError {
+    fn from(error: JsonSliceError) -> Self {
+        let kind = match error {
+            JsonSliceError::BufferTooSmall => std::io::ErrorKind::WriteZero,
+            JsonSliceError::SerializeFailed => std::io::ErrorKind::InvalidData,
+        };
+        NodeError::Io(std::io::Error::from(kind))
+    }
+}
+
+/// Serialize `value` directly into a borrowed byte slice with zero heap
+/// allocations on both the steady-state and error paths.
+fn write_json_into_slice<T: Serialize>(buf: &mut [u8], value: &T) -> Result<usize, JsonSliceError> {
     let mut cursor = Cursor::new(buf);
-    serde_json::to_writer(&mut cursor, value).map_err(|error| TransportError::Loan {
-        topic: topic.to_string(),
-        reason: format!("serialize safety gate output: {error}"),
+    serde_json::to_writer(&mut cursor, value).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            JsonSliceError::BufferTooSmall
+        } else {
+            JsonSliceError::SerializeFailed
+        }
     })?;
     Ok(cursor.position() as usize)
 }
@@ -1053,12 +1085,16 @@ impl TemiSafetyGateNode {
             .process_timed_events(&mut events[..event_count], now_ns);
 
         let (applied, state) = self.gate.evaluate(now_ns);
+        let mut applied_buf = [0u8; OUTPUT_JSON_BUF_BYTES];
+        let applied_len = write_json_into_slice(&mut applied_buf, &applied)?;
+        let mut state_buf = [0u8; OUTPUT_JSON_BUF_BYTES];
+        let state_len = write_json_into_slice(&mut state_buf, &state)?;
         self.cmd_applied
             .data
-            .fill_from(|buf: &mut [u8]| write_json_into_slice(TOPIC_CMD_APPLIED, buf, &applied))?;
+            .fill_from(SliceSource::new(&applied_buf[..applied_len]))?;
         self.temi_state
             .data
-            .fill_from(|buf: &mut [u8]| write_json_into_slice(TOPIC_TEMI_STATE, buf, &state))?;
+            .fill_from(SliceSource::new(&state_buf[..state_len]))?;
         Ok(())
     }
 }
@@ -1338,6 +1374,37 @@ mod tests {
         assert_eq!(applied.y, -0.1);
         assert!(applied.smart);
         assert_eq!(applied.seq, 15);
+    }
+
+    #[test]
+    fn write_json_into_slice_returns_buffer_too_small_and_valid_json() {
+        let mut gate = SafetyGate::new();
+        gate.on_teleop_command(cmd(0.4, -0.2, false, Some(15.0), 7), 1_000_000_000);
+        let (applied, state) = gate.evaluate(1_050_000_000);
+
+        let mut tiny = [0u8; 16];
+        assert_eq!(
+            write_json_into_slice(&mut tiny, &applied),
+            Err(JsonSliceError::BufferTooSmall)
+        );
+        assert_eq!(
+            write_json_into_slice(&mut tiny, &state),
+            Err(JsonSliceError::BufferTooSmall)
+        );
+
+        let mut applied_buf = [0u8; OUTPUT_JSON_BUF_BYTES];
+        let applied_len = write_json_into_slice(&mut applied_buf, &applied)
+            .expect("TeleopCommandApplied fits in OUTPUT_JSON_BUF_BYTES");
+        let decoded_applied: TeleopCommandApplied =
+            serde_json::from_slice(&applied_buf[..applied_len]).expect("valid applied JSON");
+        assert_eq!(decoded_applied, applied);
+
+        let mut state_buf = [0u8; OUTPUT_JSON_BUF_BYTES];
+        let state_len = write_json_into_slice(&mut state_buf, &state)
+            .expect("TemiStateSnapshot fits in OUTPUT_JSON_BUF_BYTES");
+        let decoded_state: TemiStateSnapshot =
+            serde_json::from_slice(&state_buf[..state_len]).expect("valid state JSON");
+        assert_eq!(decoded_state, state);
     }
 
     #[test]
