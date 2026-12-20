@@ -827,13 +827,20 @@ fn injector_slot_for(cache: &SharedInjectorCache, topic: &str) -> SharedInjector
     )
 }
 
-fn ensure_cached_injector_locked<'a>(
-    guard: &'a mut Option<CachedInjector>,
+/// Maximum number of times `publish_on_manager` retries a single frame when
+/// `slot_lock` is contended or replaced by an overlapping publish of another
+/// type or larger size between pre-send preparation and the non-blocking send
+/// check. Guards against livelock under continuous mixed-type contention.
+const MAX_SLOT_RETRY_ATTEMPTS: usize = 128;
+
+fn ensure_cached_injector(
+    slot_lock: &SharedInjectorSlot,
     manager: &TransportManager,
     topic: &str,
     schema_hash: u64,
     required_len: u32,
-) -> Result<&'a CachedInjector, VerbError> {
+) -> Result<(), VerbError> {
+    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
     let matches = guard.as_ref().is_some_and(|cached| {
         cached.schema_hash == schema_hash && cached.max_slice_len >= required_len
     });
@@ -863,18 +870,6 @@ fn ensure_cached_injector_locked<'a>(
             sequence: std::sync::atomic::AtomicU32::new(prior_seq),
         });
     }
-    Ok(guard.as_ref().expect("cached injector populated"))
-}
-
-fn ensure_cached_injector(
-    slot_lock: &SharedInjectorSlot,
-    manager: &TransportManager,
-    topic: &str,
-    schema_hash: u64,
-    required_len: u32,
-) -> Result<(), VerbError> {
-    let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-    ensure_cached_injector_locked(&mut guard, manager, topic, schema_hash, required_len)?;
     Ok(())
 }
 
@@ -954,47 +949,83 @@ fn publish_on_manager(
                 break;
             }
         }
-        let mut sent = None;
-        send_gate(&mut || {
-            // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`;
-            // `slot_lock` never acquires `self.lease` or sleeps.
-            // Recheck schema_hash and max_slice_len under `slot_lock` so an
-            // overlapping publish of a different type cannot cause `reinject_raw`
-            // to reject a valid stop/teleop command with SchemaMismatch.
-            let mut guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match ensure_cached_injector_locked(
-                &mut guard,
-                manager,
-                topic,
-                header.schema_hash,
-                required_len,
-            ) {
-                Ok(cached) => {
-                    header.sequence = cached
-                        .sequence
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        .wrapping_add(1);
-                    header.timestamp_ns = manager.clock().now_ns();
-                    header.write_to_buf(&mut frame[..WireHeader::SIZE]);
-                    let before = cached.injector.subscriber_count().unwrap_or(0);
-                    let outcome = cached.injector.reinject_raw(&frame);
-                    let after = cached.injector.subscriber_count().unwrap_or(0);
-                    sent = Some(Ok((outcome, before.min(after))));
+        enum GateSendOutcome {
+            Sent(ReinjectOutcome, usize),
+            Retry,
+        }
+
+        let mut slot_retries = 0usize;
+        let sent = loop {
+            if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                break None;
+            }
+            // Prepare any missing/incompatible/undersized injector OUTSIDE
+            // `send_gate` so `self.lease` (the e-stop lock) is never held while
+            // waiting on `slot_lock` or opening/creating shared-memory services.
+            ensure_cached_injector(&slot_lock, manager, topic, header.schema_hash, required_len)?;
+
+            let mut outcome = None;
+            send_gate(&mut || {
+                // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`.
+                // Use non-blocking `try_lock` ONLY and never create/open services
+                // here so `engage-estop` is never delayed by injector contention
+                // or setup.
+                let guard = match slot_lock.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        outcome = Some(GateSendOutcome::Retry);
+                        return;
+                    }
+                };
+                match guard.as_ref() {
+                    Some(cached)
+                        if cached.schema_hash == header.schema_hash
+                            && cached.max_slice_len >= required_len =>
+                    {
+                        header.sequence = cached
+                            .sequence
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1);
+                        header.timestamp_ns = manager.clock().now_ns();
+                        header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+                        let before = cached.injector.subscriber_count().unwrap_or(0);
+                        let reinject = cached.injector.reinject_raw(&frame);
+                        let after = cached.injector.subscriber_count().unwrap_or(0);
+                        outcome = Some(GateSendOutcome::Sent(reinject, before.min(after)));
+                    }
+                    _ => {
+                        outcome = Some(GateSendOutcome::Retry);
+                    }
                 }
-                Err(error) => {
-                    sent = Some(Err(error));
+            });
+
+            match outcome {
+                None => break None,
+                Some(GateSendOutcome::Sent(reinject, attached)) => {
+                    break Some((reinject, attached));
+                }
+                Some(GateSendOutcome::Retry) => {
+                    slot_retries += 1;
+                    if slot_retries >= MAX_SLOT_RETRY_ATTEMPTS {
+                        return Err(VerbError::Internal(format!(
+                            "publishing frame {} on '{topic}' could not acquire a matching \
+                             injector after {MAX_SLOT_RETRY_ATTEMPTS} retries",
+                            frames + 1
+                        )));
+                    }
+                    std::thread::yield_now();
                 }
             }
-        });
+        };
         match sent {
             None => break,
-            Some(Err(error)) => return Err(error),
-            Some(Ok((ReinjectOutcome::Injected { recipients }, attached))) => {
+            Some((ReinjectOutcome::Injected { recipients }, attached)) => {
                 frames += 1;
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }
-            Some(Ok((other, _))) => {
+            Some((other, _)) => {
                 return Err(VerbError::Internal(format!(
                     "publishing frame {} on '{topic}' failed: {other:?}",
                     frames + 1
@@ -2175,5 +2206,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn engage_estop_is_not_delayed_by_a_busy_injector_slot() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_estop_busy_slot_{}", std::process::id());
+        let cache = Arc::new(SharedInjectorCache::default());
+        let l = lease();
+        let running = Arc::new(AtomicBool::new(true));
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+
+        // Pre-populate the topic slot with a matching std_msgs/String injector.
+        let init_report = publish_on_manager(
+            &manager,
+            &cache,
+            &topic,
+            r#"{"data":"init"}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/String",
+            &running,
+            |send| send(),
+        )
+        .expect("pre-populate topic slot");
+        assert_eq!(init_report.frames, 1);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let mgr_pub = Arc::clone(&manager);
+        let cache_pub = Arc::clone(&cache);
+        let topic_pub = topic.clone();
+        let lease_pub = l.clone();
+        let running_pub = Arc::clone(&running);
+        let pub_thread = std::thread::spawn(move || {
+            let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+            let mut synced = false;
+            publish_on_manager(
+                &mgr_pub,
+                &cache_pub,
+                &topic_pub,
+                r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":2}"}"#,
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                &walker,
+                "std_msgs/String",
+                &running_pub,
+                |send| {
+                    if !synced {
+                        synced = true;
+                        let _ = entered_tx.send(());
+                        let _ = ready_rx.recv();
+                    }
+                    let _ = send_unless_blocked(&lease_pub, None, None, send);
+                },
+            )
+        });
+
+        // Wait until the publisher passed pre-send preparation and is about to
+        // enter `send_gate`, then hold `slot_lock` from the test thread.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("publisher reached send_gate");
+        let slot = injector_slot_for(&cache, &topic);
+        let slot_guard = slot.lock().unwrap();
+        ready_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Measure `l.engage("test")` on a helper thread with a bounded timeout
+        // so a blocking regression fails quickly rather than deadlocking the test.
+        let lease_estop = l.clone();
+        let (estop_tx, estop_rx) = mpsc::channel();
+        let estop_thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _ = lease_estop.engage("test");
+            let _ = estop_tx.send(started.elapsed());
+        });
+
+        let estop_outcome = estop_rx.recv_timeout(Duration::from_millis(300));
+
+        // Always release `slot_lock` and stop the publisher so threads exit cleanly
+        // even if the assertion below fails.
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(slot_guard);
+        let _ = estop_thread.join();
+        let _ = pub_thread.join();
+
+        let elapsed = estop_outcome.expect(
+            "engage-estop blocked for >300 ms while injector slot_lock was busy (stop lock held across slot wait)",
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "engage-estop took {elapsed:?}, expected <300 ms"
+        );
+        assert!(
+            !matches!(l.lock().unwrap().estop(), EstopState::Clear),
+            "e-stop latch must be engaged"
+        );
     }
 }
