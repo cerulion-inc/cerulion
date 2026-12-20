@@ -254,19 +254,34 @@ impl RemoteChild {
             .expect("spawn remote child");
         let stdin = process.stdin.take();
         let stdout = process.stdout.take().expect("child stdout");
+        // Install the cleanup guard before waiting, so the child is killed if
+        // the readiness wait times out or panics.
+        let child = Self { process, stdin };
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).expect("read child stdout");
-            assert!(n > 0, "remote child exited before ready");
-            if line.trim() == CHILD_READY {
-                break;
+        let (tx, lines) = std::sync::mpsc::channel();
+        // Read on a separate thread so a child that stalls without printing
+        // cannot block the deadline check.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
-            assert!(Instant::now() < deadline, "remote child timed out");
+        });
+        loop {
+            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.trim() == CHILD_READY => break,
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("remote child timed out before ready")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("remote child exited before ready")
+                }
+            }
         }
-        Self { process, stdin }
+        child
     }
 }
 
