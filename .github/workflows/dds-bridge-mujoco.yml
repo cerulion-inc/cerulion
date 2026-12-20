@@ -1,0 +1,106 @@
+name: DDS Bridge (Headless MuJoCo + CycloneDDS)
+
+# End-to-end headless simulation gate for Unitree Go2 and G1 DDS ingress.
+#
+# Runs `examples/go2/sim/mujoco_dds_sim.py` (in-memory MJCF physics + real
+# CycloneDDS CDR publishing over loopback 127.0.0.1) against `dds_bridge`'s
+# production `BridgePump` and `GraphRuntime` using `graphs/go2.mujoco.bridge.yaml`
+# and `graphs/g1.bridge.yaml`.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/go2/**'
+      - '.github/workflows/dds-bridge-mujoco.yml'
+  pull_request:
+    paths:
+      - 'examples/go2/**'
+      - '.github/workflows/dds-bridge-mujoco.yml'
+  schedule:
+    # 07:45 UTC daily: off the hour to avoid scheduled-run contention.
+    - cron: '45 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CACHE_SAVE_NAMESPACES: ${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}
+  CACHE_SAVE_ON_PULL_REQUEST: ${{ vars.CACHE_SAVE_ON_PULL_REQUEST }}
+
+jobs:
+  mujoco-dds-e2e:
+    name: Headless MuJoCo Go2 + G1 DDS bridge e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo (restore)
+        id: cache-restore-1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/go2/target
+          key: cargo-dds-bridge-mujoco-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'examples/go2/Cargo.lock', 'examples/go2/**/Cargo.toml') }}
+          restore-keys: |
+            cargo-dds-bridge-mujoco-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-
+            cargo-dds-bridge-mujoco-${{ runner.os }}-main-
+
+      - name: Install headless MuJoCo and CycloneDDS Python environment
+        shell: bash
+        run: |
+          python3 -m venv .venv-mujoco
+          .venv-mujoco/bin/pip install --upgrade pip
+          .venv-mujoco/bin/pip install -r examples/go2/sim/requirements.txt
+          .venv-mujoco/bin/python -c "import mujoco, cyclonedds; print('mujoco', mujoco.__version__)"
+
+      - name: Build dds_bridge tests
+        shell: bash
+        working-directory: examples/go2
+        run: |
+          cargo test -p dds_bridge --test mujoco_dds_e2e_test --no-run
+
+      - name: Run headless MuJoCo Go2 + G1 CycloneDDS e2e tests
+        shell: bash
+        working-directory: examples/go2
+        env:
+          CERULION_MUJOCO_PYTHON: ${{ github.workspace }}/.venv-mujoco/bin/python
+        run: |
+          ulimit -n 65536 || true
+          cargo test -p dds_bridge --test mujoco_dds_e2e_test -- --ignored --test-threads=1 --nocapture
+
+      - name: Cache cargo (prune the namespace to the current key)
+        id: cache-prune
+        if: >-
+          github.event_name != 'merge_group'
+          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/scripts/ci_cache_prune.sh "cargo-dds-bridge-mujoco-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'examples/go2/Cargo.lock', 'examples/go2/**/Cargo.toml') }}"
+
+      - name: Cache cargo (save)
+        if: >-
+          steps.cache-restore-1.outputs.cache-hit != 'true'
+          && github.event_name != 'merge_group'
+          && (github.ref == 'refs/heads/main' || (env.CACHE_SAVE_ON_PULL_REQUEST != '' && github.event.pull_request.head.repo.full_name == github.repository))
+          && steps.cache-prune.outputs.proceed == 'true'
+          && (env.CACHE_SAVE_NAMESPACES == 'all' || contains(format(' {0} ', env.CACHE_SAVE_NAMESPACES), format(' dds-bridge-mujoco-{0} ', runner.os)))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/go2/target
+          key: cargo-dds-bridge-mujoco-${{ runner.os }}-${{ github.ref == 'refs/heads/main' && 'main' || 'pr' }}-${{ hashFiles('Cargo.lock', 'examples/go2/Cargo.lock', 'examples/go2/**/Cargo.toml') }}
