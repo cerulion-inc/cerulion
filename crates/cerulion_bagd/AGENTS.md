@@ -1,11 +1,11 @@
 # cerulion_bagd - agent notes
 
-The recorder daemon (`bagd`): attaches listener-less data-only taps + drains
-trace rings into ONE finalized `.mcap` bag per run. Green tests do NOT prove
-firehose-rate losslessness - the firehose benches are `#[ignore]`d measurements.
+`bagd` drains listener-less data taps and trace rings to one finalized MCAP per run.
+Only ignored firehose benches measure high-rate loss.
 
 ## Invariants
 
+- Inspect by rank and local index. Partial proof never permits replay.
 - Exclude `/bagd/status` until reap; conflict: `--status-period-ms 0`. Display: no I/O.
 - bagd NEVER evicts: both `room == 0` arms in the tap drain WAIT. The loss
   boundary is the topic's own provisioned SHM queue depth, not recorder policy.

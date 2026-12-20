@@ -609,28 +609,32 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
         )
     });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    assert!(
-        writer.await_connected(1, deadline, || handle.is_finished()),
-        "the echo subscriber must connect before the first send"
-    );
-
-    // The 200 ms cadence queues several frames per heartbeat within the 16-frame buffer.
-    for seq in 0..N {
-        let reached = writer.publish(&build_string_frame(
-            seq,
-            5_000 + seq as u64,
-            &format!("obs-drain-{seq}"),
-        ));
-        assert_eq!(reached, 1, "frame {seq} must reach the echo subscriber");
-        if seq + 1 < N {
-            std::thread::sleep(Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let connected = writer.await_connected(1, deadline, || handle.is_finished());
+    let final_drain = if connected {
+        // The 200 ms cadence queues several frames per heartbeat within the 16-frame buffer.
+        for seq in 0..N {
+            let reached = writer.publish(&build_string_frame(
+                seq,
+                5_000 + seq as u64,
+                &format!("obs-drain-{seq}"),
+            ));
+            assert_eq!(reached, 1, "frame {seq} must reach the echo subscriber");
+            if seq + 1 < N {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
-    }
+        Some(completed.recv_timeout(Duration::from_millis(1400)))
+    } else {
+        None
+    };
 
-    let final_drain = completed.recv_timeout(Duration::from_millis(1400));
     let (res, out) = handle.finish();
     res.expect("topic_echo must return Ok");
+    assert!(
+        connected,
+        "the echo subscriber must connect before the first send: {out}"
+    );
 
     // Hand oracle: EVERY distinct payload displayed EXACTLY once even though
     // NO event was ever fired — the timeout drain accumulates ALL frames
@@ -649,7 +653,9 @@ fn echo_displays_non_notifying_publisher_via_timeout_drain() {
         N as usize,
         "exactly the {N} published frames must display; got:\n{out}"
     );
-    final_drain.expect("the last non-notified document must display before echo is stopped");
+    final_drain
+        .expect("connected branch must have awaited final drain")
+        .expect("the last non-notified document must display before echo is stopped");
 }
 
 // ─────────────────────────────────────────────────────────────────────

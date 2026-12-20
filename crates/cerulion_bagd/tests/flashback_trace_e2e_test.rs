@@ -131,8 +131,9 @@ const RUN: u64 = 0x0000_C1E5_0000_1260;
 const RING_RECORDS: u32 = 256;
 /// The step the embedded checkpoint is taken at.
 const ANCHOR_STEP: u64 = 40;
-/// The nodes both rings declare, in manifest order.
+/// Each worker declares its own nodes in manifest order.
 const NODES: [&str; 2] = ["ticker", "relay"];
+const PEER_NODES: [&str; 2] = ["peer", "sink"];
 /// The armed plane's cadence, for the arms that stand one up.
 const ARM_CADENCE_STEPS: u64 = 100;
 /// Its onset — deliberately NOT 0, so a reader that fabricated a default could
@@ -603,7 +604,7 @@ fn capture_inner_full(
         .map(|i| {
             let extra_tag = unique_ring_tag(&format!("st{tag}x{i}"));
             let rank = i as u32 + 1;
-            let owner = StateRingOwner::create(&extra_tag, RING_RECORDS, rank, RUN, &NODES)
+            let owner = StateRingOwner::create(&extra_tag, RING_RECORDS, rank, RUN, &PEER_NODES)
                 .expect("create an extra state ring");
             cfg.state_rings.push(owner.name().to_string());
             owner
@@ -659,13 +660,17 @@ fn capture_inner_full(
         cfg.rings.push(owner.name().to_string());
         owner
     });
-    // The PEER worker ring: header rank 1, the same node manifest as rank 0's.
+    // The PEER worker ring: header rank 1, its own node manifest.
     // Held to the end of this function exactly as the others are.
     let mut peer_owner = (!peer_rank_trace.is_empty()).then(|| {
         let peer_tag = unique_ring_tag(&format!("pr{tag}"));
-        let owner =
-            cerulion_core::trace_ring::TraceRingOwner::create(&peer_tag, RING_RECORDS, 1, &NODES)
-                .expect("create the peer trace ring");
+        let owner = cerulion_core::trace_ring::TraceRingOwner::create(
+            &peer_tag,
+            RING_RECORDS,
+            1,
+            &PEER_NODES,
+        )
+        .expect("create the peer trace ring");
         cfg.rings.push(owner.name().to_string());
         owner
     });
@@ -2357,16 +2362,13 @@ fn a_free_run_capture_whose_ranks_begin_apart_reads_not_resimmable_naming_each_r
          ranks begin: {m}"
     );
     assert_eq!(m["anchor"]["resimmable"], serde_json::json!(false), "{m}");
-    assert_eq!(
-        m["anchor"]["resimmable_reason"],
-        serde_json::json!(
-            "worker rank 1 of this free-run capture begins at step 5 while rank 0 begins at \
-             step 0, and re-executing a rank that begins past step 0 beside one that begins \
-             at step 0 is not supported: record the run from its first step with `cerulion \
-             graph run --record`"
-        ),
-        "{m}"
+    let reason = m["anchor"]["resimmable_reason"].as_str().unwrap();
+    assert!(reason.starts_with("PARTIAL UNVERIFIED"), "{reason}");
+    assert!(
+        reason.contains("rank 1 starts at step 5 but cannot resume from checkpoint 4"),
+        "{reason}"
     );
+    assert!(reason.contains("peer (no anchor recorded)"), "{reason}");
     let n = flashback_manifest(&b.bag);
     assert_eq!(
         m["anchor"].to_string(),
@@ -2428,6 +2430,59 @@ fn checkpoint_on(rank: u32, step: u64) -> Vec<Vec<u8>> {
             .to_vec()
         })
         .collect()
+}
+
+#[test]
+fn inspect_mixed_worker_checkpoints() {
+    let (startup, later) = ranks_that_begin_apart();
+    let graph = b"nodes:
+  - id: ticker
+    type: source
+  - id: relay
+    type: sink
+  - id: peer
+    type: source
+    outputs:
+      - name: out
+        schema: geometry_msgs/Vector3
+  - id: sink
+    type: sink
+";
+    let checkpoint = checkpoint_on(1, 4);
+    let capture = |tag, state: &[Vec<u8>]| {
+        capture_inner_full(
+            tag,
+            &startup,
+            state,
+            64 * 1024 * 1024,
+            true,
+            Some(graph),
+            false,
+            1,
+            false,
+            &later,
+            &[recorder_json(r#""free_run""#)],
+        )
+    };
+    let complete = capture("peer_ready", &checkpoint);
+    let missing = capture("peer_missing", &[]);
+    assert_eq!(trace_payloads(&complete.bag), trace_payloads(&missing.bag));
+    for (h, expected) in [
+        (&complete, "checkpoint 4 complete"),
+        (&missing, "PARTIAL UNVERIFIED"),
+    ] {
+        let m = flashback_manifest(&h.bag);
+        let steps = first_steps_by_rank(&h.bag);
+        let reason = m["anchor"]["resimmable_reason"].as_str().unwrap();
+        eprintln!("capture {} first steps {steps:?}: {reason}", m["seq"]);
+        assert_eq!(steps, std::collections::BTreeMap::from([(0, 0), (1, 5)]));
+        assert_eq!(m["anchor"]["resimmable"], false);
+        assert!(reason.contains("rank 0 starts at step 0"), "{reason}");
+        assert!(reason.contains("rank 1 starts at step 5"), "{reason}");
+        assert!(reason.contains(expected), "{reason}");
+    }
+    complete.cleanup();
+    missing.cleanup();
 }
 
 /// A free-run capture of two worker ranks, each with its own trace ring and its
@@ -2551,8 +2606,12 @@ fn a_two_rank_free_run_capture_that_begins_mid_run_keeps_its_trim_and_reads_not_
         .as_str()
         .expect("a refusal states its reason");
     assert!(
-        reason.contains("state rings"),
-        "refused for the several state rings a resume cannot read: {reason}"
+        reason.contains("rank 0 starts at step 41 with checkpoint 40 complete"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("rank 1 starts at step 41 with checkpoint 40 complete"),
+        "{reason}"
     );
     h.cleanup();
 }
@@ -2604,12 +2663,12 @@ fn a_two_rank_capture_whose_whole_trace_begins_apart_keeps_its_trim_and_its_refu
         .as_str()
         .expect("a refusal states its reason");
     assert!(
-        reason.contains("state rings"),
-        "the trimmed trace's own refusal: {reason}"
+        reason.contains("rank 0 starts at step 1 with checkpoint 0 complete"),
+        "{reason}"
     );
     assert!(
-        !reason.contains("begins at step 5"),
-        "not the refusal of the whole trace it did not carry: {reason}"
+        reason.contains("rank 1 starts at step 6 with checkpoint 5 complete"),
+        "{reason}"
     );
     h.cleanup();
 }
