@@ -55,6 +55,9 @@ const ENV_PANICKING_LOG: &str = "CER_RMW_GRAPH_XPROC_PANICKING_LOG";
 /// Set to "1" on a child that panics when `cerulion_core::transport::rmw_graph_registry`
 /// emits a degraded warning (fires after snapshot publish during `notify_change`).
 const ENV_PANIC_ON_CORE_GRAPH_WARN: &str = "CER_RMW_GRAPH_XPROC_PANIC_CORE_WARN";
+/// Set to "1" on a child that creates an incompatible `/__cerulion/rmw_graph/change`
+/// service BEFORE `rmw_init` / `rmw_create_node` opens the normal one.
+const ENV_HOLD_BAD_CHANGE_BEFORE_NODE: &str = "CER_RMW_GRAPH_XPROC_BAD_CHANGE_BEFORE_NODE";
 const ENV_PREINIT_SHARED_TRANSPORT: &str = "CER_RMW_GRAPH_XPROC_PREINIT_SHARED";
 const ENV_EXPECT_INIT_ERR: &str = "CER_RMW_GRAPH_XPROC_EXPECT_INIT_ERR";
 const CHILD_TEST: &str = "subprocess_child_rmw_process";
@@ -306,6 +309,8 @@ impl tracing::Subscriber for PanicOnGraphReport {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+static CORE_GRAPH_WARN_PANICS: AtomicUsize = AtomicUsize::new(0);
+
 struct PanicOnCoreGraphWarn;
 
 impl tracing::Subscriber for PanicOnCoreGraphWarn {
@@ -321,6 +326,7 @@ impl tracing::Subscriber for PanicOnCoreGraphWarn {
         if event.metadata().target() == "cerulion_core::transport::rmw_graph_registry"
             && *event.metadata().level() == tracing::Level::WARN
         {
+            CORE_GRAPH_WARN_PANICS.fetch_add(1, Ordering::SeqCst);
             panic!("injected host subscriber panic on rmw_graph_registry warn");
         }
     }
@@ -341,8 +347,9 @@ struct ChildState {
     natives: Vec<cerulion_core::transport::publisher::CerulionPublisher>,
     /// Every reader slot of the registry service, held by `hog`.
     held_slots: Vec<iceoryx2::port::subscriber::Subscriber<CerService, [u8], ()>>,
-    /// Incompatible change service held open by `hold_bad_change_service`.
-    bad_change_service: Option<iceoryx2::service::port_factory::event::PortFactory<CerService>>,
+    /// Incompatible change service kept alive for the child's lifetime when
+    /// `ENV_HOLD_BAD_CHANGE_BEFORE_NODE=1`.
+    _bad_change_service: Option<iceoryx2::service::port_factory::event::PortFactory<CerService>>,
     raw_node: Option<iceoryx2::node::Node<CerService>>,
     /// In-flight background `rmw_wait` on this node's `graph_guard_condition`.
     pending_wait: Option<std::thread::JoinHandle<String>>,
@@ -663,28 +670,7 @@ impl ChildState {
                 self.held_slots.clear();
                 "ok".into()
             }
-            ["hold_bad_change_service"] => {
-                let config = child_iceoryx_config().expect("the isolated root");
-                let node = self.raw_node.get_or_insert_with(|| {
-                    NodeBuilder::new()
-                        .config(&sweep_node_config(&config))
-                        .create::<CerService>()
-                        .expect("raw node")
-                });
-                let name: ServiceName =
-                    cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME
-                        .try_into()
-                        .expect("service name");
-                let service = node
-                    .service_builder(&name)
-                    .event()
-                    .max_listeners(1)
-                    .max_notifiers(1)
-                    .open_or_create()
-                    .expect("incompatible change service");
-                self.bad_change_service = Some(service);
-                "ok".into()
-            }
+            ["core_warn_panics"] => CORE_GRAPH_WARN_PANICS.load(Ordering::SeqCst).to_string(),
             ["prefix"] => {
                 let rt = rmw_cerulion::runtime::runtime().expect("runtime");
                 rt.transport.iox_config().global.prefix.to_string()
@@ -962,6 +948,28 @@ fn subprocess_child_rmw_process() {
         tracing::subscriber::set_global_default(PanicOnCoreGraphWarn)
             .expect("the first subscriber of this process");
     }
+    let (early_raw_node, early_bad_change) =
+        if std::env::var(ENV_HOLD_BAD_CHANGE_BEFORE_NODE).as_deref() == Ok("1") {
+            let config = child_iceoryx_config().expect("the isolated root");
+            let node = NodeBuilder::new()
+                .config(&sweep_node_config(&config))
+                .create::<CerService>()
+                .expect("raw node");
+            let name: ServiceName =
+                cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME
+                    .try_into()
+                    .expect("service name");
+            let service = node
+                .service_builder(&name)
+                .event()
+                .max_listeners(1)
+                .max_notifiers(1)
+                .open_or_create()
+                .expect("incompatible change service before node creation");
+            (Some(node), Some(service))
+        } else {
+            (None, None)
+        };
     let is_replay = std::env::var_os("CERULION_RMW_REPLAY").is_some_and(|v| !v.is_empty());
     let preinit_shared =
         !is_replay || std::env::var(ENV_PREINIT_SHARED_TRANSPORT).as_deref() == Ok("1");
@@ -1016,8 +1024,8 @@ fn subprocess_child_rmw_process() {
             subscriptions: HashMap::new(),
             natives: Vec::new(),
             held_slots: Vec::new(),
-            bad_change_service: None,
-            raw_node: None,
+            _bad_change_service: early_bad_change,
+            raw_node: early_raw_node,
             pending_wait: None,
         };
         // A leading newline: libtest has printed `test <name> ... ` already.
@@ -2359,10 +2367,10 @@ fn panic_after_snapshot_publish_still_preserves_epoch_for_destroy_removal() {
     let root = IsolatedRoot::mint("rgxw8");
     let p = prefix("w8");
 
-    // Pre-create an incompatible change service so `notify_change` emits a
-    // warning AFTER `state.publish()` has already published the snapshot.
-    let mut holder = Child::spawn(&root, "holder");
-    assert_eq!(holder.ask("hold_bad_change_service"), "ok");
+    // Pre-create an incompatible change service BEFORE any RMW node opens the
+    // normal change service, so `notify_change` emits a warning AFTER
+    // `state.publish()` has already published the snapshot.
+    let holder = Child::spawn_with(&root, "holder", &[(ENV_HOLD_BAD_CHANGE_BEFORE_NODE, "1")]);
 
     let mut listener = Child::spawn(&root, "listener");
     let mut publisher = Child::spawn_with(
@@ -2370,10 +2378,19 @@ fn panic_after_snapshot_publish_still_preserves_epoch_for_destroy_removal() {
         "panicking_pub",
         &[(ENV_PANIC_ON_CORE_GRAPH_WARN, "1")],
     );
+    assert_eq!(publisher.ask("core_warn_panics"), "0");
 
     // `rmw_create_publisher` succeeds despite the host subscriber panicking
     // inside `notify_change` after the snapshot was published.
     assert_eq!(publisher.ask(&format!("pub {p}/panic_rm Point")), "ok");
+    let panics: usize = publisher
+        .ask("core_warn_panics")
+        .parse()
+        .expect("panic count");
+    assert!(
+        panics >= 1,
+        "expected injected panic on rmw_graph_registry warn during pub, got {panics}"
+    );
     assert_eq!(
         listener.ask(&format!("list {p}")),
         format!("{p}/panic_rm=rmw_gx/msg/Point")
