@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use cerulion_core::prelude::*;
 use cerulion_core::state::CerulionState;
 use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
-use cerulion_core::transport::fill_from::SliceSource;
+use cerulion_core::TransportError;
 use native_ros2_messages::std_msgs::String as RosString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -897,6 +897,20 @@ fn write_json_into_slice<T: Serialize>(buf: &mut [u8], value: &T) -> Result<usiz
     Ok(cursor.position() as usize)
 }
 
+/// Copy `src` into a loaned SHM output slice, failing closed with a
+/// zero-allocation [`TransportError::ProxyBufferTooSmall`] if `dst` cannot
+/// hold the complete serialized frame (never publishing truncated JSON).
+fn copy_exact_into_slice(dst: &mut [u8], src: &[u8]) -> Result<usize, TransportError> {
+    if dst.len() < src.len() {
+        return Err(TransportError::ProxyBufferTooSmall {
+            requested: src.len(),
+            available: dst.len(),
+        });
+    }
+    dst[..src.len()].copy_from_slice(src);
+    Ok(src.len())
+}
+
 /// Cerulion node wrapping [`SafetyGate`] for `cerulion_android::embed_nodes!`
 /// and MCAP bag recording.
 ///
@@ -1089,12 +1103,14 @@ impl TemiSafetyGateNode {
         let applied_len = write_json_into_slice(&mut applied_buf, &applied)?;
         let mut state_buf = [0u8; OUTPUT_JSON_BUF_BYTES];
         let state_len = write_json_into_slice(&mut state_buf, &state)?;
+        let applied_json = &applied_buf[..applied_len];
+        let state_json = &state_buf[..state_len];
         self.cmd_applied
             .data
-            .fill_from(SliceSource::new(&applied_buf[..applied_len]))?;
+            .fill_from(|buf: &mut [u8]| copy_exact_into_slice(buf, applied_json))?;
         self.temi_state
             .data
-            .fill_from(SliceSource::new(&state_buf[..state_len]))?;
+            .fill_from(|buf: &mut [u8]| copy_exact_into_slice(buf, state_json))?;
         Ok(())
     }
 }
@@ -1405,6 +1421,58 @@ mod tests {
         let decoded_state: TemiStateSnapshot =
             serde_json::from_slice(&state_buf[..state_len]).expect("valid state JSON");
         assert_eq!(decoded_state, state);
+
+        // Destination slice smaller than serialized JSON fails closed with
+        // ProxyBufferTooSmall rather than silently truncating.
+        let mut short_dst = [0u8; 32];
+        assert!(matches!(
+            copy_exact_into_slice(&mut short_dst, &applied_buf[..applied_len]),
+            Err(TransportError::ProxyBufferTooSmall {
+                requested,
+                available: 32,
+            }) if requested == applied_len
+        ));
+        let mut full_dst = [0u8; OUTPUT_JSON_BUF_BYTES];
+        assert_eq!(
+            copy_exact_into_slice(&mut full_dst, &applied_buf[..applied_len]).unwrap(),
+            applied_len
+        );
+        assert_eq!(&full_dst[..applied_len], &applied_buf[..applied_len]);
+
+        // Worst-case payloads (max float precision, u64::MAX stamps/seq, longest
+        // precedence variant) fit comfortably within OUTPUT_JSON_BUF_BYTES (512).
+        let max_applied = TeleopCommandApplied {
+            x: -0.333_333_333_333_333_3,
+            y: -0.499_999_999_999_999_94,
+            smart: true,
+            tilt_angle_deg: Some(-25),
+            stop_movement: false,
+            precedence: PrecedenceLevel::DeadmanWatchdogTimeout,
+            precedence_rank: 6,
+            seq: u64::MAX,
+            stamp_ns: u64::MAX,
+        };
+        let max_applied_len = write_json_into_slice(&mut applied_buf, &max_applied)
+            .expect("worst-case TeleopCommandApplied fits in 512 bytes");
+        assert!(max_applied_len < OUTPUT_JSON_BUF_BYTES);
+
+        let max_state = TemiStateSnapshot {
+            precedence: PrecedenceLevel::DeadmanWatchdogTimeout,
+            precedence_rank: 6,
+            conditions: SafetyConditions {
+                physical_hardware_estop: false,
+                remote_opshost_estop: false,
+                local_user_override: false,
+                safety_interlock: false,
+            },
+            deadman_expired: false,
+            heartbeat_age_ms: Some(u64::MAX),
+            motion_halted: false,
+            stamp_ns: u64::MAX,
+        };
+        let max_state_len = write_json_into_slice(&mut state_buf, &max_state)
+            .expect("worst-case TemiStateSnapshot fits in 512 bytes");
+        assert!(max_state_len < OUTPUT_JSON_BUF_BYTES);
     }
 
     #[test]
