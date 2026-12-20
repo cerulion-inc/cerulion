@@ -1687,6 +1687,7 @@ impl ProcessExitMonitor {
     /// newly-observed writer had already exited (`ESRCH`) before registration.
     fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> bool {
         let mut already_exited = false;
+        self.dead_fired.retain(|id| live_writers.contains_key(id));
         let stale: Vec<(u128, libc::pid_t)> = self
             .watched
             .iter()
@@ -1813,6 +1814,7 @@ impl ProcessExitMonitor {
     fn sync(&mut self, live_writers: &BTreeMap<u128, libc::pid_t>) -> (bool, bool) {
         let mut changed = false;
         let mut already_exited = false;
+        self.dead_fired.retain(|id| live_writers.contains_key(id));
         let mut idx = 0;
         while idx < self.watched.len() {
             let (node_id, fd) = self.watched[idx];
@@ -3731,5 +3733,114 @@ mod tests {
         };
         assert_eq!(forward.finish(&required), expected);
         assert_eq!(reverse.finish(&required), expected);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sync_already_exited(
+        mon: &mut ProcessExitMonitor,
+        live: &BTreeMap<u128, libc::pid_t>,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            mon.sync(live)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            mon.sync(live).1
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spawn_exited_pid() -> libc::pid_t {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id() as libc::pid_t;
+        let _ = child.wait();
+        pid
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_prunes_dead_fired_when_writers_leave_registry() {
+        let dead_pid_a = spawn_exited_pid();
+        let dead_pid_b = spawn_exited_pid();
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        let both = BTreeMap::from([(1u128, dead_pid_a), (2u128, dead_pid_b)]);
+        assert!(sync_already_exited(&mut mon, &both));
+        assert_eq!(mon.dead_fired, BTreeSet::from([1u128, 2u128]));
+
+        // While both dead writers remain listed, neither wakes again and both stay tracked.
+        assert!(!sync_already_exited(&mut mon, &both));
+        assert_eq!(mon.dead_fired, BTreeSet::from([1u128, 2u128]));
+
+        // Once writer 1 leaves the registry, only writer 2 remains in dead_fired and still
+        // suppresses duplicate wakes.
+        let only_b = BTreeMap::from([(2u128, dead_pid_b)]);
+        assert!(!sync_already_exited(&mut mon, &only_b));
+        assert_eq!(mon.dead_fired, BTreeSet::from([2u128]));
+
+        // Once writer 2 leaves as well, dead_fired is completely empty.
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_exit_monitor_prunes_dead_fired_after_watched_exit() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn blocked child");
+        let child_pid = child.id() as libc::pid_t;
+        let mut mon = ProcessExitMonitor::new().expect("create ProcessExitMonitor");
+
+        let listed = BTreeMap::from([(42u128, child_pid)]);
+        assert!(!sync_already_exited(&mut mon, &listed));
+        assert_eq!(mon.watched.len(), 1);
+        assert!(mon.dead_fired.is_empty());
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut wake_set = crate::wake::FdWakeSet::new();
+            for fd in mon.poll_fds() {
+                wake_set.watch(fd);
+            }
+            assert_eq!(
+                wake_set.wait(Duration::from_secs(2)),
+                crate::wake::FdWake::Fired
+            );
+            assert_eq!(mon.drain_exits(), 1);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut wake_set = crate::wake::FdWakeSet::new();
+            // Reserve indices 0 and 1 (listener + shutdown) to match watch_loop's layout.
+            let fd = mon.fds().next().expect("watched pidfd");
+            wake_set.watch(fd);
+            assert_eq!(
+                wake_set.wait(Duration::from_secs(2)),
+                crate::wake::FdWake::Fired
+            );
+            assert_eq!(mon.consume_fired(&[2]), 1);
+        }
+
+        assert!(mon.watched.is_empty());
+        assert_eq!(mon.dead_fired, BTreeSet::from([42u128]));
+
+        // Still listed in registry: kept in dead_fired, no duplicate wake.
+        assert!(!sync_already_exited(&mut mon, &listed));
+        assert_eq!(mon.dead_fired, BTreeSet::from([42u128]));
+
+        // Removed from registry: pruned from dead_fired.
+        assert!(!sync_already_exited(&mut mon, &BTreeMap::new()));
+        assert!(mon.dead_fired.is_empty());
     }
 }
