@@ -1214,7 +1214,7 @@ fn reconcile_tf2_listeners(st: &mut State) -> Result<(), String> {
         if recorded_list.len() < 2 {
             continue;
         }
-        let live_list: Vec<String> = st
+        let mut live_list: Vec<String> = st
             .nodes
             .keys()
             .filter(|fqn| {
@@ -1226,6 +1226,14 @@ fn reconcile_tf2_listeners(st: &mut State) -> Result<(), String> {
         if live_list.is_empty() {
             continue;
         }
+        // Sort by numeric listener ordinal (`.0, .1, .2, ..., .10`) rather than
+        // BTreeMap's lexicographic order (where `.10` precedes `.2`).
+        live_list.sort_by_key(|fqn| {
+            (
+                super::node_name::tf2_listener_ordinal(fqn).unwrap_or(u32::MAX),
+                fqn.clone(),
+            )
+        });
         // Endpoints owned by each live listener in this namespace.
         let mut live_eps: BTreeMap<&str, BTreeSet<(EntityKind, String)>> = BTreeMap::new();
         for fqn in &live_list {
@@ -1263,15 +1271,15 @@ fn reconcile_tf2_listeners(st: &mut State) -> Result<(), String> {
             .collect();
 
         // If the listener count is unchanged and no live listener carries a
-        // distinguishing endpoint belonging to a different ordinal, keep the
-        // ordinal mapping.
+        // distinguishing endpoint belonging to a different recorded listener,
+        // keep the ordinal mapping. Compare by canonical name rather than
+        // position so 11+ listeners never trip lexicographic index mismatches.
         if live_list.len() == recorded_list.len() {
-            let ordinal_consistent = live_list.iter().enumerate().all(|(i, live_fqn)| {
+            let ordinal_consistent = live_list.iter().all(|live_fqn| {
                 let eps = &live_eps[live_fqn.as_str()];
                 rec_unique
                     .iter()
-                    .enumerate()
-                    .all(|(j, (_, uniq))| j == i || eps.is_disjoint(uniq))
+                    .all(|(rec_fqn, uniq)| *rec_fqn == live_fqn.as_str() || eps.is_disjoint(uniq))
             });
             if ordinal_consistent {
                 continue;
@@ -1304,6 +1312,7 @@ fn reconcile_tf2_listeners(st: &mut State) -> Result<(), String> {
     if remaps.is_empty() {
         return Ok(());
     }
+    st.normalizer.remap_fqn(&remaps);
     let map_name = |name: &str| {
         remaps
             .get(name)
@@ -1604,6 +1613,25 @@ mod tests {
         assert_eq!(st.bindings[&101].recorded, Some(21));
         assert!(st.seen_nodes.contains("/transform_listener_impl.1"));
         assert!(!st.seen_nodes.contains("/transform_listener_impl.0"));
+        // Normalizer must also reflect the reconciled owner so a subscription
+        // recreated later on the surviving node binds listener .1 (entity 20),
+        // not removed listener .0 (entity 10).
+        let raw_survivor = "/transform_listener_impl_7fffdeadbeef";
+        assert_eq!(
+            st.normalizer.resolve_fqn(raw_survivor),
+            "/transform_listener_impl.1"
+        );
+        let recreated = Endpoint {
+            owner: st.normalizer.resolve_fqn(raw_survivor),
+            kind: EntityKind::Subscription,
+            topic: "/tf".into(),
+        };
+        assert_eq!(st.timeline.endpoints.get(&recreated).copied(), Some(20));
+        // A brand-new listener registered afterward must not collide with .1.
+        let (_, fresh_fqn) = st
+            .normalizer
+            .register_node("transform_listener_impl_7fffcafebabe", "/");
+        assert_eq!(fresh_fqn, "/transform_listener_impl.2");
 
         // 2. Listener 0 removed when both listeners only subscribe to /tf:
         // genuinely ambiguous -> MUST refuse instead of misdirecting.
@@ -1631,5 +1659,99 @@ mod tests {
         );
         let err = reconcile_tf2_listeners(&mut st_ambig).unwrap_err();
         assert!(err.contains("ambiguous tf2 listener edit"), "{err}");
+
+        // 3. 12 unchanged listeners in one namespace (`.0` through `.11`):
+        // `.10` and `.11` sort before `.2` lexicographically in `st.nodes`, so
+        // reconciliation must match by canonical name / numeric ordinal and
+        // never falsely refuse an unchanged topology.
+        let mut many_records = Vec::new();
+        let mut k = 1u64;
+        for i in 0..12u32 {
+            let raw_leaf = format!("transform_listener_impl_55550000{i:04x}");
+            let raw_fqn = format!("/{raw_leaf}");
+            many_records.push(Record::Node {
+                k,
+                name: raw_leaf,
+                namespace: "/".into(),
+            });
+            k += 1;
+            many_records.push(Record::Entity(EntityRec {
+                k,
+                id: i * 10 + 1,
+                kind: EntityKind::Subscription,
+                name: "sub:/tf#0".into(),
+                topic: "/tf".into(),
+                node: raw_fqn.clone(),
+            }));
+            k += 1;
+            many_records.push(Record::Entity(EntityRec {
+                k,
+                id: i * 10 + 2,
+                kind: EntityKind::Publisher,
+                name: format!("pub:/out_{i}#0"),
+                topic: format!("/out_{i}"),
+                node: raw_fqn,
+            }));
+            k += 1;
+        }
+        let many_log = LoadedLog {
+            header: process(&["/app/node"]),
+            ending: LogEnding::Complete,
+            records: many_records,
+        };
+        let mut st_many = make_state(many_log);
+        for i in 0..12u32 {
+            let raw_leaf = format!("transform_listener_impl_7fff0000{i:04x}");
+            let (_, fqn) = st_many.normalizer.register_node(&raw_leaf, "/");
+            assert_eq!(fqn, format!("/transform_listener_impl.{i}"));
+            st_many.nodes.insert(fqn.clone(), None);
+            st_many.seen_nodes.insert(fqn.clone());
+            let ep_tf = Endpoint {
+                owner: fqn.clone(),
+                kind: EntityKind::Subscription,
+                topic: "/tf".into(),
+            };
+            let ep_out = Endpoint {
+                owner: fqn,
+                kind: EntityKind::Publisher,
+                topic: format!("/out_{i}"),
+            };
+            let tf_rec = st_many.timeline.endpoints.get(&ep_tf).copied();
+            let out_rec = st_many.timeline.endpoints.get(&ep_out).copied();
+            st_many.bindings.insert(
+                (i as usize) * 2 + 1,
+                Binding {
+                    endpoint: ep_tf,
+                    recorded: tf_rec,
+                    mailbox: Mailbox::default(),
+                    feed_latched: None,
+                    output_schema: None,
+                    pending_requests: BTreeSet::new(),
+                },
+            );
+            st_many.bindings.insert(
+                (i as usize) * 2 + 2,
+                Binding {
+                    endpoint: ep_out,
+                    recorded: out_rec,
+                    mailbox: Mailbox::default(),
+                    feed_latched: None,
+                    output_schema: None,
+                    pending_requests: BTreeSet::new(),
+                },
+            );
+        }
+        reconcile_tf2_listeners(&mut st_many)
+            .expect("12 unchanged listeners in one namespace must not be refused");
+        for i in 0..12u32 {
+            let key_tf = (i as usize) * 2 + 1;
+            let key_out = (i as usize) * 2 + 2;
+            assert_eq!(
+                st_many.bindings[&key_tf].endpoint.owner,
+                format!("/transform_listener_impl.{i}")
+            );
+            assert_eq!(st_many.bindings[&key_tf].recorded, Some(i * 10 + 1));
+            assert_eq!(st_many.bindings[&key_out].recorded, Some(i * 10 + 2));
+        }
     }
 }

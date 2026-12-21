@@ -163,7 +163,7 @@ fn match_shared_lane_takes<'a>(
         .map(|w| w.ready.iter().copied().collect())
         .collect();
     let ready_sets: Vec<HashSet<EntityId>> = unmatched_ready.clone();
-    let mut matched_by_thread_entity: HashSet<(usize, u32, EntityId)> = HashSet::new();
+    let mut last_matched_by_thread_entity: HashMap<(u32, EntityId), usize> = HashMap::new();
     let mut ready_waits_by_entity: HashMap<EntityId, VecDeque<usize>> = HashMap::new();
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
@@ -179,12 +179,21 @@ fn match_shared_lane_takes<'a>(
             }
             wp += 1;
         }
-        let own_pos = last_wait_of_thread.get(&t.thread).copied().filter(|&p| {
-            ready_sets[p].contains(&t.entity)
-                && (unmatched_ready[p].contains(&t.entity)
-                    || matched_by_thread_entity.contains(&(p, t.thread, t.entity)))
-        });
-        let chosen = own_pos
+        // Priority:
+        // 1. This thread's most recent wait if it still has an unmatched ready
+        //    entry for `t.entity`.
+        // 2. Any earlier wait on the shared lane that still has an unmatched
+        //    ready entry for `t.entity` (a sibling worker's leftover ready
+        //    entity taken without this thread calling `rmw_wait` again).
+        // 3. A subsequent take on the same entity from the wait this thread
+        //    most recently matched for it (e.g. an empty drain take when no
+        //    newer wait reported `t.entity` ready).
+        // 4. Fallback to this thread's most recent wait.
+        let own_unmatched = last_wait_of_thread
+            .get(&t.thread)
+            .copied()
+            .filter(|&p| unmatched_ready[p].contains(&t.entity));
+        let chosen = own_unmatched
             .or_else(|| {
                 let q = ready_waits_by_entity.get_mut(&t.entity)?;
                 while let Some(&p) = q.front() {
@@ -195,10 +204,15 @@ fn match_shared_lane_takes<'a>(
                 }
                 None
             })
+            .or_else(|| {
+                last_matched_by_thread_entity
+                    .get(&(t.thread, t.entity))
+                    .copied()
+            })
             .or_else(|| last_wait_of_thread.get(&t.thread).copied());
         if let Some(p) = chosen {
             unmatched_ready[p].remove(&t.entity);
-            matched_by_thread_entity.insert((p, t.thread, t.entity));
+            last_matched_by_thread_entity.insert((t.thread, t.entity), p);
             matched_takes[p].push(t);
         }
     }
@@ -1519,5 +1533,101 @@ mod tests {
         let mut q = TakeQueues::new_with_lanes(&same, false, &lanes);
         let s = q.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
         assert!(s.mismatch.is_some(), "same-thread reorder must mismatch");
+    }
+
+    #[test]
+    fn shared_lane_leftover_after_prior_wait_splits_window_and_swapped_workers_replay_cleanly() {
+        // Reproduce the shared wait-set race where worker thread 5 already
+        // waited on and took B earlier (w1), then worker thread 0 wakes with
+        // [A, B] (w2) and worker 5 grabs leftover B from the ready queue
+        // without calling rmw_wait again, taking B BEFORE thread 0 takes A.
+        // match_shared_lane_takes must bind thread 5's leftover take(21, B) to
+        // w2 (NOT stale w1) so w2 splits into two 1-entity units [B] then [A].
+        let lanes = LaneMap::from_pairs(&[(1, 2)]);
+        let waits = [
+            wait(10, 1, RMW_RET_OK, &[A]),
+            wait(12, 2, RMW_RET_OK, &[B]),
+            wait(20, 1, RMW_RET_OK, &[A, B]),
+            wait(30, 2, RMW_RET_OK, &[A, B]),
+        ];
+        let takes = [
+            take(11, 1, A),
+            take(13, 2, B),
+            // Thread 2 takes leftover B from wait(20) BEFORE thread 1 takes A,
+            // even though thread 2's own last wait was wait(12) on B.
+            take(21, 2, B),
+            take(22, 1, A),
+            // Next window: thread 2 takes both B then A on its own wait(30).
+            take(31, 2, B),
+            take(32, 2, A),
+        ];
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(matched.get(&13), Some(&12));
+        assert_eq!(
+            matched.get(&21),
+            Some(&20),
+            "leftover take on thread 2 must match sibling wait(20), not stale wait(12)"
+        );
+        assert_eq!(matched.get(&22), Some(&20));
+
+        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        assert_eq!(s.split_windows, 2, "both [A, B] windows must split");
+        let unit_ready: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(
+            unit_ready,
+            vec![
+                (11, vec![A]),
+                (13, vec![B]),
+                (21, vec![B]),
+                (22, vec![A]),
+                (31, vec![B]),
+                (32, vec![A]),
+            ]
+        );
+
+        // Replay with two live workers (live 20 and live 10) swapping roles on
+        // canonical lane 1 across both split windows: live 20 handles units 0-1,
+        // gives back unit 2 (stale wait) so live 10 takes over for units 2-5.
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        let mut served_ks = Vec::new();
+        for (expected_idx, &live_worker) in [20u32, 20, 10, 10, 10, 10].iter().enumerate() {
+            if expected_idx == 2 {
+                // Live 20 finishes unit 1, enters rmw_wait (releasing its token)
+                // and returns stale unit 2 back to the gate so sibling live 10
+                // picks up the remaining units on lane 1.
+                assert_eq!(
+                    gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+                    Turn::Serve(2)
+                );
+                gate.give_back_for(20, 1, 2);
+            }
+            let other_worker = if live_worker == 10 { 20 } else { 10 };
+            let turn = gate.wait_turn_for(live_worker, 1, |_| panic!("no stall"));
+            assert_eq!(turn, Turn::Serve(expected_idx));
+            assert_eq!(
+                gate.wait_turn_for(other_worker, 1, |_| panic!("no stall")),
+                Turn::YieldSibling
+            );
+            let entity = s.units[expected_idx].ready[0];
+            let served = tq.serve(Some(1), entity, TakeKind::Message, "sub");
+            assert!(
+                served.mismatch.is_none(),
+                "unit {expected_idx} on swapped live worker {live_worker} must not mismatch: {served:?}"
+            );
+            let rec = served.rec.expect("recorded take");
+            gate.take_turn_for(live_worker, 1, rec.k, |_| panic!("no stall"));
+            served_ks.push((rec.k, rec.entity));
+        }
+        assert_eq!(
+            gate.wait_turn_for(10, 1, |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+        assert_eq!(
+            served_ks,
+            vec![(11, A), (13, B), (21, B), (22, A), (31, B), (32, A)]
+        );
+        assert_eq!(tq.unserved(), 0);
     }
 }

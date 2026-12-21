@@ -16,7 +16,7 @@
 //! replay cleanly without re-recording, while disambiguating multiple
 //! `TransformListener` instances in the same process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const TF2_LISTENER_PREFIX: &str = "transform_listener_impl_";
 const TF2_LISTENER_CANONICAL_PREFIX: &str = "transform_listener_impl.";
@@ -70,6 +70,15 @@ pub(crate) fn is_normalized_tf2_listener_leaf(name: &str) -> bool {
 pub(crate) fn is_tf2_listener_fqn(fqn: &str) -> bool {
     let leaf = fqn.rsplit('/').next().unwrap_or(fqn);
     is_tf2_listener_leaf(leaf) || is_normalized_tf2_listener_leaf(leaf)
+}
+
+/// Parse the numeric ordinal `<n>` of a normalized tf2 listener FQN
+/// (`.../transform_listener_impl.<n>`), returning `None` for any other name.
+pub(crate) fn tf2_listener_ordinal(fqn: &str) -> Option<u32> {
+    let (_, leaf) = split_fqn(fqn);
+    leaf.strip_prefix(TF2_LISTENER_CANONICAL_PREFIX)?
+        .parse()
+        .ok()
 }
 
 /// Per-session mapper from raw ROS 2 node names to deterministic canonical
@@ -132,6 +141,28 @@ impl NodeNormalizer {
             canonical_fqn.clone()
         } else {
             raw_owner.to_string()
+        }
+    }
+
+    /// Rewrite canonical FQN mappings according to `remaps` (`old_fqn -> new_fqn`)
+    /// after edit-mode tf2 listener reconciliation so later endpoints or guards
+    /// created by a reconciled node resolve to its reconciled canonical owner.
+    pub(crate) fn remap_fqn(&mut self, remaps: &BTreeMap<String, String>) {
+        if remaps.is_empty() {
+            return;
+        }
+        for (canon_leaf, canon_fqn) in self.by_fqn.values_mut().chain(self.by_short.values_mut()) {
+            if let Some(new_fqn) = remaps.get(canon_fqn.as_str()) {
+                *canon_fqn = new_fqn.clone();
+                *canon_leaf = split_fqn(new_fqn).1.to_string();
+            }
+        }
+        for new_fqn in remaps.values() {
+            if let Some(ord) = tf2_listener_ordinal(new_fqn) {
+                let (ns, _) = split_fqn(new_fqn);
+                let slot = self.next_slot.entry(ns.to_string()).or_insert(0);
+                *slot = (*slot).max(ord.saturating_add(1));
+            }
         }
     }
 }
