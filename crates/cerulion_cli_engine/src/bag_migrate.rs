@@ -1578,6 +1578,12 @@ fn write_migrated_bag(
             input.display()
         ))
     })?;
+    let metadata_records = reader.metadata().map_err(|e| {
+        CliError::Validation(format!(
+            "bag migrate: cannot read the metadata records of '{}': {e}",
+            input.display()
+        ))
+    })?;
     let topics = user_topic_schemas_with(&channels, &upgrades.earlier)?;
     // Before the first frame is read: the message stream below then serves
     // each recipe 3 channel's frames with the current hash.
@@ -1652,6 +1658,7 @@ fn write_migrated_bag(
         &topics,
         provisioning,
         attachments,
+        &metadata_records,
         graph.map(|(yaml, _)| yaml),
         &upgrades.earlier,
         &record_bytes,
@@ -2195,6 +2202,7 @@ fn write_bag_contents(
     topics: &[TopicSchema],
     provisioning: std::collections::BTreeMap<String, cerulion_bag::ChannelProvisioning>,
     attachments: &[BagAttachment],
+    metadata_records: &[cerulion_bag::BagMetadata],
     migrated_yaml: Option<&str>,
     earlier: &EarlierHashes,
     record_bytes: &[u8],
@@ -2328,6 +2336,18 @@ fn write_bag_contents(
                 "bag migrate: cannot write the {MIGRATION_ATTACHMENT} attachment: {e}"
             ))
         })?;
+    // Preserve every MCAP Metadata record verbatim (for example
+    // `cerulion.provenance`) in the input's own order.
+    for meta in metadata_records {
+        writer
+            .write_metadata(&meta.name, &meta.metadata)
+            .map_err(|e| {
+                CliError::Validation(format!(
+                    "bag migrate: cannot write metadata record '{}': {e}",
+                    meta.name
+                ))
+            })?;
+    }
     writer.finalize().map_err(|e| {
         CliError::Validation(format!(
             "bag migrate: cannot finalize '{}': {e}",

@@ -1319,3 +1319,101 @@ fn bag_info_reports_a_32_byte_header_bag_and_its_upgrade_memory() {
         "{text}"
     );
 }
+
+#[test]
+fn bag_migrate_preserves_cerulion_provenance_metadata_verbatim() {
+    let dir = tmp();
+    let input = dir.path().join("legacy_with_prov.mcap");
+    let prov = cerulion_bag::BagProvenance {
+        git_commit: "fedcba9876543210".to_string(),
+        git_dirty: "true".to_string(),
+        target_arch: "aarch64".to_string(),
+        target_os: "linux".to_string(),
+        binary_sha256: "ef".repeat(32),
+        cerulion_version: "2.1.0".to_string(),
+        extra: std::collections::BTreeMap::new(),
+    };
+    let topics = vec![cerulion_bag::TopicSchema {
+        topic: USER_TOPIC_A.to_string(),
+        schema_name: "test/Data".to_string(),
+        schema_hash: 0xAA,
+        wire_fixed_size: 8,
+    }];
+    let mut w = cerulion_bag::BagWriter::create(&input, Default::default(), &topics).unwrap();
+    w.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &prov.to_metadata())
+        .unwrap();
+    w.write_chunk(|c| c.write_message(USER_TOPIC_A, 0, 100, 100, &[&[0u8; 8]]))
+        .unwrap();
+    for (name, media_type, log_time, create_time, data) in attachments(legacy_graph_yaml()) {
+        w.write_attachment(&name, &media_type, log_time, create_time, &data)
+            .unwrap();
+    }
+    w.finalize().unwrap();
+
+    assert_eq!(
+        migrate_with_yes(&input, None).unwrap(),
+        MigrateOutcome::Written
+    );
+    let migrated = dir.path().join("legacy_with_prov.migrated.mcap");
+    let reader = BagReader::open(&migrated).unwrap();
+    assert_eq!(reader.provenance().unwrap(), Some(prov));
+}
+
+#[test]
+fn bag_migrate_preserves_both_indexed_and_unindexed_metadata_records() {
+    let dir = tmp();
+    let base = dir.path().join("legacy_partial_meta_base.mcap");
+    let input = dir.path().join("legacy_partial_meta.mcap");
+
+    let mut notes = std::collections::BTreeMap::new();
+    notes.insert("note".to_string(), "operator check".to_string());
+    let prov = cerulion_bag::BagProvenance {
+        git_commit: "0011223344556677".to_string(),
+        git_dirty: "false".to_string(),
+        target_arch: "aarch64".to_string(),
+        target_os: "linux".to_string(),
+        binary_sha256: "de".repeat(32),
+        cerulion_version: "2.1.0".to_string(),
+        extra: std::collections::BTreeMap::new(),
+    };
+    let topics = vec![cerulion_bag::TopicSchema {
+        topic: USER_TOPIC_A.to_string(),
+        schema_name: "test/Data".to_string(),
+        schema_hash: 0xAA,
+        wire_fixed_size: 8,
+    }];
+    let mut w = cerulion_bag::BagWriter::create(&base, Default::default(), &topics).unwrap();
+    w.write_metadata("field_notes", &notes).unwrap();
+    w.write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &prov.to_metadata())
+        .unwrap();
+    w.write_chunk(|c| c.write_message(USER_TOPIC_A, 0, 100, 100, &[&[0u8; 8]]))
+        .unwrap();
+    for (name, media_type, log_time, create_time, data) in attachments(legacy_graph_yaml()) {
+        w.write_attachment(&name, &media_type, log_time, create_time, &data)
+            .unwrap();
+    }
+    w.finalize().unwrap();
+
+    // Strip the summary MetadataIndex for `cerulion.provenance`, leaving only
+    // `field_notes` indexed while both records remain in the data section.
+    let raw = std::fs::read(&base).unwrap();
+    let partial = cerulion_bag::legacy_fixture::drop_metadata_index_for_test(
+        &raw,
+        cerulion_bag::PROVENANCE_METADATA_NAME,
+        false,
+    );
+    std::fs::write(&input, &partial).unwrap();
+
+    assert_eq!(
+        migrate_with_yes(&input, None).unwrap(),
+        MigrateOutcome::Written
+    );
+    let migrated = dir.path().join("legacy_partial_meta.migrated.mcap");
+    let reader = BagReader::open(&migrated).unwrap();
+    let all_meta = reader.metadata().unwrap();
+    assert_eq!(all_meta.len(), 2);
+    assert_eq!(all_meta[0].name, "field_notes");
+    assert_eq!(all_meta[0].metadata, notes);
+    assert_eq!(all_meta[1].name, cerulion_bag::PROVENANCE_METADATA_NAME);
+    assert_eq!(reader.provenance().unwrap(), Some(prov));
+}

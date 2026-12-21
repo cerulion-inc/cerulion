@@ -134,6 +134,7 @@ pub fn eval_sequence_metric(metric: &MetricKind, golden: &[f64], candidate: &[f6
         MetricKind::BitExact {} => MetricFrame::numeric(0.0, f64::NEG_INFINITY),
         MetricKind::MaxAbs { threshold } => max_abs(golden, candidate, *threshold),
         MetricKind::MaxRel { threshold } => max_rel(golden, candidate, *threshold),
+        MetricKind::MaxUlp { max_ulps } => max_ulp_f64(golden, candidate, *max_ulps),
         MetricKind::Rmse { threshold } => rmse(golden, candidate, *threshold),
         MetricKind::BboxIou { min_iou } => bbox_iou(golden, candidate, *min_iou),
         MetricKind::SetEqual {} => set_equal(golden, candidate),
@@ -159,9 +160,122 @@ pub fn eval_int_metric(metric: &MetricKind, golden: &[i128], candidate: &[i128])
         MetricKind::OrderedListEqual {} => ordered_list_equal_int(golden, candidate),
         MetricKind::BitExact {}
         | MetricKind::MaxRel { .. }
+        | MetricKind::MaxUlp { .. }
         | MetricKind::Rmse { .. }
         | MetricKind::BboxIou { .. } => MetricFrame::numeric(0.0, f64::NEG_INFINITY),
     }
+}
+
+/// Native 32-bit float domain: evaluates [`MetricKind::MaxUlp`] directly in
+/// IEEE-754 `f32` ULP space (without widening to `f64`, where 1 `f32` ULP would
+/// become 2^29 `f64` ULPs). Any other metric widens to `f64` and delegates to
+/// [`eval_sequence_metric`].
+pub fn eval_f32_metric(metric: &MetricKind, golden: &[f32], candidate: &[f32]) -> MetricFrame {
+    match metric {
+        MetricKind::MaxUlp { max_ulps } => max_ulp_f32(golden, candidate, *max_ulps),
+        other => {
+            let g: Vec<f64> = golden.iter().map(|&v| v as f64).collect();
+            let c: Vec<f64> = candidate.iter().map(|&v| v as f64).collect();
+            eval_sequence_metric(other, &g, &c)
+        }
+    }
+}
+
+/// Ordered integer representation of a finite `f64` with `-0.0` normalized to
+/// `+0.0`, so adjacent representable floats differ by 1.
+fn f64_to_ordered_i64(x: f64) -> i64 {
+    let x = if x == 0.0 { 0.0f64 } else { x };
+    let bits = x.to_bits() as i64;
+    if bits < 0 {
+        -(bits & i64::MAX)
+    } else {
+        bits
+    }
+}
+
+/// Ordered integer representation of a finite `f32` with `-0.0` normalized to
+/// `+0.0`, so adjacent representable floats differ by 1.
+fn f32_to_ordered_i32(x: f32) -> i32 {
+    let x = if x == 0.0 { 0.0f32 } else { x };
+    let bits = x.to_bits() as i32;
+    if bits < 0 {
+        -(bits & i32::MAX)
+    } else {
+        bits
+    }
+}
+
+/// Exact IEEE-754 ULP distance between two `f64` values.
+///
+/// Returns `None` if either operand is `NaN` or infinite. Treats `+0.0` and
+/// `-0.0` as distance `0`.
+pub fn ulp_distance_f64(a: f64, b: f64) -> Option<u64> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let oa = f64_to_ordered_i64(a) as i128;
+    let ob = f64_to_ordered_i64(b) as i128;
+    Some(oa.abs_diff(ob) as u64)
+}
+
+/// Exact IEEE-754 ULP distance between two `f32` values.
+///
+/// Returns `None` if either operand is `NaN` or infinite. Treats `+0.0` and
+/// `-0.0` as distance `0`.
+pub fn ulp_distance_f32(a: f32, b: f32) -> Option<u64> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let oa = f32_to_ordered_i32(a) as i64;
+    let ob = f32_to_ordered_i32(b) as i64;
+    Some(oa.abs_diff(ob))
+}
+
+/// Build a [`MetricFrame`] from an exact `u64` ULP count without letting `f64`
+/// rounding collapse a 1-ULP exceedance above `2^53` to `0.0`.
+fn ulp_metric_frame(worst_ulps: u64, max_ulps: u64) -> MetricFrame {
+    let exceedance = if worst_ulps > max_ulps {
+        ((worst_ulps - max_ulps) as f64).max(1.0)
+    } else {
+        -((max_ulps - worst_ulps) as f64)
+    };
+    MetricFrame::numeric(worst_ulps as f64, exceedance)
+}
+
+/// Per-element IEEE-754 `f64` ULP bound. Length mismatch or any non-finite
+/// element (`NaN` or infinity) is a structural failure.
+pub fn max_ulp_f64(golden: &[f64], candidate: &[f64], max_ulps: u64) -> MetricFrame {
+    if golden.len() != candidate.len() {
+        return MetricFrame::structural_fail();
+    }
+    let mut worst = 0u64;
+    for (&g, &c) in golden.iter().zip(candidate.iter()) {
+        let Some(d) = ulp_distance_f64(g, c) else {
+            return MetricFrame::structural_fail();
+        };
+        if d > worst {
+            worst = d;
+        }
+    }
+    ulp_metric_frame(worst, max_ulps)
+}
+
+/// Per-element IEEE-754 `f32` ULP bound. Length mismatch or any non-finite
+/// element (`NaN` or infinity) is a structural failure.
+pub fn max_ulp_f32(golden: &[f32], candidate: &[f32], max_ulps: u64) -> MetricFrame {
+    if golden.len() != candidate.len() {
+        return MetricFrame::structural_fail();
+    }
+    let mut worst = 0u64;
+    for (&g, &c) in golden.iter().zip(candidate.iter()) {
+        let Some(d) = ulp_distance_f32(g, c) else {
+            return MetricFrame::structural_fail();
+        };
+        if d > worst {
+            worst = d;
+        }
+    }
+    ulp_metric_frame(worst, max_ulps)
 }
 
 /// `true` if any element on either side is non-finite (`NaN` OR `±inf`) — a
@@ -1103,5 +1217,68 @@ mod tests {
         );
         // bit_exact defensively never fabricates a violation here.
         assert!(!eval_sequence_metric(&MetricKind::BitExact {}, &g, &c).is_violation());
+    }
+
+    #[test]
+    fn ulp_distance_handles_exact_signed_zero_one_ulp_and_non_finite() {
+        // +0.0 and -0.0 are 0 ULPs apart.
+        assert_eq!(ulp_distance_f64(0.0, -0.0), Some(0));
+        assert_eq!(ulp_distance_f32(0.0, -0.0), Some(0));
+
+        // Adjacent normal values are 1 ULP apart.
+        let one_f64 = 1.0f64;
+        let next_f64 = f64::from_bits(one_f64.to_bits() + 1);
+        assert_eq!(ulp_distance_f64(one_f64, next_f64), Some(1));
+        assert_eq!(ulp_distance_f64(next_f64, one_f64), Some(1));
+
+        let one_f32 = 1.0f32;
+        let next_f32 = f32::from_bits(one_f32.to_bits() + 1);
+        assert_eq!(ulp_distance_f32(one_f32, next_f32), Some(1));
+        assert_eq!(ulp_distance_f32(next_f32, one_f32), Some(1));
+
+        // Crossing zero through subnormals: -min_subnormal to +min_subnormal is 2 ULPs.
+        assert_eq!(
+            ulp_distance_f32(-f32::from_bits(1), f32::from_bits(1)),
+            Some(2)
+        );
+        assert_eq!(
+            ulp_distance_f64(-f64::from_bits(1), f64::from_bits(1)),
+            Some(2)
+        );
+
+        // NaN and +/-Inf return None (structural failure).
+        assert_eq!(ulp_distance_f64(f64::NAN, f64::NAN), None);
+        assert_eq!(ulp_distance_f64(f64::NAN, 1.0), None);
+        assert_eq!(ulp_distance_f64(f64::INFINITY, f64::INFINITY), None);
+        assert_eq!(ulp_distance_f32(f32::NAN, 0.0), None);
+        assert_eq!(ulp_distance_f32(f32::NEG_INFINITY, 0.0), None);
+    }
+
+    #[test]
+    fn max_ulp_f32_and_f64_enforce_exact_bounds_and_reject_incomparable() {
+        let g64 = [1.0f64, -2.5];
+        let c64_1ulp = [f64::from_bits(1.0f64.to_bits() + 1), -2.5];
+        let c64_5ulp = [f64::from_bits(1.0f64.to_bits() + 5), -2.5];
+        assert!(!max_ulp_f64(&g64, &c64_1ulp, 4).is_violation());
+        assert!(max_ulp_f64(&g64, &c64_1ulp, 0).is_violation());
+        let fail64 = max_ulp_f64(&g64, &c64_5ulp, 4);
+        assert!(fail64.is_violation());
+        assert_eq!(fail64.value, 5.0);
+
+        let g32 = [1.0f32, -0.0];
+        let c32_4ulp = [f32::from_bits(1.0f32.to_bits() + 4), 0.0];
+        let c32_5ulp = [f32::from_bits(1.0f32.to_bits() + 5), 0.0];
+        assert!(!max_ulp_f32(&g32, &c32_4ulp, 4).is_violation());
+        assert!(max_ulp_f32(&g32, &c32_5ulp, 4).is_violation());
+        assert!(max_ulp_f32(&[1.0f32], &[1.0f32, 2.0f32], 4).is_violation());
+        assert_eq!(
+            max_ulp_f32(&[f32::NAN], &[1.0f32], 4).cause,
+            NonFiniteCause::Structural
+        );
+
+        // Precision guard above 2^53: worst_ulps = max_ulps + 1 still violates.
+        let huge = (1u64 << 54) + 1;
+        let mf = ulp_metric_frame(huge, 1u64 << 54);
+        assert!(mf.is_violation());
     }
 }

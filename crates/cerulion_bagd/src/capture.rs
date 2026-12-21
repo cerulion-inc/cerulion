@@ -479,6 +479,15 @@ fn write_capture(job: CaptureJob) -> Result<CaptureStats, String> {
     writer
         .write_schema_catalog(&job.catalog)
         .map_err(|e| format!("could not write the schema catalog: {e}"))?;
+    let provenance = cerulion_bag::BagProvenance::current().to_metadata();
+    writer
+        .write_metadata(cerulion_bag::PROVENANCE_METADATA_NAME, &provenance)
+        .map_err(|e| {
+            format!(
+                "could not write {} metadata: {e}",
+                cerulion_bag::PROVENANCE_METADATA_NAME
+            )
+        })?;
 
     let mut messages = 0u64;
     let mut headerless = 0u64;
