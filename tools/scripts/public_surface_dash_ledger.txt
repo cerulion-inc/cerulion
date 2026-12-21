@@ -164,7 +164,7 @@
 2 crates/cerulion_core/src/transport/notify_delivery_latch.rs
 5 crates/cerulion_core/src/transport/output_proxy.rs
 13 crates/cerulion_core/src/transport/publisher.rs
-20 crates/cerulion_core/src/transport/reg_channel.rs
+17 crates/cerulion_core/src/transport/reg_channel.rs
 3 crates/cerulion_core/src/transport/run_artifacts.rs
 25 crates/cerulion_core/src/transport/run_registry.rs
 4 crates/cerulion_core/src/transport/service.rs

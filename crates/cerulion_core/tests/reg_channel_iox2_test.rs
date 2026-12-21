@@ -1321,7 +1321,7 @@ fn a_transient_creation_collision_is_retried_and_heals() {
 /// `global.creation_timeout` (1 s default, configurable), the possible causes
 /// (slow/descheduled creator, dead creator, custom timeout), and the
 /// check-before-cleanup guidance (`cerulion clean` only once no creator
-/// process remains) — after exactly `CONTROL_OPEN_ATTEMPTS` attempts, and the
+/// process remains) - after exactly `CONTROL_OPEN_ATTEMPTS` attempts, and the
 /// failure is NOT sticky: once the environment heals, the next register lazily
 /// re-attempts and succeeds.
 #[test]
@@ -1369,7 +1369,7 @@ fn an_exhausted_creation_collision_is_a_loud_actionable_error_and_not_sticky() {
     for forbidden in ["500 ms", "DIED mid-creation"] {
         assert!(
             !msg.contains(forbidden),
-            "the exhaustion error must not carry '{forbidden}' — got: {msg}"
+            "the exhaustion error must not carry '{forbidden}', got: {msg}"
         );
     }
     assert_eq!(

@@ -179,7 +179,7 @@
 //! `open_control_service` therefore re-attempts a `HangsInCreation` up to
 //! [`CONTROL_OPEN_ATTEMPTS`] total attempts ([`CONTROL_OPEN_RETRY_DELAY`]
 //! apart; each attempt already waits up to iceoryx2's configured
-//! `global.creation_timeout`, 1 s by default, scaling with any override) —
+//! `global.creation_timeout`, 1 s by default, scaling with any override) -
 //! bounded, never a spin, with a `warn!` per re-attempt and on a heal (at most
 //! `CONTROL_OPEN_ATTEMPTS` lines per open, and the open runs once per process
 //! boot, so no flood is constructible and no regime latch is needed here).
@@ -308,8 +308,8 @@ pub const REG_REPUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 /// `iceoryx2.toml`), so the worst-case wait on exhaustion is
 /// `CONTROL_OPEN_ATTEMPTS` waits of `global.creation_timeout` plus
 /// `(CONTROL_OPEN_ATTEMPTS - 1)` × [`CONTROL_OPEN_RETRY_DELAY`] (roughly 3.1 s
-/// at the 1 s default, scaling with any `global.creation_timeout` override)
-/// — bounded and loud, never a spin. A healthy creator ordinarily finalizes
+/// at the 1 s default, scaling with any `global.creation_timeout` override),
+/// bounded and loud, never a spin. A healthy creator ordinarily finalizes
 /// this tiny service in microseconds, so one re-attempt is usually enough; the
 /// second covers a creator descheduled through a whole window on a saturated
 /// cold boot. See the module docs' collision section.
@@ -504,7 +504,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<RegRecord, RegRecordError> {
 /// cross-process first-creation COLLISION — `HangsInCreation`, surfaced when
 /// this opener observed the OTHER side's creation in progress and iceoryx2's
 /// internal `global.creation_timeout` wait expired. That arm (and ONLY that
-/// arm — see [`is_creation_collision`]) is re-attempted up to
+/// arm; see [`is_creation_collision`]) is re-attempted up to
 /// [`CONTROL_OPEN_ATTEMPTS`] times, [`CONTROL_OPEN_RETRY_DELAY`] apart, then
 /// classified into a loud, actionable hard error naming the service, both
 /// roles, the possible causes (a slow/descheduled live creator, a creator that
@@ -557,7 +557,7 @@ fn open_control_service(
                         error = ?e,
                         "registration channel: the control service hangs in creation \
                          (a peer process may still be mid-creation, or may have died \
-                         mid-creation) — re-attempting"
+                         mid-creation) - re-attempting"
                     );
                     std::thread::sleep(CONTROL_OPEN_RETRY_DELAY);
                     continue;
@@ -2212,13 +2212,13 @@ mod tests {
             ] {
                 assert!(
                     msg.contains(needle),
-                    "exhaustion message must contain '{needle}' — got: {msg}"
+                    "exhaustion message must contain '{needle}', got: {msg}"
                 );
             }
             for forbidden in ["500 ms", "DIED mid-creation"] {
                 assert!(
                     !msg.contains(forbidden),
-                    "exhaustion message must not contain '{forbidden}' — got: {msg}"
+                    "exhaustion message must not contain '{forbidden}', got: {msg}"
                 );
             }
             let check_pos = msg
