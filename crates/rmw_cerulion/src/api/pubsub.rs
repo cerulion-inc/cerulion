@@ -4825,19 +4825,14 @@ unsafe fn take_loaned_impl(
     let seq = header.sequence as u64;
     // Delivery log: the body this take hands out (kept only if it is taken).
     crate::replay::capture_take_body(&owned.payload()[WireHeader::SIZE..], seq as i64, ts as i64);
+    // Deferred hook-registration fallback/recovery metadata so its tracing
+    // reports run inside the `untrack_take`-guarded block below.
+    let mut hook_fallback_report: Option<(&'static str, i32, usize, usize)> = None;
+    let mut hook_registered_clean = false;
     let loaned_ptr: *mut c_void = if let Some(copy_shadow) = copy_shadow {
         match serve_forged_copy(data, &mut inner, owned, copy_shadow) {
             Some(ptr) => {
-                if let Some((reason, rc)) = hook_fallback_reason {
-                    crate::loan_refusal_latch::report_loan_hook_fallback(
-                        &data.loan_hook_fallbacks,
-                        &data.topic,
-                        reason,
-                        rc,
-                        0,
-                        0,
-                    );
-                }
+                hook_fallback_report = hook_fallback_reason.map(|(reason, rc)| (reason, rc, 0, 0));
                 ptr
             }
             None => return RMW_RET_OK,
@@ -4953,25 +4948,14 @@ unsafe fn take_loaned_impl(
             serve_by_copy = true;
             match serve_forged_copy(data, &mut inner, owned, fallback_shadow) {
                 Some(ptr) => {
-                    crate::loan_refusal_latch::report_loan_hook_fallback(
-                        &data.loan_hook_fallbacks,
-                        &data.topic,
-                        reason,
-                        rc,
-                        registered_before_failure,
-                        ranges_total,
-                    );
+                    hook_fallback_report =
+                        Some((reason, rc, registered_before_failure, ranges_total));
                     ptr
                 }
                 None => return RMW_RET_OK,
             }
         } else {
-            if registered_any {
-                crate::loan_refusal_latch::report_loan_hook_clean(
-                    &data.loan_hook_fallbacks,
-                    &data.topic,
-                );
-            }
+            hook_registered_clean = registered_any;
             // Hand-out: the SHADOW is the loaned message. Its forged sequences
             // alias the held sample, whose SHM mapping is READ-ONLY on the
             // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
@@ -5095,6 +5079,21 @@ unsafe fn take_loaned_impl(
         inner.copy_regime_open = false;
     }
     let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some((reason, rc, registered_before_failure, ranges_total)) = hook_fallback_report {
+            crate::loan_refusal_latch::report_loan_hook_fallback(
+                &data.loan_hook_fallbacks,
+                &data.topic,
+                reason,
+                rc,
+                registered_before_failure,
+                ranges_total,
+            );
+        } else if hook_registered_clean {
+            crate::loan_refusal_latch::report_loan_hook_clean(
+                &data.loan_hook_fallbacks,
+                &data.topic,
+            );
+        }
         crate::loan_refusal_latch::report_loan_served(
             &data.loan_refusals,
             &data.topic,
