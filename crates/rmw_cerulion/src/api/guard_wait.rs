@@ -1435,6 +1435,8 @@ impl WaitSetData {
     /// fired-only drain/probe. Counters attributed here.
     fn fd_block(&self, budget: Duration) -> BlockWake {
         self.fd_blocks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::notify_wait_entering_block();
         let outcome = self
             .fd_set
             .lock()
