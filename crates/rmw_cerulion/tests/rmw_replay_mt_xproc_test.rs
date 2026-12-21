@@ -246,10 +246,6 @@ fn touch_marker(name: &str) {
     }
 }
 
-fn marker_exists(name: &str) -> bool {
-    std::env::var(MARKER_DIR_ENV).is_ok_and(|dir| Path::new(&dir).join(name).exists())
-}
-
 fn wait_marker(name: &str) {
     let dir = std::env::var(MARKER_DIR_ENV).expect("marker dir env");
     let path = Path::new(&dir).join(name);
@@ -595,6 +591,8 @@ fn child_mt_rmw_process() {
             "produce_mt_sibling_timer" => produce_mt_sibling_timer(),
             "mt_mixer" => run_mt_mixer(),
             "produce_mt_mixer" => produce_mt_mixer(),
+            "mt_independent_timer" => run_mt_independent_timer(),
+            "produce_mt_independent_timer" => produce_mt_independent_timer(),
             "mt_unwaited_taker" => run_mt_unwaited_taker(),
             "produce_mt_unwaited_taker" => produce_mt_unwaited_taker(),
             other => panic!("unknown child case: {other}"),
@@ -1313,21 +1311,37 @@ unsafe fn produce_mt_mixer() {
     wait_matched(pub_a, 1);
     wait_marker("workers_started");
 
-    // 200 ticks of 5 ms ROS time (= 1.0 s ROS time), paced at ~1 ms wall
-    // time per tick, with /a published every 20 ticks (10 Hz ROS time).
-    let start = Instant::now();
-    for tick in 1..=200i64 {
-        let target = start + Duration::from_millis(tick as u64);
-        while Instant::now() < target {
-            std::thread::yield_now();
-        }
-        let ros_ns = tick * 5_000_000;
-        publish_i64(pub_clock, ros_ns);
-        if tick % 20 == 0 {
-            publish_i64(pub_a, tick / 20);
-        }
-    }
-    touch_marker("ticks_done");
+    // Controlled ROS-time schedule with 100 ms timer period:
+    // 1. t=50 ms (timer not due) + /a(1): Worker A locks the MutuallyExclusive
+    //    callback group (`cb_a_1_entered`) while /clock advances across the
+    //    100 ms deadline (t=100 ms, then t=120 ms) and Worker B waits with
+    //    /a omitted. Only after Worker A unlocks does Timer #1 fire at 120 ms:
+    //    state = (0 + 1) * 1000 + 120 = 1120 (NOT 1100!).
+    publish_i64(pub_clock, 50_000_000);
+    wait_marker("clock_50");
+    publish_i64(pub_a, 1);
+    wait_marker("cb_a_1_entered");
+    publish_i64(pub_clock, 100_000_000);
+    wait_marker("sibling_omitted_at_100");
+    publish_i64(pub_clock, 120_000_000);
+    wait_marker("sibling_omitted_at_120");
+    touch_marker("release_cb_a_1");
+    wait_marker("timer_1_done");
+
+    // 2. /a(2) -> state = 1120 + 2 = 1122; t=200 ms -> Timer #2 fires at 200 ms:
+    //    state = 1122 * 1000 + 200 = 1_122_200.
+    publish_i64(pub_a, 2);
+    wait_marker("cb_a_2_done");
+    publish_i64(pub_clock, 200_000_000);
+    wait_marker("timer_2_done");
+
+    // 3. /a(3) -> state = 1_122_200 + 3 = 1_122_203; t=300 ms -> Timer #3 fires
+    //    at 300 ms: state = 1_122_203 * 1000 + 300 = 1_122_203_300.
+    publish_i64(pub_a, 3);
+    wait_marker("cb_a_3_done");
+    publish_i64(pub_clock, 300_000_000);
+    wait_marker("timer_3_done");
+
     wait_marker("done");
     assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
     assert_eq!(rmw_destroy_publisher(node, pub_clock), RMW_RET_OK);
@@ -1342,15 +1356,14 @@ unsafe fn produce_mt_mixer() {
 ///   executor's clock-jump guard condition (just like `rclcpp::TimeSource`).
 /// - Two worker threads sharing `ws_exec` behind `wait_mutex`.
 /// - One `MutuallyExclusive` callback group (`can_be_taken_from`) shared by
-///   `/a` (brief ~4 ms callback work so `/clock` advances while the group is
-///   locked) and a 7 Hz ROS-time timer (`period = 142_857_142 ns`).
+///   `/a` and a 10 Hz ROS-time timer (`period = 100_000_000 ns`).
 /// - `collect_entities` omits `/a` and `timer` when `can_be_taken_from` is
 ///   false, sets `timeout_ms = 0` when the timer is already due, and checks
 ///   the timer immediately after `rmw_wait` (exact `rcl_wait` + `rclcpp`
 ///   `get_next_ready_executable` behavior).
 unsafe fn run_mt_mixer() {
-    const TIMER_PERIOD_NS: i64 = 1_000_000_000 / 7;
-    const TARGET_A: usize = 10;
+    const TIMER_PERIOD_NS: i64 = 100_000_000;
+    const TARGET_TIMERS: usize = 3;
 
     let recording = std::env::var_os(RECORD_ENV).is_some();
     let mutate = std::env::var(MUTATE_ENV).ok().as_deref() == Some("1");
@@ -1367,7 +1380,7 @@ unsafe fn run_mt_mixer() {
     assert!(!ws_clock.is_null() && !ws_exec.is_null());
 
     let ros_clock_ns = Arc::new(AtomicI64::new(0));
-    let a_done = Arc::new(AtomicUsize::new(0));
+    let timers_done = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let can_be_taken_from = Arc::new(AtomicBool::new(true));
     let timer_last_call_ns = Arc::new(AtomicI64::new(0));
@@ -1417,6 +1430,9 @@ unsafe fn run_mt_mixer() {
                     if let Some(ns) = take_i64(sub.get()) {
                         ros_clock_ns.store(ns, Ordering::Release);
                         let _ = rmw_trigger_guard_condition(gc.get());
+                        if recording && ns == 50_000_000 {
+                            touch_marker("clock_50");
+                        }
                     }
                 }
             }
@@ -1430,7 +1446,7 @@ unsafe fn run_mt_mixer() {
         let po = SendPtr(pub_out);
         let gc = SendPtr(interrupt_gc);
         let ros_clock_ns = Arc::clone(&ros_clock_ns);
-        let a_done = Arc::clone(&a_done);
+        let timers_done = Arc::clone(&timers_done);
         let stop = Arc::clone(&stop);
         let can_be_taken_from = Arc::clone(&can_be_taken_from);
         let timer_last_call_ns = Arc::clone(&timer_last_call_ns);
@@ -1465,10 +1481,7 @@ unsafe fn run_mt_mixer() {
 
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
-                if recording
-                    && a_done.load(Ordering::Acquire) >= TARGET_A
-                    && marker_exists("ticks_done")
-                {
+                if recording && timers_done.load(Ordering::Acquire) >= TARGET_TIMERS {
                     stop.store(true, Ordering::Release);
                     break;
                 }
@@ -1505,9 +1518,17 @@ unsafe fn run_mt_mixer() {
                             stop.store(true, Ordering::Release);
                             break;
                         }
+                        let now_after = ros_clock_ns.load(Ordering::Acquire);
+                        if recording && !group_free {
+                            if now_after >= 100_000_000 {
+                                touch_marker("sibling_omitted_at_100");
+                            }
+                            if now_after >= 120_000_000 {
+                                touch_marker("sibling_omitted_at_120");
+                            }
+                        }
                         ws_state.sub_a_ready =
                             group_free && ret == RMW_RET_OK && !ready_subs.is_empty();
-                        let now_after = ros_clock_ns.load(Ordering::Acquire);
                         let last_after = timer_last_call_ns.load(Ordering::Acquire);
                         ws_state.timer_ready = group_free && timer_is_due(now_after, last_after);
                         pick_ready(&mut ws_state)
@@ -1519,16 +1540,16 @@ unsafe fn run_mt_mixer() {
                             trace.push("take", "/a", val);
                             {
                                 let mut s = mixer_state.lock().unwrap();
-                                *s = s.wrapping_mul(31).wrapping_add(val);
+                                *s += val;
                             }
-                            // Brief busy callback work (~4 ms) so /clock advances
-                            // and sibling worker enters rmw_wait while the
-                            // MutuallyExclusive callback group is locked.
-                            let work_until = Instant::now() + Duration::from_millis(4);
-                            while Instant::now() < work_until {
-                                std::thread::yield_now();
+                            if recording && val == 1 {
+                                touch_marker("cb_a_1_entered");
+                                wait_marker("release_cb_a_1");
+                            } else if recording && val == 2 {
+                                touch_marker("cb_a_2_done");
+                            } else if recording && val == 3 {
+                                touch_marker("cb_a_3_done");
                             }
-                            a_done.fetch_add(1, Ordering::AcqRel);
                         }
                         can_be_taken_from.store(true, Ordering::Release);
                         let _ = rmw_trigger_guard_condition(gc.get());
@@ -1543,14 +1564,15 @@ unsafe fn run_mt_mixer() {
                         let out_val = {
                             let mut s = mixer_state.lock().unwrap();
                             let extra = if mutate { 777 } else { 0 };
-                            *s = s
-                                .wrapping_mul(31)
-                                .wrapping_add(now / 1_000_000)
-                                .wrapping_add(extra);
+                            *s = (*s) * 1000 + (now / 1_000_000) + extra;
                             *s
                         };
                         publish_i64(po.get(), out_val);
                         trace.push("pub", "/out", out_val);
+                        let fired = timers_done.fetch_add(1, Ordering::AcqRel) + 1;
+                        if recording {
+                            touch_marker(&format!("timer_{fired}_done"));
+                        }
                         can_be_taken_from.store(true, Ordering::Release);
                         let _ = rmw_trigger_guard_condition(gc.get());
                     }
@@ -1582,6 +1604,221 @@ unsafe fn run_mt_mixer() {
     assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
     assert_eq!(rmw_destroy_subscription(node, sub_clock), RMW_RET_OK);
     assert_eq!(rmw_destroy_guard_condition(interrupt_gc), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_exec), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+unsafe fn produce_mt_independent_timer() {
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "indep_timer_stimulus", "/");
+    let pub_clock = make_pub(node, "/clock", ts);
+    let pub_a = make_pub(node, "/in_a", ts);
+    let pub_b = make_pub(node, "/in_b", ts);
+    wait_matched(pub_clock, 1);
+    wait_matched(pub_a, 1);
+    wait_matched(pub_b, 1);
+    wait_marker("workers_started");
+
+    // /in_a(10) locks Group 1 (no timer in Group 1). While Group 1 is locked,
+    // /clock ticks to 100 ms so Worker 1 wakes with /in_a omitted (`attached=[gc]`)
+    // and runs an independent non-publishing ROS-time timer in Group 2 that sets
+    // `timer_bonus = 50`. Once Group 1 unlocks, /in_b(100) publishes 100 + 50 = 150.
+    publish_i64(pub_a, 10);
+    wait_marker("group1_locked");
+    publish_i64(pub_clock, 100_000_000);
+    wait_marker("indep_timer_fired");
+    publish_i64(pub_b, 100);
+    wait_marker("done");
+
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+/// Regression for independent callback-group timers: Worker 0 holds Group 1
+/// (`/in_a`, NO timer in Group 1) while Worker 1 calls `rmw_wait` WITHOUT
+/// `/in_a` attached (`attached = [gc]`) and fires a non-publishing ROS-time
+/// timer in Group 2 (`timer_bonus = 50` at t = 100 ms). Because Group 1 has
+/// no overdue timer when `/in_a` re-attaches, Worker 1's group-omitted wait
+/// MUST be preserved so replay fires the Group 2 timer and publishes `150`
+/// (not `100`) on `/out_b`.
+unsafe fn run_mt_independent_timer() {
+    let recording = std::env::var_os(RECORD_ENV).is_some();
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "indep_timer_node", "/");
+    let sub_clock = make_sub(node, "/clock", ts);
+    let sub_a = make_sub(node, "/in_a", ts);
+    let sub_b = make_sub(node, "/in_b", ts);
+    let pub_a = make_pub(node, "/out_a", ts);
+    let pub_b = make_pub(node, "/out_b", ts);
+    let gc = rmw_create_guard_condition(&mut ctx);
+    assert!(!gc.is_null());
+    let ws_clock = rmw_create_wait_set(&mut ctx, 4);
+    let ws_exec = rmw_create_wait_set(&mut ctx, 8);
+    assert!(!ws_clock.is_null() && !ws_exec.is_null());
+
+    let ros_clock_ns = Arc::new(AtomicI64::new(0));
+    let timer_bonus = Arc::new(AtomicI64::new(0));
+    let timer_fired = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let trace = TraceLog::new();
+    let verdict_path: Arc<Option<PathBuf>> = Arc::new(
+        (!recording)
+            .then(|| std::env::var(REPLAY_ENV).ok())
+            .flatten()
+            .map(|p| append_suffix(Path::new(&p), ".verdict.json")),
+    );
+
+    let clock_thread = {
+        let ws = SendPtr(ws_clock);
+        let sub = SendPtr(sub_clock);
+        let gcp = SendPtr(gc);
+        let ros_clock_ns = Arc::clone(&ros_clock_ns);
+        let stop = Arc::clone(&stop);
+        let verdict_path = Arc::clone(&verdict_path);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if verdict_path.as_deref().is_some_and(verdict_ready) {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                let (ret, ready) = wait_subs(ws.get(), &[sub.get()], 20);
+                if ret == RMW_RET_OK && !ready.is_empty() {
+                    if let Some(ns) = take_i64(sub.get()) {
+                        ros_clock_ns.store(ns, Ordering::Release);
+                        let _ = rmw_trigger_guard_condition(gcp.get());
+                    }
+                }
+            }
+        })
+    };
+
+    if recording {
+        touch_marker("workers_started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (ret, ready_subs, _) = wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+            if ret == RMW_RET_OK && ready_subs.contains(&0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for /in_a");
+        }
+        let va = take_i64(sub_a).expect("take /in_a");
+        trace.push("take", "/in_a", va);
+        // Group 1 (/in_a) is now locked by Worker 0. Spawn sibling Worker 1 on
+        // the SAME shared wait set `ws_exec` with `/in_a` OMITTED (`attached = [gc]`):
+        // when /clock ticks to 100 ms and triggers `gc`, Group 2's independent
+        // non-publishing timer fires (`timer_bonus = 50`).
+        let wsp = SendPtr(ws_exec);
+        let gcp = SendPtr(gc);
+        let ros_w1 = Arc::clone(&ros_clock_ns);
+        let bonus_w1 = Arc::clone(&timer_bonus);
+        let fired_w1 = Arc::clone(&timer_fired);
+        let w1 = std::thread::spawn(move || {
+            touch_marker("group1_locked");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let (ret, _, ready_gcs) = wait_subs_and_guards(wsp.get(), &[], &[gcp.get()], 20);
+                if ret == RMW_RET_OK
+                    && !ready_gcs.is_empty()
+                    && ros_w1.load(Ordering::Acquire) >= 100_000_000
+                {
+                    bonus_w1.store(50, Ordering::Release);
+                    fired_w1.store(true, Ordering::Release);
+                    touch_marker("indep_timer_fired");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for independent Group 2 timer wake"
+                );
+            }
+        });
+        w1.join().unwrap();
+        publish_i64(pub_a, va + 1);
+        trace.push("pub", "/out_a", va + 1);
+
+        // Group 1 is now unlocked: re-attach `/in_a` and `/in_b` (with no
+        // overdue timer in Group 1: positive timeout, no wait output).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (ret, ready_subs, _) = wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+            if ret == RMW_RET_OK && ready_subs.contains(&1) {
+                let vb = take_i64(sub_b).expect("take /in_b");
+                trace.push("take", "/in_b", vb);
+                let out = vb + timer_bonus.load(Ordering::Acquire);
+                publish_i64(pub_b, out);
+                trace.push("pub", "/out_b", out);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for /in_b");
+        }
+        stop.store(true, Ordering::Release);
+        clock_thread.join().unwrap();
+        trace.flush_env();
+        touch_marker("done");
+    } else {
+        // Replay on the shared wait set: when the guard wake arrives with
+        // ros_clock_ns >= 100 ms, Group 2's independent non-publishing timer
+        // fires and sets `timer_bonus = 50`. If Worker 1's group-omitted wait
+        // had been elided, Group 2's timer would not fire before /in_b and
+        // /out_b would publish 100 instead of 150!
+        let mut done_b = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done_b {
+            let (ret, ready_subs, ready_gcs) =
+                wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+            if ret == RMW_RET_OK && !ready_gcs.is_empty() && ready_subs.is_empty() {
+                if ros_clock_ns.load(Ordering::Acquire) >= 100_000_000
+                    && !timer_fired.swap(true, Ordering::AcqRel)
+                {
+                    timer_bonus.store(50, Ordering::Release);
+                }
+            } else if ret == RMW_RET_OK {
+                for idx in ready_subs {
+                    if idx == 0 {
+                        if let Some(va) = take_i64(sub_a) {
+                            trace.push("take", "/in_a", va);
+                            publish_i64(pub_a, va + 1);
+                            trace.push("pub", "/out_a", va + 1);
+                        }
+                    } else if let Some(vb) = take_i64(sub_b) {
+                        trace.push("take", "/in_b", vb);
+                        let out = vb + timer_bonus.load(Ordering::Acquire);
+                        publish_i64(pub_b, out);
+                        trace.push("pub", "/out_b", out);
+                        done_b = true;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "replay timed out");
+        }
+        trace.flush_env();
+        drain_until_verdict(ws_exec, &[sub_a, sub_b]);
+        stop.store(true, Ordering::Release);
+        clock_thread.join().unwrap();
+    }
+
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
     assert_eq!(rmw_destroy_wait_set(ws_exec), RMW_RET_OK);
     assert_eq!(rmw_destroy_wait_set(ws_clock), RMW_RET_OK);
     assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
@@ -1974,6 +2211,15 @@ fn shared_wait_set_sibling_timeout_drives_non_publishing_timer_identically() {
 #[test]
 #[serial]
 fn shared_wait_set_rclcpp_mixer_with_clock_and_timer_replays_identically() {
+    // Hand-written literal oracle expectations for the controlled ROS-time
+    // schedule in produce_mt_mixer / run_mt_mixer:
+    //   /a(1) holds Group 1 across t=100 ms -> t=120 ms -> Timer #1 at 120 ms:
+    //     (0 + 1) * 1000 + 120 = 1120 (NOT 1100!)
+    //   /a(2) -> 1122; Timer #2 at 200 ms -> 1122 * 1000 + 200 = 1_122_200
+    //   /a(3) -> 1_122_203; Timer #3 at 300 ms -> 1_122_203 * 1000 + 300 = 1_122_203_300
+    let expected_a = vec![1i64, 2, 3];
+    let expected_out = vec![1120i64, 1_122_200, 1_122_203_300];
+
     let f = Fixture::new("mt-mixer");
     let t_rec = f.path.join("mt-mixer-rec.trace");
     let log = f.record_with_producer(
@@ -1981,14 +2227,8 @@ fn shared_wait_set_rclcpp_mixer_with_clock_and_timer_replays_identically() {
         "produce_mt_mixer",
         &[(TRACE_ENV, t_rec.display().to_string())],
     );
-    let rec_a = read_trace_values(&t_rec, "take", "/a");
-    let rec_out = read_trace_values(&t_rec, "pub", "/out");
-    assert_eq!(rec_a, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    assert!(
-        rec_out.len() >= 5,
-        "expected >= 5 recorded 7 Hz timer outputs over 1.0 s ROS time, got {}",
-        rec_out.len()
-    );
+    assert_eq!(read_trace_values(&t_rec, "take", "/a"), expected_a);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out"), expected_out);
 
     for run_idx in 1..=2 {
         let t_rep = f.path.join(format!("mt-mixer-rep-{run_idx}.trace"));
@@ -2005,20 +2245,24 @@ fn shared_wait_set_rclcpp_mixer_with_clock_and_timer_replays_identically() {
         assert_eq!(v["segments_divergent"], 0, "run {run_idx}: {v:#}");
         assert_eq!(v["outputs_before_first_event"], 0, "run {run_idx}: {v:#}");
         assert_eq!(v["takes_not_replayed"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["outputs_compared"], 3, "run {run_idx}: {v:#}");
         assert_eq!(
             v["units_served"], v["units_recorded"],
             "run {run_idx}: {v:#}"
         );
-        assert_eq!(read_trace_values(&t_rep, "take", "/a"), rec_a);
-        assert_eq!(read_trace_values(&t_rep, "pub", "/out"), rec_out);
+        assert_eq!(read_trace_values(&t_rep, "take", "/a"), expected_a);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out"), expected_out);
     }
 
-    // Divergence control: mutating timer output must still be caught on /out.
+    // Divergence control: mutating timer output (+777 per fire) must produce
+    // the exact mutated literal on Timer #1 (1120 + 777 = 1897) and diverge on /out.
+    let t_mut = f.path.join("mt-mixer-mut.trace");
     f.run_expect(
         "mt_mixer",
         &[
             (REPLAY_ENV, log.display().to_string()),
             (MUTATE_ENV, "1".into()),
+            (TRACE_ENV, t_mut.display().to_string()),
         ],
         true,
     );
@@ -2027,6 +2271,45 @@ fn shared_wait_set_rclcpp_mixer_with_clock_and_timer_replays_identically() {
     assert!(v_div["input_mismatch"].is_null(), "{v_div:#}");
     assert_eq!(v_div["culprit"]["node"], "/mixer", "{v_div:#}");
     assert_eq!(v_div["culprit"]["topic"], "/out", "{v_div:#}");
+    assert_eq!(
+        read_trace_values(&t_mut, "pub", "/out").first(),
+        Some(&1897)
+    );
+}
+
+#[test]
+#[serial]
+fn shared_wait_set_independent_group_non_publishing_timer_fires_during_sibling_busy_span() {
+    let f = Fixture::new("mt-indep-timer");
+    let t_rec = f.path.join("mt-indep-rec.trace");
+    let t_rep = f.path.join("mt-indep-rep.trace");
+    let log = f.record_with_producer(
+        "mt_independent_timer",
+        "produce_mt_independent_timer",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(read_trace_values(&t_rec, "take", "/in_a"), vec![10]);
+    assert_eq!(read_trace_values(&t_rec, "take", "/in_b"), vec![100]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_a"), vec![11]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_b"), vec![150]);
+
+    f.run_expect(
+        "mt_independent_timer",
+        &[
+            (REPLAY_ENV, log.display().to_string()),
+            (TRACE_ENV, t_rep.display().to_string()),
+        ],
+        true,
+    );
+    let v = read_verdict(&log);
+    assert_eq!(v["verdict"], "identical", "{v:#}");
+    assert_eq!(v["segments_divergent"], 0, "{v:#}");
+    assert_eq!(v["takes_not_replayed"], 0, "{v:#}");
+    assert_eq!(v["outputs_compared"], 2, "{v:#}");
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_a"), vec![10]);
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_b"), vec![100]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_a"), vec![11]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_b"), vec![150]);
 }
 
 #[test]

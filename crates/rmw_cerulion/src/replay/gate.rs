@@ -327,10 +327,13 @@ impl Schedule {
     /// Single-threaded lanes use the exact per-thread windowing algorithm.
     /// Shared wait-set lanes (`rclcpp::MultiThreadedExecutor`) merge sibling
     /// worker threads into one lane, match takes to the wait that reported
-    /// their entity ready across sibling threads, preserve every timeout wait
-    /// boundary (so rcl timer checks that mutate state without publishing are
-    /// never skipped), and order single-take units by take `k` when no `/clock`
-    /// take or wait-segment output intervenes.
+    /// their entity ready across sibling threads, elide a 0-take 0-output
+    /// sibling poll only when a busy sibling's locked callback-group entity is
+    /// omitted from `w.attached` and the recording proves that group had an
+    /// overdue timer upon re-attach (`timeout_ns == 0` or a wait output),
+    /// preserve all positive-timeout and independent-group timer boundaries,
+    /// and order single-take units by take `k` when no `/clock` take or
+    /// wait-segment output intervenes.
     pub(crate) fn build_with_lanes(
         waits: &[WaitRec],
         takes: &[TakeRec],
@@ -389,22 +392,25 @@ impl Schedule {
             let lane_waits: Vec<&WaitRec> = idxs.iter().map(|&wi| &s.windows[wi]).collect();
             let matched_takes = match_shared_lane_takes(&lane_waits, lane_takes);
 
-            // Track which sibling workers are currently inside a callback
-            // (`event.k < w.k < that_thread_next_wait.k`) in O(W + T). While
-            // a sibling worker holds a MutuallyExclusive callback group (from
-            // a subscription take or an output-producing timer callback),
-            // rclcpp's `collect_entities` omits that group's entities (and its
-            // co-grouped timers) from other workers' waits, or polls with
-            // `timeout_ns == 0`. Serving those 0-take, 0-output blocked waits
-            // in serialized replay (after the sibling already released the
-            // callback group) would fire timers prematurely. Positive-timeout
-            // full-attached waits (e.g. non-publishing timers) are preserved.
+            // Identify 0-take, 0-output sibling waits that occurred while
+            // another worker held a MutuallyExclusive callback group locked
+            // (so `rclcpp::collect_entities` omitted that busy group's entity
+            // from `w.attached`) AND where the recording provides positive
+            // evidence that a timer in that locked group was overdue when the
+            // entity was next re-attached (`timeout_ns == 0` or a recorded
+            // wait output on the re-attach wait).
+            //
+            // Waits where the re-attach has no overdue-timer evidence (e.g. an
+            // independent non-publishing timer in a different callback group),
+            // all positive-timeout `RMW_RET_TIMEOUT` waits, and all waits that
+            // still attach the busy entity are preserved. Runs in O(W + T).
             #[derive(Clone, Copy)]
             enum BusySpan {
                 Take(EntityId),
                 Wait(usize),
             }
             let mut active_busy: HashMap<u32, BusySpan> = HashMap::new();
+            let mut candidate_omitted: Vec<Vec<EntityId>> = vec![Vec::new(); idxs.len()];
             let mut tp = 0usize;
 
             for (pos, &wi) in idxs.iter().enumerate() {
@@ -417,24 +423,57 @@ impl Schedule {
                 active_busy.remove(&w.thread);
                 let in_window = &matched_takes[pos];
                 let has_wait_output = wait_outputs.contains(&w.k);
-                let blocked_sibling_poll = in_window.is_empty()
+                let positive_timeout = w.ret == RMW_RET_TIMEOUT && w.timeout_ns > 0;
+                if in_window.is_empty()
                     && !has_wait_output
+                    && !positive_timeout
                     && !active_busy.is_empty()
-                    && (active_busy.values().any(|span| match *span {
-                        BusySpan::Take(busy_entity) => !w.attached.contains(&busy_entity),
-                        BusySpan::Wait(prev_wi) => s.windows[prev_wi]
-                            .attached
-                            .iter()
-                            .any(|e| !w.attached.contains(e)),
-                    }) || (w.ret == RMW_RET_TIMEOUT
-                        && w.timeout_ns == 0
-                        && w.ready.is_empty()));
+                {
+                    let omitted = &mut candidate_omitted[pos];
+                    for span in active_busy.values() {
+                        match *span {
+                            BusySpan::Take(busy_entity) => {
+                                if !w.attached.contains(&busy_entity) {
+                                    omitted.push(busy_entity);
+                                }
+                            }
+                            BusySpan::Wait(prev_wi) => {
+                                for &e in &s.windows[prev_wi].attached {
+                                    if !w.attached.contains(&e) {
+                                        omitted.push(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if has_wait_output {
                     active_busy.insert(w.thread, BusySpan::Wait(wi));
                 }
-                if blocked_sibling_poll {
+            }
+
+            let mut elide = vec![false; idxs.len()];
+            let mut next_attach_overdue: HashMap<EntityId, bool> = HashMap::new();
+            for pos in (0..idxs.len()).rev() {
+                let w = &s.windows[idxs[pos]];
+                if !candidate_omitted[pos].is_empty()
+                    && candidate_omitted[pos]
+                        .iter()
+                        .any(|e| next_attach_overdue.get(e).copied().unwrap_or(false))
+                {
+                    elide[pos] = true;
+                }
+                let overdue = w.timeout_ns == 0 || wait_outputs.contains(&w.k);
+                for &e in &w.attached {
+                    next_attach_overdue.insert(e, overdue);
+                }
+            }
+
+            for (pos, &wi) in idxs.iter().enumerate() {
+                if elide[pos] {
                     continue;
                 }
+                let in_window = &matched_takes[pos];
                 Self::push_window_units(
                     &mut s,
                     &mut units,
@@ -1826,8 +1865,13 @@ mod tests {
     fn shared_lane_elides_blocked_sibling_polls_and_preserves_positive_timeout_and_output_waits() {
         let lanes = LaneMap::from_pairs(&[(0, 5)]);
         const GUARD: EntityId = 99;
+
+        // 1. Busy span whose re-attach HAS overdue-timer evidence (k=15 has
+        //    timeout_ns == 0 and a wait output): group-omitted guard wake (12)
+        //    is elided, while full-attached zero-timeout (13), positive-timeout
+        //    group-omitted (14), output-producing re-attach (15), and worker
+        //    0's own wait (20) are all preserved.
         let waits = [
-            // Worker 0 wakes with A ready (attached=[A, GUARD]) and enters A's callback.
             WaitRec {
                 k: 10,
                 thread: 0,
@@ -1836,8 +1880,7 @@ mod tests {
                 attached: vec![A, GUARD],
                 ready: vec![A],
             },
-            // While worker 0 is busy in A, worker 5's collect_entities omits A
-            // (locked MutuallyExclusive group): guard wake with 0 takes / 0 outputs -> ELIDE.
+            // Omitted A, guard wake, 0 takes/outputs, re-attach 15 is overdue -> ELIDE.
             WaitRec {
                 k: 12,
                 thread: 5,
@@ -1846,7 +1889,7 @@ mod tests {
                 attached: vec![GUARD],
                 ready: vec![GUARD],
             },
-            // Zero-timeout spin poll while worker 0 is busy -> ELIDE.
+            // Full-attached zero-timeout poll (A is NOT omitted) -> PRESERVE.
             WaitRec {
                 k: 13,
                 thread: 5,
@@ -1855,17 +1898,18 @@ mod tests {
                 attached: vec![A, GUARD],
                 ready: vec![],
             },
-            // Positive-timeout full-attached wait while worker 0 is busy
-            // (e.g. non-publishing timer) -> PRESERVE.
+            // Positive-timeout timeout even with A omitted (independent wall timer) -> PRESERVE.
             WaitRec {
                 k: 14,
                 thread: 5,
                 ret: RMW_RET_TIMEOUT,
                 timeout_ns: 20_000_000,
-                attached: vec![A, GUARD],
+                attached: vec![GUARD],
                 ready: vec![],
             },
-            // Zero-timeout poll that DID publish a timer output -> PRESERVE.
+            // Re-attach of A with timeout_ns == 0 and output -> PRESERVE (also provides
+            // overdue-group evidence for k=12, which is before k=13; note k=13 itself
+            // re-attaches A with timeout_ns == 0 so k=12 sees overdue=true).
             WaitRec {
                 k: 15,
                 thread: 5,
@@ -1890,9 +1934,48 @@ mod tests {
         let keys: Vec<u64> = s.units.iter().map(|u| u.key).collect();
         assert_eq!(
             keys,
-            vec![11, 14, 15, 20],
-            "blocked group-omitted (12) and zero-timeout (13) polls must be elided; \
-             positive-timeout full-attached (14), output-producing (15), and own wait (20) kept"
+            vec![11, 13, 14, 15, 20],
+            "only group-omitted guard wake (12) before overdue re-attach must be elided"
+        );
+
+        // 2. Independent non-publishing timer in another callback group:
+        //    worker 5 omits A (locked by worker 0) and wakes on GUARD to run
+        //    an independent non-publishing timer, while worker 0's re-attach
+        //    (k=20) has NO overdue-timer evidence (timeout_ns > 0, no wait
+        //    output). Wait 12 MUST be preserved!
+        let indep_waits = [
+            WaitRec {
+                k: 10,
+                thread: 0,
+                ret: RMW_RET_OK,
+                timeout_ns: 20_000_000,
+                attached: vec![A, GUARD],
+                ready: vec![A],
+            },
+            WaitRec {
+                k: 12,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: 20_000_000,
+                attached: vec![GUARD],
+                ready: vec![GUARD],
+            },
+            WaitRec {
+                k: 20,
+                thread: 0,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 20_000_000,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+        ];
+        let s_indep =
+            Schedule::build_with_lanes(&indep_waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let indep_keys: Vec<u64> = s_indep.units.iter().map(|u| u.key).collect();
+        assert_eq!(
+            indep_keys,
+            vec![11, 12, 20],
+            "group-omitted sibling wait with no overdue re-attach must be preserved for independent timers"
         );
     }
 }

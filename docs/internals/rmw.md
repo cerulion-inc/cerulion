@@ -1513,8 +1513,11 @@ Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `
 `Record::SharedWaitSet` (tag 9 on `rdl/process`, once per additional worker thread,
 0 bytes for single-threaded executors) instead of refusing. Replay merges those
 worker threads into one wait-set lane in `Schedule`, `TakeQueues`, `flashback::plan`,
-and `Oracle` (using O(W + T) per-entity wait matching, preserving every timeout wait
-boundary so non-publishing rcl timer checks still run, keeping per-thread output
+and `Oracle` (using O(W + T) per-entity wait matching with repeated-drain detection,
+eliding a 0-take 0-output sibling wait only when a busy sibling's locked callback-group
+entity is omitted from `w.attached` and the entity's next re-attach proves an overdue
+timer via `timeout_ns == 0` or a wait output, while preserving all positive-timeout and
+independent-group timer boundaries, keeping per-thread output
 attribution in `Oracle::new_with_lanes`, and verifying cross-segment per-entity
 publish ordering so same-topic reorderings across concurrent callbacks never report
 `identical`). Because rclcpp serializes `rmw_wait` behind its private `wait_mutex_`,
