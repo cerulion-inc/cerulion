@@ -821,10 +821,12 @@ pub struct WaitSetData {
     /// call (buffer reused across calls and iterations). Never contended:
     /// one wait per set at a time is the rcl contract.
     fd_set: Mutex<FdWakeSet>,
-    /// Delivery log / replay only: the index + 1 of the first thread that
-    /// waited on this wait set (0 = none yet). A second thread waiting here
-    /// is the rclcpp MultiThreadedExecutor mark (`replay::detect`). Never
-    /// touched with recording and replay off.
+    /// Delivery log / replay only: wait-set lane owner slot (0 = none yet).
+    /// During recording, stores first waiting thread index + 1 so shared wait
+    /// sets (`rclcpp::MultiThreadedExecutor`) emit `SharedWaitSet` lane links;
+    /// during replay, stores mapped recorded lane + 1 so sibling worker threads
+    /// sharing this wait set resolve to the same lane. Never touched with
+    /// recording and replay off.
     replay_owner: std::sync::atomic::AtomicU32,
     /// PER-CALL: a listener drain failed during this `rmw_wait`, so the fd
     /// path is untrustworthy for the rest of the call (an fd that cannot be

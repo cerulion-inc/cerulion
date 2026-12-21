@@ -1368,16 +1368,23 @@ read one relaxed `AtomicBool` (`HOOKS_ON`, set only when the mode resolves to
 record or replay) and return; only then do they read the thread-local flag a
 recorded or replayed call arms. Nothing is copied, hashed or allocated otherwise.
 
-**Entities.** Each subscription, publisher, service, client and guard condition is
+**Entities and node normalization.** Each subscription, publisher, service, client and guard condition is
 registered at creation, keyed by its `data` pointer (what `rmw_wait`'s arrays
 carry), and named stably for the life of the program: `sub:<topic>#n`,
 `pub:<topic>#n`, `srv:<name>#n`, `cli:<name>#n` (n counts the owning node's earlier
 entities of that kind and name, so two nodes on two threads keep their numbers
 whichever creates its entity first) and `gc#n` (guard creation order across the
-process, node graph guards included). A replay maps each live entity to the
-recorded one by name and owning node. Threads get an index in
-the order they first reach a hook; a replaying thread is mapped to the recorded
-thread whose first wait attached the same entities.
+process, node graph guards included). `replay/node_name.rs` (`NodeNormalizer`)
+maps `tf2_ros::TransformListener` internal leaf node names matching
+`transform_listener_impl_<hex>` (valid ASCII hex suffix only) to deterministic
+per-namespace ordinals `transform_listener_impl.<n>` on both record and load
+(including state-hook anchor capture, planning, and restore), so
+ASLR pointer changes match across runs, multiple listeners in one process do not
+collide, non-hex suffixes stay verbatim, and existing recordings with raw hex
+names replay without re-recording. A replay maps each live entity to the
+recorded one by name and canonical owning node. Threads get an index in
+the order they first reach a hook; each live wait set (`WaitSetData::replay_owner`)
+is mapped to the recorded wait-set lane whose first wait attached the same entities.
 
 **Record.** `rmw_wait` records the attached and ready entity ids, the return and
 the timeout rcl passed. Every take records the entity, return, `taken`, the wire
@@ -1496,17 +1503,36 @@ replays that behave the same write the same bytes.
 
 **Structural edit replay.** `ReplayMode::Edit` owns a separate `EditSession`. It checks the process format, program identity, ROS distribution and rmw build era, and reports changed arguments and library digests. `ReplayMode::Verify` uses the original player, gate and oracle. Both modes share the private transport namespace and the copy take bridge.
 
-Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `Pos { k, sub }` timeline releases successful takes at wait boundaries to bounded endpoint mailboxes. Destroying a handle removes its binding and inbox before the pointer is freed. Client replies require a matching live sequence and recorded request fingerprint. A log cannot resolve the request sequence from output order when several threads send on one client, so these requests stay unanswered. `decide` governs the start barrier, clock application turn, timer check and drain. A guard trigger wakes parked waits. Node graph guards carry the owning node in newer recordings. Older logs infer ownership from adjacent node and guard declarations. No recorded anonymous guard ID binds to a live guard. Graph counts use the latest recorded observation at or before `k`, with an explicit inferred or local result where history is absent.
+Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `Pos { k, sub }` timeline releases successful takes at wait boundaries to bounded endpoint mailboxes. Destroying a handle removes its binding and inbox before the pointer is freed. Client replies require a matching live sequence and recorded request fingerprint; format-2 recordings emit `Record::RequestSeq` (tag 14) with the actual request sequence number so replies still pair when multiple worker threads share a client (older logs without `RequestSeq` fall back to single-thread output order). When a namespace recorded two or more `TransformListener` nodes and an edit changes their count, `reconcile_tf2_listeners` matches surviving listeners by unique endpoints before releasing deliveries and refuses ambiguous edits. `decide` governs the start barrier, clock application turn, timer check and drain. A guard trigger wakes parked waits. Node graph guards carry the owning node in newer recordings. Older logs infer ownership from adjacent node and guard declarations. No recorded anonymous guard ID binds to a live guard. Graph counts use the latest recorded observation at or before `k`, with an explicit inferred or local result where history is absent.
 
 `BagFeed` reads finalized user frames. It uses shared clock anchors or a monotone source stamp hull and checks the selected subscription's schema and wire bounds before inserting frames after an anchor. `OutBag` copies staged frames only while capture is enabled and commits them only after a successful send. It stamps each frame from the calling thread's stimulus and counts sequence numbers per channel. RPC frames preserve the request sequence and use a stable client identity for captured local RPC traffic. The edit report records finalization separately. The process receives `SIGINT` after the report is written and the replay mutex is released. `ros2 run` supervises edit children in an owned process group.
 
-**Detection** (`detect::Detector`). An rclcpp `MultiThreadedExecutor` shows as a
-second thread waiting on one wait set (`WaitSetData::replay_owner`); an rclpy one
-as a take from a thread that never waits while another thread waits. Recording
-marks the log not replayable (an `rdl/process` record, flushed, carrying the cause
-`MultiThreadedExecutor`, or `serialized take` for a serialized take) and warns once;
-replay refuses at `rmw_init` under that cause, or, detected live, fails `rmw_wait`
-with `RMW_RET_ERROR`.
+**Detection and shared wait sets** (`detect::Detector`, `log::LaneMap`). An rclcpp
+`MultiThreadedExecutor` shows as multiple worker threads taking turns calling
+`rmw_wait` on one wait set (`WaitSetData::replay_owner`): recording emits a format-2
+`Record::SharedWaitSet` (tag 9 on `rdl/process`, once per additional worker thread,
+0 bytes for single-threaded executors) instead of refusing. Replay merges those
+worker threads into one wait-set lane in `Schedule`, `TakeQueues`, `flashback::plan`,
+and `Oracle` (using O(W + T) per-entity wait matching with repeated-drain detection,
+eliding a 0-take 0-output sibling wait only when it is an infinite-timeout `RMW_RET_OK`
+wait (`timeout_ns < 0`, proving no wall/steady timer was armed and no timer was overdue
+on entry) omitting a busy sibling's locked callback-group entity and that entity's next
+re-attach proves an overdue timer via `timeout_ns == 0` or a wait output, while
+preserving all finite-timeout (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`, and
+independent-group timer boundaries, keeping per-thread output
+attribution in `Oracle::new_with_lanes`, and verifying cross-segment per-entity
+publish ordering so same-topic reorderings across concurrent callbacks never report
+`identical`). Because rclcpp serializes `rmw_wait` behind its private `wait_mutex_`,
+periodic state-hook anchor capture cannot observe cross-thread callback quiescence
+once a wait set is shared and is skipped with a warning (Flashback resumes via
+preroll). When a sibling worker enters `rmw_wait` on a shared wait set while another
+worker of the same lane holds the replay token or waits in `take_turn`, `Gate`
+returns `Turn::YieldSibling` (and `EditSession` returns `Decision::Timeout` via
+`sibling_holds_token`) immediately without sleeping while `wait_mutex_` is held,
+preventing AB-BA deadlock while preserving the 5 s watchdog for genuine callback
+stalls. An rclpy `MultiThreadedExecutor` takes from a Python thread-pool worker that
+never calls `rmw_wait` while another thread waits; that shape (and serialized takes)
+still marks the log not replayable and refuses replay by cause.
 
 **ABI.** No new export, no FFI signature change, no error-code change and no
 cdylib-loader symbol: `CERULION_ABI_VERSION` is unchanged and the Humble export
@@ -1557,6 +1583,7 @@ table stays at 112 (`rmw_absent_export_table_test`).
 | `tests/rmw_flashback_xproc_test.rs` | Separate recording and replay processes, observed shared-memory outputs, state and timer refusal, zero-time drain, C++17 and Python registration against the locally loaded cdylib | yes | clang++, python3, nm; no ROS installation |
 | `src/replay/` unit tests (lib binary) | The delivery log codec (every record round-trips; truncation, trailing bytes, other versions and a hostile id count refused), a finished log reading back in `k` order and complete, a log torn inside a chunk reading every whole record before the tear and incomplete, the serving schedule (take-order splits with guards on the last unit, the `/clock` set rule, timeouts, two threads interleaving by take `k`), the token over two real threads, exhaustion waiting for the last holder, the watchdog firing after 5 s with the holder named, per-entity take serving with out-of-order takes named, a torn log's takes past a thread's last record served as past the end, recorded takes never made left unserved, graph answers, the oracle (identical, `/rosout` excluded, culprit vs inherited, a missing output naming the recorded publisher, construction-time outputs counted, never compared, a torn log's last segment compared only as far as the log goes, a never-waiting thread's outputs unordered after the first wait, an untaken recorded delivery named), both multi-threaded marks, each refusal naming its own cause, the env refusal, identity checks, entity naming | no | none |
 | `tests/rmw_replay_edit_xproc_test.rs` | Records with the RMW C ABI and replays in fresh processes. Checks changed arguments, added and removed entities, per-endpoint FIFO and early polls, live and graph guards, repeated graph queries, clock and timer turns, RPC correlation, companion alignment and refusals, output bytes and exclusive paths, and automatic shutdown. Reads captured MCAP frames with `BagReader` against hand-written wire values. | yes; `--test-threads=1` | none; runs without ROS 2 |
+| `tests/rmw_replay_mt_xproc_test.rs` | C-ABI xproc regression tests for `tf2_ros` `/transform_listener_impl_<hex>` node-name normalization (single, namespaced, multiple listeners in one process, edit replay, non-hex suffix refusal, genuine node/namespace mismatch refusal) and `rclcpp::MultiThreadedExecutor`-style shared wait-set recording and replay (concurrent worker threads behind a `wait_mutex`, publish while sibling waits, overlapping callbacks, leftover ready take before first wait, repeated identical replay, divergence culprit naming, and edit replay without deadlock). | yes; `--test-threads=1` | none; runs without ROS 2 |
 | `tests/rmw_replay_rclpy_probe_test.rs` | `#[ignore]`, real rclpy processes: the probe `mixer` recorded on the clockpub/talker graph replays alone 140/140 `/out` byte-identical and in callback order 5/5 with byte-identical `identical` verdicts; with `MIXER_WALLCLOCK=1` the verdict names node `mixer`, topic `/out`, inputs matched, 2/2 | run by name, one fresh process each (`gate.sh`, Humble) | ROS 2 + staged `.so`, `tests/fixtures/replay_probe/` |
 | `tests/rmw_replay_rclcpp_probe_test.rs` | `#[ignore]`, the stock `demo_nodes_cpp` executables: `listener` recorded under `talker` replays alone with the same `I heard` lines in order and an `identical` verdict; the wall-timer `talker` replayed alone is named at node `talker`, topic `/chatter` | as above | ROS 2 + staged `.so` + `demo_nodes_cpp` |
 | `tests/rmw_replay_rclcpp_mixer_test.rs` | `#[ignore]`, the ament_cmake fixture `tests/fixtures/replay_probe_cpp` (built by colcon in the test): `talker_cpp`, `mixer_cpp` and `listener_cpp` on a `SingleThreadedExecutor` with `use_sim_time` and rclcpp's clock thread (two waiting threads each), recorded in one run, each replays alone with every callback and output identical 5/5 and `identical` verdicts equal but for `guards_not_triggered_live`; `MIXER_WALLCLOCK=1` is named at node `mixer`, topic `/out`, 2/2; `PROBE_MT=1` (2-thread `MultiThreadedExecutor`, 5 ms of callback work) records a not-replayable log and its replay is refused naming `MultiThreadedExecutor` and `mixer`; the single-threaded control replays `identical` | as above | ROS 2 + staged `.so` + colcon |
