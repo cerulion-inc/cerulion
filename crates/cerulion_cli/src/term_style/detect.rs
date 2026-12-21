@@ -90,7 +90,7 @@ impl StyleConfig {
     pub fn detect_from(env: &EnvSnapshot, is_tty: bool) -> Self {
         let theme = detect_theme(env);
         let no_color = env.no_color.as_deref().is_some_and(|v| !v.is_empty());
-        let in_ci = env.ci.as_deref().is_some_and(|v| !v.is_empty());
+        let in_ci = env.ci.is_some();
         let term_dumb = env
             .term
             .as_deref()

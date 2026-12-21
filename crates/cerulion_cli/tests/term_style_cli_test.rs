@@ -24,6 +24,10 @@ fn clean_command() -> Command {
         .env_remove("CI")
         .env_remove("CERULION_THEME")
         .env_remove("COLORFGBG")
+        .env_remove("LC_ALL")
+        .env_remove("LC_CTYPE")
+        .env_remove("LANG")
+        .env("LC_ALL", "C.UTF-8")
         .env("TERM", "xterm-256color")
         .env("CERULION_LOGIN_GATE", "off");
     cmd
@@ -113,6 +117,27 @@ fn existing_cli_version_and_help_remain_plain_with_zero_ansi() {
         assert!(
             !out.stderr.contains(&0x1b),
             "cerulion {flag} stderr must contain zero ESC bytes"
+        );
+    }
+}
+
+#[test]
+fn c_and_posix_locales_fall_back_to_pure_ascii_with_zero_ansi() {
+    for locale in ["C", "POSIX"] {
+        let out = clean_command()
+            .env("LC_ALL", locale)
+            .arg(INTERNAL_WELCOME_ARG)
+            .output()
+            .expect("spawn cerulion");
+        assert!(out.status.success(), "LC_ALL={locale} failed");
+        assert!(
+            !out.stdout.contains(&0x1b),
+            "LC_ALL={locale} must emit zero ESC bytes"
+        );
+        let text = String::from_utf8(out.stdout).expect("utf8");
+        assert!(
+            text.is_ascii(),
+            "LC_ALL={locale} must fall back to pure 7-bit ASCII"
         );
     }
 }

@@ -108,6 +108,9 @@ fn render_demo<W: Write>(
     writeln!(out, "{}\n", step.render(config))?;
 
     run_motion_demo(config, out, running, 20, Duration::from_millis(75))?;
+    if !running.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     writeln!(out)?;
 
     let hunk = render_diff_hunk(

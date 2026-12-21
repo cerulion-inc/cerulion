@@ -72,7 +72,9 @@ pub struct MotionGuard<W: Write> {
     writer: W,
     animate: bool,
     cursor_hidden: bool,
-    last_lines: usize,
+    last_rows: usize,
+    max_cols: Option<usize>,
+    newline_written: bool,
     finished: bool,
 }
 
@@ -84,9 +86,19 @@ impl<W: Write> MotionGuard<W> {
             writer,
             animate: config.allows_animation(),
             cursor_hidden: false,
-            last_lines: 0,
+            last_rows: 0,
+            max_cols: None,
+            newline_written: false,
             finished: false,
         }
+    }
+
+    /// Configure the terminal column width so wrapped lines are counted as
+    /// multiple screen rows during in-place redraws.
+    #[must_use]
+    pub fn with_width(mut self, cols: usize) -> Self {
+        self.max_cols = (cols > 0).then_some(cols);
+        self
     }
 
     /// Whether this guard is actively animating in place.
@@ -97,7 +109,9 @@ impl<W: Write> MotionGuard<W> {
 
     /// Draw a frame of one or more lines.
     ///
-    /// In animated TTY mode, rewinds over the previous frame and redraws in
+    /// In animated TTY mode, rewinds over the previous frame's screen rows,
+    /// clears from the cursor to the end of the screen (`ESC[J`) so shorter or
+    /// previously wrapped frames leave no stale output behind, and redraws in
     /// place. In non-animated mode, this is a no-op so intermediate animation
     /// frames never pollute piped logs or CI output; callers should emit one
     /// final plain-text line via [`MotionGuard::write_plain_final`].
@@ -109,24 +123,28 @@ impl<W: Write> MotionGuard<W> {
         if !self.cursor_hidden {
             self.writer.write_all(b"\x1b[?25l")?;
             self.cursor_hidden = true;
+            self.newline_written = false;
+            self.finished = false;
         }
 
-        if self.last_lines > 0 {
-            if self.last_lines > 1 {
-                write!(self.writer, "\x1b[{}A", self.last_lines - 1)?;
+        if self.last_rows > 0 {
+            if self.last_rows > 1 {
+                write!(self.writer, "\x1b[{}A", self.last_rows - 1)?;
             }
-            self.writer.write_all(b"\r")?;
+            self.writer.write_all(b"\r\x1b[J")?;
         }
 
+        let mut total_rows = 0usize;
         for (idx, line) in lines.iter().enumerate() {
             self.writer.write_all(b"\x1b[2K")?;
             self.writer.write_all(line.as_bytes())?;
             if idx + 1 < lines.len() {
                 self.writer.write_all(b"\n")?;
             }
+            total_rows += line_screen_rows(line, self.max_cols);
         }
         self.writer.flush()?;
-        self.last_lines = lines.len();
+        self.last_rows = total_rows;
         Ok(())
     }
 
@@ -142,6 +160,9 @@ impl<W: Write> MotionGuard<W> {
 
     /// Finalize the animation cleanly: advance past the last frame, reset SGR
     /// attributes, and restore the terminal cursor.
+    ///
+    /// If writing or flushing fails, cleanup state remains armed so [`Drop`]
+    /// retries cursor restoration once the guard leaves scope.
     pub fn finish(mut self) -> io::Result<()> {
         self.restore_inner()
     }
@@ -150,17 +171,46 @@ impl<W: Write> MotionGuard<W> {
         if self.finished {
             return Ok(());
         }
-        self.finished = true;
         if self.cursor_hidden {
-            if self.last_lines > 0 {
+            if self.last_rows > 0 && !self.newline_written {
                 self.writer.write_all(b"\n")?;
+                self.newline_written = true;
             }
             self.writer.write_all(b"\x1b[0m\x1b[?25h")?;
             self.writer.flush()?;
             self.cursor_hidden = false;
         }
+        self.finished = true;
         Ok(())
     }
+}
+
+/// Count how many screen rows `line` occupies on a terminal of width `max_cols`,
+/// ignoring ANSI CSI escape sequences.
+fn line_screen_rows(line: &str, max_cols: Option<usize>) -> usize {
+    let Some(cols) = max_cols else {
+        return 1;
+    };
+    let visible = visible_char_count(line);
+    visible.max(1).div_ceil(cols)
+}
+
+fn visible_char_count(input: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
 }
 
 impl<W: Write> Drop for MotionGuard<W> {

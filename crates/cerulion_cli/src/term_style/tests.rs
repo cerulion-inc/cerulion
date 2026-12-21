@@ -143,16 +143,27 @@ fn strip_ansi(input: &str) -> String {
 
 #[test]
 fn dark_truecolor_lockup_matches_canonical_sha256_byte_for_byte() {
-    let rendered = render_lockup(&StyleConfig::truecolor(Theme::Dark));
+    let rendered = render_lockup_with_version(&StyleConfig::truecolor(Theme::Dark), "2.2.0");
     assert_eq!(sha256_hex(rendered.as_bytes()), EXPECTED_DARK_SHA256);
     assert_eq!(strip_ansi(&rendered), expected_plain_grid());
 }
 
 #[test]
 fn light_truecolor_lockup_matches_canonical_sha256_byte_for_byte() {
-    let rendered = render_lockup(&StyleConfig::truecolor(Theme::Light));
+    let rendered = render_lockup_with_version(&StyleConfig::truecolor(Theme::Light), "2.2.0");
     assert_eq!(sha256_hex(rendered.as_bytes()), EXPECTED_LIGHT_SHA256);
     assert_eq!(strip_ansi(&rendered), expected_plain_grid());
+}
+
+#[test]
+fn render_lockup_uses_cargo_pkg_version() {
+    let cfg = StyleConfig::truecolor(Theme::Dark);
+    let rendered = render_lockup(&cfg);
+    assert_eq!(
+        rendered,
+        render_lockup_with_version(&cfg, env!("CARGO_PKG_VERSION"))
+    );
+    assert!(rendered.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]
@@ -177,7 +188,7 @@ fn lockup_grid_dimensions_and_plain_snapshots_are_exact() {
         },
         true,
     );
-    let no_color_out = render_lockup(&no_color_cfg);
+    let no_color_out = render_lockup_with_version(&no_color_cfg, "2.2.0");
     assert!(!no_color_out.as_bytes().contains(&0x1b));
     assert_eq!(no_color_out, expected);
 
@@ -189,22 +200,29 @@ fn lockup_grid_dimensions_and_plain_snapshots_are_exact() {
         },
         false,
     );
-    let piped_out = render_lockup(&piped_cfg);
+    let piped_out = render_lockup_with_version(&piped_cfg, "2.2.0");
     assert!(!piped_out.as_bytes().contains(&0x1b));
     assert_eq!(piped_out, expected);
 
-    // CI snapshot
-    let ci_cfg = StyleConfig::detect_from(
-        &EnvSnapshot {
-            ci: Some("true".into()),
-            term: Some("xterm-256color".into()),
-            ..EnvSnapshot::default()
-        },
-        true,
-    );
-    let ci_out = render_lockup(&ci_cfg);
-    assert!(!ci_out.as_bytes().contains(&0x1b));
-    assert_eq!(ci_out, expected);
+    // CI snapshot (including empty CI=)
+    for ci_val in ["", "1", "true"] {
+        let ci_cfg = StyleConfig::detect_from(
+            &EnvSnapshot {
+                ci: Some(ci_val.into()),
+                term: Some("xterm-256color".into()),
+                ..EnvSnapshot::default()
+            },
+            true,
+        );
+        assert!(!ci_cfg.allows_color(), "CI={ci_val:?} must disable color");
+        assert!(
+            !ci_cfg.allows_animation(),
+            "CI={ci_val:?} must disable animation"
+        );
+        let ci_out = render_lockup_with_version(&ci_cfg, "2.2.0");
+        assert!(!ci_out.as_bytes().contains(&0x1b));
+        assert_eq!(ci_out, expected);
+    }
 
     // TERM=dumb snapshot (also falls back to ASCII)
     let dumb_cfg = StyleConfig::detect_from(
@@ -217,7 +235,7 @@ fn lockup_grid_dimensions_and_plain_snapshots_are_exact() {
     assert!(!dumb_cfg.allows_color());
     assert!(!dumb_cfg.allows_animation());
     assert!(!dumb_cfg.unicode);
-    let dumb_out = render_lockup(&dumb_cfg);
+    let dumb_out = render_lockup_with_version(&dumb_cfg, "2.2.0");
     assert!(!dumb_out.as_bytes().contains(&0x1b));
     assert!(dumb_out.is_ascii());
     assert_eq!(dumb_out.lines().count(), LOCKUP_HEIGHT);
@@ -508,4 +526,77 @@ fn motion_guard_hides_and_restores_cursor_on_tty_and_emits_zero_ansi_when_disabl
     .expect("cancelled demo");
     // Stopped before drawing frame 0, so cursor was never hidden and output is empty.
     assert!(cancel_buf.is_empty());
+}
+
+#[test]
+fn motion_guard_clears_shrinking_and_wrapped_frames() {
+    let mut buf = Vec::new();
+    {
+        let cfg = StyleConfig::truecolor(Theme::Dark);
+        let mut guard = MotionGuard::new(&mut buf, &cfg).with_width(10);
+        // 15 visible chars wraps to 2 rows + 1 row for line 2 = 3 screen rows.
+        guard
+            .draw_frame(&["123456789012345".into(), "short".into()])
+            .expect("frame 1");
+        // Shrink to a single short line: must rewind 2 rows (3 - 1) and emit ESC[J.
+        guard.draw_frame(&["done".into()]).expect("frame 2");
+        guard.finish().expect("finish");
+    }
+    let out = String::from_utf8(buf).expect("valid utf8");
+    assert!(
+        out.contains("\x1b[2A\r\x1b[J"),
+        "expected rewind over 3 wrapped screen rows and clear-to-end, got: {out:?}"
+    );
+    assert!(out.ends_with("\x1b[0m\x1b[?25h"));
+}
+
+#[test]
+fn motion_guard_retries_cursor_restore_on_drop_after_writer_failure() {
+    use std::io::{self, Write};
+
+    struct FailRestoreOnce<'a> {
+        inner: &'a mut Vec<u8>,
+        fail_next_restore: bool,
+    }
+
+    impl Write for FailRestoreOnce<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_next_restore && buf == b"\x1b[0m\x1b[?25h" {
+                self.fail_next_restore = false;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "transient write failure",
+                ));
+            }
+            self.inner.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut backing = Vec::new();
+    {
+        let writer = FailRestoreOnce {
+            inner: &mut backing,
+            fail_next_restore: true,
+        };
+        let cfg = StyleConfig::truecolor(Theme::Dark);
+        let mut guard = MotionGuard::new(writer, &cfg);
+        guard.draw_frame(&["tick".into()]).expect("frame");
+        let err = guard
+            .finish()
+            .expect_err("first restore should fail transiently");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        // `finish` consumed `guard`, so `Drop` ran right after the error and
+        // retried restoration against the recovered writer.
+    }
+
+    let out = String::from_utf8(backing).expect("valid utf8");
+    assert!(
+        out.ends_with("\x1b[0m\x1b[?25h"),
+        "Drop must restore cursor after failed finish, got: {out:?}"
+    );
 }
