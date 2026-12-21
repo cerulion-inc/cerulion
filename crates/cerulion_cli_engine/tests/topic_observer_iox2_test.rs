@@ -1563,6 +1563,7 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
     }
 
     let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
     let socket = root.path().join("netd.sock");
     let marker = root.path().join("netd-started");
     let binary = root.path().join("netd-start-detector");
@@ -1570,6 +1571,8 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
         &binary,
         "#!/bin/sh\n: > \"$CERULION_LOCAL_TEST_START_MARKER\"\nexit 0\n",
     );
+    let _home = EnvGuard::set("CERULION_HOME", home.to_str().unwrap());
+    let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
     let _env = EnvGuard::set("CERULION_NETWORK", "");
     let _socket = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
     let _binary = EnvGuard::set("CERULION_NETD_BIN", binary.to_str().unwrap());
@@ -1749,6 +1752,326 @@ fn run_gateway_ingress_is_observable_in_both_scopes_while_daemon_mirror_refuses_
     assert!(!observer_mgr
         .is_run_ingress(&run_topic, TeardownWait::Bounded)
         .unwrap());
+    drop(_graph_consumer);
+    let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
+}
+
+/// In automatic scope, an active run-gateway ingress topic still goes through
+/// `automatic::topic_candidates(topic, true, ...)` before attaching directly:
+/// - when a remote catalog also advertises the same topic name, automatic
+///   `topic echo` and `topic info` return `CliError::AmbiguousTopic` naming
+///   both `local` and the remote robot and prompting `--robot NAME`;
+/// - `--local` skips remote queries and still attaches a read-only subscriber
+///   directly to the run-gateway ingress stream;
+/// - with no remote duplicate, automatic scope attaches directly without
+///   contacting `netd`.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn run_gateway_ingress_automatic_scope_errors_when_remote_catalog_duplicates_topic() {
+    use cerulion_cli_engine::error::CliError;
+    use cerulion_cli_engine::topic_cmd::{
+        topic_echo_with_scope, topic_info_with_scope, TopicScope,
+    };
+    use cerulion_core::transport::cerulion_q::{CatalogEntry, CatalogReply, CATALOG_WIRE_VERSION};
+    use cerulion_core::transport::network::NetworkConfig;
+    use cerulion_core::transport::{
+        PublisherProvisioning, TeardownWait, TopicServiceConfig, TransportConfig, TransportManager,
+    };
+    use cerulion_core::wire::MaxSliceLen;
+    use cerulion_core::{LanAccess, TransportError};
+    use cerulion_netd::account_access::{
+        AccountAccessReply, AccountAccessRequest, AccountAccessResponse, RobotCatalog, RobotPath,
+        RobotPresence, RobotTrustSource,
+    };
+    use cerulion_netd::protocol::{Hello, Request, Response};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    struct Frames(std::sync::mpsc::Sender<Vec<u8>>);
+    impl std::io::Write for Frames {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paired_home = root.path().join("paired_home");
+    std::fs::create_dir_all(paired_home.join("identity")).unwrap();
+    let key_path = paired_home.join("identity/device.key");
+    std::fs::write(&key_path, [0x22u8; 32]).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let peer_key_hex = "11".repeat(32);
+    std::fs::write(
+        paired_home.join("robots.toml"),
+        format!("[robots]\npeer-bot = \"{peer_key_hex}\"\n"),
+    )
+    .unwrap();
+    let socket = root.path().join("netd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let observer_mgr = TransportManager::get_or_init().unwrap();
+    let global_ix = iceoryx2::config::Config::global_config().clone();
+    let run_topic = unique_topic("run_gw_ambig");
+
+    let sw_cfg = TopicServiceConfig::for_topology(
+        observer_mgr.default_topic_config(),
+        16,
+        1,
+        PublisherProvisioning::SingleWriter,
+        0,
+        0,
+    );
+    let seed_pub = observer_mgr
+        .create_publisher_with_topic_config(&run_topic, MaxSliceLen::const_new(256), 0, sw_cfg)
+        .unwrap();
+    let _graph_consumer = observer_mgr.create_subscriber(&run_topic).unwrap();
+    drop(seed_pub);
+
+    let gw_mgr = TransportManager::detached_with_config(
+        TransportConfig {
+            node_name: format!("test_run_gw_ambig_{}", std::process::id()),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        global_ix,
+    )
+    .unwrap();
+    gw_mgr.network().unwrap().set_lan_access(LanAccess::Open);
+    gw_mgr
+        .register_run_ingress_topic(
+            &run_topic,
+            STD_MSGS_STRING_SCHEMA_HASH,
+            MaxSliceLen::const_new(256),
+        )
+        .unwrap();
+
+    // Stand-in netd UDS answering automatic::discover() with `peer-bot`
+    // advertising the same topic name. Build the catalog fixture on the test
+    // thread before spawning so any schema mismatch fails loudly immediately.
+    let entry: CatalogEntry = serde_json::from_value(serde_json::json!({
+        "topic": run_topic,
+        "schema_hash": STD_MSGS_STRING_SCHEMA_HASH,
+        "provenance": "boot",
+    }))
+    .unwrap();
+    let robot = RobotCatalog {
+        route: "peer-bot".to_string(),
+        name: "peer-bot".to_string(),
+        endpoint_key: Some([0x11; 32]),
+        trust: RobotTrustSource::Paired,
+        presence: RobotPresence::Online,
+        path: RobotPath::Direct,
+        catalog: Some(CatalogReply {
+            version: CATALOG_WIRE_VERSION,
+            robot: "peer-bot".to_string(),
+            entries: vec![entry],
+            error: None,
+            wire_header_version: cerulion_core::wire::WIRE_HEADER_VERSION,
+        }),
+    };
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_server);
+    let server = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let hello = serde_json::to_string(&Hello::new()).unwrap();
+                    let _ = writeln!(stream, "{hello}");
+                    let _ = stream.flush();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Request = serde_json::from_str(line.trim()).unwrap();
+                        line.clear();
+                        let resp = match req {
+                            Request::AccountAccess {
+                                id,
+                                action: AccountAccessRequest::InstallPaired { robots },
+                            } => Response::AccountAccess(AccountAccessResponse {
+                                id,
+                                account_access: AccountAccessReply::PairedInstalled {
+                                    robot_count: robots.len(),
+                                },
+                            }),
+                            Request::AccountAccess {
+                                id,
+                                action: AccountAccessRequest::Discover { .. },
+                            } => Response::AccountAccess(AccountAccessResponse {
+                                id,
+                                account_access: AccountAccessReply::Discovery {
+                                    robots: vec![robot.clone()],
+                                },
+                            }),
+                            other => panic!("unexpected netd request: {other:?}"),
+                        };
+                        let payload = serde_json::to_string(&resp).unwrap();
+                        let _ = writeln!(reader.get_mut(), "{payload}");
+                        let _ = reader.get_mut().flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let absent_bin = root.path().join("absent-netd");
+    {
+        let _home = EnvGuard::set("CERULION_HOME", paired_home.to_str().unwrap());
+        let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
+        let _net = EnvGuard::set("CERULION_NETWORK", "");
+        let _sock = EnvGuard::set("CERULION_NETD_SOCK", socket.to_str().unwrap());
+        let _bin = EnvGuard::set("CERULION_NETD_BIN", absent_bin.to_str().unwrap());
+
+        // Anti-tautology: confirm the stand-in netd actually delivered `peer-bot`'s
+        // catalog through `automatic::discover()`.
+        let discovered = cerulion_cli_engine::account_robot_access::automatic::discover().unwrap();
+        assert_eq!(
+            discovered.robots.len(),
+            1,
+            "stand-in netd must deliver peer-bot catalog; diagnostics={:?}",
+            discovered.diagnostics
+        );
+        assert!(
+            discovered.robots[0].catalog.is_some(),
+            "peer-bot catalog missing; diagnostics={:?}",
+            discovered.diagnostics
+        );
+        drop(discovered);
+
+        // (a) Automatic scope sees both local run-gateway ingress and `peer-bot`
+        //     and refuses with AmbiguousTopic instead of silently picking one.
+        let mut echo_out = Vec::new();
+        let echo_err = topic_echo_with_scope(
+            &run_topic,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            &mut echo_out,
+            128,
+            TopicScope::Automatic,
+        )
+        .unwrap_err();
+        let info_err = topic_info_with_scope(&run_topic, None, TopicScope::Automatic).unwrap_err();
+        for err in [echo_err, info_err] {
+            assert!(
+                matches!(err, CliError::AmbiguousTopic(_)),
+                "expected AmbiguousTopic when remote catalog duplicates run ingress, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("local") && msg.contains("peer-bot") && msg.contains("--robot NAME"),
+                "ambiguity error must name local, remote robot, and --robot remedy: {msg}"
+            );
+        }
+        assert!(echo_out.is_empty());
+
+        // (b) `--local` skips remote queries and reads the run-owned stream directly.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = run_topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(
+                &topic_clone,
+                None,
+                running,
+                &mut Frames(sender),
+                128,
+                TopicScope::Local,
+            )
+        });
+        let frame = build_string_frame(1, 1_000, "local-scope-wins");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("local-scope-wins") && std::time::Instant::now() < deadline {
+            gw_mgr
+                .network()
+                .unwrap()
+                .publish_to_network(&run_topic, frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        handle.finish().unwrap();
+        assert!(
+            output.contains("local-scope-wins"),
+            "--local must still read live run-gateway ingress directly: {output}"
+        );
+        let info = topic_info_with_scope(&run_topic, None, TopicScope::Local).unwrap();
+        assert!(info.contains(&run_topic), "{info}");
+    }
+
+    stop_server.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    // (c) With no remote duplicate (empty CERULION_HOME), automatic scope reads
+    //     the run-owned stream directly without touching netd.
+    let empty_home = root.path().join("empty_home");
+    let absent_sock = root.path().join("absent-netd.sock");
+    {
+        let _home = EnvGuard::set("CERULION_HOME", empty_home.to_str().unwrap());
+        let _lan = EnvGuard::set("CERULION_LAN_ACCESS", "");
+        let _net = EnvGuard::set("CERULION_NETWORK", "");
+        let _sock = EnvGuard::set("CERULION_NETD_SOCK", absent_sock.to_str().unwrap());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let topic_clone = run_topic.clone();
+        let handle = ObserverThread::spawn(move |running| {
+            topic_echo_with_scope(
+                &topic_clone,
+                None,
+                running,
+                &mut Frames(sender),
+                128,
+                TopicScope::Automatic,
+            )
+        });
+        let frame = build_string_frame(2, 2_000, "auto-unique-direct");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut output = String::new();
+        while !output.contains("auto-unique-direct") && std::time::Instant::now() < deadline {
+            gw_mgr
+                .network()
+                .unwrap()
+                .publish_to_network(&run_topic, frame.clone())
+                .unwrap();
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(50)) {
+                output.push_str(&String::from_utf8(bytes).unwrap());
+            }
+        }
+        handle.finish().unwrap();
+        assert!(
+            output.contains("auto-unique-direct"),
+            "automatic scope with no remote duplicate must read directly: {output}"
+        );
+        let info = topic_info_with_scope(&run_topic, None, TopicScope::Automatic).unwrap();
+        assert!(info.contains(&run_topic), "{info}");
+    }
+
+    // Security invariants unchanged throughout.
+    assert!(observer_mgr
+        .is_network_mirror(&run_topic, TeardownWait::Bounded)
+        .unwrap());
+    assert!(matches!(
+        observer_mgr.acquire_local_topic_lease(&run_topic),
+        Err(TransportError::LocalObservationLease { .. })
+    ));
+
+    gw_mgr.unregister_ingress_topic(&run_topic).unwrap();
     drop(_graph_consumer);
     let _local = observer_mgr.acquire_local_topic_lease(&run_topic).unwrap();
 }

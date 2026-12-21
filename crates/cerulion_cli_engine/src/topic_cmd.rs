@@ -475,45 +475,14 @@ fn ensure_topic_available_with_selection(
         transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
     // An active graph run-gateway ingress topic carries the required
     // `MirrorOrigin` marker (refusing export planes and local-producer leases)
-    // plus the companion `RunIngressOrigin` marker. Unless the operator
-    // explicitly targeted `--robot <name>`, attach a read-only subscriber
-    // directly to that run-owned stream in BOTH automatic and `--local` scope
-    // without granting a `LocalObservationLease` and without asking `netd` to
-    // open a second writer on the single-writer channel.
+    // plus the companion `RunIngressOrigin` marker. Automatic scope still
+    // checks remote catalogs via `topic_candidates(..., local = true, ...)`
+    // below so a duplicate remote source returns `CliError::AmbiguousTopic`
+    // instead of silently picking the run-gateway stream; `--local` skips
+    // remote queries and attaches directly.
     let run_ingress = marked_mirror
         && mirror_robot.is_none()
         && transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-    if robot.is_none() && listed_local && run_ingress {
-        match transport.create_subscriber_open_only(topic) {
-            Ok(subscriber) => {
-                let subscriber = ScopedSubscriber {
-                    subscriber,
-                    _guard: ObservationGuard::None,
-                };
-                let still_mirror = transport
-                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-                let still_run_ingress = still_mirror
-                    && transport
-                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-                if still_run_ingress {
-                    return Ok((transport, subscriber, TopicSource::Local));
-                }
-                marked_mirror = still_mirror;
-            }
-            Err(e) => {
-                if !transport.data_service_missing(topic) {
-                    return Err(e.into());
-                }
-                tracing::debug!(
-                    topic = %topic,
-                    error = %e,
-                    "run-owned ingress topic's data service disappeared during open; falling through"
-                );
-                marked_mirror = transport
-                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
-            }
-        }
-    }
     #[cfg(unix)]
     let remote_directory = if !killed {
         Some(crate::account_robot_access::automatic::discover()?)
@@ -555,7 +524,10 @@ fn ensure_topic_available_with_selection(
         let selector = selected_robot.map(|robot| robot.route.as_str()).or(robot);
         let selection = crate::account_robot_access::automatic::topic_candidates(
             topic,
-            listed_local && mirror_robot.is_none() && !marked_mirror && selected_robot.is_none(),
+            listed_local
+                && mirror_robot.is_none()
+                && (!marked_mirror || run_ingress)
+                && selected_robot.is_none(),
             &source_catalogs,
             selector,
         )?;
@@ -597,6 +569,40 @@ fn ensure_topic_available_with_selection(
                 walker: target.walker,
             },
         ));
+    }
+    if robot.is_none() && listed_local && run_ingress {
+        // Attach a read-only subscriber directly to the active run-owned
+        // ingress stream without granting a `LocalObservationLease` and without
+        // asking `netd` to open a second writer on the single-writer channel.
+        match transport.create_subscriber_open_only(topic) {
+            Ok(subscriber) => {
+                let subscriber = ScopedSubscriber {
+                    subscriber,
+                    _guard: ObservationGuard::None,
+                };
+                let still_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                let still_run_ingress = still_mirror
+                    && transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                if still_run_ingress {
+                    return Ok((transport, subscriber, TopicSource::Local));
+                }
+                marked_mirror = still_mirror;
+            }
+            Err(e) => {
+                if !transport.data_service_missing(topic) {
+                    return Err(e.into());
+                }
+                tracing::debug!(
+                    topic = %topic,
+                    error = %e,
+                    "run-owned ingress topic's data service disappeared during open; falling through"
+                );
+                marked_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+            }
+        }
     }
     if robot.is_none()
         && matches!(
