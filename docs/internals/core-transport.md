@@ -377,6 +377,20 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   (`wire_header_refusal_latch_overlong_count` on the producer,
   `wire_header_refused_ack_latch_overlong_count` on the demander, surfaced on
   `GatewayRuntime` as `demand_*`).
+- The demander's harvested producer identity set (`DemandGetState.identities` in
+  `transport/network.rs`) is bounded in COUNT (`HARVESTED_IDENTITIES_CAP`, 256) and byte
+  LENGTH (`HARVESTED_IDENTITY_MAX_LEN`, 256 bytes, the ack peer set's limit), and reclaims
+  entries absent for `HARVESTED_IDENTITY_STALE_PASSES` (3) consecutive complete harvests
+  so departed or withdrawn producers cannot permanently block replacement streams while
+  partial harvests do not prematurely evict healthy producers. Incomplete or timed-out
+  announce harvests (`query_announce_entries_with_completeness`) never advance the
+  staleness counter or evict entries, and successful demand-GET grants (`ACK_ENABLED` in
+  `record_ack`) refresh an already-harvested producer's liveness so working streams are
+  never evicted. Self-identity filtering runs first; an identity already in the set is
+  idempotent at the cap. Any refused identity is counted
+  (`harvested_identity_overflow_count` and `harvested_identity_overlong_count` on
+  `DemandGetState` and `GatewayRuntime`) and reported through a shared `FailureRegimeLatch`
+  (`harvested_identity_overflow_latch`).
 - Three older latches predate the shared machine, each serving one site:
   `graph/drain_latch.rs` (pre-step drain warnings), `transport/output_discard_latch.rs`
   (incomplete-output discards) and `transport/notify_delivery_latch.rs` (notify-delivery
@@ -597,15 +611,24 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   refuses as before. Oracle tests: the `marker_teardown`, `egress_scope` and
   `mirror_origin` unit tests, which inject the teardown through the open seam
   and pin one open for `Never`.
-- Rmw graph registry (`transport/rmw_graph_registry.rs`, `/__cerulion/rmw_graph` and the
-  doorbell `/__cerulion/rmw_graph/event`): a process that lists its rmw endpoints holds
+- Rmw graph registry (`transport/rmw_graph_registry.rs`, `/__cerulion/rmw_graph`, the
+  gather doorbell `/__cerulion/rmw_graph/event`, and the change-notification event service
+  `/__cerulion/rmw_graph/change`): a process that lists its rmw endpoints holds
   one `RmwGraphWriter` (`TransportManager::open_rmw_graph_writer`). It is a handle that
   keeps the manager alive, not a manager field, so the pinned manager layout does not
   move. `add`/`remove` count endpoints per `(topic, type_name)`; the publisher opens on
   the first call, and a failed open keeps the counts and runs again on the next call.
   The writer id is the publisher id, and a gather drops a frame whose writer id is not
   its sender's publisher id. A change sends the snapshot (one generation, one or more
-  parts); the pump sends again on a doorbell ring or every 500 ms. One send carries at
+  parts); the pump sends again on a doorbell ring or every 500 ms. On `add`, `remove`,
+  `retire`, or non-empty `Drop`, the writer notifies `/__cerulion/rmw_graph/change` after
+  committing the snapshot (skipping when `total_listeners <= local_watchers`, tracked
+  out-of-line by node id so `TransportManager`'s layout stays fixed). Periodic republishes
+  and gather doorbell rings never notify the change service. `TransportManager::watch_rmw_graph_changes`
+  starts an `RmwGraphChangeWatcher` that blocks in `poll(2)` alongside a local shutdown
+  doorbell and kernel process-exit monitoring (`pidfd_open` on Linux, `kqueue`
+  `EVFILT_PROC` `NOTE_EXIT` on macOS) so remote endpoint transitions and abrupt writer
+  exits wake listeners with zero idle CPU and coalesced bursts. One send carries at
   most `send_budget(listed publishers)` parts (an even share of half a reader queue, so
   a queue holds two sends of every writer) from a cursor that moves on by every part
   sent, so a snapshot larger than the 128-frame queue still lands whole within
