@@ -185,6 +185,23 @@ alongside them. The
 [environment-variable reference](user-api.md#environment-variables) lists the
 same switches.
 
+Automatic captures have a **60-second cooldown per cause**. A cause is a
+trigger kind and subject. For example, stalls on two topics are separate
+causes. The cooldown starts when a cause starts or joins a capture. A new
+request can still join an open capture. Recovery does not reset the cooldown.
+On restart, the recorder uses each saved bag's modification time and
+`.mcap.cause` file to restore the cooldown.
+
+A continuous stall triggers only once. If the cooldown prevents a new stall
+from starting a capture, the recorder retries once at expiry unless the
+monitor has cleared that stall. A stall that joins an open capture gets no
+separate retry. The recorder also does not retry a stall request refused
+because the writer is busy or the hourly cap is full.
+
+When a retry starts a capture, the bag records the original verdict time on
+the monitor clock. The capture window covers the retry, so earlier frames
+may already have left the window.
+
 If a topic publishes only on request, set `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS`
 to its exact name before starting the run. For example, run
 `export CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS=/camera/image` to prevent normal
