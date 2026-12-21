@@ -21,7 +21,7 @@
 
 set -euo pipefail
 
-CASES_EXPECTED=13
+CASES_EXPECTED=15
 
 script_dir=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/cerulion-advisory-issue-test.XXXXXX")
@@ -109,20 +109,22 @@ TITLE='Dependency advisory audit reports a finding on the committed lockfile'
 # A clean run: the trailing summary, no diagnostic, exit 0.
 printf '%s\n' '{"fields":{"advisories":{"errors":0,"helps":0,"notes":0,"warnings":0}},"type":"summary"}' > "$workdir/log_clean"
 
-# A yanked crate. The diagnostic line is what a run of
+# A yanked crate. The diagnostic line matches what a run of
 # `cargo deny --format json --config tools/release/deny.toml check advisories`
-# printed against the committed lockfile, with the `graphs[0].parents` chain
-# dropped so the line fits here; a crate reached directly carries this shape.
+# prints against the committed lockfile; in 0.20.2 `graphs[0].parents` is
+# omitted only when empty, so every registry crate carries its dependent chain
+# in `parents` (trimmed here to one edge so the line stays readable).
 # `yanked = "warn"` is why it is `warning` and why the run still exited 0.
 {
-    printf '%s\n' '{"fields":{"code":"yanked","graphs":[{"Krate":{"name":"chacha20","version":"0.10.1"}}],"labels":[{"column":1,"line":128,"message":"yanked version","span":"chacha20 0.10.1 registry+https://github.com/rust-lang/crates.io-index"}],"message":"detected yanked crate (try `cargo update -p chacha20`)","severity":"warning"},"type":"diagnostic"}'
+    printf '%s\n' '{"fields":{"code":"yanked","graphs":[{"Krate":{"name":"chacha20","version":"0.10.1"},"parents":[{"Krate":{"name":"proptest","version":"1.12.0"}}]}],"labels":[{"column":1,"line":128,"message":"yanked version","span":"chacha20 0.10.1 registry+https://github.com/rust-lang/crates.io-index"}],"message":"detected yanked crate (try `cargo update -p chacha20`)","severity":"warning"},"type":"diagnostic"}'
     printf '%s\n' '{"fields":{"advisories":{"errors":0,"helps":0,"notes":6,"warnings":1}},"type":"summary"}'
 } > "$workdir/log_yanked"
 
-# Two advisories that failed the check: `error[<class>]` under `version = 2`,
-# and a nonzero exit. The ids here are not real RustSec ids, and the `advisory`
-# object a run also attaches to such a diagnostic is left out: the rule reads
-# severity, class, crate and id, and `notes[0]` carries the id on every one.
+# Two advisories that failed the check: `error[<class>]` from each class's lint
+# level, and a nonzero exit. The ids here are not real RustSec ids, and the
+# `advisory` object a run also attaches to such a diagnostic is left out: the
+# rule reads severity, class, crate and id, and `notes[0]` carries the id on
+# every one.
 {
     printf '%s\n' '{"fields":{"code":"vulnerability","graphs":[{"Krate":{"name":"mio","version":"0.6.23"}}],"labels":[{"column":1,"line":512,"message":"security vulnerability detected","span":"mio 0.6.23 registry+https://github.com/rust-lang/crates.io-index"}],"message":"a fixture vulnerability title","notes":["ID: RUSTSEC-2026-0101","Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0101","A fixture description.","Solution: No safe upgrade is available!"],"severity":"error"},"type":"diagnostic"}'
     printf '%s\n' '{"fields":{"code":"unmaintained","graphs":[{"Krate":{"name":"mio-extras","version":"2.0.6"}}],"labels":[{"column":1,"line":517,"message":"unmaintained advisory detected","span":"mio-extras 2.0.6 registry+https://github.com/rust-lang/crates.io-index"}],"message":"a fixture unmaintained title","notes":["ID: RUSTSEC-2026-0007","Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0007","A fixture description.","Solution: No safe upgrade is available!"],"severity":"error"},"type":"diagnostic"}'
@@ -144,18 +146,28 @@ printf '%s\n' '{"fields":{"advisories":{"errors":0,"helps":0,"notes":0,"warnings
 # prints no diagnostic and no summary.
 printf '%s\n' '{"fields":{"level":"ERROR","message":"failed to fetch advisory database: Could not resolve host: github.com","timestamp":"2026-10-02T04:37:11.481293Z"},"type":"log"}' > "$workdir/log_tool_failure"
 
+# A truncated log with exit 0: no diagnostic and no trailing summary object.
+: > "$workdir/log_truncated_clean"
+
 # A registry index query that failed. cargo-deny emits one of these per crate it
 # could not query, at WARNING severity, while `yanked` is not "allow", and the
 # run exits 0: the message, the class, the two labels and the `notes[0]` error
-# string are the shape it builds, with the `graphs[0].parents` chain dropped as
-# above. The crate here is the one the committed lockfile yanks, so the fixture
-# stands for the run whose yanked half went unrun. Exit 0 and a summary object
-# are both present, which is exactly why neither the exit status nor the severity
-# bound can route this.
+# string are the shape it builds, with `graphs[0].parents` trimmed to one edge
+# as above. The crate here is the one the committed lockfile yanks, so the
+# fixture stands for the run whose yanked half went unrun. Exit 0 and a summary
+# object are both present, which is exactly why neither the exit status nor the
+# severity bound can route this.
 {
-    printf '%s\n' '{"fields":{"code":"index-failure","graphs":[{"Krate":{"name":"chacha20","version":"0.10.1"}}],"labels":[{"column":1,"line":128,"message":"crate whose registry we failed to query","span":"chacha20 0.10.1 registry+https://github.com/rust-lang/crates.io-index"},{"column":10,"line":59,"message":"lint level defined here","span":"\"warn\""}],"message":"unable to check for yanked crates","notes":["failed to query crate chacha20: error sending request"],"severity":"warning"},"type":"diagnostic"}'
+    printf '%s\n' '{"fields":{"code":"index-failure","graphs":[{"Krate":{"name":"chacha20","version":"0.10.1"},"parents":[{"Krate":{"name":"proptest","version":"1.12.0"}}]}],"labels":[{"column":1,"line":128,"message":"crate whose registry we failed to query","span":"chacha20 0.10.1 registry+https://github.com/rust-lang/crates.io-index"},{"column":10,"line":59,"message":"lint level defined here","span":"\"warn\""}],"message":"unable to check for yanked crates","notes":["failed to query crate chacha20: error sending request"],"severity":"warning"},"type":"diagnostic"}'
     printf '%s\n' '{"fields":{"advisories":{"errors":0,"helps":0,"notes":6,"warnings":1}},"type":"summary"}'
 } > "$workdir/log_index_query_failed"
+
+# Both a hard advisory finding and a registry index query failure in one log.
+{
+    printf '%s\n' '{"fields":{"code":"vulnerability","graphs":[{"Krate":{"name":"mio","version":"0.6.23"}}],"labels":[{"column":1,"line":512,"message":"security vulnerability detected","span":"mio 0.6.23 registry+https://github.com/rust-lang/crates.io-index"}],"message":"a fixture vulnerability title","notes":["ID: RUSTSEC-2026-0101","Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0101","A fixture description.","Solution: No safe upgrade is available!"],"severity":"error"},"type":"diagnostic"}'
+    printf '%s\n' '{"fields":{"code":"index-failure","graphs":[{"Krate":{"name":"chacha20","version":"0.10.1"},"parents":[{"Krate":{"name":"proptest","version":"1.12.0"}}]}],"labels":[{"column":1,"line":128,"message":"crate whose registry we failed to query","span":"chacha20 0.10.1 registry+https://github.com/rust-lang/crates.io-index"},{"column":10,"line":59,"message":"lint level defined here","span":"\"warn\""}],"message":"unable to check for yanked crates","notes":["failed to query crate chacha20: error sending request"],"severity":"warning"},"type":"diagnostic"}'
+    printf '%s\n' '{"fields":{"advisories":{"errors":1,"helps":0,"notes":0,"warnings":1}},"type":"summary"}'
+} > "$workdir/log_index_query_failed_with_finding"
 
 # A nonzero exit whose only error is cargo-deny's own: it counts against the
 # advisories check, so the status is nonzero, and its class is not an advisory.
@@ -242,8 +254,7 @@ expect_body '2 advisory diagnostic(s) failed the check (`error[...]`).'
 expect_body '* `error[vulnerability]` mio 0.6.23, RUSTSEC-2026-0101: a fixture vulnerability title'
 expect_body '* `error[unmaintained]` mio-extras 2.0.6, RUSTSEC-2026-0007: a fixture unmaintained title'
 expect_body 'Run: https://github.invalid/owner/repo/actions/runs/5150'
-expect_body 'A vulnerability or notice advisory on any crate in the resolved graph fails the check'
-expect_body 'An unsound advisory is checked at scope `workspace`'
+expect_body 'A vulnerability, notice, unmaintained (default scope `all`) or unsound (`unsound = "all"`) advisory on any crate in the resolved graph fails the check.'
 expect_body "A vulnerability in Cerulion itself goes to the address in \`.github/SECURITY.md\`"
 printf '%s\n' 'advisories that failed the check open the issue: passed'
 
@@ -263,7 +274,7 @@ expect_output 'closed issue 42'
 expect_call 'issue comment 42 --body-file'
 expect_call 'issue close 42'
 expect_body "exited 0 on the lockfile committed at \`0123456789abcdef0123456789abcdef01234567\`"
-expect_body 'carries no `error[...]` advisory diagnostic, no `warning[yanked]`, and no `warning[index-failure]`'
+expect_body 'carries no `error[...]` advisory diagnostic, no `warning[yanked]`, and no `warning[index-failure]`: no registry index query failed.'
 expect_body 'Run: https://github.invalid/owner/repo/actions/runs/5150'
 printf '%s\n' 'a clean run closes the open issue: passed'
 
@@ -322,6 +333,23 @@ expect_output 'the registry query failed, so the yanked half of the check did no
 expect_output 'Run: https://github.invalid/owner/repo/actions/runs/5150'
 expect_no_gh_at_all
 printf '%s\n' 'a failed registry index query routes to exit 3 on exit 0: passed'
+
+# --- an index failure beside a hard finding names both on exit 3 ------------
+FAKE_GH_ISSUES="$workdir/issues_one" run_case index_query_failed_with_finding 1 "$workdir/log_index_query_failed_with_finding"
+expect_status 3
+expect_output 'carrying 1 `warning[index-failure]` diagnostic(s), on chacha20 0.10.1; the log also carries 1 advisory diagnostic(s)'
+expect_output 'Run: https://github.invalid/owner/repo/actions/runs/5150'
+expect_no_gh_at_all
+printf '%s\n' 'an index failure beside a hard finding names both on exit 3: passed'
+
+# --- exit 0 with no summary object routes to exit 3 -------------------------
+FAKE_GH_ISSUES="$workdir/issues_one" run_case truncated_clean 0 "$workdir/log_truncated_clean"
+expect_status 3
+expect_output 'cargo deny exited 0 with no advisory diagnostic and no summary object'
+expect_output 'no issue was written'
+expect_output 'Run: https://github.invalid/owner/repo/actions/runs/5150'
+expect_no_gh_at_all
+printf '%s\n' 'exit 0 with no summary object routes to exit 3: passed'
 
 # --- a repository without the label refuses before any issue call ----------
 FAKE_GH_LABELS="$workdir/labels_without_security" run_case missing_label 1 "$workdir/log_errors"

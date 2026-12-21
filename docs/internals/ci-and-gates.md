@@ -967,20 +967,17 @@ crates, and `tools/release/deny.toml` is what fixes which:
   `error[<class>]` on a nonzero exit.
 * `unmaintained`, a scope key the file leaves at the default `all`, so over every
   crate, as `error[unmaintained]` on a nonzero exit.
-* `unsound`, the same kind of scope key, which the file leaves at the default
-  `workspace`: a crate is checked only when at least one of its DIRECT dependents is
-  a workspace member. An unsound advisory on a crate reached only through
-  third-party edges emits no diagnostic and the check exits 0, so it reaches neither
-  this run nor the per-change job. Measured 2026-10-02 against the committed
-  lockfile: the same run with `unsound = "all"` exits 1 on seven such advisories, on
-  `anyhow` 1.0.102, `event-listener` 5.4.1, `lru` 0.12.5, `lru` 0.18.1, `rand` 0.8.5
-  and `scc` 2.4.0, every one of them silent at `workspace` scope.
+* `unsound`, the same kind of scope key, which the file sets to `all` (cargo-deny
+  0.20.2's default is `workspace`, which checks only crates with a direct
+  workspace-member dependent), so over every crate in the resolved graph, as
+  `error[unsound]` on a nonzero exit.
 * `yanked`, which `yanked = "warn"` renders as `warning[yanked]` on exit 0.
 
-`unmaintained` and `unsound` are the two live keys there, each taking `all`,
-`workspace`, `transitive` or `none`. `version = 2` drives none of the above:
-cargo-deny 0.20.2 parses that key and discards the value, as it does the lint level
-on the removed `vulnerability` and `notice` keys.
+`unmaintained` and `unsound` are the two live scope keys among the four advisory
+classes, each taking `all`, `workspace`, `transitive` or `none` (other `[advisories]`
+keys such as `yanked`, `ignore` and `db-urls` are live as well). `version = 2` drives
+none of the above: cargo-deny 0.20.2 parses that key and discards the value, as it
+does the lint level on the removed `vulnerability` and `notice` keys.
 
 An advisory accepted in that file's `ignore` table drops to `note`, which the default
 `--log-level warn` keeps out of the log. So the exit status alone would overlook a
@@ -989,19 +986,22 @@ accepted advisory from being reported. The body names the crate and version behi
 every diagnostic beside any `RUSTSEC-` id on it: the yanked class carries no advisory
 id, so the crate name is the only handle on it.
 
-Two shapes route to exit 3, each writing nothing, each leaving an open issue exactly
+Three shapes route to exit 3, each writing nothing, each leaving an open issue exactly
 as it stands, each naming the run URL so the Actions run goes red rather than a
 verdict on the lockfile resting on a check that did not fully run. One is
 `warning[index-failure]`
 in the log at any exit status: cargo-deny emits it per crate whose registry index
 query failed, while `yanked` is not `allow`, at warning severity and exit 0, so the
 registry query failed and the yanked half of the check did not run for the crates it
-names. The other is a nonzero exit carrying no advisory diagnostic: `cargo metadata`
+names (if the same log also holds advisory diagnostics, the refusal line reports that
+count). The second is a nonzero exit carrying no advisory diagnostic: `cargo metadata`
 failed, the advisory database would not fetch, the index cache would not load. The
+third is an exit 0 carrying no advisory diagnostic and no trailing `summary` object,
+so a truncated log cannot close an open issue. The
 script refuses with exit 2 and writes nothing when `jq` is absent or cannot read the
 log, when `gh` is unauthenticated, when the repository carries no `security` label,
 when `gh` refuses a listing, and when two open issues carry the title. Its oracle is
-`tools/scripts/test_advisory_issue.sh`: thirteen cases over JSON log fixtures against
+`tools/scripts/test_advisory_issue.sh`: fifteen cases over JSON log fixtures against
 a `gh` shim that records every call, run as a step of `lint-gates`.
 
 A `schedule` trigger fires only from the default branch, so a pull request branch's
