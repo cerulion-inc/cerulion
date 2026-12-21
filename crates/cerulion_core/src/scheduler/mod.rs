@@ -8380,7 +8380,14 @@ impl Scheduler {
             // (e.g. a faster partner filling a head after a tied fire, or a
             // held/capped Sync set). Empty partner queues withhold silently
             // under `empty_recorded = false`.
-            let _ = Self::align_node_sync_heads(id, node, SyncAlignSite::Refill);
+            if Self::align_node_sync_heads(id, node, SyncAlignSite::Refill)
+                == AlignOutcome::Complete
+            {
+                node.sync_backlog_hint = true;
+                node.sync_counters
+                    .backlog_pending
+                    .store(true, Ordering::Release);
+            }
         }
         // The recorded burst ended on a TRAILING REFILL: the live burst's
         // refill popped one more frame after its last fire and the cap or a
@@ -12800,7 +12807,14 @@ mod align_driver_tests {
             vec!["fire", "refill:a", "refill:b", "fire", "refill:a", "refill:b",],
             "sync_replay_refill must align between Fire 0 and Fire 1 and once after Fire 1"
         );
-        // Trailing refill popped a2 while b had nothing left.
+        // Trailing refill popped a2 while b had nothing left (incomplete set).
+        assert!(
+            !scheduler.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill leaves backlog_pending false"
+        );
         let t = transport.lock().expect("transport");
         assert!(
             t.inputs["a"].queue.is_empty(),
@@ -12808,6 +12822,87 @@ mod align_driver_tests {
         );
         assert!(t.inputs["b"].queue.is_empty(), "b drained cleanly");
         drop(t);
+
+        // Armed sync_replay_refill with a complete trailing set raises
+        // backlog_pending, and clears it on the next step when the final
+        // refill comes back incomplete.
+        let mut bl_inputs = IndexMap::new();
+        bl_inputs.insert(
+            "a".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        bl_inputs.insert(
+            "b".to_string(),
+            FakeInput::with(&[1_000_000, 2_000_000, 3_000_000]),
+        );
+        let bl_transport = Arc::new(Mutex::new(FakeTransport {
+            inputs: bl_inputs,
+            fail_head_ops_for: None,
+            fail_all_head_ops: false,
+            fail_only_kinds: Vec::new(),
+            ops_run: 0,
+            descent_ops: 0,
+        }));
+        let mut bl_sched = Scheduler::with_virtual_clock(Arc::new(VirtualClock::new()));
+        bl_sched
+            .add_node(NodeConfig {
+                id: "fuse".to_string(),
+                policy: TriggerPolicy::Sync {
+                    inputs: vec!["a".to_string(), "b".to_string()],
+                    window: Some(Duration::from_millis(50)),
+                },
+                callback: Box::new(|| {}),
+            })
+            .expect("add sync node");
+        let bl_ops_t = Arc::clone(&bl_transport);
+        bl_sched
+            .set_sync_ops(
+                "fuse",
+                &["a".to_string(), "b".to_string()],
+                move |inp, op| bl_ops_t.lock().expect("transport").run(inp, op),
+            )
+            .expect("install sync ops");
+        bl_sched.set_sync_replay_refill("fuse", true);
+        bl_sched
+            .set_replay_fire_plan(
+                0,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 1_000_000,
+                    fire_count: 2,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 0 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "complete armed trailing refill must raise backlog_pending"
+        );
+        bl_sched
+            .set_replay_fire_plan(
+                1,
+                &[ReplayFire {
+                    node_id: "fuse",
+                    first_fire_ns: 2_000_000,
+                    fire_count: 1,
+                    interval_ns: 0,
+                }],
+            )
+            .expect("install step 1 plan");
+        let _ = bl_sched.align_sync_heads("fuse", SyncAlignSite::Boundary);
+        bl_sched.step_ms(1);
+        assert!(
+            !bl_sched.nodes["fuse"]
+                .sync_counters
+                .backlog_pending
+                .load(Ordering::Acquire),
+            "incomplete armed trailing refill after firing waiting set clears backlog_pending"
+        );
 
         // Edge: disabled node (fatal stop on Fire 0) breaks out and skips both
         // Fire 1 and the trailing refill.

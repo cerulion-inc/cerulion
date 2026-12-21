@@ -5333,6 +5333,7 @@ pub(crate) struct SyncTrailingCarry {
     trigger_inputs: Vec<String>,
     ceilings: BTreeMap<String, u32>,
     held_across_ranks: bool,
+    has_non_trigger_inputs: bool,
     deferral: PreFireDeferral,
     carried: BTreeMap<String, u32>,
     first: bool,
@@ -5361,6 +5362,7 @@ impl SyncTrailingCarry {
             trigger_inputs: trigger_inputs.to_vec(),
             ceilings,
             held_across_ranks: node.held_across_ranks,
+            has_non_trigger_inputs: node.has_non_trigger_inputs,
             deferral: PreFireDeferral::new(node, resumed, stops),
             carried: BTreeMap::new(),
             first: true,
@@ -5421,7 +5423,15 @@ impl SyncTrailingCarry {
             }
             let supply = carried_in.saturating_add(popped);
             let ceiling = self.ceilings.get(inp).copied().unwrap_or(u32::MAX);
-            let survivors = supply.saturating_sub(fired).min(ceiling);
+            // Mirror `verify_sync`'s carry widening: on a node with a
+            // non-trigger context input, a scheduled tick can return early on
+            // missing context before reading its trigger heads, leaving them
+            // frozen to be re-offered silently at the next boundary.
+            let survivors = if self.has_non_trigger_inputs {
+                supply.min(ceiling)
+            } else {
+                supply.saturating_sub(fired).min(ceiling)
+            };
             if survivors > 0 {
                 self.carried.insert(inp.clone(), survivors);
             } else {

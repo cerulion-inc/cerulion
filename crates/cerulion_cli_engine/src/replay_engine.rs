@@ -44175,6 +44175,56 @@ mod trailing_refill_tests {
         ));
         assert!(marked(derive_sync(&trunc, &rows, STAMPED, false, true)).is_empty());
     }
+
+    /// A held `Sync` node with a non-trigger context input
+    /// (`has_non_trigger_inputs == true`) preserves unread trigger heads across
+    /// an early-returning tick (step 0: pops pair A, fires once, sends nothing
+    /// because context is absent) so when context arrives at step 1 (fires on
+    /// re-offered pair A, fills depth-1 `block` slot, live refills pair B) the
+    /// planner still marks step 1 for a trailing refill.
+    #[test]
+    fn sync_trailing_refills_preserves_carry_across_early_return_on_missing_context() {
+        // Step 0: fusion fires once (early return, no frame sent to sink) after
+        // popping pair A. Step 1: context arrives, fusion fires once on pair A,
+        // sends 1 frame into depth-1 sink, and live refills pair B (1 pop).
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 1, 0)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0)]),
+        ];
+        // Depth-1 block slot holding only step 1's single emitted frame.
+        let slot = replay_rederive::BlockHoldEdges::new(vec![replay_rederive::BlockHoldEdge {
+            consumer_node: "sink".to_string(),
+            consumer_input: "inp".to_string(),
+            depth: 1,
+            record: replay_rederive::SlotRecord::Counted {
+                frame_stamps: vec![5_000 * 1_000],
+                drain: replay_rederive::BodyDrain::PerFrame,
+            },
+            reads_before: replay_rederive::ReadsBefore::Unknown,
+            producer_sends: replay_rederive::SendsPerFire::AtMostOne,
+        }]);
+
+        let mut with_ctx = sync_decl("fusion", None, slot.clone());
+        with_ctx.has_non_trigger_inputs = true;
+        let v_ctx = sync_verification(vec![with_ctx], &rows);
+        assert_eq!(
+            marked(derive_sync(&v_ctx, &rows, STAMPED, false, true)),
+            vec![1],
+            "unread heads from step 0 must survive so step 1's refill pop is marked"
+        );
+
+        // Control 1: without non-trigger inputs, step 0 consumes pair A so step
+        // 1 has carried_in=0, popped=1, fired=1 and marks nothing.
+        let no_ctx = sync_decl("fusion", None, slot);
+        let v_no_ctx = sync_verification(vec![no_ctx], &rows);
+        assert!(marked(derive_sync(&v_no_ctx, &rows, STAMPED, false, true)).is_empty());
+
+        // Control 2: unheld node with non-trigger inputs marks nothing.
+        let mut unheld_ctx = sync_decl("fusion", None, replay_rederive::BlockHoldEdges::none());
+        unheld_ctx.has_non_trigger_inputs = true;
+        let v_unheld = sync_verification(vec![unheld_ctx], &rows);
+        assert!(marked(derive_sync(&v_unheld, &rows, STAMPED, false, true)).is_empty());
+    }
 }
 
 /// The replay refuses a `#[cerulion_node]` node's unlisted declared output as
