@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_bag"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "cerulion_core",
  "crc32fast",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "cerulion_macros",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_macros"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_node_abi"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "libloading",
  "stabby",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "cerulion_pairing"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "dirs",
  "ed25519-dalek",
@@ -419,8 +419,148 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerulion_pynode_builtin"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_counter"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_doubler"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_errors"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_accumulate"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_core"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_custom"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_events"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_external"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_fast"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_fifo"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_latest"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_slow"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_stateful"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_parity_unbounded"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_counter"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_doubler"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_shared_errors"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_varlen"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
+name = "cerulion_pynode_wrongmeta"
+version = "0.1.0"
+dependencies = [
+ "cerulion_pynode",
+]
+
+[[package]]
 name = "cerulion_tf"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "thiserror",
 ]
@@ -1927,7 +2067,7 @@ dependencies = [
 
 [[package]]
 name = "native_ros2_messages"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "cerulion_core",
 ]

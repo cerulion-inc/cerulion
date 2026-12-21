@@ -145,7 +145,9 @@ pub use device_index::DeviceAccountIndex;
 pub use error::RemotedError;
 pub use estop_lease::EstopLease;
 pub use flashback::{EstopCaptureAsk, TransportAsk};
-pub use host::{BoundPlane, KeyFiles, KeyProvider, RemotePlane};
+pub use host::{
+    BoundPlane, EmbeddedEstopHook, EmbeddedTeleopProfile, KeyFiles, KeyProvider, RemotePlane,
+};
 pub use local_schema::SchemaSource;
 pub use ops::OpsServing;
 pub use rcp::{RcpLink, RcpPlane};

@@ -65538,14 +65538,11 @@ fn a_period_source_the_middle_of_a_block_chain_holds_replays_clean() {
 /// (11, 21, 31, 41) `fusion` fires one set and the re-check holds the rest, so
 /// it publishes `x` 1 to 7 (its fire count) and the sink drains 1 to 5.
 ///
-/// Under a neutral `--resim all` the re-derivation judges the node with the
-/// hold allowed for: no fire-schedule divergence, and the one
-/// `hold_allowed_for` note of code `sync_block_held`. The replay delivers every
-/// topic's frames as recorded, and two replays are byte-identical. The test
-/// asserts neither the read log nor the run's pass: after each live fire that
-/// a hold follows, the burst's align pass pops the next frame into each head
-/// before the re-check holds the next set, and the replay of that fire makes no
-/// such pop, so the replayed read log differs from step 11.
+/// Under both a neutral `--resim all` and `--verify` the re-derivation judges
+/// the node with the hold allowed for: no fire-schedule divergence, no read-log
+/// divergence, `passed == true`, and the one `hold_allowed_for` note of code
+/// `sync_block_held`. The replay reproduces the post-fire refill pops and every
+/// topic's frames as recorded, and two replays are byte-identical.
 #[test]
 #[serial]
 fn a_held_sync_node_is_judged_with_the_hold_allowed_for_under_a_neutral_resim() {
@@ -65576,62 +65573,382 @@ fn a_held_sync_node_is_judged_with_the_hold_allowed_for_under_a_neutral_resim() 
     let dir = tempfile::tempdir().unwrap();
     let bag = dir.path().join("bh_sync.mcap");
     ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
-    let resim = || {
-        ri_replay_stamped(
-            &bag,
-            make,
-            replay_engine::ReplayPurpose::Resim,
-            None,
-            None,
-            None,
-            bh_clean_stamp(&rec),
-            None,
-        )
-        .0
-        .expect("the neutral resim runs")
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}: every topic's frames, the sink's delivered ones included, are compared and reproduced"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            outcome.rederivation_notes[0].detail,
+            "node 'fusion' sync alignment: judged with a hold allowed for, since a block input in its \
+             own rank reads a topic the node produces and its pre-fire check can hold an aligned \
+             set's fire with no record in the bag; at a step where the bag shows the slot full an \
+             aligned set left unfired is not convicted, unless every slot that held it there shows a \
+             release with no record before its consumer next reads it, and every other step and every \
+             set the node fired is still judged (report-only; the allowance can only drop a finding, \
+             never invent one)",
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// A held per-set `Sync` node whose output reads its heads (`SumFusionNode`:
+/// `out.x = a.x + b.x`). Hand-counted oracle over 45 steps (5 ms, default
+/// `drop_oldest` depth 10 on `fusion.a` / `fusion.b`, `block` depth 2 +
+/// `throttle_ms = 50` on `sink.inp`):
+/// - steps 0, 1, 2 fire on seqs 0, 1, 2 (`x` = 1, 2, 3) -> `out.x` = 2, 4, 6;
+/// - step 3 pops seq 3 (`x` = 4) into heads and is held;
+/// - step 11 fires on seq 3 (`out.x` = 8), post-fire refill pops seq 4 (`x` = 5);
+/// - step 21 pushes seq 21 (`x` = 22) leaving seqs 12..21 in the depth-10 queue,
+///   fires on seq 4 (`out.x` = 10), post-fire refill pops seq 12 (`x` = 13);
+/// - step 31 fires on seq 12 (`out.x` = 26), post-fire refill pops seq 22 (`x` = 23);
+/// - step 41 fires on seq 22 (`out.x` = 46), post-fire refill pops seq 32 (`x` = 33).
+/// Without the post-fire refill at step 21, step 22 would evict seq 12 and
+/// diverge from step 31 onward (`28.0`, `48.0`). Both neutral `--resim all`
+/// and `--verify` reproduce every frame and read cleanly, byte-identical twice.
+#[test]
+#[serial]
+fn a_held_sum_fusion_node_replays_its_heads_frame_for_frame() {
+    let yaml = "name: bhsumsync\nprefix: bhss\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockSinkNodeEntry::new())),
+        ])
     };
-    let outcome = resim();
-    assert!(
-        outcome.trace_divergence.is_none(),
-        "{:?}",
-        outcome.trace_divergence
-    );
-    assert!(
-        !outcome
-            .divergence_classes
-            .contains(&replay_engine::DivergenceClass::FireSchedule),
-        "{:?}",
-        outcome.divergence_classes
-    );
-    assert_eq!(bh_violations(&outcome), Vec::<String>::new());
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhss/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhss/b_src/out"), every_step);
     assert_eq!(
-        (outcome.topics_checked, outcome.topics_passed),
-        (4, 4),
-        "every topic's frames, the sink's delivered ones included, are compared and reproduced"
+        bh_xs(&rec, "/bhss/fusion/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0, 26.0, 46.0]
     );
     assert_eq!(
-        rederivation_note_rows(&outcome),
-        vec![(
-            "hold_allowed_for".to_string(),
-            "fusion".to_string(),
-            Some("sync_block_held".to_string())
-        )]
+        bh_xs(&rec, "/bhss/sink/out"),
+        vec![2.0, 4.0, 6.0, 8.0, 10.0]
     );
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 11, 21, 31, 41]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![0, 10, 20, 30, 40]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sum_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the held sum_fusion replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![(
+                "hold_allowed_for".to_string(),
+                "fusion".to_string(),
+                Some("sync_block_held".to_string())
+            )],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Control: an unheld per-set `Sync` node (`SumFusionNode` with no `block`
+/// consumer) replays cleanly under both neutral `--resim all` and `--verify`
+/// with no `sync_block_held` note, a clean read log, and byte-identical runs.
+#[test]
+#[serial]
+fn an_unheld_sync_node_replays_clean_without_a_hold_note() {
+    let yaml = "name: bhunheldsync\nprefix: bhsu\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: sum_fusion\n    inputs:\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(SumFusionNodeEntry::new())),
+        ])
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[], BH_STEPS);
+    let every_step: Vec<f64> = (1..=BH_STEPS as u32).map(f64::from).collect();
+    let doubled: Vec<f64> = (1..=BH_STEPS as u32).map(|k| f64::from(k * 2)).collect();
+    assert_eq!(bh_xs(&rec, "/bhsu/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/b_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsu/fusion/out"), doubled);
     assert_eq!(
-        outcome.rederivation_notes[0].detail,
-        "node 'fusion' sync alignment: judged with a hold allowed for, since a block input in its \
-         own rank reads a topic the node produces and its pre-fire check can hold an aligned \
-         set's fire with no record in the bag; at a step where the bag shows the slot full an \
-         aligned set left unfired is not convicted, unless every slot that held it there shows a \
-         release with no record before its consumer next reads it, and every other step and every \
-         set the node fired is still judged (report-only; the allowance can only drop a finding, \
-         never invent one)"
+        bh_fire_steps(&rec, "fusion"),
+        (0..BH_STEPS as u64).collect::<Vec<_>>()
     );
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_unheld_sync.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the unheld sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (3, 3),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            Vec::<(String, String, Option<String>)>::new(),
+            "{label}: unheld Sync node must carry no hold note"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
+}
+
+/// Per-set `Sync` node whose non-trigger context input is declared before its
+/// depth-1 trigger inputs (`ctx`, `a`, `b`): while `ctx` is empty, a scheduled
+/// tick stops at `ctx` before reading `a` or `b`, leaving both heads unread in
+/// their frozen slots.
+#[cerulion_node(sync_window_ms = 50)]
+#[derive(Default)]
+struct LateContextSumFusionNode {
+    #[input]
+    ctx: Vector3,
+    #[input(trigger, depth = 1)]
+    a: Vector3,
+    #[input(trigger, depth = 1)]
+    b: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl LateContextSumFusionNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.ctx.x * 1000.0 + self.a.x + self.b.x;
+        Ok(())
+    }
+}
+
+/// Depth-1 `block` consumer throttled to 50 ms (one drain per 10 steps at 5 ms).
+#[cerulion_node(throttle_ms = 50)]
+#[derive(Default)]
+struct SlowBlockDepth1SinkNode {
+    #[input(trigger, backpressure = block, depth = 1)]
+    inp: Vector3,
+    #[output]
+    out: Vector3,
+}
+
+#[cerulion_node_impl]
+impl SlowBlockDepth1SinkNode {
+    fn tick(&mut self) -> Result<(), NodeError> {
+        self.out.x = self.inp.x;
+        Ok(())
+    }
+}
+
+/// Regression: a held per-set `Sync` node whose non-trigger context input
+/// arrives one step late (`ctx` absent at step 0, arrives at step 1) with
+/// depth-1 `drop_oldest` trigger queues and a depth-1 `block` sink.
+/// Hand-counted oracle over 25 steps (5 ms):
+/// - step 0: sources publish `1.0`; `fusion` freezes pair `(1.0, 1.0)` and
+///   returns early on empty `ctx` (publishes nothing; heads stay unread);
+/// - step 1: sources publish `2.0`, `ctx` publishes `9.0`; `fusion` serves the
+///   re-offered `(1.0, 1.0)` -> `9002.0`, fills depth-1 `sink`, and live
+///   refills `(2.0, 2.0)` before the `block` check holds the burst; then `sink`
+///   drains `9002.0` at level 2 and starts its 50 ms throttle window;
+/// - step 2: sources publish `3.0` into the depth-1 queues; `fusion` serves the
+///   frozen `(2.0, 2.0)` -> `9004.0`, fills `sink`, and live refills
+///   `(3.0, 3.0)` (without step 1's trailing refill, step 2 would evict
+///   `(2.0, 2.0)` and emit `9006.0` instead of `9004.0`);
+/// - step 11: `sink` drains `9004.0`;
+/// - step 12: sources publish `13.0`; `fusion` serves `(3.0, 3.0)` -> `9006.0`,
+///   refills `(13.0, 13.0)`;
+/// - step 21: `sink` drains `9006.0`;
+/// - step 22: sources publish `23.0`; `fusion` serves `(13.0, 13.0)` ->
+///   `9026.0`, refills `(23.0, 23.0)`.
+/// Both neutral `--resim all` and `--verify` reproduce every frame and read
+/// cleanly, byte-identical over two runs.
+#[test]
+#[serial]
+fn a_held_sync_node_with_late_context_replays_its_refilled_heads_clean() {
+    const STEPS: usize = 25;
+    const CTX_TOPIC: &str = "/bhsc/ctx";
+    let yaml = "name: bhsynclatectx\nprefix: bhsc\nnodes:\n\
+         \x20 - id: a_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: b_src\n    type: source_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: fusion\n    type: late_context_sum_fusion_node\n    inputs:\n      - name: ctx\n        source: /bhsc/ctx\n      - name: a\n        source: a_src/out\n      - name: b\n        source: b_src/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n\
+         \x20 - id: sink\n    type: slow_block_depth1_sink_node\n    inputs:\n      - name: inp\n        source: fusion/out\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    let make = || {
+        factories(vec![
+            ("a_src", Box::new(SourceNodeEntry::new())),
+            ("b_src", Box::new(SourceNodeEntry::new())),
+            ("fusion", Box::new(LateContextSumFusionNodeEntry::new())),
+            ("sink", Box::new(SlowBlockDepth1SinkNodeEntry::new())),
+        ])
+    };
+    let ctx_drive = ExternalDrive {
+        topic: CTX_TOPIC.to_string(),
+        per_step: (0..STEPS)
+            .map(|k| if k == 1 { vec![9.0] } else { vec![] })
+            .collect(),
+    };
+    let rec = record_uniform_with_read_log(yaml, make, &[ctx_drive], STEPS);
+    let every_step: Vec<f64> = (1..=STEPS as u32).map(f64::from).collect();
+    assert_eq!(bh_xs(&rec, "/bhsc/a_src/out"), every_step);
+    assert_eq!(bh_xs(&rec, "/bhsc/b_src/out"), every_step);
     assert_eq!(
-        serde_json::to_string(&outcome).unwrap(),
-        serde_json::to_string(&resim()).unwrap(),
-        "two replays of one bag are byte-identical"
+        bh_xs(&rec, "/bhsc/fusion/out"),
+        vec![9002.0, 9004.0, 9006.0, 9026.0]
     );
+    assert_eq!(bh_xs(&rec, "/bhsc/sink/out"), vec![9002.0, 9004.0, 9006.0]);
+    assert_eq!(bh_fire_steps(&rec, "fusion"), vec![0, 1, 2, 12, 22]);
+    assert_eq!(bh_fire_steps(&rec, "sink"), vec![1, 11, 21]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bag = dir.path().join("bh_sync_late_ctx.mcap");
+    ri_bag_labelled(&rec, &bag, ri_free_run_recorder_json(), false);
+    for (purpose, label) in [
+        (replay_engine::ReplayPurpose::Resim, "neutral resim"),
+        (replay_engine::ReplayPurpose::Verify, "verify"),
+    ] {
+        let run = || {
+            ri_replay_stamped(
+                &bag,
+                make,
+                purpose,
+                None,
+                None,
+                None,
+                bh_clean_stamp(&rec),
+                None,
+            )
+            .0
+            .expect("the late-context held sync replay runs")
+        };
+        let outcome = run();
+        assert_eq!(bh_violations(&outcome), Vec::<String>::new(), "{label}");
+        assert!(
+            outcome.read_log_divergence.is_none(),
+            "{label}: {:?}",
+            outcome.read_log_divergence
+        );
+        assert_clean_verdict(&outcome, label);
+        assert_eq!(
+            (outcome.topics_checked, outcome.topics_passed),
+            (4, 4),
+            "{label}"
+        );
+        assert_eq!(
+            rederivation_note_rows(&outcome),
+            vec![("carried_heads".to_string(), "fusion".to_string(), None)],
+            "{label}"
+        );
+        assert_eq!(
+            serde_json::to_string(&outcome).unwrap(),
+            serde_json::to_string(&run()).unwrap(),
+            "{label}: two replays of one bag are byte-identical"
+        );
+    }
 }
 
 /// Assert a held `period_ms` source replays clean: no data violation, no
