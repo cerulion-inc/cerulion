@@ -297,7 +297,7 @@ If this worked for you, a [star](https://github.com/cerulion-inc/cerulion) helps
 <details>
 <summary>Watch the controller while it runs</summary>
 
-During step 2, run `CERULION_NETWORK=off cerulion topic echo /obstacle_avoidance/safety_controller/linear_velocity` in a second terminal in `safety_demo`. Stop it before you stop the run.
+While the optional live recording above runs, run `CERULION_NETWORK=off cerulion topic echo /obstacle_avoidance/safety_controller/linear_velocity` in a second terminal in `safety_demo`. Stop it before you stop the run.
 
 </details>
 
