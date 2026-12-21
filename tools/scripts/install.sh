@@ -694,8 +694,9 @@ home_bin_dir() {
     printf '%s\n' "$HOME/.local/bin"
 }
 
-# /usr/local/bin is on every default PATH. It is used only when it is writable
-# without sudo, and the variable is a test seam: no self-test arm may link into
+# /usr/local/bin is on every default PATH. link_into_path_dirs decides when it
+# is used (on PATH, writable without sudo, reachable, unshadowed, and safe from
+# other accounts); the variable is a test seam so no self-test arm links into
 # the real directory.
 system_bin_dir() {
     printf '%s\n' "${CERULION_SYSTEM_BIN_DIR:-/usr/local/bin}"
@@ -770,17 +771,70 @@ link_programs() {
     return "$link_failed"
 }
 
+# Prints the physical path of $1, even when $1 or a suffix of it no longer
+# exists (including when a symlink along the path is now dangling).
+resolve_physical_path() {
+    phys_cur=$1
+    [ -n "$phys_cur" ] || return 1
+    case "$phys_cur" in
+        /*) ;;
+        *) phys_cur="$(pwd)/$phys_cur" ;;
+    esac
+    while [ "$phys_cur" != / ] && [ "${phys_cur%/}" != "$phys_cur" ]; do
+        phys_cur=${phys_cur%/}
+    done
+    phys_suffix=
+    phys_hops=0
+    while :; do
+        if phys_resolved=$(CDPATH='' cd -P -- "$phys_cur" 2>/dev/null && pwd); then
+            if [ "$phys_resolved" = / ]; then
+                printf '%s\n' "${phys_suffix:-/}"
+            else
+                printf '%s%s\n' "$phys_resolved" "$phys_suffix"
+            fi
+            return 0
+        fi
+        if [ -L "$phys_cur" ]; then
+            phys_hops=$((phys_hops + 1))
+            [ "$phys_hops" -le 40 ] || return 1
+            phys_target=$(readlink "$phys_cur" 2>/dev/null) || return 1
+            case "$phys_target" in
+                /*) phys_cur=$phys_target ;;
+                *)
+                    phys_parent=${phys_cur%/*}
+                    [ -n "$phys_parent" ] || phys_parent=/
+                    if [ "$phys_parent" = / ]; then
+                        phys_cur="/$phys_target"
+                    else
+                        phys_cur="$phys_parent/$phys_target"
+                    fi
+                    ;;
+            esac
+            while [ "$phys_cur" != / ] && [ "${phys_cur%/}" != "$phys_cur" ]; do
+                phys_cur=${phys_cur%/}
+            done
+            continue
+        fi
+        [ "$phys_cur" != / ] || return 1
+        phys_base=${phys_cur##*/}
+        phys_suffix="/$phys_base$phys_suffix"
+        phys_cur=${phys_cur%/*}
+        [ -n "$phys_cur" ] || phys_cur=/
+    done
+}
+
 # 0 when every directory from $1 up to / lets other accounts through, so a
 # link in a shared bin directory resolves for them too. A root install under
 # /root (mode 0700) fails this.
 dir_reachable_by_all() {
     # The physical path, so a 0700 directory behind a symlink is checked too.
     reach_dir=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd) || return 1
-    # The stop is a test seam: a self-test's scratch tree sits under a 0700
-    # temporary directory, so the arm checks from its own root down.
+    # The stop is a self-test seam set only by self_test (never from an
+    # inherited environment variable): a self-test's scratch tree sits under a
+    # 0700 temporary directory, so the arm checks from its own root down.
     reach_stop=/
-    if [ -n "${CERULION_SELF_TEST_REACH_ROOT:-}" ]; then
-        reach_stop=$(CDPATH='' cd -P -- "$CERULION_SELF_TEST_REACH_ROOT" 2>/dev/null && pwd) ||
+    if [ -n "${self_test_reach_root:-}" ]; then
+        reach_stop=$(CDPATH='' cd -P -- "$self_test_reach_root" 2>/dev/null && pwd) ||
             reach_stop=/
     fi
     while [ -n "$reach_dir" ] && [ "$reach_dir" != / ] && [ "$reach_dir" != "$reach_stop" ]; do
@@ -812,14 +866,14 @@ dir_safe_from_others() {
         *) safe_written="$(pwd)/$1" ;;
     esac
     safe_uid=$(id -u)
-    # The same test seam as dir_reachable_by_all: the walk ends below the
+    # The same self-test seam as dir_reachable_by_all: the walk ends below the
     # self-test's scratch root, whose parents are the machine's temporary
     # directories. Both spellings of the root end it.
     safe_stop_written=
     safe_stop_physical=
-    if [ -n "${CERULION_SELF_TEST_REACH_ROOT:-}" ]; then
-        safe_stop_written=${CERULION_SELF_TEST_REACH_ROOT%/}
-        safe_stop_physical=$(CDPATH='' cd -P -- "$CERULION_SELF_TEST_REACH_ROOT" 2>/dev/null && pwd) ||
+    if [ -n "${self_test_reach_root:-}" ]; then
+        safe_stop_written=${self_test_reach_root%/}
+        safe_stop_physical=$(CDPATH='' cd -P -- "$self_test_reach_root" 2>/dev/null && pwd) ||
             safe_stop_physical=
     fi
     for safe_dir in "$safe_written" "$safe_physical"; do
@@ -842,8 +896,9 @@ dir_safe_from_others() {
 # A sticky world-writable directory fails. On Linux a POSIX ACL entry that
 # grants write also sets the group write bit ls prints (the ACL mask). A macOS
 # ACL is separate from the mode, so the entries `ls -le` lists are read too,
-# and one that allows any kind of write fails; where ls has no ACL listing
-# (GNU, busybox) no entry line is printed and the mode decides.
+# and one that allows any kind of write fails; GNU ls rejects `-e` as an
+# invalid option and busybox ls takes it as full-date output, and either way
+# grep sees no entry line and the mode decides.
 path_safe_from_others() {
     unsafe_dir=$1
     # shellcheck disable=SC2012
@@ -871,8 +926,9 @@ path_safe_from_others() {
 # macOS home), when a different cerulion is already on this PATH, which a
 # link earlier on the PATH would hide, and with a warning when another
 # account could change the shared directory, the install directory or a
-# linked program (system_link_safe). The links are made only after every
-# binary is activated, and a failure is a warning.
+# linked program (system_link_safe). On refusal, any existing links in the
+# shared directory that belong to this install are removed. The links are made
+# only after every binary is activated, and a failure is a warning.
 link_into_path_dirs() {
     path_link_source=$1
     path_link_home=$(home_bin_dir)
@@ -891,8 +947,36 @@ link_into_path_dirs() {
             ! [ "$path_link_existing" -ef "$path_link_source/cerulion" ]; then
             :
         elif ! system_link_safe "$path_link_system" "$path_link_source"; then
+            refusal_unsafe_dir=$unsafe_dir
+            refusal_abs=$(CDPATH='' cd -- "$path_link_source" 2>/dev/null && pwd) ||
+                refusal_abs=$path_link_source
+            refusal_physical=$(resolve_physical_path "$path_link_source" 2>/dev/null) ||
+                refusal_physical=
+            refusal_removed=0
+            refusal_remove_failed=0
+            for refusal_program in $LINKED_PROGRAMS; do
+                refusal_link="$path_link_system/$refusal_program"
+                if link_is_ours "$refusal_link" "$refusal_abs/$refusal_program" ||
+                    link_is_ours "$refusal_link" "$path_link_source/$refusal_program" ||
+                    { [ -n "$refusal_physical" ] && link_is_ours "$refusal_link" "$refusal_physical/$refusal_program"; }; then
+                    if rm -f "$refusal_link" 2>/dev/null; then
+                        refusal_removed=1
+                    else
+                        printf 'warning: could not remove existing link %s\n' "$refusal_link" >&2
+                        refusal_remove_failed=1
+                    fi
+                fi
+            done
             printf 'warning: not linking the Cerulion programs into %s: another account can change %s; add %s to PATH to run cerulion by name\n' \
-                "$path_link_system" "$unsafe_dir" "$path_link_home" >&2
+                "$path_link_system" "$refusal_unsafe_dir" "$path_link_home" >&2
+            if [ "$refusal_removed" -eq 1 ]; then
+                printf 'warning: removed existing Cerulion links in %s that pointed at this install\n' \
+                    "$path_link_system" >&2
+            fi
+            if [ "$refusal_remove_failed" -eq 1 ]; then
+                printf 'warning: some existing Cerulion links in %s could not be removed; remove them manually\n' \
+                    "$path_link_system" >&2
+            fi
         else
             # The links name the physical install directory, so running one
             # follows no symlink outside the chain system_link_safe checked.
@@ -903,8 +987,9 @@ link_into_path_dirs() {
 
 # 0 when a link in the shared directory $1 to the programs in $2 runs only
 # what root or this account put there: both directories pass
-# dir_safe_from_others and so does each linked program that exists. Sets
-# system_safe_root to the physical path of $2.
+# dir_safe_from_others, and so does each linked program that exists (including
+# the parent directories of every symlink hop when a program is itself a
+# symlink). Sets system_safe_root to the physical path of $2.
 system_link_safe() {
     dir_safe_from_others "$1" || return 1
     dir_safe_from_others "$2" || return 1
@@ -913,8 +998,40 @@ system_link_safe() {
     system_safe_root=$safe_physical
     system_safe_uid=$(id -u)
     for system_safe_program in $LINKED_PROGRAMS; do
-        [ -e "$system_safe_root/$system_safe_program" ] || continue
-        path_safe_from_others "$system_safe_root/$system_safe_program" "$system_safe_uid" ||
+        system_safe_path="$system_safe_root/$system_safe_program"
+        [ -e "$system_safe_path" ] || continue
+        if [ -L "$system_safe_path" ]; then
+            safe_link_cur=$system_safe_path
+            safe_link_hops=0
+            while [ -L "$safe_link_cur" ]; do
+                safe_link_hops=$((safe_link_hops + 1))
+                if [ "$safe_link_hops" -gt 40 ]; then
+                    unsafe_dir=$system_safe_path
+                    return 1
+                fi
+                safe_link_target=$(readlink "$safe_link_cur" 2>/dev/null) || {
+                    unsafe_dir=$safe_link_cur
+                    return 1
+                }
+                case "$safe_link_target" in
+                    /*) safe_link_next=$safe_link_target ;;
+                    *) safe_link_next="${safe_link_cur%/*}/$safe_link_target" ;;
+                esac
+                case "$safe_link_next" in
+                    */*) safe_link_dir=${safe_link_next%/*} ;;
+                    *) safe_link_dir=. ;;
+                esac
+                [ -n "$safe_link_dir" ] || safe_link_dir=/
+                dir_safe_from_others "$safe_link_dir" || return 1
+                safe_link_base=${safe_link_next##*/}
+                if [ "$safe_physical" = / ]; then
+                    safe_link_cur="/$safe_link_base"
+                else
+                    safe_link_cur="$safe_physical/$safe_link_base"
+                fi
+            done
+        fi
+        path_safe_from_others "$system_safe_path" "$system_safe_uid" ||
             return 1
     done
     return 0
@@ -1042,8 +1159,9 @@ $(system_bin_dir)"
     else
         un_link_dirs=$(system_bin_dir)
     fi
-    # The system links name the physical install directory.
-    un_physical=$(CDPATH='' cd -P -- "$un_dir" 2>/dev/null && pwd) || un_physical=
+    # The system links name the physical install directory; recover it even
+    # when the resolved install directory itself was already removed.
+    un_physical=$(resolve_physical_path "$un_dir" 2>/dev/null) || un_physical=
     un_old_ifs=$IFS
     set -f
     IFS='
@@ -3389,6 +3507,9 @@ EOF
         # env rather than a subshell assignment: the installer under test is a
         # separate process, and this keeps the harness from appearing to change
         # the variables the script itself reads.
+        if [ "$path_run_reach_root" != / ]; then
+            set -- --self-test-reach-root "$path_run_reach_root" "$@"
+        fi
         env -u CERULION_HOME -u CERULION_INSTALL_DIR -u CERULION_NO_MODIFY_PATH \
             HOME="$path_run_home" \
             ZDOTDIR="$path_run_home" \
@@ -3396,7 +3517,6 @@ EOF
             PATH="$path_run_path" \
             SHELL="$path_run_shell" \
             CERULION_SYSTEM_BIN_DIR="$path_run_system" \
-            CERULION_SELF_TEST_REACH_ROOT="$path_run_reach_root" \
             "$0" --version v0.1.0 \
             --dir "$path_run_install" \
             --base-url "$path_run_base_url" \
@@ -3751,9 +3871,9 @@ EOF
             chmod 0755 "$file_install/$path_program"
         done
         chmod 0775 "$file_install/cerulion-netd"
+        self_test_reach_root=$path_setup_root
         HOME=$file_home PATH="$unsafe_system:$path_clean" \
             CERULION_SYSTEM_BIN_DIR=$unsafe_system \
-            CERULION_SELF_TEST_REACH_ROOT=$path_setup_root \
             link_into_path_dirs "$file_install" \
             >"$path_setup_root/unsafe-group-file-output" 2>"$path_setup_root/unsafe-group-file-error"
         for path_program in $LINKED_PROGRAMS; do
@@ -3765,6 +3885,131 @@ EOF
             "$path_setup_root/unsafe-group-file-error" ||
             die "self-test: the group-writable program case did not warn: $(cat "$path_setup_root/unsafe-group-file-error")"
     ) || exit 1
+    # A linked program that is itself a symlink to a safe (0755) file inside a
+    # group-writable (0775) directory is refused, including across multiple
+    # symlink hops, and the warning names the unsafe target directory.
+    (
+        prog_link_home="$path_setup_root/unsafe-prog-link-home"
+        prog_link_install="$path_setup_root/unsafe-prog-link-install"
+        prog_link_target_dir="$path_setup_root/unsafe-prog-link-target"
+        prog_link_hop_dir="$path_setup_root/unsafe-prog-link-hop"
+        mkdir -p "$prog_link_home" "$prog_link_install" "$prog_link_target_dir" "$prog_link_hop_dir"
+        chmod 0755 "$prog_link_install" "$prog_link_hop_dir"
+        for path_program in $LINKED_PROGRAMS; do
+            printf '#!/bin/sh\n' > "$prog_link_install/$path_program"
+            chmod 0755 "$prog_link_install/$path_program"
+        done
+        printf '#!/bin/sh\n' > "$prog_link_target_dir/real-cerulion-netd"
+        chmod 0755 "$prog_link_target_dir/real-cerulion-netd"
+        chmod 0775 "$prog_link_target_dir"
+        rm -f "$prog_link_install/cerulion-netd"
+        ln -s "$prog_link_target_dir/real-cerulion-netd" "$prog_link_install/cerulion-netd"
+        self_test_reach_root=$path_setup_root
+        HOME=$prog_link_home PATH="$unsafe_system:$path_clean" \
+            CERULION_SYSTEM_BIN_DIR=$unsafe_system \
+            link_into_path_dirs "$prog_link_install" \
+            >"$path_setup_root/unsafe-prog-link-output" 2>"$path_setup_root/unsafe-prog-link-error"
+        for path_program in $LINKED_PROGRAMS; do
+            if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+                die "self-test: a symlinked program in a group-writable directory let $path_program be linked"
+            fi
+        done
+        grep -Fq "another account can change $prog_link_target_dir" \
+            "$path_setup_root/unsafe-prog-link-error" ||
+            die "self-test: the symlinked program case did not name $prog_link_target_dir: $(cat "$path_setup_root/unsafe-prog-link-error")"
+        # Multi-hop relative symlink: install -> hop_dir/link -> ../target/real.
+        ln -s "../unsafe-prog-link-target/real-cerulion-netd" "$prog_link_hop_dir/netd-hop"
+        rm -f "$prog_link_install/cerulion-netd"
+        ln -s "$prog_link_hop_dir/netd-hop" "$prog_link_install/cerulion-netd"
+        if system_link_safe "$unsafe_system" "$prog_link_install"; then
+            die "self-test: a multi-hop symlinked program into a group-writable directory was reported safe"
+        fi
+        chmod 0755 "$prog_link_target_dir"
+    ) || exit 1
+    # Refusing system links on a reinstall removes existing links in the system
+    # bin directory that belong to this install and leaves unrelated files and
+    # links untouched.
+    refusal_home="$path_setup_root/refusal-home"
+    refusal_parent="$path_setup_root/refusal-parent"
+    refusal_install="$refusal_parent/install"
+    refusal_system="$path_setup_root/refusal-system-bin"
+    mkdir -p "$refusal_home" "$refusal_install" "$refusal_system"
+    chmod 0755 "$refusal_parent" "$refusal_install" "$refusal_system"
+    printf '#!/bin/sh\necho unrelated\n' > "$refusal_system/unrelated-tool"
+    chmod 0755 "$refusal_system/unrelated-tool"
+    ln -s "$path_setup_root/elsewhere/cerulion-netd" "$refusal_system/cerulion-netd"
+    path_run_system=$refusal_system
+    path_run_path="$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-first-output" "$path_setup_root/refusal-first-error" ||
+        die "self-test: the initial install before refusal cleanup failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        [ -L "$refusal_system/$path_program" ] ||
+            die "self-test: the initial install did not link $path_program into $refusal_system"
+    done
+    chmod 0775 "$refusal_parent"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-second-output" "$path_setup_root/refusal-second-error" ||
+        die "self-test: the reinstall on refusal cleanup failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        if [ -e "$refusal_system/$path_program" ] || [ -L "$refusal_system/$path_program" ]; then
+            die "self-test: refusal left existing system link $path_program in place"
+        fi
+        [ -L "$refusal_home/.local/bin/$path_program" ] ||
+            die "self-test: refusal did not keep ~/.local/bin/$path_program"
+    done
+    [ "$(cat "$refusal_system/unrelated-tool")" = "$(printf '#!/bin/sh\necho unrelated')" ] ||
+        die "self-test: refusal touched an unrelated file in the system bin directory"
+    [ "$(readlink "$refusal_system/cerulion-netd")" = "$path_setup_root/elsewhere/cerulion-netd" ] ||
+        die "self-test: refusal touched an unrelated symlink in the system bin directory"
+    grep -Fq "another account can change $refusal_parent" "$path_setup_root/refusal-second-error" ||
+        die "self-test: refusal did not warn about $refusal_parent: $(cat "$path_setup_root/refusal-second-error")"
+    grep -Fq "removed existing Cerulion links in $refusal_system that pointed at this install" \
+        "$path_setup_root/refusal-second-error" ||
+        die "self-test: refusal did not report removing existing links: $(cat "$path_setup_root/refusal-second-error")"
+    chmod 0755 "$refusal_parent"
+    path_run_system=$unsafe_system
+    path_run_path="$unsafe_system:$path_clean"
+    # An inherited CERULION_SELF_TEST_REACH_ROOT (or self_test_reach_root) in a
+    # normal install run is ignored and cannot shorten the safety walk past a
+    # writable ancestor.
+    env_reach_home="$path_setup_root/env-reach-home"
+    env_reach_parent="$path_setup_root/env-reach-parent"
+    env_reach_install="$env_reach_parent/install"
+    env_reach_system="$env_reach_parent/sysbin"
+    mkdir -p "$env_reach_home" "$env_reach_install" "$env_reach_system"
+    chmod 0755 "$env_reach_install" "$env_reach_system"
+    chmod 0775 "$env_reach_parent"
+    env -u CERULION_HOME -u CERULION_INSTALL_DIR -u CERULION_NO_MODIFY_PATH \
+        HOME="$env_reach_home" \
+        ZDOTDIR="$env_reach_home" \
+        XDG_CONFIG_HOME="$env_reach_home/.config" \
+        PATH="$env_reach_system:$path_clean" \
+        SHELL=/bin/sh \
+        CERULION_SYSTEM_BIN_DIR="$env_reach_system" \
+        CERULION_SELF_TEST_REACH_ROOT="$env_reach_parent" \
+        self_test_reach_root="$env_reach_parent" \
+        "$0" --version v0.1.0 \
+        --dir "$env_reach_install" \
+        --base-url "$path_run_base_url" \
+        >"$path_setup_root/env-reach-output" 2>"$path_setup_root/env-reach-error" ||
+        die "self-test: the inherited reach-root install failed"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$env_reach_system/$path_program" ] || [ -L "$env_reach_system/$path_program" ]; then
+            die "self-test: an inherited CERULION_SELF_TEST_REACH_ROOT let $path_program link through a writable ancestor"
+        fi
+    done
+    (
+        self_test_reach_root=
+        CERULION_SELF_TEST_REACH_ROOT=$env_reach_parent
+        export CERULION_SELF_TEST_REACH_ROOT
+        if dir_safe_from_others "$env_reach_install"; then
+            die "self-test: dir_safe_from_others honored CERULION_SELF_TEST_REACH_ROOT from env"
+        fi
+        [ "$unsafe_dir" = "$env_reach_parent" ] ||
+            die "self-test: dir_safe_from_others named $unsafe_dir instead of $env_reach_parent"
+    ) || exit 1
+    chmod 0755 "$env_reach_parent"
     # Ownership: a directory another non-root account owns is refused. Only
     # root can hand a directory to another account, so the arm runs as root.
     if [ "$(id -u)" -eq 0 ]; then
@@ -3791,7 +4036,7 @@ EOF
     dir_safe_from_others / ||
         die "self-test: / was reported writable by another account: $unsafe_dir"
     (
-        CERULION_SELF_TEST_REACH_ROOT=$path_setup_root
+        self_test_reach_root=$path_setup_root
         unit_dir="$path_setup_root/unit/a/b"
         mkdir -p "$unit_dir"
         chmod 0755 "$path_setup_root/unit" "$path_setup_root/unit/a" "$unit_dir"
@@ -3846,6 +4091,35 @@ EOF
             die "self-test: --uninstall through a symlink left the $path_program system link"
         fi
     done
+    # --uninstall through the symlink still removes the physical-target system
+    # links when the physical install directory itself has already been deleted,
+    # and even when the symlink's target parent is gone (dangling symlink).
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/safe-symlink-reinstall-output" "$path_setup_root/safe-symlink-reinstall-error" ||
+        die "self-test: the reinstall before deleted-target symlink uninstall failed"
+    rm -rf "$unsafe_real/install"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/gone-symlink-uninstall-output" "$path_setup_root/gone-symlink-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a symlink with deleted install dir failed: $(cat "$path_setup_root/gone-symlink-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a symlink after deleting install dir left the $path_program system link"
+        fi
+    done
+    mkdir -p "$unsafe_real/install"
+    chmod 0755 "$unsafe_real/install"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/dangling-symlink-reinstall-output" "$path_setup_root/dangling-symlink-reinstall-error" ||
+        die "self-test: the reinstall before dangling-symlink uninstall failed"
+    rm -rf "$unsafe_real"
+    run_path_setup_install "$unsafe_home" "$unsafe_parent/link/install" \
+        "$path_setup_root/dangling-symlink-uninstall-output" "$path_setup_root/dangling-symlink-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a dangling symlink failed: $(cat "$path_setup_root/dangling-symlink-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a dangling symlink left the $path_program system link"
+        fi
+    done
     # A macOS ACL entry that lets another account write is refused although
     # the mode bits pass; the stock home entry (everyone deny delete) is not.
     acl_dir="$path_setup_root/unit-acl"
@@ -3856,7 +4130,7 @@ EOF
         # stop the scratch tree's removal.
         acl_status=0
         (
-            CERULION_SELF_TEST_REACH_ROOT=$path_setup_root
+            self_test_reach_root=$path_setup_root
             dir_safe_from_others "$acl_dir" ||
                 die "self-test: a deny-only ACL was reported writable by another account"
             chmod +a "everyone allow add_file,delete_child" "$acl_dir" ||
@@ -4168,6 +4442,7 @@ base_url=$DEFAULT_BASE_URL
 stable_base_url=$DEFAULT_STABLE_BASE_URL
 base_url_explicit=0
 self_test_requested=0
+self_test_reach_root=""
 uninstall_requested=0
 modify_path=1
 if [ -n "${CERULION_NO_MODIFY_PATH:-}" ]; then
@@ -4208,6 +4483,11 @@ while [ "$#" -gt 0 ]; do
         --self-test)
             self_test_requested=1
             shift
+            ;;
+        --self-test-reach-root)
+            [ "$#" -ge 2 ] || die "--self-test-reach-root requires a directory"
+            self_test_reach_root=$2
+            shift 2
             ;;
         -h|--help)
             usage
