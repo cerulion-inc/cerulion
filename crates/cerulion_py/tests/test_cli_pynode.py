@@ -24,10 +24,15 @@ pytestmark = pytest.mark.skipif(
 
 # Every workspace in this module builds into ONE cargo build directory, so the
 # runtime closure (cerulion_core, iceoryx2, zenoh, pyo3) compiles once per
-# module run instead of once per test. `<ws>/target` stays each workspace's own
-# target directory: the final `lib<node>` artifacts land there, and the CLI
-# finds them on its default lookup, exactly as in a user's workspace.
+# module run instead of once per test. When `CERULION_PY_CLI_BUILD_DIR` is set
+# (as in CI, pointing at `crates/cerulion_py/target` already warmed by
+# `cargo test -p cerulion_pynode`), the workspaces reuse that precompiled debug
+# closure directly. `<ws>/target` stays each workspace's own target directory:
+# the final `lib<node>` artifacts land there, and the CLI finds them on its
+# default lookup, exactly as in a user's workspace.
 BUILD_DIR_ENV = "CARGO_BUILD_BUILD_DIR"
+PREWARMED_BUILD_DIR_ENV = "CERULION_PY_CLI_BUILD_DIR"
+PY_LOCKFILE = Path(__file__).resolve().parents[1] / "Cargo.lock"
 
 # The message crate's build script generates the vendored types plus the
 # `schemas/` of the workspace named by this variable (the scaffold sets it in
@@ -39,22 +44,53 @@ WORKSPACE_MSGS_ENV = "CERULION_WORKSPACE_MSGS"
 # build directory would share that unit's fingerprint, build-script dir and
 # hashless `lib<name>` cdylib. Each node type is built once per build dir.
 _BUILT_NODE_TYPES = {}
+_LAST_MESSAGE_WORKSPACE = {}
 
 
 @pytest.fixture(scope="module")
 def build_dir(tmp_path_factory):
-    path = tmp_path_factory.mktemp("cargo-build-dir")
+    prewarmed = os.environ.get(PREWARMED_BUILD_DIR_ENV)
+    if prewarmed and os.path.isdir(prewarmed):
+        path = Path(prewarmed)
+    else:
+        path = tmp_path_factory.mktemp("cargo-build-dir")
     _BUILT_NODE_TYPES[str(path)] = set()
+    _LAST_MESSAGE_WORKSPACE.pop(str(path), None)
     return path
 
 
+def _test_env(build_dir):
+    env = os.environ.copy()
+    env[BUILD_DIR_ENV] = str(build_dir)
+    # Keep `<ws>/target` as each test workspace's artifact directory even when
+    # a developer exports `CARGO_TARGET_DIR` in their outer shell.
+    env.pop("CARGO_TARGET_DIR", None)
+    env.pop("CERULION_PYTHON", None)
+    env.pop("CERULION_PY_PATH", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("DYLD_LIBRARY_PATH", None)
+    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
+    env["CERULION_LOGIN_GATE"] = "off"
+    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+    return env
+
+
+def _seed_workspace_lockfile(workspace):
+    """Seed a fresh scaffold workspace with `crates/cerulion_py/Cargo.lock` so
+    Cargo resolves the exact dependency versions already compiled in `build_dir`
+    instead of pulling newer crates.io patch versions and missing the cache."""
+    lock = workspace / "Cargo.lock"
+    if not lock.exists() and PY_LOCKFILE.is_file():
+        shutil.copy2(PY_LOCKFILE, lock)
+
+
 def _message_crate_dirs(build_dir):
-    """Every build-script and fingerprint directory of the message crate."""
+    """Every debug build-script and fingerprint directory of the message crate."""
     return [
         path
         for pattern in (
-            "*/build/native_ros2_messages-*",
-            "*/.fingerprint/native_ros2_messages-*",
+            "debug/build/native_ros2_messages-*",
+            "debug/.fingerprint/native_ros2_messages-*",
         )
         for path in build_dir.glob(pattern)
     ]
@@ -65,7 +101,7 @@ def _assert_message_crate_ran_for(workspace, build_dir):
     THIS workspace: its one recorded output names the workspace variable and
     watches this workspace's `schemas/` (or, with no `schemas/`, its cargo
     config)."""
-    outputs = list(build_dir.glob("*/build/native_ros2_messages-*/output"))
+    outputs = list(build_dir.glob("debug/build/native_ros2_messages-*/output"))
     assert len(outputs) == 1, f"expected one message-crate build script run, found {outputs}"
     lines = outputs[0].read_text().splitlines()
     assert f"cargo:rerun-if-env-changed={WORKSPACE_MSGS_ENV}" in lines, lines
@@ -84,20 +120,27 @@ def _node_build(node_type, *, cwd, env, check=True):
     """`cerulion node build node_type` in the workspace at `cwd`, into the
     module's shared build dir.
 
-    The message crate's build-script and fingerprint dirs are deleted first,
-    so its build script runs into an empty out dir for this workspace and
-    nothing a previous workspace generated can satisfy this build."""
+    When switching to a different workspace, the message crate's debug
+    build-script and fingerprint dirs are deleted first so its build script
+    runs into an empty out dir for this workspace and nothing a previous
+    workspace generated can satisfy this build. A second node built in the
+    SAME workspace reuses the message crate just compiled for that workspace."""
     build_dir = Path(env[BUILD_DIR_ENV])
-    built = _BUILT_NODE_TYPES[str(build_dir)]
+    key = str(build_dir)
+    built = _BUILT_NODE_TYPES[key]
     assert node_type not in built, (
         f"node type {node_type!r} is already built in this build dir"
     )
     built.add(node_type)
-    for path in _message_crate_dirs(build_dir):
-        shutil.rmtree(path)
+    _seed_workspace_lockfile(cwd)
+    workspace_key = os.path.realpath(cwd)
+    if _LAST_MESSAGE_WORKSPACE.get(key) != workspace_key:
+        for path in _message_crate_dirs(build_dir):
+            shutil.rmtree(path)
     result = _run(CLI, "node", "build", node_type, cwd=cwd, env=env, check=check)
     if result.returncode == 0:
         _assert_message_crate_ran_for(cwd, build_dir)
+        _LAST_MESSAGE_WORKSPACE[key] = workspace_key
     return result
 
 
@@ -151,14 +194,7 @@ def _echo_topic(topic, graph, *, cwd, env):
 
 
 def test_cli_python_node_build_info_and_graph_run(tmp_path, build_dir):
-    env = os.environ.copy()
-    env[BUILD_DIR_ENV] = str(build_dir)
-    env.pop("CERULION_PYTHON", None)
-    env.pop("CERULION_PY_PATH", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    env.pop("DYLD_LIBRARY_PATH", None)
-    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
-    env["CERULION_LOGIN_GATE"] = "off"
+    env = _test_env(build_dir)
     _run(CLI, "workspace", "create", "ws", cwd=tmp_path, env=env)
     workspace = tmp_path / "ws"
 
@@ -402,14 +438,7 @@ def test_cli_python_sync_node_takes_repeated_inputs_and_rejects_one(tmp_path):
 
 
 def test_cli_python_node_builds_builtin_schema_without_workspace_schema(tmp_path, build_dir):
-    env = os.environ.copy()
-    env[BUILD_DIR_ENV] = str(build_dir)
-    env.pop("CERULION_PYTHON", None)
-    env.pop("CERULION_PY_PATH", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    env.pop("DYLD_LIBRARY_PATH", None)
-    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
-    env["CERULION_LOGIN_GATE"] = "off"
+    env = _test_env(build_dir)
     _run(CLI, "workspace", "create", "ws", cwd=tmp_path, env=env)
     workspace = tmp_path / "ws"
     shutil.rmtree(workspace / "schemas")
@@ -444,14 +473,7 @@ def test_cli_one_msg_file_types_a_rust_and_a_python_port(tmp_path, build_dir):
     # `demo_pkg/Reading`: the Rust producer imports the type the message crate
     # generated from it, the Python node the class `cerulion.msgs` built from
     # it, and the graph carries frames between them.
-    env = os.environ.copy()
-    env.pop("CERULION_PYTHON", None)
-    env.pop("CERULION_PY_PATH", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    env.pop("DYLD_LIBRARY_PATH", None)
-    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
-    env["CERULION_LOGIN_GATE"] = "off"
-    env[BUILD_DIR_ENV] = str(build_dir)
+    env = _test_env(build_dir)
     _run(CLI, "workspace", "create", "ws", cwd=tmp_path, env=env)
     workspace = tmp_path / "ws"
     store = workspace / "schemas" / "demo_pkg" / "msg"
@@ -496,9 +518,11 @@ impl ProducerNode {
 }
 """
     )
-    built = _node_build("producer", cwd=workspace, env=env, check=False)
-    assert built.returncode == 0, built.stdout + built.stderr
 
+    # Create the Python relay before building `producer` so Cargo resolves one
+    # unified feature graph for the workspace (`cerulion_core` + `cerulion_pynode`
+    # + `native_ros2_messages`) matching the shared build dir, instead of
+    # compiling the runtime closure twice under different feature sets.
     _run(
         CLI, "node", "new", "--lang", "python", "relay",
         "-T", "Reading", "inp", "-o", "demo_pkg/Reading", "out",
@@ -515,6 +539,10 @@ impl ProducerNode {
             "        out.position.x = msg.position.x * 3",
         )
     )
+
+    built = _node_build("producer", cwd=workspace, env=env, check=False)
+    assert built.returncode == 0, built.stdout + built.stderr
+
     built = _node_build("relay", cwd=workspace, env=env, check=False)
     assert built.returncode == 0, built.stdout + built.stderr
     stub = workspace / ".cerulion" / "python" / "cerulion-stubs" / "msgs" / "demo_pkg.pyi"
@@ -598,14 +626,7 @@ nodes:
 
 
 def test_cli_python_node_modify_lint_policies_and_state(tmp_path, build_dir):
-    env = os.environ.copy()
-    env[BUILD_DIR_ENV] = str(build_dir)
-    env.pop("CERULION_PYTHON", None)
-    env.pop("CERULION_PY_PATH", None)
-    env.pop("LD_LIBRARY_PATH", None)
-    env.pop("DYLD_LIBRARY_PATH", None)
-    env["PATH"] = f"{Path(PYTHON).parent}{os.pathsep}{env.get('PATH', '')}"
-    env["CERULION_LOGIN_GATE"] = "off"
+    env = _test_env(build_dir)
     _run(CLI, "workspace", "create", "ws", cwd=tmp_path, env=env)
     workspace = tmp_path / "ws"
 
