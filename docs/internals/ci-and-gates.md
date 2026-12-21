@@ -587,7 +587,7 @@ and the first condition that reaches `fromJSON('')` is an expression error that 
 The cache prune and save carry the `code` term too, because `runner.os` in their key would
 name the Linux namespace on a Linux leg, and `tools/scripts/ci_cache_policy_check.py` admits
 it as a conjunct of those two gates. On `main`, `test-linux-core-0` saves `Linux` and `test-macos-core-0` saves `macOS` under
-the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux`); when `vars.CACHE_SAVE_NAMESPACES`
+the workflow's default `CACHE_SAVE_NAMESPACES` (`macOS Linux py-macOS py-Linux`); when `vars.CACHE_SAVE_NAMESPACES`
 also names `macOS-shard1` and `macOS-shard2` (as in the live repository configuration),
 `crate-macos-cli-engine` shard 0 saves `macOS-shard1` and `crate-macos-vizd` shard 0 saves
 `macOS-shard2`. The parallel `crate-linux-*` and `crate-macos-*` parts restore from those
@@ -774,8 +774,14 @@ so a red reports a flake and blocks no merge. Its cache is restore-only (the mac
 archive).
 
 The `changes` job classifies a pull request's changed paths (rules and a
-`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into four
-outputs. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
+`--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into five
+outputs (`packaging`, `code`, `docs`, `pkgs`, and `python_macos`). `python_macos` is derived from
+`tools/scripts/ci_test_router.py --python-client` (from `crates/cerulion_py` metadata, the
+root-workspace `-p` builds in `ci.yml`'s `python-client` job, repo-root files read by
+`crates/cerulion_py/tests/*.py`, and `include_str!`/`include_bytes!`/`include!` targets in
+non-test closure Rust sources): `Python client (macos-latest)` runs on `push` to `main`,
+`workflow_dispatch`, and on `pull_request` / `merge_group` runs where `python_macos` is `true`,
+while `Python client (ubuntu-latest)` runs on every event as before. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
 that touches the packaging inputs themselves runs the 22-minute Debian and APT smoke,
 because those are the only pull requests that can break it and "caught on the merge to
 main" means a revert rather than a red check. EVERY job that `needs:` the classifier opens
@@ -1096,7 +1102,7 @@ restore-only.
 
 The policy is two workflow-level `env` values, each defaulting from a repository variable:
 
-* `CACHE_SAVE_NAMESPACES` (`${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux' }}`): the
+* `CACHE_SAVE_NAMESPACES` (`${{ vars.CACHE_SAVE_NAMESPACES || 'macOS Linux py-macOS py-Linux' }}`): the
   space-separated namespace tokens that may save, or `all`. A token is the key text between
   `cargo-` and the scope segment, with any `${{ steps.*.outputs.* }}` segment removed: `macOS`,
   `Linux` (shard 0 of each test job), `macOS-shard1`, `macOS-shard2` and `Linux-shard1` to
