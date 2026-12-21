@@ -474,6 +474,33 @@ fn send_unless_estop(lease: &EstopLease, send: &mut dyn FnMut()) -> bool {
     send_unless_blocked(lease, None, None, send) == SendGateOutcome::Sent
 }
 
+/// How old a single-shot `topic-publish` request may be when its frame is
+/// sent: the 300 ms deadman of the robot's teleop safety gate
+/// (`temi_safety_gate::DEADMAN_TIMEOUT`), which judges a command's age from
+/// its wire stamp. A single-shot frame is stamped with its request's
+/// admission time (see [`single_shot_stamp`]), so the gate counts the time the
+/// request spent here, and a request older than this at its send is refused
+/// instead of sent. The gate applies its own check when it reads the frame.
+const SINGLE_SHOT_MAX_AGE: Duration = Duration::from_millis(300);
+
+/// The wire stamp of a single-shot frame sent `age` after its request was
+/// admitted, when the transport clock reads `now_ns`: the admission time on
+/// that clock, so the frame's stamp keeps the request's age. `None` once
+/// `age` is past [`SINGLE_SHOT_MAX_AGE`], for a request refused unsent;
+/// exactly the limit is still in time, as it is for the safety gate.
+///
+/// `age` is measured on [`Instant`], the clock the production transport clock
+/// (`cerulion_core::clock::RealClock`) reads. A clock that reads less than
+/// `age` gives 0, which the gate drops as unstamped; a clock counted from boot
+/// never does.
+fn single_shot_stamp(now_ns: u64, age: Duration) -> Option<u64> {
+    if age > SINGLE_SHOT_MAX_AGE {
+        return None;
+    }
+    let age_ns = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+    Some(now_ns.saturating_sub(age_ns))
+}
+
 /// Minimum slice capacity for cached embedded injectors so routine teleop
 /// payloads share one publisher slot without churn.
 const CACHED_INJECTOR_MIN_SLICE_LEN: u32 = 4096;
@@ -526,7 +553,11 @@ impl TopicPublishVerb {
     }
 
     /// Reject server-side repeat loops (`times > 1`) so every teleop heartbeat
-    /// requires a fresh request from a connected desk.
+    /// requires a fresh request from a connected desk. Each frame is stamped
+    /// with its request's admission time on the transport clock, and a request
+    /// still unsent [`SINGLE_SHOT_MAX_AGE`] after admission is refused with
+    /// nothing published. Without an injected transport the verb publishes on
+    /// the process transport the same way.
     pub(crate) fn with_single_shot_only(mut self) -> Self {
         self.single_shot_only = true;
         self
@@ -546,6 +577,8 @@ impl TopicPublishVerb {
     }
 
     fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
+        // A single-shot request's admission: its age counts from here.
+        let admitted = self.single_shot_only.then(Instant::now);
         refuse_under_estop(&self.lease, TOPIC_PUBLISH)?;
         let provided_token = optional_fencing_token(args)?;
         let provided_lease_id = optional_lease_id(args)?;
@@ -623,9 +656,22 @@ impl TopicPublishVerb {
             format!("/{topic}")
         };
         let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
+        // A single-shot request always publishes through `publish_on_manager`,
+        // on the process transport when none is injected, so its frame keeps
+        // its admission age and expires from it.
+        let process_transport;
+        let manager = match &self.transport {
+            Some(manager) => Some(manager),
+            None if self.single_shot_only => {
+                process_transport = cerulion_core::TransportManager::get_or_init()
+                    .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
+                Some(&process_transport)
+            }
+            None => None,
+        };
         let deadline = Instant::now() + PUBLISH_DEADLINE;
         let mut send_stop: Option<Stop> = None;
-        let (report, stop) = if let Some(manager) = &self.transport {
+        let (report, stop) = if let Some(manager) = manager {
             crate::wire::wire_servable(
                 manager,
                 &canonical_topic,
@@ -661,6 +707,7 @@ impl TopicPublishVerb {
                         wait,
                         &walker,
                         &name,
+                        admitted,
                         running,
                         |send| match send_unless_blocked(
                             &self.lease,
@@ -877,6 +924,13 @@ fn ensure_cached_injector(
 /// running `local-transport` without a process-wide singleton), reusing one
 /// cached [`cerulion_core::transport::network::IngressInjector`] per topic
 /// and applying the same e-stop / lease `send_gate` per frame.
+///
+/// `admitted` is a single-shot request's admission. With it, the subscriber
+/// wait ends once the request is older than [`SINGLE_SHOT_MAX_AGE`], the
+/// frame is stamped with the admission time ([`single_shot_stamp`]) instead of
+/// its send time, and a request older than that limit when its frame is about
+/// to go out (checked under `send_gate`, so slot retries count) is refused
+/// unsent.
 #[allow(clippy::too_many_arguments)]
 fn publish_on_manager(
     manager: &TransportManager,
@@ -888,6 +942,7 @@ fn publish_on_manager(
     wait_subscribers: Duration,
     walker: &cerulion_core::codegen::FrameWalker,
     name: &str,
+    admitted: Option<Instant>,
     running: &AtomicBool,
     mut send_gate: impl FnMut(&mut dyn FnMut()),
 ) -> Result<publish::PubReport, VerbError> {
@@ -916,6 +971,9 @@ fn publish_on_manager(
     if !wait_subscribers.is_zero() {
         let wait_until = Instant::now() + wait_subscribers;
         while running.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < wait_until {
+            if admitted.is_some_and(|at| at.elapsed() > SINGLE_SHOT_MAX_AGE) {
+                break;
+            }
             let count = {
                 let guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
                 guard
@@ -952,6 +1010,7 @@ fn publish_on_manager(
         enum GateSendOutcome {
             Sent(ReinjectOutcome, usize),
             Retry,
+            Expired(Duration, usize),
         }
 
         let mut slot_retries = 0usize;
@@ -983,11 +1042,23 @@ fn publish_on_manager(
                         if cached.schema_hash == header.schema_hash
                             && cached.max_slice_len >= required_len =>
                     {
+                        let now_ns = manager.clock().now_ns();
+                        let timestamp_ns = match admitted.map(|at| at.elapsed()) {
+                            None => now_ns,
+                            Some(age) => match single_shot_stamp(now_ns, age) {
+                                Some(stamp_ns) => stamp_ns,
+                                None => {
+                                    let attached = cached.injector.subscriber_count().unwrap_or(0);
+                                    outcome = Some(GateSendOutcome::Expired(age, attached));
+                                    return;
+                                }
+                            },
+                        };
                         header.sequence = cached
                             .sequence
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                             .wrapping_add(1);
-                        header.timestamp_ns = manager.clock().now_ns();
+                        header.timestamp_ns = timestamp_ns;
                         header.write_to_buf(&mut frame[..WireHeader::SIZE]);
                         let before = cached.injector.subscriber_count().unwrap_or(0);
                         let reinject = cached.injector.reinject_raw(&frame);
@@ -1004,6 +1075,15 @@ fn publish_on_manager(
                 None => break None,
                 Some(GateSendOutcome::Sent(reinject, attached)) => {
                     break Some((reinject, attached));
+                }
+                Some(GateSendOutcome::Expired(age, attached)) => {
+                    return Err(VerbError::Unavailable(format!(
+                        "the request was {} ms old when its frame was about to be sent on '{topic}' \
+                         with {attached} subscriber(s) attached, past the {} ms single-shot \
+                         window, so nothing was published; send a fresh request",
+                        age.as_millis(),
+                        SINGLE_SHOT_MAX_AGE.as_millis()
+                    )));
                 }
                 Some(GateSendOutcome::Retry) => {
                     slot_retries += 1;
@@ -1911,6 +1991,7 @@ mod tests {
             Duration::from_secs(2),
             &walker,
             "std_msgs/String",
+            None,
             &running,
             |send| send(),
         )
@@ -1965,12 +2046,15 @@ mod tests {
                 } else {
                     r#"{"x":0.2,"y":0.0,"seq":1}"#
                 };
-                verb.execute(&json!({
-                    "topic": topic,
-                    "type": "std_msgs/msg/String",
-                    "message": {"data": payload},
-                    "wait_subscribers_s": 0.0
-                }))
+                execute_fresh(
+                    &verb,
+                    &json!({
+                        "topic": topic,
+                        "type": "std_msgs/msg/String",
+                        "message": {"data": payload},
+                        "wait_subscribers_s": 0.0
+                    }),
+                )
             }));
         }
 
@@ -2022,12 +2106,15 @@ mod tests {
         // Publish a wrong message type (std_msgs/Bool) first and prove it
         // populates the topic cache before the valid std_msgs/String publish
         // replaces it.
-        let wrong = verb.execute(&json!({
-            "topic": topic,
-            "type": "std_msgs/msg/Bool",
-            "message": {"data": true},
-            "wait_subscribers_s": 0.0
-        }));
+        let wrong = execute_fresh(
+            &verb,
+            &json!({
+                "topic": topic,
+                "type": "std_msgs/msg/Bool",
+                "message": {"data": true},
+                "wait_subscribers_s": 0.0
+            }),
+        );
         assert!(
             wrong.is_ok(),
             "initial std_msgs/Bool publish should populate the topic cache: {wrong:?}"
@@ -2035,14 +2122,16 @@ mod tests {
 
         // A valid std_msgs/String stop command immediately afterward must drop
         // any incompatible cached injector and succeed without slot exhaustion.
-        let ok = verb
-            .execute(&json!({
+        let ok = execute_fresh(
+            &verb,
+            &json!({
                 "topic": topic,
                 "type": "std_msgs/msg/String",
                 "message": {"data": "{\"x\":0.0,\"y\":0.0,\"seq\":1}"},
                 "wait_subscribers_s": 0.0
-            }))
-            .expect("valid std_msgs/String command must succeed after wrong-type publish");
+            }),
+        )
+        .expect("valid std_msgs/String command must succeed after wrong-type publish");
         assert_eq!(ok["frames"], 1);
 
         let mut string_frames = 0usize;
@@ -2083,6 +2172,7 @@ mod tests {
                 Duration::from_secs(3),
                 &walker,
                 "std_msgs/String",
+                None,
                 &running_a,
                 |send| send(),
             )
@@ -2116,6 +2206,7 @@ mod tests {
             Duration::ZERO,
             &walker,
             "std_msgs/Bool",
+            None,
             &running,
             |send| send(),
         )
@@ -2193,7 +2284,7 @@ mod tests {
                             "wait_subscribers_s": 0.0
                         })
                     };
-                    (is_stop, verb.execute(&args))
+                    (is_stop, execute_fresh(&verb, &args))
                 }));
             }
             for (i, handle) in handles.into_iter().enumerate() {
@@ -2230,6 +2321,7 @@ mod tests {
             Duration::ZERO,
             &walker,
             "std_msgs/String",
+            None,
             &running,
             |send| send(),
         )
@@ -2256,6 +2348,7 @@ mod tests {
                 Duration::ZERO,
                 &walker,
                 "std_msgs/String",
+                None,
                 &running_pub,
                 |send| {
                     if !synced {
@@ -2307,6 +2400,380 @@ mod tests {
         assert!(
             !matches!(l.lock().unwrap().estop(), EstopState::Clear),
             "e-stop latch must be engaged"
+        );
+    }
+
+    #[test]
+    fn a_single_shot_stamp_keeps_the_age_up_to_the_safety_gate_deadman() {
+        // Hand-written vectors: the gate keeps a command whose age is at most
+        // 300 ms and drops one older than that.
+        for (now_ns, age, expected) in [
+            (5_000_000_000u64, Duration::ZERO, Some(5_000_000_000u64)),
+            (
+                5_000_000_000,
+                Duration::from_millis(120),
+                Some(4_880_000_000),
+            ),
+            (
+                5_000_000_000,
+                Duration::from_nanos(299_999_999),
+                Some(4_700_000_001),
+            ),
+            (
+                5_000_000_000,
+                Duration::from_millis(300),
+                Some(4_700_000_000),
+            ),
+            (5_000_000_000, Duration::from_nanos(300_000_001), None),
+            (5_000_000_000, Duration::from_secs(2), None),
+            (5_000_000_000, Duration::MAX, None),
+            // A clock that reads less than the age saturates to the unstamped
+            // 0 the gate drops, never wrapping to a stamp in the future.
+            (100_000_000, Duration::from_millis(200), Some(0)),
+        ] {
+            assert_eq!(
+                single_shot_stamp(now_ns, age),
+                expected,
+                "now {now_ns} age {age:?}"
+            );
+        }
+    }
+
+    /// A subscriber on `topic` that attaches `attach_after` from now. Returns
+    /// the manager clock read just before it began to attach (no frame can
+    /// reach it, and no publisher can count it, before then) and the wire
+    /// stamp of every frame it reads during `listen_for`.
+    fn late_subscriber(
+        manager: Arc<TransportManager>,
+        topic: String,
+        attach_after: Duration,
+        listen_for: Duration,
+    ) -> std::thread::JoinHandle<(u64, Vec<u64>)> {
+        std::thread::spawn(move || {
+            std::thread::sleep(attach_after);
+            let attaching_ns = manager.clock().now_ns();
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("late subscriber attaches");
+            let until = Instant::now() + listen_for;
+            let mut stamps = Vec::new();
+            while Instant::now() < until {
+                sub.try_receive(|msg| stamps.push(msg.header().timestamp_ns))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (attaching_ns, stamps)
+        })
+    }
+
+    /// Long enough past the 300 ms window that a request refused at its
+    /// window end is refused before the late subscriber attaches.
+    const LATE_ATTACH: Duration = Duration::from_millis(700);
+
+    fn single_shot_verb(topic: &str) -> TopicPublishVerb {
+        TopicPublishVerb::new(lease())
+            .with_allowed_topics(BTreeSet::from([topic.to_string()]))
+            .with_single_shot_only()
+    }
+
+    fn movement_request(topic: &str) -> Value {
+        json!({
+            "topic": topic,
+            "type": "std_msgs/msg/String",
+            "message": {"data": "{\"x\":0.2,\"y\":0.0,\"seq\":1}"},
+            "wait_subscribers_s": 2.0
+        })
+    }
+
+    fn is_expired_refusal(err: &CerudError) -> bool {
+        matches!(err, CerudError::Verb(message) if message.starts_with("unavailable: ")
+            && message.contains("single-shot window, so nothing was published"))
+    }
+
+    fn assert_expired_refusal(err: CerudError, attached: usize) {
+        let message = err.to_string();
+        assert!(
+            is_expired_refusal(&err),
+            "expected the expired single-shot refusal, got: {message}"
+        );
+        let expected = format!(
+            "with {attached} subscriber(s) attached, past the 300 ms single-shot window, so \
+             nothing was published; send a fresh request"
+        );
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    /// Run `args` on `verb` as a desk does: a request refused as expired is
+    /// sent again fresh, a bounded number of times. For tests whose subject
+    /// is delivery under contention, where a loaded run can hold one request
+    /// past the window.
+    fn execute_fresh(verb: &TopicPublishVerb, args: &Value) -> CerudResult<Value> {
+        let mut attempts = 0;
+        loop {
+            match verb.execute(args) {
+                Err(err) if is_expired_refusal(&err) && attempts < 4 => attempts += 1,
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn a_movement_request_expires_before_a_safety_node_that_attaches_late() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_late_gate_{}", std::process::id());
+        let verb = single_shot_verb(&topic).with_transport(Arc::clone(&manager));
+        let gate = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            LATE_ATTACH,
+            Duration::from_millis(300),
+        );
+
+        let err = verb
+            .execute(&movement_request(&topic))
+            .expect_err("a request older than the deadman must not be published");
+        let (_, delivered) = gate.join().unwrap();
+
+        assert_expired_refusal(err, 0);
+        assert_eq!(
+            delivered,
+            Vec::<u64>::new(),
+            "the late safety node received the expired request as a fresh command"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_movement_request_expires_on_the_process_transport_when_none_is_injected() {
+        let manager = cerulion_core::TransportManager::get_or_init().expect("process transport");
+        let topic = format!("/embedded_late_gate_process_{}", std::process::id());
+        let verb = single_shot_verb(&topic);
+        let gate = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            LATE_ATTACH,
+            Duration::from_millis(300),
+        );
+
+        let err = verb
+            .execute(&movement_request(&topic))
+            .expect_err("a request older than the deadman must not be published");
+        let (_, delivered) = gate.join().unwrap();
+
+        assert_expired_refusal(err, 0);
+        assert_eq!(
+            delivered,
+            Vec::<u64>::new(),
+            "the late safety node received the expired request as a fresh command"
+        );
+    }
+
+    #[test]
+    fn a_movement_request_with_no_subscriber_expires_at_its_window_not_its_wait() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_no_gate_{}", std::process::id());
+        let verb = single_shot_verb(&topic).with_transport(Arc::clone(&manager));
+
+        let started = Instant::now();
+        let err = verb
+            .execute(&movement_request(&topic))
+            .expect_err("a request older than the deadman must not be published");
+        let elapsed = started.elapsed();
+
+        assert_expired_refusal(err, 0);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "the expired request kept waiting for {elapsed:?} of its 2 s subscriber wait"
+        );
+    }
+
+    #[test]
+    fn a_request_that_ages_out_inside_the_send_gate_is_refused_unsent() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_slow_gate_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let sub = manager
+            .create_subscriber(&topic)
+            .expect("subscriber attaches");
+        let injectors = SharedInjectorCache::default();
+        let running = AtomicBool::new(true);
+
+        let err = publish_on_manager(
+            &manager,
+            &injectors,
+            &topic,
+            r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":1}"}"#,
+            1,
+            Duration::ZERO,
+            Duration::ZERO,
+            &walker,
+            "std_msgs/String",
+            Some(Instant::now()),
+            &running,
+            |send| {
+                // The send gate is held past the window (a contended lease
+                // lock or slot retries) after the pre-send checks passed.
+                std::thread::sleep(Duration::from_millis(350));
+                send();
+            },
+        )
+        .expect_err("a request that aged out in the send gate must not be published");
+
+        match err {
+            VerbError::Unavailable(message) => assert!(
+                message
+                    .contains("with 1 subscriber(s) attached, past the 300 ms single-shot window"),
+                "{message}"
+            ),
+            other => panic!("expected an unavailable refusal, got {other:?}"),
+        }
+        let mut received = 0usize;
+        sub.try_receive(|_| received += 1).unwrap();
+        assert_eq!(received, 0, "the aged-out request reached the subscriber");
+        let slot = injector_slot_for(&injectors, &topic);
+        let sequence = slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the injector was cached")
+            .sequence
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            sequence, 0,
+            "the refused frame consumed a wire sequence number"
+        );
+    }
+
+    #[test]
+    fn a_prompt_request_is_delivered_stamped_with_its_admission_time() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_prompt_gate_{}", std::process::id());
+        let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+        let injectors = SharedInjectorCache::default();
+        let running = AtomicBool::new(true);
+        // Admit first, so the safety node attaches at least 50 ms later.
+        let before_ns = manager.clock().now_ns();
+        let admitted = Instant::now();
+        let after_ns = manager.clock().now_ns();
+        let gate = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(300),
+        );
+
+        let report = publish_on_manager(
+            &manager,
+            &injectors,
+            &topic,
+            r#"{"data":"{\"x\":0.2,\"y\":0.0,\"seq\":1}"}"#,
+            1,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            &walker,
+            "std_msgs/String",
+            Some(admitted),
+            &running,
+            |send| send(),
+        )
+        .expect("a request inside the window is published");
+        let (attaching_ns, delivered) = gate.join().unwrap();
+
+        assert_eq!(report.frames, 1);
+        assert_eq!(report.subscribers, 1);
+        assert_eq!(
+            delivered.len(),
+            1,
+            "the safety node must receive the request once: {delivered:?}"
+        );
+        let stamp_ns = delivered[0];
+        assert_ne!(stamp_ns, 0, "a zero stamp is dropped by the safety gate");
+        // The admission instant read onto the wire clock: inside the reads
+        // around it, give or take the two clocks' read skew.
+        let skew_ns = 1_000_000;
+        assert!(
+            (before_ns.saturating_sub(skew_ns)..=after_ns + skew_ns).contains(&stamp_ns),
+            "stamp {stamp_ns} is not the admission time ({before_ns}..={after_ns})"
+        );
+        assert!(
+            stamp_ns < attaching_ns,
+            "stamp {stamp_ns} is not before the safety node began to attach at {attaching_ns}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_movement_request_through_the_verb_is_stamped_before_its_wait() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_prompt_verb_{}", std::process::id());
+        let verb = single_shot_verb(&topic).with_transport(Arc::clone(&manager));
+        let called_ns = manager.clock().now_ns();
+        let gate = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        );
+
+        let result = verb
+            .execute(&movement_request(&topic))
+            .expect("a request inside the window is published");
+        let (attaching_ns, delivered) = gate.join().unwrap();
+
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["subscribers"], 1);
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        let stamp_ns = delivered[0];
+        assert!(
+            stamp_ns >= called_ns,
+            "stamp {stamp_ns} is before the request was made at {called_ns}"
+        );
+        // The frame went out only once the safety node attached, so a stamp
+        // from before it began to attach is the admission time, not the send
+        // time.
+        assert!(
+            stamp_ns < attaching_ns,
+            "stamp {stamp_ns} is not before the safety node began to attach at {attaching_ns}"
+        );
+    }
+
+    #[test]
+    fn a_repeatable_publish_still_waits_for_a_late_subscriber_and_stamps_its_send() {
+        // The daemon form of the verb (no single-shot limit) keeps its
+        // send-time stamp and its full subscriber wait; with the same late
+        // attach it is also the positive control for the refusal tests.
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/embedded_repeatable_{}", std::process::id());
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let gate = late_subscriber(
+            Arc::clone(&manager),
+            topic.clone(),
+            LATE_ATTACH,
+            Duration::from_millis(300),
+        );
+
+        let result = verb
+            .execute(&movement_request(&topic))
+            .expect("a repeatable publish waits out a late subscriber");
+        let (attaching_ns, delivered) = gate.join().unwrap();
+
+        assert_eq!(result["frames"], 1);
+        assert_eq!(result["subscribers"], 1);
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(
+            delivered[0] >= attaching_ns,
+            "a repeatable publish must stamp its send time, after the subscriber began to attach"
         );
     }
 }
