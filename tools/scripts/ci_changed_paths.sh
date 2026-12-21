@@ -825,6 +825,8 @@ workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
 pull_request;on;crates/cerulion_py/src/lib.rs|true
 pull_request;on;docs/python.md|true
+pull_request;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+pull_request;on;crates/cerulion_cli_engine/AGENTS.md|false
 pull_request;on;crates/cerulion_core/src/wire.rs|true
 pull_request;on;crates/cerulion_core/tests/replay_test.rs|false
 pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false

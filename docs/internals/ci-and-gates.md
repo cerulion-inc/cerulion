@@ -777,8 +777,9 @@ The `changes` job classifies a pull request's changed paths (rules and a
 `--self-test` table in `tools/scripts/ci_changed_paths.sh`, executed by `lint-gates`) into five
 outputs (`packaging`, `code`, `docs`, `pkgs`, and `python_macos`). `python_macos` is derived from
 `tools/scripts/ci_test_router.py --python-client` (from `crates/cerulion_py` metadata, the
-root-workspace `-p` builds in `ci.yml`'s `python-client` job, and repo-root files read by
-`crates/cerulion_py/tests/*.py`): `Python client (macos-latest)` runs on `push` to `main`,
+root-workspace `-p` builds in `ci.yml`'s `python-client` job, repo-root files read by
+`crates/cerulion_py/tests/*.py`, and `include_str!`/`include_bytes!`/`include!` targets in
+non-test closure Rust sources): `Python client (macos-latest)` runs on `push` to `main`,
 `workflow_dispatch`, and on `pull_request` / `merge_group` runs where `python_macos` is `true`,
 while `Python client (ubuntu-latest)` runs on every event as before. `packaging` only ever makes a job RUN that would otherwise skip: a pull request
 that touches the packaging inputs themselves runs the 22-minute Debian and APT smoke,
