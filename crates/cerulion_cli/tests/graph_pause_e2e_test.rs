@@ -716,6 +716,40 @@ fn a_virtual_time_run_cannot_be_paused_and_the_verb_says_why() {
     assert!(status.success(), "{status:?}");
 }
 
+fn parse_run_id_hex(run_id_str: &str) -> u128 {
+    u128::from_str_radix(run_id_str.trim_start_matches("0x"), 16)
+        .unwrap_or_else(|e| panic!("bad run_id '{run_id_str}': {e}"))
+}
+
+fn assert_pause_page_unlinked(tag: &str) {
+    use cerulion_core::pause_page::MappedPausePage;
+
+    let err = MappedPausePage::open_unowned(tag)
+        .expect_err("graceful exit must unlink this run's /cer_pau_ pause page");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let shm_file = cerulion_core::pause_page::pause_page_shm_name(tag)
+            .trim_start_matches('/')
+            .to_string();
+        assert!(
+            !Path::new("/dev/shm").join(&shm_file).exists(),
+            "/dev/shm/{shm_file} must not remain after graceful exit"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dev_shm_cer_entries() -> std::collections::BTreeSet<String> {
+    std::fs::read_dir("/dev/shm")
+        .expect("read /dev/shm")
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| name.starts_with("cer_"))
+        .collect()
+}
+
 /// Arm 7: a graceful single-process live `graph run` (real clock) unlinks its
 /// `/cer_pau_<hex>` POSIX SHM object on SIGINT exit even though
 /// `TransportManager`'s process-global `OnceLock` retains `PausableClock`.
@@ -738,9 +772,7 @@ fn graceful_single_process_live_exit_unlinks_pause_page() {
         SpawnExecutionMode::Default,
     );
     let run_id_str = wait_for_run_id(&home, Duration::from_secs(60));
-    let run_id = u128::from_str_radix(run_id_str.trim_start_matches("0x"), 16)
-        .unwrap_or_else(|e| panic!("bad run_id '{run_id_str}': {e}"));
-    let tag = pause_tag_for_run(run_id);
+    let tag = pause_tag_for_run(parse_run_id_hex(&run_id_str));
 
     // Wait until the live run has created its pause page (proving the control).
     let start = Instant::now();
@@ -764,18 +796,126 @@ fn graceful_single_process_live_exit_unlinks_pause_page() {
     );
     guard.finish().assert_clean();
 
-    let err = MappedPausePage::open_unowned(&tag)
-        .expect_err("graceful exit must unlink this run's /cer_pau_ pause page");
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    assert_pause_page_unlinked(&tag);
+}
+
+/// Arm 8: a graceful single-process `graph run --record` unlinks its
+/// `/cer_pau_<hex>` pause page on SIGINT exit.
+#[test]
+#[serial]
+fn graceful_single_process_record_exit_unlinks_pause_page() {
+    use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+
+    let mut run = Recorded::start(
+        "gpe2e8",
+        &["--single-process", "--local"],
+        SpawnExecutionMode::Default,
+        &[],
+    );
+    let tag = pause_tag_for_run(parse_run_id_hex(&run.run_id));
+    assert!(
+        MappedPausePage::open_unowned(&tag).is_ok(),
+        "control: single-process --record must hold a live pause page while running"
+    );
+
+    run.stop();
+    run.guard.finish().assert_clean();
+
+    assert_pause_page_unlinked(&tag);
+}
+
+/// Arm 9: a graceful default multi-process `graph run --record` unlinks the
+/// supervisor's `/cer_pau_<hex>` pause page on SIGINT exit.
+#[test]
+#[serial]
+fn graceful_multiprocess_record_exit_unlinks_pause_page() {
+    use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+
+    let mut run = Recorded::start("gpe2e9", &["--local"], SpawnExecutionMode::Default, &[]);
+    let tag = pause_tag_for_run(parse_run_id_hex(&run.run_id));
+    assert!(
+        MappedPausePage::open_unowned(&tag).is_ok(),
+        "control: multi-process --record must hold a live pause page while running"
+    );
+
+    run.stop();
+    run.guard.finish().assert_clean();
+
+    assert_pause_page_unlinked(&tag);
+}
+
+/// Arm 10: a clean `graph run --record` stopped with SIGINT followed by two
+/// `cerulion bag play --resim all --verify` runs leaves no `/cer_pau_<hex>`
+/// pause page behind (the by-design `cer_resim_` slot management segment is
+/// pinned separately by `replay_cli_test`).
+#[test]
+#[serial]
+fn record_plus_two_resims_leaves_no_pause_page() {
+    use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+
+    #[cfg(target_os = "linux")]
+    let before_cer = dev_shm_cer_entries();
+
+    let mut run = Recorded::start("gpe2ea", &["--local"], SpawnExecutionMode::Default, &[]);
+    let tag = pause_tag_for_run(parse_run_id_hex(&run.run_id));
+    assert!(
+        MappedPausePage::open_unowned(&tag).is_ok(),
+        "control: recorded run must hold a live pause page while running"
+    );
+
+    run.stop();
+    run.guard.finish().assert_clean();
+
+    for attempt in 1..=2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+            .args(["bag", "play"])
+            .arg(&run.bag)
+            .args(["--resim", "all", "--verify"])
+            .current_dir(run._tmp.path())
+            .env("CERULION_HOME", &run.home)
+            .env("CERULION_NETWORK", "off")
+            .env("NO_COLOR", "1")
+            .env_remove("CARGO_TARGET_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn cerulion bag play --resim");
+        assert!(
+            out.status.success(),
+            "resim #{attempt} must exit 0, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    assert_pause_page_unlinked(&tag);
+
+    let leftover_run_dirs: Vec<PathBuf> = std::fs::read_dir(run.home.join("runs"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        leftover_run_dirs.is_empty(),
+        "record + resims must leave no run directory under CERULION_HOME/runs: {leftover_run_dirs:?}"
+    );
 
     #[cfg(target_os = "linux")]
     {
-        let shm_file = cerulion_core::pause_page::pause_page_shm_name(&tag)
-            .trim_start_matches('/')
-            .to_string();
+        let after_cer = dev_shm_cer_entries();
+        let new_cer: Vec<&String> = after_cer.difference(&before_cer).collect();
+        let new_pause_pages: Vec<&&String> = new_cer
+            .iter()
+            .filter(|name| name.starts_with("cer_pau_"))
+            .collect();
+        // `cer_resim_` slot lock/management files are left by design for slot
+        // reuse (pinned by `two_resims_in_a_row_reuse_one_slot_and_leave_one_namespaces_files`);
+        // only `cer_pau_` entries are forbidden here.
         assert!(
-            !Path::new("/dev/shm").join(&shm_file).exists(),
-            "/dev/shm/{shm_file} must not remain after graceful exit"
+            new_pause_pages.is_empty(),
+            "no new cer_pau_ pause page may remain in /dev/shm after record + two resims; \
+             new cer_pau_={new_pause_pages:?}, all new cer_ entries={new_cer:?}"
         );
     }
 }
