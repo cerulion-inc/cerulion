@@ -1940,6 +1940,16 @@ jobs:
           CERULION_APP_RUNTIME_LIB="$PWD/crates/cerulion_android/android/runtime/target/debug/libcerulion_sample_runtime.so" \
             cargo test --timings -p cerulion_android --test jni_java_test -- --ignored --test-threads=1
 
+      - name: Temi V3 JVM adapter merge-gating tests
+        run: |
+          out="$RUNNER_TEMP/temi-jvm-tests"
+          rm -rf "$out" && mkdir -p "$out"
+          javac -d "$out" \
+            crates/cerulion_android/java/com/cerulion/android/temi/*.java \
+            crates/cerulion_android/java_tests/com/cerulion/android/temi/TemiPhase1BMergeGateTest.java
+          java -cp "$out" com.cerulion.android.temi.TemiPhase1BMergeGateTest
+          rm -rf "$out"
+
       - name: Collect the cargo timing reports
         if: always()
         timeout-minutes: 2
@@ -5961,7 +5971,7 @@ jobs:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
         run: |
           python3 -B tools/scripts/ci_built_tests.py phase wsd-fixtures -- cargo build --timings --locked -p cerulion_core -p test_node_cdylib -p test_node_params_no_symbol_cdylib --lib --test doc_inventory_discipline_test
-          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf cerulion_wsd
+          python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
@@ -6007,6 +6017,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_tf (selected: $SELECTED)"
+      - name: temi_safety_gate tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p temi_safety_gate
+      - name: selection marker, temi_safety_gate
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped temi_safety_gate (selected: $SELECTED)"
       - name: cerulion_wsd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_wsd
@@ -7769,7 +7788,7 @@ jobs:
       - name: Build misc-b package tests once and run their doctests
         env:
           CI_SELECTED_PACKAGES: ${{ needs.changes.outputs.pkgs }}
-        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf cerulion_wsd
+        run: python3 -B tools/scripts/ci_built_tests.py build --group packages cerulion_rcpd cerulion_dds cerulion-wire cerulion_mdns cerulion_tf temi_safety_gate cerulion_wsd
       - name: cerulion_rcpd tests
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_rcpd')
         run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p cerulion_rcpd
@@ -7815,6 +7834,15 @@ jobs:
           SELECTED: ${{ needs.changes.outputs.pkgs }}
         run: |
           echo "selection: skipped cerulion_tf (selected: $SELECTED)"
+      - name: temi_safety_gate tests
+        if: contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate')
+        run: python3 -B tools/scripts/ci_built_tests.py run -- cargo test -p temi_safety_gate
+      - name: selection marker, temi_safety_gate
+        if: ${{ !contains(fromJSON(needs.changes.outputs.pkgs), 'temi_safety_gate') }}
+        env:
+          SELECTED: ${{ needs.changes.outputs.pkgs }}
+        run: |
+          echo "selection: skipped temi_safety_gate (selected: $SELECTED)"
       - name: Build cerulion_wsd node fixtures (unified)
         if: contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_wsd')
         run: python3 -B tools/scripts/ci_built_tests.py phase wsd-fixtures -- cargo build --timings --locked -p cerulion_wsd -p cerulion_rcpd -p cerulion_dds -p cerulion-wire -p cerulion_mdns -p cerulion_tf -p test_node_cdylib -p test_node_params_no_symbol_cdylib --lib --test binary_smoke_test
