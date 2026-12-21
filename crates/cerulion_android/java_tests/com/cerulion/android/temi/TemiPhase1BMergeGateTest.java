@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.cerulion.android.temi;
 
-import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -220,8 +216,20 @@ public final class TemiPhase1BMergeGateTest {
         assertFloatEquals(0.2f, afterClear.applied.x, "x applied after clear");
     }
 
-    // 7. 3 MCAP topic contracts and JSON payloads
-    private static void test7ThreeMcapTopicsAndPayloads() {
+    // 7. Three teleop/state topic names and JSON payload serialization
+    //    (JVM only; real MCAP recording and frame decoding are verified by
+    //    crates/cerulion_android_remote/tests/teleop_merge_gates_test.rs).
+    private static void test7ThreeTopicJsonPayloadSerialization() {
+        assertEquals(
+                "/teleop/cmd_requested",
+                TemiRobotAdapter.TOPIC_CMD_REQUESTED,
+                "canonical cmd_requested topic");
+        assertEquals(
+                "/teleop/cmd_applied",
+                TemiRobotAdapter.TOPIC_CMD_APPLIED,
+                "canonical cmd_applied topic");
+        assertEquals("/temi/state", TemiRobotAdapter.TOPIC_TEMI_STATE, "canonical temi state topic");
+
         MockTemiRobot robot = new MockTemiRobot();
         AtomicLong clock = new AtomicLong(30_000_000_000L);
         TemiRobotAdapter adapter =
@@ -234,28 +242,40 @@ public final class TemiPhase1BMergeGateTest {
                 TemiRobotAdapter.TOPIC_CMD_REQUESTED, 0.20f, 0.05f, false, 5.0f, 0.5f, 9L);
         TemiRobotAdapter.TickResult res = adapter.tick();
 
-        Map<String, String> mcapFrameByTopic = new LinkedHashMap<>();
-        mcapFrameByTopic.put(
-                TemiRobotAdapter.TOPIC_CMD_REQUESTED,
-                "{\"x\":0.20,\"y\":0.05,\"smart\":false,\"tilt_angle_deg\":5.0,\"seq\":9}");
-        mcapFrameByTopic.put(TemiRobotAdapter.TOPIC_CMD_APPLIED, res.applied.toJson());
-        mcapFrameByTopic.put(TemiRobotAdapter.TOPIC_TEMI_STATE, res.state.toJson());
+        String appliedJson = res.applied.toJson();
+        assertTrue(
+                appliedJson.startsWith("{") && appliedJson.endsWith("}"),
+                "applied JSON is an object");
+        assertTrue(appliedJson.contains("\"x\":0.2000"), "applied JSON carries x");
+        assertTrue(appliedJson.contains("\"y\":0.0500"), "applied JSON carries y");
+        assertTrue(appliedJson.contains("\"smart\":true"), "applied JSON enforces smart=true");
+        assertTrue(appliedJson.contains("\"tilt_angle_deg\":5"), "applied JSON carries tilt_angle_deg");
+        assertTrue(appliedJson.contains("\"stop_movement\":false"), "applied JSON carries stop_movement");
+        assertTrue(
+                appliedJson.contains("\"precedence_rank\":6"),
+                "applied JSON carries active precedence_rank");
+        assertTrue(appliedJson.contains("\"seq\":9"), "applied JSON carries seq");
+        assertTrue(appliedJson.contains("\"stamp_ns\":30000000000"), "applied JSON carries stamp_ns");
 
-        List<String> expectedTopics =
-                Arrays.asList("/teleop/cmd_requested", "/teleop/cmd_applied", "/temi/state");
-        for (String topic : expectedTopics) {
-            assertTrue(mcapFrameByTopic.containsKey(topic), "missing MCAP topic " + topic);
-            assertTrue(
-                    mcapFrameByTopic.get(topic).startsWith("{")
-                            && mcapFrameByTopic.get(topic).endsWith("}"),
-                    "valid JSON payload on " + topic);
-        }
+        String stateJson = res.state.toJson();
         assertTrue(
-                mcapFrameByTopic.get(TemiRobotAdapter.TOPIC_CMD_APPLIED).contains("\"smart\":true"),
-                "applied payload enforces smart=true");
+                stateJson.startsWith("{") && stateJson.endsWith("}"), "state JSON is an object");
         assertTrue(
-                mcapFrameByTopic.get(TemiRobotAdapter.TOPIC_TEMI_STATE).contains("\"battery_level\":88"),
-                "state payload includes battery telemetry");
+                stateJson.contains("\"precedence_rank\":6"),
+                "state JSON carries active precedence_rank");
+        assertTrue(stateJson.contains("\"physical_estop\":false"), "state JSON carries physical_estop");
+        assertTrue(stateJson.contains("\"remote_estop\":false"), "state JSON carries remote_estop");
+        assertTrue(stateJson.contains("\"local_override\":false"), "state JSON carries local_override");
+        assertTrue(
+                stateJson.contains("\"safety_interlock\":false"),
+                "state JSON carries safety_interlock");
+        assertTrue(stateJson.contains("\"deadman_expired\":false"), "state JSON carries deadman_expired");
+        assertTrue(stateJson.contains("\"motion_halted\":false"), "state JSON carries motion_halted");
+        assertTrue(stateJson.contains("\"battery_level\":88"), "state JSON carries battery_level");
+        assertTrue(
+                stateJson.contains("\"charging_on_dock\":false"),
+                "state JSON carries charging_on_dock");
+        assertTrue(stateJson.contains("\"stamp_ns\":30000000000"), "state JSON carries stamp_ns");
     }
 
     // 8. Non-allowlisted OpsHost verbs and topics refused
@@ -287,7 +307,7 @@ public final class TemiPhase1BMergeGateTest {
                     TemiPhase1BMergeGateTest::test4DeadmanWatchdog300ms,
                     TemiPhase1BMergeGateTest::test5SixLevelPrecedence,
                     TemiPhase1BMergeGateTest::test6RemoteEstopEngageClearRoundTrip,
-                    TemiPhase1BMergeGateTest::test7ThreeMcapTopicsAndPayloads,
+                    TemiPhase1BMergeGateTest::test7ThreeTopicJsonPayloadSerialization,
                     TemiPhase1BMergeGateTest::test8NonAllowlistedVerbsAndTopicsRefused,
                 };
         for (int i = 0; i < tests.length; i++) {

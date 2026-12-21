@@ -26,8 +26,9 @@ use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use temi_safety_gate::{
     ManualClock, PrecedenceLevel, RemoteEstopSignal, SafetyGate, SafetyGateHandle,
-    SafetyInputsUpdate, TeleopCommandApplied, TeleopCommandRequested, TOPIC_CMD_APPLIED,
-    TOPIC_CMD_REQUESTED, TOPIC_REMOTE_ESTOP, TOPIC_SAFETY_INPUTS, TOPIC_TEMI_STATE,
+    SafetyInputsUpdate, TeleopCommandApplied, TeleopCommandRequested, TemiStateSnapshot,
+    TOPIC_CMD_APPLIED, TOPIC_CMD_REQUESTED, TOPIC_REMOTE_ESTOP, TOPIC_SAFETY_INPUTS,
+    TOPIC_TEMI_STATE,
 };
 use tempfile::tempdir;
 
@@ -651,30 +652,182 @@ nodes:
             "MCAP bag missing channel {expected}; found {channels:?}"
         );
     }
+    let decode_json_frame = |topic: &str, data: &[u8]| -> String {
+        assert!(
+            data.len() > WireHeader::SIZE,
+            "MCAP frame on {topic} too short ({} bytes)",
+            data.len()
+        );
+        let body = String::from_utf8_lossy(&data[WireHeader::SIZE..]);
+        let start = body
+            .find('{')
+            .unwrap_or_else(|| panic!("MCAP frame on {topic} missing '{{': {body:?}"));
+        let end = body
+            .rfind('}')
+            .unwrap_or_else(|| panic!("MCAP frame on {topic} missing '}}': {body:?}"));
+        body[start..=end].to_string()
+    };
+
     let mut msg_counts = std::collections::BTreeMap::new();
     let mut replay_gate = SafetyGate::new();
     let mut saw_replayed_remote_estop = false;
+    let mut saw_req_seq1 = false;
+    let mut saw_req_seq3 = false;
+    let mut saw_applied_clamped_seq1 = false;
+    let mut saw_applied_resumed_seq3 = false;
+    let mut saw_applied_remote_estop = false;
+    let mut saw_applied_deadman = false;
+    let mut saw_state_active = false;
+    let mut saw_state_remote_estop = false;
+    let mut saw_state_physical_estop = false;
     for msg in reader.messages().expect("iterate MCAP messages") {
         let msg = msg.expect("read MCAP message");
         *msg_counts.entry(msg.topic.clone()).or_insert(0usize) += 1;
-        if msg.topic == TOPIC_REMOTE_ESTOP && msg.data.len() > WireHeader::SIZE {
-            // Decode std_msgs/String payload by locating the JSON object.
-            let body = String::from_utf8_lossy(&msg.data[WireHeader::SIZE..]);
-            if let Some(start) = body.find('{') {
-                if let Some(end) = body.rfind('}') {
-                    if let Ok(sig) = serde_json::from_str::<RemoteEstopSignal>(&body[start..=end]) {
-                        replay_gate.set_remote_opshost_estop(sig.engaged);
-                        let (applied, _) = replay_gate.evaluate(msg.log_time);
-                        if sig.engaged {
-                            assert_eq!(applied.precedence, PrecedenceLevel::RemoteOpsHostEstop);
-                            assert!(applied.stop_movement);
-                            saw_replayed_remote_estop = true;
-                        }
-                    }
+        match msg.topic.as_str() {
+            TOPIC_CMD_REQUESTED => {
+                let raw = decode_json_frame(TOPIC_CMD_REQUESTED, &msg.data);
+                let req: TeleopCommandRequested = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                    panic!("undecodable {TOPIC_CMD_REQUESTED} MCAP frame: {e} ({raw:?})")
+                });
+                if req.seq == 1
+                    && (req.x - 1.25).abs() < 1e-6
+                    && (req.y - -2.0).abs() < 1e-6
+                    && !req.smart
+                    && req.tilt_angle_deg == Some(75.0)
+                {
+                    saw_req_seq1 = true;
+                }
+                if req.seq == 3
+                    && (req.x - 0.25).abs() < 1e-6
+                    && (req.y - 0.1).abs() < 1e-6
+                    && !req.smart
+                    && req.tilt_angle_deg == Some(-10.0)
+                {
+                    saw_req_seq3 = true;
                 }
             }
+            TOPIC_CMD_APPLIED => {
+                let raw = decode_json_frame(TOPIC_CMD_APPLIED, &msg.data);
+                let applied: TeleopCommandApplied =
+                    serde_json::from_str(&raw).unwrap_or_else(|e| {
+                        panic!("undecodable {TOPIC_CMD_APPLIED} MCAP frame: {e} ({raw:?})")
+                    });
+                assert!(
+                    applied.smart,
+                    "every recorded {TOPIC_CMD_APPLIED} frame must enforce smart=true: {applied:?}"
+                );
+                assert_eq!(applied.precedence_rank, applied.precedence.rank());
+                if applied.seq == 1
+                    && !applied.stop_movement
+                    && (applied.x - 0.50).abs() < 1e-6
+                    && (applied.y - -0.50).abs() < 1e-6
+                    && applied.tilt_angle_deg == Some(50)
+                    && applied.precedence == PrecedenceLevel::ActiveClampedTeleop
+                {
+                    saw_applied_clamped_seq1 = true;
+                }
+                if applied.seq == 3
+                    && !applied.stop_movement
+                    && (applied.x - 0.25).abs() < 1e-6
+                    && (applied.y - 0.1).abs() < 1e-6
+                    && applied.tilt_angle_deg == Some(-10)
+                    && applied.precedence == PrecedenceLevel::ActiveClampedTeleop
+                {
+                    saw_applied_resumed_seq3 = true;
+                }
+                if applied.stop_movement
+                    && applied.x == 0.0
+                    && applied.y == 0.0
+                    && applied.precedence == PrecedenceLevel::RemoteOpsHostEstop
+                {
+                    saw_applied_remote_estop = true;
+                }
+                if applied.stop_movement
+                    && applied.x == 0.0
+                    && applied.y == 0.0
+                    && applied.precedence == PrecedenceLevel::DeadmanWatchdogTimeout
+                {
+                    saw_applied_deadman = true;
+                }
+            }
+            TOPIC_TEMI_STATE => {
+                let raw = decode_json_frame(TOPIC_TEMI_STATE, &msg.data);
+                let state: TemiStateSnapshot = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                    panic!("undecodable {TOPIC_TEMI_STATE} MCAP frame: {e} ({raw:?})")
+                });
+                assert_eq!(state.precedence_rank, state.precedence.rank());
+                assert_eq!(state.motion_halted, state.precedence.halts_motion());
+                if state.precedence == PrecedenceLevel::ActiveClampedTeleop
+                    && !state.motion_halted
+                    && !state.deadman_expired
+                {
+                    saw_state_active = true;
+                }
+                if state.precedence == PrecedenceLevel::RemoteOpsHostEstop
+                    && state.motion_halted
+                    && state.conditions.remote_opshost_estop
+                {
+                    saw_state_remote_estop = true;
+                }
+                if state.precedence == PrecedenceLevel::PhysicalHardwareEstop
+                    && state.motion_halted
+                    && state.conditions.physical_hardware_estop
+                {
+                    saw_state_physical_estop = true;
+                }
+            }
+            TOPIC_REMOTE_ESTOP => {
+                let raw = decode_json_frame(TOPIC_REMOTE_ESTOP, &msg.data);
+                let sig: RemoteEstopSignal = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                    panic!("undecodable {TOPIC_REMOTE_ESTOP} MCAP frame: {e} ({raw:?})")
+                });
+                replay_gate.set_remote_opshost_estop(sig.engaged);
+                let (applied, _) = replay_gate.evaluate(msg.log_time);
+                if sig.engaged {
+                    assert_eq!(applied.precedence, PrecedenceLevel::RemoteOpsHostEstop);
+                    assert!(applied.stop_movement);
+                    saw_replayed_remote_estop = true;
+                }
+            }
+            _ => {}
         }
     }
+    assert!(
+        saw_req_seq1,
+        "recorded /teleop/cmd_requested missing clamped seq=1 request"
+    );
+    assert!(
+        saw_req_seq3,
+        "recorded /teleop/cmd_requested missing post-clear seq=3 request"
+    );
+    assert!(
+        saw_applied_clamped_seq1,
+        "recorded /teleop/cmd_applied missing clamped seq=1 (x=0.50, y=-0.50, tilt=50)"
+    );
+    assert!(
+        saw_applied_resumed_seq3,
+        "recorded /teleop/cmd_applied missing post-clear seq=3 (x=0.25, y=0.1, tilt=-10)"
+    );
+    assert!(
+        saw_applied_remote_estop,
+        "recorded /teleop/cmd_applied missing RemoteOpsHostEstop halt frame"
+    );
+    assert!(
+        saw_applied_deadman,
+        "recorded /teleop/cmd_applied missing DeadmanWatchdogTimeout halt frame"
+    );
+    assert!(
+        saw_state_active,
+        "recorded /temi/state missing ActiveClampedTeleop snapshot"
+    );
+    assert!(
+        saw_state_remote_estop,
+        "recorded /temi/state missing RemoteOpsHostEstop snapshot"
+    );
+    assert!(
+        saw_state_physical_estop,
+        "recorded /temi/state missing PhysicalHardwareEstop snapshot"
+    );
     assert!(
         saw_replayed_remote_estop,
         "recorded /temi/remote_estop must replay RemoteOpsHostEstop in a fresh gate"
