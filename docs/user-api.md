@@ -4532,6 +4532,12 @@ Even complete checkpoints do not enable multi-worker resume.
 | `CERULION_FLASHBACK_MAX_CAPTURES` | How many captures are kept (default **20**): the second cap, because a byte budget cannot bound inode churn or keep a listing readable. |
 | `CERULION_FLASHBACK_MAX_PER_HOUR` | Rolling-hour cap on captures taken (default **20**). The number every rate-cap refusal quotes; two of the budget are reserved for manual captures. |
 
+Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
+If the cooldown prevents a new stall from starting a capture, the recorder
+retries once at expiry unless the monitor has cleared that stall. A stall
+that joins an open capture gets no separate retry. A continuous stall does
+not repeat.
+
 ### Desk daemons
 
 `cerulion-netd` (the shared network/mirror daemon) and `cerulion-vizd` (the
