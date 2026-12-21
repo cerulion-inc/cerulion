@@ -650,13 +650,23 @@ fn run_bag(action: BagAction) -> CliResult<()> {
     use std::io::Write as _;
 
     match action {
-        BagAction::Info { bag } => {
+        BagAction::Info { bag, json } => {
             // Workspace-OPTIONAL: inside one, the schemas/ store lets a
             // channel's wire hash resolve to a real name so the banner can say
             // truthfully whether a viewer will render it.
             let ws = discover_workspace().ok();
             let schemas_dir = ws.as_ref().map(|w| w.schemas_dir.clone());
-            print!("{}", bag_cmd::bag_info(&bag, schemas_dir.as_deref())?);
+            if json {
+                print!(
+                    "{}",
+                    cerulion_cli_engine::bag_info_json::bag_info_json(
+                        &bag,
+                        schemas_dir.as_deref()
+                    )?
+                );
+            } else {
+                print!("{}", bag_cmd::bag_info(&bag, schemas_dir.as_deref())?);
+            }
             std::io::stdout().flush()?;
             Ok(())
         }
@@ -5516,6 +5526,7 @@ mod resim_flag_mapping_tests {
     fn a_non_play_action_carries_no_resim_flags() {
         assert!(play_flags_of(&BagAction::Info {
             bag: PathBuf::from("/tmp/b.mcap"),
+            json: false,
         })
         .is_none());
     }
@@ -5709,6 +5720,7 @@ mod is_resim_family_tests {
         // `bag info` / `bag record` carry no resim flags at all.
         assert!(!is_resim_family(&BagAction::Info {
             bag: PathBuf::from("/tmp/b.mcap"),
+            json: false,
         }));
     }
 }

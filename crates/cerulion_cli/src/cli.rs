@@ -2265,6 +2265,10 @@ pub enum BagAction {
             })
         ))]
         bag: PathBuf,
+        /// Print the bag summary, trigger, evidence, and replayability as one
+        /// JSON object on stdout instead of the human-readable report.
+        #[arg(long)]
+        json: bool,
     },
     /// Rewrite a bag whose embedded graph no longer parses into a NEW bag.
     ///

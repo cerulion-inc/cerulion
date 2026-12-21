@@ -2225,7 +2225,7 @@ pub enum StateRingsReading {
 /// directory is removed on a clean shutdown). Re-deriving anything here would be
 /// a second opinion formed from strictly less evidence, and the two surfaces
 /// could then disagree about one decision.
-fn read_state_rings(reader: &BagReader, finalized: bool) -> StateRingsReading {
+pub(crate) fn read_state_rings(reader: &BagReader, finalized: bool) -> StateRingsReading {
     match reader.attachment(RUN_JSON_ATTACHMENT) {
         Ok(Some(att)) => classify_state_rings_bytes(&att.data),
         Ok(None) if finalized => StateRingsReading::NotAnAttach,
@@ -2632,7 +2632,7 @@ pub enum StateCoverageReading {
 /// WARN-NEVER-REFUSE, the `record_coverage.json` precedent exactly: this is
 /// ADDITIVE reporting, so no failure here may turn a readable bag into an
 /// unreadable one.
-fn read_state_coverage(reader: &BagReader, finalized: bool) -> StateCoverageReading {
+pub(crate) fn read_state_coverage(reader: &BagReader, finalized: bool) -> StateCoverageReading {
     match reader.attachment(cerulion_bagd::STATE_COVERAGE_ATTACHMENT) {
         Ok(Some(att)) => match serde_json::from_slice::<cerulion_bagd::StateCoverage>(&att.data) {
             Ok(state) => StateCoverageReading::Present(Box::new(state)),
@@ -2857,7 +2857,7 @@ pub enum CoverageReading {
 /// precedent: coverage is ADDITIVE reporting, so no failure mode here may turn
 /// a readable bag into an unreadable one. Every arm answers a
 /// [`CoverageReading`] and `bag info` prints what it found.
-fn read_record_coverage(reader: &BagReader, finalized: bool) -> CoverageReading {
+pub(crate) fn read_record_coverage(reader: &BagReader, finalized: bool) -> CoverageReading {
     match reader.attachment(cerulion_bagd::RECORD_COVERAGE_ATTACHMENT) {
         Ok(Some(att)) => match serde_json::from_slice::<cerulion_bagd::RecordCoverage>(&att.data) {
             Ok(coverage) => CoverageReading::Present(coverage),
@@ -4106,7 +4106,7 @@ pub fn render_scan(
     out
 }
 
-fn open_bag(path: &Path) -> CliResult<BagReader> {
+pub(crate) fn open_bag(path: &Path) -> CliResult<BagReader> {
     if !path.exists() {
         return Err(CliError::Validation(format!(
             "bag '{}' does not exist",
