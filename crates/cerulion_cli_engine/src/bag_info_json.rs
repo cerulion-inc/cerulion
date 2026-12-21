@@ -455,6 +455,31 @@ pub enum TraceReading {
     Unreadable(String),
 }
 
+/// Summary of worker trace manifests (`__cerulion/trace_manifest_rank<N>.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceManifestsReading {
+    /// Bag is not finalized so attachments could not be read.
+    IndexUnreadable,
+    /// No worker trace manifest attachment is present (excluding the `u32::MAX`
+    /// departure sentinel).
+    Missing,
+    /// One or more trace manifest attachments are invalid (non-integer rank,
+    /// duplicate rank, or invalid JSON).
+    Invalid(String),
+    /// Worker ranks are not contiguous `0..=max`.
+    Gap {
+        /// First missing rank in `0..=max`.
+        missing_rank: u32,
+        /// Present worker ranks, ascending.
+        present: Vec<u32>,
+    },
+    /// Contiguous, valid worker trace manifests `0..=k-1`.
+    Valid {
+        /// Contiguous worker ranks, ascending.
+        worker_ranks: Vec<u32>,
+    },
+}
+
 /// All facts extracted from a bag, fed into [`evaluate_bag_info`].
 #[derive(Debug, Clone)]
 pub struct BagInfoInputs {
@@ -478,6 +503,8 @@ pub struct BagInfoInputs {
     pub coordination: Option<RecordedCoordination>,
     /// Scheduler trace channel reading.
     pub trace: TraceReading,
+    /// Worker trace manifest attachments reading.
+    pub trace_manifests: TraceManifestsReading,
 }
 
 /// Inspect a bag on disk and build a structured [`BagInfoReport`].
@@ -518,6 +545,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
     let graph = read_graph_attachment(&reader, scan.finalized);
     let coordination = read_coordination(&reader, scan.finalized);
     let trace = read_trace_summary(&reader, scan.finalized);
+    let trace_manifests = read_trace_manifests(&reader, scan.finalized);
 
     Ok(evaluate_bag_info(BagInfoInputs {
         bag_path: path.display().to_string(),
@@ -530,6 +558,7 @@ pub fn bag_info_report(path: &Path, schemas_dir: Option<&Path>) -> CliResult<Bag
         graph,
         coordination,
         trace,
+        trace_manifests,
     }))
 }
 
@@ -641,6 +670,83 @@ fn read_trace_summary(reader: &BagReader, finalized: bool) -> TraceReading {
     }
 }
 
+/// Mirror `replay_cmd::load_trace_manifests`'s file-level contract:
+/// non-empty worker ranks (excluding `DEPARTURE_RING_RANK`), valid integer rank
+/// suffixes, no duplicate ranks, contiguous `0..=max`, and valid `TraceManifest`
+/// JSON for every worker rank.
+fn read_trace_manifests(reader: &BagReader, finalized: bool) -> TraceManifestsReading {
+    use crate::replay_cmd::{
+        TraceManifest, DEPARTURE_RING_RANK, TRACE_MANIFEST_PREFIX, TRACE_MANIFEST_SUFFIX,
+    };
+
+    if !finalized {
+        return TraceManifestsReading::IndexUnreadable;
+    }
+    let attachments = match reader.attachments() {
+        Ok(a) => a,
+        Err(_) => return TraceManifestsReading::IndexUnreadable,
+    };
+    let manifests: Vec<_> = attachments
+        .iter()
+        .filter(|a| {
+            a.name.starts_with(TRACE_MANIFEST_PREFIX) && a.name.ends_with(TRACE_MANIFEST_SUFFIX)
+        })
+        .collect();
+    if manifests.is_empty() {
+        return TraceManifestsReading::Missing;
+    }
+
+    let mut ranked: Vec<(u32, &cerulion_bag::BagAttachment)> = Vec::with_capacity(manifests.len());
+    for m in &manifests {
+        let rank_segment =
+            &m.name[TRACE_MANIFEST_PREFIX.len()..m.name.len() - TRACE_MANIFEST_SUFFIX.len()];
+        let Ok(rank) = rank_segment.parse::<u32>() else {
+            return TraceManifestsReading::Invalid(format!(
+                "attachment `{}` has non-integer rank `{rank_segment}`",
+                m.name
+            ));
+        };
+        ranked.push((rank, m));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+    if let Some(pair) = ranked.windows(2).find(|w| w[0].0 == w[1].0) {
+        return TraceManifestsReading::Invalid(format!(
+            "duplicate trace manifest for rank {} (`{}` and `{}`)",
+            pair[0].0, pair[0].1.name, pair[1].1.name
+        ));
+    }
+
+    let worker_ranks: Vec<u32> = ranked
+        .iter()
+        .map(|(r, _)| *r)
+        .filter(|r| *r != DEPARTURE_RING_RANK)
+        .collect();
+    if worker_ranks.is_empty() {
+        return TraceManifestsReading::Missing;
+    }
+    if let Some(missing_rank) = cerulion_core::trace_ring::first_rank_manifest_gap(&worker_ranks) {
+        return TraceManifestsReading::Gap {
+            missing_rank,
+            present: worker_ranks,
+        };
+    }
+
+    for (rank, m) in &ranked {
+        if *rank == DEPARTURE_RING_RANK {
+            continue;
+        }
+        if let Err(e) = serde_json::from_slice::<TraceManifest>(&m.data) {
+            return TraceManifestsReading::Invalid(format!(
+                "attachment `{}` failed to parse as trace manifest JSON: {e}",
+                m.name
+            ));
+        }
+    }
+
+    TraceManifestsReading::Valid { worker_ranks }
+}
+
 /// PURE: evaluate extracted bag facts into the stable [`BagInfoReport`].
 #[must_use]
 pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
@@ -655,6 +761,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         graph,
         coordination,
         trace,
+        trace_manifests,
     } = inputs;
 
     let kind = if !scan.finalized {
@@ -707,6 +814,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &graph,
         coordination.as_ref(),
         &trace,
+        &trace_manifests,
     );
     let (replayability, limiting_reason) = evaluate_replayability(
         &scan,
@@ -715,6 +823,7 @@ pub fn evaluate_bag_info(inputs: BagInfoInputs) -> BagInfoReport {
         &graph,
         coordination.as_ref(),
         &trace,
+        &trace_manifests,
     );
     let next_step = choose_next_step(&bag_path, &replayability);
     let unknowns = build_unknowns(
@@ -832,6 +941,7 @@ fn build_evidence(
     graph: &GraphAttachmentReading,
     coordination: Option<&RecordedCoordination>,
     trace: &TraceReading,
+    trace_manifests: &TraceManifestsReading,
 ) -> Vec<EvidenceItem> {
     let mut items = Vec::new();
 
@@ -1022,6 +1132,47 @@ fn build_evidence(
         TraceReading::IndexUnreadable => {}
     }
 
+    match trace_manifests {
+        TraceManifestsReading::Valid { worker_ranks } => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "valid".to_string(),
+                detail: format!(
+                    "{} worker trace manifest(s) present (contiguous ranks 0..={}).",
+                    worker_ranks.len(),
+                    worker_ranks.last().copied().unwrap_or(0)
+                ),
+            });
+        }
+        TraceManifestsReading::Missing => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "missing".to_string(),
+                detail: "No worker trace manifest attachment is present.".to_string(),
+            });
+        }
+        TraceManifestsReading::Invalid(why) => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "invalid".to_string(),
+                detail: why.clone(),
+            });
+        }
+        TraceManifestsReading::Gap {
+            missing_rank,
+            present,
+        } => {
+            items.push(EvidenceItem {
+                source: "__cerulion/trace_manifest_rank*.json".to_string(),
+                fact: "rank_gap".to_string(),
+                detail: format!(
+                    "Worker trace manifests are missing rank {missing_rank} (present: {present:?})."
+                ),
+            });
+        }
+        TraceManifestsReading::IndexUnreadable => {}
+    }
+
     match state_coverage {
         StateCoverageReading::Present(sc) => {
             let complete_nodes = sc.nodes.values().filter(|n| n.anchors_complete > 0).count();
@@ -1074,6 +1225,12 @@ fn build_evidence(
             if pre_close_incomplete {
                 detail.push_str(", pre-close drain incomplete");
             }
+            if cov.enumeration_failures > 0 {
+                detail.push_str(&format!(
+                    ", {} failed enumeration scan(s)",
+                    cov.enumeration_failures
+                ));
+            }
             detail.push('.');
             items.push(EvidenceItem {
                 source: cerulion_bagd::RECORD_COVERAGE_ATTACHMENT.to_string(),
@@ -1114,6 +1271,7 @@ fn evaluate_replayability(
     graph: &GraphAttachmentReading,
     coordination: Option<&RecordedCoordination>,
     trace: &TraceReading,
+    trace_manifests: &TraceManifestsReading,
 ) -> (ReplayabilityReport, Option<LimitingReason>) {
     if !scan.finalized {
         let report = ReplayabilityReport {
@@ -1256,6 +1414,80 @@ fn evaluate_replayability(
         }
         GraphAttachmentReading::Valid { .. } => {}
     }
+
+    // Gate 2b: worker trace manifests (`__cerulion/trace_manifest_rank<N>.json`),
+    // matching `replay_cmd::load_trace_manifests` (runs after graph.yaml and
+    // before the trace walk).
+    let worker_rank_count = match trace_manifests {
+        TraceManifestsReading::Valid { worker_ranks } => worker_ranks.len(),
+        TraceManifestsReading::Missing | TraceManifestsReading::IndexUnreadable => {
+            let msg = "Bag carries no worker trace manifest (`__cerulion/trace_manifest_rank0.json`); `cerulion bag play --resim` requires node-index mappings to re-execute.".to_string();
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "missing_trace_manifest".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceManifestsReading::Invalid(why) => {
+            let msg = format!(
+                "Worker trace manifest is invalid ({why}); `cerulion bag play --resim` refuses invalid trace manifests."
+            );
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "invalid_trace_manifest".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+        TraceManifestsReading::Gap {
+            missing_rank,
+            present,
+        } => {
+            let msg = format!(
+                "Worker trace manifests are non-contiguous: missing rank {missing_rank} (present: {present:?}); `cerulion bag play --resim` refuses rank gaps."
+            );
+            return (
+                ReplayabilityReport {
+                    play_recorded_messages,
+                    rerun_from_start: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                    resume_saved_window: ModeAssessment {
+                        status: CapabilityStatus::Unsupported,
+                        reason: msg.clone(),
+                    },
+                },
+                Some(LimitingReason {
+                    code: "trace_manifest_gap".to_string(),
+                    message: msg,
+                }),
+            );
+        }
+    };
 
     // Gate 3: scheduler trace channel
     let (departure_records, rank_first_steps, rank_last_boundary_target_ns) = match trace {
@@ -1579,6 +1811,7 @@ fn evaluate_replayability(
                         starts_at_step_0,
                         min_first_step,
                         is_free_run,
+                        worker_rank_count,
                         state_coverage,
                     )
                 }
@@ -1590,6 +1823,7 @@ fn evaluate_replayability(
                 starts_at_step_0,
                 min_first_step,
                 is_free_run,
+                worker_rank_count,
                 state_coverage,
             )
         }
@@ -1601,6 +1835,7 @@ fn evaluate_without_flashback_verdict(
     starts_at_step_0: bool,
     min_first_step: u64,
     is_free_run: bool,
+    worker_rank_count: usize,
     state_coverage: &StateCoverageReading,
 ) -> (ReplayabilityReport, Option<LimitingReason>) {
     if starts_at_step_0 {
@@ -1627,8 +1862,10 @@ fn evaluate_without_flashback_verdict(
         ),
     };
 
-    if is_free_run {
-        let msg = "Mid-run resume of free-run recordings is not supported.".to_string();
+    if is_free_run && worker_rank_count > 1 {
+        let msg = format!(
+            "Mid-run resume of multi-worker free-run recordings ({worker_rank_count} worker ranks) is not supported."
+        );
         return (
             ReplayabilityReport {
                 play_recorded_messages,
@@ -1823,6 +2060,12 @@ fn build_unknowns(
                 "Live-service enumeration did not run during recording, so unrecorded live topics on the machine are unknown.".to_string(),
             );
         }
+        CoverageReading::Present(cov) if cov.enumeration_failures > 0 => {
+            unknowns.push(format!(
+                "{} live-topic enumeration scan(s) failed during recording, so the list of unrecorded live topics may be incomplete.",
+                cov.enumeration_failures
+            ));
+        }
         CoverageReading::Present(_) => {}
     }
 
@@ -1904,6 +2147,9 @@ mod tests {
                 departure_records: 0,
                 rank_first_steps: BTreeMap::from([(0, 0)]),
                 rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
+            },
+            trace_manifests: TraceManifestsReading::Valid {
+                worker_ranks: vec![0],
             },
         }
     }
@@ -2625,6 +2871,139 @@ mod tests {
             serde_json::to_value(NextStepAction::ReRecord).unwrap(),
             "re_record"
         );
+    }
+
+    #[test]
+    fn missing_invalid_and_gap_trace_manifests_block_reexecution() {
+        let mut missing = base_inputs();
+        missing.trace_manifests = TraceManifestsReading::Missing;
+        let r_missing = evaluate_bag_info(missing);
+        assert_eq!(
+            r_missing.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_missing.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_missing.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("missing_trace_manifest")
+        );
+
+        let mut invalid = base_inputs();
+        invalid.trace_manifests = TraceManifestsReading::Invalid("bad json".to_string());
+        let r_invalid = evaluate_bag_info(invalid);
+        assert_eq!(
+            r_invalid.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("invalid_trace_manifest")
+        );
+
+        let mut gap = base_inputs();
+        gap.trace_manifests = TraceManifestsReading::Gap {
+            missing_rank: 1,
+            present: vec![0, 2],
+        };
+        let r_gap = evaluate_bag_info(gap);
+        assert_eq!(
+            r_gap.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("trace_manifest_gap")
+        );
+    }
+
+    #[test]
+    fn single_rank_free_run_mid_run_evaluates_checkpoints_while_multi_rank_refuses() {
+        let mut single = base_inputs();
+        single.coordination = Some(RecordedCoordination::FreeRun);
+        single.trace = TraceReading::Present {
+            records: 30,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 40)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
+        };
+        single.trace_manifests = TraceManifestsReading::Valid {
+            worker_ranks: vec![0],
+        };
+        let mut sc = StateCoverage {
+            version: 1,
+            attached_mid_run: true,
+            armed: None,
+            rings_declared: 1,
+            ring_ranks: BTreeMap::new(),
+            state_record_format_version: Some(1),
+            ranks_discovered: vec![0],
+            ranks_missing: Vec::new(),
+            rings_unavailable: BTreeMap::new(),
+            records: 2,
+            head_records_discarded: 0,
+            malformed_records: 0,
+            foreign_run_records: 0,
+            nodes: BTreeMap::new(),
+            unattributed_indices: BTreeMap::new(),
+        };
+        sc.nodes.insert(
+            "controller".to_string(),
+            StateNodeCoverage {
+                ring: "r0".to_string(),
+                node_idx: Some(0),
+                anchors_complete: 2,
+                anchors_torn: 0,
+                anchors_skipped: 0,
+                anchors_skipped_after_complete: 0,
+                skip_causes: BTreeMap::new(),
+                last_complete_step: Some(39),
+                bytes: 64,
+            },
+        );
+        single.state_coverage = StateCoverageReading::Present(Box::new(sc));
+
+        let r_single = evaluate_bag_info(single.clone());
+        assert_eq!(
+            r_single.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            r_single.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("checkpoint_step_unverified")
+        );
+
+        let mut multi = single;
+        multi.trace_manifests = TraceManifestsReading::Valid {
+            worker_ranks: vec![0, 1],
+        };
+        let r_multi = evaluate_bag_info(multi);
+        assert_eq!(
+            r_multi.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            r_multi.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("free_run_resume_unsupported")
+        );
+    }
+
+    #[test]
+    fn enumeration_failures_appear_in_evidence_and_unknowns_even_when_enumerated() {
+        let cov = RecordCoverage {
+            version: 1,
+            enumerated: true,
+            enumeration_failures: 2,
+            ..Default::default()
+        };
+        let mut inputs = base_inputs();
+        inputs.coverage = CoverageReading::Present(cov);
+        let report = evaluate_bag_info(inputs);
+        let cov_ev = report
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(cov_ev.fact, "incomplete");
+        assert!(cov_ev.detail.contains("2 failed enumeration scan(s)"));
+        assert!(report
+            .unknowns
+            .iter()
+            .any(|u| u.contains("2 live-topic enumeration scan(s) failed")));
     }
 
     #[test]

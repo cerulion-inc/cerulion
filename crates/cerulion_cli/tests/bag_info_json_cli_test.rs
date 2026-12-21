@@ -52,6 +52,10 @@ fn valid_graph_yaml() -> &'static [u8] {
     b"name: trace-demo\nnodes:\n  - id: probe\n    type: probe_node\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n"
 }
 
+fn valid_trace_manifest_rank0() -> &'static [u8] {
+    br#"{"node_ids":["probe"]}"#
+}
+
 fn frame_bytes(seq: u32, ts_ns: u64, schema_hash: u64) -> Vec<u8> {
     let mut buf = vec![0u8; WireHeader::SIZE + 8];
     let mut hdr = WireHeader::new(schema_hash, seq, ts_ns);
@@ -162,6 +166,11 @@ fn flashback_mid_run_capture_with_checkpoint_reports_trigger_and_resume_supporte
         &[
             ("graph.yaml", "application/yaml", valid_graph_yaml()),
             (
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                valid_trace_manifest_rank0(),
+            ),
+            (
                 "__cerulion/flashback.json",
                 "application/json",
                 flashback_json.to_string().as_bytes(),
@@ -256,6 +265,11 @@ fn short_flashback_without_checkpoint_supports_rerun_from_start() {
         &[
             ("graph.yaml", "application/yaml", valid_graph_yaml()),
             (
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                valid_trace_manifest_rank0(),
+            ),
+            (
                 "__cerulion/flashback.json",
                 "application/json",
                 flashback_json.to_string().as_bytes(),
@@ -311,6 +325,11 @@ fn mid_run_flashback_without_checkpoint_reports_limiting_reason_and_play_next_st
         &[100, 101],
         &[
             ("graph.yaml", "application/yaml", valid_graph_yaml()),
+            (
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                valid_trace_manifest_rank0(),
+            ),
             (
                 "__cerulion/flashback.json",
                 "application/json",
@@ -412,7 +431,14 @@ fn legacy_fuse_key_in_recorded_graph_yaml_is_accepted() {
         &bag,
         &[(1, 10_000_000), (2, 20_000_000)],
         &[0, 1],
-        &[("graph.yaml", "application/yaml", legacy_graph)],
+        &[
+            ("graph.yaml", "application/yaml", legacy_graph),
+            (
+                "__cerulion/trace_manifest_rank0.json",
+                "application/json",
+                valid_trace_manifest_rank0(),
+            ),
+        ],
         true,
     );
 
@@ -423,4 +449,21 @@ fn legacy_fuse_key_in_recorded_graph_yaml_is_accepted() {
         "supported"
     );
     assert!(json["limiting_reason"].is_null());
+
+    // Without a worker trace manifest, re-execution must be reported unsupported.
+    let no_manifest = tmp.path().join("no_trace_manifest.mcap");
+    write_bag(
+        &no_manifest,
+        &[(1, 10_000_000), (2, 20_000_000)],
+        &[0, 1],
+        &[("graph.yaml", "application/yaml", valid_graph_yaml())],
+        true,
+    );
+    let out_nm = run_cli(&["bag", "info", no_manifest.to_str().unwrap(), "--json"]);
+    let json_nm = parse_json(&out_nm);
+    assert_eq!(
+        json_nm["replayability"]["rerun_from_start"]["status"],
+        "unsupported"
+    );
+    assert_eq!(json_nm["limiting_reason"]["code"], "missing_trace_manifest");
 }
