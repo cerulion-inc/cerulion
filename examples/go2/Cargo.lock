@@ -578,8 +578,11 @@ version = "0.1.0"
 dependencies = [
  "byteorder",
  "cdr-encoding",
+ "cerulion_core",
+ "dds_bridge",
  "ros2-client",
  "serde",
+ "serde_yaml",
  "thiserror 2.0.18",
  "tracing",
 ]
