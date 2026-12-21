@@ -20,7 +20,10 @@ User-facing recording docs live in `docs/bag.md`.
   metadata, and `node_inputs`, each native node's inputs with the
   backpressure and depth the run's topology reads them with
   (`replay_engine::node_input_queues`), and `env_names_left_out`, the count of names `env.json` left out
-  for not being valid UTF-8), `record_health.json` (per-topic drain health),
+  for not being valid UTF-8), `record_health.json` (per-topic drain health;
+  Flashback captures carry `capture_recorder_health.json` with cumulative
+  recorder-lifetime counts snapshotted at capture close, matching `--record`
+  accounting rather than only frames retained inside the rolling window),
   `record_coverage.json` (what was and was not recorded, and why), plus
   `graph.yaml` and `env.json` for replay.
 - The bag's `env.json` attachment and the run directory's `env.json` are
