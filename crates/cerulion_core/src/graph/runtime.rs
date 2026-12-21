@@ -7391,13 +7391,16 @@ impl GraphRuntime {
                 }
             }
         } else if let Some(budget_bytes) = cross_process.flashback_tap_budget_bytes {
-            // Window-only Flashback tap ceiling provisioning: raise graph-owned
-            // SingleWriter topics to the slice-aware Flashback service ceiling
-            // (bounded by both budget_bytes / slot and FLASHBACK_TAP_BUFFER_CEILING_CAP)
-            // and arm a create-leg-only buffer floor on External topics so a
-            // consumer graph booting before a foreign publisher does not pin a
-            // discovered/dynamic topic at 16 slots. Multi topics keep the shared
-            // cross-graph MULTI_TOPIC_BUFFER_CEILING. Non-Flashback graphs leave
+            // Window-only Flashback tap ceiling provisioning: set a create-leg-only
+            // buffer floor on graph-owned SingleWriter topics (slice-aware, bounded
+            // by both budget_bytes / slot and FLASHBACK_TAP_BUFFER_CEILING_CAP) and
+            // on External topics (FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR) so a
+            // newly-created topic gets a deep Flashback queue while neither path
+            // raises the mandatory OPEN minimum above the non-Flashback requirement.
+            // That preserves consumer-first startup (a producer graph still attaches
+            // cleanly when a separate consumer graph or CLI tool created the topic
+            // first at a shallower buffer). Multi topics keep the shared cross-graph
+            // MULTI_TOPIC_BUFFER_CEILING. Non-Flashback graphs leave
             // flashback_tap_budget_bytes None and are unaffected.
             let max_slice_len_hint = build_max_slice_len_hints();
             for (topic, cfg) in topic_configs.iter_mut() {
@@ -7409,18 +7412,19 @@ impl GraphRuntime {
                             .unwrap_or(crate::graph::config::DEFAULT_MAX_SLICE_LEN);
                         let tap_ceiling =
                             crate::transport::flashback_service_buffer_ceiling(budget_bytes, msl);
-                        let before = cfg.subscriber_max_buffer_size;
-                        cfg.subscriber_max_buffer_size =
-                            cfg.subscriber_max_buffer_size.max(tap_ceiling);
-                        if cfg.subscriber_max_buffer_size != before {
+                        let before = cfg.create_subscriber_max_buffer_size();
+                        cfg.create_buffer_floor =
+                            Some(cfg.create_buffer_floor.unwrap_or(0).max(tap_ceiling));
+                        let after = cfg.create_subscriber_max_buffer_size();
+                        if after != before {
                             tracing::debug!(
                                 graph = %config.identity(),
                                 topic = %topic,
                                 from = before,
-                                to = cfg.subscriber_max_buffer_size,
+                                to = after,
                                 budget_bytes,
                                 max_slice_len = msl,
-                                "raised window-only Flashback topic buffer ceiling"
+                                "raised window-only Flashback topic create buffer ceiling"
                             );
                         }
                     }

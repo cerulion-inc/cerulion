@@ -665,8 +665,10 @@ fn window_only_flashback_raises_tap_ceiling_while_non_flashback_stays_stock() {
         FLASHBACK_TAP_BUFFER_CEILING_CAP,
         "window-only Flashback tap must open at the raised 1024 ceiling, not clamp to 16"
     );
-    // Burst 40 frames (> 16 stock ceiling) without draining; all 40 survive.
-    for _ in 0..40 {
+    // Burst 40 frames (> 16 stock ceiling) without draining; every single
+    // published frame must survive with zero head, middle, or tail loss.
+    const BURST_FRAMES: usize = 40;
+    for _ in 0..BURST_FRAMES {
         clock.advance_ms(10);
         runtime.run_live_step_once_for_test(Duration::from_millis(10));
     }
@@ -681,14 +683,10 @@ fn window_only_flashback_raises_tap_ceiling_while_non_flashback_stays_stock() {
             seqs.push(sample.wire_header().expect("header").sequence);
         }
     }
-    assert!(
-        seqs.len() > 16,
-        "raised Flashback tap must absorb >16 frames without dropping (got {})",
-        seqs.len()
-    );
-    assert!(
-        seqs.windows(2).all(|w| w[1] == w[0] + 1),
-        "burst sequences must be contiguous with zero drops: {seqs:?}"
+    let expected_seqs: Vec<u32> = (0..BURST_FRAMES as u32).collect();
+    assert_eq!(
+        seqs, expected_seqs,
+        "raised Flashback tap must deliver the exact full burst sequence 0..{BURST_FRAMES} with zero drops"
     );
     drop(tap);
     runtime.shutdown();
@@ -818,6 +816,30 @@ fn window_only_flashback_raises_tap_ceiling_while_non_flashback_stays_stock() {
         .create_data_only_subscriber(ext_topic_existing)
         .expect("tap existing external");
     assert_eq!(existing_tap.buffer_size(), 16);
+
+    // (3b) Consumer-first startup: while `ext_rt` already holds
+    // `ext_topic_fresh` (`/go2/lowstate`) at the 64-slot external floor, a
+    // separate Flashback-enabled PRODUCER graph owning `/go2/lowstate` (whose
+    // create-leg Flashback ceiling is 1024) must still open cleanly rather than
+    // failing startup with `DoesNotSupportRequestedMinBufferSize`.
+    let (prod_after_cons_cfg, prod_after_cons_fac) = producer_graph(
+        "fb3_prod",
+        Some(SMALL_MSL),
+        Some(ext_topic_fresh.to_string()),
+        vec![],
+    );
+    let prod_after_cons_rt = GraphRuntime::build_live_free_run(
+        prod_after_cons_cfg,
+        prod_after_cons_fac,
+        &mgr3,
+        Arc::new(VirtualClock::new()),
+        None,
+        cerulion_core::MonitorWaitPolicy::off(),
+        CrossProcessWiring::none().with_flashback_tap_budget(Some(BUDGET)),
+    )
+    .expect("Flashback producer graph must attach cleanly when a consumer graph created the topic first at 64 slots");
+    prod_after_cons_rt.shutdown();
+
     drop(fresh_tap);
     drop(existing_tap);
     ext_rt.shutdown();

@@ -183,14 +183,15 @@ pub struct StateArmWord {
 /// succeed against `(Active, 5555)` and free a live peer's reservation (classic ABA
 /// on a recycled slot).
 ///
-/// Exactly 24 bytes (alignment 8), so the table still starts at offset 64 and
-/// 32 slots occupy 768 bytes inside the 4 KiB arm page.
+/// Exactly 32 bytes (alignment 8), so the table still starts at offset 64 and
+/// 32 slots occupy 1024 bytes inside the 4 KiB arm page (two slots per 64-byte
+/// cache line, zero split lines).
 #[repr(C)]
 pub struct StateClaimSlot {
     /// The OWNERSHIP WORD: `(tag << 32) | pid`. See the type doc — and
     /// [`StateArmWord::claim`] for the protocol built on it. The winner of a
-    /// transition CAS is the only party that may touch this slot's `reserved_bytes`
-    /// and `anchor_step`.
+    /// transition CAS is the only party that may touch this slot's `reserved_bytes`,
+    /// `anchor_step`, and `generation`.
     owner: AtomicU64,
     /// Bytes this claim reserved. Written by the party that owns the slot, so a
     /// reader must take the `owner` [`Acquire`](Ordering::Acquire) edge first — see
@@ -200,6 +201,13 @@ pub struct StateClaimSlot {
     /// before the `Release` publish into `Active` and read only through
     /// [`StateArmWord::claim_view`] after `Acquire`-loading `owner`.
     anchor_step: AtomicU64,
+    /// Monotonic per-slot transition counter advanced by the slot owner BEFORE
+    /// mutating `reserved_bytes` or `anchor_step` (on both claim and release).
+    /// Paired with `Release`/`Acquire` fences in [`StateArmWord::claim_view`],
+    /// this prevents a reader from pairing an observed `Active` `owner` with a
+    /// concurrently-cleared `anchor_step` (or a same-pid ABA re-claim) without
+    /// ever spinning on a crashed writer.
+    generation: AtomicU64,
 }
 
 /// A claim slot's lifecycle position — the ownership token of
@@ -326,11 +334,12 @@ const OWNER_RECLAIMING: u64 = pack_owner(SLOT_RELEASING, PID_NONE);
 // Layout is a cross-process contract: pin size, alignment and every load-bearing
 // offset so a field reorder or type change fails the BUILD rather than silently
 // mismatching one participant's view of the word.
-const _: () = assert!(std::mem::size_of::<StateClaimSlot>() == 24);
+const _: () = assert!(std::mem::size_of::<StateClaimSlot>() == 32);
 const _: () = assert!(std::mem::align_of::<StateClaimSlot>() == 8);
 const _: () = assert!(std::mem::offset_of!(StateClaimSlot, owner) == 0);
 const _: () = assert!(std::mem::offset_of!(StateClaimSlot, reserved_bytes) == 8);
 const _: () = assert!(std::mem::offset_of!(StateClaimSlot, anchor_step) == 16);
+const _: () = assert!(std::mem::offset_of!(StateClaimSlot, generation) == 24);
 // The packing is a cross-process contract too, and its two failure modes are silent:
 // a free slot that is not the zero word would make a fresh mapping look OCCUPIED, and
 // a pid whose sign bit bled into the tag would make a held slot unnameable.
@@ -453,6 +462,7 @@ impl StateArmWord {
             slot.owner.store(OWNER_FREE, Ordering::Relaxed);
             slot.reserved_bytes.store(0, Ordering::Relaxed);
             slot.anchor_step.store(0, Ordering::Relaxed);
+            slot.generation.store(0, Ordering::Relaxed);
         }
         self.magic.store(MAGIC, Ordering::Release);
     }
@@ -669,27 +679,51 @@ impl StateArmWord {
     /// through this type. Pinned by `state_arm_test`'s source walk, which fails if a
     /// second read site appears.
     ///
-    /// # What this does NOT promise
+    /// # Consistency across concurrent release and reuse
     ///
-    /// The two WORDS are one ORDERED read, not one ATOMIC read: a slot can be released
-    /// and re-claimed between them, so a view may pair an owner with a later claim's
-    /// byte count. It is a DIAGNOSTIC snapshot (Principle #3), and every decision path
-    /// — `claim`, `release`, the sweep — resolves through a compare-exchange on the
-    /// ownership word instead of a read.
+    /// A slot's fields span four words, so a single pass could read `owner` as
+    /// `Active` for step `S`, stall while the peer releases the claim and clears
+    /// `anchor_step` to `0`, and then return `(Active, step = 0)` — which would
+    /// falsely trip `has_active_claim_before_step(S)` for any `S > 0`.
+    ///
+    /// Both `claim_inner` and `finish_release_hooked` advance `generation` and
+    /// issue a `Release` fence BEFORE modifying `reserved_bytes` or
+    /// `anchor_step`. This reader brackets the payload loads with
+    /// `(generation, owner)` reads and an `Acquire` fence, retrying only while a
+    /// transition actually occurred during the read window. Because a crashed
+    /// writer leaves `owner` and `generation` fixed, this never spins on a dead
+    /// peer.
     pub fn claim_view(&self, slot: usize) -> Option<ClaimView> {
         let s = self.claims.get(slot)?;
-        // THE EDGE. The byte read below is `Relaxed` precisely because this load makes
-        // that write visible; reordering these two lines reintroduces the hazard the
-        // doc above describes.
-        let owner = s.owner.load(Ordering::Acquire);
-        let reserved_bytes = s.reserved_bytes.load(Ordering::Relaxed);
-        let anchor_step = s.anchor_step.load(Ordering::Relaxed);
-        Some(ClaimView {
-            state: SlotState::from_wire(owner_tag(owner)),
-            pid: owner_pid(owner),
-            reserved_bytes,
-            anchor_step,
-        })
+        loop {
+            let gen_before = s.generation.load(Ordering::Acquire);
+            // THE EDGE. The payload reads below are `Relaxed` precisely because
+            // this load makes a published `Active` claim's writes visible;
+            // reordering these lines reintroduces the hazard the doc above
+            // describes.
+            let owner = s.owner.load(Ordering::Acquire);
+            #[cfg(test)]
+            run_claim_view_after_owner_hook_for_test();
+            let reserved_bytes = s.reserved_bytes.load(Ordering::Relaxed);
+            let anchor_step = s.anchor_step.load(Ordering::Relaxed);
+            // Pairs with the `Release` fence issued after `generation.fetch_add`
+            // and before payload mutation in `claim_inner` / `finish_release_hooked`:
+            // if either payload load observed a teardown or re-claim write, the
+            // checks below are guaranteed to see the bumped `generation` (and/or
+            // changed `owner`) and retry.
+            std::sync::atomic::fence(Ordering::Acquire);
+            let owner_after = s.owner.load(Ordering::Acquire);
+            let gen_after = s.generation.load(Ordering::Relaxed);
+            if owner == owner_after && gen_before == gen_after {
+                return Some(ClaimView {
+                    state: SlotState::from_wire(owner_tag(owner)),
+                    pid: owner_pid(owner),
+                    reserved_bytes,
+                    anchor_step,
+                });
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// The pid holding `slot`, or 0 if free. `None` for an out-of-range index.
@@ -861,6 +895,8 @@ impl StateArmWord {
             // `reservation()` counts every held slot — none in which a peer can see it
             // uncounted either.
             on_owned();
+            slot.generation.fetch_add(1, Ordering::AcqRel);
+            std::sync::atomic::fence(Ordering::Release);
             slot.reserved_bytes.store(reserved_bytes, Ordering::Relaxed);
             slot.anchor_step.store(anchor_step, Ordering::Relaxed);
             // Publish by EXCHANGE, not a store: a sweep that judged this pid dead may
@@ -1018,6 +1054,11 @@ impl StateArmWord {
         owned: u64,
         mut on_tail: impl FnMut(),
     ) -> Option<u64> {
+        // Bump generation and emit a Release fence BEFORE clearing payload
+        // fields so a concurrent `claim_view` that already observed `Active`
+        // cannot pair that state with the cleared `anchor_step == 0`.
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+        std::sync::atomic::fence(Ordering::Release);
         let bytes = slot.reserved_bytes.swap(0, Ordering::AcqRel);
         slot.anchor_step.store(0, Ordering::Relaxed);
         on_tail();
@@ -2465,5 +2506,101 @@ mod tests {
         assert_eq!(sweep.cleared, 1);
         assert!(!w.has_active_claim_before_step(60_000));
         assert_eq!(w.claim_view(s30k).expect("view").anchor_step, 0);
+    }
+
+    #[test]
+    fn claim_view_and_has_active_claim_before_step_are_consistent_across_release_and_reuse() {
+        use std::sync::Arc;
+
+        // (1) Release race: `claim_view` reads `owner = Active` for step 100,
+        // then the peer releases the slot (clearing `anchor_step` to 0) before
+        // `claim_view` loads `anchor_step`. Without generation/owner validation,
+        // `claim_view` would return `(Active, anchor_step = 0)` and
+        // `has_active_claim_before_step(100)` would falsely return `true`.
+        let w = Arc::new(word());
+        let slot = w.claim_for_step(2001, 4096, 100).expect("slot");
+        {
+            let w_hook = Arc::clone(&w);
+            set_claim_view_after_owner_hook_for_test(Box::new(move || {
+                assert_eq!(w_hook.release(slot, 2001), Some(4096));
+            }));
+            assert!(
+                !w.has_active_claim_before_step(100),
+                "releasing a same-step claim mid-read must never be observed as Active at step 0"
+            );
+            clear_claim_view_after_owner_hook_for_test();
+        }
+
+        // (2) Same-pid ABA reuse race: `claim_view` reads `owner = (Active, 2002)`
+        // for step 100 (4096 bytes), then the slot is released and immediately
+        // re-claimed by the SAME pid 2002 for step 200 (8192 bytes). `claim_view`
+        // must retry on the bumped generation and return a consistent view of
+        // the new claim, never a torn `(4096, 200)` or `(8192, 0)` pair.
+        let slot2 = w.claim_for_step(2002, 4096, 100).expect("slot2");
+        {
+            let w_hook = Arc::clone(&w);
+            set_claim_view_after_owner_hook_for_test(Box::new(move || {
+                assert_eq!(w_hook.release(slot2, 2002), Some(4096));
+                let reclaimed = w_hook.claim_for_step(2002, 8192, 200).expect("reclaim");
+                assert_eq!(reclaimed, slot2);
+            }));
+            let view = w.claim_view(slot2).expect("view");
+            clear_claim_view_after_owner_hook_for_test();
+            assert_eq!(view.state, SlotState::Active);
+            assert_eq!(view.pid, 2002);
+            assert_eq!(view.reserved_bytes, 8192);
+            assert_eq!(view.anchor_step, 200);
+        }
+        assert_eq!(w.release(slot2, 2002), Some(8192));
+
+        // (3) Multi-threaded stress: writer repeatedly claims step 100 and
+        // releases while reader calls `has_active_claim_before_step(100)`.
+        // Must NEVER observe a torn step-0 active claim.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w_writer = Arc::clone(&w);
+        let stop_writer = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            while !stop_writer.load(Ordering::Relaxed) {
+                if let Some(s) = w_writer.claim_for_step(3001, 4096, 100) {
+                    let _ = w_writer.release(s, 3001);
+                }
+            }
+        });
+        for _ in 0..20_000 {
+            assert!(
+                !w.has_active_claim_before_step(100),
+                "concurrent claim/release of step 100 must never appear as step < 100"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLAIM_VIEW_AFTER_OWNER_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_claim_view_after_owner_hook_for_test(hook: Box<dyn FnOnce()>) {
+    CLAIM_VIEW_AFTER_OWNER_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(hook);
+    });
+}
+
+#[cfg(test)]
+fn clear_claim_view_after_owner_hook_for_test() {
+    CLAIM_VIEW_AFTER_OWNER_HOOK.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+#[cfg(test)]
+fn run_claim_view_after_owner_hook_for_test() {
+    let hook = CLAIM_VIEW_AFTER_OWNER_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
     }
 }

@@ -1629,8 +1629,9 @@ fn window_only_capture_health_populates_frames_recorded_lost_and_gap_events() {
             .expect("publish gapped");
     }
 
-    // Trigger a manual capture after the frames are drained into the window.
-    std::thread::sleep(Duration::from_millis(60));
+    // Trigger a manual capture immediately: `await_bagd_ready` already proved
+    // both taps are attached, and bagd drains taps before servicing triggers
+    // and throughout the capture's post-window before reporting `Finished`.
     let requester = FlashbackRequester::open_on_manager(&mgr).expect("requester");
     let request_id = requester
         .request(&CaptureRequest::manual("health counters"))

@@ -8198,12 +8198,6 @@ pub fn graph_run_worker(
             "cross-process block credit words opened for this rank"
         );
     }
-    #[cfg(unix)]
-    let flashback_tap_budget = resolve_window_only_flashback_tap_budget(
-        plan.recording_ring.is_none() && plan.state_arm_tag.is_some(),
-    );
-    #[cfg(not(unix))]
-    let flashback_tap_budget: Option<u64> = None;
     let cross_process = cerulion_core::graph::runtime::CrossProcessWiring::with_credit(
         Some(&plan.topic_requirements),
         &credit_bindings,
@@ -8212,7 +8206,7 @@ pub fn graph_run_worker(
     .with_sibling_consumed_topics(&plan.sibling_consumed_topics)
     .with_paced_topic_warnings(&plan.paced_topic_warnings)
     .with_sync_window_period_warnings(&plan.sync_window_period_warnings)
-    .with_flashback_tap_budget(flashback_tap_budget);
+    .with_flashback_tap_budget(plan.flashback_tap_budget_bytes);
 
     // (6) resolve the subgraph's node cdylibs. The plan's subgraph already holds
     // ONLY this worker's nodes, so this shares `graph_run`'s loader filtered to
@@ -12303,6 +12297,11 @@ fn graph_run_supervisor(
     // all groups' consumers (cross-group snapshot/depth/count requirements the
     // split otherwise loses).
     stamp_topic_requirements(&mut plan, &topic_requirements);
+    // Stamp the resolved window-only Flashback tap budget ONCE from the
+    // supervisor's decision (`record.is_none() && !no_rings && !flashback_switched_off()`),
+    // independent of checkpoint arming (`state_arm_tag`): `--no-rings` disables
+    // the window recorder even when checkpoints fit and arm.
+    stamp_flashback_tap_budget(&mut plan, flashback_tap_budget);
     // Stamp every worker's recording-ring TAG (the pure
     // planner leaves `recording_ring` None). Each worker creates its ring under
     // this tag BEFORE touching READY, so all-READY ⇒ all rings exist
@@ -22430,6 +22429,19 @@ fn take_worker_lock<L>(
 fn stamp_state_arm_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Option<&str>) {
     for w in &mut plan.workers {
         w.state_arm_tag = tag.map(str::to_string);
+    }
+}
+
+/// Stamp the supervisor's resolved window-only Flashback tap budget into every
+/// worker plan so workers share the exact provisioning decision (separate from
+/// [`stamp_state_arm_tag`], because `--no-rings` disables the window recorder
+/// even when checkpoints are armed).
+fn stamp_flashback_tap_budget(
+    plan: &mut crate::multiprocess::DeploymentPlan,
+    budget_bytes: Option<u64>,
+) {
+    for w in &mut plan.workers {
+        w.flashback_tap_budget_bytes = budget_bytes;
     }
 }
 
@@ -46461,6 +46473,7 @@ mod worker_tests {
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -47789,6 +47802,7 @@ mod supervisor_tests {
             recording_ring: None,
             trace_ring: None,
             state_arm_tag: None,
+            flashback_tap_budget_bytes: None,
             run_dir: None,
             wedge_page: None,
             pause_tag: None,
@@ -48127,6 +48141,48 @@ mod supervisor_tests {
         empty.workers.clear();
         stamp_state_arm_tag(&mut empty, Some("t"));
         assert!(empty.workers.is_empty());
+    }
+
+    #[test]
+    fn stamp_flashback_tap_budget_is_independent_of_state_arm_tag_and_additive() {
+        let mut plan = bare_plan();
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // `--no-rings` shape: checkpoints can be armed (`state_arm_tag = Some`),
+        // while the supervisor resolved no window-only tap budget (`None`).
+        // Workers must keep `flashback_tap_budget_bytes = None` so they match
+        // supervisor pre-creation instead of inferring a budget from the arm tag.
+        stamp_state_arm_tag(&mut plan, Some("cer_run_no_rings"));
+        stamp_flashback_tap_budget(&mut plan, None);
+        for w in &plan.workers {
+            assert_eq!(w.state_arm_tag.as_deref(), Some("cer_run_no_rings"));
+            assert_eq!(w.flashback_tap_budget_bytes, None);
+        }
+
+        // Window-only Flashback shape: stamps one shared byte budget into every worker.
+        let budget = 64 * 1024 * 1024;
+        stamp_flashback_tap_budget(&mut plan, Some(budget));
+        for w in &plan.workers {
+            assert_eq!(w.flashback_tap_budget_bytes, Some(budget));
+        }
+
+        // Additive serde contract: round-trips when stamped, and an older plan
+        // JSON without the key deserializes to `None`.
+        let encoded = serde_json::to_string(&plan.workers[0]).expect("serialize");
+        let decoded: crate::multiprocess::WorkerPlan =
+            serde_json::from_str(&encoded).expect("deserialize stamped");
+        assert_eq!(decoded.flashback_tap_budget_bytes, Some(budget));
+
+        let mut value: serde_json::Value = serde_json::from_str(&encoded).expect("json value");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("flashback_tap_budget_bytes");
+        let legacy: crate::multiprocess::WorkerPlan =
+            serde_json::from_value(value).expect("deserialize without field");
+        assert_eq!(legacy.flashback_tap_budget_bytes, None);
     }
 
     /// The new plan field is ADDITIVE in both directions — an OLD
