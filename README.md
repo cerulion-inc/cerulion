@@ -21,8 +21,8 @@
 
 The harness (experimental) gives your model MCP tools to see and move a simulated arm, plus the arm's calibration record. The runtime gives native nodes zero-copy shared memory, runs stock ROS 2 nodes unchanged (they copy unless they loan messages), records runs, replays native nodes against new code and reaches your robots from another network.
 
-- **Agent builders:** [try the harness](#try-the-harness). Free account, about 4 GB install.
-- **Robot developers:** [record a run, change one constant, replay it](#try-the-runtime). Free account, no robot.
+- **Agent builders:** [try the harness](#try-the-harness). About 4 GB install; no account from a source build (the published `v2.1.0` release still asks for a free account).
+- **Robot developers:** [replay a recorded run against new code](#try-the-runtime). No robot; no account from a source build.
 - **ROS 2 teams:** [run stock nodes on `rmw_cerulion`](#try-it-with-ros-2). Jazzy on Linux, no account.
 - **Evaluators:** [read the evidence and its limits](#evidence). Nothing to install.
 
@@ -50,7 +50,7 @@ Paste this prompt into Claude Code, Codex, Cursor or another coding agent that r
 Walk me through Cerulion's first runs in your own terminal, in this order: the harness, the runtime, then ROS 2. Run long commands in the background with their output in a file. Ask me before you install anything, and give me any system install command a step needs. After each step, show me what it expects next to what your terminal printed. If a step does not end as it expects, stop only what that trial started (its saved PID, process group or container), tell me the step, what it printed and what it expected, and run nothing more until I tell you to go on. If this machine cannot run a trial, tell me why, skip it and go on.
 1. Check this machine; a missing tool here is not a failure. Run uname -sm, df -h "$HOME", command -v bash git curl cc gh (on macOS, xcode-select -p for the C toolchain) and docker info, and check for /opt/ros/jazzy/setup.bash. Tell me which trials can run. The harness needs macOS on Apple silicon or Linux on x86_64 or ARM64, bash, git, curl and 5 GiB free, and on Ubuntu sudo apt-get install libosmesa6 libegl1 libgl1 libglib2.0-0. The runtime needs a C toolchain: sudo apt-get install -y curl git build-essential on Debian or Ubuntu, xcode-select --install on macOS. The ROS 2 trial needs Linux with ROS 2 Jazzy, or Docker.
 2. If cerulion --version fails or prints a version older than 2.1.0, or Cerulion came from cargo install (a path under .cargo/bin from command -v cerulion), which has no harness and no rmw_cerulion, ask me, then run: curl -fsSL https://raw.githubusercontent.com/cerulion-inc/cerulion/main/tools/scripts/install.sh | sh && . "$HOME/.cerulion/env". After that install, start each later command that calls the CLI with . "$HOME/.cerulion/env"; with a semicolon, not &&, so that $! of a background command is the CLI's own PID. Expect cerulion --version to print cerulion 2.1.0 or later, and after that install, a path under .cerulion/bin from command -v cerulion. Tell me that release builds send coarse usage events and that cerulion telemetry off turns them off.
-3. Run cerulion doctor --check account.login. If it fails, apply its fix: line. When the fix is cerulion login, run it in the background, show me its URL and code, and wait for Signed in as <account id>. If I do not sign in, skip the harness and runtime trials; the ROS 2 trial needs no sign-in.
+3. Published v2.1.0 still asks for cerulion login on the harness and runtime trials (only a source build from main runs them without sign-in). With published v2.1.0, run cerulion doctor --check account.login; if no session is present, run cerulion login in the background, show me its URL and code, and wait for Signed in as <account id>. If I do not sign in, skip the harness and runtime trials (or build target/release/cerulion from this checkout instead); the ROS 2 trial needs no sign-in.
 4. Harness: run cerulion rcp --sim --http 127.0.0.1:8765 > rcp-sim.log 2>&1 & echo $! > rcp-sim.pid. Its first run installs about 4 GB and takes minutes. Wait until curl -fsS http://127.0.0.1:8765/health prints a line that starts with {"ok":true. If the server exits first, tell me why from rcp-sim.log.
 5. If you are Claude Code, run claude mcp add --transport http cerulion-sim http://127.0.0.1:8765/mcp (an existing cerulion-sim entry is fine when claude mcp get cerulion-sim shows this URL); otherwise tell me to add http://127.0.0.1:8765/mcp to my client as a streamable HTTP server named cerulion-sim and reconnect. If the cerulion-sim tools are in your tool list, use them to put the bowl on the plate. Otherwise tell me to ask my client to put the bowl on the plate; in Claude Code, run this in a second terminal in this folder: claude "With cerulion-sim, put the bowl on the plate, and give me the link to watch the episode." Tell me that my model provider bills the model calls, and that I can watch the episode at http://127.0.0.1:8765/view/<episode id>.
 6. When the model has finished, or I tell you it has, run curl -fsS http://127.0.0.1:8765/episodes and show me the verdict of this episode, or of the last entry in the ended list. "solved":true or "solved":false is the benchmark's own check, and the setup works either way. With no verdict, the episode was not scored: show me its reason field and any was not scored line in rcp-sim.log. If the episode is still in the live list, ask me to exit my client and check again. Then run kill -TERM "$(cat rcp-sim.pid)".
@@ -106,32 +106,38 @@ This build has no `rmw_cerulion`, harness, `cerulion-connectd`, `cerulion-remote
 
 </details>
 
-### Sign in
+<a id="sign-in"></a>
 
-The harness and runtime trials need a free account. For the [ROS 2 trial](#try-it-with-ros-2), skip this step.
+### Sign in (optional on `main`; required on published `v2.1.0`)
+
+On `main` (shipping in the next release), local and offline commands need **no account and no sign-in**: `workspace`, `node`, `graph validate`, `graph run`, local `topic` and `service`, `schema`, `bag`, `trace`, `flashback`, local `viz`, `rcp --sim`, `rcp bench`, `doctor`, `clean`, `completions`, `telemetry` and `ros2 run` / `ros2 launch` all run offline without signing in.
+
+**Note on the published `v2.1.0` release:** the `v2.1.0` binary installed by `install.sh` predates that change and still asks for `cerulion login` on every command except `doctor`, `telemetry`, `completions` and `ros2 run` / `ros2 launch`. To run the local runtime replay trial today without signing in, build the CLI from this checkout as shown in [Try the runtime](#try-the-runtime); the no-signup local path ships in the next release.
+
+Sign in when you use commands that call the Cerulion account service (`account *`) or authenticate to a remote robot (`connect`, `rcp <robot>`, `viz --robot`, `graph live`, `graph fires`, `topic * --robot`, `service call --robot`), or when using the published `v2.1.0` release:
 
 ```bash
 cerulion login
 ```
 
-Open the URL it prints on any device and enter its code, and the terminal prints `Signed in as <account id>.` Most commands need you signed in, even local ones. After the first sign-in, the account check needs no network. The account is how your robots and computers find each other without IP addresses ([privacy policy](https://cerulion.com/privacy)).
+Open the URL it prints on any device and enter its code, and the terminal prints `Signed in as <account id>.` After the first sign-in, the local account check needs no network. The account is how your robots and computers find each other without IP addresses ([privacy policy](https://cerulion.com/privacy)).
 
 <a id="what-sign-in-stores-and-sends"></a>
 
 <details>
-<summary>What sign-in stores and sends, and the commands that skip it</summary>
+<summary>What sign-in stores and sends, and which commands need it</summary>
 
 - `~/.cerulion/auth.json` holds your account id and session, and `~/.cerulion/identity/device.key` is this machine's key. After sign-in the account check reads `auth.json` and needs no network. Telemetry, when it is on, commands that reach other machines, and the first node build and simulator start still use the network.
 - With telemetry on, a machine's first sign-in outside CI links its earlier usage events, sent under a random id, to your account ([Usage telemetry](docs/telemetry.md)).
-- `doctor`, `telemetry`, `completions`, `ros2 run` and `ros2 launch`, among others, skip the sign-in ([full list](docs/user-api.md#cerulion-connect--rcp--login--logout--account)). A CI runner uses the state of a machine that signed in ([Automation and CI](docs/user-api.md#automation-and-ci)).
+- On `main` (and the next release), `workspace`, `node`, `graph validate`, `graph run`, local `topic` and `service`, `schema`, `bag`, `trace`, `flashback`, local `viz`, `rcp --sim`, `rcp bench`, `doctor`, `clean`, `completions`, `telemetry` and `ros2 run` / `ros2 launch` all work offline without sign-in ([full list](docs/user-api.md#cerulion-connect--rcp--login--logout--account)). On published `v2.1.0`, only `doctor`, `telemetry`, `completions` and `ros2 run` / `ros2 launch` skip sign-in. For CI jobs that call the account service, set `CERULION_TOKEN` ([Automation and CI](docs/user-api.md#automation-and-ci)).
 
 </details>
 
-Next: [the harness](#try-the-harness) or [the runtime](#try-the-runtime) trial.
+Next: [the runtime](#try-the-runtime) or [the harness](#try-the-harness) trial.
 
 ## Try the harness
 
-**Before you start.** [Install Cerulion](#install) 2.1.0 or later and [sign in](#sign-in). You need macOS on Apple silicon or Linux on x86_64 or ARM64, with `bash`, `git` and `curl` (on Linux, also the CPU renderer libraries: `sudo apt-get install libosmesa6 libegl1 libgl1 libglib2.0-0` on Ubuntu), no GPU, 5 GiB free for the first run's install of about 4 GB, and an MCP client whose model calls tools and reads images, such as Claude Code. Your provider bills the model calls.
+**Before you start.** [Install Cerulion](#install) (published `v2.1.0` requires [sign in](#sign-in); a source build from `main` needs no sign-in). You need macOS on Apple silicon or Linux on x86_64 or ARM64, with `bash`, `git` and `curl` (on Linux, also the CPU renderer libraries: `sudo apt-get install libosmesa6 libegl1 libgl1 libglib2.0-0` on Ubuntu), no GPU, 5 GiB free for the first run's install of about 4 GB, and an MCP client whose model calls tools and reads images, such as Claude Code. Your provider bills the model calls.
 
 **1. Start the simulator in a first terminal and leave it running.** The first run takes minutes. Apart from usage telemetry, it reaches no Cerulion service.
 
@@ -199,11 +205,22 @@ Next: [rerun a start state](docs/evidence.md#rerun-a-start-state-against-your-ow
 
 ## Try the runtime
 
-**Before you start.** Add a C toolchain before you [install Cerulion](#install): `sudo apt-get install -y curl git build-essential` on Debian or Ubuntu, `xcode-select --install` on macOS. Then [sign in](#sign-in). If Rust is missing, `cerulion workspace create` offers to install it on a terminal ([when Rust is missing](docs/install.md#when-rust-is-missing)). No robot, simulator or ROS 2.
+**Before you start.** You need Rust 1.95+ and a C toolchain (`sudo apt-get install -y curl git build-essential` on Debian or Ubuntu, `xcode-select --install` on macOS). No account, no sign-in, no robot, no simulator or ROS 2.
+
+**Why this quickstart builds the CLI from `main`:** the currently published `v2.1.0` release from `install.sh` still asks for `cerulion login` on every command and supports scheduler-trace formats up to version 10, so it cannot read the bundled version 13 sample below. Both the no-signup local path and version 13 replay ship in the next release; until then, building `cerulion_cli` from this checkout runs the full replay loop with zero signup.
 
 A synthetic laser scanner alternates two seconds of an obstacle 0.3 m away with two seconds of clear path. A safety controller publishes a forward velocity `x` of `0.3` on a clear path and `0.0` when an obstacle is closer than 0.5 m.
 
-**1. Create and build the workspace.** The first build takes a few minutes, later ones seconds.
+**1. Clone and build the CLI from `main` (no sign-in).**
+
+```bash
+git clone --depth 1 https://github.com/cerulion-inc/cerulion.git
+cd cerulion
+cargo build --release -p cerulion_cli
+export PATH="$PWD/target/release:$PATH"
+```
+
+**2. Create and build the starter workspace.** The first node build compiles the Cerulion runtime and takes about two minutes; later rebuilds take seconds.
 
 ```bash
 cerulion workspace create safety_demo --starter obstacle_avoidance
@@ -214,13 +231,30 @@ cerulion node build safety_controller --release
 
 Each build ends with `Built 'laser_scanner'` or `Built 'safety_controller'`.
 
-**2. Record a run.** `--network off` keeps it on this machine. Without it, other computers on your account can read its topics.
+**3. Replay the bundled native Cerulion sample (no recording step required).** This repository ships a real, finalized native Cerulion deterministic `.mcap` recording of the starter graph at [`examples/obstacle_avoidance/samples/obstacle_avoidance.mcap`](examples/obstacle_avoidance/samples/obstacle_avoidance.mcap) (480 frames, 4.78 s, 365 KB). It is a native Cerulion recording containing scheduling trace and state metadata, not an arbitrary ROS 2 rosbag.
+
+From inside `safety_demo`:
+
+```bash
+BAG=../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap
+cerulion bag info "$BAG"
+cerulion bag play "$BAG" --resim all --verify
+```
+
+```text
+replay PASS: ../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap (485 tick(s) replayed, 2/2 topic(s) matched byte-for-byte and were credited)
+```
+
+It exits 0: same inputs, same outputs. (Verified on macOS arm64; replaying on another OS or CPU architecture prints an advisory host-mismatch warning.)
+
+<details>
+<summary>Or record your own 5-second run instead of using the bundled sample</summary>
+
+`--network off` keeps the run on this machine. After about five seconds, press Ctrl+C so the recorder finalizes the `.mcap`:
 
 ```bash
 cerulion graph run obstacle_avoidance --release --record --network off
 ```
-
-After about five seconds, press Ctrl+C. The last line appears once the recording is written:
 
 ```text
 <time>  WARN local execution selected: this run is LOCAL-ONLY; ...
@@ -228,20 +262,16 @@ graph 'obstacle_avoidance' running: 2 node(s) in 2 process(es); press Ctrl+C to 
 ^Crecording written to recordings/obstacle_avoidance_<time>.mcap
 ```
 
-`<time>` is a timestamp and `...` a cut line. A WARN about a dropped scan or a missed `promise_within_ms` deadline does not change the verdicts.
-
-**3. Replay the recording against the same code.**
+Then point `BAG` at your recording and replay it:
 
 ```bash
 BAG=$(ls -t recordings/*.mcap | head -n 1)
 cerulion bag play "$BAG" --resim all --verify
 ```
 
-```text
-replay PASS: recordings/obstacle_avoidance_<time>.mcap (<n> tick(s) replayed, 2/2 topic(s) matched byte-for-byte and were credited)
-```
+`<time>` is a timestamp and `...` a cut line. A WARN about a dropped scan or a missed `promise_within_ms` deadline does not change the verdicts.
 
-`<n>` is the number of ticks replayed. It exits 0: same inputs, same outputs.
+</details>
 
 **4. Change one constant and replay the same recording.** The first line sets the clear-path speed to `0.25`.
 
@@ -252,13 +282,13 @@ cerulion bag play "$BAG" --resim all --verify
 ```
 
 ```text
-FRAME-CONTENT DIVERGENCE: recordings/obstacle_avoidance_<time>.mcap
-  <n> tick(s) replayed; 1/2 topic(s) matched and were credited; 1 violation(s):
-  - /obstacle_avoidance/safety_controller/linear_velocity [byte-mismatch]: frame <f> on '/obstacle_avoidance/safety_controller/linear_velocity' differs at x: recorded 0.3, replayed 0.25 (recorded 64 B, replayed 64 B)
+FRAME-CONTENT DIVERGENCE: ../examples/obstacle_avoidance/samples/obstacle_avoidance.mcap
+  485 tick(s) replayed; 1/2 topic(s) matched and were credited; 1 violation(s):
+  - /obstacle_avoidance/safety_controller/linear_velocity [byte-mismatch]: frame 99 on '/obstacle_avoidance/safety_controller/linear_velocity' differs at x: recorded 0.3, replayed 0.25 (recorded 64 B, replayed 64 B)
   Topics passed: 1/2
 ```
 
-It exits 1 and names the topic, the field and both values (`<f>` is the first frame that differs): on the same inputs, the changed controller commands a different speed. In CI, that exit code stops the change before it reaches a robot ([Automation and CI](docs/user-api.md#automation-and-ci)).
+It exits 1 and names the topic, the field and both values: on the same inputs, the changed controller commands a different speed. In CI, that exit code stops the change before it reaches a robot ([Automation and CI](docs/user-api.md#automation-and-ci)).
 
 **Before you replay your own nodes.** A replay re-executes your node, so a node that drives hardware still drives it. Replay it only where its devices are safe to drive or disconnected ([Bags and replay](docs/bag.md#playback-vs-re-simulation-two-modes-of-one-verb)). The starter's nodes touch no hardware.
 
@@ -267,7 +297,7 @@ If this worked for you, a [star](https://github.com/cerulion-inc/cerulion) helps
 <details>
 <summary>Watch the controller while it runs</summary>
 
-During step 2, run `CERULION_NETWORK=off cerulion topic echo /obstacle_avoidance/safety_controller/linear_velocity` in a second terminal in `safety_demo`. Stop it before you stop the run.
+While the optional live recording above runs, run `CERULION_NETWORK=off cerulion topic echo /obstacle_avoidance/safety_controller/linear_velocity` in a second terminal in `safety_demo`. Stop it before you stop the run.
 
 </details>
 
@@ -384,7 +414,7 @@ This trial shows delivery, not latency. [Latency](#latency) has the benchmark, i
 <details>
 <summary>Before you move your own stack: topic tools, loans, SROS2 and process replay</summary>
 
-- `cerulion topic list` shows the topics after you sign in. `ros2 topic list` and rqt do not.
+- `cerulion topic list` shows local topics without sign-in, and remote topics after you sign in. `ros2 topic list` and rqt do not.
 - Zero-copy needs the publisher to loan each message and the subscriber to take loaned ones. Jazzy lets a subscriber take loans only with `ROS_DISABLE_LOANED_MESSAGES=0`. Without loans, `rmw_cerulion` copies, and a loaned variable-size message can still copy some members, such as strings ([ROS 2 guide](https://docs.cerulion.com/cerulion/guides/bridge-ros2)).
 - SROS2 is not supported. `ROS_SECURITY_ENABLE=true` does not secure a Cerulion transport, so keep a stack that needs SROS2 on its current middleware.
 - `cerulion ros2 run` can also replay one recorded ROS 2 process against the deliveries it recorded. It is runtime-tested on Humble only; the Foxy, Jazzy and Lyrical builds compile the same code. It reproduces a run of the same binaries, parameters and distro, and only for a process that meets its conditions. A replayed process really sends on its recorded topics and services and still drives the devices it writes to, so read the limits and safety rules in [ROS 2 replay](docs/ros2_replay.md) first.
@@ -601,13 +631,16 @@ Do not run `cargo test --workspace`, because its shared-memory tests collide. [C
 
 </details>
 
-[Documentation](https://docs.cerulion.com) · [Guides](https://docs.cerulion.com/cerulion/guides) · [API reference](docs/user-api.md) · [Android build support](docs/android.md) · [Code of conduct](.github/CODE_OF_CONDUCT.md) · [Talk to the founders](https://cerulion.com/demo)
+[Documentation](https://docs.cerulion.com) · [Guides](https://docs.cerulion.com/cerulion/guides) · [API reference](docs/user-api.md) · [Android build support](docs/android.md) · [Code of conduct](.github/CODE_OF_CONDUCT.md) · [Talk to the founders](https://cerulion.com/demo?utm_source=github&utm_medium=readme)
 
 Cerulion is built by [Cerulion Inc.](https://cerulion.com), a YC S24 company. Commercial questions: licensing@cerulion.com.
 
 ## License
 
-Cerulion is [AGPL-3.0-only](LICENSE), with a [commercial license](docs/legal/COMMERCIAL.md) available. Use inside your own organization, such as on your own robots, test rigs or lab, or for research and evaluation, is free and needs no source release.
+Cerulion is dual-licensed:
+
+- **Open source ([AGPL-3.0-only](LICENSE)):** Free for internal use on your own robots, test rigs or lab, research, evaluation and open-source projects, with no obligation to release source for purely internal use.
+- **Commercial license: no AGPL-3.0 obligations ([terms and FAQ](docs/legal/COMMERCIAL.md)):** For shipping a closed-source product or offering Cerulion as a network service without AGPL copyleft or source-availability obligations, with paid support and SLA available. Contact [licensing@cerulion.com](mailto:licensing@cerulion.com) or [book a demo](https://cerulion.com/demo?utm_source=github&utm_medium=readme).
 
 <details>
 <summary>When the AGPL asks you to offer source, what the commercial license covers, and the MIT OR Apache-2.0 crates</summary>
