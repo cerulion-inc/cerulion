@@ -1129,9 +1129,12 @@ impl Recorder {
         meta: impl FnOnce(rmw_ret_t) -> TakeMeta,
     ) -> rmw_ret_t {
         TAKE_CAPTURE.with(|c| c.borrow_mut().have = false);
-        self.clock_leave(false);
-        if !CLOCK_HELD.with(Cell::get) && self.is_clock_sub(key) {
-            self.clock_section(true);
+        let is_clock = self.is_clock_sub(key);
+        if is_clock {
+            self.clock_leave(false);
+            if !CLOCK_HELD.with(Cell::get) {
+                self.clock_section(true);
+            }
         }
         let ret = {
             let _armed = Armed::new(&TAKE_ARMED);
@@ -1177,13 +1180,19 @@ impl Recorder {
             guid,
             body,
         };
-        if m.taken && self.is_clock_sub(key) {
+        if m.taken && is_clock {
             self.barrier
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .ros_ns = flashback::clock_ns(&rec.body).ok();
         }
         self.append(Record::Take(rec));
+        if !is_clock {
+            // Release POST_WAIT after appending Record::Take so a waiting
+            // /clock take cannot slip between this thread's Wait and Take
+            // keys and force take_turn_for to advance ROS time mid-callback.
+            self.clock_leave(false);
+        }
         ret
     }
 }

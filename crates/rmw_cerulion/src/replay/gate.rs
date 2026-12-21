@@ -57,7 +57,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::log::{EntityId, GraphQuery, GraphRec, LaneMap, TakeKind, TakeRec, WaitRec};
-use crate::ffi::RMW_RET_OK;
+use crate::ffi::{RMW_RET_OK, RMW_RET_TIMEOUT};
 
 /// How long a waiting thread waits with no rmw progress before it reports the
 /// token holder.
@@ -157,6 +157,19 @@ fn match_shared_lane_takes<'a>(
     lane_waits: &[&WaitRec],
     lane_takes: &[&'a TakeRec],
 ) -> Vec<Vec<&'a TakeRec>> {
+    // Pre-pass (O(W + T)): detect repeated drain takes by the same thread on
+    // the same entity between two consecutive waits of that thread.
+    //
+    // Suppose worker 0 waits for A and takes A, worker 5 waits with [A, B]
+    // ready, and worker 0 then drains a second A message and an empty A take
+    // before waiting again. Assigning worker 0's second A take to worker 5's
+    // wait would emit a new A unit at that take's key, blocking worker 0's
+    // immediately following empty take in `take_turn_for` until that unserved
+    // unit runs (deadlocking worker 0). Keeping drain takes on worker 0's
+    // already-matched wait avoids creating a unit mid-drain while preserving
+    // single-take sibling leftover matching.
+    let is_drain_take = detect_shared_lane_drains(lane_waits, lane_takes);
+
     let mut matched_takes: Vec<Vec<&'a TakeRec>> = vec![Vec::new(); lane_waits.len()];
     let mut unmatched_ready: Vec<HashSet<EntityId>> = lane_waits
         .iter()
@@ -168,7 +181,7 @@ fn match_shared_lane_takes<'a>(
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
 
-    for &t in lane_takes {
+    for (idx, &t) in lane_takes.iter().enumerate() {
         while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
             last_wait_of_thread.insert(lane_waits[wp].thread, wp);
             for &entity in &ready_sets[wp] {
@@ -182,18 +195,30 @@ fn match_shared_lane_takes<'a>(
         // Priority:
         // 1. This thread's most recent wait if it still has an unmatched ready
         //    entry for `t.entity`.
-        // 2. Any earlier wait on the shared lane that still has an unmatched
-        //    ready entry for `t.entity` (a sibling worker's leftover ready
-        //    entity taken without this thread calling `rmw_wait` again).
-        // 3. A subsequent take on the same entity from the wait this thread
-        //    most recently matched for it (e.g. an empty drain take when no
-        //    newer wait reported `t.entity` ready).
-        // 4. Fallback to this thread's most recent wait.
+        // 2. If this take is part of a repeated drain on `(t.thread, t.entity)`
+        //    without an intervening wait on `t.thread`, keep it on the wait
+        //    `t.thread` already matched for `t.entity` so it never creates a
+        //    sibling unit that must run before the drain finishes.
+        // 3. Otherwise, any earlier wait on the shared lane that still has an
+        //    unmatched ready entry for `t.entity` (a sibling worker's leftover
+        //    ready entity taken without this thread calling `rmw_wait` again).
+        // 4. A subsequent take on the same entity from the wait this thread
+        //    most recently matched for it.
+        // 5. Fallback to this thread's most recent wait.
         let own_unmatched = last_wait_of_thread
             .get(&t.thread)
             .copied()
             .filter(|&p| unmatched_ready[p].contains(&t.entity));
         let chosen = own_unmatched
+            .or_else(|| {
+                if is_drain_take[idx] {
+                    last_matched_by_thread_entity
+                        .get(&(t.thread, t.entity))
+                        .copied()
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 let q = ready_waits_by_entity.get_mut(&t.entity)?;
                 while let Some(&p) = q.front() {
@@ -217,6 +242,66 @@ fn match_shared_lane_takes<'a>(
         }
     }
     matched_takes
+}
+
+/// Identify repeated drain takes in `lane_takes` in O(W + T) time.
+///
+/// Groups each thread's takes on an entity between consecutive waits of that
+/// thread. After the first take in a between-wait group, a take is classified
+/// as a drain take if it is empty (`!taken`), precedes an empty take in the
+/// same group, or belongs to an adjacent pair in the group with no intervening
+/// wait on the lane reporting that entity ready.
+fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -> Vec<bool> {
+    #[derive(Clone, Copy)]
+    struct DrainEntry {
+        idx: usize,
+        taken: bool,
+        entity_epoch: u64,
+    }
+
+    let mut is_drain = vec![false; lane_takes.len()];
+    let mut thread_wait_epoch: HashMap<u32, u64> = HashMap::new();
+    let mut entity_wait_epoch: HashMap<EntityId, u64> = HashMap::new();
+    let mut groups: HashMap<(u32, EntityId, u64), Vec<DrainEntry>> = HashMap::new();
+    let mut wp = 0usize;
+
+    for (idx, &t) in lane_takes.iter().enumerate() {
+        while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
+            *thread_wait_epoch.entry(lane_waits[wp].thread).or_default() += 1;
+            for &entity in &lane_waits[wp].ready {
+                *entity_wait_epoch.entry(entity).or_default() += 1;
+            }
+            wp += 1;
+        }
+        let tw = thread_wait_epoch.get(&t.thread).copied().unwrap_or(0);
+        let ew = entity_wait_epoch.get(&t.entity).copied().unwrap_or(0);
+        groups
+            .entry((t.thread, t.entity, tw))
+            .or_default()
+            .push(DrainEntry {
+                idx,
+                taken: t.taken,
+                entity_epoch: ew,
+            });
+    }
+
+    for group in groups.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let last_empty = group.iter().rposition(|entry| !entry.taken);
+        for i in 1..group.len() {
+            let entry = group[i];
+            let before_or_at_empty = last_empty.is_some_and(|e| i <= e);
+            let same_epoch_as_prev = group[i - 1].entity_epoch == entry.entity_epoch;
+            let same_epoch_as_next =
+                i + 1 < group.len() && group[i + 1].entity_epoch == entry.entity_epoch;
+            if !entry.taken || before_or_at_empty || same_epoch_as_prev || same_epoch_as_next {
+                is_drain[entry.idx] = true;
+            }
+        }
+    }
+    is_drain
 }
 
 impl Schedule {
@@ -304,8 +389,52 @@ impl Schedule {
             let lane_waits: Vec<&WaitRec> = idxs.iter().map(|&wi| &s.windows[wi]).collect();
             let matched_takes = match_shared_lane_takes(&lane_waits, lane_takes);
 
+            // Track which sibling workers are currently inside a callback
+            // (`event.k < w.k < that_thread_next_wait.k`) in O(W + T). While
+            // a sibling worker holds a MutuallyExclusive callback group (from
+            // a subscription take or an output-producing timer callback),
+            // rclcpp's `collect_entities` omits that group's entities (and its
+            // co-grouped timers) from other workers' waits, or polls with
+            // `timeout_ns == 0`. Serving those 0-take, 0-output blocked waits
+            // in serialized replay (after the sibling already released the
+            // callback group) would fire timers prematurely. Positive-timeout
+            // full-attached waits (e.g. non-publishing timers) are preserved.
+            #[derive(Clone, Copy)]
+            enum BusySpan {
+                Take(EntityId),
+                Wait(usize),
+            }
+            let mut active_busy: HashMap<u32, BusySpan> = HashMap::new();
+            let mut tp = 0usize;
+
             for (pos, &wi) in idxs.iter().enumerate() {
+                let w = &s.windows[wi];
+                while tp < lane_takes.len() && lane_takes[tp].k < w.k {
+                    let t = lane_takes[tp];
+                    active_busy.insert(t.thread, BusySpan::Take(t.entity));
+                    tp += 1;
+                }
+                active_busy.remove(&w.thread);
                 let in_window = &matched_takes[pos];
+                let has_wait_output = wait_outputs.contains(&w.k);
+                let blocked_sibling_poll = in_window.is_empty()
+                    && !has_wait_output
+                    && !active_busy.is_empty()
+                    && (active_busy.values().any(|span| match *span {
+                        BusySpan::Take(busy_entity) => !w.attached.contains(&busy_entity),
+                        BusySpan::Wait(prev_wi) => s.windows[prev_wi]
+                            .attached
+                            .iter()
+                            .any(|e| !w.attached.contains(e)),
+                    }) || (w.ret == RMW_RET_TIMEOUT
+                        && w.timeout_ns == 0
+                        && w.ready.is_empty()));
+                if has_wait_output {
+                    active_busy.insert(w.thread, BusySpan::Wait(wi));
+                }
+                if blocked_sibling_poll {
+                    continue;
+                }
                 Self::push_window_units(
                     &mut s,
                     &mut units,
@@ -1629,5 +1758,141 @@ mod tests {
             vec![(11, A), (13, B), (21, B), (22, A), (31, B), (32, A)]
         );
         assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_overlapping_drain_takes_do_not_create_mid_drain_unit_or_stall() {
+        // Worker 0 waits for A and takes a message; worker 5 then returns a
+        // wait with [A, B] ready; worker 0 drains another A message and an
+        // empty A take before waiting again; worker 5 takes B.
+        // Worker 0's repeated drain takes must stay attached to worker 0's
+        // wait(10) rather than creating an A unit at k=13 on wait(12) that
+        // would block worker 0's empty take(14) in take_turn_for.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 5, RMW_RET_OK, &[A, B]),
+        ];
+        let mut empty_a = take(14, 0, A);
+        empty_a.taken = false;
+        let takes = [take(11, 0, A), take(13, 0, A), empty_a, take(15, 5, B)];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(matched.get(&11), Some(&10));
+        assert_eq!(
+            matched.get(&13),
+            Some(&10),
+            "second drain take on worker 0 must stay on wait(10), not hijack wait(12)"
+        );
+        assert_eq!(matched.get(&14), Some(&10));
+        assert_eq!(matched.get(&15), Some(&12));
+
+        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(summary, vec![(11, vec![A]), (15, vec![A, B])]);
+
+        // Replay with worker 0 draining all three A takes before returning to
+        // rmw_wait: take_turn_for(11), take_turn_for(13), and take_turn_for(14)
+        // must all pass immediately without stalling on unit 1 (key=15).
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        for want_k in [11u64, 13, 14] {
+            let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+            assert!(served.mismatch.is_none(), "{served:?}");
+            let rec = served.rec.expect("take");
+            assert_eq!(rec.k, want_k);
+            gate.take_turn_for(0, 0, rec.k, |_| panic!("drain must not stall"));
+        }
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        let served = tq.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
+        assert!(served.mismatch.is_none(), "{served:?}");
+        gate.take_turn_for(0, 0, served.rec.unwrap().k, |_| panic!("no stall"));
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+        assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_elides_blocked_sibling_polls_and_preserves_positive_timeout_and_output_waits() {
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        const GUARD: EntityId = 99;
+        let waits = [
+            // Worker 0 wakes with A ready (attached=[A, GUARD]) and enters A's callback.
+            WaitRec {
+                k: 10,
+                thread: 0,
+                ret: RMW_RET_OK,
+                timeout_ns: 20_000_000,
+                attached: vec![A, GUARD],
+                ready: vec![A],
+            },
+            // While worker 0 is busy in A, worker 5's collect_entities omits A
+            // (locked MutuallyExclusive group): guard wake with 0 takes / 0 outputs -> ELIDE.
+            WaitRec {
+                k: 12,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: 20_000_000,
+                attached: vec![GUARD],
+                ready: vec![GUARD],
+            },
+            // Zero-timeout spin poll while worker 0 is busy -> ELIDE.
+            WaitRec {
+                k: 13,
+                thread: 5,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 0,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+            // Positive-timeout full-attached wait while worker 0 is busy
+            // (e.g. non-publishing timer) -> PRESERVE.
+            WaitRec {
+                k: 14,
+                thread: 5,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 20_000_000,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+            // Zero-timeout poll that DID publish a timer output -> PRESERVE.
+            WaitRec {
+                k: 15,
+                thread: 5,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 0,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+            // Worker 0 returns to rmw_wait -> ends busy span -> PRESERVE.
+            WaitRec {
+                k: 20,
+                thread: 0,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 20_000_000,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+        ];
+        let takes = [take(11, 0, A)];
+        let wait_outputs: HashSet<u64> = [15].into_iter().collect();
+        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &wait_outputs);
+        let keys: Vec<u64> = s.units.iter().map(|u| u.key).collect();
+        assert_eq!(
+            keys,
+            vec![11, 14, 15, 20],
+            "blocked group-omitted (12) and zero-timeout (13) polls must be elided; \
+             positive-timeout full-attached (14), output-producing (15), and own wait (20) kept"
+        );
     }
 }
