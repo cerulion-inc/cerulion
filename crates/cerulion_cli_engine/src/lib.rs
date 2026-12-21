@@ -281,6 +281,7 @@ pub mod ros_attach_root;
 // rmw_cerulion`). Platform-independent plan building; the exec() half is
 // `#[cfg(unix)]` with a loud non-Unix stub (mirrors `bagd`'s stub).
 pub mod ros2_cmd;
+pub mod ros2_loan_check;
 // `ros2:` graph entries — spawn + supervise stock ROS 2 processes beside a
 // native graph under `cerulion graph run` (v1: spawn/supervise only, no
 // scheduling). Reuses the multi-process supervisor's `ChildGuard`.

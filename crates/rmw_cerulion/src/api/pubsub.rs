@@ -2942,6 +2942,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 // the first adopted take grows neither (see above).
                 adopt_ranges: Vec::with_capacity(forgeable_members),
                 adopt_registered: Vec::with_capacity(forgeable_members),
+                loans_handed_out: 0,
+                loans_returned: 0,
+                loans_disabled_unreturned: false,
             }),
             gid,
             decode_failures: crate::gated_latch::GatedLatch::new(
@@ -2960,6 +2963,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
             ),
             adopt,
+            loaned_topic_tag: crate::adopt_take::LoanedRangeTag::new(&topic),
         });
 
         // Computed BEFORE `Box::into_raw(data)` so an OOM panic here drops
@@ -2979,20 +2983,26 @@ pub unsafe extern "C" fn rmw_create_subscription(
         rmw_sub.data = Box::into_raw(data) as *mut c_void;
         rmw_sub.topic_name = topic_name_ptr;
         rmw_sub.options = *subscription_options;
-        // Loaned takes: for plain (recursively-
-        // fixed) types AND for types carrying a forgeable primitive sequence
-        // (`Image.data`, `LaserScan.ranges`, …). NOT the publisher's gate:
-        // a borrow must hand out a whole SHM-resident struct, a take only has
-        // to hand out a readable one. rclcpp's executor routes EVERY
-        // subscription of a `can_loan_messages` topic through
-        // `rmw_take_loaned_message` — the mutable `SharedPtr` callback shape
-        // included, which is why the read-only loan contract is documented
-        // beside the fixed-type rule — and Jazzy additionally gates on
-        // `ROS_DISABLE_LOANED_MESSAGES=0`, above the rmw.
+        // Loaned takes: for plain (recursively-fixed) types AND for types
+        // carrying a forgeable primitive sequence (`Image.data`,
+        // `LaserScan.ranges`, ...). Offered ONLY when the user explicitly
+        // sets `ROS_DISABLE_LOANED_MESSAGES=0` on every distro, so distros
+        // without that variable (Foxy, Galactic) or with older rcl (Humble,
+        // Iron) never get loaned takes by surprise.
         // A replay serves takes from the delivery log by copy, so it offers
         // no loans (rclcpp then takes through the copying path, which
         // delivers the same message).
-        rmw_sub.can_loan_messages = can_loan_take && crate::replay::subscription_loans_allowed();
+        let loans_opted_in = crate::take_gate::subscription_loans_opted_in(
+            std::env::var_os(crate::take_gate::ROS_DISABLE_LOANED_MESSAGES_ENV).as_deref(),
+        );
+        let can_loan_messages =
+            can_loan_take && loans_opted_in && crate::replay::subscription_loans_allowed();
+        rmw_sub.can_loan_messages = can_loan_messages;
+        if can_loan_take && forgeable_members > 0 {
+            if let Some(api) = crate::heaphook::active_hook() {
+                let _ = crate::adopt_take::ensure_release_callback_installed(&api);
+            }
+        }
         let ptr = Box::into_raw(rmw_sub);
         // Registry mutation last (see rmw_create_publisher).
         {
@@ -3010,7 +3020,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
             tracing::info!(
                 topic = %data_ref.topic,
                 type_name = %data_ref.type_name,
-                zero_copy = can_loan_take,
+                zero_copy = can_loan_messages,
                 forged_sequences = data_ref.bridge.forged_sequence_count(),
                 "subscription created (zero_copy=false ⇒ copying take/unflatten; \
                  zero_copy=true ⇒ loaned take holds the SHM sample across the C ABI, \
@@ -4623,6 +4633,12 @@ unsafe fn take_loaned_impl(
         tracing::error!("entity wedged by an earlier panic; failing call");
         return RMW_RET_ERROR;
     };
+    if inner.loans_disabled_unreturned {
+        // The unreturned-loan detector disabled loans for this subscription
+        // and cleared `can_loan_messages`; refuse any direct loaned take so
+        // memory stops growing and the caller falls back to the copying take.
+        return RMW_RET_UNSUPPORTED;
+    }
     // The reserve: the borrows this subscription may hold are the loan
     // budget, or fewer on a pre-existing service created smaller. A take that
     // would hold the last of them as a zero-copy loan is served by copy
@@ -4630,6 +4646,20 @@ unsafe fn take_loaned_impl(
     let ceiling = RMW_TAKE_LOAN_BORROW_BUDGET.min(inner.subscriber.max_borrowed_samples());
     let held_loans = inner.pending_takes.len();
     let by_copy = crate::take_gate::loaned_take_serves_copy(held_loans, ceiling);
+    // Forged loaned takes require an active heap hook so `free()`/`realloc()`
+    // on a grown received array is intercepted and stopped before an SHM
+    // address can reach libc `free()`. Without the heap hook, forgeable arrays
+    // are served as private copies instead of forged into read-only SHM.
+    let forged_hook = if forged && !by_copy {
+        crate::heaphook::active_hook().and_then(|api| {
+            crate::adopt_take::ensure_release_callback_installed(&api)
+                .ok()
+                .map(|epoch| (api, epoch))
+        })
+    } else {
+        None
+    };
+    let mut serve_by_copy = by_copy || (forged && forged_hook.is_none());
     // A forged take needs its shadow BEFORE the receive: a refusal here
     // consumes NO frame, so the queued frame is served by a later take. A
     // zero-copy take recycles one from the pool; a take served by copy builds
@@ -4641,16 +4671,16 @@ unsafe fn take_loaned_impl(
     let mut shadow = None;
     let mut copy_shadow = None;
     if forged {
-        let acquired = if by_copy {
+        let acquired = if serve_by_copy {
             build_copy_shadow(&data.bridge)
         } else {
             inner.shadows.acquire(&data.bridge)
         };
         match acquired {
-            Ok(s) if by_copy => copy_shadow = Some(s),
+            Ok(s) if serve_by_copy => copy_shadow = Some(s),
             Ok(s) => shadow = Some(s),
             Err(kind) => {
-                let budget = if by_copy {
+                let budget = if serve_by_copy {
                     ceiling
                 } else {
                     inner.shadows.capacity()
@@ -4819,21 +4849,80 @@ unsafe fn take_loaned_impl(
         } else {
             crate::loan_refusal_latch::report_forge_clean(&data.forge_fallbacks, &data.topic);
         }
-        // Hand-out: the SHADOW is the loaned message. Its forged sequences
-        // alias the held sample, whose SHM mapping is READ-ONLY on the
-        // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
-        // a caller writing through a forged `data()` faults LOUDLY, never
-        // silently and never into another subscriber's view — the documented
-        // loaned-take contract (message valid until the loan is returned, which
-        // rclcpp before 28.1.23 does right after the callback; read-only). The
-        // shadow's own fields are ordinary heap memory.
-        let ptr = shadow.as_ptr();
-        inner.pending_takes.push(runtime::PendingTake {
-            key: ptr as usize,
-            shadow: Some(shadow),
-            sample: owned,
-        });
-        ptr
+        // Register each forged array range with the active heap hook so a
+        // `free()`/`realloc()` triggered by growing the array is intercepted
+        // and aborts the node naming the topic instead of handing an SHM
+        // address to libc `free()`. Withdrawn unconditionally when the shadow
+        // is un-forged on return or dropped on destroy/error/panic.
+        let mut registration_ok = true;
+        if outcome.forged != 0 {
+            let (api, callback_epoch) =
+                forged_hook.expect("forged zero-copy arm requires an active heap hook");
+            let inner_state = &mut *inner;
+            inner_state.adopt_ranges.clear();
+            data.bridge.forged_entry_ranges(
+                shadow.as_ptr(),
+                outcome.forged,
+                &mut inner_state.adopt_ranges,
+            );
+            for &(range_ptr, range_len) in &inner_state.adopt_ranges {
+                let cookie = crate::adopt_take::mint_loaned_range_cookie(&data.loaned_topic_tag);
+                let rc = (api.register_segment)(range_ptr as *mut c_void, range_len, cookie);
+                if rc == crate::heaphook::RC_OK {
+                    shadow.record_registered_range(api, range_ptr, cookie);
+                } else {
+                    crate::adopt_take::reclaim_loaned_range_cookie(cookie);
+                    registration_ok = false;
+                    break;
+                }
+            }
+            if registration_ok
+                && !inner_state.adopt_ranges.is_empty()
+                && crate::adopt_take::release_callback_epoch() != callback_epoch
+            {
+                registration_ok = false;
+            }
+        }
+        if !registration_ok {
+            // Withdraw any ranges registered above, un-forge and recycle/retire
+            // the shadow, and fall back to serving this frame as a private copy.
+            inner.shadows.release(shadow);
+            let fallback_shadow = match build_copy_shadow(&data.bridge) {
+                Ok(s) => s,
+                Err(kind) => {
+                    crate::loan_refusal_latch::report_loan_refused(
+                        &data.loan_refusals,
+                        &data.topic,
+                        kind,
+                        held_loans,
+                        0,
+                        ceiling,
+                        "",
+                    );
+                    return RMW_RET_ERROR;
+                }
+            };
+            serve_by_copy = true;
+            match serve_forged_copy(data, &mut inner, owned, fallback_shadow) {
+                Some(ptr) => ptr,
+                None => return RMW_RET_OK,
+            }
+        } else {
+            // Hand-out: the SHADOW is the loaned message. Its forged sequences
+            // alias the held sample, whose SHM mapping is READ-ONLY on the
+            // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
+            // a caller writing through a forged `data()` faults LOUDLY, never
+            // silently and never into another subscriber's view, and growing a
+            // forged array hits the registered heap-hook range and aborts with
+            // the topic named. The shadow's own fields are ordinary heap memory.
+            let ptr = shadow.as_ptr();
+            inner.pending_takes.push(runtime::PendingTake {
+                key: ptr as usize,
+                shadow: Some(shadow),
+                sample: owned,
+            });
+            ptr
+        }
     } else {
         // FIXED shape. Framing gate, BEFORE the pointer escapes. A plain
         // type's frame is EXACTLY WireHeader + fixed section, and its header
@@ -4965,9 +5054,37 @@ unsafe fn take_loaned_impl(
     if let Err(payload) = served {
         // Dropping the entry releases the borrow (and its shadow), or frees
         // the copy.
-        untrack_take(&mut inner, loaned_ptr as usize, by_copy);
+        untrack_take(&mut inner, loaned_ptr as usize, serve_by_copy);
         std::panic::resume_unwind(payload);
     }
+    // Unreturned-loan detector: track loans handed out vs returned.
+    // Past the bound with zero returns ever observed, clear `can_loan_messages`
+    // so rclcpp switches to the copying take on its next execute, and emit one
+    // warning naming the topic. Already handed-out loans stay valid until the
+    // subscription is destroyed.
+    inner.loans_handed_out = inner.loans_handed_out.saturating_add(1);
+    let disable_loans_now = crate::take_gate::should_disable_unreturned_loans(
+        inner.loans_handed_out,
+        inner.loans_returned,
+        inner.loans_disabled_unreturned,
+    );
+    let unreturned_count = inner.loans_handed_out;
+    if disable_loans_now {
+        inner.loans_disabled_unreturned = true;
+        const _: () = assert!(
+            std::mem::size_of::<bool>() == std::mem::size_of::<std::sync::atomic::AtomicBool>()
+                && std::mem::align_of::<bool>()
+                    == std::mem::align_of::<std::sync::atomic::AtomicBool>()
+        );
+        // SAFETY: `rmw_subscription_t` was heap-allocated by
+        // `rmw_create_subscription` as a writable `Box`; an atomic store on
+        // the 1-byte `bool` field is race-free with concurrent readers of
+        // `can_loan_messages`.
+        let flag_ptr = std::ptr::addr_of!((*subscription).can_loan_messages)
+            as *const std::sync::atomic::AtomicBool;
+        (*flag_ptr).store(false, Ordering::Release);
+    }
+    drop(inner);
     *loaned_message = loaned_ptr;
     *taken = true;
     if !message_info.is_null() {
@@ -4982,6 +5099,19 @@ unsafe fn take_loaned_impl(
         super::stamp_publisher_gid(&mut info, Some(origin));
         info.from_intra_process = false;
         *message_info = info;
+    }
+    if disable_loans_now {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::warn!(
+                topic = %data.topic,
+                unreturned_loans = unreturned_count,
+                "subscription handed out loaned messages with zero returns ever observed; \
+                 disabling subscription loans and switching to the copying take (already \
+                 handed-out loans stay valid until the subscription is destroyed). Rebuild \
+                 this node against the installed ROS 2 release so its rclcpp deleter \
+                 returns loans"
+            );
+        }));
     }
     RMW_RET_OK
 }
@@ -5079,6 +5209,7 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         };
         if let Some(pos) = inner.pending_takes.iter().position(|t| t.key == key) {
             let runtime::PendingTake { shadow, sample, .. } = inner.pending_takes.swap_remove(pos);
+            inner.loans_returned = inner.loans_returned.saturating_add(1);
             // Ordering, load-bearing: the shadow is
             // UN-FORGED (inside `release`) and back in the pool BEFORE
             // the sample's SHM borrow is released: nothing in the rmw
@@ -5093,6 +5224,7 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         // (a forged type's through its typesupport `fini`).
         match inner.copied_takes.iter().position(|c| c.key() == key) {
             Some(pos) => {
+                inner.loans_returned = inner.loans_returned.saturating_add(1);
                 drop(inner.copied_takes.swap_remove(pos));
                 RMW_RET_OK
             }

@@ -897,6 +897,16 @@ pub struct SubscriptionInner {
     /// adopted take — the all-or-nothing rollback ledger (see
     /// `adopt_ranges`).
     pub adopt_registered: Vec<(usize, usize)>,
+    /// Total loaned takes handed out on this subscription (zero-copy and
+    /// copied takes alike), used to detect a node built against an older
+    /// `rclcpp` whose deleter never returns loans.
+    pub loans_handed_out: usize,
+    /// Total loaned takes returned via
+    /// `rmw_return_loaned_message_from_subscription` on this subscription.
+    pub loans_returned: usize,
+    /// True once the unreturned-loan detector has disabled subscription loans
+    /// (`can_loan_messages = false`) and emitted its one warning.
+    pub loans_disabled_unreturned: bool,
 }
 
 /// One outstanding loaned take.
@@ -985,6 +995,14 @@ pub struct TakeShadow {
     /// recycled — the next forge would otherwise overwrite the header and
     /// leak the buffer.
     tainted: bool,
+    /// `(start_addr, tagged_cookie)` pairs currently registered with the heap
+    /// hook for this shadow's forged sequences. Pre-reserved to the type's
+    /// forgeable-member count at shadow build so steady-state loaned takes do
+    /// zero heap allocations, and withdrawn unconditionally in `unforge` and
+    /// `Drop` before the SHM sample is released.
+    registered_ranges: Vec<(usize, usize)>,
+    /// The heap-hook API used to register `registered_ranges`, if any.
+    hook_api: Option<crate::heaphook::HookApi>,
 }
 
 // SAFETY: the shadow's bytes are reached only under the subscription's
@@ -1007,6 +1025,8 @@ impl TakeShadow {
             bridge: Arc::clone(bridge),
             forged: 0,
             tainted: false,
+            registered_ranges: Vec::with_capacity(bridge.forged_sequence_count()),
+            hook_api: None,
         })
     }
 
@@ -1023,9 +1043,42 @@ impl TakeShadow {
         self.tainted |= outcome.below_floor > 0;
     }
 
+    /// Record one heap-hook segment registration owned by this shadow.
+    pub(crate) fn record_registered_range(
+        &mut self,
+        api: crate::heaphook::HookApi,
+        start: usize,
+        cookie: usize,
+    ) {
+        self.hook_api = Some(api);
+        self.registered_ranges.push((start, cookie));
+    }
+
+    /// Withdraw every heap-hook segment registration owned by this shadow
+    /// (idempotent). Reclaims the tagged `Arc<LoanedRangeTag>` cookie for each
+    /// registration that `unregister_segment` successfully removed.
+    pub(crate) fn withdraw_registered_ranges(&mut self) {
+        let Some(api) = self.hook_api.take() else {
+            self.registered_ranges.clear();
+            return;
+        };
+        for (start, cookie) in self.registered_ranges.drain(..) {
+            // SAFETY: `start` was registered with `api.register_segment` for
+            // this shadow and has not yet been withdrawn.
+            let rc = unsafe { (api.unregister_segment)(start as *mut std::os::raw::c_void) };
+            if rc == crate::heaphook::RC_OK {
+                // SAFETY: `unregister_segment` removed the range without firing
+                // the callback, so this side still owns the cookie's Arc clone.
+                unsafe { crate::adopt_take::reclaim_loaned_range_cookie(cookie) };
+            }
+        }
+    }
+
     /// Re-point every currently-forged member at nothing (idempotent; the
-    /// mask is cleared so a second call is a no-op).
+    /// mask is cleared so a second call is a no-op). Withdraws any heap-hook
+    /// range registrations first.
     pub(crate) fn unforge(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow`.
         unsafe { self.bridge.unforge(self.ptr.as_ptr(), self.forged) }
         self.forged = 0;
@@ -1040,6 +1093,7 @@ impl TakeShadow {
 
 impl Drop for TakeShadow {
     fn drop(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow` and is not used
         // after this. `destroy_shadow` un-forges the mask before `fini`, so
         // the destructor frees copies only, never a shared-memory address.
@@ -1175,6 +1229,10 @@ pub struct SubscriptionData {
     /// `Arc`-shared counters and the adopt borrow budget. `None` keeps the
     /// plain copying take in place (see `crate::adopt_take`).
     pub adopt: Option<crate::adopt_take::AdoptTakeState>,
+    /// Pre-formatted topic tag carried by loaned-take forged range cookies so
+    /// a `free()` inside a loaned range can report the topic and abort with
+    /// zero allocations.
+    pub loaned_topic_tag: Arc<crate::adopt_take::LoanedRangeTag>,
 }
 
 impl SubscriptionData {

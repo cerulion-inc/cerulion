@@ -234,53 +234,128 @@ impl AdoptTakeGrant {
     /// (a re-inited context must release again).
     pub fn try_acquire() -> Option<Self> {
         let api = heaphook::active_hook()?;
-        // Lifecycle race: the install is
-        // serialized with the final-context clear under the ONE lifecycle
-        // lock — a shutdown that already decided `final_context` cannot
-        // clear the callback AFTER this grant installed it (and a grant
-        // constructed after the clear re-installs, so a fresh context
-        // always releases).
-        let _lifecycle = lifecycle_lock();
-        // SAFETY: `api` came from the resolved (or test-installed) hook;
-        // `adopt_release_callback` is a process-lifetime `extern "C" fn`.
-        let rc = unsafe { (api.set_release_callback)(Some(adopt_release_callback)) };
-        // The epoch moves only on a
-        // genuine TRANSITION. `try_acquire` runs at EVERY
-        // `rmw_create_subscription` and re-installs the SAME function pointer,
-        // so an unconditional bump would make any concurrent create look
-        // like a shutdown to an in-flight take: its post-registration epoch
-        // re-read would differ, it would withdraw good registrations and
-        // serve a copy. Node bring-up creates subscriptions while other
-        // subscriptions are taking, so that is not a corner — it is a
-        // zero-copy path that silently degrades whenever the graph changes.
-        // A no-op re-install must be invisible to the check.
-        let already_installed = RELEASE_CALLBACK_EPOCH.load(Ordering::Relaxed) != 0;
-        if rc == RC_OK && !already_installed {
-            // Memory order: the hook's own
-            // callback store happens ABOVE, and this publishes it with
-            // RELEASE ordering, so a take that reads a non-zero epoch with
-            // ACQUIRE cannot observe the epoch without also observing the
-            // callback. A `Relaxed` pair has no such edge: on a
-            // weakly-ordered target a take could see "installed" while the
-            // hook's `RELEASE_CB` was still null, register ranges, and leave
-            // them unreleasable.
-            let epoch = NEXT_RELEASE_CALLBACK_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-            RELEASE_CALLBACK_EPOCH.store(epoch, Ordering::Release);
+        match ensure_release_callback_installed(&api) {
+            Ok(_) => Some(Self { api }),
+            Err(rc) => {
+                tracing::warn!(
+                    rc,
+                    "adopt-take: the heap hook refused set_release_callback — \
+                     the grant is NOT constructed and every take keeps the copy path"
+                );
+                None
+            }
         }
-        if rc != RC_OK {
-            tracing::warn!(
-                rc,
-                "adopt-take: the heap hook refused set_release_callback — \
-                 the grant is NOT constructed and every take keeps the copy path"
-            );
-            return None;
-        }
-        Some(Self { api })
     }
 
     /// The resolved hook entries the adoption branch drives.
     pub(crate) fn api(&self) -> &HookApi {
         &self.api
+    }
+}
+
+/// Install `adopt_release_callback` (shared between adopt-take and loaned-take
+/// forged ranges) under the process-wide lifecycle lock and return the active
+/// release-callback epoch. Returns `Err(rc)` if the hook refused the install.
+pub(crate) fn ensure_release_callback_installed(api: &HookApi) -> Result<u64, i32> {
+    // Lifecycle race: the install is serialized with the final-context clear
+    // under the ONE lifecycle lock — a shutdown that already decided
+    // `final_context` cannot clear the callback AFTER this install (and an
+    // install after the clear re-arms it, so a fresh context always releases).
+    let _lifecycle = lifecycle_lock();
+    // SAFETY: `api` came from the resolved (or test-installed) hook;
+    // `adopt_release_callback` is a process-lifetime `extern "C" fn`.
+    let rc = unsafe { (api.set_release_callback)(Some(adopt_release_callback)) };
+    if rc != RC_OK {
+        return Err(rc);
+    }
+    // The epoch moves only on a genuine TRANSITION so a concurrent create
+    // re-installing the same callback is invisible to an in-flight take.
+    let epoch = RELEASE_CALLBACK_EPOCH.load(Ordering::Acquire);
+    if epoch != 0 {
+        return Ok(epoch);
+    }
+    let next = NEXT_RELEASE_CALLBACK_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    RELEASE_CALLBACK_EPOCH.store(next, Ordering::Release);
+    Ok(next)
+}
+
+/// Low-bit tag distinguishing a loaned-take forged range cookie (`cookie & 1 == 1`)
+/// from an adopt-take `Arc<AdoptedSample>` cookie (`cookie & 1 == 0`).
+pub(crate) const LOANED_COOKIE_TAG: usize = 1;
+
+/// Per-subscription metadata carried by loaned-take forged range cookies.
+///
+/// Pre-formats the fatal diagnostic once at subscription creation so the
+/// `free()` interposer path writes to stderr with zero heap allocations and
+/// zero locks before aborting.
+#[repr(align(8))]
+pub struct LoanedRangeTag {
+    fatal_message: String,
+}
+
+const _: () = assert!(std::mem::align_of::<LoanedRangeTag>() >= 2);
+const _: () = assert!(std::mem::align_of::<AdoptedSample>() >= 2);
+
+impl LoanedRangeTag {
+    pub(crate) fn new(topic: &str) -> Arc<Self> {
+        let safe_topic = crate::era_check::escape_control_chars(topic);
+        let fatal_message = format!(
+            "rmw_cerulion: fatal: cannot grow or free a received array in a loaned \
+             message on topic '{safe_topic}' (shared memory is read-only; copy the \
+             array before resizing, or unset ROS_DISABLE_LOANED_MESSAGES)\n"
+        );
+        Arc::new(Self { fatal_message })
+    }
+}
+
+/// Mint a tagged cookie for one loaned-take forged range. Cloning the `Arc`
+/// is an atomic increment (zero heap allocation on the hot path).
+pub(crate) fn mint_loaned_range_cookie(tag: &Arc<LoanedRangeTag>) -> usize {
+    let raw = Arc::into_raw(Arc::clone(tag)) as usize;
+    debug_assert_eq!(raw & LOANED_COOKIE_TAG, 0);
+    raw | LOANED_COOKIE_TAG
+}
+
+/// Reclaim one loaned-take range cookie after `unregister_segment` succeeded.
+///
+/// # Safety
+/// `cookie` must have been produced by [`mint_loaned_range_cookie`] and not
+/// yet reclaimed or consumed by the release callback.
+pub(crate) unsafe fn reclaim_loaned_range_cookie(cookie: usize) {
+    debug_assert_ne!(cookie & LOANED_COOKIE_TAG, 0);
+    let ptr = (cookie & !LOANED_COOKIE_TAG) as *const LoanedRangeTag;
+    drop(Arc::from_raw(ptr));
+}
+
+extern "C" {
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    fn abort() -> !;
+}
+
+/// Write all bytes to stderr using raw `write(2)` (async-signal-safe, zero
+/// allocations, no locks).
+fn write_stderr_all(bytes: &[u8]) {
+    const STDERR_FD: i32 = 2;
+    let mut written = 0;
+    while written < bytes.len() {
+        // SAFETY: `bytes[written..]` is a valid readable slice; fd 2 is stderr.
+        let rc = unsafe {
+            write(
+                STDERR_FD,
+                bytes.as_ptr().add(written) as *const c_void,
+                bytes.len() - written,
+            )
+        };
+        if rc > 0 {
+            written += rc as usize;
+        } else if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        } else {
+            break;
+        }
     }
 }
 
@@ -366,6 +441,15 @@ unsafe impl Sync for AdoptedSample {}
 /// `register_segment` by the adoption branch — which is the only producer
 /// of cookies under the grant.
 pub(crate) unsafe extern "C" fn adopt_release_callback(_ptr: *mut c_void, cookie: usize) {
+    // A loaned-take forged range MUST NEVER be freed or grown (its storage is
+    // read-only SHM owned by the loan). Stop the node immediately with a
+    // non-allocating stderr message naming the topic so an SHM address never
+    // reaches libc `free()`.
+    if cookie & LOANED_COOKIE_TAG != 0 {
+        let tag = unsafe { Arc::from_raw((cookie & !LOANED_COOKIE_TAG) as *const LoanedRangeTag) };
+        write_stderr_all(tag.fatal_message.as_bytes());
+        unsafe { abort() };
+    }
     // This is an
     // `extern "C"` entry point — the heap hook, a separately-loaded cdylib,
     // calls it — so the crate invariant applies: "wrap every `extern \"C\"`
