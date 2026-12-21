@@ -715,3 +715,66 @@ fn a_virtual_time_run_cannot_be_paused_and_the_verb_says_why() {
         .unwrap_or_else(|| panic!("the run did not stop\nlog:\n{}", read_file(&stderr_path)));
     assert!(status.success(), "{status:?}");
 }
+
+/// Arm 7: a graceful single-process live `graph run` (real clock) unlinks its
+/// `/cer_pau_<hex>` POSIX SHM object on SIGINT exit even though
+/// `TransportManager`'s process-global `OnceLock` retains `PausableClock`.
+#[test]
+#[serial]
+fn graceful_single_process_live_exit_unlinks_pause_page() {
+    use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+
+    let tmp = tempfile::tempdir().unwrap();
+    build_mp_workspace(tmp.path(), "gpe2e7");
+    let home = Recorded::home_of(&tmp);
+    std::fs::create_dir_all(&home).unwrap();
+    let home_str = home.display().to_string();
+    let (mut guard, _out, stderr_path) = spawn_graph_run_graph(
+        tmp.path(),
+        "mpdemo",
+        false,
+        &["--single-process", "--local", "--no-rings"],
+        &[("CERULION_HOME", home_str.as_str())],
+        SpawnExecutionMode::Default,
+    );
+    let run_id_str = wait_for_run_id(&home, Duration::from_secs(60));
+    let run_id = u128::from_str_radix(run_id_str.trim_start_matches("0x"), 16)
+        .unwrap_or_else(|e| panic!("bad run_id '{run_id_str}': {e}"));
+    let tag = pause_tag_for_run(run_id);
+
+    // Wait until the live run has created its pause page (proving the control).
+    let start = Instant::now();
+    while MappedPausePage::open_unowned(&tag).is_err() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "pause page for run {run_id_str} never appeared\nlog:\n{}",
+            read_file(&stderr_path)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    send_signal(guard.id(), libc::SIGINT);
+    let status = guard
+        .wait_bounded(Duration::from_secs(60))
+        .unwrap_or_else(|| panic!("the run did not stop\nlog:\n{}", read_file(&stderr_path)));
+    assert!(
+        status.success(),
+        "expected clean exit 0, got {status:?}\nlog:\n{}",
+        read_file(&stderr_path)
+    );
+
+    let err = MappedPausePage::open_unowned(&tag)
+        .expect_err("graceful exit must unlink this run's /cer_pau_ pause page");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let shm_file = cerulion_core::pause_page::pause_page_shm_name(&tag)
+            .trim_start_matches('/')
+            .to_string();
+        assert!(
+            !Path::new("/dev/shm").join(&shm_file).exists(),
+            "/dev/shm/{shm_file} must not remain after graceful exit"
+        );
+    }
+}
