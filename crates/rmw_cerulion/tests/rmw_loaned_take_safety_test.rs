@@ -1258,7 +1258,8 @@ fn partial_hook_registration_failure_withdraws_first_range_and_serves_copy() {
         let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
         let ts = scan_two_ts(&format!("PartialScan{suffix}"));
-        let topic = CString::new(format!("/rmw_safety/partial_reg/{suffix}")).unwrap();
+        let topic_str = format!("/rmw_safety/partial_reg/{suffix}");
+        let topic = CString::new(topic_str.clone()).unwrap();
 
         let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
         let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
@@ -1329,10 +1330,35 @@ fn partial_hook_registration_failure_withdraws_first_range_and_serves_copy() {
         }
         {
             let data = &*((*sub).data as *const SubscriptionData);
+            assert_eq!(
+                data.loan_hook_fallback_count(),
+                1,
+                "unconditional hook-registration fallback counter must increment"
+            );
             let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(inner.pending_takes.len(), 0);
             assert_eq!(inner.copied_takes.len(), 1);
         }
+
+        logs_assert(|lines: &[&str]| {
+            let matching: Vec<&&str> = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("WARN")
+                        && line.contains(&topic_str)
+                        && line.contains("register_segment_failed")
+                        && line.contains("total_failures=1")
+                })
+                .collect();
+            if matching.len() != 1 {
+                return Err(format!(
+                    "expected 1 WARN naming {topic_str} and register_segment_failed, got {}:\n{}",
+                    matching.len(),
+                    lines.join("\n")
+                ));
+            }
+            Ok(())
+        });
 
         let got = &*(loaned as *const CScanTwoSeq);
         assert_eq!(
@@ -1467,4 +1493,101 @@ fn loaned_take_after_final_shutdown_does_not_reinstall_callback_and_serves_copy(
         "post-shutdown child failed ({:?}):\n{stderr}",
         out.status
     );
+}
+
+// =========================================================================
+// Reused message on adopt-armed subscription after unreturned-loan fallback
+// =========================================================================
+
+#[test]
+#[serial]
+#[traced_test]
+fn reused_message_on_adopt_subscription_releases_prior_buffer_before_fallback_copy() {
+    unsafe {
+        let _hook = install_tracking_hook();
+        let _env = LoanEnvGuard::set("0");
+        let prev_adopt = std::env::var_os("CERULION_RMW_ADOPT_TAKE");
+        let prev_budget = std::env::var_os("CERULION_RMW_ADOPT_TAKE_BUDGET");
+        std::env::set_var("CERULION_RMW_ADOPT_TAKE", "1");
+        std::env::set_var("CERULION_RMW_ADOPT_TAKE_BUDGET", "4");
+
+        let suffix = unique_suffix();
+        let (node, _opts) = setup_node(&format!("adopt_reuse_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = scan_ts(&format!("AdoptReuseScan{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/adopt_reuse/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+
+        match prev_adopt {
+            Some(v) => std::env::set_var("CERULION_RMW_ADOPT_TAKE", v),
+            None => std::env::remove_var("CERULION_RMW_ADOPT_TAKE"),
+        }
+        match prev_budget {
+            Some(v) => std::env::set_var("CERULION_RMW_ADOPT_TAKE_BUDGET", v),
+            None => std::env::remove_var("CERULION_RMW_ADOPT_TAKE_BUDGET"),
+        }
+
+        assert!(!sub.is_null() && !pub_.is_null());
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            assert!(data.adopt.is_some(), "adopt-take must be armed");
+        }
+
+        // Trigger the unreturned-loan fallback (threshold + 1 unreturned loans).
+        let trigger = RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD + 1;
+        for i in 0..trigger {
+            publish_scan(pub_, &[i as f32, 1.0]);
+            let mut loaned: *mut c_void = std::ptr::null_mut();
+            let mut taken = false;
+            assert_eq!(
+                rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+                RMW_RET_OK
+            );
+            assert!(taken && !loaned.is_null());
+        }
+        assert!(!(*sub).can_loan_messages);
+
+        // Reuse a caller-owned message that already holds a larger-capacity
+        // buffer (capacity = 8). If the fallback copying path skipped
+        // `release_forgeable_members`, `unflatten` of a smaller 2-element
+        // array would write into the existing buffer (leaving capacity == 8,
+        // which for a previously adopted SHM buffer faults on read-only SHM).
+        let mut msg: Box<CScan> = Box::new(std::mem::zeroed());
+        scan_init(&mut *msg as *mut _ as *mut c_void, 0);
+        let old_buf = calloc(8, std::mem::size_of::<f32>()) as *mut f32;
+        msg.ranges.data = old_buf;
+        msg.ranges.size = 4;
+        msg.ranges.capacity = 8;
+
+        publish_scan(pub_, &[42.0_f32, 84.0]);
+        let mut taken = false;
+        assert_eq!(
+            rmw_take(
+                sub,
+                &mut *msg as *mut _ as *mut c_void,
+                &mut taken,
+                std::ptr::null_mut()
+            ),
+            RMW_RET_OK
+        );
+        assert!(taken);
+        assert_eq!(msg.ranges.size, 2);
+        assert_eq!(
+            msg.ranges.capacity, 2,
+            "release_forgeable_members must free and reset prior buffer before copying decode"
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(msg.ranges.data, msg.ranges.size),
+            &[42.0_f32, 84.0]
+        );
+
+        scan_fini(&mut *msg as *mut _ as *mut c_void);
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
 }

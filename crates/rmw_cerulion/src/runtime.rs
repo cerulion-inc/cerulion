@@ -1223,6 +1223,12 @@ pub struct SubscriptionData {
     /// refusal regime, and it recovers on the first take served zero-copy
     /// with no copy outstanding.
     pub loan_copies: Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Forged loaned take: flood-suppressed loudness + an unconditional counter
+    /// for forged loaned takes that fell back to a private copy because heap
+    /// hook registration failed or the release callback could not be installed
+    /// (`loan_refusal_latch::report_loan_hook_fallback`).
+    pub loan_hook_fallbacks:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Adopt-take (`--adopt-take`): `Some` iff the env gate
     /// was armed at CREATE, the heap-hook grant was constructible, AND the
     /// type carries at least one forgeable sequence — the witness plus the
@@ -1254,6 +1260,14 @@ impl SubscriptionData {
     /// [`PublisherData::malformed_header_reject_count`]).
     pub fn loan_refusal_count(&self) -> u64 {
         cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_refusals)
+            .total_failures()
+    }
+
+    /// Unconditional running total of forged loaned takes that fell back to a
+    /// private copy due to heap-hook registration or callback-install failure
+    /// (independent of log level, never reset by recovery).
+    pub fn loan_hook_fallback_count(&self) -> u64 {
+        cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_hook_fallbacks)
             .total_failures()
     }
 

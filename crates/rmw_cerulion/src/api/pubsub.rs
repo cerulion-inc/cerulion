@@ -2967,6 +2967,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
             loan_copies: std::sync::Mutex::new(
                 cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
             ),
+            loan_hook_fallbacks: std::sync::Mutex::new(
+                cerulion_core::transport::failure_regime_latch::FailureRegimeLatch::new(),
+            ),
             adopt,
             loaned_topic_tag: crate::adopt_take::LoanedRangeTag::new(&topic),
             loans_offered_at_create: can_loan_messages,
@@ -3391,6 +3394,14 @@ unsafe fn take_impl_live(
                 &crate::type_bridge_cpp::bool_seq_no_assign_detail(path),
             );
             return;
+        }
+        if data.adopt.is_some() {
+            // A caller reusing a message from an earlier adopted take still
+            // has forgeable sequences pointing into read-only SHM. Release and
+            // empty them before `unflatten` copies into `ros_message`,
+            // otherwise a same-or-smaller array writes into read-only SHM and
+            // faults.
+            data.bridge.release_forgeable_members(ros_message);
         }
         if data.bridge.unflatten(msg.payload(), ros_message) {
             took = true;
@@ -4654,13 +4665,22 @@ unsafe fn take_loaned_impl(
     // on a grown received array is intercepted and stopped before an SHM
     // address can reach libc `free()`. Without the heap hook, forgeable arrays
     // are served as private copies instead of forged into read-only SHM.
+    let mut hook_fallback_reason: Option<(&'static str, i32)> = None;
     let forged_hook = if forged && !by_copy {
-        crate::heaphook::active_hook().and_then(|api| {
-            crate::adopt_take::ensure_release_callback_installed(&api, true)
-                .ok()
-                .flatten()
-                .map(|epoch| (api, epoch))
-        })
+        match crate::heaphook::active_hook() {
+            Some(api) => match crate::adopt_take::ensure_release_callback_installed(&api, true) {
+                Ok(Some(epoch)) => Some((api, epoch)),
+                Ok(None) => {
+                    hook_fallback_reason = Some(("no_live_context", 0));
+                    None
+                }
+                Err(rc) => {
+                    hook_fallback_reason = Some(("set_release_callback_failed", rc));
+                    None
+                }
+            },
+            None => None,
+        }
     } else {
         None
     };
@@ -4807,7 +4827,19 @@ unsafe fn take_loaned_impl(
     crate::replay::capture_take_body(&owned.payload()[WireHeader::SIZE..], seq as i64, ts as i64);
     let loaned_ptr: *mut c_void = if let Some(copy_shadow) = copy_shadow {
         match serve_forged_copy(data, &mut inner, owned, copy_shadow) {
-            Some(ptr) => ptr,
+            Some(ptr) => {
+                if let Some((reason, rc)) = hook_fallback_reason {
+                    crate::loan_refusal_latch::report_loan_hook_fallback(
+                        &data.loan_hook_fallbacks,
+                        &data.topic,
+                        reason,
+                        rc,
+                        0,
+                        0,
+                    );
+                }
+                ptr
+            }
             None => return RMW_RET_OK,
         }
     } else if let Some(mut shadow) = shadow {
@@ -4859,7 +4891,8 @@ unsafe fn take_loaned_impl(
         // and aborts the node naming the topic instead of handing an SHM
         // address to libc `free()`. Withdrawn unconditionally when the shadow
         // is un-forged on return or dropped on destroy/error/panic.
-        let mut registration_ok = true;
+        let mut registration_failure: Option<(&'static str, i32, usize, usize)> = None;
+        let mut registered_any = false;
         if outcome.forged != 0 {
             let (api, callback_epoch) =
                 forged_hook.expect("forged zero-copy arm requires an active heap hook");
@@ -4870,25 +4903,35 @@ unsafe fn take_loaned_impl(
                 outcome.forged,
                 &mut inner_state.adopt_ranges,
             );
+            let ranges_total = inner_state.adopt_ranges.len();
+            let mut registered_count = 0usize;
             for &(range_ptr, range_len) in &inner_state.adopt_ranges {
                 let cookie = crate::adopt_take::mint_loaned_range_cookie(&data.loaned_topic_tag);
                 let rc = (api.register_segment)(range_ptr as *mut c_void, range_len, cookie);
                 if rc == crate::heaphook::RC_OK {
                     shadow.record_registered_range(api, range_ptr, cookie);
+                    registered_count += 1;
                 } else {
                     crate::adopt_take::reclaim_loaned_range_cookie(cookie);
-                    registration_ok = false;
+                    registration_failure = Some((
+                        "register_segment_failed",
+                        rc,
+                        registered_count,
+                        ranges_total,
+                    ));
                     break;
                 }
             }
-            if registration_ok
-                && !inner_state.adopt_ranges.is_empty()
+            if registration_failure.is_none()
+                && ranges_total > 0
                 && crate::adopt_take::release_callback_epoch() != callback_epoch
             {
-                registration_ok = false;
+                registration_failure =
+                    Some(("callback_epoch_changed", 0, registered_count, ranges_total));
             }
+            registered_any = registration_failure.is_none() && registered_count > 0;
         }
-        if !registration_ok {
+        if let Some((reason, rc, registered_before_failure, ranges_total)) = registration_failure {
             // Withdraw any ranges registered above, un-forge and recycle/retire
             // the shadow, and fall back to serving this frame as a private copy.
             inner.shadows.release(shadow);
@@ -4909,10 +4952,26 @@ unsafe fn take_loaned_impl(
             };
             serve_by_copy = true;
             match serve_forged_copy(data, &mut inner, owned, fallback_shadow) {
-                Some(ptr) => ptr,
+                Some(ptr) => {
+                    crate::loan_refusal_latch::report_loan_hook_fallback(
+                        &data.loan_hook_fallbacks,
+                        &data.topic,
+                        reason,
+                        rc,
+                        registered_before_failure,
+                        ranges_total,
+                    );
+                    ptr
+                }
                 None => return RMW_RET_OK,
             }
         } else {
+            if registered_any {
+                crate::loan_refusal_latch::report_loan_hook_clean(
+                    &data.loan_hook_fallbacks,
+                    &data.topic,
+                );
+            }
             // Hand-out: the SHADOW is the loaned message. Its forged sequences
             // alias the held sample, whose SHM mapping is READ-ONLY on the
             // subscriber side (iceoryx2 opens data segments `AccessMode::Read`):
