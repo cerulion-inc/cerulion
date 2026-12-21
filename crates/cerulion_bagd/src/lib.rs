@@ -2596,7 +2596,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             prefix_lost,
             untapped,
             mirrors_established = ?summary.record_coverage.mirrors_established,
-            "bagd recording complete WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+            "bagd recording complete WITH ANOMALIES: frames_lost counts missing wire sequences, \
              and ANY dropped_unwritten frames were drained but never written (a dead or errored \
              writer thread) — neither is in the bag; prefix_lost frames were committed before a \
              tap's FIRST recorded frame, so they are missing from the HEAD of that topic (a loss \
@@ -3512,9 +3512,8 @@ pub struct BagdSummary {
     /// terminal log lines so the degradation is visible at both ends of a
     /// long run.
     pub status_unavailable: bool,
-    /// Total frames LOST to tap-queue overflow across all taps (sum of
-    /// `record_health.json`'s per-topic `frames_lost`). `> 0` means the bag is
-    /// silently missing frames — the terminal log escalates to a WARN.
+    /// Sum of per-topic wire sequence gap sizes across all taps.
+    /// A nonzero count escalates the terminal log to a warning.
     pub frames_lost: u64,
     /// The machine-readable per-recording health report also embedded
     /// as the [`RECORD_HEALTH_ATTACHMENT`] bag attachment.
@@ -5081,11 +5080,11 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
-    /// Frames recorded on this topic (the per-topic count bagd already tracks).
+    /// Frames committed on this topic (to the continuous recording, or into the
+    /// rolling window on a window-only run).
     pub frames_recorded: u64,
-    /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
-    /// tap drained them (silent loss). `0` when healthy or when detection is
-    /// disabled.
+    /// Missing wire sequences between observations on this tap, across the
+    /// recorder run. A gap alone does not identify where frames went missing.
     pub frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     pub gap_events: u64,
@@ -5747,9 +5746,8 @@ struct TapState {
     /// Drive-loop passes on which this tap's staging was already full,
     /// so the drain STOPPED for it (never blocked, never evicted).
     ///
-    /// The recorder-side half of the overload story. Per-topic `frames_lost`
-    /// says the topic's own queue overflowed; this says WHY the recorder was
-    /// not taking frames out of it. Zero on every healthy run.
+    /// Unlike `frames_lost`, this measures pressure on the recorder's staging
+    /// buffer even when the topic queue absorbs the backlog.
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
@@ -6001,9 +5999,8 @@ impl GapDisableReason {
 /// The pure per-tap wire-sequence gap + reconciliation state
 /// machine. Owns NO transport — every field is plain data, so the whole thing is
 /// oracle-testable in isolation (see `unit_tests`). Fed one committed wire
-/// `sequence` at a time via [`GapObserver::observe`]; the flush commit path and
-/// the durable-prefix salvage path both call it, so their accounting is
-/// identical by construction.
+/// `sequence` at a time via [`GapObserver::observe`] when the writer takes
+/// a batch or a window-only recorder moves it into the window.
 #[derive(Debug, Clone)]
 struct GapObserver {
     topic: String,
@@ -6013,8 +6010,7 @@ struct GapObserver {
     /// reset to `None` is exactly the silent-loss suspect the
     /// `baseline_resets_after_first` probe below counts).
     last_seq: Option<u32>,
-    /// Sum of gap sizes on this topic (frames iceoryx2 reclaimed before bagd's
-    /// tap drained them — the silent-loss count). Zeroed if detection disables.
+    /// Sum of gap sizes on this topic. A non-monotonic sequence clears it.
     frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     gap_events: u64,
@@ -6173,9 +6169,8 @@ impl GapObserver {
                         got_seq = seq,
                         lost,
                         frames_lost = self.frames_lost,
-                        "bagd tap LOST frames: wire sequence gap detected — the recorder tap \
-                         fell behind and iceoryx2 reclaimed samples before drain; the bag is \
-                         MISSING frames on this topic (warned once per topic, counted always)"
+                        "bagd tap LOST frames: wire sequence gap detected on this topic \
+                         (warned once per topic, counted always)"
                     );
                 }
             }
@@ -6289,16 +6284,8 @@ impl TapState {
             .unwrap_or_else(|| self.placeholder_schema())
     }
 
-    /// Observe one COMMITTED frame's wire
-    /// `sequence` — the threaded flush commit path (`flush_threaded`, after the
-    /// frames truly leave the drain side). Delegates to the pure
-    /// [`GapObserver::observe`], which mirrors the successful-flush commit
-    /// semantics (baseline/consecutive advance quietly, a gap counts + warns
-    /// once, a non-monotone observation disables detection and zeroes the
-    /// counts) and layers the first/last-seq + `baseline_resets_after_first`
-    /// probes. Without a shared observer the salvage re-flush would seed gap
-    /// detection from a STALE `last_seq` and count an already-committed prefix
-    /// as a FALSE forward gap.
+    /// Observe a sequence once when its frame leaves staging for good.
+    /// A window copy or a deferred writer flush leaves the frame staged.
     fn observe_committed_seq(&mut self, seq: u32) {
         self.gap.observe(seq);
     }
@@ -6747,11 +6734,7 @@ fn note_headerless(tap: &mut TapState, hl: u64) {
     }
 }
 
-/// The outcome of observing one wire `sequence` against the previous
-/// one on a tap. A graph-owned topic has exactly one publisher (single-writer),
-/// so its per-topic sequences are strictly consecutive; a gap means the tap's
-/// bounded queue overflowed and iceoryx2 reclaimed the missing samples before
-/// bagd drained them (the silent-loss bug).
+/// The relation between consecutive wire sequence observations on one tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeqObservation {
     /// The first sequence seen — establishes the baseline (no false gap on the
@@ -9905,6 +9888,47 @@ fn rank_io(
             }
         }
         _ => RankIo::Unverified,
+    }
+}
+
+/// Choose between the anchor-trimmed trace and the untrimmed step-0 trace for a
+/// capture bag.
+///
+/// When an embedded anchor produced a trimmed trace that `judge` refused, and
+/// the untrimmed trace still begins at step 0 on every rank:
+/// - if `judge(&whole)` is `Ok(())`, carry `whole` with `Ok(())`;
+/// - if `judge(&whole)` fails with `ResimGap::FrameNotHeld`, carry `whole` and
+///   surface that `FrameNotHeld` refusal instead of reverting to the trimmed
+///   trace and reporting a misleading `RankedStarts` refusal;
+/// - for any other refusal on `whole`, keep the trimmed trace and its refusal.
+fn select_capture_trace_and_verdict(
+    anchor_report: &flashback_plane::AnchorReport,
+    trimmed: crate::trace_window::TrimmedTrace,
+    trimmed_verdict: Result<(), cerulion_core::flashback::resim::ResimGap>,
+    select_whole: impl FnOnce() -> crate::trace_window::TrimmedTrace,
+    judge: &impl Fn(
+        &crate::trace_window::TrimmedTrace,
+    ) -> Result<(), cerulion_core::flashback::resim::ResimGap>,
+) -> (
+    crate::trace_window::TrimmedTrace,
+    Result<(), cerulion_core::flashback::resim::ResimGap>,
+) {
+    match (anchor_report, trimmed_verdict) {
+        (flashback_plane::AnchorReport::Embedded { .. }, Err(trimmed_err)) => {
+            let whole = select_whole();
+            if whole.begins_at_step_zero() {
+                match judge(&whole) {
+                    Ok(()) => (whole, Ok(())),
+                    Err(err @ cerulion_core::flashback::resim::ResimGap::FrameNotHeld { .. }) => {
+                        (whole, Err(err))
+                    }
+                    Err(_) => (trimmed, Err(trimmed_err)),
+                }
+            } else {
+                (trimmed, Err(trimmed_err))
+            }
+        }
+        (_, verdict) => (trimmed, verdict),
     }
 }
 
@@ -17549,20 +17573,18 @@ impl Recorder {
         // not supported). When it refuses this one, and the WHOLE retention
         // still begins at step 0 on every rank, the replay can run from the
         // start instead, reading no checkpoint at all: the capture carries the
-        // whole trace, keeps its checkpoints, and states that verdict. Asked of
-        // the same judge, so a whole trace the replay would refuse too leaves
-        // the trim and its own refusal in place.
-        let whole_from_step_zero = match (&anchor_report, &trimmed_verdict) {
-            (flashback_plane::AnchorReport::Embedded { .. }, Err(_)) => {
-                let whole = plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids);
-                (whole.begins_at_step_zero() && judge(&whole).is_ok()).then_some(whole)
-            }
-            _ => None,
-        };
-        let (trimmed, resim) = match whole_from_step_zero {
-            Some(whole) => (whole, Ok(())),
-            None => (trimmed, trimmed_verdict),
-        };
+        // whole trace, keeps its checkpoints, and states that verdict. If the
+        // whole step-0 trace itself fails with `ResimGap::FrameNotHeld`, keep
+        // the whole trace and surface that `FrameNotHeld` refusal instead of
+        // reverting to the step-1-trimmed trace and reporting a misleading
+        // `RankedStarts` refusal.
+        let (trimmed, resim) = select_capture_trace_and_verdict(
+            &anchor_report,
+            trimmed,
+            trimmed_verdict,
+            || plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids),
+            &judge,
+        );
         let trace_records = trimmed.records.len();
         // The earlier handoff, with the seam it left OPEN now CLOSED.
         //
@@ -17973,11 +17995,33 @@ impl Recorder {
             }
             if move_out {
                 // Nothing else consumes this buffer, so it MOVES whole and the
-                // mark is trivially zero afterwards.
+                // mark is trivially zero afterwards. Window-only mode has no
+                // continuous writer thread (`flush_threaded` never runs), so
+                // commit per-tap health counters (`frames_recorded`,
+                // `frames_lost`, `gap_events`, headerless, and producer labels)
+                // right here as each batch enters the rolling window.
                 if tap.held.is_empty() {
                     continue;
                 }
-                plane.harvest(idx, now_ns, std::mem::take(&mut tap.held));
+                let batch = std::mem::take(&mut tap.held);
+                let mut headerless = 0u64;
+                let mut labels = 0u64;
+                for (header, origin, _payload) in batch.iter() {
+                    if origin.is_labeled() {
+                        labels += 1;
+                    }
+                    match header {
+                        Some((seq, _)) => tap.observe_committed_seq(seq),
+                        None => headerless += 1,
+                    }
+                }
+                tap.count += batch.len() as u64;
+                tap.producer_labels += labels;
+                if tap.producers.take_catch_up().is_some() {
+                    tap.label_catch_up = true;
+                }
+                note_headerless(tap, headerless);
+                plane.harvest(idx, now_ns, batch);
                 tap.window_harvested = 0;
             } else {
                 // A `--record` tap's staging is emptied at a FLUSH, not here, so
@@ -19501,7 +19545,7 @@ pub fn run_bagd(
                     prefix_lost = summary.record_coverage.prefix_lost_total(),
                     untapped,
                     mirrors_established = ?summary.record_coverage.mirrors_established,
-                    "bagd finalized WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+                    "bagd finalized WITH ANOMALIES: frames_lost counts missing wire sequences, \
                      and ANY dropped_unwritten frames were drained but never written (a dead or \
                      errored writer thread) — neither is in the bag; prefix_lost frames were \
                      committed before a tap's FIRST recorded frame, so they are missing from the \
@@ -24118,6 +24162,142 @@ mod pre_close_drain_marker_tests {
                 * 1024
                 * 1024,
         }
+    }
+
+    fn check_capture_gaps(window_only: bool, paced: bool) {
+        let mgr = isolated_manager("gaps", 2);
+        let topic = "/preclose/gaps";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("continuous.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        cfg.flashback = Some(settings(dir.path(), window_only));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        // Roll one batch out of retention before opening the capture.
+        let start = 31_000_000_000;
+        publisher.publish_raw(&frame(39, 8)).unwrap();
+        assert!(rec.drain_taps().unwrap());
+        rec.harvest_window(1);
+        for seq in 40..=47 {
+            publisher.publish_raw(&frame(seq, 8)).unwrap();
+            if paced || seq == 40 || seq == 43 {
+                assert!(rec.drain_taps().unwrap());
+                rec.harvest_window(start + u64::from(seq));
+            }
+        }
+        if !window_only {
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(start + 48);
+            rec.ensure_writer(true).unwrap();
+            rec.flush_threaded(true).unwrap();
+        }
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("sequence gaps"),
+        };
+        let _ = rec.decide_flashback_request(&request, start + 50);
+        let path = rec
+            .flashback
+            .as_ref()
+            .unwrap()
+            .active_path()
+            .unwrap()
+            .to_owned();
+        rec.service_flashback(start + 51 + POST_WINDOW_NS);
+        let summary = rec.finalize().unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        let index = mcap::Summary::read(&bytes)
+            .unwrap()
+            .expect("finalized MCAP");
+        let sequences: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|m| m.channel.topic == topic)
+            .map(|m| {
+                assert_eq!(m.data.as_ref(), frame(m.sequence, 8));
+                m.sequence
+            })
+            .collect();
+        let health_index = index
+            .attachment_indexes
+            .iter()
+            .find(|a| a.name == CAPTURE_RECORDER_HEALTH_ATTACHMENT)
+            .unwrap();
+        let attachment = mcap::read::attachment(&bytes, health_index).unwrap();
+        let health: RecordHealth = serde_json::from_slice(&attachment.data).unwrap();
+        let (expected, lost, events): (&[u32], _, _) = if paced {
+            (&[40, 41, 42, 43, 44, 45, 46, 47], 0, 0)
+        } else {
+            // The two-slot queue keeps the last two frames of each burst.
+            (&[40, 42, 43, 46, 47], 3, 2)
+        };
+        let row = &health.topics[topic];
+        assert_eq!(sequences, expected);
+        assert_eq!((row.frames_lost, row.gap_events), (lost, events));
+        assert_eq!((row.first_seq, row.last_seq), (Some(39), Some(47)));
+        assert_eq!(summary.frames_lost, lost);
+        assert_eq!(summary.record_health.topics[topic].gap_events, events);
+        assert_eq!(row.frames_recorded, 1 + expected.len() as u64);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_paced_window() {
+        check_capture_gaps(true, true);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_saturated_window() {
+        check_capture_gaps(true, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_count_once_with_continuous_recording() {
+        check_capture_gaps(false, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_keep_wrapping_and_shared_sequences_separate() {
+        let mgr = isolated_manager("streams", 8);
+        let single = "/preclose/wrapping";
+        let shared = "/preclose/shared";
+        let mut a = mgr
+            .create_publisher(single, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut b = mgr
+            .create_publisher(shared, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut multi = TapSpec::attach(shared);
+        multi.multi_publisher = true;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("unused.mcap"),
+            vec![TapSpec::attach(single), multi],
+        );
+        cfg.attached_mid_run = true;
+        cfg.flashback = Some(settings(dir.path(), true));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        for (seq, other) in [(u32::MAX, 10), (0, 40), (2, 90)] {
+            a.publish_raw(&frame(seq, 8)).unwrap();
+            b.publish_raw(&frame(other, 8)).unwrap();
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(other.into());
+        }
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.frames_lost, 1);
+        let rows = &summary.record_health.topics;
+        assert_eq!((rows[single].frames_lost, rows[single].gap_events), (1, 1));
+        assert_eq!((rows[shared].frames_lost, rows[shared].gap_events), (0, 0));
+        assert_eq!(summary.record_coverage.tapped[single].prefix_lost, None);
     }
 
     /// What one arm does to the tap between the clean pass and the close.
@@ -29931,6 +30111,99 @@ mod frame_coverage_judge_tests {
                 &held_frames_by_writer(frames, &first_origins),
             ),
         )
+    }
+
+    #[test]
+    fn whole_step_zero_frame_not_held_is_surfaced_instead_of_trimmed_ranked_starts() {
+        let records = lockstep();
+        let nodes = BTreeMap::from([(0u32, vec!["ticker".to_string(), "relay".to_string()])]);
+        let trimmed_step1 = trace_window::trim_to_anchor(
+            records.iter().copied(),
+            &BTreeMap::from([(0, 0)]),
+            &nodes,
+        );
+        let whole_step0 = trace_window::keep_all(records.iter().copied(), &nodes);
+        assert!(whole_step0.begins_at_step_zero());
+        assert!(!trimmed_step1.begins_at_step_zero());
+
+        let report = flashback_plane::AnchorReport::Embedded {
+            run_id: RUN,
+            step: 0,
+            nodes: 2,
+            complete: 2,
+            records: 2,
+            fit: anchor_window::AnchorFit::CoversTheClaimedWindow,
+            taken_at_ns: 0,
+            frames_before_anchor_ms: 0,
+            frames_missing_after_anchor_ms: 0,
+            per_rank: BTreeMap::new(),
+            missing_ranks: Vec::new(),
+        };
+        let ranked_err = ResimGap::RankedStarts {
+            starts: BTreeMap::new(),
+            frame_gap: None,
+        };
+        let frame_not_held_err = ResimGap::FrameNotHeld {
+            resume_step: 0,
+            gap: cerulion_core::flashback::resim::FrameGap {
+                step: 1,
+                writer: 42,
+                sequence: 1,
+                held_from: Some(cerulion_core::flashback::resim::HeldFrom {
+                    topic: TICKER_TOPIC.to_string(),
+                    first_sequence: 0,
+                }),
+            },
+        };
+
+        // Case 1: whole begins at step 0 and fails with FrameNotHeld -> carry
+        // whole and surface FrameNotHeld instead of RankedStarts.
+        let (chosen, verdict) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|t| {
+                assert!(t.begins_at_step_zero());
+                Err(frame_not_held_err.clone())
+            },
+        );
+        assert!(chosen.begins_at_step_zero());
+        assert_eq!(verdict, Err(frame_not_held_err));
+
+        // Case 2: whole begins at step 0 and passes -> carry whole and Ok(()).
+        let (chosen_ok, verdict_ok) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Ok(()),
+        );
+        assert!(chosen_ok.begins_at_step_zero());
+        assert_eq!(verdict_ok, Ok(()));
+
+        // Case 3: whole begins at step 0 but fails with a non-FrameNotHeld
+        // refusal -> keep the trimmed trace and its refusal.
+        let (chosen_other, verdict_other) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Err(ResimGap::NoBoundary),
+        );
+        assert!(!chosen_other.begins_at_step_zero());
+        assert_eq!(verdict_other, Err(ranked_err.clone()));
+
+        // Case 4: whole does NOT begin at step 0 -> keep the trimmed trace.
+        let (chosen_late, verdict_late) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || trimmed_step1.clone(),
+            &|_| unreachable!("judge must not be called when whole does not begin at step 0"),
+        );
+        assert!(!chosen_late.begins_at_step_zero());
+        assert_eq!(verdict_late, Err(ranked_err));
     }
 
     /// Step k reads sequence k (the lockstep shape), or the frame of step k - 1
