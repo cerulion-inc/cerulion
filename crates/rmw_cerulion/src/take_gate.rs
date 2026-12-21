@@ -220,8 +220,8 @@ pub fn subscription_loans_opted_in(env_value: Option<&std::ffi::OsStr>) -> bool 
 /// return nor the new compiled-in `shared_ptr` deleter return, so it never
 /// calls `rmw_return_loaned_message_from_subscription`.
 ///
-/// Set to 128 — above common `message_filters` caches and latest-N buffers
-/// (typically 10-100) so a correctly built retaining node always returns at
+/// Set to 128, above common `message_filters` caches and latest-N buffers
+/// (typically 10-100), so a correctly built retaining node always returns at
 /// least one loan before reaching this bound.
 pub const RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD: usize = 128;
 

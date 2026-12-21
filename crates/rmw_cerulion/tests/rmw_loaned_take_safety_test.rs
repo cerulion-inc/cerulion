@@ -919,3 +919,231 @@ fn retaining_subscription_that_returns_loans_keeps_loaning_and_never_warns() {
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
+
+#[test]
+#[serial]
+#[traced_test]
+fn adopt_enabled_subscription_does_not_stall_after_unreturned_loan_fallback() {
+    unsafe {
+        let _hook = install_tracking_hook();
+        let _env = LoanEnvGuard::set("0");
+        let prev_adopt = std::env::var_os("CERULION_RMW_ADOPT_TAKE");
+        let prev_budget = std::env::var_os("CERULION_RMW_ADOPT_TAKE_BUDGET");
+        std::env::set_var("CERULION_RMW_ADOPT_TAKE", "1");
+        // Match a 4-borrow service so 3 unreturned loans leave exactly 1
+        // reserved borrow.
+        std::env::set_var("CERULION_RMW_ADOPT_TAKE_BUDGET", "4");
+
+        let suffix = unique_suffix();
+        let (node, _opts) = setup_node(&format!("adopt_stall_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = scan_ts(&format!("AdoptStallScan{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/adopt_stall/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+
+        // Restore adopt env vars immediately after create.
+        match prev_adopt {
+            Some(v) => std::env::set_var("CERULION_RMW_ADOPT_TAKE", v),
+            None => std::env::remove_var("CERULION_RMW_ADOPT_TAKE"),
+        }
+        match prev_budget {
+            Some(v) => std::env::set_var("CERULION_RMW_ADOPT_TAKE_BUDGET", v),
+            None => std::env::remove_var("CERULION_RMW_ADOPT_TAKE_BUDGET"),
+        }
+
+        assert!(!sub.is_null() && !pub_.is_null());
+        assert!((*sub).can_loan_messages);
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            assert!(
+                data.adopt.is_some(),
+                "subscription must have adopt-take armed"
+            );
+        }
+
+        // Drive unreturned loans past the threshold so 3 of 4 borrows are held
+        // by unreturned zero-copy loans and loans are disabled.
+        let trigger = RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD + 1;
+        for i in 0..trigger {
+            publish_scan(pub_, &[i as f32, 1.0]);
+            let mut loaned: *mut c_void = std::ptr::null_mut();
+            let mut taken = false;
+            assert_eq!(
+                rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+                RMW_RET_OK
+            );
+            assert!(taken && !loaned.is_null());
+        }
+        assert!(!(*sub).can_loan_messages);
+
+        // Run plain `rmw_take` calls while retaining the latest message across
+        // takes. Without bypassing adoption after unreturned-loan fallback,
+        // the 1st retained adopted message pins the 4th borrow and the 2nd
+        // take stalls.
+        let mut retained: Vec<Box<CScan>> = Vec::new();
+        for round in 0..5 {
+            publish_scan(pub_, &[100.0 + round as f32, 2.0, 3.0]);
+            let mut msg: Box<CScan> = Box::new(std::mem::zeroed());
+            scan_init(&mut *msg as *mut _ as *mut c_void, 0);
+            let mut taken = false;
+            assert_eq!(
+                rmw_take(
+                    sub,
+                    &mut *msg as *mut _ as *mut c_void,
+                    &mut taken,
+                    std::ptr::null_mut()
+                ),
+                RMW_RET_OK
+            );
+            assert!(
+                taken,
+                "plain take round {round} must not stall when retaining latest messages"
+            );
+            assert_eq!(msg.ranges.size, 3);
+            assert_eq!(*msg.ranges.data, 100.0 + round as f32);
+            retained.push(msg);
+        }
+
+        for mut msg in retained {
+            scan_fini(&mut *msg as *mut _ as *mut c_void);
+        }
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+#[traced_test]
+fn large_cache_recovers_loan_delivery_on_first_return_past_threshold() {
+    unsafe {
+        let _env = LoanEnvGuard::set("0");
+        let suffix = unique_suffix();
+        let (node, _opts) = setup_node(&format!("large_cache_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = point_ts(&format!("LargeCachePt{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/large_cache/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!sub.is_null() && !pub_.is_null());
+        assert!((*sub).can_loan_messages);
+
+        // Fill a cache past RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD (200
+        // messages). Loans disable at threshold + 1; the remaining warmup
+        // messages fall back to plain copying takes.
+        let mut held_loans = Vec::new();
+        for i in 1..=200 {
+            let msg = CPoint {
+                x: i as f64,
+                y: 0.0,
+                z: 0.0,
+            };
+            assert_eq!(
+                rmw_publish(
+                    pub_,
+                    &msg as *const _ as *const c_void,
+                    std::ptr::null_mut()
+                ),
+                RMW_RET_OK
+            );
+            if (*sub).can_loan_messages {
+                let mut loaned: *mut c_void = std::ptr::null_mut();
+                let mut taken = false;
+                assert_eq!(
+                    rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+                    RMW_RET_OK
+                );
+                assert!(taken && !loaned.is_null());
+                held_loans.push(loaned);
+            } else {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                let mut t = false;
+                assert_eq!(
+                    rmw_take_loaned_message(sub, &mut out, &mut t, std::ptr::null_mut()),
+                    RMW_RET_UNSUPPORTED
+                );
+                let mut plain = CPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                };
+                let mut plain_taken = false;
+                assert_eq!(
+                    rmw_take(
+                        sub,
+                        &mut plain as *mut _ as *mut c_void,
+                        &mut plain_taken,
+                        std::ptr::null_mut()
+                    ),
+                    RMW_RET_OK
+                );
+                assert!(plain_taken);
+                assert_eq!(plain.x, i as f64);
+            }
+        }
+        assert!(
+            !(*sub).can_loan_messages,
+            "fallback must have engaged once unreturned loans passed the threshold"
+        );
+        assert_eq!(held_loans.len(), RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD + 1);
+
+        // Cache evicts its first message and returns one loan, re-enabling loans.
+        let first = held_loans.remove(0);
+        assert_eq!(
+            rmw_return_loaned_message_from_subscription(sub, first),
+            RMW_RET_OK
+        );
+        assert!(
+            (*sub).can_loan_messages,
+            "returning a loan must re-enable can_loan_messages for a large cache"
+        );
+
+        // Subsequent loaned takes succeed and stay enabled.
+        for i in 201..=205 {
+            let msg = CPoint {
+                x: i as f64,
+                y: 1.0,
+                z: 2.0,
+            };
+            assert_eq!(
+                rmw_publish(
+                    pub_,
+                    &msg as *const _ as *const c_void,
+                    std::ptr::null_mut()
+                ),
+                RMW_RET_OK
+            );
+            let mut loaned: *mut c_void = std::ptr::null_mut();
+            let mut taken = false;
+            assert_eq!(
+                rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+                RMW_RET_OK
+            );
+            assert!(taken && !loaned.is_null());
+            assert_eq!((*(loaned as *const CPoint)).x, i as f64);
+            assert_eq!(
+                rmw_return_loaned_message_from_subscription(sub, loaned),
+                RMW_RET_OK
+            );
+            assert!((*sub).can_loan_messages);
+        }
+
+        for ptr in held_loans {
+            assert_eq!(
+                rmw_return_loaned_message_from_subscription(sub, ptr),
+                RMW_RET_OK
+            );
+        }
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}

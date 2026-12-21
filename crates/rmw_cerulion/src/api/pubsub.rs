@@ -2915,6 +2915,11 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // scratch Vecs before the one allocation the contract allows. Zero
         // for a type with no forgeable member (no reservation at all).
         let forgeable_members = bridge.forged_sequence_count();
+        let loans_opted_in = crate::take_gate::subscription_loans_opted_in(
+            std::env::var_os(crate::take_gate::ROS_DISABLE_LOANED_MESSAGES_ENV).as_deref(),
+        );
+        let can_loan_messages =
+            can_loan_take && loans_opted_in && crate::replay::subscription_loans_allowed();
         let data = Box::new(SubscriptionData {
             topic: topic.clone(),
             type_name,
@@ -2964,6 +2969,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
             ),
             adopt,
             loaned_topic_tag: crate::adopt_take::LoanedRangeTag::new(&topic),
+            loans_offered_at_create: can_loan_messages,
         });
 
         // Computed BEFORE `Box::into_raw(data)` so an OOM panic here drops
@@ -2992,11 +2998,6 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // A replay serves takes from the delivery log by copy, so it offers
         // no loans (rclcpp then takes through the copying path, which
         // delivers the same message).
-        let loans_opted_in = crate::take_gate::subscription_loans_opted_in(
-            std::env::var_os(crate::take_gate::ROS_DISABLE_LOANED_MESSAGES_ENV).as_deref(),
-        );
-        let can_loan_messages =
-            can_loan_take && loans_opted_in && crate::replay::subscription_loans_allowed();
         rmw_sub.can_loan_messages = can_loan_messages;
         if can_loan_take && forgeable_members > 0 {
             if let Some(api) = crate::heaphook::active_hook() {
@@ -3291,37 +3292,40 @@ unsafe fn take_impl_live(
         tracing::error!("entity wedged by an earlier panic; failing call");
         return RMW_RET_ERROR;
     };
-    // Under the adopt grant, the plain take is
-    // served by ADOPTION — forgeable sequences aim at the held sample,
-    // whose byte ranges are registered with the preloaded heap hook so the
-    // app's eventual free() releases it. No grant (the `adopt` field is
-    // `None`), and everything below is the plain copying take.
-    if let Some(adopt) = data.adopt.as_ref() {
-        // The grant proves the hook
-        // was live at subscription CREATE; it does not prove the release
-        // callback is still installed NOW. The final context's `rmw_shutdown`
-        // clears it, and nothing in rmw or rcl guarantees every subscription
-        // is destroyed first — an executor still spinning, or node destructors
-        // running after `rclcpp::shutdown()`, both take afterwards. Adopting
-        // then registers ranges with a hook that has no callback to call, so
-        // the app's `free()` takes the hook's no-callback path and LEAKS the
-        // range by design: the cookie is never reclaimed, `outstanding` never
-        // drains, and the SHM borrow plus its pool slot are pinned for the
-        // life of the process. The copying take is the correct fallback —
-        // it serves the same bytes and holds nothing.
-        let callback_epoch = crate::adopt_take::release_callback_epoch();
-        if callback_epoch != 0 {
-            return take_adopted(
-                data,
-                adopt,
-                inner,
-                ros_message,
-                taken,
-                message_info,
-                callback_epoch,
-            );
+    // Under the adopt grant, the plain take is served by ADOPTION unless the
+    // unreturned-loan detector has disabled loans on this subscription. When
+    // unreturned loans already hold `ceiling - 1` borrows, adopting a plain
+    // take would consume the last reserved borrow and stall a retaining
+    // callback; falling through to the copying take receives into the reserved
+    // borrow and releases it immediately on every message.
+    if !inner.loans_disabled_unreturned {
+        if let Some(adopt) = data.adopt.as_ref() {
+            // The grant proves the hook
+            // was live at subscription CREATE; it does not prove the release
+            // callback is still installed NOW. The final context's `rmw_shutdown`
+            // clears it, and nothing in rmw or rcl guarantees every subscription
+            // is destroyed first: an executor still spinning, or node destructors
+            // running after `rclcpp::shutdown()`, both take afterwards. Adopting
+            // then registers ranges with a hook that has no callback to call, so
+            // the app's `free()` takes the hook's no-callback path and LEAKS the
+            // range by design: the cookie is never reclaimed, `outstanding` never
+            // drains, and the SHM borrow plus its pool slot are pinned for the
+            // life of the process. The copying take is the correct fallback:
+            // it serves the same bytes and holds nothing.
+            let callback_epoch = crate::adopt_take::release_callback_epoch();
+            if callback_epoch != 0 {
+                return take_adopted(
+                    data,
+                    adopt,
+                    inner,
+                    ros_message,
+                    taken,
+                    message_info,
+                    callback_epoch,
+                );
+            }
+            warn_adopt_degraded_after_shutdown(&data.topic);
         }
-        warn_adopt_degraded_after_shutdown(&data.topic);
     }
     let mut result = RMW_RET_OK;
     let mut took = false;
@@ -5071,18 +5075,9 @@ unsafe fn take_loaned_impl(
     let unreturned_count = inner.loans_handed_out;
     if disable_loans_now {
         inner.loans_disabled_unreturned = true;
-        const _: () = assert!(
-            std::mem::size_of::<bool>() == std::mem::size_of::<std::sync::atomic::AtomicBool>()
-                && std::mem::align_of::<bool>()
-                    == std::mem::align_of::<std::sync::atomic::AtomicBool>()
-        );
-        // SAFETY: `rmw_subscription_t` was heap-allocated by
-        // `rmw_create_subscription` as a writable `Box`; an atomic store on
-        // the 1-byte `bool` field is race-free with concurrent readers of
-        // `can_loan_messages`.
-        let flag_ptr = std::ptr::addr_of!((*subscription).can_loan_messages)
-            as *const std::sync::atomic::AtomicBool;
-        (*flag_ptr).store(false, Ordering::Release);
+        // Clear `can_loan_messages` so rclcpp re-reads it on its next execute
+        // and switches to the copying take.
+        set_subscription_can_loan_messages(subscription, false);
     }
     drop(inner);
     *loaned_message = loaned_ptr;
@@ -5175,6 +5170,26 @@ pub unsafe extern "C" fn rmw_take_loaned_message_with_info(
     })
 }
 
+/// Atomically update `rmw_subscription_t::can_loan_messages` so `rclcpp`
+/// observes the change on its next execute without a data race.
+///
+/// # Safety
+/// `subscription` must point to a live `rmw_subscription_t` heap-allocated by
+/// `rmw_create_subscription`.
+unsafe fn set_subscription_can_loan_messages(
+    subscription: *const ffi::rmw_subscription_t,
+    value: bool,
+) {
+    const _: () = assert!(
+        std::mem::size_of::<bool>() == std::mem::size_of::<std::sync::atomic::AtomicBool>()
+            && std::mem::align_of::<bool>()
+                == std::mem::align_of::<std::sync::atomic::AtomicBool>()
+    );
+    let flag_ptr = std::ptr::addr_of!((*subscription).can_loan_messages)
+        as *const std::sync::atomic::AtomicBool;
+    (*flag_ptr).store(value, Ordering::Release);
+}
+
 /// Return a loaned take — pop the held sample by its loaned pointer
 /// and drop it, releasing the iceoryx2 borrow (the publisher-pool slot and
 /// the `subscriber_max_borrowed_samples` unit). A take served by copy is
@@ -5210,6 +5225,15 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         if let Some(pos) = inner.pending_takes.iter().position(|t| t.key == key) {
             let runtime::PendingTake { shadow, sample, .. } = inner.pending_takes.swap_remove(pos);
             inner.loans_returned = inner.loans_returned.saturating_add(1);
+            // A consumer that fills a large cache (e.g. > 128 messages) before
+            // its first eviction returns a loan here; re-enable subscription
+            // loans (and adopt-take) seamlessly now that returns are proven.
+            if inner.loans_disabled_unreturned {
+                inner.loans_disabled_unreturned = false;
+                if data.loans_offered_at_create {
+                    set_subscription_can_loan_messages(subscription, true);
+                }
+            }
             // Ordering, load-bearing: the shadow is
             // UN-FORGED (inside `release`) and back in the pool BEFORE
             // the sample's SHM borrow is released: nothing in the rmw
@@ -5225,6 +5249,12 @@ pub unsafe extern "C" fn rmw_return_loaned_message_from_subscription(
         match inner.copied_takes.iter().position(|c| c.key() == key) {
             Some(pos) => {
                 inner.loans_returned = inner.loans_returned.saturating_add(1);
+                if inner.loans_disabled_unreturned {
+                    inner.loans_disabled_unreturned = false;
+                    if data.loans_offered_at_create {
+                        set_subscription_can_loan_messages(subscription, true);
+                    }
+                }
                 drop(inner.copied_takes.swap_remove(pos));
                 RMW_RET_OK
             }

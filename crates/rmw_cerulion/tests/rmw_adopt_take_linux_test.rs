@@ -694,24 +694,14 @@ fn child_loaned_take_growth_aborts_under_real_ld_preload() {
     );
     unsafe {
         std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
-        let suffix = unique_suffix();
-        let node = setup_node(&format!("loan_grow_node_{suffix}"));
-        let ts = scan_ts(&format!("LoanGrowScan{suffix}"));
-        let topic_name = format!("/rmw_loan_linux/scan_grow/{suffix}");
-        let topic = CString::new(topic_name).expect("topic");
-        let qos = default_qos();
-        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
-        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
-        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
-        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
-        assert!(!sub.is_null() && !pub_.is_null());
-        assert!((*sub).can_loan_messages);
+        let (_node, publisher, subscription) = setup_pair("loangrow");
+        assert!((*subscription).can_loan_messages);
 
-        publish_scan(pub_, &[1.0_f32, 2.0, 3.0, 4.0], "laser");
+        let _want = publish_scan(publisher, 4, 1.0);
         let mut loaned: *mut c_void = std::ptr::null_mut();
         let mut taken = false;
         assert_eq!(
-            rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+            rmw_take_loaned_message(subscription, &mut loaned, &mut taken, std::ptr::null_mut()),
             RMW_RET_OK
         );
         assert!(taken && !loaned.is_null());
@@ -754,7 +744,7 @@ fn real_ld_preload_loaned_take_growth_aborts_naming_topic() {
         "freeing a loaned forged array under LD_PRELOAD must abort:\n{stderr}"
     );
     assert!(
-        stderr.contains("/rmw_loan_linux/scan_grow/"),
+        stderr.contains("/rmw_adopt_lx/loangrow/"),
         "fatal stderr message must name the topic:\n{stderr}"
     );
     assert_eq!(
@@ -783,7 +773,7 @@ fn adopted_ranges_survive_fork_as_quarantine_noops() {
 /// is the one channel a plain `cargo test` always shows.
 ///
 /// The eight ignored arms are 4 PARENT arms plus the 4 `child_*` entrypoints
-/// each parent re-execs under the preload — so a plain `cargo test` on this
+/// each parent re-execs under the preload, so a plain `cargo test` on this
 /// binary reports `1 passed; 8 ignored`, and that is this fn plus all of them
 /// skipped.
 ///

@@ -239,7 +239,7 @@ impl AdoptTakeGrant {
             Err(rc) => {
                 tracing::warn!(
                     rc,
-                    "adopt-take: the heap hook refused set_release_callback — \
+                    "adopt-take: the heap hook refused set_release_callback: \
                      the grant is NOT constructed and every take keeps the copy path"
                 );
                 None
@@ -258,7 +258,7 @@ impl AdoptTakeGrant {
 /// release-callback epoch. Returns `Err(rc)` if the hook refused the install.
 pub(crate) fn ensure_release_callback_installed(api: &HookApi) -> Result<u64, i32> {
     // Lifecycle race: the install is serialized with the final-context clear
-    // under the ONE lifecycle lock — a shutdown that already decided
+    // under the ONE lifecycle lock: a shutdown that already decided
     // `final_context` cannot clear the callback AFTER this install (and an
     // install after the clear re-arms it, so a fresh context always releases).
     let _lifecycle = lifecycle_lock();

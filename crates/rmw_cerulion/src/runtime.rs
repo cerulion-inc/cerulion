@@ -1233,6 +1233,10 @@ pub struct SubscriptionData {
     /// a `free()` inside a loaned range can report the topic and abort with
     /// zero allocations.
     pub loaned_topic_tag: Arc<crate::adopt_take::LoanedRangeTag>,
+    /// Whether `rmw_create_subscription` initially offered subscription loans
+    /// (`can_loan_messages = true`). Used when restoring `can_loan_messages`
+    /// after a large-cache consumer returns its first loan past the threshold.
+    pub loans_offered_at_create: bool,
 }
 
 impl SubscriptionData {
