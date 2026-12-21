@@ -44,6 +44,8 @@ command from inside this directory. See
 | `lib/cerulion_go2_dds` | support library | one DDS participant per process, QoS helpers, and the Unitree message structs and CDR codecs the bridge and the driver share; see the hardware validation notes below for which of them are validated against a robot |
 | `lib/unitree_go` | support library | the `unitree_go/Go2FrontVideoData` type, generated at build time from `schemas/unitree_go/msg/` through the same pipeline the bridge decodes with |
 | `graphs/bridge.yaml` + `graphs/go2.bridge.yaml` | graph + bridge config | the sensor graph: bridge + camera, and the three DDS mappings it carries |
+| `graphs/go2.mujoco.yaml` + `graphs/go2.mujoco.bridge.yaml` | graph + bridge config | the Go2 MuJoCo simulation graph (bridge only, no camera) and its loopback mapping config (`127.0.0.1`) |
+| `graphs/g1_bridge.yaml` + `graphs/g1.bridge.yaml` + `graphs/g1.mujoco.bridge.yaml` | graph + bridge configs | the G1 bridge graph with hardware (`g1.bridge.yaml`) and loopback MuJoCo simulation (`g1.mujoco.bridge.yaml`) mapping configs |
 | `graphs/tf.yaml` | graph | the transform broadcaster on its own |
 | `graphs/teleop.yaml` | graph | teleop with everything on the companion computer (keyboard over an `ssh -t` session) |
 | `graphs/teleop_desk.yaml` + `graphs/teleop_remote.yaml` | graph pair | the keyboard on your desk, imported by the robot side over the network |
@@ -118,6 +120,8 @@ Check every graph before touching a robot:
 
 ```bash
 cerulion graph validate bridge
+cerulion graph validate go2.mujoco
+cerulion graph validate g1_bridge
 cerulion graph validate tf
 cerulion graph validate teleop
 cerulion graph validate teleop_desk
@@ -251,6 +255,59 @@ outputs, which the crate's own tests cover
 (`nodes/camera_jpeg/BRINGUP.md`). A graph
 that declares `ingress:` (`teleop_remote`) cannot be recorded yet.
 
+## Headless MuJoCo simulation (Go2 and G1)
+
+You can run the DDS bridge locally without a physical robot using the headless
+MuJoCo + CycloneDDS simulator in `sim/mujoco_dds_sim.py`. Both simulation
+mapping configs pin `only_networks: ["127.0.0.1"]`, so no `GO2_IFACE` export is
+needed, and the Go2 simulation graph (`graphs/go2.mujoco.yaml`) omits
+`camera_jpeg` so there are no unpopulated `/go2/camera/h264` warnings or empty
+camera channels when recording.
+
+First install the Python simulator dependencies (once):
+
+```bash
+python3 -m venv .venv-mujoco
+.venv-mujoco/bin/pip install -r sim/requirements.txt
+```
+
+Build the bridge node (no GStreamer required):
+
+```bash
+cerulion node build dds_bridge --release
+```
+
+### Go2 simulation
+
+In terminal 1, start the headless Go2 simulator (domain `0`, loopback `127.0.0.1`):
+
+```bash
+.venv-mujoco/bin/python sim/mujoco_dds_sim.py --robot go2 --domain-id 0
+```
+
+In terminal 2, run the Go2 MuJoCo bridge graph (add `--record` to capture an
+`.mcap` bag):
+
+```bash
+export DDS_BRIDGE_CONFIG=graphs/go2.mujoco.bridge.yaml
+cerulion graph run go2.mujoco --release --single-process
+```
+
+### G1 simulation
+
+In terminal 1, start the headless G1 simulator:
+
+```bash
+.venv-mujoco/bin/python sim/mujoco_dds_sim.py --robot g1 --domain-id 0
+```
+
+In terminal 2, run the G1 bridge graph with the G1 MuJoCo mapping config:
+
+```bash
+export DDS_BRIDGE_CONFIG=graphs/g1.mujoco.bridge.yaml
+cerulion graph run g1_bridge --release --single-process
+```
+
 ## Verify without a robot
 
 The same set the `demos-go2` CI job runs on every pull request, on a machine
@@ -283,7 +340,12 @@ go2/
 |-- deny.toml                  # the workspace's own cargo-deny policy
 |-- graphs/
 |   |-- bridge.yaml            # bridge + camera (DDS_BRIDGE_CONFIG names the mapping file)
-|   |-- go2.bridge.yaml        # the bridge's DDS mappings (domain, interface, topics)
+|   |-- go2.bridge.yaml        # the Go2 hardware DDS mappings (domain, interface, topics)
+|   |-- go2.mujoco.yaml        # Go2 MuJoCo simulation graph (bridge only, no camera)
+|   |-- go2.mujoco.bridge.yaml # Go2 MuJoCo loopback DDS mappings (127.0.0.1)
+|   |-- g1_bridge.yaml         # G1 bridge graph (bridge only)
+|   |-- g1.bridge.yaml         # G1 hardware DDS mappings (domain, interface, topics)
+|   |-- g1.mujoco.bridge.yaml  # G1 MuJoCo loopback DDS mappings (127.0.0.1)
 |   |-- tf.yaml                # the transform broadcaster
 |   |-- teleop.yaml            # gamepad + keyboard + mux + driver on the companion
 |   |-- teleop_desk.yaml       # the keyboard on your desk
@@ -295,6 +357,9 @@ go2/
 |-- schemas/
 |   |-- unitree_go/msg/Go2FrontVideoData.msg
 |   `-- mux_state.yaml
+|-- sim/
+|   |-- mujoco_dds_sim.py      # headless MuJoCo + CycloneDDS simulator (Go2 and G1)
+|   `-- requirements.txt       # Python dependencies for the simulator
 |-- ROBOT-DAY.md               # the robot-day runbook (prerequisites, network, safety ladder)
 `-- README.md
 ```

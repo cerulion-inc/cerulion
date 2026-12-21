@@ -191,16 +191,35 @@ pub(crate) fn capture() -> Option<Vec<NodeState>> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn restore(states: &[NodeState]) -> Result<(), crate::replay::flashback::ResumeRefusal> {
+    restore_with(states, str::to_owned)
+}
+
+pub(crate) fn restore_with(
+    states: &[NodeState],
+    normalize: impl Fn(&str) -> String,
+) -> Result<(), crate::replay::flashback::ResumeRefusal> {
     use crate::replay::flashback::ResumeRefusal::{RestoreFailed, ShapeDrift, TimerPhaseDrift};
     use cerulion_core::state_restore::classify_shape;
     let batch = Batch::begin().ok_or_else(|| ShapeDrift("no registered nodes".into()))?;
-    if batch.0.len() != states.len() || !states.iter().map(|s| &s.node).eq(batch.0.keys()) {
+    let mut normalized_hooks = BTreeMap::new();
+    for (raw_node, hook) in &batch.0 {
+        let canon = normalize(raw_node);
+        if normalized_hooks.insert(canon.clone(), *hook).is_some() {
+            return Err(ShapeDrift(format!(
+                "duplicate normalized state hook node {canon}"
+            )));
+        }
+    }
+    if normalized_hooks.len() != states.len()
+        || !states.iter().map(|s| &s.node).eq(normalized_hooks.keys())
+    {
         return Err(ShapeDrift("registered nodes differ from the anchor".into()));
     }
     let mut decoded = Vec::with_capacity(states.len());
     for state in states {
-        let h = &batch.0[&state.node];
+        let h = &normalized_hooks[&state.node];
         let a =
             AnchorBlob::decode(&state.node, &state.blob).map_err(|e| ShapeDrift(e.to_string()))?;
         if !a.framework.is_empty() {
