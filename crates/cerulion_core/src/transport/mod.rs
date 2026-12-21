@@ -5193,6 +5193,26 @@ impl TransportManager {
         rmw_graph_registry::RmwGraphWriter::new(self.arc_self())
     }
 
+    /// Start watching cross-process rmw graph transitions on
+    /// `/__cerulion/rmw_graph/change`. Invokes `on_change` once per drained
+    /// batch of remote graph notifications. The listener opens synchronously
+    /// before this method returns so no transition after return is missed;
+    /// dropping the returned handle stops the watcher cleanly.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError`] if the change event service, its listener, or the
+    /// watcher thread cannot be created.
+    pub fn watch_rmw_graph_changes<F>(
+        &self,
+        on_change: F,
+    ) -> TransportResult<rmw_graph_registry::RmwGraphChangeWatcher>
+    where
+        F: Fn() + Send + 'static,
+    {
+        rmw_graph_registry::RmwGraphChangeWatcher::start(self.arc_self(), on_change)
+    }
+
     /// Gather the rmw `(topic, type_name)` pairs of every other live writer on
     /// THIS manager's namespace, for at most `window` (its `idle` bound with
     /// no new part, its `limit` in all). Pass this process's

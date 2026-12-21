@@ -1267,10 +1267,18 @@ with rmw-specific additions:
   a panicking host subscriber fails no create, destroy or listing. A gather error or an
   `Incomplete` verdict still returns the local and heard pairs with `RMW_RET_OK`, through
   one process-wide latch, never a line
-  per call. A writer whose process exited is not waited for (its node is `Dead`). The
-  topic frames carry no endpoint info. Publisher queries use separate port metadata.
-  A remote change triggers no graph guard. Pins: `tests/rmw_graph_xproc_test.rs` and the replay unit
-  test `only_a_replay_turns_the_cross_process_graph_off`.
+  per call. A writer whose process exited is not waited for (its node is `Dead`). On final
+  context `rmw_shutdown`, `runtime::retire_graph_registry()` retires the process's writer
+  and notifies peers (re-opening lazily if `rmw_init` runs again). The topic frames carry no
+  endpoint info. Publisher queries use separate port metadata. Cross-process graph-guard wakes:
+  `Runtime::graph_watcher` opens an `RmwGraphChangeWatcher` on `/__cerulion/rmw_graph/change`
+  lazily on the first `rmw_create_node` (gated on `replay::cross_process_graph_allowed()`, so
+  replay stays isolated) and triggers every local node's `graph_guard_condition` on remote
+  endpoint add, remove, orderly shutdown, and abrupt writer process exit (`pidfd_open` on
+  Linux, `kqueue` `EVFILT_PROC` `NOTE_EXIT` on macOS). Steady-state republishes and
+  `gather_rmw_graph` doorbell rings do not notify this service, and bursts coalesce per
+  drained batch. Pins: `tests/rmw_graph_xproc_test.rs` and the replay unit test
+  `only_a_replay_turns_the_cross_process_graph_off`.
 - **Matched subscriptions.** `rmw_publisher_count_matched_subscriptions` reports how many
   subscriptions a publish from THAT publisher reaches: the publisher's connected count
   (`CerulionPublisher::connected_subscribers`, read under `PublisherData::inner`), from every

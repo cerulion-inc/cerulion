@@ -596,25 +596,44 @@ fn list_on_graph_registry(
     topic: &str,
     type_name: &str,
     publisher: Option<&runtime::EndpointRecord>,
-) {
+) -> u64 {
     let Some(writer) = &rt.graph_registry else {
-        return;
+        return 0;
     };
+    let mut registered_epoch = 0u64;
+    let mut notified = publisher.is_none();
     contain_panic(|| {
         // `AssertUnwindSafe`: the writer recovers its own poisoned locks, and
-        // a panic after the count moved leaves a count that the matching
-        // destroy still removes.
+        // `add_in_epoch_recording` writes `registered_epoch` immediately after
+        // counting `(topic, type_name)` and BEFORE publish/notify, so a panic
+        // in a host tracing subscriber still leaves the exact epoch needed for
+        // destroy-time removal. For publishers, defer the remote change ring
+        // until after `advertise_publisher` so woken remote watchers never
+        // observe the topic before its publisher marker exists.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            writer.add(topic, type_name).map_err(|e| e.to_string())?;
+            let epoch = writer
+                .add_in_epoch_recording(
+                    topic,
+                    type_name,
+                    &mut registered_epoch,
+                    publisher.is_none(),
+                )
+                .map_err(|e| e.to_string())?;
             if let Some(record) = publisher {
-                writer
-                    .advertise_publisher(topic, record)
-                    .map_err(|e| e.to_string())?;
+                let advertise = writer.advertise_publisher(topic, record);
+                notified = true;
+                writer.notify_remote_change();
+                advertise.map_err(|e| e.to_string())?;
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(epoch)
         }));
+        if !notified && registered_epoch != 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                writer.notify_remote_change();
+            }));
+        }
         let error = match outcome {
-            Ok(Ok(())) => {
+            Ok(Ok(_epoch)) => {
                 report_graph_registry_success(topic);
                 return;
             }
@@ -626,17 +645,23 @@ fn list_on_graph_registry(
         };
         report_graph_registry_failure(topic, &error);
     });
+    registered_epoch
 }
 
-/// Count one less local endpoint on `(topic, type_name)`; the inverse of
-/// [`list_on_graph_registry`]. A pair that was never counted (its add was
-/// refused) changes nothing, so a remove never reports a recovery.
+/// Count one less local endpoint on `(topic, type_name)` for the retirement
+/// `epoch` returned by [`list_on_graph_registry`]. A pair that was never
+/// counted (`epoch == 0`) or belongs to an already-retired epoch changes
+/// nothing, so a remove never reports a recovery.
 fn unlist_from_graph_registry(
     rt: &runtime::Runtime,
     topic: &str,
     type_name: &str,
     publisher: Option<[u8; 16]>,
+    epoch: u64,
 ) {
+    if epoch == 0 && publisher.is_none() {
+        return;
+    }
     let Some(writer) = &rt.graph_registry else {
         return;
     };
@@ -646,7 +671,9 @@ fn unlist_from_graph_registry(
             if let Some(gid) = publisher {
                 writer.withdraw_publisher(gid);
             }
-            writer.remove(topic, type_name)
+            if epoch != 0 {
+                writer.remove_in_epoch(topic, type_name, epoch);
+            }
         }));
         if let Err(payload) = outcome {
             report_graph_registry_failure(
@@ -1018,6 +1045,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             }),
             gid,
             sequence: std::sync::atomic::AtomicU64::new(0),
+            graph_registry_epoch: std::sync::atomic::AtomicU64::new(0),
             malformed_header_rejects: std::sync::Mutex::new(Default::default()),
             schema_hash_rejects: std::sync::Mutex::new(Default::default()),
             windowed_borrow: windowed_geo,
@@ -1102,7 +1130,10 @@ pub unsafe extern "C" fn rmw_create_publisher(
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             GraphRegistry::add_endpoint(&mut graph.publishers, &data_ref.topic, record.clone());
         }
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, Some(&record));
+        let epoch = list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, Some(&record));
+        data_ref
+            .graph_registry_epoch
+            .store(epoch, Ordering::Release);
         // Register for the rmw_wait event pump (TRANSIENT_LOCAL history
         // to late joiners on idle publishers).
         {
@@ -1192,7 +1223,8 @@ pub unsafe extern "C" fn rmw_destroy_publisher(
                     let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
                     GraphRegistry::remove_endpoint(&mut graph.publishers, &data.topic, &data.gid);
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name, Some(data.gid));
+                let epoch = data.graph_registry_epoch.load(Ordering::Acquire);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, Some(data.gid), epoch);
             }
             runtime::notify_graph_change();
             // Principle #3: the adopted/copied totals'
@@ -2944,6 +2976,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 adopt_registered: Vec::with_capacity(forgeable_members),
             }),
             gid,
+            graph_registry_epoch: std::sync::atomic::AtomicU64::new(0),
             decode_failures: crate::gated_latch::GatedLatch::new(
                 crate::decode_failure_latch::DecodeFailureLatch::new(),
             ),
@@ -3065,7 +3098,10 @@ pub unsafe extern "C" fn rmw_create_subscription(
             );
         }
         let data_ref = &*((*ptr).data as *const SubscriptionData);
-        list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, None);
+        let epoch = list_on_graph_registry(rt, &data_ref.topic, &data_ref.type_name, None);
+        data_ref
+            .graph_registry_epoch
+            .store(epoch, Ordering::Release);
         runtime::notify_graph_change();
         ptr
     })
@@ -3146,7 +3182,8 @@ pub unsafe extern "C" fn rmw_destroy_subscription(
                         &data.gid,
                     );
                 }
-                unlist_from_graph_registry(rt, &data.topic, &data.type_name, None);
+                let epoch = data.graph_registry_epoch.load(Ordering::Acquire);
+                unlist_from_graph_registry(rt, &data.topic, &data.type_name, None, epoch);
             }
             runtime::notify_graph_change();
         }
