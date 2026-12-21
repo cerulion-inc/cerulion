@@ -982,6 +982,18 @@ const ACK_PEER_MAX_LEN: usize = super::mirror_registry::MAX_MIRROR_ROBOT_LEN;
 /// own latch.
 const LATCH_KEY_PART_MAX_LEN: usize = ACK_PEER_MAX_LEN;
 
+/// The most distinct producer identities a demander holds in its harvested
+/// identity set; past it a new identity is counted as an overflow and not
+/// stored, so a hostile or huge network cannot grow the set or the per-pass
+/// GET fan-out.
+const HARVESTED_IDENTITIES_CAP: usize = KEYED_LATCHES_CAP;
+
+/// The longest producer identity (bytes) a demander stores in its harvested
+/// identity set. The identity is the robot segment of an announce key, which
+/// the announcing peer chooses, so a longer one is counted as overlong and
+/// not stored.
+const HARVESTED_IDENTITY_MAX_LEN: usize = ACK_PEER_MAX_LEN;
+
 /// Flood-suppression latches keyed per (stated version, topic) on the
 /// producer side and per (replying peer, topic) on the demander side, bounded
 /// at [`KEYED_LATCHES_CAP`] keys of parts at most [`LATCH_KEY_PART_MAX_LEN`]
@@ -1152,14 +1164,25 @@ pub struct DemandGetState {
     /// canonical ingress topics to demand each pass.
     topics: Mutex<Vec<String>>,
     /// producer robot identities harvested from the announce space - targets the
-    /// EXPLICIT GETs. Empty ⇒ the WILDCARD fallback (`cerulion_q/*/demand{topic}`,
-    /// which intersects every producer's `cerulion_q/{robot}/**` queryable).
+    /// EXPLICIT GETs, at most [`HARVESTED_IDENTITIES_CAP`] identities of at most
+    /// [`HARVESTED_IDENTITY_MAX_LEN`] bytes each. Empty ⇒ the WILDCARD fallback
+    /// (`cerulion_q/*/demand{topic}`, which intersects every producer's
+    /// `cerulion_q/{robot}/**` queryable).
     identities: Mutex<BTreeSet<String>>,
     /// Bumped, under the `identities` lock, each time the last topic leaves
     /// and the identities are forgotten. A pass records it before its harvest
     /// query and stores what it harvested only if it is unchanged, so a pass
     /// of an earlier demand lifecycle cannot refill the forgotten set.
     identity_epoch: AtomicU64,
+    /// harvested producer identities refused because the identity set was full.
+    harvested_identity_overflow: AtomicU64,
+    /// harvested producer identities refused because the identity was longer
+    /// than [`HARVESTED_IDENTITY_MAX_LEN`].
+    harvested_identity_overlong: AtomicU64,
+    /// shared flood-suppression latch for harvested identities refused for
+    /// exceeding the count cap or byte-length limit: loud on the first refusal,
+    /// counted repeats at debug, decade re-announcements.
+    harvested_identity_overflow_latch: Mutex<FailureRegimeLatch>,
     /// cumulative demand-GET passes run.
     passes: AtomicU64,
     /// cumulative replies acking "enabled".
@@ -1234,33 +1257,98 @@ impl DemandGetState {
     }
 
     /// Store the producer identities a harvest started at `epoch` learned,
-    /// leaving out `self_identity`. Dropped whole when the identities were
-    /// forgotten since `epoch`: they belong to an earlier demand lifecycle.
+    /// leaving out `self_identity` and refusing any identity over
+    /// [`HARVESTED_IDENTITY_MAX_LEN`] bytes or past [`HARVESTED_IDENTITIES_CAP`].
+    /// Dropped whole when the identities were forgotten since `epoch`: they
+    /// belong to an earlier demand lifecycle.
     fn record_harvest(
         &self,
         epoch: u64,
         robots: impl IntoIterator<Item = String>,
         self_identity: Option<&str>,
     ) {
-        let mut identities = self
-            .identities
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.identity_epoch.load(Ordering::Acquire) != epoch {
-            return;
+        let (overlong, overflow) = {
+            let mut identities = self
+                .identities
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.identity_epoch.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            // Belt and suspenders: NEVER demand from OURSELVES. A Strict gateway
+            // announces its own identity, so the harvest would otherwise learn
+            // self and emit a `cerulion_q/{self}/demand{...}` self-query every
+            // pass - including for its own INGRESS topics, which the grant-side
+            // self-ingress guard already refuses without warning. Dropping self
+            // here avoids the wasted self round-trip entirely (the wildcard-`*`
+            // fallback residual stays covered by that grant-side guard).
+            let mut overlong = 0u64;
+            let mut overflow = 0u64;
+            for robot in robots {
+                if self_identity == Some(robot.as_str()) {
+                    continue;
+                }
+                if robot.len() > HARVESTED_IDENTITY_MAX_LEN {
+                    overlong += 1;
+                } else if !identities.contains(&robot) {
+                    if identities.len() < HARVESTED_IDENTITIES_CAP {
+                        identities.insert(robot);
+                    } else {
+                        overflow += 1;
+                    }
+                }
+            }
+            (overlong, overflow)
+        };
+        if overlong > 0 {
+            self.harvested_identity_overlong
+                .fetch_add(overlong, Ordering::Relaxed);
+            for _ in 0..overlong {
+                self.record_harvested_identity_refusal("overlong");
+            }
         }
-        // Belt and suspenders: NEVER demand from OURSELVES. A Strict gateway
-        // announces its own identity, so the harvest would otherwise learn
-        // self and emit a `cerulion_q/{self}/demand{...}` self-query every
-        // pass - including for its own INGRESS topics, which the grant-side
-        // self-ingress guard already refuses without warning. Dropping self
-        // here avoids the wasted self round-trip entirely (the wildcard-`*`
-        // fallback residual stays covered by that grant-side guard).
-        identities.extend(
-            robots
-                .into_iter()
-                .filter(|robot| self_identity != Some(robot.as_str())),
-        );
+        if overflow > 0 {
+            self.harvested_identity_overflow
+                .fetch_add(overflow, Ordering::Relaxed);
+            for _ in 0..overflow {
+                self.record_harvested_identity_refusal("cap");
+            }
+        }
+    }
+
+    /// Report one refused harvested producer identity through the shared
+    /// overflow latch: loud `warn!` on the first refusal, `debug!` repeats,
+    /// and decade `warn!` re-announcements carrying `total_failures=`.
+    fn record_harvested_identity_refusal(&self, kind: &'static str) {
+        let decision = {
+            let mut latch = self
+                .harvested_identity_overflow_latch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            latch.on_failure()
+        };
+        match decision {
+            RegimeDecision::Loud => tracing::warn!(
+                kind,
+                cap = HARVESTED_IDENTITIES_CAP,
+                max_len = HARVESTED_IDENTITY_MAX_LEN,
+                "demand GET identity harvest REFUSED a peer identity over the bound; \
+                 ignoring excess identities so per-pass GET fan-out stays bounded"
+            ),
+            RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                kind,
+                cap = HARVESTED_IDENTITIES_CAP,
+                max_len = HARVESTED_IDENTITY_MAX_LEN,
+                total_failures = total,
+                suppressed,
+                "demand GET identity harvest still refusing peer identities over the bound"
+            ),
+            RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                kind,
+                suppressed,
+                "demand GET identity harvest refused a peer identity over the bound (repeat)"
+            ),
+        }
     }
 
     /// Observable state (Principle #3): the number of canonical topics currently demanded.
@@ -1408,6 +1496,9 @@ impl DemandGetState {
 
     /// Observable state (Principle #3): the harvested producer identities, SORTED. Empty
     /// until the first announce harvest lands (until then GETs use the wildcard).
+    /// An identity past the cap or over the byte-length limit is not stored: see
+    /// [`Self::harvested_identity_overflow_count`] and
+    /// [`Self::harvested_identity_overlong_count`].
     pub fn harvested_identities(&self) -> Vec<String> {
         let ids = self
             .identities
@@ -1422,6 +1513,20 @@ impl DemandGetState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    /// Observable state (Principle #3): harvested producer identities refused
+    /// because the identity set held its cap of 256 names. Not 0 means
+    /// [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overflow_count(&self) -> u64 {
+        self.harvested_identity_overflow.load(Ordering::Relaxed)
+    }
+
+    /// Observable state (Principle #3): harvested producer identities refused
+    /// because the identity was longer than 256 bytes. Not 0 means
+    /// [`Self::harvested_identities`] is incomplete.
+    pub fn harvested_identity_overlong_count(&self) -> u64 {
+        self.harvested_identity_overlong.load(Ordering::Relaxed)
     }
 
     /// A per-pass GET failure: latch loud-once (first `warn!`, repeats `debug!`).
@@ -8285,6 +8390,235 @@ mod tests {
         assert_eq!(fresh.ack_peers(), vec![at_limit]);
         assert_eq!(fresh.refused_ack_count(), 2);
         assert_eq!(fresh.ack_peer_overflow_count(), 0);
+    }
+
+    /// The harvested identity set is bounded in count (256) and byte length
+    /// (256 bytes): self-identity is filtered first (never consuming cap or
+    /// counting as overflow/overlong), an identity already in the set is
+    /// idempotent at cap, and every refusal is counted and reported through
+    /// the shared overflow latch (loud first, debug repeats, decade loud).
+    #[tracing_test::traced_test]
+    #[test]
+    fn the_demander_harvested_identity_set_bounds_count_and_length_and_warns_through_overflow_latch(
+    ) {
+        let state = DemandGetState::default();
+        let epoch = state.identity_epoch();
+        let self_id = "self-robot";
+
+        // Happy path + self-identity filtering: self is dropped and never
+        // consumes a slot or increments any refusal counter.
+        let at_limit = "p".repeat(256);
+        let over_limit = "p".repeat(257);
+        state.record_harvest(
+            epoch,
+            [
+                "alpha".to_string(),
+                self_id.to_string(),
+                at_limit.clone(),
+                "alpha".to_string(),
+            ],
+            Some(self_id),
+        );
+        assert_eq!(state.harvested_identity_count(), 2);
+        assert_eq!(
+            state.harvested_identities(),
+            vec!["alpha".to_string(), at_limit.clone()]
+        );
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // Fill remaining slots up to the exact cap (256).
+        let mut fill: Vec<String> = (0..HARVESTED_IDENTITIES_CAP - 2)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        fill.push(self_id.to_string());
+        state.record_harvest(epoch, fill, Some(self_id));
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // At cap: re-inserting an already-known identity or self-identity is
+        // idempotent and causes no overflow.
+        state.record_harvest(
+            epoch,
+            [
+                "alpha".to_string(),
+                "peer-0000".to_string(),
+                self_id.to_string(),
+            ],
+            Some(self_id),
+        );
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // Even an overlong self-identity is dropped first, never counted.
+        state.record_harvest(epoch, [over_limit.clone()], Some(&over_limit));
+        assert_eq!(state.harvested_identity_overlong_count(), 0);
+
+        // Past cap: 3 new identities overflow, and 1 overlong identity is
+        // refused as overlong (total 4 refusals on the shared overflow latch:
+        // 1 loud + 3 repeats).
+        state.record_harvest(
+            epoch,
+            [
+                over_limit.clone(),
+                "overflow-0".to_string(),
+                "overflow-1".to_string(),
+                "overflow-2".to_string(),
+            ],
+            Some(self_id),
+        );
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 3);
+        assert!(!state.harvested_identities().contains(&over_limit));
+        assert!(!state
+            .harvested_identities()
+            .contains(&"overflow-0".to_string()));
+
+        // 6 more refusals take the shared latch total to 10 -> decade
+        // re-announcement (5 repeats + 1 loud StillFailing).
+        state.record_harvest(
+            epoch,
+            (3..9).map(|i| format!("overflow-{i}")),
+            Some(self_id),
+        );
+        assert_eq!(state.harvested_identity_overflow_count(), 9);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        const LOUD: &str = "demand GET identity harvest REFUSED a peer identity over the bound";
+        const STILL_FAILING: &str =
+            "demand GET identity harvest still refusing peer identities over the bound";
+        const REPEAT: &str =
+            "demand GET identity harvest refused a peer identity over the bound (repeat)";
+        logs_assert(|lines: &[&str]| {
+            crate::testing::never_loud(lines, REPEAT)?;
+            let loud = lines
+                .iter()
+                .filter(|l| l.contains("WARN") && l.contains(LOUD))
+                .count();
+            let decade = lines
+                .iter()
+                .filter(|l| {
+                    l.contains("WARN")
+                        && l.contains(STILL_FAILING)
+                        && l.contains("total_failures=10")
+                })
+                .count();
+            let repeats = lines
+                .iter()
+                .filter(|l| l.contains("DEBUG") && l.contains(REPEAT))
+                .count();
+            let expected = (1, 1, crate::testing::debug_lines_expected(8));
+            if (loud, decade, repeats) == expected {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected (loud, decade, repeats) {expected:?}, got {:?}",
+                    (loud, decade, repeats)
+                ))
+            }
+        });
+    }
+
+    /// The harvested identity byte-length limit counts bytes, not characters:
+    /// 128 two-byte UTF-8 characters (256 bytes) are stored, while 128
+    /// two-byte characters plus one ASCII byte (257 bytes, 129 chars) are
+    /// refused as overlong.
+    #[test]
+    fn the_demander_harvested_identity_length_limit_counts_bytes_not_characters() {
+        let id_at = "\u{e9}".repeat(128);
+        let id_over = format!("{}r", "\u{e9}".repeat(128));
+        assert_eq!((id_at.len(), id_at.chars().count()), (256, 128));
+        assert_eq!((id_over.len(), id_over.chars().count()), (257, 129));
+
+        let state = DemandGetState::default();
+        let epoch = state.identity_epoch();
+        state.record_harvest(epoch, [id_over.clone(), id_at.clone()], None);
+        assert_eq!(state.harvested_identity_count(), 1);
+        assert_eq!(state.harvested_identities(), vec![id_at]);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+    }
+
+    /// An obsolete harvest (from an earlier epoch before the last topic left)
+    /// is dropped whole without bumping overflow or overlong counters, and
+    /// clearing the last topic frees the identity set cap for the next
+    /// lifecycle while preserving cumulative counters.
+    #[test]
+    fn an_obsolete_harvest_drops_excess_identities_without_bumping_counters_and_reset_clears_cap() {
+        let state = DemandGetState::default();
+        state.add_topic("/run_one/a".to_string());
+        let epoch_one = state.identity_epoch();
+
+        // Fill to cap and trigger 1 overflow + 1 overlong.
+        let mut batch: Vec<String> = (0..HARVESTED_IDENTITIES_CAP + 1)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        batch.push("x".repeat(257));
+        state.record_harvest(epoch_one, batch, None);
+        assert_eq!(state.harvested_identity_count(), 256);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // Remove the last topic -> identities cleared, epoch bumped, cumulative
+        // counters preserved.
+        state.remove_topic("/run_one/a");
+        assert_eq!(state.harvested_identity_count(), 0);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // An in-flight harvest from epoch_one containing overlong and excess
+        // identities is dropped whole without touching counters or storing
+        // anything.
+        state.record_harvest(epoch_one, ["x".repeat(257), "stale-peer".to_string()], None);
+        assert_eq!(state.harvested_identity_count(), 0);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+
+        // New demand lifecycle can store fresh identities up to the cap again.
+        state.add_topic("/run_two/b".to_string());
+        let epoch_two = state.identity_epoch();
+        state.record_harvest(epoch_two, ["fresh-peer".to_string()], None);
+        assert_eq!(state.harvested_identities(), vec!["fresh-peer".to_string()]);
+        assert_eq!(state.harvested_identity_overflow_count(), 1);
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+    }
+
+    /// Two fresh demander states driven by the same sequence of harvests read
+    /// identical counts and sorted identities, equal to the hand-written oracle.
+    #[test]
+    fn the_demander_harvested_identity_bounds_read_the_same_on_two_runs() {
+        let id_at = "r".repeat(256);
+        let id_over = "r".repeat(257);
+        let run = || {
+            let state = DemandGetState::default();
+            let epoch = state.identity_epoch();
+            let mut batch: Vec<String> = (0..HARVESTED_IDENTITIES_CAP - 1)
+                .map(|i| format!("bot-{i:04}"))
+                .collect();
+            batch.push(id_at.clone());
+            batch.push(id_over.clone());
+            batch.push("self".to_string());
+            batch.push("extra-a".to_string());
+            batch.push("extra-b".to_string());
+            batch.push("bot-0000".to_string());
+            state.record_harvest(epoch, batch, Some("self"));
+            (
+                state.harvested_identity_count(),
+                state.harvested_identity_overflow_count(),
+                state.harvested_identity_overlong_count(),
+                state.harvested_identities(),
+            )
+        };
+        let first = run();
+        let second = run();
+        assert_eq!(first, second);
+        let mut expected_ids: Vec<String> = (0..255).map(|i| format!("bot-{i:04}")).collect();
+        expected_ids.push(id_at);
+        expected_ids.sort();
+        assert_eq!(first, (256, 2, 1, expected_ids));
     }
 
     /// Two producers on one topic each get their own latch: both refusals are

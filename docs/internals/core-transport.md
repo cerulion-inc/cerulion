@@ -377,6 +377,13 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   (`wire_header_refusal_latch_overlong_count` on the producer,
   `wire_header_refused_ack_latch_overlong_count` on the demander, surfaced on
   `GatewayRuntime` as `demand_*`).
+- The demander's harvested producer identity set (`DemandGetState.identities` in
+  `transport/network.rs`) is bounded in COUNT (`HARVESTED_IDENTITIES_CAP`, 256) and byte
+  LENGTH (`HARVESTED_IDENTITY_MAX_LEN`, 256 bytes, the ack peer set's limit). Self-identity
+  filtering runs first; an identity already in the set is idempotent at the cap. Any
+  refused identity is counted (`harvested_identity_overflow_count` and
+  `harvested_identity_overlong_count` on `DemandGetState` and `GatewayRuntime`) and
+  reported through a shared `FailureRegimeLatch` (`harvested_identity_overflow_latch`).
 - Three older latches predate the shared machine, each serving one site:
   `graph/drain_latch.rs` (pre-step drain warnings), `transport/output_discard_latch.rs`
   (incomplete-output discards) and `transport/notify_delivery_latch.rs` (notify-delivery
