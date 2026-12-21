@@ -1474,10 +1474,20 @@ fn refresh_session_with_settlement(
     ) {
         Ok(publication) => publication,
         Err(e) => {
-            // `write_to` is atomic (stage + rename), so any lock timeout or
-            // write error leaves `new_state` unpersisted while the single-use
-            // refresh token is already spent. Retire the rotated pair so no
-            // orphaned session remains live at the account service.
+            // A peer holding the store lock past the settlement budget may
+            // have already published this same replayed pair (from the account
+            // service's reuse window). `auth.json` is renamed atomically, so a
+            // lock-free read catches that case before revoking a live session.
+            if auth::load_from(&auth_path)
+                .state()
+                .is_some_and(|c| c.refresh_token == new_state.refresh_token)
+            {
+                return Ok(Some(new_state));
+            }
+            // `write_to` is atomic (stage + rename), so any other lock timeout
+            // or write error leaves `new_state` unpersisted while the
+            // single-use refresh token is already spent. Retire the rotated
+            // pair so no orphaned session remains live at the account service.
             return Err(
                 match revoke_unpublished_session(&new_state, deadline, settlement_deadline, now()) {
                     Ok(()) => CliError::Login(format!(
@@ -3094,6 +3104,39 @@ mod tests {
         );
         assert_eq!(result.stored, busy_store_seeded_pair());
         assert_eq!(result.served, ["refresh", "revoke"]);
+    }
+
+    /// When a peer holds the store lock past the settlement budget after
+    /// already publishing the same rotated pair (service reuse window), the
+    /// lock-timeout path must keep that saved pair instead of revoking it.
+    #[test]
+    #[cfg(unix)]
+    fn a_store_lock_timeout_does_not_revoke_a_rotated_pair_already_saved_by_the_lock_holder() {
+        let already_saved = AuthState {
+            account_id: "publication-account".into(),
+            session_token: "rotated-session".into(),
+            refresh_token: "rotated-refresh".into(),
+            expires_at_ns: auth::now_unix_ns().saturating_add(60_000_000_000),
+            logged_in_ever: true,
+            role: None,
+        };
+        let result = refresh_after_busy_store(
+            Some(already_saved.clone()),
+            BusyRefresh::BoundedWithinBudget(Duration::from_millis(50)),
+            StoreRelease::AfterReturn,
+        );
+        let returned = result
+            .refreshed
+            .unwrap()
+            .expect("the rotated pair already saved by the lock holder must be kept");
+        assert_eq!(returned.session_token, "rotated-session");
+        assert_eq!(returned.refresh_token, "rotated-refresh");
+        assert_eq!(result.stored, already_saved);
+        assert_eq!(
+            result.served,
+            ["refresh"],
+            "a rotated pair already saved in auth.json must not be revoked"
+        );
     }
 
     #[test]
