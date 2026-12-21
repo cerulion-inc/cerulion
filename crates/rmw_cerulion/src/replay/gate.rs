@@ -255,10 +255,13 @@ fn match_shared_lane_takes<'a>(
 /// Identify repeated drain takes in `lane_takes` in O(W + T) time.
 ///
 /// Groups each thread's takes on an entity between consecutive waits of that
-/// thread. After the first take in a between-wait group, a take is classified
-/// as a drain take if it is empty (`!taken`), precedes an empty take in the
-/// same group, or belongs to an adjacent pair in the group with no intervening
-/// wait on the lane reporting that entity ready.
+/// thread and tracks how many intervening waits on the lane reported that
+/// entity ready (`available_waits`). After the first take in a between-wait
+/// group, any empty take (`!taken`) or take with no remaining `available_waits`
+/// credit proves that the thread is draining without returning to `rmw_wait`;
+/// every take in the group up through the last such drain take (`1..=end`) is
+/// marked as a drain take so no mid-drain ready unit is created to stall a
+/// later take in the same drain.
 fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -> Vec<bool> {
     #[derive(Clone, Copy)]
     struct DrainEntry {
@@ -297,18 +300,22 @@ fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -
         if group.len() < 2 {
             continue;
         }
-        let last_empty = group.iter().rposition(|entry| !entry.taken);
         let mut prev_epoch = group[0].entity_epoch;
         let mut available_waits = 0u64;
+        let mut last_drain: Option<usize> = None;
         for (i, &entry) in group.iter().enumerate().skip(1) {
             available_waits =
                 available_waits.saturating_add(entry.entity_epoch.saturating_sub(prev_epoch));
             prev_epoch = entry.entity_epoch;
-            let before_or_at_empty = last_empty.is_some_and(|e| i <= e);
-            if !entry.taken || before_or_at_empty || available_waits == 0 {
-                is_drain[entry.idx] = true;
+            if !entry.taken || available_waits == 0 {
+                last_drain = Some(i);
             } else {
                 available_waits -= 1;
+            }
+        }
+        if let Some(end) = last_drain {
+            for entry in &group[1..=end] {
+                is_drain[entry.idx] = true;
             }
         }
     }
@@ -2130,6 +2137,84 @@ mod tests {
             let rec = served.rec.expect("take");
             assert_eq!(rec.k, want_k);
             gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("drain must not stall"));
+        }
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        let served = tq.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
+        assert!(served.mismatch.is_none(), "{served:?}");
+        let rec = served.rec.unwrap();
+        gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+        assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_finite_drain_without_empty_take_does_not_create_mid_drain_unit_or_stall() {
+        // Worker 0 waits for A at k=10 and takes A at k=11; worker 5 reports
+        // [A, B] ready at k=12; worker 0 drains A at k=13 and k=14 (both
+        // taken=true, no trailing empty take) without waiting again; worker 5
+        // takes B at k=15. Because 2 takes follow only 1 intervening A-ready
+        // wait, k=14 exhausts available_waits and proves a finite drain, so
+        // BOTH k=13 and k=14 stay attached to wait(10) rather than creating an
+        // A unit at k=13 that would stall take_turn_for(14).
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 5, RMW_RET_OK, &[A, B]),
+        ];
+        let takes = [
+            take(11, 0, A),
+            take(13, 0, A),
+            take(14, 0, A),
+            take(15, 5, B),
+        ];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(matched.get(&11), Some(&10));
+        assert_eq!(
+            matched.get(&13),
+            Some(&10),
+            "first post-wait finite-drain take must stay on wait(10), not hijack wait(12)"
+        );
+        assert_eq!(matched.get(&14), Some(&10));
+        assert_eq!(matched.get(&15), Some(&12));
+
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(summary, vec![(11, vec![A]), (15, vec![B])]);
+
+        // Replay with worker 0 draining all three taken=true A messages before
+        // returning to rmw_wait: take_turn_for(11), take_turn_for(13), and
+        // take_turn_for(14) must all pass without stalling or leaving a
+        // duplicate A unit behind.
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        for want_k in [11u64, 13, 14] {
+            let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+            assert!(served.mismatch.is_none(), "{served:?}");
+            let rec = served.rec.expect("take");
+            assert_eq!(rec.k, want_k);
+            gate.take_turn_for(0, 0, rec.k, rec.entity, |_| {
+                panic!("finite drain must not stall")
+            });
         }
         assert_eq!(
             gate.wait_turn_for(0, 0, |_| panic!("no stall")),
