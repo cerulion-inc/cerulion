@@ -597,15 +597,24 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   refuses as before. Oracle tests: the `marker_teardown`, `egress_scope` and
   `mirror_origin` unit tests, which inject the teardown through the open seam
   and pin one open for `Never`.
-- Rmw graph registry (`transport/rmw_graph_registry.rs`, `/__cerulion/rmw_graph` and the
-  doorbell `/__cerulion/rmw_graph/event`): a process that lists its rmw endpoints holds
+- Rmw graph registry (`transport/rmw_graph_registry.rs`, `/__cerulion/rmw_graph`, the
+  gather doorbell `/__cerulion/rmw_graph/event`, and the change-notification event service
+  `/__cerulion/rmw_graph/change`): a process that lists its rmw endpoints holds
   one `RmwGraphWriter` (`TransportManager::open_rmw_graph_writer`). It is a handle that
   keeps the manager alive, not a manager field, so the pinned manager layout does not
   move. `add`/`remove` count endpoints per `(topic, type_name)`; the publisher opens on
   the first call, and a failed open keeps the counts and runs again on the next call.
   The writer id is the publisher id, and a gather drops a frame whose writer id is not
   its sender's publisher id. A change sends the snapshot (one generation, one or more
-  parts); the pump sends again on a doorbell ring or every 500 ms. One send carries at
+  parts); the pump sends again on a doorbell ring or every 500 ms. On `add`, `remove`,
+  `retire`, or non-empty `Drop`, the writer notifies `/__cerulion/rmw_graph/change` after
+  committing the snapshot (skipping when `total_listeners <= local_watchers`, tracked
+  out-of-line by node id so `TransportManager`'s layout stays fixed). Periodic republishes
+  and gather doorbell rings never notify the change service. `TransportManager::watch_rmw_graph_changes`
+  starts an `RmwGraphChangeWatcher` that blocks in `poll(2)` alongside a local shutdown
+  doorbell and kernel process-exit monitoring (`pidfd_open` on Linux, `kqueue`
+  `EVFILT_PROC` `NOTE_EXIT` on macOS) so remote endpoint transitions and abrupt writer
+  exits wake listeners with zero idle CPU and coalesced bursts. One send carries at
   most `send_budget(listed publishers)` parts (an even share of half a reader queue, so
   a queue holds two sends of every writer) from a cursor that moves on by every part
   sent, so a snapshot larger than the 128-frame queue still lands whole within

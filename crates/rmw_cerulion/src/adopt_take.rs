@@ -1139,6 +1139,11 @@ pub(crate) fn context_ended(context: *const crate::ffi::rmw_context_t) -> bool {
     // was ever made.
     if final_context {
         clear_release_callback();
+        // Retire the cross-process graph registry writer while STILL holding
+        // the lifecycle lock, so a concurrent `rmw_init` + endpoint creation
+        // on another thread cannot interleave between the final-context
+        // decision and writer retirement.
+        crate::runtime::retire_graph_registry();
     }
     log_shutdown_summary_locked(final_context);
     true
