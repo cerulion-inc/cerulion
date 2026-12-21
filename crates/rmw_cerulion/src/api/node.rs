@@ -68,6 +68,7 @@ pub unsafe extern "C" fn rmw_create_node(
             // unregistered here before being freed in rmw_destroy_node.
             guards.push(runtime::GraphGuardPtr::new(state));
         }
+        rt.ensure_graph_watcher();
         {
             let mut graph = rt.graph.write().unwrap_or_else(|e| e.into_inner());
             graph

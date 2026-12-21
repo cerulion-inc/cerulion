@@ -127,6 +127,8 @@ CI_WORKFLOW_REL=".github/workflows/ci.yml"
 OBSERVATION_EDGES_REL="tools/ci/observation_edges.tsv"
 # The selector.
 SELECTOR_REL="tools/scripts/ci_selected_packages.py"
+# The code-derived test router (also classifies crates/cerulion_py inputs).
+ROUTER_REL="tools/scripts/ci_test_router.py"
 
 # The sentinel that means "every package", in the touched set and in `pkgs`.
 EVERY=all
@@ -490,8 +492,45 @@ select_packages() {
     return 1
 }
 
+# Code-derived routing for `Python client (macos-latest)`.
+#
+# Runs unconditionally on `push` to `main`, `workflow_dispatch`, when
+# `CI_SELECTION` is not `on`, or when `merge_group` has no changed paths (e.g.
+# unresolved merge base). On `pull_request` (and `merge_group` with changed
+# paths), delegates to `tools/scripts/ci_test_router.py --python-client`, which
+# derives the inputs from `crates/cerulion_py` metadata, ci.yml's `python-client`
+# root builds, and pytest source references. Fails closed (`true`) on any error.
+classify_python_macos() {
+    local input=$1 switch=${CI_SELECTION:-on} event=${GITHUB_EVENT_NAME:-}
+    local out val why
+    if [ "$event" != "pull_request" ] && [ "$event" != "merge_group" ]; then
+        printf 'python_macos=true\nreason=event:%s\n' "${event:-none}"
+        return 0
+    fi
+    if [ "$switch" != "on" ]; then
+        printf 'python_macos=true\nreason=switch:%s\n' "$switch"
+        return 0
+    fi
+    if [ "$event" = "merge_group" ] && [ -z "${input//[[:space:]]/}" ]; then
+        printf 'python_macos=true\nreason=event:merge_group-empty\n'
+        return 0
+    fi
+    if out=$(printf '%s\n' "$input" \
+            | python3 -B "$ROOT/$ROUTER_REL" --python-client 2>&1); then
+        val=$(printf '%s\n' "$out" | sed -n 's/^python_macos=//p')
+        why=$(printf '%s\n' "$out" | sed -n 's/^reason=//p')
+        if [ "$val" = "true" ] || [ "$val" = "false" ]; then
+            printf 'python_macos=%s\nreason=%s\n' "$val" "${why:-none}"
+            return 0
+        fi
+    fi
+    printf 'ci_changed_paths: python-client router refused, failing closed: %s\n' "${out:-empty}" >&2
+    printf 'python_macos=true\nreason=router-fallback\n'
+}
+
 classify() {
     local packaging=false path lines code docs touched reason pkgs
+    local py_lines python_macos py_reason
     local input
     input=$(cat)
     while IFS= read -r path; do
@@ -508,14 +547,20 @@ classify() {
     reason=$(printf '%s\n' "$lines" | sed -n 's/^reason=//p')
     pkgs=$(select_packages "$touched")
 
+    py_lines=$(classify_python_macos "$input")
+    python_macos=$(printf '%s\n' "$py_lines" | sed -n 's/^python_macos=//p')
+    py_reason=$(printf '%s\n' "$py_lines" | sed -n 's/^reason=//p')
+
     # THE REASON, on its own line with the fixed `selection:` prefix, and NOT as
     # a `<name>=<value>` output: it is for the reader of the log, and the step
-    # that consumes this writes only the four named classes to `$GITHUB_OUTPUT`.
+    # that consumes this writes only the named classes to `$GITHUB_OUTPUT`.
     printf 'selection: reason=%s\n' "$reason"
+    printf 'selection: python-macos %s (%s)\n' "$python_macos" "${py_reason:-none}"
     printf 'packaging=%s\n' "$packaging"
     printf 'code=%s\n' "$code"
     printf 'docs=%s\n' "$docs"
     printf 'pkgs=%s\n' "$pkgs"
+    printf 'python_macos=%s\n' "$python_macos"
 }
 
 self_test() {
@@ -771,6 +816,44 @@ $name
             fails=$((fails + 1))
             ;;
     esac
+
+    # ---- code-derived python_macos routing ---------------------------------
+    # `<event>;<switch>;<paths>|<expected python_macos>`
+    local py_cases='
+push;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+workflow_dispatch;;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;off;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|true
+pull_request;on;crates/cerulion_py/src/lib.rs|true
+pull_request;on;docs/python.md|true
+pull_request;on;crates/cerulion_cli_engine/src/starters/obstacle_avoidance/README.md|true
+pull_request;on;crates/cerulion_cli_engine/AGENTS.md|false
+pull_request;on;crates/cerulion_core/src/wire.rs|true
+pull_request;on;crates/cerulion_core/tests/replay_test.rs|false
+pull_request;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+pull_request;on;docs/user-api.md|false
+pull_request;on;harness/install.sh|false
+pull_request;on;.github/workflows/ci.yml|true
+merge_group;on;crates/cerulion_viz/bin/cerulion_vizd/src/main.rs|false
+merge_group;on;crates/cerulion_py/src/lib.rs|true
+merge_group;on;|true
+'
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cases=$((cases + 1))
+        head=${line%%|*}
+        event=${head%%;*}
+        head=${head#*;}
+        switch=${head%%;*}
+        paths=${head#*;}
+        want=${line#*|}
+        got=$(GITHUB_EVENT_NAME=$event CI_SELECTION=$switch classify_python_macos "${paths//,/$'\n'}" \
+              | sed -n 's/^python_macos=//p')
+        if [ "$got" != "$want" ]; then
+            printf 'ci_changed_paths self-test: python_macos [%s %s] %s -> %s, wanted %s\n' \
+                "$event" "${switch:-<unset>}" "${paths:-<empty>}" "$got" "$want" >&2
+            fails=$((fails + 1))
+        fi
+    done <<< "$py_cases"
 
     # ---- THE EMERGENCY STOP DOES NOT BREAK THIS GATE ---------------------
     # `lint-gates` runs this self-test with the workflow-level environment, so the
