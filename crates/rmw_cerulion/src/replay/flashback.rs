@@ -222,6 +222,8 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
     let mut previous_wait = BTreeMap::new();
     let mut window = BTreeMap::new();
     let mut nodes = Vec::new();
+    let mut normalizer = super::node_name::NodeNormalizer::default();
+    let lanes = super::log::LaneMap::from_records(&log.records);
     let mut ctor = None;
     let mut index = FlashbackAnchorIndex {
         anchors: Vec::new(),
@@ -230,7 +232,8 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
     for r in &log.records {
         match r {
             Record::Node { k, name, namespace } => {
-                nodes.push((*k, super::join_node(namespace, name)))
+                let (_, fqn) = normalizer.register_node(name, namespace);
+                nodes.push((*k, fqn));
             }
             Record::Entity(e) => {
                 entities.insert(e.id, e);
@@ -275,22 +278,27 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         if a.in_flight_requests != 0 || a.states.is_empty() || last_wait <= a.k {
             return false;
         }
-        let roster: Vec<&str> = if !a.live_nodes.is_empty() {
-            a.live_nodes.iter().map(String::as_str).collect()
+        let roster: Vec<String> = if !a.live_nodes.is_empty() {
+            a.live_nodes
+                .iter()
+                .map(|n| normalizer.resolve_fqn(n))
+                .collect()
         } else {
             nodes
                 .iter()
                 .take_while(|(k, _)| *k < a.k)
-                .map(|(_, node)| node.as_str())
+                .map(|(_, node)| node.clone())
                 .collect()
         };
-        let unique: BTreeSet<&str> = roster.iter().copied().collect();
+        let unique: BTreeSet<&str> = roster.iter().map(String::as_str).collect();
         if unique.len() != roster.len() {
             return false;
         }
-        unique
-            .iter()
-            .all(|node| a.states.iter().any(|s| s.node == *node))
+        unique.iter().all(|node| {
+            a.states
+                .iter()
+                .any(|s| normalizer.resolve_fqn(&s.node) == *node)
+        })
     };
     let (open, anchor, pre, verify) =
         match request.target {
@@ -346,7 +354,12 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         anchor: anchor.cloned(),
         waiters: anchor.map_or_else(BTreeSet::new, |a| {
             if !a.waiters.is_empty() {
-                a.waiters.iter().copied().chain([a.thread]).collect()
+                a.waiters
+                    .iter()
+                    .copied()
+                    .chain([a.thread])
+                    .map(|t| lanes.lane_of(t))
+                    .collect()
             } else {
                 log.records
                     .iter()
@@ -355,6 +368,7 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
                         _ => None,
                     })
                     .chain([a.thread])
+                    .map(|t| lanes.lane_of(t))
                     .collect()
             }
         }),

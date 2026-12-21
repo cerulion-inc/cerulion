@@ -33,6 +33,11 @@ use report::{Deviation, Fingerprint, Provenance, Report};
 use sched::{decide, Decision, Phase, Sched, Token, World};
 use timeline::{Endpoint, Event, Mailbox, Pos, Timeline};
 
+#[cfg(test)]
+pub(super) fn timeline_nodes_for_test(log: LoadedLog) -> Result<BTreeSet<String>, String> {
+    Timeline::from_log(log).map(|tl| tl.nodes)
+}
+
 const START_QUIET: Duration = Duration::from_millis(60);
 const START_LIMIT: Duration = Duration::from_millis(400);
 const TURN_LIMIT: Duration = Duration::from_secs(5);
@@ -72,6 +77,7 @@ struct State {
     last_creation: Instant,
     pending_deadline: Option<Instant>,
     waited_threads: BTreeSet<u32>,
+    normalizer: super::node_name::NodeNormalizer,
     nodes: BTreeMap<String, Option<usize>>,
     seen_nodes: BTreeSet<String>,
     guards: BTreeMap<usize, GuardRole>,
@@ -242,6 +248,7 @@ impl EditSession {
                 last_creation: Instant::now(),
                 pending_deadline: None,
                 waited_threads: BTreeSet::new(),
+                normalizer: super::node_name::NodeNormalizer::default(),
                 nodes: BTreeMap::new(),
                 seen_nodes: BTreeSet::new(),
                 guards: BTreeMap::new(),
@@ -276,8 +283,9 @@ impl EditSession {
         self.changed.notify_all();
     }
 
-    pub(super) fn node(&self, name: String) -> Result<(), String> {
+    pub(super) fn node(&self, name: &str, namespace: &str) -> Result<(), String> {
         let mut st = self.lock();
+        let (_, name) = st.normalizer.register_node(name, namespace);
         if st.nodes.contains_key(&name) {
             let why = format!("ambiguous live node {name}");
             let refused = self.refuse(&mut st, &why);
@@ -301,9 +309,14 @@ impl EditSession {
 
     pub(super) fn guard(&self, key: usize, role: GuardRole) {
         let mut st = self.lock();
-        if let GuardRole::NodeGraph(name) = &role {
-            st.nodes.insert(name.clone(), Some(key));
-        }
+        let role = match role {
+            GuardRole::NodeGraph(raw) => {
+                let name = st.normalizer.resolve_fqn(&raw);
+                st.nodes.insert(name.clone(), Some(key));
+                GuardRole::NodeGraph(name)
+            }
+            GuardRole::OpaqueLive => GuardRole::OpaqueLive,
+        };
         st.guards.insert(key, role);
         self.wake();
     }
@@ -317,6 +330,7 @@ impl EditSession {
         schema: Option<(&AnyBridge, bool)>,
     ) -> bool {
         let mut st = self.lock();
+        let owner = st.normalizer.resolve_fqn(&owner);
         let endpoint = Endpoint {
             owner,
             kind,
@@ -461,6 +475,12 @@ impl EditSession {
             return Err(());
         }
         let thread = thread_ix();
+        if !holds_python_gil()
+            && st.timeline.has_shared_wait_set
+            && st.sched.token.is_some_and(|token| token.thread != thread)
+        {
+            return Ok(None);
+        }
         if let Some(why) = self
             .detector
             .on_take(thread, st.waited_threads.contains(&thread))
@@ -498,6 +518,7 @@ impl EditSession {
             }
             let token = st.sched.token.get_or_insert_with(|| Token {
                 thread,
+                wait_set: 0,
                 until: Instant::now() + TURN_LIMIT,
                 clock_taken: false,
                 took_any: false,
@@ -858,9 +879,8 @@ impl EditSession {
     ) -> i32 {
         null_events(events);
         let thread = thread_ix();
-        if let Some(why) = self.detector.on_wait(owner, thread) {
-            self.fail(&why);
-        }
+        let ws_id = std::ptr::from_ref(owner) as usize;
+        let _ = self.detector.on_wait(owner, thread);
         let now = Instant::now();
         let deadline = timeout.as_ref().and_then(|t| {
             now.checked_add(Duration::from_secs(t.sec).saturating_add(Duration::from_nanos(t.nsec)))
@@ -942,9 +962,14 @@ impl EditSession {
                 st.pending_deadline = None;
             }
             let pending_expired = st.pending_deadline.is_some_and(|until| now >= until);
+            let sibling_holds_token = st
+                .sched
+                .token
+                .is_some_and(|token| token.thread != thread && token.wait_set == ws_id);
             let world = World {
                 now,
                 thread,
+                sibling_holds_token,
                 clock_only: clock && !other,
                 split_clock: matches!(st.sched.phase, Phase::TimerCheck { clock_thread, .. }
                     if st.clock_only.get(&clock_thread) == Some(&true)
@@ -992,6 +1017,7 @@ impl EditSession {
                     });
                     st.sched.token = Some(Token {
                         thread,
+                        wait_set: ws_id,
                         until: now + TURN_LIMIT,
                         clock_taken: false,
                         took_any: false,

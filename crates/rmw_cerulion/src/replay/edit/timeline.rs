@@ -71,12 +71,16 @@ pub(super) struct Timeline {
     pub client_guids: BTreeMap<[u8; 16], EntityId>,
     pub unmapped_local_client_topics: BTreeSet<String>,
     pub split_clock: bool,
+    pub has_shared_wait_set: bool,
 }
 
 impl Timeline {
     pub(super) fn from_log(log: LoadedLog) -> Result<Self, String> {
+        let has_shared_wait_set =
+            super::super::log::LaneMap::from_records(&log.records).has_shared();
         let mut nodes = BTreeSet::new();
         let mut owner_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut normalizer = super::super::node_name::NodeNormalizer::default();
         let mut endpoints = BTreeMap::new();
         let mut by_id = BTreeMap::new();
         let mut graph_guards = BTreeMap::new();
@@ -91,28 +95,30 @@ impl Timeline {
                 Record::Node {
                     name, namespace, ..
                 } => {
-                    let fqn = super::super::join_node(namespace, name);
+                    let (canon_name, fqn) = normalizer.register_node(name, namespace);
                     nodes.insert(fqn.clone());
                     owner_names
-                        .entry(name.clone())
+                        .entry(canon_name)
                         .or_default()
                         .insert(fqn.clone());
                     last_node = Some(fqn);
                 }
                 Record::Entity(e) if e.kind == EntityKind::Guard => {
                     if tagged_guards {
-                        if nodes.contains(&e.topic) {
-                            graph_guards.insert(e.id, e.topic.clone());
+                        let topic = normalizer.resolve_fqn(&e.topic);
+                        if nodes.contains(&topic) {
+                            graph_guards.insert(e.id, topic);
                         }
                     } else if let Some(node) = preceding_node {
                         graph_guards.insert(e.id, node);
                     }
                 }
                 Record::Entity(e) => {
-                    let owner = if nodes.contains(&e.node) {
-                        e.node.clone()
+                    let resolved = normalizer.resolve_recorded_owner(&e.node);
+                    let owner = if nodes.contains(&resolved) {
+                        resolved
                     } else if let Some(names) =
-                        owner_names.get(&e.node).filter(|set| set.len() == 1)
+                        owner_names.get(&resolved).filter(|set| set.len() == 1)
                     {
                         names.first().expect("one owner").clone()
                     } else {
@@ -287,6 +293,7 @@ impl Timeline {
             client_guids,
             unmapped_local_client_topics,
             split_clock,
+            has_shared_wait_set,
         })
     }
 
