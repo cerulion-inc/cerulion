@@ -5,6 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
+// Parse the shipped graph YAML directly; the public node API does not expose graph configuration.
 use cerulion_core::graph::config::GraphConfig;
 use dds_bridge::config::BridgeConfig;
 
