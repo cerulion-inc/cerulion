@@ -17,6 +17,7 @@ Only ignored firehose benches measure high-rate loss.
   `TopicHealth::staging_full_passes`) - never blocks other taps, never evicts.
 - `dropped_unwritten` has exactly ONE producer: the dead-writer hand-off.
   Keep the loss vocabulary disjoint (see the dossier).
+- Count gaps once.
 - Coverage is factual: `enumerated` records the OUTCOME of scanning, never
   intent; `is_incomplete()` (not `gap_count()`) escalates the terminal line;
   an `Option` coverage field left `None` means NO CLAIM, never failure.

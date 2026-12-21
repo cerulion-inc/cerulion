@@ -1278,13 +1278,16 @@ dependencies = [
 name = "cerulion_android_remote"
 version = "2.2.0"
 dependencies = [
+ "cerud",
  "cerulion_android",
+ "cerulion_bag",
  "cerulion_core",
  "cerulion_link",
  "cerulion_pairing",
  "cerulion_remoted",
  "ed25519-dalek 2.2.0",
  "serde_json",
+ "temi_safety_gate",
  "tempfile",
  "tokio",
  "tracing",
@@ -9414,6 +9417,20 @@ name = "target-tuple"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
+name = "temi_safety_gate"
+version = "2.2.0"
+dependencies = [
+ "cerulion_bag",
+ "cerulion_core",
+ "native_ros2_messages",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
 
 [[package]]
 name = "tempfile"
