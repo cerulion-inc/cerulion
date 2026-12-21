@@ -234,8 +234,9 @@ impl AdoptTakeGrant {
     /// (a re-inited context must release again).
     pub fn try_acquire() -> Option<Self> {
         let api = heaphook::active_hook()?;
-        match ensure_release_callback_installed(&api) {
-            Ok(_) => Some(Self { api }),
+        match ensure_release_callback_installed(&api, false) {
+            Ok(Some(_)) => Some(Self { api }),
+            Ok(None) => None,
             Err(rc) => {
                 tracing::warn!(
                     rc,
@@ -255,13 +256,27 @@ impl AdoptTakeGrant {
 
 /// Install `adopt_release_callback` (shared between adopt-take and loaned-take
 /// forged ranges) under the process-wide lifecycle lock and return the active
-/// release-callback epoch. Returns `Err(rc)` if the hook refused the install.
-pub(crate) fn ensure_release_callback_installed(api: &HookApi) -> Result<u64, i32> {
+/// release-callback epoch.
+///
+/// When `require_live_context` is true (used by loaned takes and subscription
+/// create), refuses to reinstall the callback if no context remains live (i.e.
+/// after the final `rmw_shutdown` cleared it), preventing a dangling callback
+/// pointer in `libcerulion_heaphook.so` if `librmw_cerulion.so` is unloaded.
+/// Returns `Ok(None)` when no context is live and `Err(rc)` if the hook
+/// refused `set_release_callback`.
+pub(crate) fn ensure_release_callback_installed(
+    api: &HookApi,
+    require_live_context: bool,
+) -> Result<Option<u64>, i32> {
     // Lifecycle race: the install is serialized with the final-context clear
     // under the ONE lifecycle lock: a shutdown that already decided
-    // `final_context` cannot clear the callback AFTER this install (and an
-    // install after the clear re-arms it, so a fresh context always releases).
-    let _lifecycle = lifecycle_lock();
+    // `final_context` cannot clear the callback AFTER this install (and a
+    // take after the final shutdown sees an empty live-context set and does
+    // not reinstall the callback).
+    let live_contexts = lifecycle_lock();
+    if require_live_context && live_contexts.is_empty() {
+        return Ok(None);
+    }
     // SAFETY: `api` came from the resolved (or test-installed) hook;
     // `adopt_release_callback` is a process-lifetime `extern "C" fn`.
     let rc = unsafe { (api.set_release_callback)(Some(adopt_release_callback)) };
@@ -272,11 +287,11 @@ pub(crate) fn ensure_release_callback_installed(api: &HookApi) -> Result<u64, i3
     // re-installing the same callback is invisible to an in-flight take.
     let epoch = RELEASE_CALLBACK_EPOCH.load(Ordering::Acquire);
     if epoch != 0 {
-        return Ok(epoch);
+        return Ok(Some(epoch));
     }
     let next = NEXT_RELEASE_CALLBACK_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     RELEASE_CALLBACK_EPOCH.store(next, Ordering::Release);
-    Ok(next)
+    Ok(Some(next))
 }
 
 /// Low-bit tag distinguishing a loaned-take forged range cookie (`cookie & 1 == 1`)

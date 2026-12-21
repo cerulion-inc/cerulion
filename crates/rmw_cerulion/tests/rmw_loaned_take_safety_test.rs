@@ -22,7 +22,9 @@ use std::sync::Mutex;
 use tracing_test::traced_test;
 
 use rmw_cerulion::ffi::{self, RMW_RET_OK, RMW_RET_UNSUPPORTED};
-use rmw_cerulion::heaphook::{HookApi, HookReleaseCallback, TestHookGuard, RC_ERR_UNKNOWN, RC_OK};
+use rmw_cerulion::heaphook::{
+    HookApi, HookReleaseCallback, TestHookGuard, RC_ERR_OVERLAP, RC_ERR_UNKNOWN, RC_OK,
+};
 use rmw_cerulion::runtime::SubscriptionData;
 use rmw_cerulion::take_gate::RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD;
 use rmw_cerulion::*;
@@ -32,6 +34,7 @@ const ROS_TYPE_DOUBLE: u8 = 2;
 const ROS_TYPE_STRING: u8 = 16;
 
 const GROWTH_CHILD_ENV: &str = "CER_RMW_LOANED_GROWTH_CHILD";
+const SHUTDOWN_CHILD_ENV: &str = "CER_RMW_LOANED_SHUTDOWN_CHILD";
 
 extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
@@ -285,6 +288,8 @@ struct FakeHookState {
     cb: HookReleaseCallback,
     register_calls: usize,
     unregister_calls: usize,
+    set_cb_calls: usize,
+    fail_after_n: Option<usize>,
 }
 
 static FAKE_HOOK: Mutex<FakeHookState> = Mutex::new(FakeHookState {
@@ -292,11 +297,19 @@ static FAKE_HOOK: Mutex<FakeHookState> = Mutex::new(FakeHookState {
     cb: None,
     register_calls: 0,
     unregister_calls: 0,
+    set_cb_calls: 0,
+    fail_after_n: None,
 });
 
 unsafe extern "C" fn fake_register(start: *mut c_void, len: usize, cookie: usize) -> i32 {
     let mut g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = g.register_calls;
     g.register_calls += 1;
+    if let Some(limit) = g.fail_after_n {
+        if idx >= limit {
+            return RC_ERR_OVERLAP;
+        }
+    }
     g.segments.push((start as usize, len, cookie));
     RC_OK
 }
@@ -314,6 +327,7 @@ unsafe extern "C" fn fake_unregister(start: *mut c_void) -> i32 {
 
 unsafe extern "C" fn fake_set_cb(cb: HookReleaseCallback) -> i32 {
     let mut g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    g.set_cb_calls += 1;
     g.cb = cb;
     RC_OK
 }
@@ -325,6 +339,8 @@ fn install_tracking_hook() -> TestHookGuard {
         g.cb = None;
         g.register_calls = 0;
         g.unregister_calls = 0;
+        g.set_cb_calls = 0;
+        g.fail_after_n = None;
     }
     TestHookGuard::install(HookApi {
         register_segment: fake_register,
@@ -1146,4 +1162,309 @@ fn large_cache_recovers_loan_delivery_on_first_return_past_threshold() {
         assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
+}
+
+// =========================================================================
+// Partial registration rollback (multi-array message)
+// =========================================================================
+
+#[repr(C)]
+struct CScanTwoSeq {
+    angle_min: f32,
+    ranges: CF32Seq,
+    intensities: CF32Seq,
+}
+
+unsafe extern "C" fn scan_two_init(
+    msg: *mut c_void,
+    _init: ffi::rosidl_runtime_c__message_initialization,
+) {
+    let m = &mut *(msg as *mut CScanTwoSeq);
+    m.angle_min = 0.0;
+    m.ranges.data = std::ptr::null_mut();
+    m.ranges.size = 0;
+    m.ranges.capacity = 0;
+    m.intensities.data = std::ptr::null_mut();
+    m.intensities.size = 0;
+    m.intensities.capacity = 0;
+}
+
+unsafe extern "C" fn scan_two_fini(msg: *mut c_void) {
+    let m = &mut *(msg as *mut CScanTwoSeq);
+    if !m.ranges.data.is_null() {
+        free(m.ranges.data as *mut c_void);
+        m.ranges.data = std::ptr::null_mut();
+    }
+    if !m.intensities.data.is_null() {
+        free(m.intensities.data as *mut c_void);
+        m.intensities.data = std::ptr::null_mut();
+    }
+    m.ranges.size = 0;
+    m.ranges.capacity = 0;
+    m.intensities.size = 0;
+    m.intensities.capacity = 0;
+}
+
+fn scan_two_ts(unique: &str) -> *const ffi::rosidl_message_type_support_t {
+    let mut ranges = c_member(
+        "ranges",
+        ROS_TYPE_FLOAT,
+        std::mem::offset_of!(CScanTwoSeq, ranges) as u32,
+    );
+    ranges.is_array_ = true;
+    let mut intensities = c_member(
+        "intensities",
+        ROS_TYPE_FLOAT,
+        std::mem::offset_of!(CScanTwoSeq, intensities) as u32,
+    );
+    intensities.is_array_ = true;
+    let members = Box::leak(
+        vec![
+            c_member("angle_min", ROS_TYPE_FLOAT, 0),
+            ranges,
+            intensities,
+        ]
+        .into_boxed_slice(),
+    );
+    let mm = Box::leak(Box::new(
+        ffi::rosidl_typesupport_introspection_c__MessageMembers {
+            message_namespace_: cstr("rmw_safety__msg"),
+            message_name_: cstr(unique),
+            member_count_: 3,
+            size_of_: std::mem::size_of::<CScanTwoSeq>(),
+            members_: members.as_ptr(),
+            init_function: Some(scan_two_init),
+            fini_function: Some(scan_two_fini),
+            ..Default::default()
+        },
+    ));
+    Box::leak(Box::new(ffi::rosidl_message_type_support_t {
+        typesupport_identifier: cstr("rosidl_typesupport_introspection_c"),
+        data: mm as *const _ as *const c_void,
+        ..Default::default()
+    }))
+}
+
+#[test]
+#[serial]
+#[traced_test]
+fn partial_hook_registration_failure_withdraws_first_range_and_serves_copy() {
+    unsafe {
+        let _hook = install_tracking_hook();
+        let _env = LoanEnvGuard::set("0");
+        let suffix = unique_suffix();
+        let (node, _opts) = setup_node(&format!("partial_reg_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = scan_two_ts(&format!("PartialScan{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/partial_reg/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!sub.is_null() && !pub_.is_null());
+
+        let r_vals = [1.0_f32, 2.0, 3.0];
+        let i_vals = [10.0_f32, 20.0, 30.0];
+        let r_buf = calloc(r_vals.len(), std::mem::size_of::<f32>()) as *mut f32;
+        let i_buf = calloc(i_vals.len(), std::mem::size_of::<f32>()) as *mut f32;
+        std::ptr::copy_nonoverlapping(r_vals.as_ptr(), r_buf, r_vals.len());
+        std::ptr::copy_nonoverlapping(i_vals.as_ptr(), i_buf, i_vals.len());
+        let msg = CScanTwoSeq {
+            angle_min: -0.5,
+            ranges: CF32Seq {
+                data: r_buf,
+                size: r_vals.len(),
+                capacity: r_vals.len(),
+                #[cfg(cerulion_has_is_rosidl_buffer)]
+                is_rosidl_buffer: false,
+                #[cfg(cerulion_has_is_rosidl_buffer)]
+                owns_rosidl_buffer: false,
+            },
+            intensities: CF32Seq {
+                data: i_buf,
+                size: i_vals.len(),
+                capacity: i_vals.len(),
+                #[cfg(cerulion_has_is_rosidl_buffer)]
+                is_rosidl_buffer: false,
+                #[cfg(cerulion_has_is_rosidl_buffer)]
+                owns_rosidl_buffer: false,
+            },
+        };
+        assert_eq!(
+            rmw_publish(
+                pub_,
+                &msg as *const _ as *const c_void,
+                std::ptr::null_mut()
+            ),
+            RMW_RET_OK
+        );
+        free(r_buf as *mut c_void);
+        free(i_buf as *mut c_void);
+
+        // Allow the 1st range registration to succeed and fail the 2nd.
+        {
+            let mut g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            g.fail_after_n = Some(1);
+        }
+
+        let mut loaned: *mut c_void = std::ptr::null_mut();
+        let mut taken = false;
+        assert_eq!(
+            rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+            RMW_RET_OK
+        );
+        assert!(taken && !loaned.is_null());
+
+        // The 1st registration must have been withdrawn and the frame served as
+        // a private copy.
+        {
+            let g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.register_calls, 2, "must attempt both forged ranges");
+            assert_eq!(
+                g.unregister_calls, 1,
+                "must withdraw the 1st range when the 2nd fails"
+            );
+            assert_eq!(g.segments.len(), 0, "zero active registrations must remain");
+        }
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.pending_takes.len(), 0);
+            assert_eq!(inner.copied_takes.len(), 1);
+        }
+
+        let got = &*(loaned as *const CScanTwoSeq);
+        assert_eq!(
+            std::slice::from_raw_parts(got.ranges.data, got.ranges.size),
+            &r_vals
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(got.intensities.data, got.intensities.size),
+            &i_vals
+        );
+
+        assert_eq!(
+            rmw_return_loaned_message_from_subscription(sub, loaned),
+            RMW_RET_OK
+        );
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        {
+            let g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.segments.len(), 0);
+        }
+    }
+}
+
+// =========================================================================
+// Post-final-shutdown loaned take does not reinstall release callback
+// =========================================================================
+
+#[test]
+#[ignore]
+fn post_shutdown_loaned_take_child() {
+    if std::env::var(SHUTDOWN_CHILD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    unsafe {
+        let _hook = install_tracking_hook();
+        let _env = LoanEnvGuard::set("0");
+        let suffix = unique_suffix();
+
+        let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+        let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+        assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+        let context: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+        assert_eq!(rmw_init(&*options, context), RMW_RET_OK);
+        Box::leak(options);
+        let node = rmw_create_node(context, cstr(&format!("shut_child_{suffix}")), cstr("/"));
+        assert!(!node.is_null());
+
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = scan_ts(&format!("ShutScan{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/post_shutdown/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!sub.is_null() && !pub_.is_null());
+        publish_scan(pub_, &[7.0, 8.0, 9.0]);
+
+        // Shut down the sole live context, which clears the heap-hook release
+        // callback.
+        assert_eq!(rmw_shutdown(context), RMW_RET_OK);
+        let cb_calls_after_shutdown = {
+            let g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                g.cb.is_none(),
+                "final rmw_shutdown must clear the release callback"
+            );
+            g.set_cb_calls
+        };
+
+        // A loaned take after final shutdown must NOT reinstall the callback
+        // and must serve a private copy safely.
+        let mut loaned: *mut c_void = std::ptr::null_mut();
+        let mut taken = false;
+        assert_eq!(
+            rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+            RMW_RET_OK
+        );
+        assert!(taken && !loaned.is_null());
+        {
+            let g = FAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                g.cb.is_none(),
+                "loaned take after final rmw_shutdown must not reinstall the release callback"
+            );
+            assert_eq!(g.set_cb_calls, cb_calls_after_shutdown);
+            assert_eq!(g.segments.len(), 0);
+        }
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.pending_takes.len(), 0);
+            assert_eq!(inner.copied_takes.len(), 1);
+        }
+        let scan = &*(loaned as *const CScan);
+        assert_eq!(
+            std::slice::from_raw_parts(scan.ranges.data, scan.ranges.size),
+            &[7.0, 8.0, 9.0]
+        );
+        assert_eq!(
+            rmw_return_loaned_message_from_subscription(sub, loaned),
+            RMW_RET_OK
+        );
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        eprintln!("POST-SHUTDOWN-LOAN-OK");
+    }
+}
+
+#[test]
+#[serial]
+#[traced_test]
+fn loaned_take_after_final_shutdown_does_not_reinstall_callback_and_serves_copy() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "post_shutdown_loaned_take_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SHUTDOWN_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.contains("POST-SHUTDOWN-LOAN-OK"),
+        "post-shutdown child failed ({:?}):\n{stderr}",
+        out.status
+    );
 }

@@ -3001,7 +3001,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
         rmw_sub.can_loan_messages = can_loan_messages;
         if can_loan_take && forgeable_members > 0 {
             if let Some(api) = crate::heaphook::active_hook() {
-                let _ = crate::adopt_take::ensure_release_callback_installed(&api);
+                let _ = crate::adopt_take::ensure_release_callback_installed(&api, true);
             }
         }
         let ptr = Box::into_raw(rmw_sub);
@@ -4656,8 +4656,9 @@ unsafe fn take_loaned_impl(
     // are served as private copies instead of forged into read-only SHM.
     let forged_hook = if forged && !by_copy {
         crate::heaphook::active_hook().and_then(|api| {
-            crate::adopt_take::ensure_release_callback_installed(&api)
+            crate::adopt_take::ensure_release_callback_installed(&api, true)
                 .ok()
+                .flatten()
                 .map(|epoch| (api, epoch))
         })
     } else {
@@ -5172,6 +5173,13 @@ pub unsafe extern "C" fn rmw_take_loaned_message_with_info(
 
 /// Atomically update `rmw_subscription_t::can_loan_messages` so `rclcpp`
 /// observes the change on its next execute without a data race.
+///
+/// ROS 2 C ABI constraint: `rclcpp` re-reads `rmw_subscription_t::can_loan_messages`
+/// via `rcl_subscription_can_loan_messages` on every execute (with no lock on
+/// the C struct field in `rcl`), and throws `RCLError` if
+/// `rmw_take_loaned_message_with_info` returns `RMW_RET_UNSUPPORTED`. Updating
+/// this field atomically is therefore required to switch `rclcpp` cleanly to
+/// the copying take (and back on large-cache recovery).
 ///
 /// # Safety
 /// `subscription` must point to a live `rmw_subscription_t` heap-allocated by
