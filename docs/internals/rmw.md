@@ -1202,10 +1202,14 @@ with rmw-specific additions:
   reports the depth Cerulion actually PROVISIONED (the endpoint's real retention), never
   an echo of the ask: a TRANSIENT_LOCAL depth-1000 publisher reports the 16 frames it
   keeps, a VOLATILE one reports 0, and a subscription reports the queue depth it really
-  got. The other three QoS axes still carry the requested values, and a create whose depth
+  got. For publishers, reliability is resolved once at creation by
+  `resolve_publisher_reliability` (`BEST_EFFORT` stays `BEST_EFFORT`; `RELIABLE`,
+  `SYSTEM_DEFAULT`, `BEST_AVAILABLE` on Iron+, and other values resolve to `RELIABLE`),
+  so `rmw_publisher_get_actual_qos`, endpoint info, and
+  `rmw_publisher_wait_for_all_acked` agree on the same concrete policy; durability and
+  history still carry the requested values. A create whose depth
   was genuinely clamped warns LOUDLY at create time naming BOTH numbers (a VOLATILE 0 is
-  not a clamp and stays quiet). `rmw_publisher_get_actual_qos` returns a constant
-  profile. Late-joiner delivery itself rides the `rmw_wait` event pump.
+  not a clamp and stays quiet). Late-joiner delivery itself rides the `rmw_wait` event pump.
 - **Live subscriptions.** Positive KEEP_LAST depths size the reader's port up to
   the transport's default subscriber buffer. Zero and all other history policies
   use that buffer in full. The service ceiling and history floor do not depend on

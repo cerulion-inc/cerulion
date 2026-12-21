@@ -1293,10 +1293,10 @@ pub unsafe extern "C" fn rmw_get_client_names_and_types_by_node(
 /// 0 is not a clamp — it is what VOLATILE means — so it reports 0 and
 /// stays quiet.
 ///
-/// The other three axes still carry the REQUESTED values, and the rest
-/// is defaulted like `rmw_publisher_get_actual_qos` — those (and that
-/// getter, which answers a constant that never touches the endpoint)
-/// are not derived from the endpoint.
+/// For publishers, `reliability` carries the resolved concrete policy from
+/// `resolve_publisher_reliability` (matching `rmw_publisher_get_actual_qos` and
+/// `rmw_publisher_wait_for_all_acked`). Durability and history still carry the
+/// requested values, and the remaining fields use `default_actual_qos()`.
 fn endpoint_qos_profile(qos: &runtime::QosSnapshot) -> ffi::rmw_qos_profile_t {
     let mut profile = super::pubsub::default_actual_qos();
     profile.reliability = qos.reliability;

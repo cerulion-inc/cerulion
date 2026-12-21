@@ -232,6 +232,25 @@ pub(crate) fn resolve_subscription_durability(requested: u32, publishers_retain:
     }
 }
 
+/// The concrete reliability policy an rmw PUBLISHER is created with:
+/// `BEST_EFFORT` stays `BEST_EFFORT`; `RELIABLE`, `SYSTEM_DEFAULT`,
+/// `BEST_AVAILABLE` (Iron+), and any other value (including `UNKNOWN`) resolve
+/// to `RELIABLE`, matching `default_actual_qos()` and ROS 2 publisher
+/// semantics. Shared by `rmw_publisher_get_actual_qos`, endpoint introspection,
+/// and `rmw_publisher_wait_for_all_acked`.
+pub(crate) fn resolve_publisher_reliability(requested: u32) -> u32 {
+    match requested {
+        ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT => ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+        ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE
+        | ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT => {
+            ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE
+        }
+        #[cfg(cerulion_has_durability_best_available)]
+        ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE => ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+        _ => ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+    }
+}
+
 /// The slice bytes the subscriber floor may account for, summed over the
 /// floor's slots: [`ros_topic_create_subscribers`] divides it by the topic's
 /// slice ceiling. 1 GiB gives 8 slots at the 128 MiB tier (`sensor_msgs/Image`,
@@ -997,10 +1016,11 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // windowed borrow. rclcpp routes `borrow_loaned_message` through
         // the rmw exactly when this is set.
         let can_loan_messages = can_loan || windowed_geo.is_some();
+        let reliability = resolve_publisher_reliability((*qos).reliability);
         let data = Box::new(PublisherData {
             topic: topic.clone(),
             type_name,
-            best_effort: (*qos).reliability == ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
+            reliability,
             bridge,
             // Loan bookkeeping is reserved to the loan budget at CREATE so
             // the publish-side loan path never allocates for an in-budget
@@ -1060,10 +1080,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         );
         // Endpoint record for rmw_get_publishers_info_by_topic:
         // node name/namespace from the owning node, gid + type from the
-        // publisher just built, QoS carrying BOTH the requested profile and
-        // the depth this create really provisioned (the depth
-        // served to ROS is the provisioned one; the other three axes are
-        // the request).
+        // publisher just built, QoS carrying the resolved concrete reliability
+        // (`resolve_publisher_reliability`), the provisioned retention depth,
+        // and the requested durability/history.
         let node_data = &*((*node).data as *const runtime::NodeData);
         if !crate::replay::on_endpoint_schema(
             EntityKind::Publisher,
@@ -1086,7 +1105,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             type_name: data_ref.type_name.clone(),
             endpoint_gid: data_ref.gid,
             qos: runtime::QosSnapshot {
-                reliability: (*qos).reliability,
+                reliability: data_ref.reliability,
                 durability: (*qos).durability,
                 history: (*qos).history,
                 requested_depth,
@@ -2607,11 +2626,22 @@ pub unsafe extern "C" fn rmw_publisher_get_actual_qos(
     publisher: *const ffi::rmw_publisher_t,
     qos: *mut ffi::rmw_qos_profile_t,
 ) -> rmw_ret_t {
-    if publisher.is_null() || qos.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    *qos = default_actual_qos();
-    RMW_RET_OK
+    ffi::ffi_guard(RMW_RET_ERROR, || {
+        if publisher.is_null() || qos.is_null() {
+            return RMW_RET_INVALID_ARGUMENT;
+        }
+        if !ffi::is_our_identifier((*publisher).implementation_identifier) {
+            return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+        }
+        let Some(data) = (*publisher).data.cast::<PublisherData>().as_ref() else {
+            return RMW_RET_INVALID_ARGUMENT;
+        };
+        *qos = ffi::rmw_qos_profile_t {
+            reliability: data.reliability,
+            ..default_actual_qos()
+        };
+        RMW_RET_OK
+    })
 }
 
 /// # Safety
@@ -5825,6 +5855,52 @@ mod transient_local_history_tests {
         assert!(!depth_sets_history(KEEP_ALL));
         for policy in [KEEP_LAST, SYSTEM_DEFAULT, UNKNOWN, 99] {
             assert!(depth_sets_history(policy), "{policy}");
+        }
+    }
+}
+
+/// The publisher reliability resolver against hand-written verdicts:
+/// BEST_EFFORT stays BEST_EFFORT, and every other value (RELIABLE,
+/// SYSTEM_DEFAULT, BEST_AVAILABLE on Iron+, UNKNOWN, or out-of-range) resolves
+/// to RELIABLE.
+#[cfg(test)]
+mod reliability_resolution_tests {
+    use super::*;
+
+    const SYSTEM_DEFAULT: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT;
+    const RELIABLE: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+    const BEST_EFFORT: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+    const UNKNOWN: u32 = ffi::RMW_QOS_POLICY_RELIABILITY_UNKNOWN;
+
+    #[test]
+    fn best_effort_resolves_to_best_effort_and_others_resolve_to_reliable() {
+        assert_eq!(resolve_publisher_reliability(BEST_EFFORT), BEST_EFFORT);
+        for requested in [RELIABLE, SYSTEM_DEFAULT, UNKNOWN, 99, u32::MAX] {
+            assert_eq!(
+                resolve_publisher_reliability(requested),
+                RELIABLE,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[cfg(cerulion_has_durability_best_available)]
+    #[test]
+    fn best_available_publisher_reliability_resolves_to_reliable() {
+        assert_eq!(ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE, 4);
+        assert_eq!(
+            resolve_publisher_reliability(ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE),
+            RELIABLE
+        );
+    }
+
+    #[test]
+    fn publisher_reliability_resolution_is_deterministic() {
+        for requested in [SYSTEM_DEFAULT, RELIABLE, BEST_EFFORT, UNKNOWN] {
+            let first = resolve_publisher_reliability(requested);
+            for _ in 0..3 {
+                assert_eq!(resolve_publisher_reliability(requested), first);
+            }
         }
     }
 }
