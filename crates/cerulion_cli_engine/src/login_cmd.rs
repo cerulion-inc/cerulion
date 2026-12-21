@@ -2766,6 +2766,14 @@ mod tests {
         let (held, holding) = std::sync::mpsc::channel();
         let (rotated, rotation) = std::sync::mpsc::channel();
         let (returned, returning) = std::sync::mpsc::channel();
+        let (published, publication) = std::sync::mpsc::channel();
+        // A peer that keeps the store past the client's return and publishes a
+        // replacement there must have finished that write before the client
+        // sees the refresh reply. Otherwise the client can spend its whole
+        // settlement budget before the peer is scheduled, time out, and read
+        // the store before the replacement lands.
+        let publish_before_reply =
+            replacement.is_some() && matches!(release, StoreRelease::AfterReturn);
         let peer_path = path.clone();
         let peer = std::thread::spawn(move || {
             auth::with_store_lock(&peer_path, || {
@@ -2776,6 +2784,8 @@ mod tests {
                 if let Some(replacement) = replacement {
                     auth::write_to(&peer_path, &replacement)?;
                 }
+                // Dropped unread when the service did not wait for it.
+                let _ = published.send(());
                 if let StoreRelease::AfterReturn = release {
                     returning
                         .recv_timeout(FIXTURE_CEILING)
@@ -2843,6 +2853,14 @@ mod tests {
                 reader.read_exact(&mut body).unwrap();
                 drop(reader);
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if operation == "refresh" && publish_before_reply {
+                    rotated
+                        .send(())
+                        .expect("the peer holding the store exited early");
+                    publication
+                        .recv_timeout(FIXTURE_CEILING)
+                        .expect("the peer never published its replacement");
+                }
                 let (status_line, reply) = if operation == "refresh" {
                     assert!(
                         served.is_empty(),
@@ -2870,7 +2888,7 @@ mod tests {
                     }
                 };
                 write!(stream, "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
-                if operation == "refresh" {
+                if operation == "refresh" && !publish_before_reply {
                     rotated.send(()).unwrap();
                 }
                 served.push(operation);
