@@ -367,8 +367,9 @@ pub struct FlashbackAnchorRaw {
     pub step: Option<u64>,
     #[serde(default)]
     pub nodes: Option<u64>,
+    /// Number of complete node anchors embedded (the writer emits a count, not a boolean).
     #[serde(default)]
-    pub complete: Option<bool>,
+    pub complete: Option<u64>,
     #[serde(default)]
     pub records: Option<u64>,
     #[serde(default)]
@@ -379,6 +380,19 @@ pub struct FlashbackAnchorRaw {
     pub resim_covered_through_ns: Option<u64>,
     #[serde(default)]
     pub resimmable_reason: Option<String>,
+}
+
+impl FlashbackAnchorRaw {
+    /// Whether the embedded anchor covers every node it declares (`complete >= nodes`).
+    /// Returns `None` when the manifest does not supply enough counts to judge.
+    #[must_use]
+    pub fn is_complete(&self) -> Option<bool> {
+        match (self.complete, self.nodes) {
+            (Some(complete), Some(nodes)) => Some(complete >= nodes),
+            (Some(0), None) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// The `handoff` object inside `__cerulion/flashback.json`.
@@ -434,6 +448,8 @@ pub enum TraceReading {
         departure_records: u64,
         /// First step-boundary step per worker rank.
         rank_first_steps: BTreeMap<u32, u64>,
+        /// Last step-boundary target timestamp (ns) per worker rank.
+        rank_last_boundary_target_ns: BTreeMap<u32, u64>,
     },
     /// Trace walk returned a read error.
     Unreadable(String),
@@ -555,7 +571,10 @@ fn read_graph_attachment(reader: &BagReader, finalized: bool) -> GraphAttachment
     }
     match reader.attachment(cerulion_bagd::GRAPH_YAML_ATTACHMENT) {
         Ok(Some(att)) => match std::str::from_utf8(&att.data) {
-            Ok(yaml) => match cerulion_core::graph::parse_graph(yaml) {
+            Ok(yaml) => match cerulion_core::graph::parse_recorded_graph(
+                yaml,
+                cerulion_bagd::GRAPH_YAML_ATTACHMENT,
+            ) {
                 Ok(config) => GraphAttachmentReading::Valid {
                     ros2_entries: config.ros2_nodes().count(),
                 },
@@ -599,6 +618,7 @@ fn read_trace_summary(reader: &BagReader, finalized: bool) -> TraceReading {
     let mut records = 0u64;
     let mut departure_records = 0u64;
     let mut rank_first_steps: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut rank_last_boundary_target_ns: BTreeMap<u32, u64> = BTreeMap::new();
     for item in iter {
         let rec = match item {
             Ok(r) => r,
@@ -610,12 +630,14 @@ fn read_trace_summary(reader: &BagReader, finalized: bool) -> TraceReading {
         } else if rec.record_type == RECORD_TYPE_STEP_BOUNDARY {
             let rank = rec.reserved & !TRACE_DISCARD_BIT;
             rank_first_steps.entry(rank).or_insert(rec.step);
+            rank_last_boundary_target_ns.insert(rank, rec.fire_time_ns);
         }
     }
     TraceReading::Present {
         records,
         departure_records,
         rank_first_steps,
+        rank_last_boundary_target_ns,
     }
 }
 
@@ -851,8 +873,8 @@ fn build_evidence(
                 let embedded = anchor.embedded.unwrap_or(false);
                 let detail = match (embedded, anchor.resimmable, &anchor.resimmable_reason) {
                     (true, Some(resim), Some(reason)) => format!(
-                        "Checkpoint embedded (complete={:?}, resimmable={resim}): {reason}",
-                        anchor.complete
+                        "Checkpoint embedded (complete={:?}/{:?}, resimmable={resim}): {reason}",
+                        anchor.complete, anchor.nodes
                     ),
                     (false, Some(resim), Some(reason)) => {
                         format!("No checkpoint embedded (resimmable={resim}): {reason}")
@@ -971,6 +993,7 @@ fn build_evidence(
             records,
             departure_records,
             rank_first_steps,
+            ..
         } => {
             let steps_desc = if rank_first_steps.is_empty() {
                 "no step boundaries".to_string()
@@ -1029,23 +1052,33 @@ fn build_evidence(
 
     match coverage {
         CoverageReading::Present(cov) => {
-            let gap_count = cov
-                .untapped
-                .values()
-                .filter(|r| r.class() == cerulion_bagd::UntappedClass::Gap)
-                .count();
+            let incomplete = cov.is_incomplete();
+            let gap_count = cov.gap_count();
+            let prefix_lost_topics = cov.prefix_lost_topics();
+            let pre_close_incomplete = cov.pre_close_drain_incomplete == Some(true);
+            let fact = if incomplete {
+                "incomplete"
+            } else if cov.enumerated {
+                "complete"
+            } else {
+                "present"
+            };
+            let mut detail = format!(
+                "{} tapped topic(s), {gap_count} coverage gap(s), enumerated={}",
+                cov.tapped.len(),
+                cov.enumerated
+            );
+            if prefix_lost_topics > 0 {
+                detail.push_str(&format!(", {prefix_lost_topics} topic(s) with lost prefix"));
+            }
+            if pre_close_incomplete {
+                detail.push_str(", pre-close drain incomplete");
+            }
+            detail.push('.');
             items.push(EvidenceItem {
                 source: cerulion_bagd::RECORD_COVERAGE_ATTACHMENT.to_string(),
-                fact: if gap_count == 0 && cov.enumerated && cov.enumeration_failures == 0 {
-                    "complete".to_string()
-                } else {
-                    "present".to_string()
-                },
-                detail: format!(
-                    "{} tapped topic(s), {gap_count} coverage gap(s), enumerated={}.",
-                    cov.tapped.len(),
-                    cov.enumerated
-                ),
+                fact: fact.to_string(),
+                detail,
             });
         }
         CoverageReading::Malformed(err) => {
@@ -1112,19 +1145,44 @@ fn evaluate_replayability(
         );
     }
 
-    let play_recorded_messages = if scan.total_frames > 0 {
+    let populated_channels = scan.channels.iter().filter(|c| c.frames > 0).count();
+    let playable_channels = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .count();
+    let playable_frames: u64 = scan
+        .channels
+        .iter()
+        .filter(|c| c.frames > 0 && c.schema_hash.is_some())
+        .map(|c| c.frames)
+        .sum();
+    let play_recorded_messages = if populated_channels == 0 {
+        ModeAssessment {
+            status: CapabilityStatus::Unsupported,
+            reason: "Bag carries 0 user frames to play.".to_string(),
+        }
+    } else if playable_channels == 0 {
+        ModeAssessment {
+            status: CapabilityStatus::Unsupported,
+            reason: format!(
+                "None of the {populated_channels} populated topic(s) carry a Cerulion schema descriptor hash; `cerulion bag play` refuses channels without one."
+            ),
+        }
+    } else if playable_channels < populated_channels {
+        let skipped = populated_channels - playable_channels;
         ModeAssessment {
             status: CapabilityStatus::Supported,
             reason: format!(
-                "Finalized bag carries {} user frame(s) across {} topic(s) that can be played onto local shared memory.",
-                scan.total_frames,
-                scan.channels.len()
+                "Partial playback: {playable_channels} of {populated_channels} populated topic(s) ({playable_frames} frame(s)) carry a Cerulion schema descriptor hash and can be played; {skipped} topic(s) without a descriptor hash will be skipped by `cerulion bag play`."
             ),
         }
     } else {
         ModeAssessment {
-            status: CapabilityStatus::Unsupported,
-            reason: "Bag carries 0 user frames to play.".to_string(),
+            status: CapabilityStatus::Supported,
+            reason: format!(
+                "Finalized bag carries {playable_frames} user frame(s) across {playable_channels} topic(s) that can be played onto local shared memory."
+            ),
         }
     };
 
@@ -1200,7 +1258,7 @@ fn evaluate_replayability(
     }
 
     // Gate 3: scheduler trace channel
-    let (departure_records, rank_first_steps) = match trace {
+    let (departure_records, rank_first_steps, rank_last_boundary_target_ns) = match trace {
         TraceReading::Unreadable(err) => {
             let msg = format!("Scheduler trace could not be decoded ({err}).");
             return (
@@ -1244,8 +1302,13 @@ fn evaluate_replayability(
         TraceReading::Present {
             departure_records,
             rank_first_steps,
+            rank_last_boundary_target_ns,
             ..
-        } => (*departure_records, rank_first_steps),
+        } => (
+            *departure_records,
+            rank_first_steps,
+            rank_last_boundary_target_ns,
+        ),
     };
 
     if departure_records > 0 {
@@ -1350,11 +1413,43 @@ fn evaluate_replayability(
             let anchor = m.anchor.as_ref();
             let resimmable = anchor.and_then(|a| a.resimmable);
             let embedded = anchor.and_then(|a| a.embedded).unwrap_or(false);
-            let complete = anchor.and_then(|a| a.complete);
+            let anchor_complete = anchor.and_then(FlashbackAnchorRaw::is_complete);
+            let declared_through_ns = anchor.and_then(|a| a.resim_covered_through_ns);
+            let earliest_last_target_ns = rank_last_boundary_target_ns.values().copied().min();
             let manifest_reason = anchor
                 .and_then(|a| a.resimmable_reason.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+
+            // Match `replay_engine::resolve_covered_range`: if the manifest declares
+            // `resim_covered_through_ns` past the earliest rank's last kept step boundary
+            // (e.g., after `cerulion bag slice` keeps attachments verbatim while trimming
+            // the trace), replay refuses the bag.
+            if let (Some(declared), Some(earliest)) = (declared_through_ns, earliest_last_target_ns)
+            {
+                if declared > earliest {
+                    let msg = format!(
+                        "Flashback manifest declares resim_covered_through_ns={declared} ns, which exceeds the retained scheduler trace endpoint ({earliest} ns); `cerulion bag play --resim` refuses over-declared ranges."
+                    );
+                    return (
+                        ReplayabilityReport {
+                            play_recorded_messages,
+                            rerun_from_start: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: msg.clone(),
+                            },
+                            resume_saved_window: ModeAssessment {
+                                status: CapabilityStatus::Unsupported,
+                                reason: msg.clone(),
+                            },
+                        },
+                        Some(LimitingReason {
+                            code: "trace_shorter_than_declared_range".to_string(),
+                            message: msg,
+                        }),
+                    );
+                }
+            }
 
             match resimmable {
                 Some(false) => {
@@ -1428,7 +1523,7 @@ fn evaluate_replayability(
                             },
                             None,
                         )
-                    } else if embedded && complete != Some(false) {
+                    } else if embedded && anchor_complete == Some(true) {
                         (
                             ReplayabilityReport {
                                 play_recorded_messages,
@@ -1554,16 +1649,23 @@ fn evaluate_without_flashback_verdict(
         StateCoverageReading::Present(sc) => {
             let has_complete = sc.nodes.values().any(|n| n.anchors_complete > 0);
             if !sc.is_incomplete() && has_complete {
+                let anchor_step = min_first_step.saturating_sub(1);
+                let msg = format!(
+                    "Aggregate node-state checkpoints are present in `__cerulion/state_coverage.json`, but per-node checkpoint coverage at step {anchor_step} for the executed suffix nodes is not established without checking the state records during `cerulion bag play --resim`."
+                );
                 (
                     ReplayabilityReport {
                         play_recorded_messages,
                         rerun_from_start,
                         resume_saved_window: ModeAssessment {
-                            status: CapabilityStatus::Supported,
-                            reason: "Recorded graph, mid-run scheduler trace, and complete node-state checkpoints are present to resume the saved window.".to_string(),
+                            status: CapabilityStatus::Unknown,
+                            reason: msg.clone(),
                         },
                     },
-                    None,
+                    Some(LimitingReason {
+                        code: "checkpoint_step_unverified".to_string(),
+                        message: msg,
+                    }),
                 )
             } else {
                 let msg = "Node-state checkpoint coverage is incomplete, so mid-run resume cannot restore every node.".to_string();
@@ -1733,6 +1835,14 @@ fn build_unknowns(
         );
     }
 
+    if replayability.resume_saved_window.status == CapabilityStatus::Unknown
+        && matches!(flashback, FlashbackFullReading::Absent)
+    {
+        unknowns.push(
+            "Per-node checkpoint coverage at the exact resume step was not verified from aggregate `__cerulion/state_coverage.json` alone.".to_string(),
+        );
+    }
+
     unknowns
 }
 
@@ -1740,7 +1850,8 @@ fn build_unknowns(
 mod tests {
     use super::*;
     use crate::bag_cmd::ChannelScan;
-    use cerulion_bagd::{StateCoverage, StateNodeCoverage};
+    use cerulion_bagd::{RecordCoverage, StateCoverage, StateNodeCoverage};
+    use std::collections::BTreeSet;
 
     fn sample_scan(finalized: bool, frames: u64) -> BagScan {
         BagScan {
@@ -1792,6 +1903,7 @@ mod tests {
                 records: 20,
                 departure_records: 0,
                 rank_first_steps: BTreeMap::from([(0, 0)]),
+                rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
             },
         }
     }
@@ -1884,31 +1996,34 @@ mod tests {
     }
 
     #[test]
-    fn mid_run_flashback_with_embedded_complete_checkpoint_supports_resume() {
+    fn mid_run_flashback_with_embedded_complete_numeric_anchor_supports_resume() {
         let mut inputs = base_inputs();
         inputs.trace = TraceReading::Present {
             records: 50,
             departure_records: 0,
             rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
         };
-        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
-            seq: Some(7),
-            ended_ns: Some(90_000_000_000),
-            causes: vec![FlashbackCauseRaw {
-                kind: "monitor_verdict".to_string(),
-                subject: "stalled:local:/cmd_vel".to_string(),
-                detail: "topic stalled for 500ms".to_string(),
-            }],
-            anchor: Some(FlashbackAnchorRaw {
-                embedded: Some(true),
-                step: Some(119),
-                complete: Some(true),
-                resimmable: Some(true),
-                resimmable_reason: Some("Capture carries a complete anchor.".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
+        let raw_json = r#"{
+            "version": 1,
+            "seq": 7,
+            "ended_ns": 90000000000,
+            "causes": [{"kind": "monitor_verdict", "subject": "stalled:local:/cmd_vel", "detail": "topic stalled for 500ms"}],
+            "anchor": {
+                "embedded": true,
+                "run_id": 1,
+                "step": 119,
+                "nodes": 2,
+                "complete": 2,
+                "records": 2,
+                "resimmable": true,
+                "resim_covered_through_ns": 90000000000,
+                "resimmable_reason": "Capture carries a complete anchor."
+            }
+        }"#;
+        let parsed: FlashbackManifestFull =
+            serde_json::from_str(raw_json).expect("numeric complete count must deserialize");
+        inputs.flashback = FlashbackFullReading::Present(Box::new(parsed));
 
         let report = evaluate_bag_info(inputs);
         assert_eq!(report.trigger.status, TriggerStatus::Known);
@@ -1926,12 +2041,101 @@ mod tests {
     }
 
     #[test]
+    fn mid_run_flashback_with_partial_numeric_anchor_rejects_resume() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 50,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(7),
+            ended_ns: Some(90_000_000_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "partial anchor".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(119),
+                nodes: Some(2),
+                complete: Some(1),
+                resimmable: Some(true),
+                resim_covered_through_ns: Some(90_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("incomplete_checkpoint")
+        );
+    }
+
+    #[test]
+    fn sliced_flashback_whose_trace_ends_before_declared_covered_range_is_rejected() {
+        let mut inputs = base_inputs();
+        inputs.trace = TraceReading::Present {
+            records: 20,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(9),
+            ended_ns: Some(90_000_000_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "sliced".to_string(),
+            }],
+            anchor: Some(FlashbackAnchorRaw {
+                embedded: Some(true),
+                step: Some(119),
+                nodes: Some(1),
+                complete: Some(1),
+                resimmable: Some(true),
+                resim_covered_through_ns: Some(90_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.rerun_from_start.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("trace_shorter_than_declared_range")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
     fn mid_run_flashback_without_checkpoint_never_claims_resume() {
         let mut inputs = base_inputs();
         inputs.trace = TraceReading::Present {
             records: 50,
             departure_records: 0,
             rank_first_steps: BTreeMap::from([(0, 120)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 90_000_000_000)]),
         };
         inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
             seq: Some(8),
@@ -1975,12 +2179,13 @@ mod tests {
     }
 
     #[test]
-    fn mid_run_attach_recording_with_complete_state_coverage_supports_resume() {
+    fn mid_run_attach_recording_with_only_aggregate_state_coverage_reports_resume_unknown() {
         let mut inputs = base_inputs();
         inputs.trace = TraceReading::Present {
             records: 30,
             departure_records: 0,
             rank_first_steps: BTreeMap::from([(0, 40)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 50_000_000_000)]),
         };
         let mut sc = StateCoverage {
             version: 1,
@@ -2022,9 +2227,113 @@ mod tests {
         );
         assert_eq!(
             report.replayability.resume_saved_window.status,
+            CapabilityStatus::Unknown
+        );
+        assert_eq!(
+            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
+            Some("checkpoint_step_unverified")
+        );
+        assert_eq!(
+            report.next_step.action,
+            NextStepAction::PlayRecordedMessages
+        );
+    }
+
+    #[test]
+    fn foreign_mcap_without_schema_descriptors_is_not_recommended_for_play() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.scan.channels[0].schema_hash = None;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
+            CapabilityStatus::Unsupported
+        );
+        assert_eq!(report.next_step.action, NextStepAction::ReRecord);
+    }
+
+    #[test]
+    fn mixed_schema_descriptor_channels_report_partial_playback() {
+        let mut inputs = base_inputs();
+        inputs.scan.channels.push(ChannelScan {
+            topic: "/foreign".to_string(),
+            schema_name: "unknown".to_string(),
+            schema_hash: None,
+            hash_recipe: None,
+            current_hash: None,
+            frames: 5,
+            max_frame_len: 32,
+            first_log_time: Some(1_000),
+            last_log_time: Some(2_000),
+        });
+        inputs.scan.total_frames += 5;
+
+        let report = evaluate_bag_info(inputs);
+        assert_eq!(
+            report.replayability.play_recorded_messages.status,
             CapabilityStatus::Supported
         );
-        assert!(report.limiting_reason.is_none());
+        assert!(
+            report
+                .replayability
+                .play_recorded_messages
+                .reason
+                .contains("Partial playback"),
+            "expected partial playback wording, got: {}",
+            report.replayability.play_recorded_messages.reason
+        );
+    }
+
+    #[test]
+    fn record_coverage_evidence_honors_lost_prefix_and_incomplete_pre_close_drain() {
+        let cov_prefix: RecordCoverage = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "enumerated": true,
+            "tapped": {
+                "/imu": {
+                    "source": "declared",
+                    "frames_recorded": 10,
+                    "attached_late": false,
+                    "prefix_lost": 3
+                }
+            },
+            "untapped": {}
+        }))
+        .expect("deserialize RecordCoverage with prefix_lost");
+        let mut inputs = base_inputs();
+        inputs.coverage = CoverageReading::Present(cov_prefix);
+        let report_prefix = evaluate_bag_info(inputs);
+        let cov_ev = report_prefix
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(cov_ev.fact, "incomplete");
+        assert!(cov_ev.detail.contains("lost prefix"));
+
+        let cov_drain = RecordCoverage {
+            version: 1,
+            enumerated: true,
+            pre_close_drain_incomplete: Some(true),
+            ..Default::default()
+        };
+        let mut inputs2 = base_inputs();
+        inputs2.coverage = CoverageReading::Present(cov_drain);
+        let report_drain = evaluate_bag_info(inputs2);
+        let drain_ev = report_drain
+            .evidence
+            .iter()
+            .find(|e| e.source == cerulion_bagd::RECORD_COVERAGE_ATTACHMENT)
+            .expect("record coverage evidence");
+        assert_eq!(drain_ev.fact, "incomplete");
+        assert!(drain_ev.detail.contains("pre-close drain incomplete"));
     }
 
     #[test]
@@ -2035,6 +2344,7 @@ mod tests {
             records: 0,
             departure_records: 0,
             rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
         };
 
         let report = evaluate_bag_info(inputs);
@@ -2119,6 +2429,7 @@ mod tests {
             records: 15,
             departure_records: 1,
             rank_first_steps: BTreeMap::from([(0, 0)]),
+            rank_last_boundary_target_ns: BTreeMap::from([(0, 10_000_000_000)]),
         };
 
         let report = evaluate_bag_info(inputs);
@@ -2129,6 +2440,190 @@ mod tests {
         assert_eq!(
             report.limiting_reason.as_ref().map(|r| r.code.as_str()),
             Some("departure_in_trace")
+        );
+    }
+
+    #[test]
+    fn json_schema_keys_and_enum_strings_are_locked() {
+        let mut inputs = base_inputs();
+        inputs.graph = GraphAttachmentReading::Absent;
+        inputs.trace = TraceReading::Present {
+            records: 0,
+            departure_records: 0,
+            rank_first_steps: BTreeMap::new(),
+            rank_last_boundary_target_ns: BTreeMap::new(),
+        };
+        inputs.flashback = FlashbackFullReading::Present(Box::new(FlashbackManifestFull {
+            seq: Some(1),
+            pinned: Some(false),
+            ended_ns: Some(1_000),
+            causes: vec![FlashbackCauseRaw {
+                kind: "manual".to_string(),
+                subject: "operator".to_string(),
+                detail: "note".to_string(),
+            }],
+            ..Default::default()
+        }));
+        let report = evaluate_bag_info(inputs);
+        let v = serde_json::to_value(&report).expect("serialize report");
+
+        let keys = |obj: &serde_json::Value| -> BTreeSet<String> {
+            obj.as_object()
+                .expect("JSON object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        assert_eq!(
+            keys(&v),
+            BTreeSet::from(
+                [
+                    "bag",
+                    "cerulion_version",
+                    "completeness",
+                    "evidence",
+                    "finalized",
+                    "kind",
+                    "limiting_reason",
+                    "next_step",
+                    "replayability",
+                    "report_version",
+                    "summary",
+                    "trigger",
+                    "unknowns",
+                ]
+                .map(str::to_string)
+            )
+        );
+        assert_eq!(
+            keys(&v["completeness"]),
+            BTreeSet::from(["detail", "status"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["trigger"]),
+            BTreeSet::from(
+                [
+                    "causes",
+                    "causes_dropped",
+                    "causes_dropped_exact",
+                    "status",
+                    "timestamp_clock",
+                    "timestamp_ns",
+                    "window",
+                ]
+                .map(str::to_string)
+            )
+        );
+        assert_eq!(
+            keys(&v["trigger"]["causes"][0]),
+            BTreeSet::from(["detail", "kind", "subject"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["replayability"]),
+            BTreeSet::from(
+                [
+                    "play_recorded_messages",
+                    "rerun_from_start",
+                    "resume_saved_window",
+                ]
+                .map(str::to_string)
+            )
+        );
+        for mode in [
+            "play_recorded_messages",
+            "rerun_from_start",
+            "resume_saved_window",
+        ] {
+            assert_eq!(
+                keys(&v["replayability"][mode]),
+                BTreeSet::from(["reason", "status"].map(str::to_string))
+            );
+        }
+        assert_eq!(
+            keys(&v["limiting_reason"]),
+            BTreeSet::from(["code", "message"].map(str::to_string))
+        );
+        assert_eq!(
+            keys(&v["next_step"]),
+            BTreeSet::from(["action", "command", "summary"].map(str::to_string))
+        );
+
+        // Lock exact enum wire strings.
+        assert_eq!(
+            serde_json::to_value(BagKind::FlashbackCapture).unwrap(),
+            "flashback_capture"
+        );
+        assert_eq!(
+            serde_json::to_value(BagKind::Recording).unwrap(),
+            "recording"
+        );
+        assert_eq!(serde_json::to_value(BagKind::Unknown).unwrap(), "unknown");
+
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::Finalized).unwrap(),
+            "finalized"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::TruncatedAtChunkBoundary).unwrap(),
+            "truncated_at_chunk_boundary"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::TornTail).unwrap(),
+            "torn_tail"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::Unreadable).unwrap(),
+            "unreadable"
+        );
+        assert_eq!(
+            serde_json::to_value(CompletenessStatus::NotFinalized).unwrap(),
+            "not_finalized"
+        );
+
+        assert_eq!(serde_json::to_value(TriggerStatus::Known).unwrap(), "known");
+        assert_eq!(
+            serde_json::to_value(TriggerStatus::NotApplicable).unwrap(),
+            "not_applicable"
+        );
+        assert_eq!(
+            serde_json::to_value(TriggerStatus::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(TimestampClock::RecorderClock).unwrap(),
+            "recorder_clock"
+        );
+        assert_eq!(
+            serde_json::to_value(TimestampClock::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Supported).unwrap(),
+            "supported"
+        );
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Unsupported).unwrap(),
+            "unsupported"
+        );
+        assert_eq!(
+            serde_json::to_value(CapabilityStatus::Unknown).unwrap(),
+            "unknown"
+        );
+
+        assert_eq!(
+            serde_json::to_value(NextStepAction::ResimVerify).unwrap(),
+            "resim_verify"
+        );
+        assert_eq!(
+            serde_json::to_value(NextStepAction::PlayRecordedMessages).unwrap(),
+            "play_recorded_messages"
+        );
+        assert_eq!(
+            serde_json::to_value(NextStepAction::ReRecord).unwrap(),
+            "re_record"
         );
     }
 

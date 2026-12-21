@@ -144,10 +144,10 @@ fn flashback_mid_run_capture_with_checkpoint_reports_trigger_and_resume_supporte
             "run_id": 1,
             "step": 49,
             "nodes": 1,
-            "complete": true,
+            "complete": 1,
             "records": 1,
             "resimmable": true,
-            "resim_covered_through_ns": 40_000_000_000u64,
+            "resim_covered_through_ns": 530_000_000u64,
             "resimmable_reason": "Capture carries a complete anchor and trace."
         }
     });
@@ -401,4 +401,26 @@ fn bare_topic_recording_and_unfinalized_bag_and_missing_file() {
         String::from_utf8_lossy(&err_out.stdout)
     );
     assert!(!err_out.stderr.is_empty());
+}
+
+#[test]
+fn legacy_fuse_key_in_recorded_graph_yaml_is_accepted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bag = tmp.path().join("legacy_fuse.mcap");
+    let legacy_graph = b"name: legacy-demo\nnodes:\n  - id: probe\n    type: probe_node\n    fuse:\n      max_consecutive_panics: 3\n    outputs:\n      - name: out\n        schema: geometry_msgs/Vector3\n";
+    write_bag(
+        &bag,
+        &[(1, 10_000_000), (2, 20_000_000)],
+        &[0, 1],
+        &[("graph.yaml", "application/yaml", legacy_graph)],
+        true,
+    );
+
+    let out = run_cli(&["bag", "info", bag.to_str().unwrap(), "--json"]);
+    let json = parse_json(&out);
+    assert_eq!(
+        json["replayability"]["rerun_from_start"]["status"],
+        "supported"
+    );
+    assert!(json["limiting_reason"].is_null());
 }
