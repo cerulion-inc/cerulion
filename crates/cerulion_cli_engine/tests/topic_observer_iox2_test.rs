@@ -645,9 +645,23 @@ fn echo_notified_fixture_waits_for_late_attaching_observer() {
     let handle = {
         let topic = topic.clone();
         ObserverThread::spawn(move |running| {
-            let _ = release_rx.recv();
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    return (Ok(()), String::new());
+                }
+                match release_rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return (Ok(()), String::new());
+                    }
+                }
+            }
             // Controlled delay exceeding the legacy 500ms blind sleep.
             std::thread::sleep(Duration::from_millis(600));
+            if !running.load(Ordering::Relaxed) {
+                return (Ok(()), String::new());
+            }
             let mut output =
                 EchoOutput::new(format!("data: \"obs-late-{}\"\n---\n", N - 1), drained);
             let res = topic_echo(
@@ -676,9 +690,9 @@ fn echo_notified_fixture_waits_for_late_attaching_observer() {
         "publishing before observer attachment must report 0 recipients and 0 notified listeners"
     );
 
+    let wait_started = std::time::Instant::now();
     release_tx.send(()).expect("release delayed observer");
 
-    let wait_started = std::time::Instant::now();
     let deadline = wait_started + Duration::from_secs(10);
     let connected = writer.await_connected(1, deadline, || handle.is_finished());
     let attach_wait = wait_started.elapsed();
