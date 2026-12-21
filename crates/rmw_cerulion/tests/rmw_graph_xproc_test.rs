@@ -588,7 +588,11 @@ impl ChildState {
                 for i in 0..info.size {
                     let record = &*info.info_array.add(i);
                     assert_eq!(record.endpoint_type, ffi::RMW_ENDPOINT_PUBLISHER);
-                    assert_eq!(CStr::from_ptr(record.node_name), c"graph_xproc_child");
+                    let node_name = CStr::from_ptr(record.node_name);
+                    assert!(
+                        node_name == c"graph_xproc_child" || node_name == c"graph_xproc_reinit",
+                        "unexpected node_name {node_name:?}"
+                    );
                     assert_eq!(CStr::from_ptr(record.node_namespace), c"/");
                     assert_eq!(record.qos_profile.history, qos.history);
                     let profile = record.qos_profile;
@@ -2420,6 +2424,71 @@ fn panic_after_snapshot_publish_still_preserves_epoch_for_destroy_removal() {
     );
 
     holder.exit_without_destroying();
+    listener.exit_without_destroying();
+    publisher.exit_without_destroying();
+}
+
+#[test]
+#[serial]
+fn orderly_shutdown_clears_remote_publisher_queries_and_reinit_restores_them() {
+    let root = IsolatedRoot::mint("rgxw9");
+    let p = prefix("w9");
+    let topic = format!("{p}/shut_pub");
+
+    let mut listener = Child::spawn(&root, "listener");
+    assert_eq!(listener.ask("drain_graph_guard"), "fired");
+
+    let mut publisher = Child::spawn(&root, "publisher");
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask(&format!("pub {topic} Point")), "ok");
+    let woke_add = listener.ask("join_wait_graph_guard");
+    assert!(woke_add.starts_with("woke:"), "got {woke_add}");
+    let gid1 = format!(
+        "rmw_gx/msg/Point={}",
+        publisher.ask(&format!("gid {topic}"))
+    );
+    assert_eq!(listener.ask(&format!("publishers {topic}")), gid1);
+
+    // Final rmw_shutdown with the publisher still undestroyed: both
+    // rmw_count_publishers and rmw_get_publishers_info_by_topic (checked inside
+    // `publishers`) must report zero immediately after the shutdown wake.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(publisher.ask("shutdown"), "ok");
+    let woke_shut = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_shut.starts_with("woke:"),
+        "orderly shutdown must wake blocked wait set, got {woke_shut}"
+    );
+    assert_eq!(listener.ask(&format!("list {p}")), "");
+    assert_eq!(
+        listener.ask(&format!("publishers {topic}")),
+        "",
+        "remote publisher count and info must be empty after final rmw_shutdown"
+    );
+
+    // Re-init + new publisher on the same topic restores remote publisher
+    // visibility, and destroying the stale handle does not remove it.
+    assert_eq!(listener.ask("start_wait_graph_guard 5000"), "waiting");
+    assert_eq!(
+        publisher.ask(&format!("reinit_pub_then_destroy_stale {topic} Point")),
+        "ok"
+    );
+    let woke_reinit = listener.ask("join_wait_graph_guard");
+    assert!(
+        woke_reinit.starts_with("woke:"),
+        "re-init publisher must wake blocked wait set, got {woke_reinit}"
+    );
+    let gid2 = format!(
+        "rmw_gx/msg/Point={}",
+        publisher.ask(&format!("gid {topic}"))
+    );
+    assert_ne!(gid1, gid2);
+    assert_eq!(
+        listener.ask(&format!("publishers {topic}")),
+        gid2,
+        "new publisher created after rmw_init must be visible to remote queries"
+    );
+
     listener.exit_without_destroying();
     publisher.exit_without_destroying();
 }

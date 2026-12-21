@@ -1485,9 +1485,10 @@ impl RmwGraphWriter {
     }
 
     /// Retire this writer on orderly shutdown: stop its pump, clear its
-    /// recorded pairs, release its registry publisher port, and notify remote
-    /// watchers if any pairs were live. Safe to call before a later `add`,
-    /// which lazily re-opens the ports and pump.
+    /// recorded pairs and publisher markers, release its registry publisher
+    /// port, and notify remote watchers if any pairs or markers were live.
+    /// Safe to call before a later `add`, which lazily re-opens the ports and
+    /// pump.
     pub fn retire(&self) {
         // Stop the pump first so no background send races teardown.
         if let Some(handle) = self
@@ -1501,13 +1502,23 @@ impl RmwGraphWriter {
         }
         let mut state = self.shared.lock();
         let had_pairs = !state.pairs.is_empty();
+        let retired_markers = {
+            let mut markers = self
+                .publisher_markers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *markers)
+        };
+        let had_markers = !retired_markers.is_empty();
         state.retire_epoch = state.retire_epoch.wrapping_add(1).max(1);
         state.pairs.clear();
         state.snapshot_changed();
-        // Drop the registry publisher BEFORE notifying watchers so a watcher
-        // that immediately gathers no longer lists this writer.
+        // Drop the publisher markers and registry publisher BEFORE notifying
+        // watchers so a watcher that immediately gathers or queries publishers
+        // no longer sees this writer's retired endpoints.
+        drop(retired_markers);
         state.ports = None;
-        if had_pairs {
+        if had_pairs || had_markers {
             state.notify_change(&self.transport, &self.shared.change_notifies_sent);
         }
         state.change_ports = None;

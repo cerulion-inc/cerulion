@@ -1947,3 +1947,127 @@ fn deferred_notify_keeps_remote_watcher_quiet_until_publisher_marker_exists() {
     );
     assert_eq!(writer.change_notifies_sent(), 1);
 }
+
+#[test]
+#[serial]
+fn retire_clears_publisher_markers_before_notifying_and_reinit_republishes() {
+    use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
+    use cerulion_core::wire::MaxSliceLen;
+
+    let root = IsolatedRoot::mint("rg_retpub");
+    let pub_tm = manager("retpub_w", &root.config());
+    let watcher_tm = manager("retpub_r", &root.config());
+    let reader = Arc::new(watcher_tm.open_rmw_graph_writer());
+    let reader_cb = Arc::clone(&reader);
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+    let _watcher = watcher_tm
+        .watch_rmw_graph_changes(move || {
+            let count = reader_cb
+                .count_remote_publishers("/retire_pub")
+                .expect("remote publisher count on wake");
+            let _ = wake_tx.send(count);
+        })
+        .expect("start watcher");
+
+    let writer = pub_tm.open_rmw_graph_writer();
+    let cfg = pub_tm.default_topic_config();
+    let _port1 = pub_tm
+        .create_publisher_with_topic_config("/retire_pub", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port 1");
+    let record1 = EndpointRecord {
+        node_name: "talker".into(),
+        node_namespace: "/".into(),
+        type_name: "geometry_msgs/msg/Point".into(),
+        endpoint_gid: _port1.publisher_id().to_le_bytes(),
+        qos: QosSnapshot {
+            reliability: 1,
+            durability: 2,
+            history: 1,
+            requested_depth: 10,
+            provisioned_depth: 0,
+        },
+    };
+
+    let mut epoch1 = 0u64;
+    writer
+        .add_in_epoch_recording("/retire_pub", &record1.type_name, &mut epoch1, false)
+        .expect("add 1");
+    writer
+        .advertise_publisher("/retire_pub", &record1)
+        .expect("advertise 1");
+    writer.notify_remote_change();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on add 1"),
+        1
+    );
+    let mut infos = Vec::new();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append before retire");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].endpoint_gid, record1.endpoint_gid);
+
+    // Orderly retire while `_port1` is still alive and `withdraw_publisher` was
+    // never called: markers must be cleared BEFORE the removal wake fires.
+    writer.retire();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on retire"),
+        0,
+        "retire must clear publisher markers before notifying remote watchers"
+    );
+    assert_eq!(
+        reader
+            .count_remote_publishers("/retire_pub")
+            .expect("count after retire"),
+        0
+    );
+    infos.clear();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append after retire");
+    assert!(
+        infos.is_empty(),
+        "retired publisher must not appear in append_remote_publishers"
+    );
+
+    // Re-init + new publisher becomes visible again, and stale withdraw is a no-op.
+    let _port2 = pub_tm
+        .create_publisher_with_topic_config("/retire_pub", MaxSliceLen::const_new(256), 0, cfg)
+        .expect("data port 2");
+    let record2 = EndpointRecord {
+        endpoint_gid: _port2.publisher_id().to_le_bytes(),
+        ..record1.clone()
+    };
+    let mut epoch2 = 0u64;
+    writer
+        .add_in_epoch_recording("/retire_pub", &record2.type_name, &mut epoch2, false)
+        .expect("add 2");
+    writer
+        .advertise_publisher("/retire_pub", &record2)
+        .expect("advertise 2");
+    writer.notify_remote_change();
+    assert_eq!(
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake on add 2"),
+        1
+    );
+    writer.withdraw_publisher(record1.endpoint_gid);
+    assert_eq!(
+        reader
+            .count_remote_publishers("/retire_pub")
+            .expect("count after stale withdraw"),
+        1
+    );
+    infos.clear();
+    reader
+        .append_remote_publishers("/retire_pub", &mut infos)
+        .expect("append after reinit");
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].endpoint_gid, record2.endpoint_gid);
+}
