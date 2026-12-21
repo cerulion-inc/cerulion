@@ -90,6 +90,13 @@ pub(crate) struct Schedule {
     pub set_served_windows: usize,
     /// Windows served as more than one unit.
     pub split_windows: usize,
+    /// Per shared lane: non-guard entities observed omitted from a sibling
+    /// wait while another worker was busy on them (proving a
+    /// `MutuallyExclusive` callback group).
+    pub mutex_entities: HashMap<u32, HashSet<EntityId>>,
+    /// Per recorded window index on a shared lane: non-guard entities observed
+    /// omitted from a sibling wait while this wait's output callback ran.
+    pub window_mutex_entities: HashMap<usize, Vec<EntityId>>,
 }
 
 /// Associate each take in `takes` with the serving wait in `waits` (both sorted
@@ -304,6 +311,12 @@ fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -
     is_drain
 }
 
+struct SharedKeyCtx<'a> {
+    clock_take_ks: &'a [u64],
+    wait_outputs: &'a HashSet<u64>,
+    guards: &'a HashSet<EntityId>,
+}
+
 impl Schedule {
     /// Build the schedule from the recorded waits and takes (each in `k`
     /// order). `clock_subs` are the `/clock` subscriptions.
@@ -317,6 +330,7 @@ impl Schedule {
             waits,
             takes,
             clock_subs,
+            &HashSet::new(),
             &LaneMap::default(),
             &HashSet::new(),
         )
@@ -333,12 +347,16 @@ impl Schedule {
     /// entity and that entity's next re-attach proves an overdue timer
     /// (`timeout_ns == 0` or a wait output), preserve all finite-timeout
     /// (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`, and independent-group timer
-    /// boundaries, and order single-take units by take `k` when no `/clock`
+    /// boundaries, split timer-and-take windows so a sibling worker's
+    /// `rcl_wait_set_clear` cannot wipe a leftover ready subscription while
+    /// the timer runs, strip untaken non-guard entities from shared-lane
+    /// units, and order single-take units by take `k` when no `/clock`
     /// take or wait-segment output intervenes.
     pub(crate) fn build_with_lanes(
         waits: &[WaitRec],
         takes: &[TakeRec],
         clock_subs: &HashSet<EntityId>,
+        guards: &HashSet<EntityId>,
         lanes: &LaneMap,
         wait_outputs: &HashSet<u64>,
     ) -> Schedule {
@@ -407,6 +425,11 @@ impl Schedule {
             //      entity was next re-attached (`timeout_ns == 0` or a
             //      recorded wait output on the re-attach wait).
             //
+            // In the same pass, record non-guard entities observed omitted
+            // during a sibling's busy span so `Gate` can hand off the replay
+            // token as soon as `can_be_taken_from` unlocks and re-attaches the
+            // entity on a sibling wait.
+            //
             // All finite-timeout (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`,
             // full-attached, and non-overdue independent-group waits are
             // preserved. Runs in O(W + T).
@@ -430,23 +453,36 @@ impl Schedule {
                 let in_window = &matched_takes[pos];
                 let has_wait_output = wait_outputs.contains(&w.k);
                 let infinite_ok_wake = w.ret == RMW_RET_OK && w.timeout_ns < 0;
-                if in_window.is_empty()
-                    && !has_wait_output
-                    && infinite_ok_wake
-                    && !active_busy.is_empty()
-                {
+                let record_elide = in_window.is_empty() && !has_wait_output && infinite_ok_wake;
+                if !active_busy.is_empty() {
                     let omitted = &mut candidate_omitted[pos];
                     for span in active_busy.values() {
                         match *span {
                             BusySpan::Take(busy_entity) => {
-                                if !w.attached.contains(&busy_entity) {
-                                    omitted.push(busy_entity);
+                                if !guards.contains(&busy_entity)
+                                    && !w.attached.contains(&busy_entity)
+                                {
+                                    s.mutex_entities
+                                        .entry(lane)
+                                        .or_default()
+                                        .insert(busy_entity);
+                                    if record_elide {
+                                        omitted.push(busy_entity);
+                                    }
                                 }
                             }
                             BusySpan::Wait(prev_wi) => {
                                 for &e in &s.windows[prev_wi].attached {
-                                    if !w.attached.contains(&e) {
-                                        omitted.push(e);
+                                    if !guards.contains(&e) && !w.attached.contains(&e) {
+                                        s.mutex_entities.entry(lane).or_default().insert(e);
+                                        let entry =
+                                            s.window_mutex_entities.entry(prev_wi).or_default();
+                                        if !entry.contains(&e) {
+                                            entry.push(e);
+                                        }
+                                        if record_elide {
+                                            omitted.push(e);
+                                        }
                                     }
                                 }
                             }
@@ -455,6 +491,9 @@ impl Schedule {
                 }
                 if has_wait_output {
                     active_busy.insert(w.thread, BusySpan::Wait(wi));
+                } else if let Some(first_own_take) = in_window.iter().find(|t| t.thread == w.thread)
+                {
+                    active_busy.insert(w.thread, BusySpan::Take(first_own_take.entity));
                 }
             }
 
@@ -475,6 +514,11 @@ impl Schedule {
                 }
             }
 
+            let ctx = SharedKeyCtx {
+                clock_take_ks: &clock_take_ks,
+                wait_outputs,
+                guards,
+            };
             for (pos, &wi) in idxs.iter().enumerate() {
                 if elide[pos] {
                     continue;
@@ -487,7 +531,7 @@ impl Schedule {
                     wi,
                     in_window,
                     clock_subs,
-                    Some((&clock_take_ks, wait_outputs)),
+                    Some(&ctx),
                 );
             }
         }
@@ -503,7 +547,7 @@ impl Schedule {
         wi: usize,
         in_window: &[&TakeRec],
         clock_subs: &HashSet<EntityId>,
-        shared_key_ctx: Option<(&[u64], &HashSet<u64>)>,
+        shared_key_ctx: Option<&SharedKeyCtx<'_>>,
     ) {
         let w = &s.windows[wi];
         let mut push = |key: u64, first: bool, ready: Vec<EntityId>, ret: i32| {
@@ -539,11 +583,38 @@ impl Schedule {
                 order.push((t.entity, t.k));
             }
         }
+        let rest: Vec<EntityId> = w
+            .ready
+            .iter()
+            .copied()
+            .filter(|e| {
+                !order.iter().any(|(o, _)| o == e)
+                    && shared_key_ctx.is_none_or(|ctx| ctx.guards.contains(e))
+            })
+            .collect();
+        let timer_first = shared_key_ctx.is_some_and(|ctx| {
+            !order.is_empty() && (ctx.wait_outputs.contains(&w.k) || w.timeout_ns == 0)
+        });
+        if timer_first {
+            // On a shared wait set, rclcpp::Executor checks timers before
+            // subscriptions and locks the MutuallyExclusive callback group
+            // before releasing wait_mutex_. Leaving a ready subscription in
+            // wait_set_ while the timer runs lets a sibling worker clear
+            // wait_set_ via rcl_wait_set_clear() and drop that take forever.
+            // Serve the timer check first (guards only), then each taken
+            // entity on its own unit at its take key.
+            s.split_windows += 1;
+            push(w.k, true, rest, w.ret);
+            for (entity, take_k) in &order {
+                push(*take_k, false, vec![*entity], w.ret);
+            }
+            return;
+        }
         let first_key = |take_k: u64| -> u64 {
-            if let Some((clock_take_ks, wait_outputs)) = shared_key_ctx {
-                let idx = clock_take_ks.partition_point(|&ck| ck <= w.k);
-                let clock_between = clock_take_ks.get(idx).is_some_and(|&ck| ck < take_k);
-                if !clock_between && !wait_outputs.contains(&w.k) {
+            if let Some(ctx) = shared_key_ctx {
+                let idx = ctx.clock_take_ks.partition_point(|&ck| ck <= w.k);
+                let clock_between = ctx.clock_take_ks.get(idx).is_some_and(|&ck| ck < take_k);
+                if !clock_between && !ctx.wait_outputs.contains(&w.k) {
                     return take_k;
                 }
             }
@@ -551,16 +622,17 @@ impl Schedule {
         };
         if order.len() <= 1 {
             let key = order.first().map_or(w.k, |&(_, tk)| first_key(tk));
-            push(key, true, w.ready.clone(), w.ret);
+            let ready = if shared_key_ctx.is_some() {
+                let mut r: Vec<EntityId> = order.iter().map(|(e, _)| *e).collect();
+                r.extend_from_slice(&rest);
+                r
+            } else {
+                w.ready.clone()
+            };
+            push(key, true, ready, w.ret);
             return;
         }
         s.split_windows += 1;
-        let rest: Vec<EntityId> = w
-            .ready
-            .iter()
-            .copied()
-            .filter(|e| !order.iter().any(|(o, _)| o == e))
-            .collect();
         let last = order.len() - 1;
         for (i, (entity, take_k)) in order.iter().enumerate() {
             let mut ready = vec![*entity];
@@ -603,11 +675,22 @@ pub(crate) struct Stall {
     pub waiting_thread: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Holder {
     live_thread: u32,
     lane: u32,
     unit: usize,
+    /// Non-guard entities proven to belong to a `MutuallyExclusive` callback
+    /// group locked by this hold. If a sibling worker enters `rmw_wait` on the
+    /// same shared lane with any of these entities attached, the holder's
+    /// callback has already returned and set `can_be_taken_from = true`.
+    locked_entities: Vec<EntityId>,
+    /// Candidate non-guard entities attached on the holder's wait (or taken by
+    /// the holder) that a sibling wait has observed omitted during this hold.
+    observed_omitted: Vec<EntityId>,
+    /// Non-guard entities attached when this hold began, used to detect
+    /// runtime omissions on sibling waits.
+    candidate_entities: Vec<EntityId>,
 }
 
 struct TokenState {
@@ -631,6 +714,10 @@ struct TokenState {
 pub(crate) struct Gate {
     units_thread: Vec<u32>,
     units_key: Vec<u64>,
+    units_window: Vec<usize>,
+    units_ready: Vec<Vec<EntityId>>,
+    mutex_entities: HashMap<u32, HashSet<EntityId>>,
+    window_mutex_entities: HashMap<usize, Vec<EntityId>>,
     state: Mutex<TokenState>,
     cv: Condvar,
     /// Bumped on every rmw event of the replaying process: the watchdog's
@@ -651,6 +738,10 @@ impl Gate {
         Gate {
             units_thread: schedule.units.iter().map(|u| u.thread).collect(),
             units_key: schedule.units.iter().map(|u| u.key).collect(),
+            units_window: schedule.units.iter().map(|u| u.window).collect(),
+            units_ready: schedule.units.iter().map(|u| u.ready.clone()).collect(),
+            mutex_entities: schedule.mutex_entities.clone(),
+            window_mutex_entities: schedule.window_mutex_entities.clone(),
             state: Mutex::new(TokenState {
                 next: 0,
                 holder: None,
@@ -687,7 +778,7 @@ impl Gate {
     /// Single-thread convenience wrapper for unit tests where `live == lane`.
     #[cfg(test)]
     pub(crate) fn take_turn(&self, thread: u32, k: u64, on_stall: impl FnMut(Stall)) {
-        self.take_turn_for(thread, thread, k, on_stall);
+        self.take_turn_for(thread, thread, k, EntityId::MAX, on_stall);
     }
 
     /// Block until the served take with order key `k` on live thread `live`
@@ -700,10 +791,11 @@ impl Gate {
         live: u32,
         lane: u32,
         k: u64,
+        entity: EntityId,
         mut on_stall: impl FnMut(Stall),
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(st.holder, Some(h) if h.live_thread == live) {
+        if matches!(st.holder, Some(ref h) if h.live_thread == live) {
             st.holder = None;
             st.sibling_watch = None;
             st.sibling_stalled = false;
@@ -732,7 +824,7 @@ impl Gate {
                 last_progress = now_progress;
                 since = Instant::now();
             } else if since.elapsed() >= WATCHDOG {
-                let (holder_thread, unit) = match st.holder {
+                let (holder_thread, unit) = match &st.holder {
                     Some(h) => (h.lane, h.unit),
                     None => (
                         self.units_thread.get(st.next).copied().unwrap_or(lane),
@@ -751,10 +843,19 @@ impl Gate {
             }
         }
         st.waiting_takes.remove(&entry);
+        let locked_entities = self
+            .mutex_entities
+            .get(&lane)
+            .filter(|set| set.contains(&entity))
+            .map(|_| vec![entity])
+            .unwrap_or_default();
         st.holder = Some(Holder {
             live_thread: live,
             lane,
             unit: st.next.saturating_sub(1),
+            locked_entities,
+            observed_omitted: Vec::new(),
+            candidate_entities: vec![entity],
         });
         st.sibling_watch = None;
         st.sibling_stalled = false;
@@ -772,14 +873,13 @@ impl Gate {
     /// is free.
     pub(crate) fn give_back_for(&self, live: u32, lane: u32, idx: usize) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let expected = Some(Holder {
-            live_thread: live,
-            lane,
-            unit: idx,
-        });
+        let matches_holder = st
+            .holder
+            .as_ref()
+            .is_some_and(|h| h.live_thread == live && h.lane == lane && h.unit == idx);
         debug_assert_eq!(st.next, idx + 1);
-        debug_assert_eq!(st.holder, expected);
-        if st.next != idx + 1 || st.holder != expected {
+        debug_assert!(matches_holder);
+        if st.next != idx + 1 || !matches_holder {
             return;
         }
         st.next = idx;
@@ -795,20 +895,31 @@ impl Gate {
         self.wait_turn_for(thread, thread, on_stall)
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_turn_for(&self, live: u32, lane: u32, on_stall: impl FnMut(Stall)) -> Turn {
+        self.wait_turn_for_attached(live, lane, &[], on_stall)
+    }
+
     /// Block until it is `lane`'s turn. Releases the token if `live` holds it
     /// (it is back in `rmw_wait`). On a shared wait set where a sibling thread
-    /// of `lane` still holds the token or has a waiting take, returns
-    /// [`Turn::YieldSibling`] immediately instead of parking so rclcpp's
+    /// of `lane` still holds the token, first checks whether `attached`
+    /// re-attaches a non-guard entity that the holder's `MutuallyExclusive`
+    /// callback group had locked (proving the holder's callback has already
+    /// returned and unlocked `can_be_taken_from = true`, so this sibling can
+    /// safely hand off the token and wait in order instead of returning a
+    /// premature `RMW_RET_TIMEOUT` that could fire a timer in `rcl_wait`).
+    /// Otherwise returns [`Turn::YieldSibling`] immediately so rclcpp's
     /// `wait_mutex_` is released for the sibling. `on_stall` is called once
     /// per stall that lasts [`WATCHDOG`] with no progress.
-    pub(crate) fn wait_turn_for(
+    pub(crate) fn wait_turn_for_attached(
         &self,
         live: u32,
         lane: u32,
+        attached: &[EntityId],
         mut on_stall: impl FnMut(Stall),
     ) -> Turn {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(st.holder, Some(h) if h.live_thread == live) {
+        if matches!(st.holder, Some(ref h) if h.live_thread == live) {
             st.holder = None;
             st.sibling_watch = None;
             st.sibling_stalled = false;
@@ -819,13 +930,43 @@ impl Gate {
         let mut since = Instant::now();
         let mut reported = false;
         loop {
-            let sibling_holds = st
-                .holder
-                .is_some_and(|h| h.lane == lane && h.live_thread != live);
             let sibling_taking = st
                 .waiting_takes
                 .iter()
                 .any(|&(_, t_lane, t_live)| t_lane == lane && t_live != live);
+            if !sibling_taking {
+                let handoff = if let Some(h) = st.holder.as_mut() {
+                    if h.lane == lane && h.live_thread != live {
+                        let unlocked = h.locked_entities.iter().any(|e| attached.contains(e))
+                            || h.observed_omitted.iter().any(|e| attached.contains(e));
+                        if unlocked {
+                            true
+                        } else {
+                            for &e in &h.candidate_entities {
+                                if !attached.contains(&e) && !h.observed_omitted.contains(&e) {
+                                    h.observed_omitted.push(e);
+                                }
+                            }
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if handoff {
+                    st.holder = None;
+                    st.sibling_watch = None;
+                    st.sibling_stalled = false;
+                    self.progress.fetch_add(1, Ordering::Relaxed);
+                    self.cv.notify_all();
+                }
+            }
+            let sibling_holds = st
+                .holder
+                .as_ref()
+                .is_some_and(|h| h.lane == lane && h.live_thread != live);
             let sibling_active = sibling_holds || sibling_taking;
 
             if st.next >= self.units_thread.len() {
@@ -848,7 +989,7 @@ impl Gate {
                                 st.stalled_at_end = true;
                                 let last = self.units_thread.len().saturating_sub(1);
                                 let (holder_thread, unit) =
-                                    st.holder.map(|h| (h.lane, h.unit)).unwrap_or((
+                                    st.holder.as_ref().map(|h| (h.lane, h.unit)).unwrap_or((
                                         self.units_thread.get(last).copied().unwrap_or(lane),
                                         last,
                                     ));
@@ -881,10 +1022,29 @@ impl Gate {
             if st.holder.is_none() && self.units_thread[st.next] == lane && !take_before {
                 let idx = st.next;
                 st.next += 1;
+                let wi = self.units_window[idx];
+                let mut locked_entities = Vec::new();
+                if let Some(mutex_set) = self.mutex_entities.get(&lane) {
+                    for &e in &self.units_ready[idx] {
+                        if mutex_set.contains(&e) && !locked_entities.contains(&e) {
+                            locked_entities.push(e);
+                        }
+                    }
+                }
+                if let Some(win_locked) = self.window_mutex_entities.get(&wi) {
+                    for &e in win_locked {
+                        if !locked_entities.contains(&e) {
+                            locked_entities.push(e);
+                        }
+                    }
+                }
                 st.holder = Some(Holder {
                     live_thread: live,
                     lane,
                     unit: idx,
+                    locked_entities,
+                    observed_omitted: Vec::new(),
+                    candidate_entities: attached.to_vec(),
                 });
                 st.sibling_watch = None;
                 st.sibling_stalled = false;
@@ -901,7 +1061,7 @@ impl Gate {
                     Some((at, p)) if p == now_progress => {
                         if !st.sibling_stalled && at.elapsed() >= WATCHDOG {
                             st.sibling_stalled = true;
-                            let (holder_thread, unit) = match st.holder {
+                            let (holder_thread, unit) = match &st.holder {
                                 Some(h) => (h.lane, h.unit),
                                 None => (self.units_thread[st.next], st.next),
                             };
@@ -937,7 +1097,7 @@ impl Gate {
             } else if !reported && since.elapsed() >= WATCHDOG && st.next < self.units_thread.len()
             {
                 reported = true;
-                let (holder_thread, unit) = match st.holder {
+                let (holder_thread, unit) = match &st.holder {
                     Some(h) => (h.lane, h.unit),
                     None => (self.units_thread[st.next], st.next),
                 };
@@ -1590,7 +1750,15 @@ mod tests {
             take(28, 0, A),
         ];
         let wait_outputs: HashSet<u64> = [18].into_iter().collect();
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &wait_outputs);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
         let summary: Vec<(u32, u64, Vec<EntityId>)> = s
             .units
             .iter()
@@ -1630,7 +1798,15 @@ mod tests {
             takes.push(take(base + 1, take_thread, entity));
         }
         let started = Instant::now();
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
         assert_eq!(s.units.len(), n as usize);
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -1644,7 +1820,15 @@ mod tests {
         let lanes = LaneMap::from_pairs(&[(0, 5)]);
         let waits = [wait(10, 0, RMW_RET_OK, &[A]), wait(20, 5, RMW_RET_OK, &[B])];
         let takes = [take(11, 0, A), take(21, 5, B)];
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
         let gate = Gate::new(&s);
         // Live thread 10 (on lane 0) is served unit 0 and holds the token.
         assert_eq!(
@@ -1744,7 +1928,15 @@ mod tests {
         );
         assert_eq!(matched.get(&22), Some(&20));
 
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
         assert_eq!(s.split_windows, 2, "both [A, B] windows must split");
         let unit_ready: Vec<(u64, Vec<EntityId>)> =
             s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
@@ -1791,7 +1983,7 @@ mod tests {
                 "unit {expected_idx} on swapped live worker {live_worker} must not mismatch: {served:?}"
             );
             let rec = served.rec.expect("recorded take");
-            gate.take_turn_for(live_worker, 1, rec.k, |_| panic!("no stall"));
+            gate.take_turn_for(live_worker, 1, rec.k, rec.entity, |_| panic!("no stall"));
             served_ks.push((rec.k, rec.entity));
         }
         assert_eq!(
@@ -1832,10 +2024,18 @@ mod tests {
         assert_eq!(matched.get(&14), Some(&10));
         assert_eq!(matched.get(&15), Some(&12));
 
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
         let summary: Vec<(u64, Vec<EntityId>)> =
             s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
-        assert_eq!(summary, vec![(11, vec![A]), (15, vec![A, B])]);
+        assert_eq!(summary, vec![(11, vec![A]), (15, vec![B])]);
 
         // Replay with worker 0 draining all three A takes before returning to
         // rmw_wait: take_turn_for(11), take_turn_for(13), and take_turn_for(14)
@@ -1851,7 +2051,7 @@ mod tests {
             assert!(served.mismatch.is_none(), "{served:?}");
             let rec = served.rec.expect("take");
             assert_eq!(rec.k, want_k);
-            gate.take_turn_for(0, 0, rec.k, |_| panic!("drain must not stall"));
+            gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("drain must not stall"));
         }
         assert_eq!(
             gate.wait_turn_for(0, 0, |_| panic!("no stall")),
@@ -1859,7 +2059,8 @@ mod tests {
         );
         let served = tq.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
         assert!(served.mismatch.is_none(), "{served:?}");
-        gate.take_turn_for(0, 0, served.rec.unwrap().k, |_| panic!("no stall"));
+        let rec = served.rec.unwrap();
+        gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
         assert_eq!(
             gate.wait_turn_for(0, 0, |_| panic!("no stall")),
             Turn::Exhausted
@@ -1965,8 +2166,15 @@ mod tests {
         waits_overdue.retain(|w| w.k != 17);
         let takes = [take(11, 0, A)];
         let wait_outputs: HashSet<u64> = [18].into_iter().collect();
-        let s =
-            Schedule::build_with_lanes(&waits_overdue, &takes, &clock_set(), &lanes, &wait_outputs);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits_overdue,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
         let keys: Vec<u64> = s.units.iter().map(|u| u.key).collect();
         assert_eq!(
             keys,
@@ -1983,8 +2191,14 @@ mod tests {
             waits[7].clone(), // k=18: overdue re-attach
             waits[8].clone(), // k=20
         ];
-        let s_full =
-            Schedule::build_with_lanes(&waits_full, &takes, &clock_set(), &lanes, &wait_outputs);
+        let s_full = Schedule::build_with_lanes(
+            &waits_full,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
         let full_keys: Vec<u64> = s_full.units.iter().map(|u| u.key).collect();
         assert_eq!(full_keys, vec![11, 17, 18, 20]);
 
@@ -2019,13 +2233,232 @@ mod tests {
                 ready: vec![],
             },
         ];
-        let s_indep =
-            Schedule::build_with_lanes(&indep_waits, &takes, &clock_set(), &lanes, &HashSet::new());
+        let s_indep = Schedule::build_with_lanes(
+            &indep_waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
         let indep_keys: Vec<u64> = s_indep.units.iter().map(|u| u.key).collect();
         assert_eq!(
             indep_keys,
             vec![11, 12, 20],
             "group-omitted infinite-timeout wait with no overdue re-attach must be preserved for independent timers"
+        );
+    }
+
+    #[test]
+    fn shared_lane_splits_timer_and_take_window_and_strips_untaken_non_guards() {
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            // Window 0 (k=10): timer output AND ready sub A taken at k=12.
+            // Must split into timer-first [GUARD] at k=10 (first=true) and
+            // [A] at k=12 (first=false) so a sibling worker's rcl_wait_set_clear
+            // while the timer runs cannot wipe A from wait_set_.
+            WaitRec {
+                k: 10,
+                thread: 0,
+                ret: RMW_RET_OK,
+                timeout_ns: 0,
+                attached: vec![A, GUARD],
+                ready: vec![A, GUARD],
+            },
+            // Window 1 (k=20): timer due (timeout_ns == 0) with ready sub A
+            // that was wiped by a sibling in recording (no take matched here;
+            // taken later on wait k=30). Untaken non-guard A must be stripped,
+            // leaving only [GUARD].
+            WaitRec {
+                k: 20,
+                thread: 0,
+                ret: RMW_RET_OK,
+                timeout_ns: 0,
+                attached: vec![A, GUARD],
+                ready: vec![A, GUARD],
+            },
+            // Window 2 (k=30): A taken cleanly at k=31.
+            WaitRec {
+                k: 30,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![A, GUARD],
+                ready: vec![A, GUARD],
+            },
+        ];
+        let takes = [take(12, 0, A), take(31, 5, A)];
+        let wait_outputs: HashSet<u64> = [10, 20].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
+        let summary: Vec<(u64, bool, Vec<EntityId>)> = s
+            .units
+            .iter()
+            .map(|u| (u.key, u.first, u.ready.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (10, true, vec![GUARD]),
+                (12, false, vec![A]),
+                (20, true, vec![GUARD]),
+                (31, true, vec![A, GUARD]),
+            ]
+        );
+        assert_eq!(s.split_windows, 1);
+    }
+
+    #[test]
+    fn shared_lane_gate_hands_off_token_when_mutually_exclusive_entity_reattaches() {
+        // Threads 0 and 5 share lane 0; thread 1 is the /clock lane.
+        // While thread 0 holds A (k=10..11), sibling thread 5 waits with A
+        // omitted (k=12), proving A belongs to a MutuallyExclusive group.
+        // Between A's take (k=11) and the timer wait (k=20), /clock ticks at
+        // k=15.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            WaitRec {
+                k: 10,
+                thread: 0,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![A, GUARD],
+                ready: vec![A],
+            },
+            WaitRec {
+                k: 12,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![GUARD],
+                ready: vec![GUARD],
+            },
+            WaitRec {
+                k: 14,
+                thread: 1,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            },
+            WaitRec {
+                k: 20,
+                thread: 0,
+                ret: RMW_RET_TIMEOUT,
+                timeout_ns: 0,
+                attached: vec![A, GUARD],
+                ready: vec![],
+            },
+        ];
+        let takes = [take(11, 0, A), take(15, 1, CLOCK)];
+        let wait_outputs: HashSet<u64> = [20].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
+        assert!(
+            s.mutex_entities.get(&0).is_some_and(|set| set.contains(&A)),
+            "A omitted on sibling wait must be classified as MutuallyExclusive"
+        );
+        // Unit order: 0: (lane 0, k=11, [A]), 1: (lane 1, k=14, [CLOCK]), 2: (lane 0, k=20, []).
+        assert_eq!(s.units.len(), 3);
+        let gate = Arc::new(Gate::new(&s));
+
+        // Live worker 10 takes unit 0 and enters take_turn_for(k=11, A).
+        assert_eq!(
+            gate.wait_turn_for_attached(10, 0, &[A], |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        gate.take_turn_for(10, 0, 11, A, |_| panic!("no stall"));
+
+        // While worker 10 is inside /a's callback, A is omitted on worker 11:
+        // worker 11 MUST yield (never release worker 10 mid-callback).
+        assert_eq!(
+            gate.wait_turn_for_attached(11, 0, &[], |_| panic!("no stall")),
+            Turn::YieldSibling
+        );
+
+        // Worker 10 finishes /a's callback and sets can_be_taken_from = true,
+        // BEFORE worker 10 re-enters rmw_wait. Worker 11 wins wait_mutex_ and
+        // enters rmw_wait with A re-attached: Gate hands off worker 10's token,
+        // parks worker 11 until the /clock thread finishes unit 1, and then
+        // serves unit 2 directly to worker 11 (never YieldSibling!).
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let g_w11 = Arc::clone(&gate);
+        let ev_w11 = Arc::clone(&events);
+        let w11 = std::thread::spawn(move || {
+            let turn = g_w11.wait_turn_for_attached(11, 0, &[A], |_| panic!("no stall"));
+            ev_w11.lock().unwrap().push("w11_served_timer");
+            turn
+        });
+
+        // Clock thread (lane 1) is now unblocked by worker 11's handoff and
+        // runs unit 1 BEFORE worker 11 receives unit 2.
+        assert_eq!(
+            gate.wait_turn_for_attached(20, 1, &[CLOCK], |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        gate.take_turn_for(20, 1, 15, CLOCK, |_| panic!("no stall"));
+        events.lock().unwrap().push("clock_ran");
+        assert_eq!(
+            gate.wait_turn_for_attached(20, 1, &[CLOCK], |_| panic!("no stall")),
+            Turn::NoMore
+        );
+        assert_eq!(w11.join().unwrap(), Turn::Serve(2));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["clock_ran", "w11_served_timer"]
+        );
+
+        // Runtime omission -> re-attach handoff also works for timer waits even
+        // when the recording did not omit A during window 20:
+        // Worker 10 sees A omitted while worker 11 runs timer -> YieldSibling.
+        assert_eq!(
+            gate.wait_turn_for_attached(10, 0, &[], |_| panic!("no stall")),
+            Turn::YieldSibling
+        );
+        // Once worker 11 unlocks can_be_taken_from = true, worker 10 enters
+        // with A re-attached -> hands off worker 11's token and reaches Exhausted.
+        assert_eq!(
+            gate.wait_turn_for_attached(10, 0, &[A], |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+
+        // Negative control: when A is NEVER omitted in recording or runtime
+        // (Reentrant / non-omitting caller), a sibling wait with A attached
+        // must STILL yield Turn::YieldSibling rather than releasing the holder.
+        let non_mutex_waits = [wait(10, 0, RMW_RET_OK, &[A]), wait(20, 5, RMW_RET_OK, &[B])];
+        let non_mutex_takes = [take(11, 0, A), take(21, 5, B)];
+        let s_reentrant = Schedule::build_with_lanes(
+            &non_mutex_waits,
+            &non_mutex_takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashSet::new(),
+        );
+        assert!(s_reentrant.mutex_entities.is_empty());
+        let g_re = Gate::new(&s_reentrant);
+        assert_eq!(
+            g_re.wait_turn_for_attached(10, 0, &[A, B], |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        g_re.take_turn_for(10, 0, 11, A, |_| panic!("no stall"));
+        assert_eq!(
+            g_re.wait_turn_for_attached(11, 0, &[A, B], |_| panic!("no stall")),
+            Turn::YieldSibling
         );
     }
 }

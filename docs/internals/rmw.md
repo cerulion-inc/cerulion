@@ -1519,18 +1519,26 @@ wait (`timeout_ns < 0`, proving no wall/steady timer was armed and no timer was 
 on entry) omitting a busy sibling's locked callback-group entity and that entity's next
 re-attach proves an overdue timer via `timeout_ns == 0` or a wait output, while
 preserving all finite-timeout (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`, and
-independent-group timer boundaries, keeping per-thread output
+independent-group timer boundaries, splitting timer-and-take windows on shared lanes
+into a leading guards-only timer unit followed by one unit per taken entity so a
+sibling worker's `rcl_wait_set_clear` while the timer runs cannot wipe a leftover
+ready subscription, stripping untaken non-guard entities from shared-lane units,
+keeping per-thread output
 attribution in `Oracle::new_with_lanes`, and verifying cross-segment per-entity
 publish ordering so same-topic reorderings across concurrent callbacks never report
 `identical`). Because rclcpp serializes `rmw_wait` behind its private `wait_mutex_`,
 periodic state-hook anchor capture cannot observe cross-thread callback quiescence
 once a wait set is shared and is skipped with a warning (Flashback resumes via
 preroll). When a sibling worker enters `rmw_wait` on a shared wait set while another
-worker of the same lane holds the replay token or waits in `take_turn`, `Gate`
-returns `Turn::YieldSibling` (and `EditSession` returns `Decision::Timeout` via
-`sibling_holds_token`) immediately without sleeping while `wait_mutex_` is held,
-preventing AB-BA deadlock while preserving the 5 s watchdog for genuine callback
-stalls. An rclpy `MultiThreadedExecutor` takes from a Python thread-pool worker that
+worker of the same lane holds the replay token or waits in `take_turn`, `Gate` first
+checks whether the entering wait re-attaches a non-guard entity proven locked by the
+holder's `MutuallyExclusive` callback group (meaning the holder's callback has already
+returned and set `can_be_taken_from = true`) and if so hands off the token cleanly so
+the sibling waits in schedule order instead of triggering a premature `rcl_wait` timer
+check; otherwise `Gate` returns `Turn::YieldSibling` (and `EditSession` returns
+`Decision::Timeout` via `sibling_holds_token`) immediately without sleeping while
+`wait_mutex_` is held, preventing AB-BA deadlock while preserving the 5 s watchdog for
+genuine callback stalls. An rclpy `MultiThreadedExecutor` takes from a Python thread-pool worker that
 never calls `rmw_wait` while another thread waits; that shape (and serialized takes)
 still marks the log not replayable and refuses replay by cause.
 

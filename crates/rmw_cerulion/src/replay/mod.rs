@@ -2241,12 +2241,17 @@ impl Player {
             .filter(|e| e.kind == EntityKind::Subscription && e.topic == "/clock")
             .map(|e| e.id)
             .collect();
+        let guards: HashSet<EntityId> = rec_by_name
+            .values()
+            .filter(|e| e.kind == EntityKind::Guard)
+            .map(|e| e.id)
+            .collect();
         if let Some(plan) = &mut resume {
             waits = std::mem::take(&mut plan.waits);
             takes = std::mem::take(&mut plan.takes);
         }
         let mut schedule =
-            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &lanes, &wait_outputs);
+            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &guards, &lanes, &wait_outputs);
         let (prefix, gate) = if let Some(anchor) = resume.as_ref().and_then(|p| p.anchor.as_ref()) {
             let (prefix, suffix) = flashback::PrefixGate::split(&mut schedule, anchor.k);
             (Some(prefix), suffix)
@@ -2591,6 +2596,11 @@ impl Player {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             arrays.entities(&reg)
         };
+        let attached_non_guards: Vec<EntityId> = ents
+            .iter()
+            .filter(|e| e.kind != EntityKind::Guard)
+            .filter_map(|e| e.rec)
+            .collect();
         let rec_thread = {
             let mut st = self.lock();
             if st.refused.is_some() {
@@ -2629,13 +2639,14 @@ impl Player {
             std::thread::sleep(IDLE_AFTER_LOG);
             return RMW_RET_TIMEOUT;
         };
-        let (gate, offset, turn) = match self.next_wait(live, rec_thread, zero_timeout) {
-            Ok(v) => v,
-            Err(ret) => {
-                arrays.null_all();
-                return ret;
-            }
-        };
+        let (gate, offset, turn) =
+            match self.next_wait(live, rec_thread, &attached_non_guards, zero_timeout) {
+                Ok(v) => v,
+                Err(ret) => {
+                    arrays.null_all();
+                    return ret;
+                }
+            };
         match turn {
             Turn::Serve(local) => {
                 let i = offset + local;
@@ -2774,13 +2785,16 @@ impl Player {
         &self,
         live: u32,
         thread: u32,
+        attached: &[EntityId],
         zero: bool,
     ) -> Result<(&Gate, usize, Turn), rmw_ret_t> {
         let mut offset = 0;
         if let (Some(p), Some(plan)) = (&self.prefix, &self.resume) {
             offset = p.units;
             if !self.lock().restored {
-                let turn = p.gate.wait_turn_for(live, thread, |s| self.on_stall(s, 0));
+                let turn = p
+                    .gate
+                    .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, 0));
                 if turn != Turn::Exhausted {
                     return Ok((&p.gate, 0, turn));
                 }
@@ -2789,7 +2803,7 @@ impl Player {
         }
         let turn = self
             .gate
-            .wait_turn_for(live, thread, |s| self.on_stall(s, offset));
+            .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, offset));
         Ok((&self.gate, offset, turn))
     }
 
@@ -3035,7 +3049,7 @@ impl Player {
                 (Some(p), _) => (&self.gate, p.units),
                 _ => (&self.gate, 0),
             };
-            gate.take_turn_for(live, t, r.k, |stall| self.on_stall(stall, offset));
+            gate.take_turn_for(live, t, r.k, entity, |stall| self.on_stall(stall, offset));
             st = self.lock();
         }
         self.finish_take(st, live, rec_thread, entity, served.rec)
