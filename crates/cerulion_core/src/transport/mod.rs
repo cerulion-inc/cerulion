@@ -4328,6 +4328,18 @@ impl TransportManager {
         mirror_origin::is_network_mirror(&self.node, topic, wait)
     }
 
+    /// Whether this topic has an active graph run-gateway ingress marker.
+    ///
+    /// Run-gateway ingress topics always also carry the required network mirror
+    /// marker ([`Self::is_network_mirror`] returns `true` and
+    /// [`Self::acquire_local_topic_lease`] refuses them). This open-only check
+    /// lets local CLI observers attach a read-only subscriber to a running
+    /// graph's declared ingress stream without creating a second writer or
+    /// granting a local-producer lease.
+    pub fn is_run_ingress(&self, topic: &str, wait: TeardownWait) -> TransportResult<bool> {
+        mirror_origin::is_run_ingress(&self.node, topic, wait)
+    }
+
     /// Hold an explicitly local observer's source local until its subscriber drops.
     /// Refuses a live network mirror; never starts a session or changes frame delivery.
     /// Marker listener quotas come from the native event configuration (default 16);
@@ -4390,6 +4402,39 @@ impl TransportManager {
         expected_schema_hash: u64,
         max_slice_len: MaxSliceLen,
     ) -> TransportResult<()> {
+        self.register_ingress_bridge(topic, expected_schema_hash, max_slice_len, false)
+    }
+
+    /// Register a network→local INGRESS bridge for a topic a graph's OWN
+    /// gateway declares under `ingress:`.
+    ///
+    /// Acquires the same required native mirror-origin identity marker as
+    /// [`Self::register_ingress_topic`] before its local re-injection publisher
+    /// becomes visible and retains it until after publisher teardown, so
+    /// another serving plane on this machine cannot treat the imported topic
+    /// as a local producer and re-export it. Also acquires the companion
+    /// run-ingress marker ([`Self::is_run_ingress`]) so local CLI observers can
+    /// attach a read-only subscriber to the graph's live stream without
+    /// granting a local-producer lease or opening a second writer. Same steps
+    /// and errors as [`Self::register_ingress_topic`]; the teardown is
+    /// [`Self::unregister_ingress_topic`] for both.
+    #[must_use = "ingress registration result must be checked"]
+    pub fn register_run_ingress_topic(
+        &self,
+        topic: &str,
+        expected_schema_hash: u64,
+        max_slice_len: MaxSliceLen,
+    ) -> TransportResult<()> {
+        self.register_ingress_bridge(topic, expected_schema_hash, max_slice_len, true)
+    }
+
+    fn register_ingress_bridge(
+        &self,
+        topic: &str,
+        expected_schema_hash: u64,
+        max_slice_len: MaxSliceLen,
+        run_owned: bool,
+    ) -> TransportResult<()> {
         let Some(network) = self.network.as_ref() else {
             return Err(TransportError::InvalidTransportConfig {
                 reason: format!(
@@ -4407,41 +4452,30 @@ impl TransportManager {
         let remote_lease = self.acquire_remote_topic_lease(topic)?;
         // Step 1: latched watch start (see ordering rationale in the doc).
         self.start_network_bridge_watch()?;
-        // Step 2: acquire the required native mirror-origin marker BEFORE the
+        // Step 2: acquire the required native mirror-origin marker (and, for a
+        // graph's own run gateway, the companion run-ingress marker) BEFORE the
         // egress-suppressed local injection publisher becomes visible, and bundle
         // them immediately into `IngressInjector` so publisher teardown always
-        // precedes releasing the marker and remote lease (even on error/unwind).
+        // precedes releasing the markers and remote lease (even on error/unwind).
         let marker = mirror_origin::MirrorOrigin::open(&self.node, topic)?;
+        let run_ingress = if run_owned {
+            Some(mirror_origin::RunIngressOrigin::open(&self.node, topic)?)
+        } else {
+            None
+        };
         let publisher = self.create_ingress_publisher(topic, max_slice_len)?;
-        let injector = network::IngressInjector::new_with_origin(
+        let mut injector = network::IngressInjector::new_with_origin(
             canonical,
             expected_schema_hash,
             publisher,
             Some(marker),
         )
         .with_remote_lease(remote_lease);
+        if let Some(run_ingress) = run_ingress {
+            injector = injector.with_run_ingress(run_ingress);
+        }
         // Step 3: zenoh subscriber + liveliness token + validate/re-inject.
         network.register_ingress_injector(topic, injector)
-    }
-
-    /// Register a network→local INGRESS bridge for a topic a graph's OWN
-    /// gateway declares under `ingress:`.
-    ///
-    /// Acquires the same required native mirror-origin identity marker as
-    /// [`Self::register_ingress_topic`] before its local re-injection publisher
-    /// becomes visible and retains it until after publisher teardown, so
-    /// another serving plane on this machine cannot treat the imported topic
-    /// as a local producer and re-export it. Same steps and errors as
-    /// [`Self::register_ingress_topic`]; the teardown is
-    /// [`Self::unregister_ingress_topic`] for both.
-    #[must_use = "ingress registration result must be checked"]
-    pub fn register_run_ingress_topic(
-        &self,
-        topic: &str,
-        expected_schema_hash: u64,
-        max_slice_len: MaxSliceLen,
-    ) -> TransportResult<()> {
-        self.register_ingress_topic(topic, expected_schema_hash, max_slice_len)
     }
 
     /// Tear down a network→local INGRESS bridge for `topic`

@@ -807,7 +807,12 @@ spins and never panics (`topic_list_dangling_shm_test`).
   `ingress:` bridges via `register_run_ingress_topic`) before data exposure and
   retains the marker until after publisher teardown, independently of the
   best-effort robot provenance registry, so another serving plane on the machine
-  cannot mistake an imported topic for a local producer. Listing
+  cannot mistake an imported topic for a local producer. Declared run-gateway
+  ingress also carries the companion `is_run_ingress` marker so `topic list`
+  shows it under LOCAL and `echo`/`hz`/`info`/`list -t` attach a read-only
+  subscriber in both automatic and `--local` scope without taking a
+  `LocalObservationLease` or demanding a second writer from `cerulion-netd`.
+  Listing
   folds a marked, unattributed source under REMOTE as `origin unavailable`;
   malformed reserved marker identities fail closed. Availability checks both
   before and after opening a subscriber. Explicit local observation acquires a

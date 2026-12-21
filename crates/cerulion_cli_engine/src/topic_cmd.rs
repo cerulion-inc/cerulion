@@ -100,15 +100,22 @@ pub fn gather_mirror_provenance() -> BTreeMap<String, String> {
 }
 
 /// Listing identities combine optional attribution with required mirror markers.
-/// A marked mirror with no readable attribution remains REMOTE, with an explicit
-/// unknown-origin label. Marker read errors never downgrade it to a local row.
+/// A marked daemon mirror with no readable attribution remains REMOTE, with an
+/// explicit unknown-origin label. Active graph run-gateway ingress topics carry
+/// both `MirrorOrigin` (for export/source-lease isolation) and `RunIngressOrigin`
+/// (so local CLI listing keeps them under LOCAL). Marker read errors never
+/// downgrade a topic to a local row.
 pub fn gather_mirror_identities() -> CliResult<BTreeMap<String, String>> {
     let mut mirrors = gather_mirror_provenance();
     let transport = cerulion_core::TransportManager::get_or_init()?;
     for topic in transport.network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)? {
-        mirrors
-            .entry(topic)
-            .or_insert_with(|| "origin unavailable".to_string());
+        if mirrors.contains_key(&topic) {
+            continue;
+        }
+        if transport.is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)? {
+            continue;
+        }
+        mirrors.insert(topic, "origin unavailable".to_string());
     }
     Ok(mirrors)
 }
@@ -466,6 +473,47 @@ fn ensure_topic_available_with_selection(
     let mirror_robot = gather_mirror_provenance().get(topic).cloned();
     let mut marked_mirror =
         transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+    // An active graph run-gateway ingress topic carries the required
+    // `MirrorOrigin` marker (refusing export planes and local-producer leases)
+    // plus the companion `RunIngressOrigin` marker. Unless the operator
+    // explicitly targeted `--robot <name>`, attach a read-only subscriber
+    // directly to that run-owned stream in BOTH automatic and `--local` scope
+    // without granting a `LocalObservationLease` and without asking `netd` to
+    // open a second writer on the single-writer channel.
+    let run_ingress = marked_mirror
+        && mirror_robot.is_none()
+        && transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+    if robot.is_none() && listed_local && run_ingress {
+        match transport.create_subscriber_open_only(topic) {
+            Ok(subscriber) => {
+                let subscriber = ScopedSubscriber {
+                    subscriber,
+                    _guard: ObservationGuard::None,
+                };
+                let still_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                let still_run_ingress = still_mirror
+                    && transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+                if still_run_ingress {
+                    return Ok((transport, subscriber, TopicSource::Local));
+                }
+                marked_mirror = still_mirror;
+            }
+            Err(e) => {
+                if !transport.data_service_missing(topic) {
+                    return Err(e.into());
+                }
+                tracing::debug!(
+                    topic = %topic,
+                    error = %e,
+                    "run-owned ingress topic's data service disappeared during open; falling through"
+                );
+                marked_mirror = transport
+                    .is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded)?;
+            }
+        }
+    }
     #[cfg(unix)]
     let remote_directory = if !killed {
         Some(crate::account_robot_access::automatic::discover()?)

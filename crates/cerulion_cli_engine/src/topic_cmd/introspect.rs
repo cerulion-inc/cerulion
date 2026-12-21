@@ -576,17 +576,47 @@ enum LocalOpen {
 }
 
 /// Open `topic` for a typed listing the way `topic info` opens a genuine
-/// local producer: under a local scope the local-observation lease is taken
-/// first, and a topic that turns out to be a network mirror after the open
-/// is dropped (it is not a local topic). A failed lease is a mirror when the
-/// topic is marked as one (a live mirror refuses the lease), and a failed
-/// open is a topic that went away when its data service is missing; any
-/// other failure is [`LocalOpen::Failed`].
+/// local producer (or an active graph run-gateway ingress topic):
+/// - An active run-owned ingress topic (`is_network_mirror && is_run_ingress`)
+///   attaches a read-only subscriber with `ObservationGuard::None` (never
+///   granting a local-producer lease) in both scopes.
+/// - A daemon-owned network mirror returns [`LocalOpen::Absent`].
+/// - A genuine local producer takes the local-observation lease first under
+///   `local_only`, opens the subscriber, and rechecks `!is_network_mirror`.
 fn open_genuine_local(
     transport: &cerulion_core::TransportManager,
     topic: &str,
     local_only: bool,
 ) -> LocalOpen {
+    match transport.is_network_mirror(topic, cerulion_core::transport::TeardownWait::Bounded) {
+        Ok(true) => {
+            match transport.is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded) {
+                Ok(true) => {
+                    let subscriber = match transport.create_subscriber_open_only(topic) {
+                        Ok(subscriber) => super::ScopedSubscriber {
+                            subscriber,
+                            _guard: super::ObservationGuard::None,
+                        },
+                        Err(_) if transport.data_service_missing(topic) => {
+                            return LocalOpen::Absent;
+                        }
+                        Err(e) => return LocalOpen::Failed(e),
+                    };
+                    return match transport
+                        .is_run_ingress(topic, cerulion_core::transport::TeardownWait::Bounded)
+                    {
+                        Ok(true) => LocalOpen::Opened(Box::new(subscriber)),
+                        Ok(false) => LocalOpen::Absent,
+                        Err(e) => LocalOpen::Failed(e),
+                    };
+                }
+                Ok(false) => return LocalOpen::Absent,
+                Err(e) => return LocalOpen::Failed(e),
+            }
+        }
+        Ok(false) => {}
+        Err(e) => return LocalOpen::Failed(e),
+    }
     let guard = if local_only {
         match transport.acquire_local_topic_lease(topic) {
             Ok(lease) => super::ObservationGuard::LocalLease {

@@ -3564,6 +3564,9 @@ pub struct IngressInjector {
     /// [`TransportManager::create_ingress_injector_with`].
     data_service: Option<super::DataServiceFactory>,
     // Identity and remote admission both outlive the injection publisher.
+    // Run-owned ingress identity drops after the publisher and before
+    // `_origin`, so no serving plane ever sees an unmarked publisher.
+    _run_ingress: Option<super::mirror_origin::RunIngressOrigin>,
     _origin: Option<super::mirror_origin::MirrorOrigin>,
     remote_lease: Option<super::egress_scope::RemoteTopicLease>,
 }
@@ -3597,9 +3600,18 @@ impl IngressInjector {
             counters: Arc::new(IngressCounters::default()),
             warn: IngressWarnLatch::default(),
             data_service: None,
+            _run_ingress: None,
             _origin: origin,
             remote_lease: None,
         }
+    }
+
+    pub(crate) fn with_run_ingress(
+        mut self,
+        run_ingress: super::mirror_origin::RunIngressOrigin,
+    ) -> Self {
+        self._run_ingress = Some(run_ingress);
+        self
     }
 
     pub(crate) fn with_remote_lease(

@@ -664,6 +664,9 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
     assert!(!transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
+    assert!(!transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
     drop(pre_lease);
 
     let subscriber = transport.create_subscriber(&topic).unwrap();
@@ -672,6 +675,9 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
         .unwrap();
     assert!(transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
     assert_eq!(
         transport
@@ -704,6 +710,9 @@ fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
     assert!(!network.is_ingress_registered(&topic));
     assert!(!transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(!transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
     assert!(transport
         .network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)
@@ -741,6 +750,9 @@ fn run_gateway_ingress_paired_default_refuses_unauthenticated_lan_frames() {
     assert!(transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
+    assert!(transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
     assert!(transport.acquire_local_topic_lease(&topic).is_err());
 
     let frame = make_wire_frame(hash, 1, 99, &[0xAA, 0xBB]);
@@ -756,6 +768,9 @@ fn run_gateway_ingress_paired_default_refuses_unauthenticated_lan_frames() {
     transport.unregister_ingress_topic(&topic).unwrap();
     assert!(!transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(!transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
 }
 
@@ -780,6 +795,9 @@ fn duplicate_marked_ingress_releases_only_its_own_publisher_and_marker() {
     );
     assert!(transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(!transport
+        .is_run_ingress(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
     assert!(transport.acquire_local_topic_lease(&topic).is_err());
 
