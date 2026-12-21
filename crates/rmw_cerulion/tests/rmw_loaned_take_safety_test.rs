@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tracing_test::traced_test;
 
-use rmw_cerulion::ffi::{self, RMW_RET_OK, RMW_RET_UNSUPPORTED};
+use rmw_cerulion::ffi::{self, RMW_RET_OK};
 use rmw_cerulion::heaphook::{
     HookApi, HookReleaseCallback, TestHookGuard, RC_ERR_OVERLAP, RC_ERR_UNKNOWN, RC_OK,
 };
@@ -764,8 +764,9 @@ fn unreturned_loans_past_bound_clear_can_loan_messages_stop_growth_and_warn_once
             inner.copied_takes.len()
         };
 
-        // Subsequent loaned takes are refused (RMW_RET_UNSUPPORTED) so memory
-        // stops growing, while plain copying takes continue to deliver.
+        // Once `can_loan_messages` is cleared, rclcpp switches to plain
+        // copying takes (`rmw_take`), so `copied_takes` stops growing while
+        // messages continue to deliver cleanly.
         for extra in 0..5 {
             let msg = CPoint {
                 x: (bound + 10 + extra) as f64,
@@ -780,13 +781,6 @@ fn unreturned_loans_past_bound_clear_can_loan_messages_stop_growth_and_warn_once
                 ),
                 RMW_RET_OK
             );
-            let mut out: *mut c_void = std::ptr::null_mut();
-            let mut t = false;
-            assert_eq!(
-                rmw_take_loaned_message(sub, &mut out, &mut t, std::ptr::null_mut()),
-                RMW_RET_UNSUPPORTED
-            );
-            assert!(!t && out.is_null());
 
             // Plain copying take receives the message cleanly.
             let mut plain = CPoint {
@@ -1080,12 +1074,6 @@ fn large_cache_recovers_loan_delivery_on_first_return_past_threshold() {
                 assert!(taken && !loaned.is_null());
                 held_loans.push(loaned);
             } else {
-                let mut out: *mut c_void = std::ptr::null_mut();
-                let mut t = false;
-                assert_eq!(
-                    rmw_take_loaned_message(sub, &mut out, &mut t, std::ptr::null_mut()),
-                    RMW_RET_UNSUPPORTED
-                );
                 let mut plain = CPoint {
                     x: 0.0,
                     y: 0.0,
@@ -1586,6 +1574,124 @@ fn reused_message_on_adopt_subscription_releases_prior_buffer_before_fallback_co
         );
 
         scan_fini(&mut *msg as *mut _ as *mut c_void);
+        assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+// =========================================================================
+// In-flight loaned take after unreturned-loan disable serves copy (no UNSUPPORTED)
+// =========================================================================
+
+#[test]
+#[serial]
+#[traced_test]
+fn direct_loaned_take_after_unreturned_disable_serves_copy_without_unsupported() {
+    unsafe {
+        let _env = LoanEnvGuard::set("0");
+        let suffix = unique_suffix();
+        let (node, _opts) = setup_node(&format!("inflight_disable_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let ts = point_ts(&format!("InFlightPt{suffix}"));
+        let topic = CString::new(format!("/rmw_safety/inflight_disable/{suffix}")).unwrap();
+
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let pub_ = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!sub.is_null() && !pub_.is_null());
+        assert!((*sub).can_loan_messages);
+
+        // Drive past the unreturned-loan threshold so `can_loan_messages` clears.
+        let trigger = RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD + 1;
+        for i in 1..=trigger {
+            let msg = CPoint {
+                x: i as f64,
+                y: 0.0,
+                z: 0.0,
+            };
+            assert_eq!(
+                rmw_publish(
+                    pub_,
+                    &msg as *const _ as *const c_void,
+                    std::ptr::null_mut()
+                ),
+                RMW_RET_OK
+            );
+            let mut loaned: *mut c_void = std::ptr::null_mut();
+            let mut taken = false;
+            assert_eq!(
+                rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+                RMW_RET_OK
+            );
+            assert!(taken && !loaned.is_null());
+        }
+        assert!(!(*sub).can_loan_messages);
+
+        // Empty queue still returns RMW_RET_OK with taken = false (not UNSUPPORTED).
+        let mut empty_out: *mut c_void = std::ptr::null_mut();
+        let mut empty_taken = true;
+        assert_eq!(
+            rmw_take_loaned_message(sub, &mut empty_out, &mut empty_taken, std::ptr::null_mut()),
+            RMW_RET_OK
+        );
+        assert!(!empty_taken && empty_out.is_null());
+
+        // Publish a fresh message and call `rmw_take_loaned_message` directly
+        // (modeling a second MultiThreadedExecutor thread that read
+        // `can_loan_messages == true` before the first thread cleared it).
+        let expected = CPoint {
+            x: 777.5,
+            y: -12.25,
+            z: 3.5,
+        };
+        assert_eq!(
+            rmw_publish(
+                pub_,
+                &expected as *const _ as *const c_void,
+                std::ptr::null_mut()
+            ),
+            RMW_RET_OK
+        );
+        let copies_before = {
+            let data = &*((*sub).data as *const SubscriptionData);
+            let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.copied_takes.len()
+        };
+        let mut loaned: *mut c_void = std::ptr::null_mut();
+        let mut taken = false;
+        assert_eq!(
+            rmw_take_loaned_message(sub, &mut loaned, &mut taken, std::ptr::null_mut()),
+            RMW_RET_OK
+        );
+        assert!(taken && !loaned.is_null());
+        let got = &*(loaned as *const CPoint);
+        assert_eq!(got.x, expected.x);
+        assert_eq!(got.y, expected.y);
+        assert_eq!(got.z, expected.z);
+
+        // Served via `copied_takes`, and returning it succeeds, frees the copy,
+        // and re-enables loans (large-cache recovery).
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.copied_takes.len(), copies_before + 1);
+        }
+        assert_eq!(
+            rmw_return_loaned_message_from_subscription(sub, loaned),
+            RMW_RET_OK
+        );
+        {
+            let data = &*((*sub).data as *const SubscriptionData);
+            let inner = data.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(inner.copied_takes.len(), copies_before);
+        }
+        assert!(
+            (*sub).can_loan_messages,
+            "returning the copy must still trigger large-cache recovery"
+        );
+
         assert_eq!(rmw_destroy_publisher(node, pub_), RMW_RET_OK);
         assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);

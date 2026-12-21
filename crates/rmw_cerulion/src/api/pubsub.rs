@@ -4648,19 +4648,22 @@ unsafe fn take_loaned_impl(
         tracing::error!("entity wedged by an earlier panic; failing call");
         return RMW_RET_ERROR;
     };
-    if inner.loans_disabled_unreturned {
-        // The unreturned-loan detector disabled loans for this subscription
-        // and cleared `can_loan_messages`; refuse any direct loaned take so
-        // memory stops growing and the caller falls back to the copying take.
-        return RMW_RET_UNSUPPORTED;
-    }
     // The reserve: the borrows this subscription may hold are the loan
     // budget, or fewer on a pre-existing service created smaller. A take that
     // would hold the last of them as a zero-copy loan is served by copy
     // instead, so retained loans never reach the refusal arms below.
+    //
+    // If the unreturned-loan detector has already cleared `can_loan_messages`,
+    // an in-flight loaned call (e.g. a second MultiThreadedExecutor thread that
+    // read `can_loan_messages == true` before the lock was acquired) must NOT
+    // return `RMW_RET_UNSUPPORTED` (which `rclcpp` turns into `RCLError`):
+    // serve it through the same private-copy path so the transition is
+    // error-free while subsequent executes observe `can_loan_messages == false`
+    // and switch to `rmw_take`.
     let ceiling = RMW_TAKE_LOAN_BORROW_BUDGET.min(inner.subscriber.max_borrowed_samples());
     let held_loans = inner.pending_takes.len();
-    let by_copy = crate::take_gate::loaned_take_serves_copy(held_loans, ceiling);
+    let by_copy = inner.loans_disabled_unreturned
+        || crate::take_gate::loaned_take_serves_copy(held_loans, ceiling);
     // Forged loaned takes require an active heap hook so `free()`/`realloc()`
     // on a grown received array is intercepted and stopped before an SHM
     // address can reach libc `free()`. Without the heap hook, forgeable arrays
