@@ -40,6 +40,14 @@ On 100 LIBERO-PRO start states, Gemini 3.8 Flash solved 73 with Cerulion and 25 
 
 In a real run on Cerulion 2.1.0, a recording replays byte for byte, then one changed constant fails it with `differs at x: recorded 0.3, replayed 0.25` ([how this GIF was made](docs/media/README.md#assets-the-readme-and-docs-use)).
 
+<p align="center">
+  <a href="https://cerulion.com/guides/replay-mcap-in-ci">
+    <img src="docs/media/mcap-replay-ci-walkthrough.png" alt="Walkthrough poster: a replay of the obstacle avoidance recording diverges at frame 99, byte 32, on /obstacle_avoidance/safety_controller/linear_velocity, and ends with Diverged, exit 1." width="720">
+  </a>
+</p>
+
+[Watch the 60 second walkthrough: deterministic MCAP replay in CI](https://cerulion.com/guides/replay-mcap-in-ci). It replays the obstacle avoidance recording, changes one constant in the safety controller, and shows the replay exit 1 with the diverging topic, frame and byte.
+
 <a id="quickstart"></a>
 
 ## Quickstart with your coding agent
