@@ -872,15 +872,19 @@ fn topic_info_names_known_builtin_schema() {
     let topic = unique_topic("info_known");
     let writer = RawTopicWriter::new(&topic, /* notifying = */ true);
 
-    // topic_info blocks up to 1s for a frame; run it on a thread, then publish
-    // a std_msgs/String frame (a built-in the local walker names) once its
-    // subscriber has attached.
+    // topic_info blocks up to 1s for a frame; run it on a thread, wait for its
+    // subscriber to connect on this publisher, then send a std_msgs/String frame
+    // (a built-in the local walker names).
     let handle = {
         let topic = topic.clone();
         ObserverThread::spawn(move |_| topic_info(&topic, None))
     };
-    std::thread::sleep(Duration::from_millis(500));
-    writer.publish(&build_string_frame(0, 1_000, "info-known"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(
+        writer.await_connected(1, deadline, || handle.is_finished()),
+        "topic_info subscriber must connect before the single schema probe frame is sent"
+    );
+    writer.publish_to_reader(&build_string_frame(0, 1_000, "info-known"));
 
     let info = handle
         .finish()
@@ -908,10 +912,14 @@ fn topic_info_reports_unknown_hash_with_hint() {
         let topic = topic.clone();
         ObserverThread::spawn(move |_| topic_info(&topic, None))
     };
-    std::thread::sleep(Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    assert!(
+        writer.await_connected(1, deadline, || handle.is_finished()),
+        "topic_info subscriber must connect before the unknown-hash probe frame is sent"
+    );
     // A frame carrying a bogus schema hash no walker knows.
     let bogus = 0x0123_4567_89AB_CDEFu64;
-    writer.publish(&build_frame_with_hash(bogus, 0, 2_000));
+    writer.publish_to_reader(&build_frame_with_hash(bogus, 0, 2_000));
 
     let info = handle
         .finish()
