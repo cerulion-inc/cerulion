@@ -81,6 +81,13 @@ pub(crate) struct Unit {
     /// releases (timer group only on a leading timer unit; taken subscription
     /// entities only on subscription units).
     pub locked_entities: Vec<EntityId>,
+    /// On a shared wait-set lane, when this unit is a single-entity `RMW_RET_OK`
+    /// delivery ordered directly by its take key (`key == take_k`), stores
+    /// `Some((take_k, entity))` so [`Gate::take_turn_for`] can retire the unit
+    /// if a finite drain callback takes `take_k` directly without returning to
+    /// `rmw_wait`, while still serving it normally if the previous callback
+    /// exited and the executor calls `rmw_wait` to start a second callback.
+    pub retire_on_take: Option<(u64, EntityId)>,
 }
 
 /// The whole recorded wait schedule of a process.
@@ -257,11 +264,13 @@ fn match_shared_lane_takes<'a>(
 /// Groups each thread's takes on an entity between consecutive waits of that
 /// thread and tracks how many intervening waits on the lane reported that
 /// entity ready (`available_waits`). After the first take in a between-wait
-/// group, any empty take (`!taken`) or take with no remaining `available_waits`
-/// credit proves that the thread is draining without returning to `rmw_wait`;
-/// every take in the group up through the last such drain take (`1..=end`) is
-/// marked as a drain take so no mid-drain ready unit is created to stall a
-/// later take in the same drain.
+/// group, a take is classified as a drain take if it is empty (`!taken`),
+/// precedes an empty take in the same group, or has no remaining
+/// `available_waits` credit from intervening ready waits. Non-empty takes that
+/// consume an `available_waits` credit stay bound to their sibling wait so an
+/// executor that exited callback 1 can start callback 2 from that ready unit;
+/// if callback 1 instead drains that take without returning to `rmw_wait`,
+/// [`Gate::take_turn_for`] retires the unserved single-entity unit at runtime.
 fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -> Vec<bool> {
     #[derive(Clone, Copy)]
     struct DrainEntry {
@@ -300,22 +309,18 @@ fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -
         if group.len() < 2 {
             continue;
         }
+        let last_empty = group.iter().rposition(|entry| !entry.taken);
         let mut prev_epoch = group[0].entity_epoch;
         let mut available_waits = 0u64;
-        let mut last_drain: Option<usize> = None;
         for (i, &entry) in group.iter().enumerate().skip(1) {
             available_waits =
                 available_waits.saturating_add(entry.entity_epoch.saturating_sub(prev_epoch));
             prev_epoch = entry.entity_epoch;
-            if !entry.taken || available_waits == 0 {
-                last_drain = Some(i);
+            let before_or_at_empty = last_empty.is_some_and(|e| i <= e);
+            if !entry.taken || before_or_at_empty || available_waits == 0 {
+                is_drain[entry.idx] = true;
             } else {
                 available_waits -= 1;
-            }
-        }
-        if let Some(end) = last_drain {
-            for entry in &group[1..=end] {
-                is_drain[entry.idx] = true;
             }
         }
     }
@@ -596,7 +601,15 @@ impl Schedule {
                         first: bool,
                         ready: Vec<EntityId>,
                         ret: i32,
-                        locked_entities: Vec<EntityId>| {
+                        locked_entities: Vec<EntityId>,
+                        retire_on_take: Option<(u64, EntityId)>| {
+            let retire_on_take = retire_on_take.filter(|&(tk, ent)| {
+                shared_key_ctx.is_some()
+                    && ret == RMW_RET_OK
+                    && key == tk
+                    && ready.len() == 1
+                    && ready[0] == ent
+            });
             units.push(Unit {
                 key,
                 thread: lane,
@@ -605,13 +618,14 @@ impl Schedule {
                 ret,
                 ready,
                 locked_entities,
+                retire_on_take,
             })
         };
         if w.ret != RMW_RET_OK || w.ready.is_empty() {
             let timer_locked = shared_key_ctx
                 .and_then(|ctx| ctx.timer_mutex_entities.get(&wi).cloned())
                 .unwrap_or_default();
-            push(w.k, true, w.ready.clone(), w.ret, timer_locked);
+            push(w.k, true, w.ready.clone(), w.ret, timer_locked, None);
             return;
         }
         let clock_split_hazard = in_window.iter().enumerate().any(|(i, t)| {
@@ -632,7 +646,7 @@ impl Schedule {
                         .collect()
                 })
                 .unwrap_or_default();
-            push(w.k, true, w.ready.clone(), w.ret, locked);
+            push(w.k, true, w.ready.clone(), w.ret, locked, None);
             return;
         }
         // The distinct ready entities taken from, in take order.
@@ -677,7 +691,7 @@ impl Schedule {
                 .get(&wi)
                 .cloned()
                 .unwrap_or_default();
-            push(w.k, true, rest, w.ret, timer_locked);
+            push(w.k, true, rest, w.ret, timer_locked, None);
             let mut prev_k = w.k;
             for (entity, take_k) in &order {
                 let idx = ctx.clock_take_ks.partition_point(|&ck| ck <= prev_k);
@@ -690,7 +704,14 @@ impl Schedule {
                 } else {
                     Vec::new()
                 };
-                push(unit_key, false, vec![*entity], w.ret, sub_locked);
+                push(
+                    unit_key,
+                    false,
+                    vec![*entity],
+                    w.ret,
+                    sub_locked,
+                    Some((*take_k, *entity)),
+                );
                 prev_k = *take_k;
             }
             return;
@@ -726,7 +747,8 @@ impl Schedule {
             } else {
                 (w.ready.clone(), Vec::new())
             };
-            push(key, true, ready, w.ret, locked);
+            let retire = order.first().map(|&(e, tk)| (tk, e));
+            push(key, true, ready, w.ret, locked, retire);
             return;
         }
         s.split_windows += 1;
@@ -744,7 +766,7 @@ impl Schedule {
             // safely order by take_k) so its wait return orders before anything
             // its take precedes.
             let key = if i == 0 { first_key(*take_k) } else { *take_k };
-            push(key, i == 0, ready, w.ret, locked);
+            push(key, i == 0, ready, w.ret, locked, Some((*take_k, *entity)));
         }
     }
 }
@@ -798,8 +820,8 @@ struct TokenState {
     next: usize,
     holder: Option<Holder>,
     remaining: HashMap<u32, usize>,
-    /// Waiting takes as `(order_key, lane, live_thread)`.
-    waiting_takes: BTreeSet<(u64, u32, u32)>,
+    /// Waiting takes as `(order_key, lane, live_thread, entity)`.
+    waiting_takes: BTreeSet<(u64, u32, u32, EntityId)>,
     /// The schedule is used up and the last holder stalled (reported once).
     stalled_at_end: bool,
     /// The schedule is used up and a thread still holds the token: since
@@ -816,6 +838,7 @@ pub(crate) struct Gate {
     units_thread: Vec<u32>,
     units_key: Vec<u64>,
     units_locked: Vec<Vec<EntityId>>,
+    units_retire_on_take: Vec<Option<(u64, EntityId)>>,
     mutex_entities: HashMap<u32, HashSet<EntityId>>,
     state: Mutex<TokenState>,
     cv: Condvar,
@@ -842,6 +865,7 @@ impl Gate {
                 .iter()
                 .map(|u| u.locked_entities.clone())
                 .collect(),
+            units_retire_on_take: schedule.units.iter().map(|u| u.retire_on_take).collect(),
             mutex_entities: schedule.mutex_entities.clone(),
             state: Mutex::new(TokenState {
                 next: 0,
@@ -902,7 +926,7 @@ impl Gate {
             st.sibling_stalled = false;
             self.cv.notify_all();
         }
-        let entry = (k, lane, live);
+        let entry = (k, lane, live, entity);
         st.waiting_takes.insert(entry);
         let mut last_progress = self.progress.load(Ordering::Relaxed);
         let mut since = Instant::now();
@@ -911,7 +935,7 @@ impl Gate {
             let takes_before = st
                 .waiting_takes
                 .first()
-                .is_some_and(|&(first_k, _, _)| first_k < k);
+                .is_some_and(|&(first_k, _, _, _)| first_k < k);
             if st.holder.is_none() && !units_before && !takes_before {
                 break;
             }
@@ -944,6 +968,19 @@ impl Gate {
             }
         }
         st.waiting_takes.remove(&entry);
+        // If this shared-lane take consumed a single-entity ready unit directly
+        // inside an ongoing drain callback (without returning to `rmw_wait`),
+        // retire that unserved unit now so later drain takes do not stall on it
+        // and no sibling worker receives duplicate readiness for `entity`.
+        if st.next < self.units_retire_on_take.len()
+            && self.units_thread[st.next] == lane
+            && self.units_retire_on_take[st.next] == Some((k, entity))
+        {
+            st.next += 1;
+            if let Some(r) = st.remaining.get_mut(&lane) {
+                *r = r.saturating_sub(1);
+            }
+        }
         let locked_entities = self
             .mutex_entities
             .get(&lane)
@@ -1034,7 +1071,7 @@ impl Gate {
             let sibling_taking = st
                 .waiting_takes
                 .iter()
-                .any(|&(_, t_lane, t_live)| t_lane == lane && t_live != live);
+                .any(|&(_, t_lane, t_live, _)| t_lane == lane && t_live != live);
             if !sibling_taking {
                 let handoff = if let Some(h) = st.holder.as_mut() {
                     if h.lane == lane && h.live_thread != live {
@@ -1119,8 +1156,17 @@ impl Gate {
             let take_before = st
                 .waiting_takes
                 .first()
-                .is_some_and(|&(t_k, _, _)| t_k < self.units_key[st.next]);
-            if st.holder.is_none() && self.units_thread[st.next] == lane && !take_before {
+                .is_some_and(|&(t_k, _, _, _)| t_k < self.units_key[st.next]);
+            let take_claims_unit = self.units_retire_on_take[st.next].is_some_and(|(rk, re)| {
+                st.waiting_takes
+                    .iter()
+                    .any(|&(t_k, t_lane, _, t_ent)| t_k == rk && t_lane == lane && t_ent == re)
+            });
+            if st.holder.is_none()
+                && self.units_thread[st.next] == lane
+                && !take_before
+                && !take_claims_unit
+            {
                 let idx = st.next;
                 st.next += 1;
                 st.holder = Some(Holder {
@@ -2155,13 +2201,17 @@ mod tests {
 
     #[test]
     fn shared_lane_finite_drain_without_empty_take_does_not_create_mid_drain_unit_or_stall() {
+        // Scenario A (finite drain in callback 1):
         // Worker 0 waits for A at k=10 and takes A at k=11; worker 5 reports
         // [A, B] ready at k=12; worker 0 drains A at k=13 and k=14 (both
         // taken=true, no trailing empty take) without waiting again; worker 5
-        // takes B at k=15. Because 2 takes follow only 1 intervening A-ready
-        // wait, k=14 exhausts available_waits and proves a finite drain, so
-        // BOTH k=13 and k=14 stay attached to wait(10) rather than creating an
-        // A unit at k=13 that would stall take_turn_for(14).
+        // takes B at k=15.
+        // The schedule preserves the ready unit (13, [A]) from wait(12) so a
+        // second callback can start when callback 1 exits after k=11 (Scenario
+        // B below). When callback 1 instead drains k=13 without returning to
+        // rmw_wait, Gate::take_turn_for(13, A) retires unit (13, [A]) at
+        // runtime so take_turn_for(14, A) never stalls and the next rmw_wait
+        // receives [B] directly with no duplicate A readiness.
         let lanes = LaneMap::from_pairs(&[(0, 5)]);
         let waits = [
             wait(10, 0, RMW_RET_OK, &[A]),
@@ -2178,10 +2228,14 @@ mod tests {
         assert_eq!(matched.get(&11), Some(&10));
         assert_eq!(
             matched.get(&13),
-            Some(&10),
-            "first post-wait finite-drain take must stay on wait(10), not hijack wait(12)"
+            Some(&12),
+            "first post-wait take consumes wait(12)'s credit so Scenario B can start callback 2"
         );
-        assert_eq!(matched.get(&14), Some(&10));
+        assert_eq!(
+            matched.get(&14),
+            Some(&12),
+            "uncredited drain take k=14 stays on wait(12) alongside k=13"
+        );
         assert_eq!(matched.get(&15), Some(&12));
 
         let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
@@ -2195,12 +2249,12 @@ mod tests {
         );
         let summary: Vec<(u64, Vec<EntityId>)> =
             s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
-        assert_eq!(summary, vec![(11, vec![A]), (15, vec![B])]);
+        assert_eq!(summary, vec![(11, vec![A]), (13, vec![A]), (15, vec![B])]);
 
-        // Replay with worker 0 draining all three taken=true A messages before
-        // returning to rmw_wait: take_turn_for(11), take_turn_for(13), and
-        // take_turn_for(14) must all pass without stalling or leaving a
-        // duplicate A unit behind.
+        // Replay Scenario A: callback 1 drains all three taken=true A messages
+        // before returning to rmw_wait. take_turn_for(13) retires unit 1
+        // ((13, [A])), so take_turn_for(14) passes without stalling and the
+        // next wait_turn_for serves unit 2 ([B]) with no duplicate A readiness.
         let gate = Gate::new(&s);
         let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
         assert_eq!(
@@ -2216,10 +2270,15 @@ mod tests {
                 panic!("finite drain must not stall")
             });
         }
+        // Unit 1 ((13, [A])) was retired by take_turn_for(13); next wait serves [B].
+        let next_turn = gate.wait_turn_for(5, 0, |_| panic!("no stall"));
+        // Worker 0 still holds the token until it returns to rmw_wait.
+        assert_eq!(next_turn, Turn::YieldSibling);
         assert_eq!(
             gate.wait_turn_for(0, 0, |_| panic!("no stall")),
-            Turn::Serve(1)
+            Turn::Serve(2)
         );
+        assert_eq!(s.units[2].ready, vec![B]);
         let served = tq.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
         assert!(served.mismatch.is_none(), "{served:?}");
         let rec = served.rec.unwrap();
@@ -2228,6 +2287,106 @@ mod tests {
             gate.wait_turn_for(0, 0, |_| panic!("no stall")),
             Turn::Exhausted
         );
+        assert_eq!(gate.served(), s.units.len());
+        assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_second_callback_starts_from_sibling_wait_and_drains_extra_take() {
+        // Scenario B (same recorded trace as Scenario A above):
+        // Worker 0 runs callback 1 on A (takes 1 message at k=11) and exits.
+        // Sibling wait(12) reported [A, B] ready. Worker 0 then selects ready A
+        // to start callback 2 (taking k=13 and draining k=14), and worker 5
+        // selects ready B to run callback 3 (taking k=15).
+        // Explicitly drives an executor wait -> select ready entity -> callback
+        // loop so callback 2 only starts if rmw_wait reports A ready a second time.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 5, RMW_RET_OK, &[A, B]),
+        ];
+        let takes = [
+            take(11, 0, A),
+            take(13, 0, A),
+            take(14, 0, A),
+            take(15, 5, B),
+        ];
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        let mut a_callbacks_started = 0usize;
+        let mut b_callbacks_started = 0usize;
+        let mut taken_ks: Vec<(EntityId, u64)> = Vec::new();
+
+        // Simulate executor callback selection on worker 0 and sibling worker 5:
+        // - First A callback takes 1 message and returns to rmw_wait.
+        // - Second A callback takes 2 messages (13 and drain 14) and returns.
+        // - B callback takes 1 message (15) and returns.
+        let mut active_worker = 0u32;
+        loop {
+            match gate.wait_turn_for(active_worker, 0, |_| panic!("no stall")) {
+                Turn::Serve(idx) => {
+                    let ready = &s.units[idx].ready;
+                    assert_eq!(ready.len(), 1, "each split unit selects one callback");
+                    match ready[0] {
+                        A => {
+                            a_callbacks_started += 1;
+                            let takes_in_cb = if a_callbacks_started == 1 { 1 } else { 2 };
+                            for _ in 0..takes_in_cb {
+                                let served = tq.serve(Some(0), A, TakeKind::Message, "sub:/a#0");
+                                assert!(served.mismatch.is_none(), "{served:?}");
+                                let rec = served.rec.expect("recorded A take");
+                                gate.take_turn_for(active_worker, 0, rec.k, rec.entity, |_| {
+                                    panic!("callback must not stall")
+                                });
+                                taken_ks.push((A, rec.k));
+                            }
+                        }
+                        B => {
+                            b_callbacks_started += 1;
+                            let served = tq.serve(Some(0), B, TakeKind::Message, "sub:/b#0");
+                            assert!(served.mismatch.is_none(), "{served:?}");
+                            let rec = served.rec.expect("recorded B take");
+                            gate.take_turn_for(active_worker, 0, rec.k, rec.entity, |_| {
+                                panic!("callback must not stall")
+                            });
+                            taken_ks.push((B, rec.k));
+                        }
+                        other => panic!("unexpected ready entity {other}"),
+                    }
+                    // Hand off to sibling on the last unit once active_worker finishes.
+                    if a_callbacks_started == 2 && b_callbacks_started == 0 {
+                        // active_worker still holds token until it re-enters rmw_wait;
+                        // sibling yields while active_worker finishes, then active_worker
+                        // releases and takes B (or sibling after release).
+                        assert_eq!(
+                            gate.wait_turn_for(5, 0, |_| panic!("no stall")),
+                            Turn::YieldSibling
+                        );
+                    }
+                }
+                Turn::Exhausted => break,
+                other => panic!("unexpected turn {other:?}"),
+            }
+            active_worker = 0;
+        }
+
+        assert_eq!(
+            a_callbacks_started, 2,
+            "executor must start both A callbacks (unit 0 and sibling delivery unit 1)"
+        );
+        assert_eq!(b_callbacks_started, 1);
+        assert_eq!(taken_ks, vec![(A, 11), (A, 13), (A, 14), (B, 15)]);
+        assert_eq!(gate.served(), s.units.len());
         assert_eq!(tq.unserved(), 0);
     }
 
