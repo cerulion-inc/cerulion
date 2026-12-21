@@ -863,24 +863,35 @@ dependency, and loud loss with debug off and on.
   malformed: `unflatten_forged` returns `Err(ForgeOutcome)` carrying the copies made
   before the failure (nothing forged survives), and the take records it so the shadow
   is retired, not recycled. An empty entry is always forged to the empty header.
-- **The loaned-take contract.** The message is valid until its loan is returned. rclcpp
-  28.1.22 (Jazzy) and earlier returns the loan right after the callback, so there the
-  message is valid only inside the callback (as on every loaned rmw); rclcpp 28.1.23
-  and later returns it when the application drops its last reference to the message.
+- **The loaned-take contract.** Subscription loans are offered ONLY when
+  `ROS_DISABLE_LOANED_MESSAGES=0` is explicitly set in the environment, on every
+  distro, so no subscriber receives loaned takes it did not opt into. The message is
+  valid until its loan is returned. rclcpp 28.1.22 (Jazzy), 29.5.11 (Kilted), 32.0.3
+  (Lyrical), 33.1.9 (Rolling) and earlier, and every Foxy, Galactic, Humble and Iron
+  release, return the loan right after the callback, so there the message is valid
+  only inside the callback (as on every loaned rmw); rclcpp 28.1.23 (Jazzy), 29.5.12
+  (Kilted), 32.0.4 (Lyrical), 33.2.0 (Rolling) and later return it when the
+  application drops its last reference to the message. The `cerulion ros2` launcher
+  checks `share/rclcpp/package.xml` when `ROS_DISABLE_LOANED_MESSAGES=0` is set and
+  prints one startup warning if the installed `rclcpp` lacks the fix. If a node
+  compiled against an older `rclcpp` never returns its loans after a ROS update, the
+  subscription tracks loans handed out with zero returns ever observed and, past
+  `RMW_UNRETURNED_LOAN_DISABLE_THRESHOLD` (128), clears `can_loan_messages` (so
+  rclcpp switches to the copying take on its next execute), keeps already handed-out
+  loans valid until subscription destroy, and logs one warning naming the topic.
   The subscriber mapping is READ-ONLY
   (iceoryx2 opens subscriber data segments `AccessMode::Read`), so an in-place write
   through a forged `data()` (a mutable `SharedPtr` callback editing pixels) faults the
   process: SIGSEGV on Linux, SIGBUS on macOS: loud, never silent, never another
-  subscriber's view. `rmw_shadow_take_test` pins that fault in a child process. What
-  the loaned take does NOT make loud: a mutable callback that GROWS the forged vector
-  (`resize`/`push_back`/`assign` past `size()`) reallocates and then frees the forged
-  SHM range through the C++ allocator; glibc's `free` aborts on most size words it
-  finds in front of the pointer but can silently poison `tcache` for a plausible one.
-  The heap hook's `free()` interposer closes that by address range when the hook is
-  preloaded; without it, the loaned take is for the const-callback shape and the
-  mutable-growth shape is unsupported, not merely discouraged. rclcpp routes EVERY callback of a
-  `can_loan_messages` subscription through the loaned take once
-  `ROS_DISABLE_LOANED_MESSAGES=0` (Jazzy's opt-in), so that variable is the user gate.
+  subscriber's view. `rmw_shadow_take_test` pins that fault in a child process.
+  When the preloaded heap hook is active, each forged array range is registered with
+  the heap hook on hand-out and withdrawn on return or subscription destroy; growing a
+  received array (`resize`/`push_back`/`assign` past `size()`) routes its `free()` /
+  `realloc()` through the interposer, which stops the node immediately with a
+  non-allocating stderr message naming the topic so a shared-memory address never
+  reaches libc `free()`. When no heap hook is active, the loaned take copies forgeable
+  arrays into private memory instead of forging them into read-only SHM, so growth
+  works safely on a private copy and an SHM address never reaches libc `free()`.
 - **Budgets.** The borrow budget is `RMW_TAKE_LOAN_BORROW_BUDGET` = 4, provisioned at
   service create via `TopicServiceConfig::create_borrow_floor` on BOTH create paths,
   keyed on `can_loan_take()` (create provisions, open tolerates); the shadow pool has
@@ -1267,10 +1278,18 @@ with rmw-specific additions:
   a panicking host subscriber fails no create, destroy or listing. A gather error or an
   `Incomplete` verdict still returns the local and heard pairs with `RMW_RET_OK`, through
   one process-wide latch, never a line
-  per call. A writer whose process exited is not waited for (its node is `Dead`). The
-  topic frames carry no endpoint info. Publisher queries use separate port metadata.
-  A remote change triggers no graph guard. Pins: `tests/rmw_graph_xproc_test.rs` and the replay unit
-  test `only_a_replay_turns_the_cross_process_graph_off`.
+  per call. A writer whose process exited is not waited for (its node is `Dead`). On final
+  context `rmw_shutdown`, `runtime::retire_graph_registry()` retires the process's writer
+  and notifies peers (re-opening lazily if `rmw_init` runs again). The topic frames carry no
+  endpoint info. Publisher queries use separate port metadata. Cross-process graph-guard wakes:
+  `Runtime::graph_watcher` opens an `RmwGraphChangeWatcher` on `/__cerulion/rmw_graph/change`
+  lazily on the first `rmw_create_node` (gated on `replay::cross_process_graph_allowed()`, so
+  replay stays isolated) and triggers every local node's `graph_guard_condition` on remote
+  endpoint add, remove, orderly shutdown, and abrupt writer process exit (`pidfd_open` on
+  Linux, `kqueue` `EVFILT_PROC` `NOTE_EXIT` on macOS). Steady-state republishes and
+  `gather_rmw_graph` doorbell rings do not notify this service, and bursts coalesce per
+  drained batch. Pins: `tests/rmw_graph_xproc_test.rs` and the replay unit test
+  `only_a_replay_turns_the_cross_process_graph_off`.
 - **Matched subscriptions.** `rmw_publisher_count_matched_subscriptions` reports how many
   subscriptions a publish from THAT publisher reaches: the publisher's connected count
   (`CerulionPublisher::connected_subscribers`, read under `PublisherData::inner`), from every

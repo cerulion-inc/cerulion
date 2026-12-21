@@ -525,6 +525,9 @@ replay mode and the bag's `trace_format`:
   are never popped, the consumer's popped count no longer lands on the served
   sequence after an eviction, so steered injection stands down for that topic
   with `join_mismatch` and falls back to the recorded-clock injection window.
+  On a supported single-worker free-run resume, steering of external inputs
+  starts after the frames the replay skips at the checkpoint. If a logged
+  read still names a different frame, the same stand-down and fallback apply.
 
 So:
 

@@ -7,12 +7,11 @@ Only ignored firehose benches measure high-rate loss.
 
 - Inspect by rank and local index. Partial proof never permits replay.
 - Exclude `/bagd/status` until reap; conflict: `--status-period-ms 0`. Display: no I/O.
-- bagd NEVER evicts: both `room == 0` arms in the tap drain WAIT. The loss
-  boundary is the topic's own provisioned SHM queue depth, not recorder policy.
-- ONE write mode: payloads are copied into the MCAP chunk arena at drain, so
-  taps arm at any `subscriber_max_borrowed_samples >= 1`.
-- The chunk clock lives HERE (`CHUNK_TIME_FLOOR_MS`): a chunk closes at the
-  size cap or the time floor, whichever first. `cerulion_bag` stays clock-free.
+- Both `room == 0` drain arms wait, never evict. Topic SHM depth sets the loss boundary.
+- Drain always copies payloads into the MCAP chunk arena. Taps arm at any
+  `subscriber_max_borrowed_samples >= 1`.
+- `bagd` closes chunks at the size cap or `CHUNK_TIME_FLOOR_MS`, whichever
+  comes first. `cerulion_bag` stays clock-free.
 - Per-tap staging is bounded (`RECORDING_TAP_STAGING_MAX_BYTES`); hitting it
   STOPS that tap's drain for the pass (counted in
   `TopicHealth::staging_full_passes`) - never blocks other taps, never evicts.
@@ -22,19 +21,17 @@ Only ignored firehose benches measure high-rate loss.
 - Coverage is factual: `enumerated` records the OUTCOME of scanning, never
   intent; `is_incomplete()` (not `gap_count()`) escalates the terminal line;
   an `Option` coverage field left `None` means NO CLAIM, never failure.
-- The schema resolver uses the NON-waiting netd verbs (`query_*_no_respawn`
-  over `connect_existing`) and verifies every served doc by recomputing its
-  hash against the wire before naming a channel - a mismatch records
-  `Unresolved`, never a wrong name.
+- Resolve via non-waiting netd `query_*_no_respawn` over `connect_existing`.
+  Rehash each served doc against the wire before naming a channel.
+  Record `Unresolved` on mismatch.
 - Code that cannot distinguish `cerulion bag record` from `cerulion bagd`
   names NO flag: their schema-wait/settle flags differ.
 
 ## Testing
 
-- `cargo test -p cerulion_bagd -- --test-threads=1` - serial for a process-GLOBAL panic
-  hook, not SHM (each test builds an isolated transport).
-- Rendezvous on `topic_subscriber_count`, never `sleep(...)`: a data-only tap has no back-fill.
-- No wall-clock assertion bands: verdicts and frame-set relations only; every wait is a condition under a seconds-scale ceiling.
+- `cargo test -p cerulion_bagd -- --test-threads=1`: serial for the global panic hook, not SHM. Each transport is isolated.
+- Wait for `topic_subscriber_count`, never sleep. Data-only taps have no backfill.
+- Assert verdicts and frame-set relations, not timing. Wait only on conditions with a seconds-scale limit.
 
 ## Gotchas
 
@@ -57,4 +54,6 @@ Only ignored firehose benches measure high-rate loss.
 - Mid-run attach uses `open_at_live`; from-start uses `open` on every state ring and refuses lapped rings.
   Departure rings (`rank == u32::MAX`) pass through without a head gate.
 - Stall exclusions affect raises only. Keep liveness, frames and recovery.
+- Only a cooldown refusal schedules one stall retry per subject on the recorder clock.
+  Apply clears first to cancel retries. Keep the monitor's verdict time. Continuous stalls never repeat.
 Read docs/internals/recording.md before editing drain pacing, discovery/settle, coverage or binding.
