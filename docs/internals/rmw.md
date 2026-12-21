@@ -1520,9 +1520,14 @@ on entry) omitting a busy sibling's locked callback-group entity and that entity
 re-attach proves an overdue timer via `timeout_ns == 0` or a wait output, while
 preserving all finite-timeout (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`, and
 independent-group timer boundaries, splitting timer-and-take windows on shared lanes
-into a leading guards-only timer unit followed by one unit per taken entity so a
+into a leading guards-only timer unit followed by one unit per taken entity (pinning a
+continuation unit's key just before any intervening `/clock` take so the extra
+`rmw_wait` return checks timers at pre-clock ROS time while `take_turn_for` still runs
+`/clock` before the subscription callback) so a
 sibling worker's `rcl_wait_set_clear` while the timer runs cannot wipe a leftover
 ready subscription, stripping untaken non-guard entities from shared-lane units,
+tracking `MutuallyExclusive` callback-group lock evidence per unit rather than per
+window so two-group timer/subscription splits never cross-attribute locks,
 keeping per-thread output
 attribution in `Oracle::new_with_lanes`, and verifying cross-segment per-entity
 publish ordering so same-topic reorderings across concurrent callbacks never report

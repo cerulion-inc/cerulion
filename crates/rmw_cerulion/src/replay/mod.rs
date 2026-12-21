@@ -2168,10 +2168,12 @@ impl Player {
         let mut original_windows = HashMap::new();
         let mut names = EntityNames::default();
         // Track which recorded WaitRec.k values had at least one output before
-        // that thread's next Wait or Take (so Schedule::build_with_lanes never
-        // elides or reorders a wait whose timer callback emitted outputs).
+        // that thread's next Wait or Take, along with the latest output order
+        // key `o.k` on that wait (so Schedule::build_with_lanes never elides or
+        // reorders a wait whose timer callback emitted outputs, and knows which
+        // sibling omissions occurred strictly during the timer callback).
         let mut current_wait_k: HashMap<u32, Option<u64>> = HashMap::new();
-        let mut wait_outputs: HashSet<u64> = HashSet::new();
+        let mut wait_outputs: HashMap<u64, u64> = HashMap::new();
         for r in &log.records {
             match r {
                 Record::Wait(w) => {
@@ -2193,7 +2195,10 @@ impl Player {
                 }
                 Record::Output(o) => {
                     if let Some(Some(wk)) = current_wait_k.get(&o.thread) {
-                        wait_outputs.insert(*wk);
+                        wait_outputs
+                            .entry(*wk)
+                            .and_modify(|max_k| *max_k = (*max_k).max(o.k))
+                            .or_insert(o.k);
                     }
                 }
                 Record::Graph(g) if resume.as_ref().is_none_or(|p| g.k >= p.open_k) => {
