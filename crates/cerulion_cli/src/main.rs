@@ -111,6 +111,10 @@ fn main() -> ExitCode {
         return code;
     }
 
+    if let Some(code) = cerulion_cli::term_style::maybe_handle_internal_welcome() {
+        return code;
+    }
+
     let matches = match families::cli_command().try_get_matches() {
         Ok(matches) => matches,
         Err(e) => return exit_on_parse_error(e),
