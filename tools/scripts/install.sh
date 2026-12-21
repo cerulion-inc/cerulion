@@ -719,6 +719,21 @@ link_is_ours() {
     [ -e "$2" ] && [ "$1" -ef "$2" ]
 }
 
+# 0 when $1 is a symlink whose stored target text is $2 (no inode -ef check,
+# so an administrator-managed indirect selector link is never matched).
+link_target_is_ours() {
+    [ -L "$1" ] || return 1
+    [ "$(readlink "$1" 2>/dev/null || :)" = "$2" ]
+}
+
+# 0 when symlink $1's stored target names program $2 in install dir $3, its
+# absolute spelling $4, or its physical spelling $5.
+system_link_points_to_install() {
+    link_target_is_ours "$1" "$4/$2" ||
+        link_target_is_ours "$1" "$3/$2" ||
+        { [ -n "$5" ] && link_target_is_ours "$1" "$5/$2"; }
+}
+
 # Links each program into $1, pointing at the install directory $2. A name
 # that is already taken by anything other than this install's link is left
 # alone and reported. Returns 0 when every program is linked.
@@ -771,6 +786,35 @@ link_programs() {
     return "$link_failed"
 }
 
+# Normalizes an absolute path by collapsing empty segments, `.`, and `..`
+# components in POSIX sh without requiring the path to exist.
+normalize_abs_path() {
+    norm_rest=${1#/}
+    norm_out=
+    while [ -n "$norm_rest" ]; do
+        case "$norm_rest" in
+            */*)
+                norm_part=${norm_rest%%/*}
+                norm_rest=${norm_rest#*/}
+                ;;
+            *)
+                norm_part=$norm_rest
+                norm_rest=
+                ;;
+        esac
+        case "$norm_part" in
+            '' | .) ;;
+            ..)
+                norm_out=${norm_out%/*}
+                ;;
+            *)
+                norm_out="$norm_out/$norm_part"
+                ;;
+        esac
+    done
+    printf '%s\n' "${norm_out:-/}"
+}
+
 # Prints the physical path of $1, even when $1 or a suffix of it no longer
 # exists (including when a symlink along the path is now dangling).
 resolve_physical_path() {
@@ -788,9 +832,9 @@ resolve_physical_path() {
     while :; do
         if phys_resolved=$(CDPATH='' cd -P -- "$phys_cur" 2>/dev/null && pwd); then
             if [ "$phys_resolved" = / ]; then
-                printf '%s\n' "${phys_suffix:-/}"
+                normalize_abs_path "${phys_suffix:-/}"
             else
-                printf '%s%s\n' "$phys_resolved" "$phys_suffix"
+                normalize_abs_path "$phys_resolved$phys_suffix"
             fi
             return 0
         fi
@@ -917,6 +961,45 @@ path_safe_from_others() {
     return 0
 }
 
+# Removes existing links in shared bin directory $1 that directly point at this
+# install ($2 / $3 / $4), only when $1 itself passes dir_safe_from_others so we
+# never unlink through an attacker-controlled directory or symlink. Uses the
+# verified physical path of $1 for the removal.
+remove_stale_system_links() {
+    stale_system=$1
+    stale_source=$2
+    stale_abs=$3
+    stale_physical=$4
+    if ! dir_safe_from_others "$stale_system"; then
+        printf 'warning: leaving existing Cerulion links in %s alone because another account can change %s; remove them manually\n' \
+            "$stale_system" "$unsafe_dir" >&2
+        return 0
+    fi
+    stale_system_physical=$safe_physical
+    stale_removed=0
+    stale_remove_failed=0
+    for stale_program in $LINKED_PROGRAMS; do
+        stale_link="$stale_system_physical/$stale_program"
+        if system_link_points_to_install "$stale_link" "$stale_program" \
+            "$stale_source" "$stale_abs" "$stale_physical"; then
+            if rm -f "$stale_link" 2>/dev/null; then
+                stale_removed=1
+            else
+                printf 'warning: could not remove existing link %s\n' "$stale_link" >&2
+                stale_remove_failed=1
+            fi
+        fi
+    done
+    if [ "$stale_removed" -eq 1 ]; then
+        printf 'warning: removed existing Cerulion links in %s that pointed at this install\n' \
+            "$stale_system" >&2
+    fi
+    if [ "$stale_remove_failed" -eq 1 ]; then
+        printf 'warning: some existing Cerulion links in %s could not be removed; remove them manually\n' \
+            "$stale_system" >&2
+    fi
+}
+
 # A piped installer cannot change the PATH of the shell that ran it, so the
 # programs are linked into a directory that shell may already search: always
 # ~/.local/bin, and /usr/local/bin as well when ~/.local/bin is not on this
@@ -926,9 +1009,12 @@ path_safe_from_others() {
 # macOS home), when a different cerulion is already on this PATH, which a
 # link earlier on the PATH would hide, and with a warning when another
 # account could change the shared directory, the install directory or a
-# linked program (system_link_safe). On refusal, any existing links in the
-# shared directory that belong to this install are removed. The links are made
-# only after every binary is activated, and a failure is a warning.
+# linked program (system_link_safe). When existing links in the shared
+# directory directly belong to this install and are no longer safe (even if
+# creation guards such as ~/.local/bin on PATH skip creating new links), they
+# are removed provided the shared directory itself is safe to unlink in. The
+# links are made only after every binary is activated, and a failure is a
+# warning.
 link_into_path_dirs() {
     path_link_source=$1
     path_link_home=$(home_bin_dir)
@@ -937,50 +1023,58 @@ link_into_path_dirs() {
         link_programs "$path_link_home" "$path_link_source" || :
     fi
     path_link_system=$(system_bin_dir)
-    if [ "$path_link_system" != "$path_link_source" ] &&
-        ! dir_on_path "$path_link_home" &&
+    if [ "$path_link_system" = "$path_link_source" ] ||
+        [ ! -d "$path_link_system" ] || [ ! -w "$path_link_system" ]; then
+        return 0
+    fi
+    path_link_abs=$(CDPATH='' cd -- "$path_link_source" 2>/dev/null && pwd) ||
+        path_link_abs=$path_link_source
+    path_link_physical=$(resolve_physical_path "$path_link_source" 2>/dev/null) ||
+        path_link_physical=
+    has_existing_system_links=0
+    for existing_program in $LINKED_PROGRAMS; do
+        if system_link_points_to_install "$path_link_system/$existing_program" \
+            "$existing_program" "$path_link_source" "$path_link_abs" "$path_link_physical"; then
+            has_existing_system_links=1
+            break
+        fi
+    done
+    if ! dir_on_path "$path_link_home" &&
         dir_on_path "$path_link_system" &&
-        [ -d "$path_link_system" ] && [ -w "$path_link_system" ] &&
         dir_reachable_by_all "$path_link_source"; then
         # shellcheck disable=SC3013  # -ef is in POSIX.1-2024 and in dash, bash, ash and ksh
         if [ -n "$path_link_existing" ] &&
             ! [ "$path_link_existing" -ef "$path_link_source/cerulion" ]; then
-            :
-        elif ! system_link_safe "$path_link_system" "$path_link_source"; then
-            refusal_unsafe_dir=$unsafe_dir
-            refusal_abs=$(CDPATH='' cd -- "$path_link_source" 2>/dev/null && pwd) ||
-                refusal_abs=$path_link_source
-            refusal_physical=$(resolve_physical_path "$path_link_source" 2>/dev/null) ||
-                refusal_physical=
-            refusal_removed=0
-            refusal_remove_failed=0
-            for refusal_program in $LINKED_PROGRAMS; do
-                refusal_link="$path_link_system/$refusal_program"
-                if link_is_ours "$refusal_link" "$refusal_abs/$refusal_program" ||
-                    link_is_ours "$refusal_link" "$path_link_source/$refusal_program" ||
-                    { [ -n "$refusal_physical" ] && link_is_ours "$refusal_link" "$refusal_physical/$refusal_program"; }; then
-                    if rm -f "$refusal_link" 2>/dev/null; then
-                        refusal_removed=1
-                    else
-                        printf 'warning: could not remove existing link %s\n' "$refusal_link" >&2
-                        refusal_remove_failed=1
-                    fi
-                fi
-            done
-            printf 'warning: not linking the Cerulion programs into %s: another account can change %s; add %s to PATH to run cerulion by name\n' \
-                "$path_link_system" "$refusal_unsafe_dir" "$path_link_home" >&2
-            if [ "$refusal_removed" -eq 1 ]; then
-                printf 'warning: removed existing Cerulion links in %s that pointed at this install\n' \
-                    "$path_link_system" >&2
+            if [ "$has_existing_system_links" -eq 1 ] &&
+                ! system_link_safe "$path_link_system" "$path_link_source"; then
+                printf 'warning: existing Cerulion links in %s are unsafe: another account can change %s\n' \
+                    "$path_link_system" "$unsafe_dir" >&2
+                remove_stale_system_links "$path_link_system" "$path_link_source" \
+                    "$path_link_abs" "$path_link_physical"
             fi
-            if [ "$refusal_remove_failed" -eq 1 ]; then
-                printf 'warning: some existing Cerulion links in %s could not be removed; remove them manually\n' \
-                    "$path_link_system" >&2
+        elif ! system_link_safe "$path_link_system" "$path_link_source"; then
+            printf 'warning: not linking the Cerulion programs into %s: another account can change %s; add %s to PATH to run cerulion by name\n' \
+                "$path_link_system" "$unsafe_dir" "$path_link_home" >&2
+            if [ "$has_existing_system_links" -eq 1 ]; then
+                remove_stale_system_links "$path_link_system" "$path_link_source" \
+                    "$path_link_abs" "$path_link_physical"
             fi
         else
             # The links name the physical install directory, so running one
             # follows no symlink outside the chain system_link_safe checked.
             link_programs "$path_link_system" "$system_safe_root" || :
+        fi
+    elif [ "$has_existing_system_links" -eq 1 ]; then
+        if ! dir_reachable_by_all "$path_link_source"; then
+            printf 'warning: existing Cerulion links in %s point at an install directory other accounts cannot reach\n' \
+                "$path_link_system" >&2
+            remove_stale_system_links "$path_link_system" "$path_link_source" \
+                "$path_link_abs" "$path_link_physical"
+        elif ! system_link_safe "$path_link_system" "$path_link_source"; then
+            printf 'warning: existing Cerulion links in %s are unsafe: another account can change %s\n' \
+                "$path_link_system" "$unsafe_dir" >&2
+            remove_stale_system_links "$path_link_system" "$path_link_source" \
+                "$path_link_abs" "$path_link_physical"
         fi
     fi
 }
@@ -3968,6 +4062,66 @@ EOF
         "$path_setup_root/refusal-second-error" ||
         die "self-test: refusal did not report removing existing links: $(cat "$path_setup_root/refusal-second-error")"
     chmod 0755 "$refusal_parent"
+    # Even when ~/.local/bin IS on PATH (so creation guards skip creating new
+    # system links), stale unsafe system links belonging to this install are
+    # still detected and removed on reinstall.
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-onpath-setup-output" "$path_setup_root/refusal-onpath-setup-error" ||
+        die "self-test: setup install before ~/.local/bin-on-PATH stale-link cleanup failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: setup install did not create $refusal_system/cerulion"
+    chmod 0775 "$refusal_parent"
+    path_run_path="$refusal_home/.local/bin:$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-onpath-output" "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: reinstall with ~/.local/bin on PATH failed"
+    for path_program in cerulion cerulion-connectd cerulion-remoted cerulion-rcpd; do
+        if [ -e "$refusal_system/$path_program" ] || [ -L "$refusal_system/$path_program" ]; then
+            die "self-test: reinstall with ~/.local/bin on PATH left stale unsafe system link $path_program"
+        fi
+    done
+    grep -Fq "existing Cerulion links in $refusal_system are unsafe: another account can change $refusal_parent" \
+        "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: ~/.local/bin-on-PATH cleanup did not warn: $(cat "$path_setup_root/refusal-onpath-error")"
+    grep -Fq "removed existing Cerulion links in $refusal_system that pointed at this install" \
+        "$path_setup_root/refusal-onpath-error" ||
+        die "self-test: ~/.local/bin-on-PATH cleanup did not report removal: $(cat "$path_setup_root/refusal-onpath-error")"
+    chmod 0755 "$refusal_parent"
+    # When the shared system bin directory itself is unsafe (0775), refusal
+    # must NOT unlink through it; existing links stay in place with a warning.
+    path_run_path="$refusal_system:$path_clean"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-sysunsafe-setup-output" "$path_setup_root/refusal-sysunsafe-setup-error" ||
+        die "self-test: setup install before unsafe-system-dir arm failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: setup install did not create $refusal_system/cerulion for unsafe-system-dir arm"
+    chmod 0775 "$refusal_system"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-sysunsafe-output" "$path_setup_root/refusal-sysunsafe-error" ||
+        die "self-test: reinstall with unsafe system bin dir failed"
+    [ -L "$refusal_system/cerulion" ] ||
+        die "self-test: refusal unlinked through an untrusted/group-writable system bin dir"
+    grep -Fq "leaving existing Cerulion links in $refusal_system alone because another account can change $refusal_system" \
+        "$path_setup_root/refusal-sysunsafe-error" ||
+        die "self-test: unsafe system bin dir arm did not warn about leaving links alone: $(cat "$path_setup_root/refusal-sysunsafe-error")"
+    chmod 0755 "$refusal_system"
+    # An administrator-managed indirect selector symlink (e.g. current/cerulion
+    # resolving to the same binary via inode -ef) is left untouched on refusal,
+    # while direct installer links are still removed.
+    ln -s "$refusal_install" "$refusal_parent/current"
+    rm -f "$refusal_system/cerulion"
+    ln -s "$refusal_parent/current/cerulion" "$refusal_system/cerulion"
+    chmod 0775 "$refusal_parent"
+    run_path_setup_install "$refusal_home" "$refusal_install" \
+        "$path_setup_root/refusal-selector-output" "$path_setup_root/refusal-selector-error" ||
+        die "self-test: reinstall with admin selector link failed"
+    [ "$(readlink "$refusal_system/cerulion")" = "$refusal_parent/current/cerulion" ] ||
+        die "self-test: refusal removed or changed an admin-managed indirect selector link"
+    if [ -e "$refusal_system/cerulion-connectd" ] || [ -L "$refusal_system/cerulion-connectd" ]; then
+        die "self-test: refusal did not remove direct installer link beside admin selector link"
+    fi
+    chmod 0755 "$refusal_parent"
+    rm -f "$refusal_parent/current" "$refusal_system/cerulion"
     path_run_system=$unsafe_system
     path_run_path="$unsafe_system:$path_clean"
     # An inherited CERULION_SELF_TEST_REACH_ROOT (or self_test_reach_root) in a
@@ -4118,6 +4272,32 @@ EOF
     for path_program in $LINKED_PROGRAMS; do
         if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
             die "self-test: --uninstall through a dangling symlink left the $path_program system link"
+        fi
+    done
+    # --uninstall through a symlink whose target contains `..` (e.g.
+    # tree/spare/../bin) normalizes the recovered physical path even after the
+    # entire target tree has been deleted.
+    dotdot_home="$path_setup_root/dotdot-home"
+    dotdot_tree="$path_setup_root/dotdot-tree"
+    dotdot_alias="$path_setup_root/dotdot-alias"
+    mkdir -p "$dotdot_home" "$dotdot_tree/spare" "$dotdot_tree/bin"
+    chmod 0755 "$dotdot_tree" "$dotdot_tree/spare" "$dotdot_tree/bin"
+    ln -s "$dotdot_tree/spare/../bin" "$dotdot_alias"
+    run_path_setup_install "$dotdot_home" "$dotdot_alias" \
+        "$path_setup_root/dotdot-install-output" "$path_setup_root/dotdot-install-error" ||
+        die "self-test: install through a ..-containing symlink failed"
+    dotdot_physical=$(CDPATH='' cd -P -- "$dotdot_tree/bin" && pwd)
+    for path_program in $LINKED_PROGRAMS; do
+        [ "$(readlink "$unsafe_system/$path_program")" = "$dotdot_physical/$path_program" ] ||
+            die "self-test: ..-symlink install did not link $path_program to $dotdot_physical"
+    done
+    rm -rf "$dotdot_tree"
+    run_path_setup_install "$dotdot_home" "$dotdot_alias" \
+        "$path_setup_root/dotdot-uninstall-output" "$path_setup_root/dotdot-uninstall-error" --uninstall ||
+        die "self-test: --uninstall through a deleted ..-symlink failed: $(cat "$path_setup_root/dotdot-uninstall-error")"
+    for path_program in $LINKED_PROGRAMS; do
+        if [ -e "$unsafe_system/$path_program" ] || [ -L "$unsafe_system/$path_program" ]; then
+            die "self-test: --uninstall through a deleted ..-symlink left the $path_program system link"
         fi
     done
     # A macOS ACL entry that lets another account write is refused although

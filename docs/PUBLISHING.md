@@ -343,7 +343,8 @@ on the PATH, writable without sudo, reachable by every account from the install
 directory, neither `~/.local/bin` nor another `cerulion` is on the PATH, and no
 other account can change that directory, the install directory, the directories
 above them or the programs; on refusal it removes any existing `/usr/local/bin`
-links that belong to this install), never replacing
+links that directly belong to this install when `/usr/local/bin` itself is safe
+to unlink in), never replacing
 a name that is not already its own link, then writes the PATH setup
 that makes the install one command: `<cerulion home>/env` and a fish twin, each
 prepending the install directory, and Cargo's `bin` when that run provisioned
