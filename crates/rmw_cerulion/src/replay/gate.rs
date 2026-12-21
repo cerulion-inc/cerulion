@@ -918,10 +918,15 @@ impl Gate {
             .copied()
     }
 
-    /// Advance `st.next` past any retired units, moving guard-bearing
-    /// remainders into `st.deferred_guards` so other lanes' waits and takes
-    /// never stall behind them while the owning lane finishes its drain.
+    /// Advance `st.next` past any retired units once no thread holds the token,
+    /// moving guard-bearing remainders into `st.deferred_guards` so other
+    /// lanes' waits and takes never stall behind them while the owning lane
+    /// finishes its drain. Leaving `st.next` untouched while `st.holder` is
+    /// occupied preserves the `st.next == idx + 1` invariant for `give_back_for`.
     fn skip_retired(&self, st: &mut TokenState) {
+        if st.holder.is_some() {
+            return;
+        }
         while st.next < self.units_thread.len() && st.retired_entities.contains_key(&st.next) {
             let idx = st.next;
             let u_lane = self.units_thread[idx];
@@ -933,6 +938,32 @@ impl Gate {
                 *r = r.saturating_sub(1);
             }
         }
+    }
+
+    /// Resolve the `(holder_thread, unit)` pair to attribute a watchdog stall to.
+    fn stall_target(&self, st: &TokenState, fallback_lane: u32) -> (u32, usize) {
+        if let Some(h) = &st.holder {
+            return (h.lane, h.unit);
+        }
+        if let Some(&t) = self.units_thread.get(st.next) {
+            return (t, st.next);
+        }
+        if let Some((&d_lane, &d_idx)) = st
+            .deferred_guards
+            .iter()
+            .filter_map(|(l, q)| q.front().map(|i| (l, i)))
+            .min_by_key(|&(_, &i)| i)
+        {
+            return (d_lane, d_idx);
+        }
+        let last = self.units_thread.len().saturating_sub(1);
+        (
+            self.units_thread
+                .get(last)
+                .copied()
+                .unwrap_or(fallback_lane),
+            last,
+        )
     }
 
     /// Record rmw progress (a wait).
@@ -1016,13 +1047,7 @@ impl Gate {
                 last_progress = now_progress;
                 since = Instant::now();
             } else if since.elapsed() >= WATCHDOG {
-                let (holder_thread, unit) = match &st.holder {
-                    Some(h) => (h.lane, h.unit),
-                    None => (
-                        self.units_thread.get(st.next).copied().unwrap_or(lane),
-                        st.next,
-                    ),
-                };
+                let (holder_thread, unit) = self.stall_target(&st, lane);
                 st.waiting_takes.remove(&entry);
                 self.cv.notify_all();
                 drop(st);
@@ -1213,13 +1238,19 @@ impl Gate {
                     }
                 }
             }
-            if st.next >= self.units_thread.len() && st.deferred_guard_count == 0 {
-                if st.holder.is_none() && st.waiting_takes.is_empty() {
+            let lane_has_work = st.remaining.get(&lane).copied().unwrap_or(0) > 0;
+            if st.next >= self.units_thread.len()
+                && (st.deferred_guard_count == 0 || sibling_active || !lane_has_work)
+            {
+                if st.deferred_guard_count == 0
+                    && st.holder.is_none()
+                    && st.waiting_takes.is_empty()
+                {
                     return Turn::Exhausted;
                 }
-                // Another thread is inside the callbacks of the last units:
-                // their outputs belong to recorded segments still open, so
-                // exhaustion (which closes every segment) waits until the
+                // Another thread is inside the callbacks of the last units (or
+                // still owes a deferred guard): their outputs belong to
+                // recorded segments still open, so exhaustion waits until the
                 // holder is back in rmw_wait (or the process ends). This
                 // thread idles meanwhile (`NoMore`, or `YieldSibling` if the
                 // holder shares this wait set). A holder that does no rmw work
@@ -1231,12 +1262,7 @@ impl Gate {
                         Some((at, w)) if w == work => {
                             if at.elapsed() >= WATCHDOG {
                                 st.stalled_at_end = true;
-                                let last = self.units_thread.len().saturating_sub(1);
-                                let (holder_thread, unit) =
-                                    st.holder.as_ref().map(|h| (h.lane, h.unit)).unwrap_or((
-                                        self.units_thread.get(last).copied().unwrap_or(lane),
-                                        last,
-                                    ));
+                                let (holder_thread, unit) = self.stall_target(&st, lane);
                                 drop(st);
                                 on_stall(Stall {
                                     holder_thread,
@@ -1291,14 +1317,7 @@ impl Gate {
                     Some((at, p)) if p == now_progress => {
                         if !st.sibling_stalled && at.elapsed() >= WATCHDOG {
                             st.sibling_stalled = true;
-                            let last = self.units_thread.len().saturating_sub(1);
-                            let (holder_thread, unit) = match &st.holder {
-                                Some(h) => (h.lane, h.unit),
-                                None => (
-                                    self.units_thread.get(st.next).copied().unwrap_or(lane),
-                                    st.next.min(last),
-                                ),
-                            };
+                            let (holder_thread, unit) = self.stall_target(&st, lane);
                             drop(st);
                             on_stall(Stall {
                                 holder_thread,
@@ -1315,7 +1334,7 @@ impl Gate {
                 }
                 return Turn::YieldSibling;
             }
-            if st.remaining.get(&lane).copied().unwrap_or(0) == 0 {
+            if !lane_has_work {
                 return Turn::NoMore;
             }
             let (guard, _) = self
@@ -1328,13 +1347,12 @@ impl Gate {
                 last_progress = now_progress;
                 since = Instant::now();
                 reported = false;
-            } else if !reported && since.elapsed() >= WATCHDOG && st.next < self.units_thread.len()
+            } else if !reported
+                && since.elapsed() >= WATCHDOG
+                && (st.next < self.units_thread.len() || st.deferred_guard_count > 0)
             {
                 reported = true;
-                let (holder_thread, unit) = match &st.holder {
-                    Some(h) => (h.lane, h.unit),
-                    None => (self.units_thread[st.next], st.next),
-                };
+                let (holder_thread, unit) = self.stall_target(&st, lane);
                 let stall = Stall {
                     holder_thread,
                     unit,
@@ -3457,6 +3475,214 @@ mod tests {
             assert_eq!(gate.served(), s.units.len());
             assert_eq!(tq.lock().unwrap().unserved(), 0);
         }
+    }
+
+    #[test]
+    fn shared_lane_stale_wait_give_back_succeeds_when_sibling_retired_later_unit() {
+        // W0 retires a later delivery (unit 2: [A, GUARD]) and parks behind
+        // lane 1's unit 1 ([CLOCK]). Lane 1 receives Turn::Serve(1); while
+        // lane 1 still holds unit 1 (before stale_wait runs), another thread
+        // runs skip_retired. Lane 1 then returns unit 1 via give_back_for:
+        // st.next must still equal idx + 1 so unit 1 is restored cleanly.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            wait(10, 0, RMW_RET_OK, &[A]),
+            WaitRec {
+                k: 12,
+                thread: 1,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            },
+            wait(13, 5, RMW_RET_OK, &[A, GUARD]),
+        ];
+        let takes = [take(11, 0, A), take(13, 1, CLOCK), take(14, 0, A)];
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let gate = Arc::new(Gate::new(&s));
+        let tq = Arc::new(Mutex::new(TakeQueues::new_with_lanes(
+            &takes, false, &lanes,
+        )));
+
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        let rec11 = tq
+            .lock()
+            .unwrap()
+            .serve(Some(0), A, TakeKind::Message, "sub:/a#0")
+            .rec
+            .unwrap();
+        gate.take_turn_for(0, 0, rec11.k, rec11.entity, |_| panic!("no stall"));
+
+        // W0 retires unit 2 ((14, [A, GUARD])) at entry and parks behind unit 1.
+        let g_w0 = Arc::clone(&gate);
+        let tq_w0 = Arc::clone(&tq);
+        let w0 = std::thread::spawn(move || {
+            let rec14 = tq_w0
+                .lock()
+                .unwrap()
+                .serve(Some(0), A, TakeKind::Message, "sub:/a#0")
+                .rec
+                .unwrap();
+            assert_eq!(rec14.k, 14);
+            g_w0.take_turn_for(0, 0, rec14.k, rec14.entity, |st| {
+                panic!("drain take(14) stalled after stale give_back: {st:?}")
+            });
+        });
+
+        // Wait until W0 has entered take_turn_for(14) (releasing holder and
+        // marking unit 2 retired), then serve unit 1 to lane 1.
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        // While lane 1 still holds freshly served unit 1 (before stale_wait),
+        // sibling W5 enters wait_turn_for, invoking skip_retired synchronously.
+        assert_eq!(
+            gate.wait_turn_for(5, 0, |_| panic!("no stall")),
+            Turn::YieldSibling
+        );
+        // Lane 1 discovers a stale wait and gives unit 1 back: must succeed
+        // without panicking or losing unit 1.
+        gate.give_back_for(20, 1, 1);
+
+        // Lane 1 retries and receives unit 1 again, takes /clock, and finishes.
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        let rec13 = tq
+            .lock()
+            .unwrap()
+            .serve(Some(1), CLOCK, TakeKind::Message, "sub:/clock#0")
+            .rec
+            .unwrap();
+        gate.take_turn_for(20, 1, rec13.k, rec13.entity, |_| panic!("no stall"));
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+            Turn::NoMore
+        );
+
+        w0.join().unwrap();
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(2)
+        );
+        assert_eq!(gate.retired_entity(2), Some(A));
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+        assert_eq!(gate.served(), s.units.len());
+        assert_eq!(tq.lock().unwrap().unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_end_watchdog_reports_stalled_callback_while_deferred_guard_queued() {
+        // W0 retires unit 2 ([A, GUARD]) into deferred_guards[0] so st.next
+        // reaches the end with deferred_guard_count == 1, then stalls inside
+        // its drain callback. Another lane polling rmw_wait must keep the end
+        // watchdog active and report the stalled callback once.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            WaitRec {
+                k: 9,
+                thread: 1,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            },
+            wait(10, 0, RMW_RET_OK, &[A]),
+            wait(12, 5, RMW_RET_OK, &[A, GUARD]),
+        ];
+        let takes = [take(11, 0, A), take(14, 0, A)];
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let gate = Gate::new(&s);
+
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+            Turn::Serve(0)
+        );
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("no stall")),
+            Turn::NoMore
+        );
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(1)
+        );
+        gate.take_turn_for(0, 0, 11, A, |_| panic!("no stall"));
+        // Retires unit 2 into deferred_guards[0]; st.next == 3 == units.len().
+        gate.take_turn_for(0, 0, 14, A, |_| panic!("no stall"));
+
+        // Lane 1 polls while W0 is stalled inside its drain callback.
+        let mut stalls = Vec::new();
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |st| stalls.push(st)),
+            Turn::NoMore
+        );
+        assert!(
+            stalls.is_empty(),
+            "first poll arms end_watch without firing early"
+        );
+        // Fast-forward end_watch past WATCHDOG to exercise the real threshold
+        // check deterministically with no sleep.
+        {
+            let mut st = gate.state.lock().unwrap();
+            let (at, _) = st
+                .end_watch
+                .as_mut()
+                .expect("end_watch must arm even while deferred_guards is non-empty");
+            *at = at.checked_sub(WATCHDOG).unwrap();
+        }
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |st| stalls.push(st)),
+            Turn::NoMore
+        );
+        assert_eq!(
+            stalls.len(),
+            1,
+            "stalled drain callback must be reported once while deferred guard is queued"
+        );
+        assert_eq!(stalls[0].holder_thread, 0);
+        assert_eq!(stalls[0].waiting_thread, 1);
+        // Subsequent polls do not double-report.
+        assert_eq!(
+            gate.wait_turn_for(20, 1, |_| panic!("reported once")),
+            Turn::NoMore
+        );
+
+        // Once W0 recovers and returns to rmw_wait, it serves its deferred
+        // guard and replay exhausts cleanly.
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Serve(2)
+        );
+        assert_eq!(gate.retired_entity(2), Some(A));
+        assert_eq!(
+            gate.wait_turn_for(0, 0, |_| panic!("no stall")),
+            Turn::Exhausted
+        );
+        assert_eq!(gate.served(), s.units.len());
     }
 
     #[test]
