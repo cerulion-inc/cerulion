@@ -1645,7 +1645,6 @@ fn evaluate_replayability(
             let anchor = m.anchor.as_ref();
             let resimmable = anchor.and_then(|a| a.resimmable);
             let embedded = anchor.and_then(|a| a.embedded).unwrap_or(false);
-            let anchor_complete = anchor.and_then(FlashbackAnchorRaw::is_complete);
             let declared_through_ns = anchor.and_then(|a| a.resim_covered_through_ns);
             let earliest_last_target_ns = rank_last_boundary_target_ns.values().copied().min();
             let manifest_reason = anchor
@@ -1755,7 +1754,11 @@ fn evaluate_replayability(
                             },
                             None,
                         )
-                    } else if embedded && anchor_complete == Some(true) {
+                    } else if embedded {
+                        // `judge_resimmable` (which wrote `resimmable: true`) already verified
+                        // complete checkpoints for every node that fires in the retained window.
+                        // `complete < nodes` is valid when an idle node has a skipped anchor, so
+                        // do not reject on aggregate counts here.
                         (
                             ReplayabilityReport {
                                 play_recorded_messages,
@@ -1767,22 +1770,13 @@ fn evaluate_replayability(
                                 },
                                 resume_saved_window: ModeAssessment {
                                     status: CapabilityStatus::Supported,
-                                    reason: "Recorded graph, mid-run scheduler trace, and a complete embedded checkpoint are present to resume the saved window.".to_string(),
+                                    reason: "Recorded graph, mid-run scheduler trace, and embedded checkpoint covering the executed nodes are present to resume the saved window.".to_string(),
                                 },
                             },
                             None,
                         )
                     } else {
-                        let msg = if !embedded {
-                            "Mid-run resume requires an embedded checkpoint, which this capture does not carry.".to_string()
-                        } else {
-                            "Embedded checkpoint is incomplete, so mid-run resume cannot be claimed.".to_string()
-                        };
-                        let code = if !embedded {
-                            "no_checkpoint"
-                        } else {
-                            "incomplete_checkpoint"
-                        };
+                        let msg = "Mid-run resume requires an embedded checkpoint, which this capture does not carry.".to_string();
                         (
                             ReplayabilityReport {
                                 play_recorded_messages,
@@ -1798,7 +1792,7 @@ fn evaluate_replayability(
                                 },
                             },
                             Some(LimitingReason {
-                                code: code.to_string(),
+                                code: "no_checkpoint".to_string(),
                                 message: msg,
                             }),
                         )
@@ -2287,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn mid_run_flashback_with_partial_numeric_anchor_rejects_resume() {
+    fn mid_run_flashback_with_idle_node_partial_count_and_resimmable_true_supports_resume() {
         let mut inputs = base_inputs();
         inputs.trace = TraceReading::Present {
             records: 50,
@@ -2301,7 +2295,7 @@ mod tests {
             causes: vec![FlashbackCauseRaw {
                 kind: "manual".to_string(),
                 subject: "operator".to_string(),
-                detail: "partial anchor".to_string(),
+                detail: "idle node skipped anchor".to_string(),
             }],
             anchor: Some(FlashbackAnchorRaw {
                 embedded: Some(true),
@@ -2317,13 +2311,15 @@ mod tests {
 
         let report = evaluate_bag_info(inputs);
         assert_eq!(
-            report.replayability.resume_saved_window.status,
+            report.replayability.rerun_from_start.status,
             CapabilityStatus::Unsupported
         );
         assert_eq!(
-            report.limiting_reason.as_ref().map(|r| r.code.as_str()),
-            Some("incomplete_checkpoint")
+            report.replayability.resume_saved_window.status,
+            CapabilityStatus::Supported
         );
+        assert!(report.limiting_reason.is_none());
+        assert_eq!(report.next_step.action, NextStepAction::ResimVerify);
     }
 
     #[test]
