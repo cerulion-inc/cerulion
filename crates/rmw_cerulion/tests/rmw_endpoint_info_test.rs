@@ -851,6 +851,38 @@ fn destroying_one_subscription_leaves_sibling_record_intact() {
     }
 }
 
+struct EndpointInfoArrayGuard {
+    arr: ffi::rmw_topic_endpoint_info_array_t,
+    allocator: ffi::rcutils_allocator_t,
+}
+
+impl Drop for EndpointInfoArrayGuard {
+    fn drop(&mut self) {
+        if self.arr.info_array.is_null() {
+            return;
+        }
+        if let Some(dealloc) = self.allocator.deallocate {
+            unsafe {
+                for i in 0..self.arr.size {
+                    let slot = self.arr.info_array.add(i);
+                    for p in [
+                        (*slot).node_name,
+                        (*slot).node_namespace,
+                        (*slot).topic_type,
+                    ] {
+                        if !p.is_null() {
+                            dealloc(p as *mut c_void, self.allocator.state);
+                        }
+                    }
+                }
+                dealloc(self.arr.info_array as *mut c_void, self.allocator.state);
+            }
+        }
+        self.arr.info_array = std::ptr::null_mut();
+        self.arr.size = 0;
+    }
+}
+
 /// Look up the endpoint info record matching `publisher`'s GID on `topic`.
 unsafe fn publisher_endpoint_info_for_gid(
     node: *const ffi::rmw_node_t,
@@ -860,15 +892,24 @@ unsafe fn publisher_endpoint_info_for_gid(
     let mut gid: ffi::rmw_gid_t = std::mem::zeroed();
     assert_eq!(rmw_get_gid_for_publisher(publisher, &mut gid), RMW_RET_OK);
 
-    let mut allocator = malloc_allocator();
-    let mut arr: ffi::rmw_topic_endpoint_info_array_t = std::mem::zeroed();
+    let mut guard = EndpointInfoArrayGuard {
+        arr: std::mem::zeroed(),
+        allocator: malloc_allocator(),
+    };
     assert_eq!(
-        rmw_get_publishers_info_by_topic(node, &mut allocator, topic.as_ptr(), false, &mut arr),
+        rmw_get_publishers_info_by_topic(
+            node,
+            &mut guard.allocator,
+            topic.as_ptr(),
+            false,
+            &mut guard.arr,
+        ),
         RMW_RET_OK
     );
+    let count = guard.arr.size;
     let mut matched = None;
-    for i in 0..arr.size {
-        let info = &*arr.info_array.add(i);
+    for i in 0..count {
+        let info = &*guard.arr.info_array.add(i);
         if info.endpoint_gid == gid.data {
             assert!(
                 matched.is_none(),
@@ -878,7 +919,7 @@ unsafe fn publisher_endpoint_info_for_gid(
         }
     }
     let profile = matched.expect("publisher GID missing from rmw_get_publishers_info_by_topic");
-    (arr.size, profile)
+    (count, profile)
 }
 
 /// On the same publisher instance, `rmw_publisher_get_actual_qos`,
