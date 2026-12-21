@@ -22426,18 +22426,6 @@ fn stamp_pause_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Option<&
     }
 }
 
-/// Create this run's pause page, or say why the run cannot be paused.
-///
-/// The page is the run's, named by its identity, and removed when the owner returns.
-/// A failure (no shared memory to create it in) is a DEGRADE, loudly: the run goes on
-/// exactly as before and `cerulion graph pause` then reports that this run has no
-/// page to flip. A graph with ROS 2 entries gets no page either: those entries are
-/// separate processes that never read it, so a pause could not hold the whole run.
-///
-/// Nor does a run with no run directory. Its ledger is what lets a later sweep
-/// remove the page after a SIGKILL (the page's name is derived from the run id the
-/// ledger records), and the verb refuses a run whose directory it cannot verify, so
-/// a page with no directory could never be flipped and could leak.
 /// Unlinks the owned `/cer_pau_<hex>` SHM name when dropped.
 ///
 /// `graph_run`'s single-process live arm hands a `PausableClock` holding a
@@ -22473,6 +22461,18 @@ impl Drop for PausePageNameGuard {
     }
 }
 
+/// Create this run's pause page, or say why the run cannot be paused.
+///
+/// The page is the run's, named by its identity, and removed when the owner returns.
+/// A failure (no shared memory to create it in) is a DEGRADE, loudly: the run goes on
+/// exactly as before and `cerulion graph pause` then reports that this run has no
+/// page to flip. A graph with ROS 2 entries gets no page either: those entries are
+/// separate processes that never read it, so a pause could not hold the whole run.
+///
+/// Nor does a run with no run directory. Its ledger is what lets a later sweep
+/// remove the page after a SIGKILL (the page's name is derived from the run id the
+/// ledger records), and the verb refuses a run whose directory it cannot verify, so
+/// a page with no directory could never be flipped and could leak.
 #[cfg(unix)]
 fn create_run_pause_page(
     run_id: u128,

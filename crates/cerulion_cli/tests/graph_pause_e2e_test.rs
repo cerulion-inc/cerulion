@@ -762,6 +762,7 @@ fn graceful_single_process_live_exit_unlinks_pause_page() {
         "expected clean exit 0, got {status:?}\nlog:\n{}",
         read_file(&stderr_path)
     );
+    guard.finish().assert_clean();
 
     let err = MappedPausePage::open_unowned(&tag)
         .expect_err("graceful exit must unlink this run's /cer_pau_ pause page");
