@@ -7392,15 +7392,21 @@ pub fn graph_run(
             // degraded park (see the fn doc — the sleep-recheck tier is not
             // a C-state mitigation; cap + park is the harmless pairing).
             let policy_park = mw_policy.monitor_wait();
-            let mut runtime =
-                cerulion_core::GraphRuntime::build_live_with_schema_hashes_and_policy(
-                    config,
-                    factories,
-                    &transport,
-                    clock,
-                    Some(&schema_hashes),
-                    mw_policy,
-                )?;
+            #[cfg(unix)]
+            let flashback_tap_budget =
+                resolve_window_only_flashback_tap_budget(!no_rings && !flashback_switched_off());
+            #[cfg(not(unix))]
+            let flashback_tap_budget: Option<u64> = None;
+            let mut runtime = cerulion_core::GraphRuntime::build_live_free_run(
+                config,
+                factories,
+                &transport,
+                clock,
+                Some(&schema_hashes),
+                mw_policy,
+                cerulion_core::graph::runtime::CrossProcessWiring::none()
+                    .with_flashback_tap_budget(flashback_tap_budget),
+            )?;
             // This single process owns the run: it reports what its one build
             // left out of the nodes' environment.
             runtime.node_env_left_out().warn();
@@ -8192,6 +8198,12 @@ pub fn graph_run_worker(
             "cross-process block credit words opened for this rank"
         );
     }
+    #[cfg(unix)]
+    let flashback_tap_budget = resolve_window_only_flashback_tap_budget(
+        plan.recording_ring.is_none() && plan.state_arm_tag.is_some(),
+    );
+    #[cfg(not(unix))]
+    let flashback_tap_budget: Option<u64> = None;
     let cross_process = cerulion_core::graph::runtime::CrossProcessWiring::with_credit(
         Some(&plan.topic_requirements),
         &credit_bindings,
@@ -8199,7 +8211,8 @@ pub fn graph_run_worker(
     .with_sibling_topics(&plan.sibling_topics)
     .with_sibling_consumed_topics(&plan.sibling_consumed_topics)
     .with_paced_topic_warnings(&plan.paced_topic_warnings)
-    .with_sync_window_period_warnings(&plan.sync_window_period_warnings);
+    .with_sync_window_period_warnings(&plan.sync_window_period_warnings)
+    .with_flashback_tap_budget(flashback_tap_budget);
 
     // (6) resolve the subgraph's node cdylibs. The plan's subgraph already holds
     // ONLY this worker's nodes, so this shares `graph_run`'s loader filtered to
@@ -11797,13 +11810,20 @@ fn graph_run_supervisor(
         .map(|v| v.iter().map(|r| r.topic.clone()).collect());
     #[cfg(not(unix))]
     let recorded_set: Option<std::collections::HashSet<String>> = None;
-    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_provisioning_and_recorded(
+    #[cfg(unix)]
+    let flashback_tap_budget = resolve_window_only_flashback_tap_budget(
+        record.is_none() && !no_rings && !flashback_switched_off(),
+    );
+    #[cfg(not(unix))]
+    let flashback_tap_budget: Option<u64> = None;
+    let runtime = cerulion_core::GraphRuntime::build_with_schema_hashes_wiring_and_recorded(
         config.clone(),
         planning_factories,
         &planning_transport,
         planning_clock.clone(),
         Some(&schema_hashes),
-        None,
+        cerulion_core::graph::runtime::CrossProcessWiring::none()
+            .with_flashback_tap_budget(flashback_tap_budget),
         recorded_set.as_ref(),
         // PLANNING ONLY: this runtime is read (`levels`, the tightest timing,
         // the provisioning harvests below) and shut down before any worker
@@ -19365,6 +19385,15 @@ fn flashback_switched_off() -> bool {
         ),
         cerulion_core::flashback::PlaneSwitch::Off
     )
+}
+
+#[cfg(unix)]
+fn resolve_window_only_flashback_tap_budget(enabled: bool) -> Option<u64> {
+    if !enabled {
+        return None;
+    }
+    let raw = std::env::var(cerulion_core::flashback::FLASHBACK_TAP_BUDGET_MB_ENV).ok();
+    Some(cerulion_core::flashback::resolve_tap_budget_bytes(raw.as_deref()).0)
 }
 
 /// The run-context artifacts an always-on recorder can be handed.

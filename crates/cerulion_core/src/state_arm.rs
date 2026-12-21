@@ -90,7 +90,10 @@ const MAGIC: u64 = 0x4345_5253_5441_524D;
 /// number distinguishes them, so a stale peer must fail LOUDLY when
 /// [`MappedStateArm::open_unowned`] validates the header, rather than misread the
 /// table. (The bump costs nothing and closes a stale-peer foot-gun.)
-pub const STATE_ARM_VERSION: u32 = 2;
+/// **3** - each [`StateClaimSlot`] carries `anchor_step` so peer ranks only
+/// skip as `StillEncoding` when a peer is draining an earlier step (`< S`),
+/// not when a peer is encoding the same anchor step `S`.
+pub const STATE_ARM_VERSION: u32 = 3;
 
 /// Per-process claim slots in the reservation table.
 ///
@@ -180,17 +183,23 @@ pub struct StateArmWord {
 /// succeed against `(Active, 5555)` and free a live peer's reservation (classic ABA
 /// on a recycled slot).
 ///
-/// Still exactly 16 bytes, so the table still starts at offset 64.
+/// Exactly 24 bytes (alignment 8), so the table still starts at offset 64 and
+/// 32 slots occupy 768 bytes inside the 4 KiB arm page.
 #[repr(C)]
 pub struct StateClaimSlot {
     /// The OWNERSHIP WORD: `(tag << 32) | pid`. See the type doc — and
     /// [`StateArmWord::claim`] for the protocol built on it. The winner of a
-    /// transition CAS is the only party that may touch this slot's `reserved_bytes`.
+    /// transition CAS is the only party that may touch this slot's `reserved_bytes`
+    /// and `anchor_step`.
     owner: AtomicU64,
     /// Bytes this claim reserved. Written by the party that owns the slot, so a
     /// reader must take the `owner` [`Acquire`](Ordering::Acquire) edge first — see
     /// [`StateArmWord::claim_view`], the one read path.
     reserved_bytes: AtomicU64,
+    /// Anchor step this claim is encoding. Written `Relaxed` by the slot owner
+    /// before the `Release` publish into `Active` and read only through
+    /// [`StateArmWord::claim_view`] after `Acquire`-loading `owner`.
+    anchor_step: AtomicU64,
 }
 
 /// A claim slot's lifecycle position — the ownership token of
@@ -270,6 +279,8 @@ pub struct ClaimView {
     pub pid: i32,
     /// Bytes the claim reserved.
     pub reserved_bytes: u64,
+    /// Anchor step the active claim is encoding (0 when free).
+    pub anchor_step: u64,
 }
 
 /// A fresh, zero-filled slot is FREE, which is what makes an `O_EXCL` create sound.
@@ -315,10 +326,11 @@ const OWNER_RECLAIMING: u64 = pack_owner(SLOT_RELEASING, PID_NONE);
 // Layout is a cross-process contract: pin size, alignment and every load-bearing
 // offset so a field reorder or type change fails the BUILD rather than silently
 // mismatching one participant's view of the word.
-const _: () = assert!(std::mem::size_of::<StateClaimSlot>() == 16);
+const _: () = assert!(std::mem::size_of::<StateClaimSlot>() == 24);
 const _: () = assert!(std::mem::align_of::<StateClaimSlot>() == 8);
 const _: () = assert!(std::mem::offset_of!(StateClaimSlot, owner) == 0);
 const _: () = assert!(std::mem::offset_of!(StateClaimSlot, reserved_bytes) == 8);
+const _: () = assert!(std::mem::offset_of!(StateClaimSlot, anchor_step) == 16);
 // The packing is a cross-process contract too, and its two failure modes are silent:
 // a free slot that is not the zero word would make a fresh mapping look OCCUPIED, and
 // a pid whose sign bit bled into the tag would make a held slot unnameable.
@@ -440,6 +452,7 @@ impl StateArmWord {
         for slot in &self.claims {
             slot.owner.store(OWNER_FREE, Ordering::Relaxed);
             slot.reserved_bytes.store(0, Ordering::Relaxed);
+            slot.anchor_step.store(0, Ordering::Relaxed);
         }
         self.magic.store(MAGIC, Ordering::Release);
     }
@@ -596,6 +609,24 @@ impl StateArmWord {
         (live, bytes)
     }
 
+    /// Whether any peer holds a published (`Active`) claim for an anchor step
+    /// strictly earlier than `step`.
+    ///
+    /// A peer encoding the SAME anchor step `step` (for example, rank 0 and
+    /// rank 1 both reaching step 0 milliseconds apart) does NOT return `true`,
+    /// so peers can encode the same anchor step concurrently while still
+    /// sharing the reservation memory gate.
+    pub fn has_active_claim_before_step(&self, step: u64) -> bool {
+        for slot in 0..STATE_CLAIM_SLOTS {
+            if let Some(view) = self.claim_view(slot) {
+                if view.state == SlotState::Active && view.anchor_step < step {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The busy-worker gate: how many workers currently HOLD a claim slot — published or
     /// still in flight. See [`reservation`](Self::reservation) for why held rather
     /// than published.
@@ -652,10 +683,12 @@ impl StateArmWord {
         // doc above describes.
         let owner = s.owner.load(Ordering::Acquire);
         let reserved_bytes = s.reserved_bytes.load(Ordering::Relaxed);
+        let anchor_step = s.anchor_step.load(Ordering::Relaxed);
         Some(ClaimView {
             state: SlotState::from_wire(owner_tag(owner)),
             pid: owner_pid(owner),
             reserved_bytes,
+            anchor_step,
         })
     }
 
@@ -738,7 +771,16 @@ impl StateArmWord {
     /// [`MappedStateArm::create_owned`]), and it is not the ratchet: a recycled pid
     /// requires the OS to wrap its whole pid space between a claim and a sweep.
     pub fn claim(&self, pid: i32, reserved_bytes: u64) -> Option<usize> {
-        self.claim_inner(pid, reserved_bytes, || {}, || {})
+        self.claim_for_step(pid, reserved_bytes, 0)
+    }
+
+    /// Claim a slot for `pid` encoding `anchor_step`, reserving `reserved_bytes`.
+    ///
+    /// `anchor_step` is published by the same `Release` exchange into `Active`
+    /// that publishes `reserved_bytes`, so peer workers can distinguish a peer
+    /// draining an earlier step (`< S`) from one encoding the same step (`== S`).
+    pub fn claim_for_step(&self, pid: i32, reserved_bytes: u64, anchor_step: u64) -> Option<usize> {
+        self.claim_inner(pid, reserved_bytes, anchor_step, || {}, || {})
     }
 
     /// TEST SEAM: [`claim`](Self::claim) with a hook that runs at the instant the
@@ -762,7 +804,7 @@ impl StateArmWord {
         reserved_bytes: u64,
         on_published: impl FnMut(),
     ) -> Option<usize> {
-        self.claim_inner(pid, reserved_bytes, || {}, on_published)
+        self.claim_inner(pid, reserved_bytes, 0, || {}, on_published)
     }
 
     /// TEST SEAM: [`claim`](Self::claim) with a hook that runs at the instant the slot
@@ -783,13 +825,14 @@ impl StateArmWord {
         reserved_bytes: u64,
         on_owned: impl FnMut(),
     ) -> Option<usize> {
-        self.claim_inner(pid, reserved_bytes, on_owned, || {})
+        self.claim_inner(pid, reserved_bytes, 0, on_owned, || {})
     }
 
     fn claim_inner(
         &self,
         pid: i32,
         reserved_bytes: u64,
+        anchor_step: u64,
         mut on_owned: impl FnMut(),
         mut on_published: impl FnMut(),
     ) -> Option<usize> {
@@ -819,6 +862,7 @@ impl StateArmWord {
             // uncounted either.
             on_owned();
             slot.reserved_bytes.store(reserved_bytes, Ordering::Relaxed);
+            slot.anchor_step.store(anchor_step, Ordering::Relaxed);
             // Publish by EXCHANGE, not a store: a sweep that judged this pid dead may
             // have taken the slot out from under us, and a blind store would overwrite
             // its reclaim — leaving two parties believing they own one slot. Losing
@@ -975,6 +1019,7 @@ impl StateArmWord {
         mut on_tail: impl FnMut(),
     ) -> Option<u64> {
         let bytes = slot.reserved_bytes.swap(0, Ordering::AcqRel);
+        slot.anchor_step.store(0, Ordering::Relaxed);
         on_tail();
         slot.owner
             .compare_exchange(owned, OWNER_FREE, Ordering::AcqRel, Ordering::Relaxed)
@@ -2376,5 +2421,49 @@ mod tests {
         assert!(!a.starts_with("/cer_rg_"));
         assert!(!a.starts_with("/cer_bar_"));
         assert!(!a.starts_with("/cer_db_"));
+    }
+
+    #[test]
+    fn has_active_claim_before_step_allows_same_step_and_blocks_earlier_step() {
+        let w = word();
+        assert!(!w.has_active_claim_before_step(0));
+        assert!(!w.has_active_claim_before_step(10));
+
+        // Peer claims step 0: same step 0 is allowed, later step 4 is blocked.
+        let s0 = w.claim_for_step(1001, 4096, 0).expect("slot");
+        assert_eq!(w.claim_view(s0).expect("view").anchor_step, 0);
+        assert!(
+            !w.has_active_claim_before_step(0),
+            "peer encoding step 0 must not block another rank at step 0"
+        );
+        assert!(
+            w.has_active_claim_before_step(1),
+            "peer draining step 0 must block a rank reaching step 1"
+        );
+        assert!(w.has_active_claim_before_step(30_000));
+
+        // Second peer concurrently claims step 0: both slots live, still no
+        // earlier-step block for step 0.
+        let s1 = w.claim_for_step(1002, 2048, 0).expect("slot");
+        assert_eq!(w.busy_workers(), 2);
+        assert!(!w.has_active_claim_before_step(0));
+
+        // Release both step-0 slots; claim step 30_000 -> step 30_000 and
+        // earlier steps (0) are allowed, step 60_000 is blocked.
+        assert_eq!(w.release(s0, 1001), Some(4096));
+        assert_eq!(w.release(s1, 1002), Some(2048));
+        assert!(!w.has_active_claim_before_step(30_000));
+
+        let s30k = w.claim_for_step(1003, 1024, 30_000).expect("slot");
+        assert_eq!(w.claim_view(s30k).expect("view").anchor_step, 30_000);
+        assert!(!w.has_active_claim_before_step(0));
+        assert!(!w.has_active_claim_before_step(30_000));
+        assert!(w.has_active_claim_before_step(60_000));
+
+        // Sweep clears a dead peer's step claim and unblocks later steps.
+        let sweep = w.sweep_stale_claims(|_| false);
+        assert_eq!(sweep.cleared, 1);
+        assert!(!w.has_active_claim_before_step(60_000));
+        assert_eq!(w.claim_view(s30k).expect("view").anchor_step, 0);
     }
 }
