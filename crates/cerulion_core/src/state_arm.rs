@@ -683,7 +683,7 @@ impl StateArmWord {
     ///
     /// A slot's fields span four words, so a single pass could read `owner` as
     /// `Active` for step `S`, stall while the peer releases the claim and clears
-    /// `anchor_step` to `0`, and then return `(Active, step = 0)` — which would
+    /// `anchor_step` to `0`, and then return `(Active, step = 0)`, which would
     /// falsely trip `has_active_claim_before_step(S)` for any `S > 0`.
     ///
     /// Both `claim_inner` and `finish_release_hooked` advance `generation` and
