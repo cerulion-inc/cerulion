@@ -1653,6 +1653,13 @@ fn a_nested_bool_member_this_build_cannot_write_is_refused_with_its_path() {
 #[traced_test]
 fn the_loaned_take_refuses_a_nested_unwritable_member_and_keeps_its_shadow() {
     unsafe {
+        // Forged loaned takes require an active heap hook to use the pooled
+        // shadow path (without a hook they fall back to unpooled private copies).
+        let _hook = rmw_cerulion::heaphook::TestHookGuard::install(
+            rmw_cerulion::heaphook::HookApi::inert(),
+        );
+        let prev_loan_env = std::env::var_os("ROS_DISABLE_LOANED_MESSAGES");
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
         let suffix = unique_suffix();
         let ts = cpp_loanable_nested_bool_ts(&format!("LoanNested{suffix}"));
         let (_, node, _opts) = setup_node(&format!("node_{suffix}"));
@@ -1661,6 +1668,10 @@ fn the_loaned_take_refuses_a_nested_unwritable_member_and_keeps_its_shadow() {
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
 
         let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        match prev_loan_env {
+            Some(v) => std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", v),
+            None => std::env::remove_var("ROS_DISABLE_LOANED_MESSAGES"),
+        }
         assert!(!subscription.is_null());
         let cer_topic = cerulion_topic(subscription);
         let rt = rmw_cerulion::runtime::runtime().expect("runtime");

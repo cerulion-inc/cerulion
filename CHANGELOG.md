@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-21
+
 ### Migration
 
 The schema hash now covers every nested type (hash recipe 4, see Changed). Every process that exchanges a changed type must run this release together.

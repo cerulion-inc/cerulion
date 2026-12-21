@@ -777,6 +777,69 @@ pub(crate) fn maybe_reinstall_release_callback_in_adopt_forge_window() {
 static CLEAR_IN_ADOPT_REPORT_WINDOW: AtomicBool = AtomicBool::new(false);
 static ADOPT_REPORT_WINDOW_CLEARS_FIRED: AtomicU64 = AtomicU64::new(0);
 
+// ---------------------------------------------------------------------
+// `rmw_wait` blocking-boundary observer: signals tests the instant a
+// waiter has finished its entry probe with nothing ready and reached
+// `WaitSetData::fd_block`, so cross-process wake tests synchronize at
+// the actual block boundary without arbitrary sleeps.
+// ---------------------------------------------------------------------
+
+static WAIT_BLOCK_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static WAIT_BLOCK_OBSERVERS: AtomicUsize = AtomicUsize::new(0);
+static WAIT_BLOCK_SIGNAL: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+fn wait_block_signal() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    WAIT_BLOCK_SIGNAL.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+/// Monotonic count of `WaitSetData::fd_block` entries in this process.
+pub fn rmw_wait_block_entries() -> u64 {
+    WAIT_BLOCK_ENTRIES.load(Ordering::Acquire)
+}
+
+/// Block until `rmw_wait` has entered `WaitSetData::fd_block` at least once
+/// past `baseline`, or until `timeout` elapses. Returns `true` if the block
+/// boundary was reached.
+pub fn wait_until_rmw_wait_blocks(baseline: u64, timeout: std::time::Duration) -> bool {
+    WAIT_BLOCK_OBSERVERS.fetch_add(1, Ordering::AcqRel);
+    let (lock, cvar) = wait_block_signal();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let reached = loop {
+        if WAIT_BLOCK_ENTRIES.load(Ordering::Acquire) > baseline {
+            break true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break false;
+        };
+        if remaining.is_zero() {
+            break false;
+        }
+        let (next_guard, res) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if res.timed_out() {
+            break WAIT_BLOCK_ENTRIES.load(Ordering::Acquire) > baseline;
+        }
+    };
+    drop(guard);
+    WAIT_BLOCK_OBSERVERS.fetch_sub(1, Ordering::AcqRel);
+    reached
+}
+
+/// Called by `WaitSetData::fd_block` right before entering `poll(2)`.
+pub(crate) fn notify_wait_entering_block() {
+    let next = WAIT_BLOCK_ENTRIES.fetch_add(1, Ordering::Release) + 1;
+    if WAIT_BLOCK_OBSERVERS.load(Ordering::Acquire) > 0 {
+        let (lock, cvar) = wait_block_signal();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        cvar.notify_all();
+    }
+}
+
 /// RAII arm of the POST-CHECK clear seam: while held, `take_adopted` clears
 /// the release callback in its report window — after the post-registration
 /// epoch re-read and before it returns.
