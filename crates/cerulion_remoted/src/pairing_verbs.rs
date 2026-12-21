@@ -969,4 +969,63 @@ mod tests {
         assert!(msg.contains("caller-bound bootstrap verb"), "{msg}");
         assert!(msg.contains("execute_with_caller"), "{msg}");
     }
+
+    #[test]
+    fn code_pair_finish_refuses_owner_revoked_account_before_writing() {
+        use crate::device_index::DeviceAccountIndex;
+        use crate::trust::KeyAccess;
+        use cerulion_pairing::format::{RobotId, RootSet};
+        use cerulion_pairing::pake::CpaceInitiator;
+        use cerulion_pairing::verify::TrustStore;
+        use ed25519_dalek::SigningKey;
+
+        let owner = AccountId([10; 32]);
+        let robot_key = PublicKey(SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes());
+        let guest_key = SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes();
+        let guest_account = AccountId(guest_key);
+        let root_key = PublicKey(SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
+        let roots = RootSet::new(vec![root_key], 1).unwrap();
+        let mut store =
+            TrustStore::provision(RobotId([5; 32]), robot_key, roots, b"chassis", 100).unwrap();
+        store
+            .claim(owner, b"chassis", PrincipalKind::Human, 100)
+            .unwrap();
+        // Owner revokes the guest account even before it has paired once.
+        store.owner_revoke(&owner, &guest_account).unwrap();
+
+        let shared = SharedTrust::new(store, DeviceAccountIndex::new(), Vec::new());
+        let sessions = SharedCodePairSessions::new();
+        sessions.arm("1234-5678", CeremonyConfig::default());
+        let clock = RemotedClock::fixed(101);
+
+        let caller = CallerIdentity::verified(hex::encode(guest_key));
+        let initiator = CpaceInitiator::new(
+            "1234-5678",
+            PakeIdentities::new(PublicKey(guest_key), robot_key, Vec::new()),
+        );
+        let (attempt, msg1) = initiator.begin().unwrap();
+        let start = CodePairStartVerb::new(shared.clone(), sessions.clone(), clock.clone())
+            .execute_with_caller(&caller, &serde_json::json!({ "msg1": hex::encode(msg1) }))
+            .unwrap();
+        let msg2 = hex::decode(start["msg2"].as_str().unwrap()).unwrap();
+        let responder_confirm = hex::decode(start["responder_confirm"].as_str().unwrap()).unwrap();
+        let (_keys, initiator_confirm) = attempt.finish(&msg2, &responder_confirm).unwrap();
+
+        let err = CodePairFinishVerb::new(shared.clone(), sessions, clock)
+            .execute_with_caller(
+                &caller,
+                &serde_json::json!({
+                    "initiator_confirm": hex::encode(initiator_confirm),
+                    "account": hex::encode(guest_account.0),
+                    "name": "revoked-guest",
+                }),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("locally revoked by the owner"),
+            "code-pair-finish must refuse owner-revoked account, got: {msg}"
+        );
+        assert_eq!(shared.snapshot_for_key(&guest_key).1, KeyAccess::Unpaired);
+    }
 }

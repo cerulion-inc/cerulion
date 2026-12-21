@@ -400,22 +400,29 @@ rollback) is `crates/cerulion_pairing/tests/chain_verify_test.rs`.
   the crate holds no key-management policy). `high_water_ns` is the max
   validated time ever observed; a verification whose `now_ns` is behind it is
   refused, so a clock rollback cannot resurrect an expired cert, and the floor
-  survives factory reset. Pinned by `store_test.rs`. Format v4 keys access rows
-  by `(account, device)` and carries the allow-from-cloud switch; a v3 store is
-  MIGRATED on load (MAC verified first, every row kept as an account-wide row in
-  order, the switch on, one warning) and saved as v4 on the next write. Any other
+  survives factory reset. Pinned by `store_test.rs`. Format v4 keyed access rows
+  by `(account, device)` and added the allow-from-cloud switch; format v5 added
+  the monotonic revocation prune floor; format v6 added per-account
+  `owner_revoked_accounts` so `owner_revoke` persists even for accounts with no
+  access row yet. A v3, v4, or v5 store is MIGRATED on load (MAC verified first,
+  one warning) and saved as v6 on the next write. Any other
   version is REFUSED (the bump policy in `store.rs`).
 - **Access rows are per device.** A row belongs to `(account, device)`; a new
   device of an account adds its own row and never rewrites another device's
   row, the owner row included. `device: None` is an account-wide row (the owner
   row a claim writes, and every migrated row); a device with no row of its own
   falls back to it, and a revoked or expired device row never does
-  (`TrustStore::is_allowed`). An owner revoke covers every row of the account.
+  (`TrustStore::is_allowed`). An owner revoke is per account: it is recorded
+  even when the account has no row yet, covers every existing row of the
+  account, causes verification and code pairing for that account to fail with
+  `RevokedByOwner`, and writes any row later established for that account (for
+  example from a `VerifiedPairing` minted before the revoke) revoked until
+  `owner_readmit`.
 - **The cloud principal.** `PrincipalKind::Cloud` (signed discriminant 3, postcard
   variant index 2) marks a device certificate the hosted service holds for an
   account. A decoder built before it refuses the certificate. The robot's
-  allow-from-cloud switch (in the trust store, ON by default, set by the owner
-  from a non-cloud device with the `cloud-access` ops verb) gates every cloud row
+  allow-from-cloud switch (in the trust store, ON by default, read or set by the
+  owner from a non-cloud device with the `cloud-access` ops verb) gates every cloud row
   through one predicate, `TrustStore::cloud_allowed`, surfaced as
   `KeyAccess::CloudRefused` and refused at accept on every ALPN and for every
   verb, the bootstrap and e-stop verbs included.

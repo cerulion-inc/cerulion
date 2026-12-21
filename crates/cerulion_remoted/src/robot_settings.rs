@@ -3,8 +3,9 @@
 //!
 //! `cloud-access` reads or sets the allow-from-cloud switch kept in the MAC'd
 //! trust store. The authorizer classifies it owner-role only; the handler also
-//! requires the caller's own row to be an owner-account, non-cloud row
-//! ([`SharedTrust::set_allow_cloud`]).
+//! requires the caller's own row to be an owner-account, non-cloud row for both
+//! reading and setting ([`SharedTrust::allow_cloud_for_caller`],
+//! [`SharedTrust::set_allow_cloud`]).
 
 use cerud::error::{CerudError, CerudResult};
 use cerud::transport::CallerIdentity;
@@ -46,18 +47,26 @@ impl VerbHandler for CloudAccessVerb {
         args: &serde_json::Value,
     ) -> CerudResult<serde_json::Value> {
         let device_key = caller_device_key(caller)?;
-        match args.get("allow") {
-            None => {}
-            Some(serde_json::Value::Bool(allow)) => self
+        let allow_cloud = match args.get("allow") {
+            None => self
                 .shared
-                .set_allow_cloud(&device_key, *allow)
+                .allow_cloud_for_caller(&device_key)
                 .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?,
+            Some(serde_json::Value::Bool(allow)) => {
+                self.shared
+                    .set_allow_cloud(&device_key, *allow)
+                    .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?;
+                *allow
+            }
             Some(_) => {
+                self.shared
+                    .allow_cloud_for_caller(&device_key)
+                    .map_err(|e| CerudError::Verb(format!("cloud-access refused: {e}")))?;
                 return Err(CerudError::Verb(
                     "cloud-access: 'allow' must be true or false".into(),
-                ))
+                ));
             }
-        }
-        Ok(serde_json::json!({ "allow_cloud": self.shared.allow_cloud() }))
+        };
+        Ok(serde_json::json!({ "allow_cloud": allow_cloud }))
     }
 }

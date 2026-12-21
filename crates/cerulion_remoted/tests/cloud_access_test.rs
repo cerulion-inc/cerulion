@@ -93,6 +93,12 @@ fn robot() -> (PairingAuthorizer, SharedTrust) {
     (authz, shared)
 }
 
+fn read(shared: &SharedTrust, seed: u8) -> Result<serde_json::Value, String> {
+    CloudAccessVerb::new(shared.clone())
+        .execute_with_caller(&caller(seed), &serde_json::json!({}))
+        .map_err(|e| e.to_string())
+}
+
 fn set(shared: &SharedTrust, seed: u8, allow: bool) -> Result<serde_json::Value, String> {
     CloudAccessVerb::new(shared.clone())
         .execute_with_caller(&caller(seed), &serde_json::json!({ "allow": allow }))
@@ -206,14 +212,26 @@ fn switch_off_refuses_the_cloud_device_on_every_plane_and_verb_and_nothing_else(
 }
 
 #[test]
-fn only_an_owner_non_cloud_device_may_set_the_switch() {
+fn only_an_owner_non_cloud_device_may_read_or_set_the_switch() {
     let (authz, shared) = robot();
-    // The cloud device holds owner scope but never controls its own gate.
+    // The cloud device holds owner scope but never reads or sets its own gate.
+    assert!(read(&shared, 90).is_err());
     assert!(set(&shared, 90, false).is_err());
+    assert!(shared.allow_cloud_for_caller(&pk(90).0).is_err());
     assert!(shared.allow_cloud());
-    // An unbound key is refused by the handler, and the authorizer table
-    // demands the owner role for the verb.
+    let bad_arg_from_cloud = CloudAccessVerb::new(shared.clone())
+        .execute_with_caller(&caller(90), &serde_json::json!({ "allow": "no" }))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_arg_from_cloud.contains("cloud-access refused"),
+        "cloud device must fail the caller check, got: {bad_arg_from_cloud}"
+    );
+    // An unbound key is refused by both read and set forms, and the authorizer
+    // table demands the owner role for the verb.
+    assert!(read(&shared, 44).is_err());
     assert!(set(&shared, 44, false).is_err());
+    assert!(shared.allow_cloud_for_caller(&pk(44).0).is_err());
     assert!(shared.allow_cloud());
     assert!(matches!(
         authz.authorize_verb(&caller(44), verbs::CLOUD_ACCESS),
@@ -223,13 +241,21 @@ fn only_an_owner_non_cloud_device_may_set_the_switch() {
         authz.authorize_verb(&caller(11), verbs::CLOUD_ACCESS),
         AuthzDecision::Allow
     );
-    // Reading needs no argument and changes nothing.
+    // Reading from the owner's non-cloud device needs no argument and changes nothing.
     assert_eq!(
-        CloudAccessVerb::new(shared.clone())
-            .execute_with_caller(&caller(11), &serde_json::json!({}))
-            .unwrap(),
+        read(&shared, 11).unwrap(),
         serde_json::json!({ "allow_cloud": true })
     );
+    assert!(shared.allow_cloud_for_caller(&pk(11).0).unwrap());
+    assert_eq!(
+        set(&shared, 11, false).unwrap(),
+        serde_json::json!({ "allow_cloud": false })
+    );
+    assert_eq!(
+        read(&shared, 11).unwrap(),
+        serde_json::json!({ "allow_cloud": false })
+    );
+    assert!(!shared.allow_cloud_for_caller(&pk(11).0).unwrap());
     assert!(CloudAccessVerb::new(shared)
         .execute_with_caller(&caller(11), &serde_json::json!({ "allow": "no" }))
         .is_err());
