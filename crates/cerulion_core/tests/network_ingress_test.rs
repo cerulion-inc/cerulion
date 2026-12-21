@@ -627,31 +627,69 @@ fn test_register_ingress_topic_wired_end_to_end_same_session() {
 // re-injection-failure arm (counted, latched, recovers)
 // ---------------------------------------------------------------------------
 
-/// A graph's own gateway registers its declared ingress topics WITHOUT the
-/// network mirror identity marker: the topic stays part of the run's local set,
-/// an explicitly local observer can hold its source lease while the bridge is
-/// live and still receives the re-injected frame, and a shared desk mirror is
-/// refused while that lease lives, exactly as for any other local source.
+/// A graph's own legacy LAN run-gateway registers its declared ingress topics
+/// WITH the required native mirror-origin identity marker before its injector
+/// publisher becomes visible, retained until after publisher teardown:
+/// - another observer/serving plane sees `is_network_mirror == true` and cannot
+///   acquire a local source lease while the bridge is live;
+/// - frames still re-inject byte-identical into local SHM for the run's own
+///   subscriber;
+/// - unregistering tears down the publisher before releasing the marker so a
+///   local source lease succeeds afterwards;
+/// - holding a local source lease refuses `register_run_ingress_topic` with
+///   `MirrorIdentity` BEFORE creating any data service/publisher.
 #[test]
-fn run_gateway_ingress_stays_unmarked_and_readable_in_local_scope() {
+fn run_gateway_ingress_carries_mirror_origin_and_refuses_local_source_lease() {
     let (transport, topic) = setup_with_network("run_gateway");
     let hash = 0x0A0B_0C0D_0E0F_1011u64;
     let slice = MaxSliceLen::const_new(256);
+
+    // Pre-publisher refusal: a held local source lease blocks run-gateway
+    // registration BEFORE any data service or injector publisher becomes visible.
+    let pre_lease = transport.acquire_local_topic_lease(&topic).unwrap();
+    let refused = transport
+        .register_run_ingress_topic(&topic, hash, slice)
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            cerulion_core::TransportError::MirrorIdentity { .. }
+        ),
+        "expected MirrorIdentity refusal while local source lease is held, got {refused:?}"
+    );
+    assert!(
+        transport.data_service_missing(&topic),
+        "refused run-gateway ingress must not create a data service or publisher"
+    );
+    assert!(!transport
+        .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    drop(pre_lease);
+
     let subscriber = transport.create_subscriber(&topic).unwrap();
     transport
         .register_run_ingress_topic(&topic, hash, slice)
         .unwrap();
-    assert!(!transport
+    assert!(transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());
-    assert!(transport
-        .network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)
-        .unwrap()
-        .is_empty());
-    let lease = transport.acquire_local_topic_lease(&topic).unwrap();
-    assert!(transport
-        .create_remote_ingress_injector(&topic, hash, slice)
-        .is_err());
+    assert_eq!(
+        transport
+            .network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)
+            .unwrap(),
+        vec![topic.clone()]
+    );
+    let lease_err = match transport.acquire_local_topic_lease(&topic) {
+        Ok(_) => panic!("local source lease must be refused while run-gateway ingress is live"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            lease_err,
+            cerulion_core::TransportError::LocalObservationLease { .. }
+        ),
+        "expected LocalObservationLease refusal, got {lease_err:?}"
+    );
 
     let frame = make_wire_frame(hash, 3, 77, &[0x11, 0x22, 0x33]);
     let network = transport.network().unwrap();
@@ -662,9 +700,60 @@ fn run_gateway_ingress_stays_unmarked_and_readable_in_local_scope() {
     assert_eq!(network.ingress_stats(&topic).unwrap().frames, 1);
 
     drop(subscriber);
-    drop(lease);
     transport.unregister_ingress_topic(&topic).unwrap();
     assert!(!network.is_ingress_registered(&topic));
+    assert!(!transport
+        .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(transport
+        .network_mirror_topics(cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap()
+        .is_empty());
+    let _post_lease = transport
+        .acquire_local_topic_lease(&topic)
+        .expect("releasing the run-gateway bridge clears the mirror marker");
+}
+
+/// Under the paired default (`LanAccess::Paired`), `register_run_ingress_topic`
+/// refuses unauthenticated LAN ingress (no frames cross into local SHM) while
+/// still retaining its native mirror-origin marker until teardown.
+#[test]
+fn run_gateway_ingress_paired_default_refuses_unauthenticated_lan_frames() {
+    assert_eq!(LanAccess::platform_default(), LanAccess::Paired);
+    let ix = cerulion_core::testing::iceoryx_test_config();
+    let id = unique_id();
+    let topic = format!("/ingress/paired_run_gw/{id}");
+    let transport = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("ingress_paired_gw_{id}"),
+            network: Some(NetworkConfig::default()),
+            ..Default::default()
+        },
+        ix,
+    )
+    .expect("init_for_test with paired default");
+    let hash = 0x1122_3344_5566_7788u64;
+    let slice = MaxSliceLen::const_new(256);
+    let subscriber = transport.create_subscriber(&topic).unwrap();
+    transport
+        .register_run_ingress_topic(&topic, hash, slice)
+        .unwrap();
+    assert!(transport
+        .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
+        .unwrap());
+    assert!(transport.acquire_local_topic_lease(&topic).is_err());
+
+    let frame = make_wire_frame(hash, 1, 99, &[0xAA, 0xBB]);
+    let network = transport.network().unwrap();
+    network.publish_to_network(&topic, frame).unwrap();
+    assert!(
+        poll_one(&subscriber, Duration::from_millis(250)).is_none(),
+        "paired default must refuse unauthenticated LAN ingress frames"
+    );
+    assert_eq!(network.ingress_stats(&topic).unwrap().frames, 0);
+
+    drop(subscriber);
+    transport.unregister_ingress_topic(&topic).unwrap();
     assert!(!transport
         .is_network_mirror(&topic, cerulion_core::transport::TeardownWait::Bounded)
         .unwrap());

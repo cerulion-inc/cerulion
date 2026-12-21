@@ -550,13 +550,13 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
   event-service marker before exposing data, and retain its notifier until after
   their publisher drops. Full topic attributes verify name-hash collisions;
   malformed reserved markers fail closed. CLI local source selection and listing
-  use this marker even when attribution failed. Raw local DDS/bag injection,
-  the per-run strict gateway's declared `ingress:` bridges
-  (`TransportManager::register_run_ingress_topic`: a run's own topics, read
-  LocalDirect by observers in either scope) and the low-level
-  `NetworkManager::register_ingress` compatibility API remain unmarked; shared
-  mirror writers (`register_ingress_topic`, `create_remote_ingress_injector`)
-  carry the marker. Refusals are role-specific: `MirrorIdentity` for a
+  use this marker even when attribution failed. Raw local DDS/bag injection
+  and the low-level `NetworkManager::register_ingress` compatibility API remain
+  unmarked; all network ingress bridges (`register_ingress_topic`,
+  `register_run_ingress_topic`, `create_remote_ingress_injector`) carry the
+  marker before exposing data and retain it until after publisher teardown so
+  another serving plane on the machine cannot re-export an imported topic as a
+  local producer. Refusals are role-specific: `MirrorIdentity` for a
   re-injector, `LocalObservationLease` for a local observer (the lease loser or
   listener-quota arm), `MalformedMirrorMarker` for a reserved marker another
   process left unreadable (names the service and the `cerulion clean` remedy). Older
