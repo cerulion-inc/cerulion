@@ -5321,6 +5321,123 @@ impl FifoCarry {
     }
 }
 
+/// One per-set `Sync` node's trailing-refill walk across a rank's recorded
+/// steps. Mirrors [`FifoCarry`] for a held or capped `Sync` burst: live
+/// `Scheduler::tick_sync_burst` runs `align_node_sync_heads(.., Refill)` after
+/// each fire, so when a `block` slot, `throttle_ms`, or the per-step burst cap
+/// defers the next set, the recording holds a post-fire drain pop that an unfed
+/// replay's `tick_replay_burst` must reproduce.
+#[derive(Debug, Clone)]
+pub(crate) struct SyncTrailingCarry {
+    node_id: String,
+    trigger_inputs: Vec<String>,
+    ceilings: BTreeMap<String, u32>,
+    held_across_ranks: bool,
+    deferral: PreFireDeferral,
+    carried: BTreeMap<String, u32>,
+    first: bool,
+    resumed: bool,
+}
+
+impl SyncTrailingCarry {
+    /// Start a trailing-refill walk for `node` (a `TriggerDecl::Sync` node).
+    pub(crate) fn new(
+        node: &NodeDecl,
+        trigger_inputs: &[String],
+        resumed: bool,
+        stops: &PassStops,
+    ) -> Self {
+        let ceilings = trigger_inputs
+            .iter()
+            .map(|inp| {
+                (
+                    inp.clone(),
+                    u32::try_from(input_carry_ceiling(node, inp)).unwrap_or(u32::MAX),
+                )
+            })
+            .collect();
+        Self {
+            node_id: node.node_id.clone(),
+            trigger_inputs: trigger_inputs.to_vec(),
+            ceilings,
+            held_across_ranks: node.held_across_ranks,
+            deferral: PreFireDeferral::new(node, resumed, stops),
+            carried: BTreeMap::new(),
+            first: true,
+            resumed,
+        }
+    }
+
+    /// Fold `step` and return `true` iff the node's recorded burst at `step`
+    /// ended on a post-fire refill pop that a deferrable pre-fire check or the
+    /// burst cap left unfired.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        fired: u32,
+        step: u64,
+        clock_ns: u64,
+        next_clock_ns: Option<u64>,
+        fires: &[(&str, u64)],
+        reads: &[RecordedRead],
+        trust: RoleTrust,
+    ) -> bool {
+        let StepDeferral {
+            throttle_defers,
+            hold_possible,
+        } = self
+            .deferral
+            .step(step, clock_ns, next_clock_ns, fires, reads, trust);
+        let mut pops: BTreeMap<&str, u32> = BTreeMap::new();
+        for read in reads {
+            if read.node_id != self.node_id
+                || !self.trigger_inputs.iter().any(|inp| inp == &read.input)
+            {
+                continue;
+            }
+            match read.kind {
+                ReadOutcomeKind::Truncated => {
+                    self.first = false;
+                    self.carried.clear();
+                    return false;
+                }
+                ReadOutcomeKind::DrainedBatch
+                    if read.popped > 0 && is_drain_site_read(read, trust) =>
+                {
+                    let count = pops.entry(read.input.as_str()).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        let first_resumed = self.resumed && self.first;
+        self.first = false;
+        let mut had_refill_pop = false;
+        for inp in &self.trigger_inputs {
+            let popped = pops.get(inp.as_str()).copied().unwrap_or(0);
+            let mut carried_in = self.carried.get(inp).copied().unwrap_or(0);
+            if first_resumed && fired > popped {
+                carried_in = carried_in.max(fired - popped);
+            }
+            let supply = carried_in.saturating_add(popped);
+            let ceiling = self.ceilings.get(inp).copied().unwrap_or(u32::MAX);
+            let survivors = supply.saturating_sub(fired).min(ceiling);
+            if survivors > 0 {
+                self.carried.insert(inp.clone(), survivors);
+            } else {
+                self.carried.remove(inp);
+            }
+            if popped > 0 && supply > fired {
+                had_refill_pop = true;
+            }
+        }
+        let cap =
+            u32::try_from(cerulion_core::scheduler::DATA_PENDING_CARRY_CLAMP).unwrap_or(u32::MAX);
+        let deferrable = self.held_across_ranks || throttle_defers || hold_possible;
+        fired > 0 && had_refill_pop && (fired == cap || deferrable)
+    }
+}
+
 /// PURE: does a RESUMED pass's first step of a FIFO `Data` node start with a
 /// carried frame? Its recording begins after the anchor, so a frame the step
 /// before it popped and left unfired has no pop record here: the first step

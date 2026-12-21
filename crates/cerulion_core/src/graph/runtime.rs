@@ -18985,6 +18985,13 @@ impl GraphRuntime {
         self.scheduler.has_trigger_refill(node_id)
     }
 
+    /// Does `node_id` carry per-set `Sync` head ops?
+    /// See [`crate::scheduler::Scheduler::has_sync_ops`].
+    #[must_use]
+    pub fn has_sync_ops(&self, node_id: &str) -> bool {
+        self.scheduler.has_sync_ops(node_id)
+    }
+
     /// Drop the trace-driven fire plan (triggers decide again).
     pub fn clear_replay_fire_plan(&mut self) {
         self.scheduler.clear_replay_fire_plan();
