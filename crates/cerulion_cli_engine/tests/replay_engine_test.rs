@@ -31477,9 +31477,7 @@ fn a_one_rank_free_run_resume_without_restored_sync_heads_is_convicted() {
 
 /// [`backlog_reference`]'s relay run WITH the read log captured.
 ///
-/// The kind-6 records are what the planner steers from, so a FREE-RUN pass of
-/// this fixture drives its external topic off the read log rather than off the
-/// recorded-clock window — which is the half a mid-run resume has never met.
+/// The free-run planner uses these read records to steer the external topic.
 fn backlog_reference_with_read_log() -> Recording {
     let per_step: Vec<f64> = (0..CP_STEPS).map(|k| (k * 10 + 1) as f64).collect();
     record_uniform_with_read_log(
@@ -31489,6 +31487,9 @@ fn backlog_reference_with_read_log() -> Recording {
         CP_STEPS,
     )
 }
+
+// Format 7 runs verification through the shared injection queue.
+const BACKLOG_TRACE_FORMAT: u32 = 7;
 
 /// [`write_backlog_bag`] stamped FREE-RUN by the production writer, with no
 /// claimed backlog: the ONE contract under which a mid-run resume and read-log
@@ -31529,179 +31530,147 @@ fn write_free_run_backlog_bag(
         )),
         None,
         None,
-        Some(pre_stamp_recorder_json(
+        Some(recorder_json_at_trace_format(
             replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
         )),
     );
     bag
 }
 
+/// Replay through the real injector and recover the input identities from the
+/// relay's recorded output. Each external payload is `sequence * 10 + 1`.
+fn replay_backlog_reads(bag: &std::path::Path) -> (ReplayOutcome, Vec<u32>) {
+    let out = bag.with_extension("out.mcap");
+    let (outcome, _) = ri_replay_stamped(
+        bag,
+        ext_relay_factories,
+        replay_engine::ReplayPurpose::Verify,
+        None,
+        None,
+        None,
+        RecordHealthReport::Absent,
+        Some(out.clone()),
+    );
+    let outcome = outcome.expect("the replay completes");
+    assert_eq!(outcome.record_out.as_deref(), out.to_str());
+    assert_eq!(
+        outcome.coordination.mode,
+        replay_engine::CoordinationMode::FreeRun
+    );
+    assert!(!outcome.coordination.inferred);
+
+    let frames = drv_record_out_frames(&out);
+    let reads = frames["/xr/relay/out"]
+        .iter()
+        .map(|&(x, _, _)| {
+            let sequence = ((x - 101.0) / 10.0) as u32;
+            assert_eq!(x, f64::from(sequence) * 10.0 + 101.0);
+            sequence
+        })
+        .collect();
+    (outcome, reads)
+}
+
+fn assert_backlog_steered(outcome: &ReplayOutcome) {
+    assert!(
+        outcome.injection_stand_downs.is_empty(),
+        "{:?}",
+        outcome.injection_stand_downs
+    );
+    assert_eq!(outcome.injection_coverage.len(), 1);
+    let coverage = &outcome.injection_coverage[0];
+    assert_eq!((coverage.rank, coverage.topic.as_str()), (0, CP4_EXT_TOPIC));
+    assert!(coverage.uncovered_edges.is_empty(), "{coverage:?}");
+    assert_eq!(coverage.unconsumed_frames, 0, "{coverage:?}");
+    assert!(
+        outcome.injection_anomalies.is_empty(),
+        "{:?}",
+        outcome.injection_anomalies
+    );
+    assert!(outcome.passed, "{:?}", outcome.divergence_classes);
+    assert_eq!((outcome.topics_checked, outcome.topics_passed), (1, 1));
+}
+
 #[test]
 #[serial]
-fn a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix() {
-    // SKIP and STEER on ONE pass. A one-worker-rank free-run bag resumes
-    // mid-run, so its external topic carries a service-cursor skip while the
-    // same bag's read log is what drives injection — the two halves
-    // `open_injectors`' `skipped_prefix` doc says cannot meet.
-    //
-    // They DO meet here, and the arm states what each half then does, because
-    // the two answers are different and only one of them is a product claim:
-    //
-    //  * the SKIP is applied, and the first frame this pass serves is the one
-    //    after it (the hand oracle below, byte-exact through the relay);
-    //  * the STEER stands the topic DOWN, MEASURED, with `join_mismatch`. The
-    //    schedule's positional cursor counts this topic's frames from ordinal
-    //    0 while the read log's first record names the frame at the skipped
-    //    prefix, so the planner reads the two as disagreeing about the stream
-    //    and refuses to steer it. `Injector::feed_position`'s seed is therefore
-    //    DEFENSIVE at this head: the arms that read it (`inject_planned`,
-    //    `stage_slot_frames`) are the steered ones, and on this shape they are
-    //    not reached. The seed is still right — both numbers are ordinals of
-    //    the same stream — and the day the planner's own origin moves, the
-    //    stand-down assertion below is the line that says which claim changed.
+fn single_worker_read_cursor_steers_from_start() {
     let dir = tempfile::tempdir().unwrap();
     let rec = backlog_reference_with_read_log();
-    assert!(
-        rec.input_names.is_some(),
-        "precondition: the fixture carries the read log the steering plans from"
+    let bag = dir.path().join("from_start.mcap");
+    write_bag_with_recorder_json(
+        &rec,
+        &bag,
+        recorder_json_at_trace_format(
+            replay_engine::CoordinationMode::FreeRun,
+            BACKLOG_TRACE_FORMAT,
+        ),
     );
+
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    assert!(outcome.resume.is_none());
+    assert_eq!(delivered, [0, 1, 2, 3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
+
+#[test]
+#[serial]
+fn single_worker_read_cursor_steers_from_the_skipped_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
     let anchor_clock = cp_anchor_clock(&rec);
-    let band = pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock);
     let cursor = relay_service_cursor(&rec, CP4_EXT_TOPIC, "/xr/relay/out", anchor_clock);
-    let already_read = band.iter().take_while(|s| **s <= cursor).count();
-
-    // THE HAND ORACLE, derived from the crafted bag and never from the engine.
-    //
-    // The read log says the recorded relay had READ through wire sequence
-    // `cursor` on this topic by the anchor; `already_read` frames of the
-    // topic's whole-recording stream sit at or below it, and the resumed pass
-    // must not serve any of them again. So the FIRST frame it may inject is
-    // this topic's whole-recording frame index `already_read` — ONE number
-    // reached two ways, which is the invariant the seed rests on: the read
-    // log's own schedule names that same index as its first due frame (the
-    // relay reads external frame k at step k, and the resumed slice opens at
-    // `CP_FIRST_STEP`), and the skip counts the same stream from the same end.
-    let first_injected_index = already_read;
-    assert!(
-        first_injected_index > 0 && first_injected_index < band.len(),
-        "this arm needs a PARTIALLY read band, or the skip it pins is empty — read \
-         {already_read} of {} (sequences {band:?}, cursor {cursor})",
-        band.len()
-    );
-    assert_eq!(
-        first_injected_index, CP_FIRST_STEP as usize,
-        "the read log and the service cursor must name the SAME first frame, or the \
-         oracle below is two claims rather than one"
-    );
-    // What the relay does with that frame, by hand: it publishes `inp.x + 100`
-    // and the drive's frame k carries `k * 10 + 1`, so the first output frame
-    // of the resumed slice is the relay's read of external frame
-    // `first_injected_index`. Serving the prefix again, or serving a later
-    // frame in its place, moves this value.
-    let first_replayed_out = rec.messages["/xr/relay/out"]
-        .iter()
-        .find(|f| WireHeader::read_from_buf(f).expect("header").timestamp_ns >= anchor_clock)
-        .map(|f| frame_x(f))
-        .expect("the reference run fires after the anchor");
-    assert_eq!(
-        first_replayed_out,
-        (first_injected_index * 10 + 1) as f64 + 100.0,
-        "hand oracle: the resumed slice opens on the relay's read of external frame \
-         {first_injected_index}"
-    );
-
+    assert_eq!(cursor, 2);
+    assert!(pre_anchor_sequences(&rec, CP4_EXT_TOPIC, anchor_clock).starts_with(&[0, 1, 2, 3]));
     let bag = write_free_run_backlog_bag(
         &dir,
-        "free_run_steered_resume.mcap",
+        "resumed.mcap",
         &rec,
         service_table("inp", Some(cursor)),
     );
-    let outcome = replay(&bag, ext_relay_factories, None, None).expect("mid-run replay runs");
 
-    // The contract this pass ran under, so the arm cannot be satisfied by a bag
-    // that quietly took the lockstep path — where no steering is planned at all
-    // and the seam this arm is about does not exist.
-    assert_eq!(
-        outcome.coordination,
-        replay_engine::CoordinationReport {
-            mode: replay_engine::CoordinationMode::FreeRun,
-            inferred: false,
-        }
-    );
-    // …and the rank was JUDGED, not declined wholesale: a rank-level decline
-    // stands every topic down for a reason that has nothing to do with the
-    // skip, which would make the measurement below say nothing.
-    assert_eq!(
-        rederivation_kinds(&outcome),
-        Vec::<(u32, String, String)>::new(),
-        "the rank's tables must be readable, or the stand-down below is the census's"
-    );
-
-    // The SKIP the pass applied is the oracle's, stated on the map so a run
-    // that merely happened to pass cannot satisfy it.
-    let resume = outcome
-        .resume
-        .as_ref()
-        .expect("a mid-run bag reports its resume");
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
         resume.pre_anchor_frames_already_read,
-        [(CP4_EXT_TOPIC.to_string(), first_injected_index)]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>(),
-        "the resumed pass must skip exactly the frames the read log says were served"
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 3)])
     );
+    assert_eq!(delivered, [3, 4, 5]);
+    assert_backlog_steered(&outcome);
+}
 
-    // THE MEASUREMENT. Stated on the code and the edge, not merely as "nothing
-    // was steered": the planner refuses THIS topic because its positional
-    // cursor and the read log disagree about where the stream starts, which is
-    // the resume's prefix seen from the one place that was not told about it.
-    let stood_down: Vec<(&str, &str)> = outcome
-        .injection_stand_downs
-        .iter()
-        .map(|sd| (sd.topic.as_str(), sd.code.as_str()))
-        .collect();
-    assert_eq!(
-        stood_down,
-        vec![(CP4_EXT_TOPIC, "join_mismatch")],
-        "a resumed pass's steered plan counts from ordinal 0 while its read log names \
-         frames from the skipped prefix on, so the topic falls back to the \
-         recorded-clock window"
-    );
-    assert!(
-        outcome.injection_coverage.is_empty(),
-        "a stood-down topic is planned for by nothing: {:?}",
-        outcome.injection_coverage
-    );
+#[test]
+#[serial]
+fn single_worker_read_cursor_reports_a_mismatching_logged_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = backlog_reference_with_read_log();
+    let bag =
+        write_free_run_backlog_bag(&dir, "mismatch.mcap", &rec, service_table("inp", Some(3)));
 
-    // And the SKIP half is right whichever arm drives the injection: the feed
-    // itself starts past the prefix, so the first frame served is the oracle's
-    // and the relay reproduces its recorded output byte-for-byte.
-    assert!(
-        outcome.injection_anomalies.is_empty(),
-        "the frames served must be the ones the recording holds from the prefix on: {:?}",
-        outcome.injection_anomalies
-    );
-    assert!(
-        outcome.passed,
-        "a resumed free-run pass that serves from the skipped prefix replays byte-exact: \
-         {:?} / {:?}",
-        outcome.violations, outcome.trace_divergence
-    );
-    assert!(
-        outcome.trace_divergence.is_none(),
-        "…and mints no fire the recording does not hold: {:?}",
-        outcome.trace_divergence
-    );
-    // ANTI-VACUITY: `passed` is also true of a run that compared nothing.
+    let (outcome, delivered) = replay_backlog_reads(&bag);
+    let resume = outcome.resume.as_ref().expect("resumed from a checkpoint");
     assert_eq!(
-        (outcome.topics_checked, outcome.topics_passed),
-        (1, 1),
-        "the relay's output is the one produced topic, and it must be compared"
+        resume.pre_anchor_frames_already_read,
+        BTreeMap::from([(CP4_EXT_TOPIC.to_string(), 4)])
     );
+    assert_eq!(delivered, [4, 5]);
+    assert!(outcome.injection_coverage.is_empty());
+    assert_eq!(outcome.injection_stand_downs.len(), 1);
+    let refusal = &outcome.injection_stand_downs[0];
     assert_eq!(
-        outcome.ticks_replayed,
-        CP_STEPS - CP_FIRST_STEP as usize,
-        "the resumed slice is the suffix from the anchor on"
+        (refusal.rank, refusal.topic.as_str(), refusal.code.as_str()),
+        (0, CP4_EXT_TOPIC, "join_mismatch")
+    );
+    assert!(refusal.detail.contains("served sequence 3"), "{refusal:?}");
+    assert!(refusal.detail.contains("lands on 4"), "{refusal:?}");
+    assert!(
+        !outcome.passed,
+        "skipping a frame the log reads must fail verification"
+    );
+    let verdict = cerulion_cli_engine::resim_cmd::ResimReport::from_outcome(&outcome);
+    assert_eq!(
+        cerulion_cli_engine::resim_cmd::resim_exit_code(&verdict, true),
+        1
     );
 }
 
