@@ -2490,7 +2490,13 @@ impl Player {
     /// that reports `/clock` ready came after a collection that held it.
     /// Answered `true` for at most [`CREATION_FENCE`] per unit; after that
     /// the unit is served and the missing entity is an input mismatch.
-    unsafe fn stale_wait(&self, arrays: WaitArrays, unit: &gate::Unit, i: usize) -> bool {
+    unsafe fn stale_wait(
+        &self,
+        arrays: WaitArrays,
+        unit: &gate::Unit,
+        i: usize,
+        retired: Option<EntityId>,
+    ) -> bool {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut attached: HashSet<EntityId> = HashSet::new();
         arrays.for_each_slot(|_, slot| {
@@ -2505,7 +2511,7 @@ impl Player {
         let stale = unit
             .ready
             .iter()
-            .any(|r| !attached.contains(r) && reg.bound.contains(r));
+            .any(|r| retired != Some(*r) && !attached.contains(r) && reg.bound.contains(r));
         drop(reg);
         let mut since = self.stale_since.lock().unwrap_or_else(|e| e.into_inner());
         if !stale {
@@ -2656,11 +2662,12 @@ impl Player {
             Turn::Serve(local) => {
                 let i = offset + local;
                 let unit = &self.schedule.units[i];
+                let retired = gate.retired_entity(local);
                 let window = &self.schedule.windows[unit.window];
                 if unit.first {
                     self.creation_fence(window.k, rec_thread);
                 }
-                if self.stale_wait(arrays, unit, i) {
+                if self.stale_wait(arrays, unit, i, retired) {
                     // This wait's arrays were collected before an entity the
                     // unit reports ready was created (the creation fence ran
                     // inside it): give the unit back and return nothing
@@ -2698,7 +2705,7 @@ impl Player {
                         return;
                     }
                     let rec = reg.by_key.get(&(h as usize)).and_then(|e| e.rec);
-                    let keep = rec.is_some_and(|r| unit.ready.contains(&r));
+                    let keep = rec.is_some_and(|r| retired != Some(r) && unit.ready.contains(&r));
                     if let Some(r) = rec {
                         attached_rec.insert(r);
                     }
@@ -2716,7 +2723,11 @@ impl Player {
                 });
                 drop(reg);
                 st.guards_not_triggered += not_triggered;
-                if let Some(missing) = unit.ready.iter().find(|r| !attached_rec.contains(r)) {
+                if let Some(missing) = unit
+                    .ready
+                    .iter()
+                    .find(|&&r| retired != Some(r) && !attached_rec.contains(&r))
+                {
                     let (name, _) = st.oracle.describe(*missing);
                     st.oracle.input_mismatch(
                         format!(
