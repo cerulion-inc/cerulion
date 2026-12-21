@@ -537,6 +537,34 @@ fn issuance_is_deterministic() {
     assert_ne!(a.raw_serial(), b.raw_serial());
 }
 
+#[test]
+fn leaf_serial_differs_for_different_accounts_in_the_same_second() {
+    let mut a = leaf_params(TeamRole::Operator, 2, 5);
+    a.account = Some(AccountId([0x11; 32]));
+    let mut b = a.clone();
+    b.account = Some(AccountId([0x22; 32]));
+    let mut c = a.clone();
+    c.account = None;
+    let sa = x509_parser::parse_x509_certificate(&issue_leaf(&a, &ca_key(2)).unwrap())
+        .unwrap()
+        .1
+        .raw_serial()
+        .to_vec();
+    let sb = x509_parser::parse_x509_certificate(&issue_leaf(&b, &ca_key(2)).unwrap())
+        .unwrap()
+        .1
+        .raw_serial()
+        .to_vec();
+    let sc = x509_parser::parse_x509_certificate(&issue_leaf(&c, &ca_key(2)).unwrap())
+        .unwrap()
+        .1
+        .raw_serial()
+        .to_vec();
+    assert_ne!(sa, sb);
+    assert_ne!(sa, sc);
+    assert_ne!(sb, sc);
+}
+
 // ---- refusals, built with rcgen ----------------------------------------------
 
 fn pkcs8_ed25519(seed: &[u8; 32]) -> Vec<u8> {
@@ -570,6 +598,7 @@ fn rcgen_leaf(edit: impl FnOnce(&mut rcgen::CertificateParams)) -> Vec<u8> {
         rcgen::DnType::CommonName,
         "operator.g2.acme.cerulion.invalid",
     );
+    p.is_ca = rcgen::IsCa::ExplicitNoCa;
     p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
     p.extended_key_usages = vec![
         rcgen::ExtendedKeyUsagePurpose::ServerAuth,
@@ -620,6 +649,68 @@ fn a_leaf_with_one_auth_purpose_is_refused() {
 }
 
 #[test]
+fn a_leaf_with_extra_or_duplicate_eku_purpose_is_refused() {
+    for extra in [
+        rcgen::ExtendedKeyUsagePurpose::Any,
+        rcgen::ExtendedKeyUsagePurpose::CodeSigning,
+    ] {
+        let der = rcgen_leaf(|p| p.extended_key_usages.push(extra));
+        assert!(matches!(
+            check_leaf(&der),
+            Err(PairingError::TeamCertIncompleteEku)
+        ));
+    }
+    let dup = rcgen_leaf(|p| {
+        p.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+    });
+    assert!(matches!(
+        check_leaf(&dup),
+        Err(PairingError::TeamCertIncompleteEku)
+    ));
+}
+
+#[test]
+fn a_leaf_basic_constraints_must_be_present_critical_and_without_path_len() {
+    // Missing basicConstraints.
+    let missing = rcgen_leaf(|p| p.is_ca = rcgen::IsCa::NoCa);
+    assert!(matches!(
+        check_leaf(&missing),
+        Err(PairingError::TeamCertMalformed(_))
+    ));
+    // Non-critical basicConstraints (CA:false).
+    let non_critical = rcgen_leaf(|p| {
+        p.is_ca = rcgen::IsCa::NoCa;
+        p.custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 19],
+                vec![0x30, 0x00],
+            ));
+    });
+    assert!(matches!(
+        check_leaf(&non_critical),
+        Err(PairingError::TeamCertMalformed(_))
+    ));
+    // Critical basicConstraints CA:false with pathLenConstraint 0.
+    let with_path_len = rcgen_leaf(|p| {
+        p.is_ca = rcgen::IsCa::NoCa;
+        let mut ext = rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 19],
+            vec![0x30, 0x03, 0x02, 0x01, 0x00],
+        );
+        ext.set_criticality(true);
+        p.custom_extensions.push(ext);
+    });
+    assert!(matches!(
+        check_leaf(&with_path_len),
+        Err(PairingError::TeamCertMalformed(_))
+    ));
+}
+
+#[test]
 fn a_ca_presented_as_a_leaf_is_refused() {
     let der = rcgen_leaf(|p| p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained));
     assert!(matches!(check_leaf(&der), Err(PairingError::TeamCertIsCa)));
@@ -639,6 +730,36 @@ fn a_leaf_without_digital_signature_is_refused() {
         check_leaf(&der),
         Err(PairingError::TeamCertKeyUsage)
     ));
+}
+
+#[test]
+fn a_leaf_with_non_critical_or_extra_key_usage_is_refused() {
+    let non_critical = rcgen_leaf(|p| {
+        p.key_usages.clear();
+        p.custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 15],
+                vec![0x03, 0x02, 0x07, 0x80],
+            ));
+    });
+    assert!(matches!(
+        check_leaf(&non_critical),
+        Err(PairingError::TeamCertKeyUsage)
+    ));
+    for extra in [
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+        rcgen::KeyUsagePurpose::ContentCommitment,
+    ] {
+        let der = rcgen_leaf(|p| {
+            p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature, extra];
+        });
+        assert!(
+            matches!(check_leaf(&der), Err(PairingError::TeamCertKeyUsage)),
+            "{extra:?}"
+        );
+    }
 }
 
 #[test]
@@ -844,11 +965,14 @@ fn team_ca_profile_refusals() {
         check_team_ca(&leaf(TeamRole::Robot, 2, 5)),
         Err(PairingError::TeamNameMismatch)
     ));
+    let no_expiry = time::OffsetDateTime::from_unix_timestamp(NO_EXPIRY_UNIX_SECS as i64).unwrap();
     let kp = rcgen_key(0x42);
     let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     p.distinguished_name = rcgen::DistinguishedName::new();
     p.distinguished_name
         .push(rcgen::DnType::CommonName, "ca.g2.acme.cerulion.invalid");
+    p.not_before = rcgen::date_time_ymd(2026, 10, 19);
+    p.not_after = no_expiry;
     p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
     p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let unconstrained = p.self_signed(&kp).unwrap().der().to_vec();
@@ -864,6 +988,14 @@ fn team_ca_profile_refusals() {
         Err(PairingError::TeamCaProfile(_))
     ));
     p.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+    // Finite expiry is refused.
+    p.not_after = rcgen::date_time_ymd(2030, 1, 1);
+    let finite_expiry = p.self_signed(&kp).unwrap().der().to_vec();
+    assert!(matches!(
+        check_team_ca(&finite_expiry),
+        Err(PairingError::TeamCaProfile(_))
+    ));
+    p.not_after = no_expiry;
     let good = p.self_signed(&kp).unwrap().der().to_vec();
     assert_eq!(check_team_ca(&good).unwrap().generation, 2);
 }
@@ -1181,14 +1313,73 @@ fn status_list_refusals() {
 
 #[test]
 fn a_status_signature_never_verifies_as_freshness() {
+    use cerulion_pairing::format::SignedPayload;
     let (root_set, int, signed_int) = roots();
     let list = status_list(4, vec![]).sign(&int, signed_int.clone());
     let mut f = freshness().sign(&int, signed_int);
+    let kind_offset = 4 + TEAM_STATUS_DOMAIN.len();
+    let list_payload = list.list.signing_payload();
+    let freshness_payload = f.freshness.signing_payload();
+    assert_eq!(list_payload[kind_offset], STATUS_LIST_KIND);
+    assert_eq!(freshness_payload[kind_offset], STATUS_FRESHNESS_KIND);
+    assert_ne!(list_payload[kind_offset], freshness_payload[kind_offset]);
     f.signature = list.signature;
     assert!(matches!(
         verify_status_freshness(&root_set, &f, &team_id(), &fp(20), &[0x5A; 16], T_NOW),
         Err(PairingError::BadSignature(CertKind::StatusFreshness))
     ));
+}
+
+#[test]
+fn team_statements_refuse_unsupported_versions() {
+    let (root_set, int, signed_int) = roots();
+
+    let mut b = bundle(2, vec![]);
+    b.version = 2;
+    let err = verify_team_trust_bundle(&root_set, &sign_bundle(b), T_NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        PairingError::UnsupportedTeamStatementVersion {
+            kind: CertKind::TeamTrustBundle,
+            version: 2,
+            expected: TEAM_STATEMENT_VERSION,
+        }
+    ));
+    assert!(err.to_string().contains('2'), "{err}");
+
+    let mut l = status_list(5, vec![]);
+    l.version = 0;
+    let err = verify_status_list(&root_set, &l.sign(&int, signed_int.clone()), T_NOW).unwrap_err();
+    assert!(matches!(
+        err,
+        PairingError::UnsupportedTeamStatementVersion {
+            kind: CertKind::TeamStatusList,
+            version: 0,
+            expected: TEAM_STATEMENT_VERSION,
+        }
+    ));
+    assert!(err.to_string().contains('0'), "{err}");
+
+    let mut f = freshness();
+    f.version = 99;
+    let err = verify_status_freshness(
+        &root_set,
+        &f.sign(&int, signed_int),
+        &team_id(),
+        &fp(20),
+        &[0x5A; 16],
+        T_NOW,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PairingError::UnsupportedTeamStatementVersion {
+            kind: CertKind::StatusFreshness,
+            version: 99,
+            expected: TEAM_STATEMENT_VERSION,
+        }
+    ));
+    assert!(err.to_string().contains("99"), "{err}");
 }
 
 #[test]
@@ -1225,11 +1416,7 @@ fn verified_bundle(generation: u8, issued_at_ns: u64) -> Verified<SignedTeamTrus
 
 #[test]
 fn bundle_rollback_orders_by_generation_then_issuance() {
-    let held = BundleHighWater {
-        team_id: team_id(),
-        generation: 2,
-        issued_at_ns: ISSUED,
-    };
+    let held = BundleHighWater::from_verified(&verified_bundle(2, ISSUED));
     let d = |g, t| decide_bundle(Some(&held), &verified_bundle(g, t));
     assert_eq!(
         decide_bundle(None, &verified_bundle(1, ISSUED)).unwrap(),
@@ -1238,6 +1425,19 @@ fn bundle_rollback_orders_by_generation_then_issuance() {
     assert_eq!(d(3, ISSUED - 1).unwrap(), RollbackDecision::Apply);
     assert_eq!(d(2, ISSUED + 1).unwrap(), RollbackDecision::Apply);
     assert_eq!(d(2, ISSUED).unwrap(), RollbackDecision::NoChange);
+    // Same generation and issuance time, but different contents: refused.
+    let (root_set, _, _) = roots();
+    let mut conflicting = bundle(2, vec![leaf(TeamRole::Robot, 2, 5)]);
+    conflicting.issued_at_ns = ISSUED;
+    let conflicting =
+        verify_team_trust_bundle(&root_set, &sign_bundle(conflicting), T_NOW).unwrap();
+    assert!(matches!(
+        decide_bundle(Some(&held), &conflicting),
+        Err(PairingError::TeamBundleConflict {
+            generation: 2,
+            issued_at_ns: ISSUED,
+        })
+    ));
     assert!(matches!(
         d(2, ISSUED - 1),
         Err(PairingError::TeamRollback {
