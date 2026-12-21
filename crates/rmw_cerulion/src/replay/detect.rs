@@ -1,22 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Multi-threaded executor detection.
+//! Multi-threaded executor detection and shared wait-set classification.
 //!
-//! A replay serves one process's deliveries in the order ONE executor thread
-//! consumed them. A multi-threaded executor runs callbacks concurrently, so no
-//! recorded order describes it, and it is refused by name rather than replayed
-//! wrong. Each executor kind leaves its own signature at the rmw:
+//! Each multi-threaded executor kind leaves a distinct signature at the rmw:
 //!
-//! - **rclcpp `MultiThreadedExecutor`**: its threads take turns calling
-//!   `rmw_wait` on the ONE wait set the executor owns, so a second thread
-//!   waiting on a wait set another thread waited on is the mark.
+//! - **rclcpp `MultiThreadedExecutor`**: its worker threads take turns calling
+//!   `rmw_wait` on the ONE wait set the executor owns, serialized by rclcpp's
+//!   `wait_mutex_`. [`Detector::on_wait`] classifies the wait set as a shared
+//!   wait-set lane rather than refusing it, so recording and replay group its
+//!   worker threads under one wait-set lane.
 //! - **rclpy `MultiThreadedExecutor`**: one thread waits and the callbacks run
-//!   on a thread pool, so the takes come from a thread that never called
-//!   `rmw_wait` while a waiting thread exists.
+//!   on a Python `ThreadPoolExecutor` whose threads never call `rmw_wait`, so
+//!   the takes come from a thread that never waited while a waiting thread
+//!   exists. That shape cannot be bracketed at `rmw_wait` and is still refused
+//!   by name.
 //!
 //! Separate single-threaded executors on separate threads each own their own
-//! wait set and take on their own thread, so neither mark fires for them.
+//! wait set and take on their own thread, so each stays a single-thread lane.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// How a calling thread relates to the wait set it just entered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitSetRole {
+    /// First thread to wait on this wait set (or the same thread waiting again).
+    Owner(u32),
+    /// Another worker thread sharing a wait set whose canonical lane is `lane`.
+    Shared { lane: u32 },
+}
 
 /// The per-process detector state.
 #[derive(Default)]
@@ -27,29 +37,29 @@ pub(crate) struct Detector {
 
 impl Detector {
     /// A `rmw_wait` call on the wait set whose owner slot is `owner` (0 =
-    /// never waited on; otherwise the waiting thread's index + 1), from the
-    /// thread with index `thread`. Returns the detail when this call is a
-    /// second thread waiting on one wait set.
-    pub(crate) fn on_wait(&self, owner: &AtomicU32, thread: u32) -> Option<String> {
-        self.any_waiter.store(true, Ordering::Relaxed);
+    /// never waited on; otherwise the first waiting thread's index + 1), from
+    /// the thread with index `thread`.
+    pub(crate) fn on_wait(&self, owner: &AtomicU32, thread: u32) -> WaitSetRole {
+        self.any_waiter.store(true, Ordering::Release);
         let me = thread.saturating_add(1);
         match owner.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => None,
-            Err(prev) if prev == me => None,
-            Err(prev) => Some(format!(
-                "threads {} and {} both wait on one wait set (an rclcpp \
-                 MultiThreadedExecutor shares its wait set between its threads)",
-                prev - 1,
-                thread
-            )),
+            Ok(_) => WaitSetRole::Owner(thread),
+            Err(prev) if prev == me => WaitSetRole::Owner(thread),
+            Err(prev) => WaitSetRole::Shared { lane: prev - 1 },
         }
+    }
+
+    /// Record that some thread has entered `rmw_wait` without mutating a
+    /// wait-set owner slot (used when replay owns the slot for lane mapping).
+    pub(crate) fn note_waiter(&self) {
+        self.any_waiter.store(true, Ordering::Release);
     }
 
     /// A take from the thread with index `thread`; `has_waited` says whether
     /// that thread has ever called `rmw_wait`. Returns the detail when the take
     /// comes from a thread that never waited while another thread waits.
     pub(crate) fn on_take(&self, thread: u32, has_waited: bool) -> Option<String> {
-        if has_waited || !self.any_waiter.load(Ordering::Relaxed) {
+        if has_waited || !self.any_waiter.load(Ordering::Acquire) {
             return None;
         }
         Some(format!(
@@ -64,15 +74,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_thread_per_wait_set_is_never_flagged() {
+    fn one_thread_per_wait_set_is_its_own_owner() {
         let d = Detector::default();
         let a = AtomicU32::new(0);
         let b = AtomicU32::new(0);
         for _ in 0..3 {
-            assert_eq!(d.on_wait(&a, 0), None);
+            assert_eq!(d.on_wait(&a, 0), WaitSetRole::Owner(0));
             assert_eq!(
                 d.on_wait(&b, 1),
-                None,
+                WaitSetRole::Owner(1),
                 "a second executor owns its own wait set"
             );
         }
@@ -81,13 +91,13 @@ mod tests {
     }
 
     #[test]
-    fn two_threads_on_one_wait_set_is_the_rclcpp_mark() {
+    fn two_threads_on_one_wait_set_share_the_first_threads_lane() {
         let d = Detector::default();
         let ws = AtomicU32::new(0);
-        assert_eq!(d.on_wait(&ws, 0), None);
-        let detail = d.on_wait(&ws, 3).expect("second waiter flagged");
-        assert!(detail.contains("rclcpp MultiThreadedExecutor"), "{detail}");
-        assert!(detail.contains("threads 0 and 3"), "{detail}");
+        assert_eq!(d.on_wait(&ws, 0), WaitSetRole::Owner(0));
+        assert_eq!(d.on_wait(&ws, 3), WaitSetRole::Shared { lane: 0 });
+        assert_eq!(d.on_wait(&ws, 5), WaitSetRole::Shared { lane: 0 });
+        assert_eq!(d.on_wait(&ws, 0), WaitSetRole::Owner(0));
     }
 
     #[test]

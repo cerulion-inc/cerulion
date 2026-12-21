@@ -2596,7 +2596,7 @@ fn bagd_cli_run(args: BagdArgs) -> Result<(), Box<dyn std::error::Error>> {
             prefix_lost,
             untapped,
             mirrors_established = ?summary.record_coverage.mirrors_established,
-            "bagd recording complete WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+            "bagd recording complete WITH ANOMALIES: frames_lost counts missing wire sequences, \
              and ANY dropped_unwritten frames were drained but never written (a dead or errored \
              writer thread) — neither is in the bag; prefix_lost frames were committed before a \
              tap's FIRST recorded frame, so they are missing from the HEAD of that topic (a loss \
@@ -3512,9 +3512,8 @@ pub struct BagdSummary {
     /// terminal log lines so the degradation is visible at both ends of a
     /// long run.
     pub status_unavailable: bool,
-    /// Total frames LOST to tap-queue overflow across all taps (sum of
-    /// `record_health.json`'s per-topic `frames_lost`). `> 0` means the bag is
-    /// silently missing frames — the terminal log escalates to a WARN.
+    /// Sum of per-topic wire sequence gap sizes across all taps.
+    /// A nonzero count escalates the terminal log to a warning.
     pub frames_lost: u64,
     /// The machine-readable per-recording health report also embedded
     /// as the [`RECORD_HEALTH_ATTACHMENT`] bag attachment.
@@ -5081,11 +5080,11 @@ pub struct RecordHealth {
 /// One tapped topic's health entry within a [`RecordHealth`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TopicHealth {
-    /// Frames recorded on this topic (the per-topic count bagd already tracks).
+    /// Frames committed on this topic (to the continuous recording, or into the
+    /// rolling window on a window-only run).
     pub frames_recorded: u64,
-    /// Sum of wire-`sequence` gap sizes — frames iceoryx2 reclaimed before the
-    /// tap drained them (silent loss). `0` when healthy or when detection is
-    /// disabled.
+    /// Missing wire sequences between observations on this tap, across the
+    /// recorder run. A gap alone does not identify where frames went missing.
     pub frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     pub gap_events: u64,
@@ -5524,12 +5523,8 @@ pub enum BagdError {
 /// What [`Recorder::decide_flashback_request`] did with a request, from the
 /// point of view of a caller that holds the ONLY copy of it.
 ///
-/// A `bool` would do the job and would not say which way round it reads; the two
-/// names are the whole point, because the wrong reading silently drops the last
-/// request of a black box. Deliberately NOT a general "was it captured" verdict
-/// either: `Suppressed` is a DECISION and must not be retried, so grouping it
-/// with the busy refusal would flood the log with one warn per drive pass
-/// forever.
+/// Only a busy writer permits an immediate retry. A refractory refusal
+/// carries a deadline for a new stall that remains open.
 ///
 /// `#[must_use]`: ignoring this is how a single-copy request gets dropped, and
 /// that is not hypothetical — the run-vanished latch was found doing exactly it,
@@ -5542,6 +5537,9 @@ enum RequestDisposition {
     /// The recorder decided — captured, extended, or suppressed. Nothing to
     /// re-offer.
     Settled,
+    Refractory {
+        retry_at_ns: u64,
+    },
     /// Refused because a capture is still being WRITTEN, which is transient. A
     /// caller holding the only copy of the request may offer it again on a later
     /// pass; one that does not (a channel request, re-published by its
@@ -5559,8 +5557,7 @@ enum RequestDisposition {
 /// assignment both appeared somewhere in a 60-line function, not that the
 /// assignment sat in the `RetryLater` branch.
 ///
-/// Only the transient writer-busy refusal is worth re-offering; see
-/// [`RequestDisposition`].
+/// Only a busy writer re-latches a run-vanished request.
 fn should_relatch(disposition: RequestDisposition) -> bool {
     matches!(disposition, RequestDisposition::RetryLater)
 }
@@ -5749,9 +5746,8 @@ struct TapState {
     /// Drive-loop passes on which this tap's staging was already full,
     /// so the drain STOPPED for it (never blocked, never evicted).
     ///
-    /// The recorder-side half of the overload story. Per-topic `frames_lost`
-    /// says the topic's own queue overflowed; this says WHY the recorder was
-    /// not taking frames out of it. Zero on every healthy run.
+    /// Unlike `frames_lost`, this measures pressure on the recorder's staging
+    /// buffer even when the topic queue absorbs the backlog.
     staging_full_passes: u64,
     /// Whether the staging-full warn has fired for this tap (once per run).
     staging_full_warned: bool,
@@ -6003,9 +5999,8 @@ impl GapDisableReason {
 /// The pure per-tap wire-sequence gap + reconciliation state
 /// machine. Owns NO transport — every field is plain data, so the whole thing is
 /// oracle-testable in isolation (see `unit_tests`). Fed one committed wire
-/// `sequence` at a time via [`GapObserver::observe`]; the flush commit path and
-/// the durable-prefix salvage path both call it, so their accounting is
-/// identical by construction.
+/// `sequence` at a time via [`GapObserver::observe`] when the writer takes
+/// a batch or a window-only recorder moves it into the window.
 #[derive(Debug, Clone)]
 struct GapObserver {
     topic: String,
@@ -6015,8 +6010,7 @@ struct GapObserver {
     /// reset to `None` is exactly the silent-loss suspect the
     /// `baseline_resets_after_first` probe below counts).
     last_seq: Option<u32>,
-    /// Sum of gap sizes on this topic (frames iceoryx2 reclaimed before bagd's
-    /// tap drained them — the silent-loss count). Zeroed if detection disables.
+    /// Sum of gap sizes on this topic. A non-monotonic sequence clears it.
     frames_lost: u64,
     /// Number of distinct sequence gaps observed on this topic.
     gap_events: u64,
@@ -6175,9 +6169,8 @@ impl GapObserver {
                         got_seq = seq,
                         lost,
                         frames_lost = self.frames_lost,
-                        "bagd tap LOST frames: wire sequence gap detected — the recorder tap \
-                         fell behind and iceoryx2 reclaimed samples before drain; the bag is \
-                         MISSING frames on this topic (warned once per topic, counted always)"
+                        "bagd tap LOST frames: wire sequence gap detected on this topic \
+                         (warned once per topic, counted always)"
                     );
                 }
             }
@@ -6291,16 +6284,8 @@ impl TapState {
             .unwrap_or_else(|| self.placeholder_schema())
     }
 
-    /// Observe one COMMITTED frame's wire
-    /// `sequence` — the threaded flush commit path (`flush_threaded`, after the
-    /// frames truly leave the drain side). Delegates to the pure
-    /// [`GapObserver::observe`], which mirrors the successful-flush commit
-    /// semantics (baseline/consecutive advance quietly, a gap counts + warns
-    /// once, a non-monotone observation disables detection and zeroes the
-    /// counts) and layers the first/last-seq + `baseline_resets_after_first`
-    /// probes. Without a shared observer the salvage re-flush would seed gap
-    /// detection from a STALE `last_seq` and count an already-committed prefix
-    /// as a FALSE forward gap.
+    /// Observe a sequence once when its frame leaves staging for good.
+    /// A window copy or a deferred writer flush leaves the frame staged.
     fn observe_committed_seq(&mut self, seq: u32) {
         self.gap.observe(seq);
     }
@@ -6749,11 +6734,7 @@ fn note_headerless(tap: &mut TapState, hl: u64) {
     }
 }
 
-/// The outcome of observing one wire `sequence` against the previous
-/// one on a tap. A graph-owned topic has exactly one publisher (single-writer),
-/// so its per-topic sequences are strictly consecutive; a gap means the tap's
-/// bounded queue overflowed and iceoryx2 reclaimed the missing samples before
-/// bagd drained them (the silent-loss bug).
+/// The relation between consecutive wire sequence observations on one tap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeqObservation {
     /// The first sequence seen — establishes the baseline (no false gap on the
@@ -9910,6 +9891,47 @@ fn rank_io(
     }
 }
 
+/// Choose between the anchor-trimmed trace and the untrimmed step-0 trace for a
+/// capture bag.
+///
+/// When an embedded anchor produced a trimmed trace that `judge` refused, and
+/// the untrimmed trace still begins at step 0 on every rank:
+/// - if `judge(&whole)` is `Ok(())`, carry `whole` with `Ok(())`;
+/// - if `judge(&whole)` fails with `ResimGap::FrameNotHeld`, carry `whole` and
+///   surface that `FrameNotHeld` refusal instead of reverting to the trimmed
+///   trace and reporting a misleading `RankedStarts` refusal;
+/// - for any other refusal on `whole`, keep the trimmed trace and its refusal.
+fn select_capture_trace_and_verdict(
+    anchor_report: &flashback_plane::AnchorReport,
+    trimmed: crate::trace_window::TrimmedTrace,
+    trimmed_verdict: Result<(), cerulion_core::flashback::resim::ResimGap>,
+    select_whole: impl FnOnce() -> crate::trace_window::TrimmedTrace,
+    judge: &impl Fn(
+        &crate::trace_window::TrimmedTrace,
+    ) -> Result<(), cerulion_core::flashback::resim::ResimGap>,
+) -> (
+    crate::trace_window::TrimmedTrace,
+    Result<(), cerulion_core::flashback::resim::ResimGap>,
+) {
+    match (anchor_report, trimmed_verdict) {
+        (flashback_plane::AnchorReport::Embedded { .. }, Err(trimmed_err)) => {
+            let whole = select_whole();
+            if whole.begins_at_step_zero() {
+                match judge(&whole) {
+                    Ok(()) => (whole, Ok(())),
+                    Err(err @ cerulion_core::flashback::resim::ResimGap::FrameNotHeld { .. }) => {
+                        (whole, Err(err))
+                    }
+                    Err(_) => (trimmed, Err(trimmed_err)),
+                }
+            } else {
+                (trimmed, Err(trimmed_err))
+            }
+        }
+        (_, verdict) => (trimmed, verdict),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn judge_capture_resimmable(
     trimmed: &crate::trace_window::TrimmedTrace,
@@ -10692,6 +10714,7 @@ struct Recorder {
     /// this trigger with it (one kill switch for the whole feature, no second
     /// knob).
     verdict: Option<verdict_observer::VerdictObserver>,
+    stall_retries: verdict_observer::StallRetries,
     taps: Vec<TapState>,
     rings: Vec<TraceRingConsumer>,
     /// Index-aligned with [`rings`](Self::rings) — each ring's
@@ -12191,6 +12214,7 @@ impl Recorder {
             cfg,
             flashback,
             verdict,
+            stall_retries: Default::default(),
             taps,
             rings,
             ring_gates,
@@ -16296,10 +16320,9 @@ impl Recorder {
     /// hand somebody else's `cerulion flashback` invocation this capture's
     /// verdict. Nobody waits on this one — `publish_outcome` sends it where no
     /// requester is listening, and is a no-op outright when the responder is
-    /// absent — so the mint buys uniqueness for one clock read per CONFIRMED
-    /// verdict, which is a rare event by construction.
+    /// absent. Each confirmed verdict and its possible retry get distinct ids.
     fn service_monitor_verdicts(&mut self, now_ns: u64) {
-        use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+        use cerulion_core::monitor::MonitorCondition;
 
         // Disjoint field borrows: `verdict`, `taps` and `flashback` are three
         // fields, so the sample can be taken while the tap list is borrowed. The
@@ -16316,9 +16339,13 @@ impl Recorder {
             // number lines. Passing this one made every age `saturating_sub` to 0
             // on a long-uptime robot, so every topic read `Streaming` forever and
             // `stalled` could never fire. See `VerdictObserver::now_ns`.
-            v.sample(topics)
+            v.sample_with(topics, |alert, action| {
+                let stall =
+                    (alert.condition == MonitorCondition::Stalled).then_some(alert.raised_at_ms);
+                (action, stall)
+            })
         };
-        for action in actions {
+        for (action, stall_raised_at_ms) in actions {
             match action {
                 verdict_observer::VerdictAction::Capture(request) => {
                     // WARN: a topic that stalls or changes rate mid-run is a
@@ -16329,40 +16356,10 @@ impl Recorder {
                         detail = %request.detail,
                         "flashback: a monitor verdict fired — asking to capture the moment"
                     );
-                    let frame = FlashbackRequestFrame {
-                        request_id: mint_request_id(),
-                        request,
-                    };
-                    // This site is the SAME single-copy shape
-                    // as the run-vanished latch — `VerdictObserver` emits a
-                    // `Capture` once per TRANSITION and re-arms only after a
-                    // `Recover` edge, so nothing re-publishes a verdict refused
-                    // while a capture is mid-write, and the condition must clear
-                    // and re-occur before another is offered.
-                    //
-                    // NOT latched here, deliberately and with the cost stated: a
-                    // verdict queue needs its own bound, its own dedup and its own
-                    // arms, which is a feature of its own rather than a fix to
-                    // this site. What ships instead is the necessary
-                    // minimum — the loss is COUNTED and said out loud rather than
-                    // discarded in silence, which is the actual defect class.
-                    // Latching is not implemented.
-                    if matches!(
-                        self.decide_flashback_request(&frame, now_ns),
-                        RequestDisposition::RetryLater
-                    ) {
-                        tracing::warn!(
-                            subject = %frame.request.subject,
-                            "flashback: a monitor verdict asked for a capture while a \
-                             previous one was still being written — this verdict is LOST, and \
-                             the monitor will not ask again until the condition clears and \
-                             re-occurs"
-                        );
-                        self.monitor_verdict_captures_lost =
-                            self.monitor_verdict_captures_lost.saturating_add(1);
-                    }
+                    self.request_monitor_capture(request, now_ns, stall_raised_at_ms);
                 }
                 verdict_observer::VerdictAction::Recover { subject } => {
+                    self.stall_retries.cancel(&subject);
                     // The recovery EDGE. Without it the regime stays open for
                     // the rest of the run and a LATER, genuinely new occurrence
                     // of the same condition is silently swallowed — which is
@@ -16386,6 +16383,43 @@ impl Recorder {
                     }
                 }
             }
+        }
+        for request in self.stall_retries.take_due(now_ns) {
+            self.request_monitor_capture(request, now_ns, None);
+        }
+    }
+
+    fn request_monitor_capture(
+        &mut self,
+        request: cerulion_core::flashback::trigger::CaptureRequest,
+        now_ns: u64,
+        stall_raised_at_ms: Option<u64>,
+    ) {
+        use cerulion_core::flashback::channel::{mint_request_id, FlashbackRequestFrame};
+
+        let frame = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request,
+        };
+        match self.decide_flashback_request(&frame, now_ns) {
+            RequestDisposition::Refractory { retry_at_ns } => {
+                if let Some(raised_at_ms) = stall_raised_at_ms {
+                    self.stall_retries
+                        .defer(frame.request, retry_at_ns, raised_at_ms);
+                }
+            }
+            RequestDisposition::RetryLater => {
+                tracing::warn!(
+                    subject = %frame.request.subject,
+                    "flashback: a monitor verdict asked for a capture while a \
+                     previous one was still being written. This verdict is LOST, and \
+                     the monitor will not ask again until the condition clears and \
+                     re-occurs"
+                );
+                self.monitor_verdict_captures_lost =
+                    self.monitor_verdict_captures_lost.saturating_add(1);
+            }
+            RequestDisposition::Settled => {}
         }
     }
 
@@ -16541,7 +16575,7 @@ impl Recorder {
                 // per regime (`runtime_rate_cap_latch`), since such a requester
                 // re-publishes the same request while it lingers. Every other
                 // refusal stays INFO: an open regime or a refractory floor means
-                // the cause already has its capture, `Disabled` is a switch an
+                // the cause has a previous capture, `Disabled` is a switch an
                 // operator turned off, and a manual, e-stop or declared request
                 // is not one the runtime raised (a manual request's verb prints
                 // its own refusal).
@@ -16578,14 +16612,20 @@ impl Recorder {
                         "flashback: request suppressed"
                     );
                 }
+                let disposition = match reason {
+                    cerulion_core::flashback::trigger::SuppressReason::Refractory {
+                        retry_in_ns,
+                    } => RequestDisposition::Refractory {
+                        retry_at_ns: now_ns.saturating_add(retry_in_ns),
+                    },
+                    _ => RequestDisposition::Settled,
+                };
                 if let Some(plane) = self.flashback.as_ref() {
                     plane.publish_outcome(frame.request_id, FlashbackOutcome::Suppressed(reason));
                 }
+                return disposition;
             }
         }
-        // Captured, extended or SUPPRESSED — all three are decisions this
-        // recorder has made about this request. Only the writer-busy refusal
-        // above is transient.
         RequestDisposition::Settled
     }
 
@@ -17533,20 +17573,18 @@ impl Recorder {
         // not supported). When it refuses this one, and the WHOLE retention
         // still begins at step 0 on every rank, the replay can run from the
         // start instead, reading no checkpoint at all: the capture carries the
-        // whole trace, keeps its checkpoints, and states that verdict. Asked of
-        // the same judge, so a whole trace the replay would refuse too leaves
-        // the trim and its own refusal in place.
-        let whole_from_step_zero = match (&anchor_report, &trimmed_verdict) {
-            (flashback_plane::AnchorReport::Embedded { .. }, Err(_)) => {
-                let whole = plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids);
-                (whole.begins_at_step_zero() && judge(&whole).is_ok()).then_some(whole)
-            }
-            _ => None,
-        };
-        let (trimmed, resim) = match whole_from_step_zero {
-            Some(whole) => (whole, Ok(())),
-            None => (trimmed, trimmed_verdict),
-        };
+        // whole trace, keeps its checkpoints, and states that verdict. If the
+        // whole step-0 trace itself fails with `ResimGap::FrameNotHeld`, keep
+        // the whole trace and surface that `FrameNotHeld` refusal instead of
+        // reverting to the step-1-trimmed trace and reporting a misleading
+        // `RankedStarts` refusal.
+        let (trimmed, resim) = select_capture_trace_and_verdict(
+            &anchor_report,
+            trimmed,
+            trimmed_verdict,
+            || plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids),
+            &judge,
+        );
         let trace_records = trimmed.records.len();
         // The earlier handoff, with the seam it left OPEN now CLOSED.
         //
@@ -17957,11 +17995,33 @@ impl Recorder {
             }
             if move_out {
                 // Nothing else consumes this buffer, so it MOVES whole and the
-                // mark is trivially zero afterwards.
+                // mark is trivially zero afterwards. Window-only mode has no
+                // continuous writer thread (`flush_threaded` never runs), so
+                // commit per-tap health counters (`frames_recorded`,
+                // `frames_lost`, `gap_events`, headerless, and producer labels)
+                // right here as each batch enters the rolling window.
                 if tap.held.is_empty() {
                     continue;
                 }
-                plane.harvest(idx, now_ns, std::mem::take(&mut tap.held));
+                let batch = std::mem::take(&mut tap.held);
+                let mut headerless = 0u64;
+                let mut labels = 0u64;
+                for (header, origin, _payload) in batch.iter() {
+                    if origin.is_labeled() {
+                        labels += 1;
+                    }
+                    match header {
+                        Some((seq, _)) => tap.observe_committed_seq(seq),
+                        None => headerless += 1,
+                    }
+                }
+                tap.count += batch.len() as u64;
+                tap.producer_labels += labels;
+                if tap.producers.take_catch_up().is_some() {
+                    tap.label_catch_up = true;
+                }
+                note_headerless(tap, headerless);
+                plane.harvest(idx, now_ns, batch);
                 tap.window_harvested = 0;
             } else {
                 // A `--record` tap's staging is emptied at a FLUSH, not here, so
@@ -19485,7 +19545,7 @@ pub fn run_bagd(
                     prefix_lost = summary.record_coverage.prefix_lost_total(),
                     untapped,
                     mirrors_established = ?summary.record_coverage.mirrors_established,
-                    "bagd finalized WITH ANOMALIES: frames_lost frames overflowed a tap's queue, \
+                    "bagd finalized WITH ANOMALIES: frames_lost counts missing wire sequences, \
                      and ANY dropped_unwritten frames were drained but never written (a dead or \
                      errored writer thread) — neither is in the bag; prefix_lost frames were \
                      committed before a tap's FIRST recorded frame, so they are missing from the \
@@ -19951,6 +20011,7 @@ impl Recorder {
             // No plane, so no verdict observer — the production gating rule,
             // restated here rather than worked around.
             verdict: None,
+            stall_retries: Default::default(),
             taps: Vec::new(),
             // No gate is needed: this constructor's rings are never drained
             // (the tests it serves drive reporting, not the write path), and a
@@ -24103,6 +24164,142 @@ mod pre_close_drain_marker_tests {
         }
     }
 
+    fn check_capture_gaps(window_only: bool, paced: bool) {
+        let mgr = isolated_manager("gaps", 2);
+        let topic = "/preclose/gaps";
+        let mut publisher = mgr
+            .create_publisher(topic, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("continuous.mcap"),
+            vec![TapSpec::attach(topic)],
+        );
+        cfg.flashback = Some(settings(dir.path(), window_only));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+
+        // Roll one batch out of retention before opening the capture.
+        let start = 31_000_000_000;
+        publisher.publish_raw(&frame(39, 8)).unwrap();
+        assert!(rec.drain_taps().unwrap());
+        rec.harvest_window(1);
+        for seq in 40..=47 {
+            publisher.publish_raw(&frame(seq, 8)).unwrap();
+            if paced || seq == 40 || seq == 43 {
+                assert!(rec.drain_taps().unwrap());
+                rec.harvest_window(start + u64::from(seq));
+            }
+        }
+        if !window_only {
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(start + 48);
+            rec.ensure_writer(true).unwrap();
+            rec.flush_threaded(true).unwrap();
+        }
+        let request = FlashbackRequestFrame {
+            request_id: mint_request_id(),
+            request: CaptureRequest::manual("sequence gaps"),
+        };
+        let _ = rec.decide_flashback_request(&request, start + 50);
+        let path = rec
+            .flashback
+            .as_ref()
+            .unwrap()
+            .active_path()
+            .unwrap()
+            .to_owned();
+        rec.service_flashback(start + 51 + POST_WINDOW_NS);
+        let summary = rec.finalize().unwrap();
+
+        let bytes = std::fs::read(path).unwrap();
+        let index = mcap::Summary::read(&bytes)
+            .unwrap()
+            .expect("finalized MCAP");
+        let sequences: Vec<_> = mcap::MessageStream::new(&bytes)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|m| m.channel.topic == topic)
+            .map(|m| {
+                assert_eq!(m.data.as_ref(), frame(m.sequence, 8));
+                m.sequence
+            })
+            .collect();
+        let health_index = index
+            .attachment_indexes
+            .iter()
+            .find(|a| a.name == CAPTURE_RECORDER_HEALTH_ATTACHMENT)
+            .unwrap();
+        let attachment = mcap::read::attachment(&bytes, health_index).unwrap();
+        let health: RecordHealth = serde_json::from_slice(&attachment.data).unwrap();
+        let (expected, lost, events): (&[u32], _, _) = if paced {
+            (&[40, 41, 42, 43, 44, 45, 46, 47], 0, 0)
+        } else {
+            // The two-slot queue keeps the last two frames of each burst.
+            (&[40, 42, 43, 46, 47], 3, 2)
+        };
+        let row = &health.topics[topic];
+        assert_eq!(sequences, expected);
+        assert_eq!((row.frames_lost, row.gap_events), (lost, events));
+        assert_eq!((row.first_seq, row.last_seq), (Some(39), Some(47)));
+        assert_eq!(summary.frames_lost, lost);
+        assert_eq!(summary.record_health.topics[topic].gap_events, events);
+        assert_eq!(row.frames_recorded, 1 + expected.len() as u64);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_paced_window() {
+        check_capture_gaps(true, true);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_saturated_window() {
+        check_capture_gaps(true, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_count_once_with_continuous_recording() {
+        check_capture_gaps(false, false);
+    }
+
+    #[test]
+    #[serial]
+    fn capture_gaps_keep_wrapping_and_shared_sequences_separate() {
+        let mgr = isolated_manager("streams", 8);
+        let single = "/preclose/wrapping";
+        let shared = "/preclose/shared";
+        let mut a = mgr
+            .create_publisher(single, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut b = mgr
+            .create_publisher(shared, MaxSliceLen::const_new(64), 0)
+            .unwrap();
+        let mut multi = TapSpec::attach(shared);
+        multi.multi_publisher = true;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = BagdConfig::new(
+            dir.path().join("unused.mcap"),
+            vec![TapSpec::attach(single), multi],
+        );
+        cfg.attached_mid_run = true;
+        cfg.flashback = Some(settings(dir.path(), true));
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).unwrap();
+        for (seq, other) in [(u32::MAX, 10), (0, 40), (2, 90)] {
+            a.publish_raw(&frame(seq, 8)).unwrap();
+            b.publish_raw(&frame(other, 8)).unwrap();
+            assert!(rec.drain_taps().unwrap());
+            rec.harvest_window(other.into());
+        }
+        let summary = rec.finalize().unwrap();
+        assert_eq!(summary.frames_lost, 1);
+        let rows = &summary.record_health.topics;
+        assert_eq!((rows[single].frames_lost, rows[single].gap_events), (1, 1));
+        assert_eq!((rows[shared].frames_lost, rows[shared].gap_events), (0, 0));
+        assert_eq!(summary.record_coverage.tapped[single].prefix_lost, None);
+    }
+
     /// What one arm does to the tap between the clean pass and the close.
     enum Stimulus {
         /// Arm the one-shot receive fault: the pre-close pass's first
@@ -24599,6 +24796,53 @@ mod flashback_verdict_level_tests {
             self.capture_paths().len()
         }
 
+        fn stream_then_stall(&mut self) {
+            for _ in 0..STREAMING_PASSES {
+                self.pass(true);
+            }
+            assert!(self.conditions(&self.topic).is_empty());
+            for _ in 0..STALL_CEILING_PASSES {
+                self.pass(false);
+                if self
+                    .conditions(&self.topic)
+                    .contains(&MonitorCondition::Stalled)
+                {
+                    eprintln!("stall confirmed at {} ns", self.at_ns);
+                    return;
+                }
+            }
+            panic!("a periodic source stopped without a stall verdict");
+        }
+
+        fn finish_stall_capture(&mut self) {
+            self.pass(false);
+            let plane = self.rec.flashback.as_mut().unwrap();
+            let joined = plane.join_writer(CAPTURE_SHUTDOWN_DEADLINE);
+            self.rec.settle_join_outcome(joined);
+            assert!(!self.rec.flashback.as_ref().unwrap().writer_busy());
+        }
+
+        fn assert_stall_bags(&self, expected: usize) {
+            let paths = self.capture_paths();
+            eprintln!("at {} ns: {paths:?}", self.at_ns);
+            for path in &paths {
+                let bag = cerulion_bag::BagReader::open(path).unwrap();
+                let manifest = bag
+                    .attachment("__cerulion/flashback.json")
+                    .unwrap()
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&manifest.data).unwrap();
+                let causes = json["causes"].as_array().unwrap();
+                assert_eq!(causes.len(), 1);
+                assert_eq!(causes[0]["kind"], "monitor_verdict");
+                assert_eq!(
+                    causes[0]["subject"],
+                    format!("stalled:local:{}", self.topic)
+                );
+            }
+            assert_eq!(paths.len(), expected);
+        }
+
         fn capture_paths(&self) -> Vec<PathBuf> {
             std::fs::read_dir(&self.dir)
                 .expect("read the flashback dir")
@@ -24776,6 +25020,204 @@ mod flashback_verdict_level_tests {
         assert!(messages
             .iter()
             .any(|message| message.topic == CAMERA && message.sequence == 159));
+    }
+
+    const COOLDOWN_NS: u64 = 60_000_000_000;
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_does_not_repeat_a_continuous_stall() {
+        let mut h = Harness::new("continuous");
+        h.stream_then_stall();
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            1
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn stall_cooldown_does_not_retry_a_stall_that_joined_an_open_capture() {
+        let post_window_ns = 30_000_000_000;
+        let mut h = Harness::with_policy(
+            "joined",
+            TriggerPolicy {
+                post_window_ns,
+                ..Default::default()
+            },
+        );
+        h.stream_then_stall();
+        let first = h.at_ns;
+        h.stream_then_stall();
+        assert!(h.at_ns - first < COOLDOWN_NS);
+        let joined = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        assert_eq!(
+            (joined.requests, joined.captures, joined.coalesced),
+            (2, 1, 1)
+        );
+        h.drive(post_window_ns, false);
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(h.rec.flashback.as_ref().unwrap().trigger_stats(), joined);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_recovery_cancels_the_retry() {
+        let mut h = Harness::new("recovered");
+        h.stream_then_stall();
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        h.stream_then_stall();
+        assert!(logs_contain("Refractory"));
+        while h.at_ns < expiry {
+            h.pass(true);
+        }
+        assert!(h.conditions(&h.topic).is_empty());
+        h.stop();
+        h.assert_stall_bags(1);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_retries_once_at_expiry() {
+        let mut h = Harness::new("restall");
+        h.stream_then_stall();
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        h.assert_stall_bags(1);
+        h.stream_then_stall();
+        let raised_at_ms = h.at_ns / 1_000_000;
+        assert!(logs_contain("Refractory"));
+        while h.at_ns + MONITOR_SAMPLE_INTERVAL_NS < expiry {
+            h.pass(false);
+        }
+        h.drive(expiry - h.at_ns - 1, false);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
+        h.drive(1, false);
+        let at_expiry = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        let causes = h.rec.flashback.as_ref().unwrap().active_causes();
+        h.finish_stall_capture();
+        h.drive(2 * COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(2);
+        assert_eq!((at_expiry.requests, at_expiry.captures), (3, 2));
+        assert!(causes[0]
+            .detail
+            .contains(&format!("monitor time {raised_at_ms} ms")));
+        assert_eq!(h.rec.flashback.as_ref().unwrap().trigger_stats(), at_expiry);
+    }
+
+    #[test]
+    #[serial]
+    fn stall_cooldown_clears_only_the_recovered_subject_on_the_expiry_pass() {
+        const SIBLING: &str = "/verdict_level/sibling";
+        const EXCLUDED: &str = "/verdict_level/on_demand";
+        let (mut h, (mut sibling, mut excluded)) = Harness::with_config(
+            "periodic",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, cfg| {
+                cfg.flashback_stall_exclusions.insert(EXCLUDED.into());
+                let mut attach = |name: &str| {
+                    cfg.taps.push(TapSpec::attach(name));
+                    mgr.create_publisher(name, MaxSliceLen::const_new(64), 0)
+                        .unwrap()
+                };
+                (attach(SIBLING), attach(EXCLUDED))
+            },
+        );
+        let mut stall_all = |h: &mut Harness| {
+            for _ in 0..STREAMING_PASSES {
+                let at = h.at_ns + MONITOR_SAMPLE_INTERVAL_NS;
+                publish_frame(&mut sibling, h.seq, at);
+                publish_frame(&mut excluded, h.seq, at);
+                h.pass(true);
+            }
+            for _ in 0..STALL_CEILING_PASSES {
+                h.pass(false);
+                if h.conditions(&h.topic).contains(&MonitorCondition::Stalled) {
+                    break;
+                }
+            }
+            for topic in [&h.topic[..], SIBLING, EXCLUDED] {
+                assert_eq!(h.conditions(topic), [MonitorCondition::Stalled]);
+            }
+        };
+        stall_all(&mut h);
+        let expiry = h.at_ns + COOLDOWN_NS;
+        h.finish_stall_capture();
+        stall_all(&mut h);
+        let before = h.rec.flashback.as_ref().unwrap().trigger_stats();
+        assert_eq!(
+            (before.requests, before.coalesced, before.suppressed),
+            (4, 1, 2)
+        );
+        h.drive(expiry - h.at_ns - MONITOR_SAMPLE_INTERVAL_NS, true);
+        h.pass(true);
+        assert!(h.conditions(&h.topic).is_empty());
+        let plane = h.rec.flashback.as_ref().unwrap();
+        assert_eq!(plane.trigger_stats().requests, 5);
+        let causes = plane.active_causes();
+        assert_eq!(causes.len(), 1);
+        assert_eq!(causes[0].subject, format!("stalled:local:{SIBLING}"));
+        h.stop();
+        assert_eq!(h.captures_on_disk(), 2);
+    }
+
+    #[test]
+    #[serial]
+    #[tracing_test::traced_test]
+    fn stall_cooldown_retries_after_restart_with_a_saved_cause() {
+        let (mut h, mgr) = Harness::with_config(
+            "restart",
+            TriggerPolicy {
+                post_window_ns: POST_WINDOW_NS,
+                ..Default::default()
+            },
+            |mgr, _| mgr.clone(),
+        );
+        h.stream_then_stall();
+        h.stop();
+        h.assert_stall_bags(1);
+        h.rec.flashback = None;
+        h.rec.taps.clear();
+        h.at_ns = 0;
+        h.clock.set(0);
+        h.rec = Recorder::setup(&mgr, h.rec.cfg.clone(), &AtomicBool::new(false)).unwrap();
+        h.stream_then_stall();
+        assert!(logs_contain("Refractory"));
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().captures,
+            0
+        );
+        h.drive(COOLDOWN_NS - h.at_ns, false);
+        h.finish_stall_capture();
+        h.drive(COOLDOWN_NS, false);
+        h.stop();
+        h.assert_stall_bags(2);
+        assert_eq!(
+            h.rec.flashback.as_ref().unwrap().trigger_stats().requests,
+            2
+        );
     }
 
     /// A topic that stops mid-run: the monitor's `stalled` verdict and the
@@ -29671,6 +30113,99 @@ mod frame_coverage_judge_tests {
         )
     }
 
+    #[test]
+    fn whole_step_zero_frame_not_held_is_surfaced_instead_of_trimmed_ranked_starts() {
+        let records = lockstep();
+        let nodes = BTreeMap::from([(0u32, vec!["ticker".to_string(), "relay".to_string()])]);
+        let trimmed_step1 = trace_window::trim_to_anchor(
+            records.iter().copied(),
+            &BTreeMap::from([(0, 0)]),
+            &nodes,
+        );
+        let whole_step0 = trace_window::keep_all(records.iter().copied(), &nodes);
+        assert!(whole_step0.begins_at_step_zero());
+        assert!(!trimmed_step1.begins_at_step_zero());
+
+        let report = flashback_plane::AnchorReport::Embedded {
+            run_id: RUN,
+            step: 0,
+            nodes: 2,
+            complete: 2,
+            records: 2,
+            fit: anchor_window::AnchorFit::CoversTheClaimedWindow,
+            taken_at_ns: 0,
+            frames_before_anchor_ms: 0,
+            frames_missing_after_anchor_ms: 0,
+            per_rank: BTreeMap::new(),
+            missing_ranks: Vec::new(),
+        };
+        let ranked_err = ResimGap::RankedStarts {
+            starts: BTreeMap::new(),
+            frame_gap: None,
+        };
+        let frame_not_held_err = ResimGap::FrameNotHeld {
+            resume_step: 0,
+            gap: cerulion_core::flashback::resim::FrameGap {
+                step: 1,
+                writer: 42,
+                sequence: 1,
+                held_from: Some(cerulion_core::flashback::resim::HeldFrom {
+                    topic: TICKER_TOPIC.to_string(),
+                    first_sequence: 0,
+                }),
+            },
+        };
+
+        // Case 1: whole begins at step 0 and fails with FrameNotHeld -> carry
+        // whole and surface FrameNotHeld instead of RankedStarts.
+        let (chosen, verdict) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|t| {
+                assert!(t.begins_at_step_zero());
+                Err(frame_not_held_err.clone())
+            },
+        );
+        assert!(chosen.begins_at_step_zero());
+        assert_eq!(verdict, Err(frame_not_held_err));
+
+        // Case 2: whole begins at step 0 and passes -> carry whole and Ok(()).
+        let (chosen_ok, verdict_ok) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Ok(()),
+        );
+        assert!(chosen_ok.begins_at_step_zero());
+        assert_eq!(verdict_ok, Ok(()));
+
+        // Case 3: whole begins at step 0 but fails with a non-FrameNotHeld
+        // refusal -> keep the trimmed trace and its refusal.
+        let (chosen_other, verdict_other) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Err(ResimGap::NoBoundary),
+        );
+        assert!(!chosen_other.begins_at_step_zero());
+        assert_eq!(verdict_other, Err(ranked_err.clone()));
+
+        // Case 4: whole does NOT begin at step 0 -> keep the trimmed trace.
+        let (chosen_late, verdict_late) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || trimmed_step1.clone(),
+            &|_| unreachable!("judge must not be called when whole does not begin at step 0"),
+        );
+        assert!(!chosen_late.begins_at_step_zero());
+        assert_eq!(verdict_late, Err(ranked_err));
+    }
+
     /// Step k reads sequence k (the lockstep shape), or the frame of step k - 1
     /// (the free-run shape, whose step-1 read is the frame published before the
     /// checkpoint).
@@ -30484,7 +31019,7 @@ mod run_id_arg_tests {
 ///
 /// Extracted so the decision has an ORACLE rather than only a source walk. The
 /// walk in `run_lifetime_e2e_test` can now scope itself to this fn's branch; what
-/// it cannot check is the rule ITSELF, which is what these two vectors are.
+/// it cannot check is the rule ITSELF.
 #[cfg(test)]
 mod relatch_rule_tests {
     use super::{should_relatch, RequestDisposition};
@@ -30492,7 +31027,7 @@ mod relatch_rule_tests {
     /// The transient refusal — and the ONLY one. A writer that is busy now will
     /// not be busy later, so a caller holding the only copy may offer it again.
     #[test]
-    fn only_a_writer_busy_refusal_is_worth_re_offering() {
+    fn only_a_writer_busy_refusal_relatches_a_vanished_run() {
         assert!(
             should_relatch(RequestDisposition::RetryLater),
             "a writer-busy refusal is transient and the request is re-offered"
@@ -30505,14 +31040,15 @@ mod relatch_rule_tests {
         );
     }
 
-    /// Both variants are covered above, so the rule cannot gain a third arm
-    /// without this failing to compile — which is the point of matching
-    /// exhaustively rather than asserting on two values.
     #[test]
     fn the_rule_is_total_over_the_disposition() {
-        for d in [RequestDisposition::Settled, RequestDisposition::RetryLater] {
+        for d in [
+            RequestDisposition::Settled,
+            RequestDisposition::Refractory { retry_at_ns: 1 },
+            RequestDisposition::RetryLater,
+        ] {
             let expected = match d {
-                RequestDisposition::Settled => false,
+                RequestDisposition::Settled | RequestDisposition::Refractory { .. } => false,
                 RequestDisposition::RetryLater => true,
             };
             assert_eq!(
