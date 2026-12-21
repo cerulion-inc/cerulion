@@ -57,7 +57,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::log::{EntityId, GraphQuery, GraphRec, LaneMap, TakeKind, TakeRec, WaitRec};
-use crate::ffi::{RMW_RET_OK, RMW_RET_TIMEOUT};
+use crate::ffi::RMW_RET_OK;
 
 /// How long a waiting thread waits with no rmw progress before it reports the
 /// token holder.
@@ -328,12 +328,13 @@ impl Schedule {
     /// Shared wait-set lanes (`rclcpp::MultiThreadedExecutor`) merge sibling
     /// worker threads into one lane, match takes to the wait that reported
     /// their entity ready across sibling threads, elide a 0-take 0-output
-    /// sibling poll only when a busy sibling's locked callback-group entity is
-    /// omitted from `w.attached` and the recording proves that group had an
-    /// overdue timer upon re-attach (`timeout_ns == 0` or a wait output),
-    /// preserve all positive-timeout and independent-group timer boundaries,
-    /// and order single-take units by take `k` when no `/clock` take or
-    /// wait-segment output intervenes.
+    /// sibling wait only when it is an infinite-timeout `RMW_RET_OK` wait
+    /// (`timeout_ns < 0`) omitting a busy sibling's locked callback-group
+    /// entity and that entity's next re-attach proves an overdue timer
+    /// (`timeout_ns == 0` or a wait output), preserve all finite-timeout
+    /// (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`, and independent-group timer
+    /// boundaries, and order single-take units by take `k` when no `/clock`
+    /// take or wait-segment output intervenes.
     pub(crate) fn build_with_lanes(
         waits: &[WaitRec],
         takes: &[TakeRec],
@@ -396,14 +397,19 @@ impl Schedule {
             // another worker held a MutuallyExclusive callback group locked
             // (so `rclcpp::collect_entities` omitted that busy group's entity
             // from `w.attached`) AND where the recording provides positive
-            // evidence that a timer in that locked group was overdue when the
-            // entity was next re-attached (`timeout_ns == 0` or a recorded
-            // wait output on the re-attach wait).
+            // RMW-level evidence both that:
+            //   1. `w` itself had no wall/steady timer armed and no timer
+            //      already overdue on entry (`w.ret == RMW_RET_OK &&
+            //      w.timeout_ns < 0`, i.e. infinite timeout; `rcl_wait`
+            //      passes `timeout_ns >= 0` whenever any wall/steady timer is
+            //      armed or any timer is already due), AND
+            //   2. a timer in that locked group was overdue when the omitted
+            //      entity was next re-attached (`timeout_ns == 0` or a
+            //      recorded wait output on the re-attach wait).
             //
-            // Waits where the re-attach has no overdue-timer evidence (e.g. an
-            // independent non-publishing timer in a different callback group),
-            // all positive-timeout `RMW_RET_TIMEOUT` waits, and all waits that
-            // still attach the busy entity are preserved. Runs in O(W + T).
+            // All finite-timeout (`timeout_ns >= 0`), `RMW_RET_TIMEOUT`,
+            // full-attached, and non-overdue independent-group waits are
+            // preserved. Runs in O(W + T).
             #[derive(Clone, Copy)]
             enum BusySpan {
                 Take(EntityId),
@@ -423,10 +429,10 @@ impl Schedule {
                 active_busy.remove(&w.thread);
                 let in_window = &matched_takes[pos];
                 let has_wait_output = wait_outputs.contains(&w.k);
-                let positive_timeout = w.ret == RMW_RET_TIMEOUT && w.timeout_ns > 0;
+                let infinite_ok_wake = w.ret == RMW_RET_OK && w.timeout_ns < 0;
                 if in_window.is_empty()
                     && !has_wait_output
-                    && !positive_timeout
+                    && infinite_ok_wake
                     && !active_busy.is_empty()
                 {
                     let omitted = &mut candidate_omitted[pos];
@@ -1866,59 +1872,83 @@ mod tests {
         let lanes = LaneMap::from_pairs(&[(0, 5)]);
         const GUARD: EntityId = 99;
 
-        // 1. Busy span whose re-attach HAS overdue-timer evidence (k=15 has
-        //    timeout_ns == 0 and a wait output): group-omitted guard wake (12)
-        //    is elided, while full-attached zero-timeout (13), positive-timeout
-        //    group-omitted (14), output-producing re-attach (15), and worker
-        //    0's own wait (20) are all preserved.
+        // 1. Busy span whose re-attach HAS overdue-timer evidence (k=18 has
+        //    timeout_ns == 0 and a wait output):
+        //    - k=12: infinite-timeout RMW_RET_OK guard wake omitting A -> ELIDE.
+        //    - k=13: RMW_RET_OK with timeout_ns == 0 omitting A (independent
+        //      timer already due on entry) -> PRESERVE.
+        //    - k=14: RMW_RET_OK with timeout_ns > 0 omitting A (independent
+        //      wall/steady timer armed) -> PRESERVE.
+        //    - k=15: RMW_RET_TIMEOUT with timeout_ns == 0 omitting A -> PRESERVE.
+        //    - k=16: RMW_RET_TIMEOUT with timeout_ns > 0 omitting A -> PRESERVE.
+        //    - k=17: infinite-timeout RMW_RET_OK with A STILL attached -> PRESERVE.
+        //    - k=18: re-attach of A with timeout_ns == 0 and wait output -> PRESERVE.
+        //    - k=20: worker 0's own wait -> PRESERVE.
         let waits = [
             WaitRec {
                 k: 10,
                 thread: 0,
                 ret: RMW_RET_OK,
-                timeout_ns: 20_000_000,
+                timeout_ns: -1,
                 attached: vec![A, GUARD],
                 ready: vec![A],
             },
-            // Omitted A, guard wake, 0 takes/outputs, re-attach 15 is overdue -> ELIDE.
             WaitRec {
                 k: 12,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![GUARD],
+                ready: vec![GUARD],
+            },
+            WaitRec {
+                k: 13,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: 0,
+                attached: vec![GUARD],
+                ready: vec![GUARD],
+            },
+            WaitRec {
+                k: 14,
                 thread: 5,
                 ret: RMW_RET_OK,
                 timeout_ns: 20_000_000,
                 attached: vec![GUARD],
                 ready: vec![GUARD],
             },
-            // Full-attached zero-timeout poll (A is NOT omitted) -> PRESERVE.
             WaitRec {
-                k: 13,
+                k: 15,
                 thread: 5,
                 ret: RMW_RET_TIMEOUT,
                 timeout_ns: 0,
-                attached: vec![A, GUARD],
+                attached: vec![GUARD],
                 ready: vec![],
             },
-            // Positive-timeout timeout even with A omitted (independent wall timer) -> PRESERVE.
             WaitRec {
-                k: 14,
+                k: 16,
                 thread: 5,
                 ret: RMW_RET_TIMEOUT,
                 timeout_ns: 20_000_000,
                 attached: vec![GUARD],
                 ready: vec![],
             },
-            // Re-attach of A with timeout_ns == 0 and output -> PRESERVE (also provides
-            // overdue-group evidence for k=12, which is before k=13; note k=13 itself
-            // re-attaches A with timeout_ns == 0 so k=12 sees overdue=true).
             WaitRec {
-                k: 15,
+                k: 17,
+                thread: 5,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![A, GUARD],
+                ready: vec![GUARD],
+            },
+            WaitRec {
+                k: 18,
                 thread: 5,
                 ret: RMW_RET_TIMEOUT,
                 timeout_ns: 0,
                 attached: vec![A, GUARD],
                 ready: vec![],
             },
-            // Worker 0 returns to rmw_wait -> ends busy span -> PRESERVE.
             WaitRec {
                 k: 20,
                 thread: 0,
@@ -1928,27 +1958,47 @@ mod tests {
                 ready: vec![],
             },
         ];
+        // Note: k=17 re-attaches A with timeout_ns == -1 (not overdue), so put
+        // k=18 (overdue re-attach) BEFORE k=17 to test k=12..16 against an
+        // overdue re-attach, and keep k=17 as a separate full-attached test.
+        let mut waits_overdue = waits.to_vec();
+        waits_overdue.retain(|w| w.k != 17);
         let takes = [take(11, 0, A)];
-        let wait_outputs: HashSet<u64> = [15].into_iter().collect();
-        let s = Schedule::build_with_lanes(&waits, &takes, &clock_set(), &lanes, &wait_outputs);
+        let wait_outputs: HashSet<u64> = [18].into_iter().collect();
+        let s =
+            Schedule::build_with_lanes(&waits_overdue, &takes, &clock_set(), &lanes, &wait_outputs);
         let keys: Vec<u64> = s.units.iter().map(|u| u.key).collect();
         assert_eq!(
             keys,
-            vec![11, 13, 14, 15, 20],
-            "only group-omitted guard wake (12) before overdue re-attach must be elided"
+            vec![11, 13, 14, 15, 16, 18, 20],
+            "only infinite-timeout RMW_RET_OK wait omitting A (12) before overdue re-attach (18) \
+             must be elided; finite-timeout (13, 14) and RMW_RET_TIMEOUT (15, 16) waits stay"
         );
 
-        // 2. Independent non-publishing timer in another callback group:
-        //    worker 5 omits A (locked by worker 0) and wakes on GUARD to run
-        //    an independent non-publishing timer, while worker 0's re-attach
-        //    (k=20) has NO overdue-timer evidence (timeout_ns > 0, no wait
-        //    output). Wait 12 MUST be preserved!
+        // Full-attached infinite-timeout wait (k=17) before overdue re-attach (k=18)
+        // is also preserved because A is not omitted.
+        let waits_full = [
+            waits[0].clone(),
+            waits[6].clone(), // k=17: attached=[A, GUARD], timeout_ns=-1
+            waits[7].clone(), // k=18: overdue re-attach
+            waits[8].clone(), // k=20
+        ];
+        let s_full =
+            Schedule::build_with_lanes(&waits_full, &takes, &clock_set(), &lanes, &wait_outputs);
+        let full_keys: Vec<u64> = s_full.units.iter().map(|u| u.key).collect();
+        assert_eq!(full_keys, vec![11, 17, 18, 20]);
+
+        // 2. Independent non-publishing ROS-time timer in another callback group:
+        //    worker 5 omits A (locked by worker 0) with infinite timeout (-1)
+        //    and wakes on GUARD, while worker 0's re-attach (k=20) has NO
+        //    overdue-timer evidence (timeout_ns != 0, no wait output). Wait 12
+        //    MUST be preserved!
         let indep_waits = [
             WaitRec {
                 k: 10,
                 thread: 0,
                 ret: RMW_RET_OK,
-                timeout_ns: 20_000_000,
+                timeout_ns: -1,
                 attached: vec![A, GUARD],
                 ready: vec![A],
             },
@@ -1956,7 +2006,7 @@ mod tests {
                 k: 12,
                 thread: 5,
                 ret: RMW_RET_OK,
-                timeout_ns: 20_000_000,
+                timeout_ns: -1,
                 attached: vec![GUARD],
                 ready: vec![GUARD],
             },
@@ -1975,7 +2025,7 @@ mod tests {
         assert_eq!(
             indep_keys,
             vec![11, 12, 20],
-            "group-omitted sibling wait with no overdue re-attach must be preserved for independent timers"
+            "group-omitted infinite-timeout wait with no overdue re-attach must be preserved for independent timers"
         );
     }
 }

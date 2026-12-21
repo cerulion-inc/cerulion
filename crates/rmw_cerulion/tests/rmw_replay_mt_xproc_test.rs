@@ -441,7 +441,7 @@ unsafe fn wait_subs_and_guards(
     ws: *mut ffi::rmw_wait_set_t,
     subs: &[*mut ffi::rmw_subscription_t],
     guards: &[*mut ffi::rmw_guard_condition_t],
-    timeout_ms: u64,
+    timeout_ms: Option<u64>,
 ) -> (i32, Vec<usize>, Vec<usize>) {
     let mut sub_ptrs: Vec<*mut std::ffi::c_void> = subs.iter().map(|s| (**s).data).collect();
     let mut gc_ptrs: Vec<*mut std::ffi::c_void> = guards.iter().map(|g| (**g).data).collect();
@@ -473,10 +473,13 @@ unsafe fn wait_subs_and_guards(
         event_count: 0,
         events: null_mut(),
     };
-    let timeout = ffi::rmw_time_t {
-        sec: timeout_ms / 1000,
-        nsec: (timeout_ms % 1000) * 1_000_000,
-    };
+    let timeout = timeout_ms.map(|ms| ffi::rmw_time_t {
+        sec: ms / 1000,
+        nsec: (ms % 1000) * 1_000_000,
+    });
+    let timeout_ptr = timeout
+        .as_ref()
+        .map_or(std::ptr::null(), std::ptr::from_ref);
     let ret = rmw_wait(
         &mut sub_arr,
         &mut gc_arr,
@@ -484,7 +487,7 @@ unsafe fn wait_subs_and_guards(
         &mut cli_arr,
         &mut ev_arr,
         ws,
-        &timeout,
+        timeout_ptr,
     );
     let ready_subs: Vec<usize> = sub_ptrs
         .iter()
@@ -1493,6 +1496,12 @@ unsafe fn run_mt_mixer() {
                 }
                 let exec = {
                     let mut ws_state = wait_mutex.lock().unwrap();
+                    if stop.load(Ordering::Acquire)
+                        || verdict_path.as_deref().is_some_and(verdict_ready)
+                    {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
                     if let Some(e) = pick_ready(&mut ws_state) {
                         Some(e)
                     } else {
@@ -1507,15 +1516,19 @@ unsafe fn run_mt_mixer() {
                         let gcs = [gc.get()];
                         let now_before = ros_clock_ns.load(Ordering::Acquire);
                         let last_before = timer_last_call_ns.load(Ordering::Acquire);
+                        // Exact rcl_wait timeout for ROS-time timers on
+                        // MultiThreadedExecutor (next_exec_timeout = -1): 0 when
+                        // a timer is already due, infinite (None -> -1) otherwise.
                         let timeout_ms = if group_free && timer_is_due(now_before, last_before) {
-                            0
+                            Some(0)
                         } else {
-                            20
+                            None
                         };
                         let (ret, ready_subs, _) =
                             wait_subs_and_guards(ws.get(), subs, &gcs, timeout_ms);
                         if verdict_path.as_deref().is_some_and(verdict_ready) {
                             stop.store(true, Ordering::Release);
+                            let _ = rmw_trigger_guard_condition(gc.get());
                             break;
                         }
                         let now_after = ros_clock_ns.load(Ordering::Acquire);
@@ -1572,6 +1585,9 @@ unsafe fn run_mt_mixer() {
                         let fired = timers_done.fetch_add(1, Ordering::AcqRel) + 1;
                         if recording {
                             touch_marker(&format!("timer_{fired}_done"));
+                            if fired >= TARGET_TIMERS {
+                                stop.store(true, Ordering::Release);
+                            }
                         }
                         can_be_taken_from.store(true, Ordering::Release);
                         let _ = rmw_trigger_guard_condition(gc.get());
@@ -1711,7 +1727,8 @@ unsafe fn run_mt_independent_timer() {
         touch_marker("workers_started");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let (ret, ready_subs, _) = wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+            let (ret, ready_subs, _) =
+                wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], Some(20));
             if ret == RMW_RET_OK && ready_subs.contains(&0) {
                 break;
             }
@@ -1720,9 +1737,9 @@ unsafe fn run_mt_independent_timer() {
         let va = take_i64(sub_a).expect("take /in_a");
         trace.push("take", "/in_a", va);
         // Group 1 (/in_a) is now locked by Worker 0. Spawn sibling Worker 1 on
-        // the SAME shared wait set `ws_exec` with `/in_a` OMITTED (`attached = [gc]`):
-        // when /clock ticks to 100 ms and triggers `gc`, Group 2's independent
-        // non-publishing timer fires (`timer_bonus = 50`).
+        // the SAME shared wait set `ws_exec` with `/in_a` OMITTED (`attached = [gc]`)
+        // and infinite timeout (`None` -> `-1`): when /clock ticks to 100 ms and
+        // triggers `gc`, Group 2's independent non-publishing timer fires (`timer_bonus = 50`).
         let wsp = SendPtr(ws_exec);
         let gcp = SendPtr(gc);
         let ros_w1 = Arc::clone(&ros_clock_ns);
@@ -1732,7 +1749,7 @@ unsafe fn run_mt_independent_timer() {
             touch_marker("group1_locked");
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let (ret, _, ready_gcs) = wait_subs_and_guards(wsp.get(), &[], &[gcp.get()], 20);
+                let (ret, _, ready_gcs) = wait_subs_and_guards(wsp.get(), &[], &[gcp.get()], None);
                 if ret == RMW_RET_OK
                     && !ready_gcs.is_empty()
                     && ros_w1.load(Ordering::Acquire) >= 100_000_000
@@ -1756,7 +1773,8 @@ unsafe fn run_mt_independent_timer() {
         // overdue timer in Group 1: positive timeout, no wait output).
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let (ret, ready_subs, _) = wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+            let (ret, ready_subs, _) =
+                wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], Some(20));
             if ret == RMW_RET_OK && ready_subs.contains(&1) {
                 let vb = take_i64(sub_b).expect("take /in_b");
                 trace.push("take", "/in_b", vb);
@@ -1781,7 +1799,7 @@ unsafe fn run_mt_independent_timer() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done_b {
             let (ret, ready_subs, ready_gcs) =
-                wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], 20);
+                wait_subs_and_guards(ws_exec, &[sub_a, sub_b], &[gc], Some(20));
             if ret == RMW_RET_OK && !ready_gcs.is_empty() && ready_subs.is_empty() {
                 if ros_clock_ns.load(Ordering::Acquire) >= 100_000_000
                     && !timer_fired.swap(true, Ordering::AcqRel)
