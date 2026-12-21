@@ -28,21 +28,31 @@ public final class TemiRobotAdapter {
 
     /** Strict 6-level precedence order from highest (1) to lowest (6). */
     public enum PrecedenceLevel {
-        PHYSICAL_HARDWARE_ESTOP(1),
-        REMOTE_OPSHOST_ESTOP(2),
-        LOCAL_USER_OVERRIDE(3),
-        SAFETY_INTERLOCK(4),
-        DEADMAN_WATCHDOG_TIMEOUT(5),
-        ACTIVE_CLAMPED_TELEOP(6);
+        PHYSICAL_HARDWARE_ESTOP(1, "physical_hardware_estop"),
+        REMOTE_OPSHOST_ESTOP(2, "remote_ops_host_estop"),
+        LOCAL_USER_OVERRIDE(3, "local_user_override"),
+        SAFETY_INTERLOCK(4, "safety_interlock"),
+        DEADMAN_WATCHDOG_TIMEOUT(5, "deadman_watchdog_timeout"),
+        ACTIVE_CLAMPED_TELEOP(6, "active_clamped_teleop");
 
         private final int rank;
+        private final String serdeName;
 
-        PrecedenceLevel(int rank) {
+        PrecedenceLevel(int rank, String serdeName) {
             this.rank = rank;
+            this.serdeName = serdeName;
         }
 
         public int rank() {
             return rank;
+        }
+
+        /**
+         * The name the Rust gate's {@code temi_safety_gate::PrecedenceLevel} is
+         * written and read as in JSON payloads.
+         */
+        public String serdeName() {
+            return serdeName;
         }
 
         public boolean haltsMotion() {
@@ -50,7 +60,11 @@ public final class TemiRobotAdapter {
         }
     }
 
-    /** Post-gate command applied to {@link TemiRobotDriver}. */
+    /**
+     * Post-gate command applied to {@link TemiRobotDriver}. {@link #toJson()}
+     * writes the Rust gate's {@code TeleopCommandApplied} payload for
+     * {@link #TOPIC_CMD_APPLIED}: the same field names, nesting and types.
+     */
     public static final class AppliedCommand {
         public final float x;
         public final float y;
@@ -80,24 +94,37 @@ public final class TemiRobotAdapter {
             this.stampNs = stampNs;
         }
 
+        /**
+         * The {@code TeleopCommandApplied} JSON. {@code seq} is an unsigned
+         * 64-bit field there and is written unsigned; {@code stamp_ns} is
+         * written as read, so a negative clock reading fails the Rust reader
+         * instead of decoding as a huge stamp.
+         */
         public String toJson() {
             String tilt = tiltAngleDeg == null ? "null" : Integer.toString(tiltAngleDeg);
             return String.format(
                     Locale.ROOT,
                     "{\"x\":%.4f,\"y\":%.4f,\"smart\":%b,\"tilt_angle_deg\":%s,"
-                            + "\"stop_movement\":%b,\"precedence_rank\":%d,\"seq\":%d,\"stamp_ns\":%d}",
+                            + "\"stop_movement\":%b,\"precedence\":\"%s\",\"precedence_rank\":%d,"
+                            + "\"seq\":%s,\"stamp_ns\":%d}",
                     x,
                     y,
                     smart,
                     tilt,
                     stopMovement,
+                    precedence.serdeName(),
                     precedence.rank(),
-                    seq,
+                    Long.toUnsignedString(seq),
                     stampNs);
         }
     }
 
-    /** Telemetry snapshot emitted on {@link #TOPIC_TEMI_STATE}. */
+    /**
+     * Telemetry snapshot emitted on {@link #TOPIC_TEMI_STATE}. {@link #toJson()}
+     * writes the Rust gate's {@code TemiStateSnapshot} payload (the same field
+     * names, nesting and types) followed by {@code battery_level} and
+     * {@code charging_on_dock}, which Rust readers ignore.
+     */
     public static final class TemiState {
         public final PrecedenceLevel precedence;
         public final boolean physicalEstop;
@@ -105,6 +132,11 @@ public final class TemiRobotAdapter {
         public final boolean localOverride;
         public final boolean safetyInterlock;
         public final boolean deadmanExpired;
+        /**
+         * Whole milliseconds since the last accepted teleop heartbeat, or
+         * {@code null} before the first one.
+         */
+        public final Long heartbeatAgeMs;
         public final boolean motionHalted;
         public final int batteryLevel;
         public final boolean chargingOnDock;
@@ -117,6 +149,7 @@ public final class TemiRobotAdapter {
                 boolean localOverride,
                 boolean safetyInterlock,
                 boolean deadmanExpired,
+                Long heartbeatAgeMs,
                 int batteryLevel,
                 boolean chargingOnDock,
                 long stampNs) {
@@ -126,29 +159,38 @@ public final class TemiRobotAdapter {
             this.localOverride = localOverride;
             this.safetyInterlock = safetyInterlock;
             this.deadmanExpired = deadmanExpired;
+            this.heartbeatAgeMs = heartbeatAgeMs;
             this.motionHalted = precedence.haltsMotion();
             this.batteryLevel = batteryLevel;
             this.chargingOnDock = chargingOnDock;
             this.stampNs = stampNs;
         }
 
+        /**
+         * The {@code TemiStateSnapshot} JSON, then the two Temi fields;
+         * {@code stamp_ns} is written as read, as in {@link AppliedCommand}.
+         */
         public String toJson() {
+            String heartbeatAge = heartbeatAgeMs == null ? "null" : Long.toString(heartbeatAgeMs);
             return String.format(
                     Locale.ROOT,
-                    "{\"precedence_rank\":%d,\"physical_estop\":%b,\"remote_estop\":%b,"
-                            + "\"local_override\":%b,\"safety_interlock\":%b,\"deadman_expired\":%b,"
-                            + "\"motion_halted\":%b,\"battery_level\":%d,\"charging_on_dock\":%b,"
-                            + "\"stamp_ns\":%d}",
+                    "{\"precedence\":\"%s\",\"precedence_rank\":%d,\"conditions\":{"
+                            + "\"physical_hardware_estop\":%b,\"remote_opshost_estop\":%b,"
+                            + "\"local_user_override\":%b,\"safety_interlock\":%b},"
+                            + "\"deadman_expired\":%b,\"heartbeat_age_ms\":%s,\"motion_halted\":%b,"
+                            + "\"stamp_ns\":%d,\"battery_level\":%d,\"charging_on_dock\":%b}",
+                    precedence.serdeName(),
                     precedence.rank(),
                     physicalEstop,
                     remoteEstop,
                     localOverride,
                     safetyInterlock,
                     deadmanExpired,
+                    heartbeatAge,
                     motionHalted,
+                    stampNs,
                     batteryLevel,
-                    chargingOnDock,
-                    stampNs);
+                    chargingOnDock);
         }
     }
 
@@ -362,6 +404,10 @@ public final class TemiRobotAdapter {
                             0.0f, 0.0f, true, null, true, precedence, pendingSeq, nowNs);
         }
 
+        // The Rust gate's age: saturating nanoseconds since the last accepted
+        // heartbeat, in whole milliseconds; none before the first.
+        Long heartbeatAgeMs =
+                hasHeartbeat ? Math.max(0L, nowNs - lastHeartbeatNs) / 1_000_000L : null;
         TemiState state =
                 new TemiState(
                         precedence,
@@ -370,6 +416,7 @@ public final class TemiRobotAdapter {
                         localOverride,
                         safetyInterlock,
                         deadmanExpired,
+                        heartbeatAgeMs,
                         driver.getBatteryLevel(),
                         driver.isChargingOnDock(),
                         nowNs);
