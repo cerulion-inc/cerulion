@@ -631,7 +631,7 @@ Use GitHub's **Cite this repository** button or [CITATION.cff](CITATION.cff).
   author  = {Sharma, Lakshay and Kariyawasam, Raveen and {Cerulion Inc. and contributors}},
   title   = {Cerulion},
   year    = {2026},
-  version = {2.1.0},
+  version = {2.2.0},
   url     = {https://github.com/cerulion-inc/cerulion}
 }
 ```
