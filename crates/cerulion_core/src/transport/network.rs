@@ -38,7 +38,8 @@ use super::demand_authorizer::{
     LanAccessAuthorizer,
 };
 use super::discovery::{
-    liveliness_prefix, query_announce_entries, query_live_topics_by_prefix, TopicToken,
+    liveliness_prefix, query_announce_entries_with_completeness, query_live_topics_by_prefix,
+    TopicToken,
 };
 use super::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use super::gateway::is_reserved_topic;
@@ -1286,17 +1287,21 @@ impl DemandGetState {
     /// Store the producer identities a harvest started at `epoch` learned,
     /// leaving out `self_identity` and refusing any identity over
     /// [`HARVESTED_IDENTITY_MAX_LEN`] bytes or past [`HARVESTED_IDENTITIES_CAP`].
-    /// Refreshes currently announced identities first, then reclaims entries
-    /// absent for [`HARVESTED_IDENTITY_STALE_PASSES`] consecutive harvests,
-    /// then admits new identities up to the cap. Dropped whole when the
-    /// identities were forgotten since `epoch`: they belong to an earlier
-    /// demand lifecycle.
+    /// When `complete` is `true`, advances the staleness pass counter, refreshes
+    /// currently announced identities, reclaims entries absent for
+    /// [`HARVESTED_IDENTITY_STALE_PASSES`] consecutive complete harvests, and
+    /// admits new identities up to the cap. When `complete` is `false` (an
+    /// unfinished or error-spoiled window), neither advances the pass counter
+    /// nor evicts entries, while still refreshing seen peers and admitting new
+    /// ones up to the cap. Dropped whole when the identities were forgotten
+    /// since `epoch`: they belong to an earlier demand lifecycle.
     // hot-path-alloc-ok-fn: cold, one announce harvest per demand GET pass on the control plane.
     fn record_harvest(
         &self,
         epoch: u64,
         robots: impl IntoIterator<Item = String>,
         self_identity: Option<&str>,
+        complete: bool,
     ) {
         let (overlong, overflow) = {
             let mut state = self
@@ -1306,7 +1311,9 @@ impl DemandGetState {
             if self.identity_epoch.load(Ordering::Acquire) != epoch {
                 return;
             }
-            state.harvest_pass = state.harvest_pass.saturating_add(1);
+            if complete {
+                state.harvest_pass = state.harvest_pass.saturating_add(1);
+            }
             let pass = state.harvest_pass;
 
             // Belt and suspenders: NEVER demand from OURSELVES. A Strict gateway
@@ -1339,11 +1346,13 @@ impl DemandGetState {
                 }
             }
 
-            // Reclaim identities absent for HARVESTED_IDENTITY_STALE_PASSES
-            // consecutive harvests before checking the cap for new candidates.
-            state.entries.retain(|_, last_seen| {
-                pass.saturating_sub(*last_seen) < HARVESTED_IDENTITY_STALE_PASSES
-            });
+            // Only a complete harvest ages and reclaims absent identities; a
+            // partial or timed-out window must never evict a healthy producer.
+            if complete {
+                state.entries.retain(|_, last_seen| {
+                    pass.saturating_sub(*last_seen) < HARVESTED_IDENTITY_STALE_PASSES
+                });
+            }
 
             for robot in new_candidates {
                 if state.entries.len() < HARVESTED_IDENTITIES_CAP {
@@ -1367,6 +1376,20 @@ impl DemandGetState {
             for _ in 0..overflow {
                 self.record_harvested_identity_refusal("cap");
             }
+        }
+    }
+
+    /// Refresh an already-harvested producer identity's last-seen pass when a
+    /// demand GET to it succeeds, so a working stream is never evicted solely
+    /// because announce harvests missed it. Never inserts an unknown peer.
+    fn touch_harvested_identity(&self, peer: &str) {
+        let mut state = self
+            .identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pass = state.harvest_pass;
+        if let Some(last_seen) = state.entries.get_mut(peer) {
+            *last_seen = pass;
         }
     }
 
@@ -1494,6 +1517,9 @@ impl DemandGetState {
                     self.ack_peer_overflow.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        if ack == ACK_ENABLED && !peer.is_empty() {
+            self.touch_harvested_identity(peer);
         }
         let key_fits =
             peer.len() <= LATCH_KEY_PART_MAX_LEN && topic.len() <= LATCH_KEY_PART_MAX_LEN;
@@ -3340,12 +3366,13 @@ fn run_demand_get_pass_on_session(
     //    identity token, so this learns the producer's robot chunk. A failure is
     //    non-fatal - the wildcard fallback still reaches every producer.
     let epoch = demand_state.identity_epoch();
-    match query_announce_entries(session, DEMAND_IDENTITY_WINDOW) {
-        Ok(entries) => {
+    match query_announce_entries_with_completeness(session, DEMAND_IDENTITY_WINDOW) {
+        Ok((entries, complete)) => {
             demand_state.record_harvest(
                 epoch,
                 entries.into_iter().map(|(robot, _topic)| robot),
                 self_identity,
+                complete,
             );
         }
         Err(e) => tracing::debug!(
@@ -7778,7 +7805,7 @@ mod tests {
         let in_flight = state.identity_epoch();
         state.remove_topic("/run_one/b");
         assert!(state.identities.lock().unwrap().entries.is_empty());
-        state.record_harvest(in_flight, ["departed_desk".to_string()], None);
+        state.record_harvest(in_flight, ["departed_desk".to_string()], None, true);
         assert!(
             state.identities.lock().unwrap().entries.is_empty(),
             "a harvest of the earlier lifecycle does not refill the set"
@@ -7793,6 +7820,7 @@ mod tests {
             state.identity_epoch(),
             ["new_desk".to_string(), "self".to_string()],
             Some("self"),
+            true,
         );
         assert_eq!(
             state.identities.lock().unwrap().key_set(),
@@ -8474,6 +8502,7 @@ mod tests {
                 "alpha".to_string(),
             ],
             Some(self_id),
+            true,
         );
         assert_eq!(state.harvested_identity_count(), 2);
         assert_eq!(
@@ -8492,7 +8521,7 @@ mod tests {
         active.push(at_limit.clone());
         let mut fill = active.clone();
         fill.push(self_id.to_string());
-        state.record_harvest(epoch, fill, Some(self_id));
+        state.record_harvest(epoch, fill, Some(self_id), true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(state.harvested_identity_overflow_count(), 0);
         assert_eq!(state.harvested_identity_overlong_count(), 0);
@@ -8508,8 +8537,9 @@ mod tests {
                 self_id.to_string(),
             ],
             Some(self_id),
+            true,
         );
-        state.record_harvest(epoch, [over_limit.clone()], Some(&over_limit));
+        state.record_harvest(epoch, [over_limit.clone()], Some(&over_limit), true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(state.harvested_identity_overflow_count(), 0);
         assert_eq!(state.harvested_identity_overlong_count(), 0);
@@ -8524,7 +8554,7 @@ mod tests {
             "overflow-1".to_string(),
             "overflow-2".to_string(),
         ]);
-        state.record_harvest(epoch, past_cap, Some(self_id));
+        state.record_harvest(epoch, past_cap, Some(self_id), true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
         assert_eq!(state.harvested_identity_overflow_count(), 3);
@@ -8537,7 +8567,7 @@ mod tests {
         // re-announcement (5 repeats + 1 loud StillFailing).
         let mut more_overflow = active;
         more_overflow.extend((3..9).map(|i| format!("overflow-{i}")));
-        state.record_harvest(epoch, more_overflow, Some(self_id));
+        state.record_harvest(epoch, more_overflow, Some(self_id), true);
         assert_eq!(state.harvested_identity_overflow_count(), 9);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
 
@@ -8589,7 +8619,7 @@ mod tests {
 
         let state = DemandGetState::default();
         let epoch = state.identity_epoch();
-        state.record_harvest(epoch, [id_over.clone(), id_at.clone()], None);
+        state.record_harvest(epoch, [id_over.clone(), id_at.clone()], None, true);
         assert_eq!(state.harvested_identity_count(), 1);
         assert_eq!(state.harvested_identities(), vec![id_at]);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
@@ -8611,7 +8641,7 @@ mod tests {
             .map(|i| format!("peer-{i:04}"))
             .collect();
         batch.push("x".repeat(257));
-        state.record_harvest(epoch_one, batch, None);
+        state.record_harvest(epoch_one, batch, None, true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(state.harvested_identity_overflow_count(), 1);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
@@ -8626,7 +8656,12 @@ mod tests {
         // An in-flight harvest from epoch_one containing overlong and excess
         // identities is dropped whole without touching counters or storing
         // anything.
-        state.record_harvest(epoch_one, ["x".repeat(257), "stale-peer".to_string()], None);
+        state.record_harvest(
+            epoch_one,
+            ["x".repeat(257), "stale-peer".to_string()],
+            None,
+            true,
+        );
         assert_eq!(state.harvested_identity_count(), 0);
         assert_eq!(state.harvested_identity_overflow_count(), 1);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
@@ -8634,7 +8669,7 @@ mod tests {
         // New demand lifecycle can store fresh identities up to the cap again.
         state.add_topic("/run_two/b".to_string());
         let epoch_two = state.identity_epoch();
-        state.record_harvest(epoch_two, ["fresh-peer".to_string()], None);
+        state.record_harvest(epoch_two, ["fresh-peer".to_string()], None, true);
         assert_eq!(state.harvested_identities(), vec!["fresh-peer".to_string()]);
         assert_eq!(state.harvested_identity_overflow_count(), 1);
         assert_eq!(state.harvested_identity_overlong_count(), 1);
@@ -8658,7 +8693,7 @@ mod tests {
             batch.push("extra-a".to_string());
             batch.push("extra-b".to_string());
             batch.push("bot-0000".to_string());
-            state.record_harvest(epoch, batch, Some("self"));
+            state.record_harvest(epoch, batch, Some("self"), true);
             (
                 state.harvested_identity_count(),
                 state.harvested_identity_overflow_count(),
@@ -8678,8 +8713,9 @@ mod tests {
     /// With ingress still active and the identity set at cap, a departed
     /// producer is kept across the grace period (so partial harvests never
     /// evict healthy producers), then reclaimed once
-    /// `HARVESTED_IDENTITY_STALE_PASSES` consecutive harvests omit it so the
-    /// replacement producer is admitted and receives an explicit demand GET.
+    /// `HARVESTED_IDENTITY_STALE_PASSES` consecutive complete harvests omit it
+    /// so the replacement producer is admitted and receives an explicit demand
+    /// GET.
     #[test]
     fn departed_producer_slot_is_reclaimed_after_grace_period_and_replacement_gets_explicit_demand_get(
     ) {
@@ -8691,7 +8727,7 @@ mod tests {
         let initial: Vec<String> = (0..HARVESTED_IDENTITIES_CAP)
             .map(|i| format!("peer-{i:04}"))
             .collect();
-        state.record_harvest(epoch, initial, None);
+        state.record_harvest(epoch, initial, None, true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(state.harvested_identity_overflow_count(), 0);
 
@@ -8705,7 +8741,7 @@ mod tests {
         with_replacement.push("replacement-peer".to_string());
 
         for miss in 1..HARVESTED_IDENTITY_STALE_PASSES {
-            state.record_harvest(epoch, with_replacement.clone(), None);
+            state.record_harvest(epoch, with_replacement.clone(), None, true);
             assert_eq!(state.harvested_identity_count(), 256);
             assert_eq!(state.harvested_identity_overflow_count(), miss);
             assert!(state
@@ -8718,7 +8754,7 @@ mod tests {
 
         // On the HARVESTED_IDENTITY_STALE_PASSES-th consecutive miss, peer-0000
         // is reclaimed before checking the cap and replacement-peer is admitted.
-        state.record_harvest(epoch, with_replacement, None);
+        state.record_harvest(epoch, with_replacement, None, true);
         assert_eq!(state.harvested_identity_count(), 256);
         assert_eq!(
             state.harvested_identity_overflow_count(),
@@ -8734,7 +8770,7 @@ mod tests {
     }
 
     /// If every producer withdraws while ingress remains active, empty
-    /// successful harvests reclaim all slots after the grace period so
+    /// complete harvests reclaim all slots after the grace period so
     /// `demand_get_selectors` falls back to the wildcard selector.
     #[test]
     fn full_withdrawal_reclaims_all_identities_after_grace_period_and_falls_back_to_wildcard() {
@@ -8742,18 +8778,114 @@ mod tests {
         state.add_topic("/imu".to_string());
         let epoch = state.identity_epoch();
 
-        state.record_harvest(epoch, ["alpha".to_string(), "beta".to_string()], None);
+        state.record_harvest(epoch, ["alpha".to_string(), "beta".to_string()], None, true);
         assert_eq!(state.harvested_identity_count(), 2);
 
         for _ in 1..HARVESTED_IDENTITY_STALE_PASSES {
-            state.record_harvest(epoch, std::iter::empty(), None);
+            state.record_harvest(epoch, std::iter::empty(), None, true);
             assert_eq!(state.harvested_identity_count(), 2);
         }
 
-        state.record_harvest(epoch, std::iter::empty(), None);
+        state.record_harvest(epoch, std::iter::empty(), None, true);
         assert_eq!(state.harvested_identity_count(), 0);
         let selectors = demand_get_selectors("/imu", &state.identities.lock().unwrap().key_set());
         assert_eq!(selectors, vec!["cerulion_q/*/demand/imu".to_string()]);
+    }
+
+    /// Incomplete harvests (`complete = false`) never advance the staleness
+    /// counter or evict absent producers even when repeated past
+    /// `HARVESTED_IDENTITY_STALE_PASSES`, while still admitting new peers up
+    /// to the cap and counting overlong/overflow refusals.
+    #[test]
+    fn incomplete_harvests_do_not_age_or_evict_identities_while_still_enforcing_bounds() {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        state.record_harvest(
+            epoch,
+            ["working-a".to_string(), "working-b".to_string()],
+            None,
+            true,
+        );
+        assert_eq!(state.harvested_identity_count(), 2);
+
+        // Repeat incomplete harvests that miss working-a more times than the
+        // staleness grace period, while also learning a new peer and refusing
+        // an overlong identity.
+        for i in 0..(HARVESTED_IDENTITY_STALE_PASSES + 2) {
+            let mut partial = vec!["working-b".to_string()];
+            if i == 0 {
+                partial.push("new-peer".to_string());
+                partial.push("x".repeat(257));
+            }
+            state.record_harvest(epoch, partial, None, false);
+        }
+
+        assert_eq!(
+            state.harvested_identities(),
+            vec![
+                "new-peer".to_string(),
+                "working-a".to_string(),
+                "working-b".to_string(),
+            ]
+        );
+        assert_eq!(state.harvested_identity_overlong_count(), 1);
+        assert_eq!(state.harvested_identity_overflow_count(), 0);
+    }
+
+    /// A producer missed by `>= HARVESTED_IDENTITY_STALE_PASSES` complete
+    /// announce harvests whose demand GETs still succeed (`ACK_ENABLED`) is
+    /// never evicted, while a truly departed producer (neither announcing nor
+    /// acking) is evicted and replaced. An ack from an unknown peer never
+    /// inserts into the harvested identity set.
+    #[test]
+    fn successful_demand_get_acks_preserve_working_producer_across_missed_complete_harvests() {
+        let state = DemandGetState::default();
+        state.add_topic("/imu".to_string());
+        let epoch = state.identity_epoch();
+
+        // Fill all 256 slots: peer-0000 (working stream missed by announces),
+        // peer-0001 (truly departed), and peer-0002..peer-0255 (announcing).
+        let initial: Vec<String> = (0..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        state.record_harvest(epoch, initial, None, true);
+        assert_eq!(state.harvested_identity_count(), 256);
+
+        // Unknown peer acking must not insert into harvested identities.
+        state.record_ack("unannounced-peer", "/imu", ACK_ENABLED);
+        assert!(!state
+            .harvested_identities()
+            .contains(&"unannounced-peer".to_string()));
+
+        let mut announcing: Vec<String> = (2..HARVESTED_IDENTITIES_CAP)
+            .map(|i| format!("peer-{i:04}"))
+            .collect();
+        announcing.push("replacement-peer".to_string());
+
+        // Across HARVESTED_IDENTITY_STALE_PASSES + 1 complete harvests that
+        // omit both peer-0000 and peer-0001, peer-0000 keeps acking demand
+        // GETs with ACK_ENABLED while peer-0001 is silent.
+        for _ in 0..=HARVESTED_IDENTITY_STALE_PASSES {
+            state.record_ack("peer-0000", "/imu", ACK_ENABLED);
+            state.record_harvest(epoch, announcing.clone(), None, true);
+        }
+
+        let ids = state.identities.lock().unwrap().key_set();
+        assert_eq!(ids.len(), 256);
+        assert!(
+            ids.contains("peer-0000"),
+            "working producer kept alive by ACK_ENABLED must not be evicted"
+        );
+        assert!(
+            !ids.contains("peer-0001"),
+            "departed producer with neither announce nor ack must be reclaimed"
+        );
+        assert!(
+            ids.contains("replacement-peer"),
+            "replacement producer must claim the departed producer's slot"
+        );
     }
 
     /// Two producers on one topic each get their own latch: both refusals are

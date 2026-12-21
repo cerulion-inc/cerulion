@@ -380,11 +380,15 @@ spill lifetime, repeat views, state refusal and allocation-detector controls.
 - The demander's harvested producer identity set (`DemandGetState.identities` in
   `transport/network.rs`) is bounded in COUNT (`HARVESTED_IDENTITIES_CAP`, 256) and byte
   LENGTH (`HARVESTED_IDENTITY_MAX_LEN`, 256 bytes, the ack peer set's limit), and reclaims
-  entries absent for `HARVESTED_IDENTITY_STALE_PASSES` (3) consecutive successful harvests
+  entries absent for `HARVESTED_IDENTITY_STALE_PASSES` (3) consecutive complete harvests
   so departed or withdrawn producers cannot permanently block replacement streams while
-  partial harvests do not prematurely evict healthy producers. Self-identity filtering runs
-  first; an identity already in the set is idempotent at the cap. Any refused identity is
-  counted (`harvested_identity_overflow_count` and `harvested_identity_overlong_count` on
+  partial harvests do not prematurely evict healthy producers. Incomplete or timed-out
+  announce harvests (`query_announce_entries_with_completeness`) never advance the
+  staleness counter or evict entries, and successful demand-GET grants (`ACK_ENABLED` in
+  `record_ack`) refresh an already-harvested producer's liveness so working streams are
+  never evicted. Self-identity filtering runs first; an identity already in the set is
+  idempotent at the cap. Any refused identity is counted
+  (`harvested_identity_overflow_count` and `harvested_identity_overlong_count` on
   `DemandGetState` and `GatewayRuntime`) and reported through a shared `FailureRegimeLatch`
   (`harvested_identity_overflow_latch`).
 - Three older latches predate the shared machine, each serving one site:
