@@ -72,6 +72,10 @@ pub(super) struct Timeline {
     pub unmapped_local_client_topics: BTreeSet<String>,
     pub split_clock: bool,
     pub has_shared_wait_set: bool,
+    /// Canonical namespace -> recorded normalized tf2 listener FQNs in that namespace.
+    pub recorded_tf2_by_ns: BTreeMap<String, Vec<String>>,
+    /// Recorded normalized tf2 listener FQN -> set of `(EntityKind, topic)` endpoints.
+    pub tf2_signatures: BTreeMap<String, BTreeSet<(EntityKind, String)>>,
 }
 
 impl Timeline {
@@ -79,6 +83,8 @@ impl Timeline {
         let has_shared_wait_set =
             super::super::log::LaneMap::from_records(&log.records).has_shared();
         let mut nodes = BTreeSet::new();
+        let mut recorded_tf2_by_ns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut tf2_signatures: BTreeMap<String, BTreeSet<(EntityKind, String)>> = BTreeMap::new();
         let mut owner_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut normalizer = super::super::node_name::NodeNormalizer::default();
         let mut endpoints = BTreeMap::new();
@@ -97,6 +103,12 @@ impl Timeline {
                 } => {
                     let (canon_name, fqn) = normalizer.register_node(name, namespace);
                     nodes.insert(fqn.clone());
+                    if super::super::node_name::is_normalized_tf2_listener_leaf(&canon_name) {
+                        let ns =
+                            super::super::node_name::canonical_namespace(namespace).to_string();
+                        recorded_tf2_by_ns.entry(ns).or_default().push(fqn.clone());
+                        tf2_signatures.entry(fqn.clone()).or_default();
+                    }
                     owner_names
                         .entry(canon_name)
                         .or_default()
@@ -128,10 +140,13 @@ impl Timeline {
                         ));
                     };
                     let key = Endpoint {
-                        owner,
+                        owner: owner.clone(),
                         kind: e.kind,
                         topic: e.topic.clone(),
                     };
+                    if let Some(sig) = tf2_signatures.get_mut(&owner) {
+                        sig.insert((e.kind, e.topic.clone()));
+                    }
                     if endpoints.insert(key.clone(), e.id).is_some()
                         || by_id.insert(e.id, key.clone()).is_some()
                     {
@@ -154,6 +169,7 @@ impl Timeline {
         let mut graph = GraphStateAtK::default();
         let mut events = BTreeMap::new();
         let mut sent = BTreeMap::<EntityId, (u32, Vec<Option<Fingerprint>>)>::new();
+        let mut explicit_sent = BTreeMap::<(EntityId, i64), Option<Fingerprint>>::new();
         let mut unordered_requests = BTreeSet::new();
         let mut responses = Vec::new();
         let mut client_guids = BTreeMap::new();
@@ -214,6 +230,20 @@ impl Timeline {
                     graph.insert(g);
                     continue;
                 }
+                Record::RequestSeq {
+                    entity,
+                    seq,
+                    has_payload,
+                    len,
+                    hash,
+                    ..
+                } => {
+                    explicit_sent.insert(
+                        (entity, seq),
+                        has_payload.then_some(Fingerprint { hash, len }),
+                    );
+                    continue;
+                }
                 Record::Output(o) if o.ret == RMW_RET_OK => {
                     let fingerprint = o.has_payload.then_some(Fingerprint {
                         hash: o.hash,
@@ -247,13 +277,15 @@ impl Timeline {
         }
         let mut requests = BTreeMap::new();
         for (id, seq, response) in responses {
-            if unordered_requests.contains(&id) {
-                continue;
-            }
-            let index = seq.checked_sub(1).and_then(|n| usize::try_from(n).ok());
-            if let Some(fingerprint) =
+            let fingerprint = if let Some(&fp) = explicit_sent.get(&(id, seq)) {
+                fp
+            } else if unordered_requests.contains(&id) {
+                None
+            } else {
+                let index = seq.checked_sub(1).and_then(|n| usize::try_from(n).ok());
                 index.and_then(|i| sent.get(&id)?.1.get(i).copied().flatten())
-            {
+            };
+            if let Some(fingerprint) = fingerprint {
                 if requests
                     .insert(
                         (id, seq),
@@ -294,6 +326,8 @@ impl Timeline {
             unmapped_local_client_topics,
             split_clock,
             has_shared_wait_set,
+            recorded_tf2_by_ns,
+            tf2_signatures,
         })
     }
 
@@ -541,5 +575,108 @@ mod tests {
         })
         .expect("idle legacy client loads");
         assert!(idle.unmapped_local_client_topics.is_empty());
+    }
+
+    #[test]
+    fn shared_workers_sending_client_requests_match_responses_by_explicit_sequence_even_out_of_order(
+    ) {
+        use crate::replay::log::{OutputRec, TakeRec};
+        let guid = [0x77; 16];
+        let records = vec![
+            Record::Node {
+                k: 1,
+                name: "bt_navigator".into(),
+                namespace: "/".into(),
+            },
+            Record::Entity(EntityRec {
+                k: 2,
+                id: 1,
+                kind: EntityKind::Client,
+                name: "cli:/compute#0".into(),
+                topic: "/compute".into(),
+                node: "/bt_navigator".into(),
+            }),
+            Record::SharedWaitSet {
+                k: 3,
+                lane: 0,
+                thread: 5,
+            },
+            // Worker 5 appends seq=2 BEFORE Worker 0 appends seq=1 (concurrent
+            // sends on one client across shared wait-set worker threads).
+            Record::Output(OutputRec {
+                k: 10,
+                thread: 5,
+                entity: 1,
+                kind: OutputKind::Request,
+                ret: RMW_RET_OK,
+                has_payload: true,
+                len: 8,
+                hash: 0x2222,
+            }),
+            Record::RequestSeq {
+                k: 11,
+                entity: 1,
+                seq: 2,
+                has_payload: true,
+                len: 8,
+                hash: 0x2222,
+            },
+            Record::Output(OutputRec {
+                k: 12,
+                thread: 0,
+                entity: 1,
+                kind: OutputKind::Request,
+                ret: RMW_RET_OK,
+                has_payload: true,
+                len: 8,
+                hash: 0x1111,
+            }),
+            Record::RequestSeq {
+                k: 13,
+                entity: 1,
+                seq: 1,
+                has_payload: true,
+                len: 8,
+                hash: 0x1111,
+            },
+            Record::Take(TakeRec {
+                k: 20,
+                thread: 0,
+                entity: 1,
+                kind: TakeKind::Response,
+                ret: RMW_RET_OK,
+                taken: true,
+                seq: 1,
+                source_ts: 0,
+                received_ts: 0,
+                guid,
+                body: vec![1],
+            }),
+            Record::Take(TakeRec {
+                k: 21,
+                thread: 5,
+                entity: 1,
+                kind: TakeKind::Response,
+                ret: RMW_RET_OK,
+                taken: true,
+                seq: 2,
+                source_ts: 0,
+                received_ts: 0,
+                guid,
+                body: vec![2],
+            }),
+        ];
+        let tl = Timeline::from_log(LoadedLog {
+            header: dummy_header(),
+            ending: LogEnding::Complete,
+            records,
+        })
+        .expect("multi-worker client log loads");
+        let r1 = tl.requests.get(&(1, 1)).expect("seq 1 matched");
+        assert_eq!((r1.fingerprint.hash, r1.fingerprint.len), (0x1111, 8));
+        assert_eq!(r1.response, Pos::recorded(20));
+        let r2 = tl.requests.get(&(1, 2)).expect("seq 2 matched");
+        assert_eq!((r2.fingerprint.hash, r2.fingerprint.len), (0x2222, 8));
+        assert_eq!(r2.response, Pos::recorded(21));
     }
 }

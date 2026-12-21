@@ -1377,7 +1377,8 @@ whichever creates its entity first) and `gc#n` (guard creation order across the
 process, node graph guards included). `replay/node_name.rs` (`NodeNormalizer`)
 maps `tf2_ros::TransformListener` internal leaf node names matching
 `transform_listener_impl_<hex>` (valid ASCII hex suffix only) to deterministic
-per-namespace ordinals `transform_listener_impl#<n>` on both record and load, so
+per-namespace ordinals `transform_listener_impl.<n>` on both record and load
+(including state-hook anchor capture, planning, and restore), so
 ASLR pointer changes match across runs, multiple listeners in one process do not
 collide, non-hex suffixes stay verbatim, and existing recordings with raw hex
 names replay without re-recording. A replay maps each live entity to the
@@ -1502,7 +1503,7 @@ replays that behave the same write the same bytes.
 
 **Structural edit replay.** `ReplayMode::Edit` owns a separate `EditSession`. It checks the process format, program identity, ROS distribution and rmw build era, and reports changed arguments and library digests. `ReplayMode::Verify` uses the original player, gate and oracle. Both modes share the private transport namespace and the copy take bridge.
 
-Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `Pos { k, sub }` timeline releases successful takes at wait boundaries to bounded endpoint mailboxes. Destroying a handle removes its binding and inbox before the pointer is freed. Client replies require a matching live sequence and recorded request fingerprint. A log cannot resolve the request sequence from output order when several threads send on one client, so these requests stay unanswered. `decide` governs the start barrier, clock application turn, timer check and drain. A guard trigger wakes parked waits. Node graph guards carry the owning node in newer recordings. Older logs infer ownership from adjacent node and guard declarations. No recorded anonymous guard ID binds to a live guard. Graph counts use the latest recorded observation at or before `k`, with an explicit inferred or local result where history is absent.
+Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `Pos { k, sub }` timeline releases successful takes at wait boundaries to bounded endpoint mailboxes. Destroying a handle removes its binding and inbox before the pointer is freed. Client replies require a matching live sequence and recorded request fingerprint; format-2 recordings emit `Record::RequestSeq` (tag 14) with the actual request sequence number so replies still pair when multiple worker threads share a client (older logs without `RequestSeq` fall back to single-thread output order). When a namespace recorded two or more `TransformListener` nodes and an edit changes their count, `reconcile_tf2_listeners` matches surviving listeners by unique endpoints before releasing deliveries and refuses ambiguous edits. `decide` governs the start barrier, clock application turn, timer check and drain. A guard trigger wakes parked waits. Node graph guards carry the owning node in newer recordings. Older logs infer ownership from adjacent node and guard declarations. No recorded anonymous guard ID binds to a live guard. Graph counts use the latest recorded observation at or before `k`, with an explicit inferred or local result where history is absent.
 
 `BagFeed` reads finalized user frames. It uses shared clock anchors or a monotone source stamp hull and checks the selected subscription's schema and wire bounds before inserting frames after an anchor. `OutBag` copies staged frames only while capture is enabled and commits them only after a successful send. It stamps each frame from the calling thread's stimulus and counts sequence numbers per channel. RPC frames preserve the request sequence and use a stable client identity for captured local RPC traffic. The edit report records finalization separately. The process receives `SIGINT` after the report is written and the replay mutex is released. `ros2 run` supervises edit children in an owned process group.
 
@@ -1511,17 +1512,22 @@ Edit keys the live registry by `(node FQN, endpoint kind, resolved name)`. Its `
 `rmw_wait` on one wait set (`WaitSetData::replay_owner`): recording emits a format-2
 `Record::SharedWaitSet` (tag 9 on `rdl/process`, once per additional worker thread,
 0 bytes for single-threaded executors) instead of refusing. Replay merges those
-worker threads into one wait-set lane in `Schedule`, `TakeQueues`, and `Oracle`
-(while keeping per-thread output attribution in `Oracle::new_with_lanes` so
-overlapping recorded callbacks never mix outputs). When a sibling worker enters
-`rmw_wait` on a shared wait set while another worker of the same lane holds the
-replay token or waits in `take_turn`, `Gate` returns `Turn::YieldSibling` (and
-`EditSession` returns `Decision::Timeout` via `sibling_holds_token`) so rclcpp
-releases `wait_mutex_` without AB-BA deadlock while preserving the 5 s watchdog
-for genuine callback stalls. An rclpy `MultiThreadedExecutor` takes from a Python
-thread-pool worker that never calls `rmw_wait` while another thread waits; that
-shape (and serialized takes) still marks the log not replayable and refuses
-replay by cause.
+worker threads into one wait-set lane in `Schedule`, `TakeQueues`, `flashback::plan`,
+and `Oracle` (using O(W + T) per-entity wait matching, preserving every timeout wait
+boundary so non-publishing rcl timer checks still run, keeping per-thread output
+attribution in `Oracle::new_with_lanes`, and verifying cross-segment per-entity
+publish ordering so same-topic reorderings across concurrent callbacks never report
+`identical`). Because rclcpp serializes `rmw_wait` behind its private `wait_mutex_`,
+periodic state-hook anchor capture cannot observe cross-thread callback quiescence
+once a wait set is shared and is skipped with a warning (Flashback resumes via
+preroll). When a sibling worker enters `rmw_wait` on a shared wait set while another
+worker of the same lane holds the replay token or waits in `take_turn`, `Gate`
+returns `Turn::YieldSibling` (and `EditSession` returns `Decision::Timeout` via
+`sibling_holds_token`) immediately without sleeping while `wait_mutex_` is held,
+preventing AB-BA deadlock while preserving the 5 s watchdog for genuine callback
+stalls. An rclpy `MultiThreadedExecutor` takes from a Python thread-pool worker that
+never calls `rmw_wait` while another thread waits; that shape (and serialized takes)
+still marks the log not replayable and refuses replay by cause.
 
 **ABI.** No new export, no FFI signature change, no error-code change and no
 cdylib-loader symbol: `CERULION_ABI_VERSION` is unchanged and the Humble export

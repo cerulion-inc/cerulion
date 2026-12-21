@@ -36,6 +36,7 @@ const CASE_ENV: &str = "CER_RMW_MT_XPROC_CASE";
 const HEX_TAG_ENV: &str = "CER_RMW_MT_HEX_TAG";
 const MUTATE_ENV: &str = "CER_RMW_MT_MUTATE";
 const MARKER_DIR_ENV: &str = "CER_RMW_MT_MARKERS";
+const TRACE_ENV: &str = "CER_RMW_MT_TRACE_OUT";
 const RECORD_ENV: &str = "CERULION_RMW_DELIVERY_LOG";
 const REPLAY_ENV: &str = "CERULION_RMW_REPLAY";
 const REPLAY_MODE_ENV: &str = "CERULION_RMW_REPLAY_MODE";
@@ -106,6 +107,7 @@ impl Fixture {
         .env_remove(HEX_TAG_ENV)
         .env_remove(MUTATE_ENV)
         .env_remove(MARKER_DIR_ENV)
+        .env_remove(TRACE_ENV)
         .env_remove(RECORD_ENV)
         .env_remove(REPLAY_ENV)
         .env_remove(REPLAY_MODE_ENV)
@@ -257,6 +259,67 @@ fn wait_marker(name: &str) {
     }
 }
 
+/// Thread-safe trace collector written to `CER_RMW_MT_TRACE_OUT` so tests can
+/// assert exact literal delivered inputs and published outputs.
+struct TraceLog {
+    entries: Mutex<Vec<String>>,
+}
+
+impl TraceLog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push(&self, kind: &str, topic: &str, val: i64) {
+        self.entries
+            .lock()
+            .unwrap()
+            .push(format!("{kind}:{topic}:{val}"));
+    }
+
+    fn flush_env(&self) {
+        if let Ok(path) = std::env::var(TRACE_ENV) {
+            let lines = self.entries.lock().unwrap().join("\n");
+            fs::write(path, lines).unwrap();
+        }
+    }
+}
+
+fn read_trace_values(path: &Path, kind: &str, topic: &str) -> Vec<i64> {
+    let prefix = format!("{kind}:{topic}:");
+    fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("missing trace {}: {e}", path.display()))
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .map(|s| s.parse::<i64>().unwrap())
+        .collect()
+}
+
+fn verdict_ready(verdict_path: &Path) -> bool {
+    File::open(verdict_path)
+        .ok()
+        .and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
+        .is_some_and(|v| v["verdict"].as_str().is_some_and(|s| s != "running"))
+}
+
+/// In verify replay, drain any trailing recorded timeout waits until the
+/// player writes its final verdict (no longer `"running"`).
+unsafe fn drain_until_verdict(ws: *mut ffi::rmw_wait_set_t, subs: &[*mut ffi::rmw_subscription_t]) {
+    let Ok(log_str) = std::env::var(REPLAY_ENV) else {
+        return;
+    };
+    let verdict_path = append_suffix(Path::new(&log_str), ".verdict.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = wait_subs(ws, subs, 10);
+        if verdict_ready(&verdict_path) || Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
 fn qos() -> ffi::rmw_qos_profile_t {
     ffi::rmw_qos_profile_t {
         history: ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST,
@@ -275,7 +338,7 @@ fn int64_ts() -> *const ffi::rosidl_message_type_support_t {
     let member = Box::leak(Box::new(
         ffi::rosidl_typesupport_introspection_c__MessageMember {
             name_: c"data".as_ptr(),
-            type_id_: 8, // ROS_TYPE_INT64
+            type_id_: rmw_cerulion::type_bridge::ros_type::INT64,
             offset_: 0,
             ..Default::default()
         },
@@ -462,6 +525,8 @@ fn child_mt_rmw_process() {
             "produce_mt_shared_ws" => produce_mt_shared_ws(),
             "mt_leftover_take" => run_mt_leftover_take(),
             "produce_mt_leftover" => produce_mt_leftover(),
+            "mt_sibling_timer" => run_mt_sibling_timer(),
+            "produce_mt_sibling_timer" => produce_mt_sibling_timer(),
             "mt_unwaited_taker" => run_mt_unwaited_taker(),
             "produce_mt_unwaited_taker" => produce_mt_unwaited_taker(),
             other => panic!("unknown child case: {other}"),
@@ -505,13 +570,16 @@ unsafe fn run_tf2_single() {
     let ws = rmw_create_wait_set(&mut ctx, 4);
     assert!(!ws.is_null());
 
+    let trace = TraceLog::new();
     let mut got = 0usize;
     let deadline = Instant::now() + Duration::from_secs(10);
     while got < 6 {
         let (ret, ready) = wait_subs(ws, &[tf_sub], 50);
         if ret == RMW_RET_OK && !ready.is_empty() {
             while let Some(val) = take_i64(tf_sub) {
+                trace.push("take", "/tf", val);
                 publish_i64(out_pub, val + 1);
+                trace.push("pub", "/out", val + 1);
                 got += 1;
                 if got == 6 {
                     break;
@@ -523,10 +591,11 @@ unsafe fn run_tf2_single() {
             "timed out after {got}/6 messages"
         );
     }
+    trace.flush_env();
     if recording {
         touch_marker("done");
     } else {
-        let _ = wait_subs(ws, &[tf_sub], 10);
+        drain_until_verdict(ws, &[tf_sub]);
     }
 
     assert_eq!(rmw_destroy_publisher(planner, out_pub), RMW_RET_OK);
@@ -581,9 +650,11 @@ unsafe fn run_tf2_multi_ns() {
     let ws = rmw_create_wait_set(&mut ctx, 8);
     let subs = [sub0, sub1, sub_ns];
     let pubs = [pub0, pub1, pub_ns];
+    let pub_names = ["/out_0", "/out_1", "/out_ns"];
     let offsets = [100i64, 200, 300];
     let mut received = [0usize; 3];
     let rounds = 4usize;
+    let trace = TraceLog::new();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while received.iter().any(|&c| c < rounds) {
@@ -594,7 +665,9 @@ unsafe fn run_tf2_multi_ns() {
                     let Some(v) = take_i64(subs[idx]) else {
                         break;
                     };
+                    trace.push("take", pub_names[idx], v);
                     publish_i64(pubs[idx], v + offsets[idx]);
+                    trace.push("pub", pub_names[idx], v + offsets[idx]);
                     received[idx] += 1;
                 }
             }
@@ -604,6 +677,7 @@ unsafe fn run_tf2_multi_ns() {
             "timed out waiting for multi-listener messages, received={received:?}"
         );
     }
+    trace.flush_env();
     if recording {
         touch_marker("done");
     } else if edit_mode {
@@ -612,7 +686,7 @@ unsafe fn run_tf2_multi_ns() {
             let _ = wait_subs(ws, &subs, 20);
         }
     } else {
-        let _ = wait_subs(ws, &subs, 10);
+        drain_until_verdict(ws, &subs);
     }
 
     for (n, s, p) in [(l0, sub0, pub0), (l1, sub1, pub1), (l_ns, sub_ns, pub_ns)] {
@@ -733,10 +807,21 @@ unsafe fn run_mt_shared_ws() {
     let started_marked = Arc::new(AtomicBool::new(false));
     let worker_waits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let overlap_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    // Model rclcpp's two MutuallyExclusive callback groups (one for /in_a, one
+    // for /in_b): callbacks on /in_a and /in_b run concurrently across workers,
+    // while two callbacks on the same subscription never overtake each other.
+    let cb_group_locks = Arc::new([Mutex::new(()), Mutex::new(())]);
 
     let subs = [SendPtr(sub_a), SendPtr(sub_b)];
     let pubs = [SendPtr(pub_a), SendPtr(pub_b)];
     let ws_ptr = SendPtr(ws);
+    let trace = TraceLog::new();
+    let verdict_path: Arc<Option<PathBuf>> = Arc::new(
+        (!recording && !edit_mode)
+            .then(|| std::env::var(REPLAY_ENV).ok())
+            .flatten()
+            .map(|p| append_suffix(Path::new(&p), ".verdict.json")),
+    );
 
     let mut workers = Vec::new();
     for worker_id in 0..2usize {
@@ -746,13 +831,20 @@ unsafe fn run_mt_shared_ws() {
         let started_marked = Arc::clone(&started_marked);
         let worker_waits = Arc::clone(&worker_waits);
         let overlap_state = Arc::clone(&overlap_state);
+        let cb_group_locks = Arc::clone(&cb_group_locks);
+        let trace = Arc::clone(&trace);
+        let verdict_path = Arc::clone(&verdict_path);
         workers.push(std::thread::spawn(move || {
             let sub_slice = [subs[0].get(), subs[1].get()];
             let deadline = Instant::now() + Duration::from_secs(12);
-            let mut ran_callback = false;
-            while (!stop.load(Ordering::Acquire) || (!recording && !edit_mode && ran_callback))
-                && Instant::now() < deadline
-            {
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Acquire) {
+                    match verdict_path.as_ref() {
+                        Some(vp) if verdict_ready(vp) => break,
+                        None => break,
+                        Some(_) => {}
+                    }
+                }
                 let picked = {
                     let mut ready_q = wait_mutex.lock().unwrap();
                     if let Some(idx) = ready_q.pop_front() {
@@ -771,7 +863,6 @@ unsafe fn run_mt_shared_ws() {
                             }
                         }
                         let (ret, ready) = wait_subs(ws_ptr.get(), &sub_slice, 20);
-                        ran_callback = false;
                         if ret == RMW_RET_OK {
                             for idx in ready {
                                 ready_q.push_back(idx);
@@ -787,9 +878,11 @@ unsafe fn run_mt_shared_ws() {
                     std::thread::yield_now();
                     continue;
                 };
-                // Outside wait_mutex: take and execute callback.
+                // Outside wait_mutex: acquire this subscription's MutuallyExclusive
+                // callback group, take, and execute callback.
+                let _group_guard = cb_group_locks[idx].lock().unwrap();
                 if let Some(val) = take_i64(sub_slice[idx]) {
-                    ran_callback = true;
+                    trace.push("take", if idx == 0 { "/in_a" } else { "/in_b" }, val);
                     if recording && idx == 0 && val == 10 {
                         // Hold callback A open until sibling worker enters
                         // rmw_wait on the SAME wait set, then publish while
@@ -814,6 +907,7 @@ unsafe fn run_mt_shared_ws() {
                         val + if idx == 0 { 1 } else { 2 }
                     };
                     publish_i64(pubs[idx].get(), out_val);
+                    trace.push("pub", if idx == 0 { "/out_a" } else { "/out_b" }, out_val);
                     let prev = done_count.fetch_add(1, Ordering::AcqRel);
                     if !edit_mode && prev + 1 >= total_msgs {
                         stop.store(true, Ordering::Release);
@@ -826,6 +920,7 @@ unsafe fn run_mt_shared_ws() {
     for w in workers {
         w.join().unwrap();
     }
+    trace.flush_env();
     assert_eq!(
         done_count.load(Ordering::Acquire),
         total_msgs,
@@ -840,7 +935,7 @@ unsafe fn run_mt_shared_ws() {
         );
         touch_marker("done");
     } else if !edit_mode {
-        let _ = wait_subs(ws, &[sub_a, sub_b], 10);
+        drain_until_verdict(ws, &[sub_a, sub_b]);
     }
 
     assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
@@ -887,6 +982,7 @@ unsafe fn run_mt_leftover_take() {
     let pub_b = make_pub(node, "/out_b", ts);
     let ws = rmw_create_wait_set(&mut ctx, 8);
 
+    let trace = TraceLog::new();
     if recording {
         wait_marker("batch1");
         let (ret, ready) = wait_subs(ws, &[sub_a, sub_b], 1000);
@@ -894,23 +990,30 @@ unsafe fn run_mt_leftover_take() {
         assert_eq!(ready, vec![0, 1], "both subs must be ready in one wait");
         // Worker 0 takes /in_a and publishes /out_a.
         let va = take_i64(sub_a).expect("take /in_a");
+        trace.push("take", "/in_a", va);
         publish_i64(pub_a, va + 1);
+        trace.push("pub", "/out_a", va + 1);
         // Worker 1 takes leftover /in_b BEFORE calling rmw_wait, publishes
         // /out_b, and THEN calls rmw_wait on the SAME shared wait set `ws`.
         let sb = SendPtr(sub_b);
         let pb = SendPtr(pub_b);
         let wsp = SendPtr(ws);
         let sa = SendPtr(sub_a);
+        let t_w1 = Arc::clone(&trace);
         let w1 = std::thread::spawn(move || {
             let vb = take_i64(sb.get()).expect("leftover take /in_b");
+            t_w1.push("take", "/in_b", vb);
             publish_i64(pb.get(), vb + 2);
+            t_w1.push("pub", "/out_b", vb + 2);
             touch_marker("batch2");
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let (ret, ready) = wait_subs(wsp.get(), &[sa.get(), sb.get()], 50);
                 if ret == RMW_RET_OK && ready.contains(&0) {
                     let va2 = take_i64(sa.get()).expect("take second /in_a");
+                    t_w1.push("take", "/in_a", va2);
                     publish_i64(pb.get(), va2 + 3);
+                    t_w1.push("pub", "/out_b", va2 + 3);
                     break;
                 }
                 assert!(
@@ -920,6 +1023,7 @@ unsafe fn run_mt_leftover_take() {
             }
         });
         w1.join().unwrap();
+        trace.flush_env();
         touch_marker("done");
     } else {
         // Replay with 2 worker threads sharing `ws` behind `wait_mutex`.
@@ -928,14 +1032,23 @@ unsafe fn run_mt_leftover_take() {
         let subs = [SendPtr(sub_a), SendPtr(sub_b)];
         let pubs = [SendPtr(pub_a), SendPtr(pub_b)];
         let wsp = SendPtr(ws);
+        let verdict_path = Arc::new(append_suffix(
+            Path::new(&std::env::var(REPLAY_ENV).unwrap()),
+            ".verdict.json",
+        ));
         let mut workers = Vec::new();
         for _ in 0..2 {
             let wm = Arc::clone(&wait_mutex);
             let d = Arc::clone(&done);
+            let t_w = Arc::clone(&trace);
+            let vp = Arc::clone(&verdict_path);
             workers.push(std::thread::spawn(move || {
                 let s = [subs[0].get(), subs[1].get()];
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while d.load(Ordering::Acquire) < 3 && Instant::now() < deadline {
+                while Instant::now() < deadline {
+                    if d.load(Ordering::Acquire) >= 3 && verdict_ready(&vp) {
+                        break;
+                    }
                     let picked = {
                         let mut q = wm.lock().unwrap();
                         if let Some(i) = q.pop_front() {
@@ -952,15 +1065,19 @@ unsafe fn run_mt_leftover_take() {
                     };
                     if let Some(i) = picked {
                         if let Some(v) = take_i64(s[i]) {
-                            let (p, out) = match (i, v) {
-                                (0, 11) => (pubs[0].get(), v + 1),
-                                (1, 22) => (pubs[1].get(), v + 2),
-                                (0, 33) => (pubs[1].get(), v + 3),
+                            t_w.push("take", if i == 0 { "/in_a" } else { "/in_b" }, v);
+                            let (p, p_topic, out) = match (i, v) {
+                                (0, 11) => (pubs[0].get(), "/out_a", v + 1),
+                                (1, 22) => (pubs[1].get(), "/out_b", v + 2),
+                                (0, 33) => (pubs[1].get(), "/out_b", v + 3),
                                 other => panic!("unexpected replay take {other:?}"),
                             };
                             publish_i64(p, out);
+                            t_w.push("pub", p_topic, out);
                             d.fetch_add(1, Ordering::AcqRel);
                         }
+                    } else {
+                        std::thread::yield_now();
                     }
                 }
             }));
@@ -968,8 +1085,143 @@ unsafe fn run_mt_leftover_take() {
         for w in workers {
             w.join().unwrap();
         }
+        trace.flush_env();
         assert_eq!(done.load(Ordering::Acquire), 3);
-        let _ = wait_subs(ws, &[sub_a, sub_b], 10);
+        drain_until_verdict(ws, &[sub_a, sub_b]);
+    }
+
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+unsafe fn produce_mt_sibling_timer() {
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "timer_stimulus", "/");
+    let pub_a = make_pub(node, "/in_a", ts);
+    let pub_b = make_pub(node, "/in_b", ts);
+    wait_matched(pub_a, 1);
+    wait_matched(pub_b, 1);
+    publish_i64(pub_a, 10);
+    wait_marker("timeout_observed");
+    publish_i64(pub_b, 100);
+    wait_marker("done");
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_b), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+/// Regression for sibling timeout preservation: while Worker 0 is busy in
+/// `/in_a`'s callback, Worker 1 times out on the shared wait set and runs a
+/// non-publishing timer callback that mutates internal state (`timer_bonus = 50`).
+/// A subsequent `/in_b` callback publishes `100 + timer_bonus = 150` on `/out_b`.
+/// Preserving the sibling timeout boundary ensures replay runs the timer check
+/// and publishes `150` identically.
+unsafe fn run_mt_sibling_timer() {
+    let recording = std::env::var_os(RECORD_ENV).is_some();
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "bt_timer_node", "/");
+    let sub_a = make_sub(node, "/in_a", ts);
+    let sub_b = make_sub(node, "/in_b", ts);
+    let pub_a = make_pub(node, "/out_a", ts);
+    let pub_b = make_pub(node, "/out_b", ts);
+    let ws = rmw_create_wait_set(&mut ctx, 8);
+    let trace = TraceLog::new();
+
+    if recording {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (ret, ready) = wait_subs(ws, &[sub_a, sub_b], 50);
+            if ret == RMW_RET_OK && ready.contains(&0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for /in_a");
+        }
+        let va = take_i64(sub_a).expect("take /in_a");
+        trace.push("take", "/in_a", va);
+        // While Worker 0 is STILL inside /in_a's callback (before publishing /out_a
+        // and before Worker 0's next wait), Worker 1 times out on the SAME shared
+        // wait set and fires a non-publishing timer setting `timer_bonus = 50`.
+        let timer_bonus = Arc::new(AtomicUsize::new(0));
+        let bonus_w1 = Arc::clone(&timer_bonus);
+        let wsp = SendPtr(ws);
+        let sa = SendPtr(sub_a);
+        let sb = SendPtr(sub_b);
+        let w1 = std::thread::spawn(move || {
+            let (ret, ready) = wait_subs(wsp.get(), &[sa.get(), sb.get()], 20);
+            assert_eq!(ret, ffi::RMW_RET_TIMEOUT);
+            assert!(ready.is_empty());
+            // Non-publishing timer callback: mutates internal state only.
+            bonus_w1.store(50, Ordering::Release);
+            touch_marker("timeout_observed");
+        });
+        w1.join().unwrap();
+        publish_i64(pub_a, va + 1);
+        trace.push("pub", "/out_a", va + 1);
+
+        // Now receive /in_b and publish `val + timer_bonus = 150`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (ret, ready) = wait_subs(ws, &[sub_a, sub_b], 50);
+            if ret == RMW_RET_OK && ready.contains(&1) {
+                let vb = take_i64(sub_b).expect("take /in_b");
+                trace.push("take", "/in_b", vb);
+                let out = vb + timer_bonus.load(Ordering::Acquire) as i64;
+                publish_i64(pub_b, out);
+                trace.push("pub", "/out_b", out);
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for /in_b");
+        }
+        trace.flush_env();
+        touch_marker("done");
+    } else {
+        // Replay with a single worker on the shared wait set: when `rmw_wait`
+        // returns `RMW_RET_TIMEOUT` after `/in_a` has been processed, the
+        // non-publishing timer fires (`timer_bonus = 50`). If the sibling
+        // timeout unit had been elided, `timer_bonus` would remain 0 and
+        // `/out_b` would publish 100 instead of 150!
+        let mut seen_a = false;
+        let mut timer_bonus: i64 = 0;
+        let mut done_b = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done_b {
+            let (ret, ready) = wait_subs(ws, &[sub_a, sub_b], 50);
+            if ret == ffi::RMW_RET_TIMEOUT && seen_a {
+                timer_bonus = 50;
+            } else if ret == RMW_RET_OK {
+                for idx in ready {
+                    if idx == 0 {
+                        if let Some(va) = take_i64(sub_a) {
+                            trace.push("take", "/in_a", va);
+                            publish_i64(pub_a, va + 1);
+                            trace.push("pub", "/out_a", va + 1);
+                            seen_a = true;
+                        }
+                    } else if let Some(vb) = take_i64(sub_b) {
+                        trace.push("take", "/in_b", vb);
+                        let out = vb + timer_bonus;
+                        publish_i64(pub_b, out);
+                        trace.push("pub", "/out_b", out);
+                        done_b = true;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "replay timed out");
+        }
+        trace.flush_env();
+        drain_until_verdict(ws, &[sub_a, sub_b]);
     }
 
     assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
@@ -1042,16 +1294,30 @@ unsafe fn run_mt_unwaited_taker() {
 fn tf2_listener_single_namespaced_and_multiple_instances_replay_identically() {
     // 1. Single listener with different ASLR hex pointer across runs.
     let f = Fixture::new("tf2-single");
+    let t_rec = f.path.join("tf2-single-rec.trace");
+    let t_rep = f.path.join("tf2-single-rep.trace");
     let log = f.record_with_producer(
         "tf2_single",
         "produce_tf2_single",
-        &[(HEX_TAG_ENV, "555556a4a180".into())],
+        &[
+            (HEX_TAG_ENV, "555556a4a180".into()),
+            (TRACE_ENV, t_rec.display().to_string()),
+        ],
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "take", "/tf"),
+        vec![10, 20, 30, 40, 50, 60]
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "pub", "/out"),
+        vec![11, 21, 31, 41, 51, 61]
     );
     f.run_expect(
         "tf2_single",
         &[
             (REPLAY_ENV, log.display().to_string()),
             (HEX_TAG_ENV, "5555559e19e0".into()),
+            (TRACE_ENV, t_rep.display().to_string()),
         ],
         true,
     );
@@ -1059,10 +1325,19 @@ fn tf2_listener_single_namespaced_and_multiple_instances_replay_identically() {
     assert_eq!(v["verdict"], "identical", "{v:#}");
     assert_eq!(v["takes_not_replayed"], 0, "{v:#}");
     assert_eq!(v["outputs_compared"], 6, "{v:#}");
+    assert_eq!(
+        read_trace_values(&t_rep, "take", "/tf"),
+        vec![10, 20, 30, 40, 50, 60]
+    );
+    assert_eq!(
+        read_trace_values(&t_rep, "pub", "/out"),
+        vec![11, 21, 31, 41, 51, 61]
+    );
 
     // 2. Two root-namespace listeners + one namespaced listener in one process,
     // verified in both verify mode and edit mode.
     let f2 = Fixture::new("tf2-multi");
+    let t2_rep = f2.path.join("tf2-multi-rep.trace");
     let log2 = f2.record_with_producer(
         "tf2_multi_ns",
         "produce_tf2_multi_ns",
@@ -1073,6 +1348,7 @@ fn tf2_listener_single_namespaced_and_multiple_instances_replay_identically() {
         &[
             (REPLAY_ENV, log2.display().to_string()),
             (HEX_TAG_ENV, "7fffdead".into()),
+            (TRACE_ENV, t2_rep.display().to_string()),
         ],
         true,
     );
@@ -1080,6 +1356,18 @@ fn tf2_listener_single_namespaced_and_multiple_instances_replay_identically() {
     assert_eq!(v2["verdict"], "identical", "{v2:#}");
     assert_eq!(v2["takes_not_replayed"], 0, "{v2:#}");
     assert_eq!(v2["outputs_compared"], 12, "{v2:#}");
+    assert_eq!(
+        read_trace_values(&t2_rep, "pub", "/out_0"),
+        vec![101, 102, 103, 104]
+    );
+    assert_eq!(
+        read_trace_values(&t2_rep, "pub", "/out_1"),
+        vec![201, 202, 203, 204]
+    );
+    assert_eq!(
+        read_trace_values(&t2_rep, "pub", "/out_ns"),
+        vec![301, 302, 303, 304]
+    );
 
     f2.run_expect(
         "tf2_multi_ns",
@@ -1164,13 +1452,38 @@ fn tf2_listener_non_hex_suffix_and_genuine_mismatches_are_refused() {
 #[serial]
 fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence_and_edits() {
     let f = Fixture::new("mt-shared");
-    let log = f.record_with_producer("mt_shared_ws", "produce_mt_shared_ws", &[]);
+    let t_rec = f.path.join("mt-shared-rec.trace");
+    let log = f.record_with_producer(
+        "mt_shared_ws",
+        "produce_mt_shared_ws",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "take", "/in_a"),
+        vec![10, 20, 30, 40]
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "take", "/in_b"),
+        vec![100, 200, 300, 400]
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "pub", "/out_a"),
+        vec![11, 21, 31, 41]
+    );
+    assert_eq!(
+        read_trace_values(&t_rec, "pub", "/out_b"),
+        vec![102, 202, 302, 402]
+    );
 
-    // Repeat deterministic verify replay twice.
+    // Repeat deterministic verify replay twice and assert literal values.
     for run_idx in 1..=2 {
+        let t_rep = f.path.join(format!("mt-shared-rep-{run_idx}.trace"));
         f.run_expect(
             "mt_shared_ws",
-            &[(REPLAY_ENV, log.display().to_string())],
+            &[
+                (REPLAY_ENV, log.display().to_string()),
+                (TRACE_ENV, t_rep.display().to_string()),
+            ],
             true,
         );
         let v = read_verdict(&log);
@@ -1182,15 +1495,33 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
             v["units_served"], v["units_recorded"],
             "run {run_idx}: {v:#}"
         );
+        assert_eq!(
+            read_trace_values(&t_rep, "take", "/in_a"),
+            vec![10, 20, 30, 40]
+        );
+        assert_eq!(
+            read_trace_values(&t_rep, "take", "/in_b"),
+            vec![100, 200, 300, 400]
+        );
+        assert_eq!(
+            read_trace_values(&t_rep, "pub", "/out_a"),
+            vec![11, 21, 31, 41]
+        );
+        assert_eq!(
+            read_trace_values(&t_rep, "pub", "/out_b"),
+            vec![102, 202, 302, 402]
+        );
     }
 
     // Divergence control: mutating /out_b callback output must be caught and
     // attributed to the exact node and topic.
+    let t_mut = f.path.join("mt-shared-mut.trace");
     f.run_expect(
         "mt_shared_ws",
         &[
             (REPLAY_ENV, log.display().to_string()),
             (MUTATE_ENV, "1".into()),
+            (TRACE_ENV, t_mut.display().to_string()),
         ],
         true,
     );
@@ -1199,35 +1530,90 @@ fn shared_wait_set_multithreaded_executor_replays_identically_detects_divergence
     assert!(v_div["input_mismatch"].is_null(), "{v_div:#}");
     assert_eq!(v_div["culprit"]["node"], "/bt_navigator", "{v_div:#}");
     assert_eq!(v_div["culprit"]["topic"], "/out_b", "{v_div:#}");
+    assert_eq!(
+        read_trace_values(&t_mut, "pub", "/out_b"),
+        vec![102, 1199, 302, 402]
+    );
 
     // Edit replay on the same shared wait-set recording completes cleanly
     // without AB-BA deadlock on wait_mutex.
+    let t_edit = f.path.join("mt-shared-edit.trace");
     f.run_expect(
         "mt_shared_ws",
         &[
             (REPLAY_ENV, log.display().to_string()),
             (REPLAY_MODE_ENV, "edit".into()),
+            (TRACE_ENV, t_edit.display().to_string()),
         ],
         true,
     );
     let report = read_edit_report(&log);
     assert_eq!(report["status"], "complete", "{report:#}");
+    assert_eq!(
+        read_trace_values(&t_edit, "pub", "/out_a"),
+        vec![11, 21, 31, 41]
+    );
+    assert_eq!(
+        read_trace_values(&t_edit, "pub", "/out_b"),
+        vec![102, 202, 302, 402]
+    );
 }
 
 #[test]
 #[serial]
 fn shared_wait_set_leftover_ready_take_before_first_wait_replays_identically() {
     let f = Fixture::new("mt-leftover");
+    let t_rep = f.path.join("mt-leftover-rep.trace");
     let log = f.record_with_producer("mt_leftover_take", "produce_mt_leftover", &[]);
     f.run_expect(
         "mt_leftover_take",
-        &[(REPLAY_ENV, log.display().to_string())],
+        &[
+            (REPLAY_ENV, log.display().to_string()),
+            (TRACE_ENV, t_rep.display().to_string()),
+        ],
         true,
     );
     let v = read_verdict(&log);
     assert_eq!(v["verdict"], "identical", "{v:#}");
     assert_eq!(v["takes_not_replayed"], 0, "{v:#}");
     assert_eq!(v["outputs_compared"], 3, "{v:#}");
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_a"), vec![11, 33]);
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_b"), vec![22]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_a"), vec![12]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_b"), vec![24, 36]);
+}
+
+#[test]
+#[serial]
+fn shared_wait_set_sibling_timeout_drives_non_publishing_timer_identically() {
+    let f = Fixture::new("mt-sibling-timer");
+    let t_rec = f.path.join("mt-timer-rec.trace");
+    let t_rep = f.path.join("mt-timer-rep.trace");
+    let log = f.record_with_producer(
+        "mt_sibling_timer",
+        "produce_mt_sibling_timer",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_a"), vec![11]);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out_b"), vec![150]);
+
+    f.run_expect(
+        "mt_sibling_timer",
+        &[
+            (REPLAY_ENV, log.display().to_string()),
+            (TRACE_ENV, t_rep.display().to_string()),
+        ],
+        true,
+    );
+    let v = read_verdict(&log);
+    assert_eq!(v["verdict"], "identical", "{v:#}");
+    assert_eq!(v["segments_divergent"], 0, "{v:#}");
+    assert_eq!(v["takes_not_replayed"], 0, "{v:#}");
+    assert_eq!(v["outputs_compared"], 2, "{v:#}");
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_a"), vec![10]);
+    assert_eq!(read_trace_values(&t_rep, "take", "/in_b"), vec![100]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_a"), vec![11]);
+    assert_eq!(read_trace_values(&t_rep, "pub", "/out_b"), vec![150]);
 }
 
 #[test]

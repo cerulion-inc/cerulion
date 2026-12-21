@@ -224,6 +224,23 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
     let mut nodes = Vec::new();
     let mut normalizer = super::node_name::NodeNormalizer::default();
     let lanes = super::log::LaneMap::from_records(&log.records);
+    let all_waits: Vec<WaitRec> = log
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Wait(w) => Some(w.clone()),
+            _ => None,
+        })
+        .collect();
+    let all_takes: Vec<TakeRec> = log
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Take(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    let matched_waits = super::gate::match_takes_to_waits(&all_waits, &all_takes, &lanes);
     let mut ctor = None;
     let mut index = FlashbackAnchorIndex {
         anchors: Vec::new(),
@@ -252,7 +269,10 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
                 previous_wait.insert(w.thread, w.k);
             }
             Record::Take(t) => {
-                let w = *previous_wait.get(&t.thread).unwrap_or(&t.k);
+                let w = matched_waits
+                    .get(&t.k)
+                    .copied()
+                    .unwrap_or_else(|| *previous_wait.get(&t.thread).unwrap_or(&t.k));
                 window.insert(t.k, w);
                 if t.taken
                     && entities
@@ -351,7 +371,14 @@ pub(super) fn plan(log: &LoadedLog, request: ResumeRequest) -> Result<ResumePlan
         pre_k: pre,
         open_k: open,
         verify_from_k: verify,
-        anchor: anchor.cloned(),
+        anchor: anchor.map(|a| {
+            let mut normalized = a.clone();
+            for s in &mut normalized.states {
+                s.node = normalizer.resolve_fqn(&s.node);
+            }
+            normalized.states.sort_by(|x, y| x.node.cmp(&y.node));
+            normalized
+        }),
         waiters: anchor.map_or_else(BTreeSet::new, |a| {
             if !a.waiters.is_empty() {
                 a.waiters
@@ -1118,6 +1145,239 @@ mod tests {
         assert_eq!(
             p.next_graph_before_open(6, GraphQuery::CountSubscribers, "/out", &mut cursor),
             Some((0, 2))
+        );
+    }
+
+    #[test]
+    fn tf2_listener_state_anchors_plan_and_normalize_across_new_and_legacy_logs() {
+        use super::super::log::NodeState;
+        use EntityKind::Subscription as S;
+        use TakeKind::Message as M;
+        let mk_anchor = |k, node_name: &str, live_name: &str| {
+            Record::Anchor(AnchorRec {
+                k,
+                thread: 0,
+                waiters: vec![0],
+                live_nodes: vec!["/planner_server".into(), live_name.into()],
+                ros_clock_ns: Some(10_000_000_000),
+                in_flight_requests: 0,
+                states: vec![
+                    NodeState {
+                        node: "/planner_server".into(),
+                        blob: vec![1],
+                        timers: vec![],
+                    },
+                    NodeState {
+                        node: node_name.into(),
+                        blob: vec![2],
+                        timers: vec![],
+                    },
+                ],
+            })
+        };
+        // New log: canonical node name in Record::Node AND AnchorRec.states.
+        let new_log = run(vec![
+            Record::Node {
+                k: 1,
+                name: "planner_server".into(),
+                namespace: "/".into(),
+            },
+            Record::Node {
+                k: 2,
+                name: "transform_listener_impl.0".into(),
+                namespace: "/".into(),
+            },
+            entity(3, 1, "/clock", S),
+            meta(4, 1, 0),
+            wait(5, &[1]),
+            take(6, 1, 10, M),
+            mk_anchor(
+                7,
+                "/transform_listener_impl.0",
+                "/transform_listener_impl.0",
+            ),
+            wait(8, &[1]),
+            take(9, 1, 20, M),
+        ]);
+        let p_new = plan(&new_log, request("anchor:0", "0")).expect("canonical tf2 anchor usable");
+        let a_new = p_new.anchor.expect("anchor");
+        let names_new: Vec<&str> = a_new.states.iter().map(|s| s.node.as_str()).collect();
+        assert_eq!(
+            names_new,
+            vec!["/planner_server", "/transform_listener_impl.0"]
+        );
+
+        // Legacy log: raw hex pointer in Record::Node, live_nodes, and states.
+        let legacy_log = run(vec![
+            Record::Node {
+                k: 1,
+                name: "planner_server".into(),
+                namespace: "/".into(),
+            },
+            Record::Node {
+                k: 2,
+                name: "transform_listener_impl_555556a4a180".into(),
+                namespace: "/".into(),
+            },
+            entity(3, 1, "/clock", S),
+            meta(4, 1, 0),
+            wait(5, &[1]),
+            take(6, 1, 10, M),
+            mk_anchor(
+                7,
+                "/transform_listener_impl_555556a4a180",
+                "/transform_listener_impl_555556a4a180",
+            ),
+            wait(8, &[1]),
+            take(9, 1, 20, M),
+        ]);
+        let p_legacy =
+            plan(&legacy_log, request("anchor:0", "0")).expect("legacy tf2 anchor usable");
+        let a_legacy = p_legacy.anchor.expect("anchor");
+        let names_legacy: Vec<&str> = a_legacy.states.iter().map(|s| s.node.as_str()).collect();
+        assert_eq!(
+            names_legacy,
+            vec!["/planner_server", "/transform_listener_impl.0"]
+        );
+    }
+
+    #[test]
+    fn shared_lane_resume_primes_retained_delivery_taken_by_sibling_before_its_first_wait() {
+        use EntityKind::Subscription as S;
+        use TakeKind::Message as M;
+        const CLOCK: EntityId = 1;
+        const RETAINED: EntityId = 2;
+        const OTHER: EntityId = 3;
+        let clock_body = |sec: i32| {
+            let mut b = sec.to_le_bytes().to_vec();
+            b.extend(0u32.to_le_bytes());
+            b
+        };
+        let log = run(vec![
+            entity(1, CLOCK, "/clock", S),
+            meta(2, CLOCK, 0),
+            entity(3, RETAINED, "/map", S),
+            Record::EntityMeta {
+                k: 4,
+                id: RETAINED,
+                thread: 0,
+                durability: crate::ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+                depth: 1,
+                schema_hash: 0,
+                aux_schema_hash: 0,
+            },
+            entity(5, OTHER, "/in", S),
+            meta(6, OTHER, 0),
+            // Clock at t=1s on thread 2.
+            Record::Wait(WaitRec {
+                k: 10,
+                thread: 2,
+                ret: 0,
+                timeout_ns: 0,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            }),
+            Record::Take(TakeRec {
+                k: 11,
+                thread: 2,
+                entity: CLOCK,
+                kind: M,
+                ret: 0,
+                taken: true,
+                seq: 1,
+                source_ts: 0,
+                received_ts: 0,
+                guid: [0; 16],
+                body: clock_body(1),
+            }),
+            // Worker 0 waits on shared wait set and sees BOTH [OTHER, RETAINED] ready.
+            Record::Wait(WaitRec {
+                k: 12,
+                thread: 0,
+                ret: 0,
+                timeout_ns: 0,
+                attached: vec![OTHER, RETAINED],
+                ready: vec![OTHER, RETAINED],
+            }),
+            // Worker 0 takes OTHER.
+            Record::Take(TakeRec {
+                k: 13,
+                thread: 0,
+                entity: OTHER,
+                kind: M,
+                ret: 0,
+                taken: true,
+                seq: 1,
+                source_ts: 0,
+                received_ts: 0,
+                guid: [0; 16],
+                body: vec![1],
+            }),
+            // Worker 5 takes leftover RETAINED BEFORE Worker 5's first rmw_wait!
+            Record::Take(TakeRec {
+                k: 14,
+                thread: 5,
+                entity: RETAINED,
+                kind: M,
+                ret: 0,
+                taken: true,
+                seq: 1,
+                source_ts: 0,
+                received_ts: 0,
+                guid: [0; 16],
+                body: vec![9, 9],
+            }),
+            // Worker 5 now joins the shared wait set (lane 0).
+            Record::SharedWaitSet {
+                k: 15,
+                lane: 0,
+                thread: 5,
+            },
+            Record::Wait(WaitRec {
+                k: 16,
+                thread: 5,
+                ret: 0,
+                timeout_ns: 0,
+                attached: vec![OTHER, RETAINED],
+                ready: vec![],
+            }),
+            // Later clock tick at t=20s (resume target).
+            Record::Wait(WaitRec {
+                k: 20,
+                thread: 2,
+                ret: 0,
+                timeout_ns: 0,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            }),
+            Record::Take(TakeRec {
+                k: 21,
+                thread: 2,
+                entity: CLOCK,
+                kind: M,
+                ret: 0,
+                taken: true,
+                seq: 2,
+                source_ts: 0,
+                received_ts: 0,
+                guid: [0; 16],
+                body: clock_body(20),
+            }),
+        ]);
+        let p = plan(&log, request("20", "0")).expect("shared-lane preroll plan succeeds");
+        let prime_wait = p
+            .waits
+            .iter()
+            .find(|w| w.k == 12)
+            .expect("serving wait k=12 must be preserved for retained sibling delivery");
+        assert!(
+            prime_wait.ready.contains(&RETAINED),
+            "serving wait k=12 must keep RETAINED ready: {:?}",
+            prime_wait.ready
+        );
+        assert!(
+            p.takes.iter().any(|t| t.k == 14 && t.entity == RETAINED),
+            "retained sibling take k=14 must be kept in plan.takes"
         );
     }
 }

@@ -54,7 +54,7 @@ pub(crate) const CHUNK_BYTES: usize = 1024 * 1024;
 pub(crate) type EntityId = u32;
 
 /// What an entity is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub(crate) enum EntityKind {
     Subscription = 1,
@@ -317,6 +317,14 @@ pub(crate) enum Record {
         lane: u32,
         thread: u32,
     },
+    RequestSeq {
+        k: u64,
+        entity: EntityId,
+        seq: i64,
+        has_payload: bool,
+        len: u32,
+        hash: u64,
+    },
     Anchor(AnchorRec),
     NotReplayable {
         k: u64,
@@ -342,6 +350,7 @@ const TAG_WAIT: u8 = 10;
 const TAG_TAKE: u8 = 11;
 const TAG_OUTPUT: u8 = 12;
 const TAG_GRAPH: u8 = 13;
+const TAG_REQUEST_SEQ: u8 = 14;
 
 /// Canonical wait-set lane mapping for recorded threads.
 ///
@@ -441,7 +450,7 @@ impl Record {
             | Record::Trailer(_) => 0,
             Record::Wait(_) => 1,
             Record::Take(_) | Record::Graph(_) => 2,
-            Record::Output(_) => 3,
+            Record::Output(_) | Record::RequestSeq { .. } => 3,
         }
     }
 
@@ -454,6 +463,7 @@ impl Record {
             | Record::EntityMeta { k, .. }
             | Record::ClientGuid { k, .. }
             | Record::SharedWaitSet { k, .. }
+            | Record::RequestSeq { k, .. }
             | Record::NotReplayable { k, .. } => *k,
             Record::Anchor(a) => a.k,
             Record::Entity(e) => e.k,
@@ -472,6 +482,7 @@ impl Record {
             | Record::EntityMeta { k, .. }
             | Record::ClientGuid { k, .. }
             | Record::SharedWaitSet { k, .. }
+            | Record::RequestSeq { k, .. }
             | Record::NotReplayable { k, .. } => *k = key,
             Record::Anchor(a) => a.k = key,
             Record::Entity(e) => e.k = key,
@@ -535,6 +546,22 @@ impl Record {
                 w.u64(*k);
                 w.u32(*lane);
                 w.u32(*thread);
+            }
+            Record::RequestSeq {
+                k,
+                entity,
+                seq,
+                has_payload,
+                len,
+                hash,
+            } => {
+                w.u8(TAG_REQUEST_SEQ);
+                w.u64(*k);
+                w.u32(*entity);
+                w.i64(*seq);
+                w.u8(*has_payload as u8);
+                w.u32(*len);
+                w.u64(*hash);
             }
             Record::Anchor(a) => {
                 w.u8(TAG_ANCHOR);
@@ -781,6 +808,14 @@ impl Record {
                     answer: r.u64()?,
                 })
             }
+            TAG_REQUEST_SEQ if version >= 2 => Record::RequestSeq {
+                k: r.u64()?,
+                entity: r.u32()?,
+                seq: r.i64()?,
+                has_payload: r.flag()?,
+                len: r.u32()?,
+                hash: r.u64()?,
+            },
             other => return Err(format!("unknown record tag {other}")),
         };
         if r.at != buf.len() {
@@ -1280,6 +1315,14 @@ mod tests {
                 lane: 0,
                 thread: 5,
             },
+            Record::RequestSeq {
+                k: 0,
+                entity: 1,
+                seq: 42,
+                has_payload: true,
+                len: 16,
+                hash: 0xfeed_face_cafe_babe,
+            },
             Record::Anchor(AnchorRec {
                 k: 0,
                 thread: 1,
@@ -1363,6 +1406,10 @@ mod tests {
             .unwrap_err()
             .contains("unknown record tag"));
         node[1] = TAG_WAIT_SET_THREAD;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        node[1] = TAG_REQUEST_SEQ;
         assert!(Record::decode(&node)
             .unwrap_err()
             .contains("unknown record tag"));

@@ -9,8 +9,8 @@
 //! bind the listener's subscriptions.
 //!
 //! Normalization maps each `transform_listener_impl_<hex>` leaf name (in any
-//! namespace) to a deterministic per-namespace ordinal `transform_listener_impl#<n>`
-//! (`#` is outside the ROS 2 node-name alphabet, so a canonical name never
+//! namespace) to a deterministic per-namespace ordinal `transform_listener_impl.<n>`
+//! (`.` is outside the ROS 2 node-name alphabet, so a canonical name never
 //! collides with a user node). Running the same normalizer over both recorded
 //! logs and live replay sessions makes existing recordings with raw hex names
 //! replay cleanly without re-recording, while disambiguating multiple
@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 const TF2_LISTENER_PREFIX: &str = "transform_listener_impl_";
-const TF2_LISTENER_CANONICAL_PREFIX: &str = "transform_listener_impl#";
+const TF2_LISTENER_CANONICAL_PREFIX: &str = "transform_listener_impl.";
 
 /// Join a ROS 2 namespace and leaf node name into a fully qualified name.
 pub(crate) fn join_node(namespace: &str, name: &str) -> String {
@@ -32,12 +32,20 @@ pub(crate) fn join_node(namespace: &str, name: &str) -> String {
 
 /// Canonical namespace key for per-namespace ordinal assignment (`""` and `"/"`
 /// both map to `"/"`; trailing slashes on non-root namespaces are stripped).
-fn canonical_namespace(namespace: &str) -> &str {
+pub(crate) fn canonical_namespace(namespace: &str) -> &str {
     let trimmed = namespace.trim_end_matches('/');
     if trimmed.is_empty() {
         "/"
     } else {
         trimmed
+    }
+}
+
+/// Split a fully qualified node name into `(canonical_namespace, leaf)`.
+pub(crate) fn split_fqn(fqn: &str) -> (&str, &str) {
+    match fqn.rsplit_once('/') {
+        Some((ns, leaf)) => (canonical_namespace(ns), leaf),
+        None => ("/", fqn),
     }
 }
 
@@ -51,14 +59,14 @@ pub(crate) fn is_tf2_listener_leaf(name: &str) -> bool {
 }
 
 /// Returns `true` when `name` is an already-normalized tf2 listener leaf name
-/// (`transform_listener_impl#<digits>`).
+/// (`transform_listener_impl.<digits>`).
 pub(crate) fn is_normalized_tf2_listener_leaf(name: &str) -> bool {
     name.strip_prefix(TF2_LISTENER_CANONICAL_PREFIX)
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Returns `true` when `fqn` has a tf2 listener leaf (either raw `<hex>` or
-/// already normalized `#<n>`).
+/// already normalized `.<n>`).
 pub(crate) fn is_tf2_listener_fqn(fqn: &str) -> bool {
     let leaf = fqn.rsplit('/').next().unwrap_or(fqn);
     is_tf2_listener_leaf(leaf) || is_normalized_tf2_listener_leaf(leaf)
@@ -68,7 +76,7 @@ pub(crate) fn is_tf2_listener_fqn(fqn: &str) -> bool {
 /// names.
 ///
 /// Multiple `TransformListener` nodes in the same namespace receive distinct
-/// sequential ordinals (`#0`, `#1`, ...). Listeners in different namespaces
+/// sequential ordinals (`.0`, `.1`, ...). Listeners in different namespaces
 /// preserve their namespace and are numbered independently per namespace.
 #[derive(Default)]
 pub(crate) struct NodeNormalizer {
@@ -116,7 +124,7 @@ impl NodeNormalizer {
     ///
     /// For format-1 logs, a raw tf2 listener short name resolves to its
     /// canonical FQN so listeners in different namespaces never collide on
-    /// short leaf `#0`.
+    /// short leaf `.0`.
     pub(crate) fn resolve_recorded_owner(&self, raw_owner: &str) -> String {
         if raw_owner.starts_with('/') {
             self.resolve_fqn(raw_owner)
@@ -150,7 +158,7 @@ mod tests {
             "transform_listener_impl_0x5555",
             "transform_listener_impl_1234_extra",
             "my_transform_listener_impl_5555",
-            "transform_listener_impl#0",
+            "transform_listener_impl.0",
             "planner_server",
         ] {
             assert!(!is_tf2_listener_leaf(no), "unexpected match for {no}");
@@ -167,29 +175,29 @@ mod tests {
         assert_eq!(
             n.register_node("transform_listener_impl_5555559e19e0", "/"),
             (
-                "transform_listener_impl#0".into(),
-                "/transform_listener_impl#0".into()
+                "transform_listener_impl.0".into(),
+                "/transform_listener_impl.0".into()
             )
         );
         assert_eq!(
             n.register_node("transform_listener_impl_555556a4a180", "/"),
             (
-                "transform_listener_impl#1".into(),
-                "/transform_listener_impl#1".into()
+                "transform_listener_impl.1".into(),
+                "/transform_listener_impl.1".into()
             )
         );
         assert_eq!(
             n.register_node("transform_listener_impl_7f0011223344", "/global_costmap"),
             (
-                "transform_listener_impl#0".into(),
-                "/global_costmap/transform_listener_impl#0".into()
+                "transform_listener_impl.0".into(),
+                "/global_costmap/transform_listener_impl.0".into()
             )
         );
         assert_eq!(
             n.register_node("transform_listener_impl_7f0099887766", "/local_costmap"),
             (
-                "transform_listener_impl#0".into(),
-                "/local_costmap/transform_listener_impl#0".into()
+                "transform_listener_impl.0".into(),
+                "/local_costmap/transform_listener_impl.0".into()
             )
         );
         assert_eq!(
@@ -201,25 +209,25 @@ mod tests {
         );
         assert_eq!(
             n.resolve_fqn("/transform_listener_impl_5555559e19e0"),
-            "/transform_listener_impl#0"
+            "/transform_listener_impl.0"
         );
         assert_eq!(
             n.resolve_fqn("/transform_listener_impl_555556a4a180"),
-            "/transform_listener_impl#1"
+            "/transform_listener_impl.1"
         );
         assert_eq!(
             n.resolve_fqn("/global_costmap/transform_listener_impl_7f0011223344"),
-            "/global_costmap/transform_listener_impl#0"
+            "/global_costmap/transform_listener_impl.0"
         );
         // Format-1 short names resolve to canonical FQNs so cross-namespace
         // listeners never collide.
         assert_eq!(
             n.resolve_recorded_owner("transform_listener_impl_7f0011223344"),
-            "/global_costmap/transform_listener_impl#0"
+            "/global_costmap/transform_listener_impl.0"
         );
         assert_eq!(
             n.resolve_recorded_owner("transform_listener_impl_7f0099887766"),
-            "/local_costmap/transform_listener_impl#0"
+            "/local_costmap/transform_listener_impl.0"
         );
         assert_eq!(
             n.resolve_recorded_owner("transform_listener_impl_custom"),
@@ -231,14 +239,22 @@ mod tests {
     fn already_normalized_names_pass_through_unchanged() {
         let mut n = NodeNormalizer::default();
         assert_eq!(
-            n.register_node("transform_listener_impl#0", "/"),
+            n.register_node("transform_listener_impl.0", "/"),
             (
-                "transform_listener_impl#0".into(),
-                "/transform_listener_impl#0".into()
+                "transform_listener_impl.0".into(),
+                "/transform_listener_impl.0".into()
             )
         );
-        assert!(is_tf2_listener_fqn("/transform_listener_impl#0"));
-        assert!(is_tf2_listener_fqn("/ns/transform_listener_impl#1"));
+        assert!(is_tf2_listener_fqn("/transform_listener_impl.0"));
+        assert!(is_tf2_listener_fqn("/ns/transform_listener_impl.1"));
         assert!(!is_tf2_listener_fqn("/transform_listener_impl_custom"));
+        assert_eq!(
+            split_fqn("/transform_listener_impl.0"),
+            ("/", "transform_listener_impl.0")
+        );
+        assert_eq!(
+            split_fqn("/global_costmap/transform_listener_impl.0"),
+            ("/global_costmap", "transform_listener_impl.0")
+        );
     }
 }

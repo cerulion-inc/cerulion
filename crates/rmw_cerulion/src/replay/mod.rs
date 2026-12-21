@@ -1239,10 +1239,11 @@ fn output_impl(
     };
     match m {
         Mode::Record(r) => {
+            let entity = r.entity_id(key);
             let rec = OutputRec {
                 k: 0,
                 thread: thread_ix(),
-                entity: r.entity_id(key),
+                entity,
                 kind,
                 ret,
                 has_payload,
@@ -1250,6 +1251,18 @@ fn output_impl(
                 hash,
             };
             r.append(Record::Output(rec));
+            if kind == OutputKind::Request && ret == ffi::RMW_RET_OK {
+                if let Some(seq) = sequence() {
+                    r.append(Record::RequestSeq {
+                        k: 0,
+                        entity,
+                        seq,
+                        has_payload,
+                        len,
+                        hash,
+                    });
+                }
+            }
         }
         Mode::Replay(p) => {
             let out = Out {
@@ -1374,6 +1387,10 @@ pub(crate) struct Recorder {
     detector: Detector,
     /// `(lane, thread)` pairs already emitted as `Record::SharedWaitSet`.
     shared_wait_sets: Mutex<HashSet<(u32, u32)>>,
+    /// Set once any wait set has been shared across two threads.
+    has_shared_wait_set: AtomicBool,
+    /// Ensures the shared wait-set anchor-capture skip warning is logged once.
+    shared_anchor_warned: AtomicBool,
     /// Threads that took without holding the Python GIL and before calling
     /// `rmw_wait` (cleared if the thread later calls `rmw_wait`).
     unwaited_takers: Mutex<HashMap<u32, usize>>,
@@ -1458,6 +1475,8 @@ impl Recorder {
             registry: Mutex::new(Registry::default()),
             detector: Detector::default(),
             shared_wait_sets: Mutex::new(HashSet::new()),
+            has_shared_wait_set: AtomicBool::new(false),
+            shared_anchor_warned: AtomicBool::new(false),
             unwaited_takers: Mutex::new(HashMap::new()),
             not_replayable: AtomicBool::new(false),
             clock: Mutex::new((0, 0)),
@@ -1722,7 +1741,32 @@ impl Recorder {
             .unwrap_or_else(|e| e.into_inner());
         b.completed_wait.entry(thread).or_default();
         b.in_wait += 1;
-        if timeout_ns == 0 || b.in_wait != b.completed_wait.len() || !state_hooks::registered() {
+        if !state_hooks::registered() {
+            return;
+        }
+        // rclcpp::MultiThreadedExecutor serializes `rmw_wait` behind its private
+        // `wait_mutex_`, so at most one worker of a shared wait set can be inside
+        // `rmw_wait` while sibling workers may still be mutating state inside
+        // callbacks. Skip state-hook anchor capture explicitly rather than
+        // capturing a racy state; Flashback resumes shared-lane logs via preroll.
+        if self.has_shared_wait_set.load(Ordering::Acquire) {
+            if !self.shared_anchor_warned.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "state hook anchor capture skipped on shared wait-set executor: sibling \
+                     workers serialize rmw_wait behind wait_mutex_, so callback quiescence \
+                     cannot be observed at the rmw boundary (Flashback resume will use preroll)"
+                );
+            }
+            return;
+        }
+        if timeout_ns == 0
+            || b.in_wait != b.completed_wait.len()
+            || !self
+                .unwaited_takers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
             return;
         }
         let clock = b.ros_ns;
@@ -1752,7 +1796,14 @@ impl Recorder {
             .live_nodes
             .clone();
         live_nodes.sort();
-        if let Some(states) = state_hooks::capture() {
+        if let Some(mut states) = state_hooks::capture() {
+            {
+                let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                for state in &mut states {
+                    state.node = reg.normalizer.resolve_fqn(&state.node);
+                }
+            }
+            states.sort_by(|a, b| a.node.cmp(&b.node));
             let mut latch = cerulion_core::transport::failure_regime_latch::lock_regime_latch(
                 &self.anchor_capture_failures,
             );
@@ -1844,6 +1895,7 @@ impl Recorder {
             .remove(&thread);
         self.clock_leave(true);
         if let WaitSetRole::Shared { lane } = self.detector.on_wait(owner, thread) {
+            self.has_shared_wait_set.store(true, Ordering::Release);
             let first = self
                 .shared_wait_sets
                 .lock()
@@ -2111,7 +2163,6 @@ impl Player {
         // elides or reorders a wait whose timer callback emitted outputs).
         let mut current_wait_k: HashMap<u32, Option<u64>> = HashMap::new();
         let mut wait_outputs: HashSet<u64> = HashSet::new();
-        let mut last_output_k: HashMap<u32, u64> = HashMap::new();
         for r in &log.records {
             match r {
                 Record::Wait(w) => {
@@ -2135,8 +2186,6 @@ impl Player {
                     if let Some(Some(wk)) = current_wait_k.get(&o.thread) {
                         wait_outputs.insert(*wk);
                     }
-                    let entry = last_output_k.entry(o.thread).or_default();
-                    *entry = (*entry).max(o.k);
                 }
                 Record::Graph(g) if resume.as_ref().is_none_or(|p| g.k >= p.open_k) => {
                     graphs.push(g.clone())
@@ -2187,14 +2236,8 @@ impl Player {
             waits = std::mem::take(&mut plan.waits);
             takes = std::mem::take(&mut plan.takes);
         }
-        let mut schedule = Schedule::build_with_lanes(
-            &waits,
-            &takes,
-            &clock_subs,
-            &lanes,
-            &wait_outputs,
-            &last_output_k,
-        );
+        let mut schedule =
+            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &lanes, &wait_outputs);
         let (prefix, gate) = if let Some(anchor) = resume.as_ref().and_then(|p| p.anchor.as_ref()) {
             let (prefix, suffix) = flashback::PrefixGate::split(&mut schedule, anchor.k);
             (Some(prefix), suffix)
@@ -2204,8 +2247,7 @@ impl Player {
         let torn = log.ending != LogEnding::Complete;
         let mut created: Vec<(u64, EntityId)> = rec_by_name.values().map(|e| (e.k, e.id)).collect();
         created.sort_unstable();
-        let mut oracle =
-            Oracle::new_with_lanes(&log.records, names, torn, &lanes, &schedule.elided_waits);
+        let mut oracle = Oracle::new_with_lanes(&log.records, names, torn, &lanes);
         if let Some(plan) = &resume {
             oracle.resume_open_k = Some(plan.open_k);
             oracle.verify_from_k = plan.verify_from_k;
@@ -2793,7 +2835,14 @@ impl Player {
                 }
                 let result = {
                     let _reset = RestoreReset(self);
-                    state_hooks::restore(&anchor.states).and_then(|()| self.seed_clients(plan))
+                    state_hooks::restore_with(&anchor.states, |raw| {
+                        self.registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .normalizer
+                            .resolve_fqn(raw)
+                    })
+                    .and_then(|()| self.seed_clients(plan))
                 };
                 st = self.lock();
                 if let Err(e) = result {
@@ -3665,10 +3714,112 @@ mod tests {
         let loaded = LoadedLog::read(&path).unwrap();
         let tl_nodes =
             edit::timeline_nodes_for_test(loaded).expect("legacy log loads in edit timeline");
-        assert!(tl_nodes.contains("/transform_listener_impl#0"));
-        assert!(tl_nodes.contains("/transform_listener_impl#1"));
-        assert!(tl_nodes.contains("/global_costmap/transform_listener_impl#0"));
+        assert!(tl_nodes.contains("/transform_listener_impl.0"));
+        assert!(tl_nodes.contains("/transform_listener_impl.1"));
+        assert!(tl_nodes.contains("/global_costmap/transform_listener_impl.0"));
         assert!(tl_nodes.contains("/transform_listener_impl_custom"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_wait_set_recorder_skips_state_hook_anchors_loudly_and_normalizes_listener_hooks() {
+        use std::ffi::{c_void, CString};
+
+        unsafe extern "C" fn capture_one(_: *mut c_void, out: *mut u8, cap: usize) -> isize {
+            if !out.is_null() && cap >= 1 {
+                *out = 42;
+            }
+            1
+        }
+        unsafe extern "C" fn restore_ok(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            _: *const log::TimerPhase,
+            _: usize,
+        ) -> bool {
+            if !ctx.is_null() && !data.is_null() && len == 1 {
+                *(ctx as *mut u8) = *data;
+            }
+            true
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "rmw-anchor-tf2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec_name = CString::new("/transform_listener_impl_55550000aaaa").unwrap();
+        let mut restored_val = 0u8;
+        let hooks = state_hooks::StateHooks {
+            version: 1,
+            shape: 0x1234,
+            context: (&mut restored_val as *mut u8).cast(),
+            capture: Some(capture_one),
+            restore: Some(restore_ok),
+            timers: None,
+        };
+        // SAFETY: valid C string and live hooks table, unregistered before return.
+        assert!(unsafe {
+            state_hooks::cerulion_rmw_register_state_hooks(rec_name.as_ptr(), &hooks)
+        });
+        let recorder = Recorder::start(&dir).expect("start recorder");
+        recorder.node("transform_listener_impl_55550000aaaa", "/");
+        recorder
+            .registry
+            .lock()
+            .unwrap()
+            .live_nodes
+            .push("/transform_listener_impl.0".into());
+
+        // Single-threaded phase: captures an anchor with canonical node name.
+        recorder.enter_wait(0, 1_000_000);
+        recorder.leave_wait(0);
+        assert!(!recorder.shared_anchor_warned.load(Ordering::Acquire));
+
+        // Once a wait set is shared, anchor capture is explicitly skipped and warned once.
+        recorder.has_shared_wait_set.store(true, Ordering::Release);
+        recorder.enter_wait(0, 1_000_000);
+        recorder.leave_wait(0);
+        assert!(
+            recorder.shared_anchor_warned.load(Ordering::Acquire),
+            "shared wait-set anchor skip must log its warning once"
+        );
+        let log_path = recorder.writer.lock().unwrap().path().to_path_buf();
+        recorder.finish();
+        // SAFETY: matches registration above.
+        assert!(unsafe { state_hooks::cerulion_rmw_unregister_state_hooks(rec_name.as_ptr()) });
+
+        let loaded = LoadedLog::read(&log_path).expect("read log");
+        let anchors: Vec<&log::AnchorRec> = loaded
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Anchor(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(anchors.len(), 1, "only the pre-shared anchor is captured");
+        assert_eq!(anchors[0].states[0].node, "/transform_listener_impl.0");
+
+        // Restore against a live process with a DIFFERENT ASLR hex pointer!
+        let live_name = CString::new("/transform_listener_impl_7fff9999bbbb").unwrap();
+        let mut live_norm = NodeNormalizer::default();
+        live_norm.register_node("transform_listener_impl_7fff9999bbbb", "/");
+        // SAFETY: valid C string and hooks table, unregistered immediately after.
+        assert!(unsafe {
+            state_hooks::cerulion_rmw_register_state_hooks(live_name.as_ptr(), &hooks)
+        });
+        state_hooks::restore_with(&anchors[0].states, |raw| live_norm.resolve_fqn(raw))
+            .expect("restore matches canonical anchor against different live hex pointer");
+        assert_eq!(restored_val, 42);
+        // SAFETY: matches registration above.
+        assert!(unsafe { state_hooks::cerulion_rmw_unregister_state_hooks(live_name.as_ptr()) });
 
         let _ = std::fs::remove_dir_all(&dir);
     }

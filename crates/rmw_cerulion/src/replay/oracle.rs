@@ -29,7 +29,7 @@
 //! after the process's first wait are counted as UNORDERED, and the verdict
 //! refuses the process by name rather than calling it identical.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -225,7 +225,16 @@ pub(crate) struct EntityNames {
 pub(crate) struct Oracle {
     names: EntityNames,
     excluded: HashSet<EntityId>,
+    lanes: LaneMap,
+    torn: bool,
     recorded: HashMap<(u32, u64), Vec<Out>>,
+    /// Per-entity recorded publish sequence on shared wait-set lanes in exact
+    /// recording `k` order as `(anchor_k, Out)`, so cross-segment same-topic
+    /// reorderings across concurrent sibling callbacks never report `identical`.
+    recorded_entity_order: BTreeMap<(u32, EntityId), Vec<(u64, Out)>>,
+    /// Per-entity replayed publish sequence on shared wait-set lanes in actual
+    /// replay emission order.
+    replayed_entity_order: BTreeMap<(u32, EntityId), Vec<(u64, Out)>>,
     anchors: HashMap<(u32, u64), AnchorInfo>,
     /// Recorded threads that ever waited or took (outputs of other threads are
     /// off-window and never compared).
@@ -240,8 +249,6 @@ pub(crate) struct Oracle {
     warmup_mismatch: Option<u64>,
     /// Torn log: every recorded thread's last event (open tail segments).
     tails: HashSet<u64>,
-    /// Empty in-flight sibling timeout waits elided from the schedule.
-    elided_waits: HashSet<u64>,
     /// Some live thread has waited.
     any_wait: bool,
     pub(crate) culprit: Option<Culprit>,
@@ -261,17 +268,17 @@ impl Oracle {
     /// the log did not close cleanly (see the module docs).
     #[cfg(test)]
     pub(crate) fn new(records: &[Record], names: EntityNames, torn: bool) -> Oracle {
-        Self::new_with_lanes(records, names, torn, &LaneMap::default(), &HashSet::new())
+        Self::new_with_lanes(records, names, torn, &LaneMap::default())
     }
 
     /// Build the recorded side, mapping sibling threads of a shared wait set
-    /// into one wait-set lane while preserving per-thread output attribution.
+    /// into one wait-set lane while preserving per-thread output attribution
+    /// and cross-segment per-entity publish ordering.
     pub(crate) fn new_with_lanes(
         records: &[Record],
         names: EntityNames,
         torn: bool,
         lanes: &LaneMap,
-        elided_waits: &HashSet<u64>,
     ) -> Oracle {
         let excluded: HashSet<EntityId> = names
             .topic
@@ -280,6 +287,7 @@ impl Oracle {
             .map(|(id, _)| *id)
             .collect();
         let mut recorded: HashMap<(u32, u64), Vec<Out>> = HashMap::new();
+        let mut recorded_entity_order: BTreeMap<(u32, EntityId), Vec<(u64, Out)>> = BTreeMap::new();
         let mut anchors = HashMap::new();
         let mut current: HashMap<u32, u64> = HashMap::new();
         let mut deliveries: HashMap<u32, usize> = HashMap::new();
@@ -321,7 +329,14 @@ impl Oracle {
                 Record::Output(o) => {
                     let lane = lanes.lane_of(o.thread);
                     let anchor = current.get(&o.thread).copied().unwrap_or(0);
-                    recorded.entry((lane, anchor)).or_default().push(Out::of(o));
+                    let out = Out::of(o);
+                    recorded.entry((lane, anchor)).or_default().push(out);
+                    if lanes.is_shared(lane) && anchor != 0 && !excluded.contains(&o.entity) {
+                        recorded_entity_order
+                            .entry((lane, o.entity))
+                            .or_default()
+                            .push((anchor, out));
+                    }
                 }
                 _ => {}
             }
@@ -334,7 +349,11 @@ impl Oracle {
         Oracle {
             names,
             excluded,
+            lanes: lanes.clone(),
+            torn,
             recorded,
+            recorded_entity_order,
+            replayed_entity_order: BTreeMap::new(),
             anchors,
             event_threads,
             visited: HashSet::new(),
@@ -346,7 +365,6 @@ impl Oracle {
             warmup_outputs: 0,
             warmup_mismatch: None,
             tails,
-            elided_waits: elided_waits.clone(),
             any_wait: false,
             culprit: None,
             input_mismatch: None,
@@ -474,6 +492,7 @@ impl Oracle {
             return;
         }
         let any_wait = self.any_wait;
+        let resume_open_k = self.resume_open_k;
         let seg = self.live.entry(live).or_default();
         if seg.rec_thread.is_none() {
             seg.pending_unmapped = true;
@@ -482,7 +501,21 @@ impl Oracle {
                 seg.late_entity.get_or_insert(out.entity);
             }
         }
+        let shared_entry = seg
+            .rec_thread
+            .filter(|&lane| {
+                self.lanes.is_shared(lane)
+                    && seg.anchor != 0
+                    && resume_open_k.is_none_or(|open| seg.anchor >= open)
+            })
+            .map(|lane| (lane, seg.anchor));
         seg.outs.push(out);
+        if let Some((lane, anchor)) = shared_entry {
+            self.replayed_entity_order
+                .entry((lane, out.entity))
+                .or_default()
+                .push((anchor, out));
+        }
     }
 
     /// An output on `live` after every segment was closed: counted as
@@ -614,11 +647,7 @@ impl Oracle {
         let missing = self
             .anchors
             .keys()
-            .filter(|key| {
-                (from..open).contains(&key.1)
-                    && !self.elided_waits.contains(&key.1)
-                    && !self.visited.contains(key)
-            })
+            .filter(|key| (from..open).contains(&key.1) && !self.visited.contains(key))
             .map(|key| key.1)
             .min();
         Some(
@@ -637,11 +666,92 @@ impl Oracle {
         )
     }
 
-    /// Close every open segment (replay end).
+    /// Close every open segment (replay end) and verify cross-segment same-topic
+    /// publish ordering on shared wait-set lanes.
     pub(crate) fn close_all(&mut self) {
         let keys: Vec<u32> = self.live.keys().copied().collect();
         for k in keys {
             self.close(k);
+        }
+        self.check_shared_entity_order();
+    }
+
+    /// Verify that for every entity on a shared wait-set lane, the cross-segment
+    /// sequence of published outputs observed in replay matches the exact order
+    /// recorded in the delivery log. Concurrent sibling callbacks that published
+    /// to the SAME topic in reverse take order cannot be reproduced identically
+    /// under serialized replay and must never report `identical`.
+    fn check_shared_entity_order(&mut self) {
+        if !self.inputs_ok {
+            return;
+        }
+        let open = self.resume_open_k.unwrap_or(0);
+        let mut entities: BTreeSet<(u32, EntityId)> = self
+            .recorded_entity_order
+            .keys()
+            .chain(self.replayed_entity_order.keys())
+            .copied()
+            .collect();
+        for (lane, entity) in std::mem::take(&mut entities) {
+            let rec_seq: Vec<(u64, Out)> = self
+                .recorded_entity_order
+                .get(&(lane, entity))
+                .map(|v| v.iter().copied().filter(|(a, _)| *a >= open).collect())
+                .unwrap_or_default();
+            let mut rep_seq: Vec<(u64, Out)> = self
+                .replayed_entity_order
+                .get(&(lane, entity))
+                .cloned()
+                .unwrap_or_default();
+            if self.torn && rep_seq.len() > rec_seq.len() {
+                rep_seq.truncate(rec_seq.len());
+            }
+            let rec_outs: Vec<Out> = rec_seq.iter().map(|(_, o)| *o).collect();
+            let rep_outs: Vec<Out> = rep_seq.iter().map(|(_, o)| *o).collect();
+            if rep_outs == rec_outs {
+                continue;
+            }
+            let at = rep_outs
+                .iter()
+                .zip(&rec_outs)
+                .position(|(a, b)| a != b)
+                .unwrap_or(rep_outs.len().min(rec_outs.len()));
+            let anchor = rep_seq
+                .get(at)
+                .map(|(a, _)| *a)
+                .into_iter()
+                .chain(rec_seq.get(at).map(|(a, _)| *a))
+                .min()
+                .unwrap_or(0);
+            if self.segments_divergent == 0 {
+                self.segments_divergent += 1;
+            }
+            if self.culprit.as_ref().is_some_and(|c| c.anchor_k <= anchor) {
+                continue;
+            }
+            let info = self
+                .anchors
+                .get(&(lane, anchor))
+                .copied()
+                .unwrap_or_default();
+            let lookup = |m: &HashMap<EntityId, String>| {
+                m.get(&entity)
+                    .cloned()
+                    .unwrap_or_else(|| "<an entity the recording does not have>".to_string())
+            };
+            self.culprit = Some(Culprit {
+                node: lookup(&self.names.node),
+                topic: lookup(&self.names.topic),
+                entity: lookup(&self.names.name),
+                what: "outputs reordered across concurrent shared wait-set callbacks".to_string(),
+                window: info.window,
+                delivery: info.delivery,
+                thread: lane,
+                anchor_k: anchor,
+                output_index: at,
+                recorded_outputs: rec_outs.len(),
+                replayed_outputs: rep_outs.len(),
+            });
         }
     }
 
@@ -786,11 +896,11 @@ mod tests {
                 body: vec![],
             })
         };
-        let o_rec = |k, thread, hash| {
+        let o_rec = |k, thread, entity, hash| {
             Record::Output(OutputRec {
                 k,
                 thread,
-                entity: OUT,
+                entity,
                 kind: OutputKind::Publish,
                 ret: 0,
                 has_payload: true,
@@ -798,18 +908,48 @@ mod tests {
                 hash,
             })
         };
-        // Thread 0 takes at k=2, thread 5 takes at k=4, then thread 5 publishes
-        // at k=5 and thread 0 publishes at k=6 (true overlap during recording).
-        let recs = vec![
+        const OUT2: EntityId = 3;
+        let mut names2 = names();
+        names2.name.insert(OUT2, "pub:/out2#0".into());
+        names2.topic.insert(OUT2, "/out2".into());
+        names2.node.insert(OUT2, "mixer".into());
+
+        // 1. Overlapping sibling callbacks publishing to DIFFERENT topics
+        // (OUT vs OUT2): segment attribution stays separate and per-topic
+        // order matches, so replay is identical.
+        let diff_topics = vec![
             w(1, 0),
             t(2, 0),
             w(3, 5),
             t(4, 5),
-            o_rec(5, 5, 500),
-            o_rec(6, 0, 100),
+            o_rec(5, 5, OUT2, 500),
+            o_rec(6, 0, OUT, 100),
         ];
-        // Clean replay on a single live worker (live 0 -> lane 0).
-        let mut o = Oracle::new_with_lanes(&recs, names(), false, &lanes, &HashSet::new());
+        let mut o = Oracle::new_with_lanes(&diff_topics, names2.clone(), false, &lanes);
+        o.map_thread(0, 0);
+        o.event(0, 1);
+        o.event(0, 2);
+        o.output(0, live(OUT, 100));
+        o.event(0, 3);
+        o.event(0, 4);
+        o.output(0, live(OUT2, 500));
+        o.close_all();
+        assert_eq!(o.culprit, None);
+        assert_eq!(o.segments_divergent, 0);
+        assert_eq!(o.segments_compared, 2);
+
+        // 2. Overlapping sibling callbacks publishing to the SAME topic (OUT)
+        // in reverse take order (500 at k=5, 100 at k=6): serialized replay
+        // emits 100 then 500, which MUST NOT report identical.
+        let same_topic_reordered = vec![
+            w(1, 0),
+            t(2, 0),
+            w(3, 5),
+            t(4, 5),
+            o_rec(5, 5, OUT, 500),
+            o_rec(6, 0, OUT, 100),
+        ];
+        let mut o = Oracle::new_with_lanes(&same_topic_reordered, names(), false, &lanes);
         o.map_thread(0, 0);
         o.event(0, 1);
         o.event(0, 2);
@@ -818,19 +958,22 @@ mod tests {
         o.event(0, 4);
         o.output(0, live(OUT, 500));
         o.close_all();
-        assert_eq!(o.culprit, None);
-        assert_eq!(o.segments_compared, 2);
+        assert_eq!(o.segments_divergent, 1);
+        let c = o.culprit.expect("same-topic reorder must name culprit");
+        assert_eq!(c.anchor_k, 2);
+        assert_eq!(c.topic, "/out");
+        assert!(c.what.contains("reordered"), "{c:?}");
 
-        // Divergent replay where two live workers close out of order (live 1
+        // 3. Divergent replay where two live workers close out of order (live 1
         // closes anchor 4 before live 0 closes anchor 2): earliest anchor (2)
         // must still be named as the culprit.
-        let mut o = Oracle::new_with_lanes(&recs, names(), false, &lanes, &HashSet::new());
+        let mut o = Oracle::new_with_lanes(&diff_topics, names2, false, &lanes);
         o.map_thread(0, 0);
         o.map_thread(1, 0);
         o.event(0, 2);
         o.output(0, live(OUT, 101)); // wrong
         o.event(1, 4);
-        o.output(1, live(OUT, 501)); // wrong
+        o.output(1, live(OUT2, 501)); // wrong
         o.event(1, 3); // closes live 1's anchor 4 first
         o.close_all(); // closes live 0's anchor 2 second
         let c = o.culprit.expect("culprit");
