@@ -46,7 +46,7 @@ In a real run on Cerulion 2.1.0, a recording replays byte for byte, then one cha
   </a>
 </p>
 
-[Watch the 60 second walkthrough: deterministic MCAP replay in CI](https://cerulion.com/guides/replay-mcap-in-ci). It replays the obstacle avoidance recording, changes one constant in the safety controller, and shows the replay exit 1 with the diverging topic, frame and byte.
+[Guide: replay an MCAP recording in CI and fail the build on divergence](https://cerulion.com/guides/replay-mcap-in-ci). The poster is from the 60 second walkthrough of the same obstacle avoidance replay: one changed constant in the safety controller, and the replay exits 1 naming the diverging topic, frame and byte.
 
 <a id="quickstart"></a>
 
