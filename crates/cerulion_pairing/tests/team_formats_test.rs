@@ -996,6 +996,34 @@ fn team_ca_profile_refusals() {
         Err(PairingError::TeamCaProfile(_))
     ));
     p.not_after = no_expiry;
+    // Non-critical basicConstraints (CA:true, pathLenConstraint:0) is refused.
+    let mut non_critical_bc = p.clone();
+    non_critical_bc.is_ca = rcgen::IsCa::NoCa;
+    non_critical_bc
+        .custom_extensions
+        .push(rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 19],
+            vec![0x30, 0x06, 0x01, 0x01, 0xFF, 0x02, 0x01, 0x00],
+        ));
+    let non_critical_bc_der = non_critical_bc.self_signed(&kp).unwrap().der().to_vec();
+    assert!(matches!(
+        check_team_ca(&non_critical_bc_der),
+        Err(PairingError::TeamCaProfile(_))
+    ));
+    // Non-critical keyUsage (keyCertSign + cRLSign) is refused.
+    let mut non_critical_ku = p.clone();
+    non_critical_ku.key_usages.clear();
+    non_critical_ku
+        .custom_extensions
+        .push(rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 15],
+            vec![0x03, 0x02, 0x01, 0x06],
+        ));
+    let non_critical_ku_der = non_critical_ku.self_signed(&kp).unwrap().der().to_vec();
+    assert!(matches!(
+        check_team_ca(&non_critical_ku_der),
+        Err(PairingError::TeamCaProfile(_))
+    ));
     let good = p.self_signed(&kp).unwrap().der().to_vec();
     assert_eq!(check_team_ca(&good).unwrap().generation, 2);
 }
