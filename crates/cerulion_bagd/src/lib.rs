@@ -9908,6 +9908,47 @@ fn rank_io(
     }
 }
 
+/// Choose between the anchor-trimmed trace and the untrimmed step-0 trace for a
+/// capture bag.
+///
+/// When an embedded anchor produced a trimmed trace that `judge` refused, and
+/// the untrimmed trace still begins at step 0 on every rank:
+/// - if `judge(&whole)` is `Ok(())`, carry `whole` with `Ok(())`;
+/// - if `judge(&whole)` fails with `ResimGap::FrameNotHeld`, carry `whole` and
+///   surface that `FrameNotHeld` refusal instead of reverting to the trimmed
+///   trace and reporting a misleading `RankedStarts` refusal;
+/// - for any other refusal on `whole`, keep the trimmed trace and its refusal.
+fn select_capture_trace_and_verdict(
+    anchor_report: &flashback_plane::AnchorReport,
+    trimmed: crate::trace_window::TrimmedTrace,
+    trimmed_verdict: Result<(), cerulion_core::flashback::resim::ResimGap>,
+    select_whole: impl FnOnce() -> crate::trace_window::TrimmedTrace,
+    judge: &impl Fn(
+        &crate::trace_window::TrimmedTrace,
+    ) -> Result<(), cerulion_core::flashback::resim::ResimGap>,
+) -> (
+    crate::trace_window::TrimmedTrace,
+    Result<(), cerulion_core::flashback::resim::ResimGap>,
+) {
+    match (anchor_report, trimmed_verdict) {
+        (flashback_plane::AnchorReport::Embedded { .. }, Err(trimmed_err)) => {
+            let whole = select_whole();
+            if whole.begins_at_step_zero() {
+                match judge(&whole) {
+                    Ok(()) => (whole, Ok(())),
+                    Err(err @ cerulion_core::flashback::resim::ResimGap::FrameNotHeld { .. }) => {
+                        (whole, Err(err))
+                    }
+                    Err(_) => (trimmed, Err(trimmed_err)),
+                }
+            } else {
+                (trimmed, Err(trimmed_err))
+            }
+        }
+        (_, verdict) => (trimmed, verdict),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn judge_capture_resimmable(
     trimmed: &crate::trace_window::TrimmedTrace,
@@ -17549,20 +17590,18 @@ impl Recorder {
         // not supported). When it refuses this one, and the WHOLE retention
         // still begins at step 0 on every rank, the replay can run from the
         // start instead, reading no checkpoint at all: the capture carries the
-        // whole trace, keeps its checkpoints, and states that verdict. Asked of
-        // the same judge, so a whole trace the replay would refuse too leaves
-        // the trim and its own refusal in place.
-        let whole_from_step_zero = match (&anchor_report, &trimmed_verdict) {
-            (flashback_plane::AnchorReport::Embedded { .. }, Err(_)) => {
-                let whole = plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids);
-                (whole.begins_at_step_zero() && judge(&whole).is_ok()).then_some(whole)
-            }
-            _ => None,
-        };
-        let (trimmed, resim) = match whole_from_step_zero {
-            Some(whole) => (whole, Ok(())),
-            None => (trimmed, trimmed_verdict),
-        };
+        // whole trace, keeps its checkpoints, and states that verdict. If the
+        // whole step-0 trace itself fails with `ResimGap::FrameNotHeld`, keep
+        // the whole trace and surface that `FrameNotHeld` refusal instead of
+        // reverting to the step-1-trimmed trace and reporting a misleading
+        // `RankedStarts` refusal.
+        let (trimmed, resim) = select_capture_trace_and_verdict(
+            &anchor_report,
+            trimmed,
+            trimmed_verdict,
+            || plane.select_trace_untrimmed(&trace_snapshot, &trim_node_ids),
+            &judge,
+        );
         let trace_records = trimmed.records.len();
         // The earlier handoff, with the seam it left OPEN now CLOSED.
         //
@@ -17973,11 +18012,33 @@ impl Recorder {
             }
             if move_out {
                 // Nothing else consumes this buffer, so it MOVES whole and the
-                // mark is trivially zero afterwards.
+                // mark is trivially zero afterwards. Window-only mode has no
+                // continuous writer thread (`flush_threaded` never runs), so
+                // commit per-tap health counters (`frames_recorded`,
+                // `frames_lost`, `gap_events`, headerless, and producer labels)
+                // right here as each batch enters the rolling window.
                 if tap.held.is_empty() {
                     continue;
                 }
-                plane.harvest(idx, now_ns, std::mem::take(&mut tap.held));
+                let batch = std::mem::take(&mut tap.held);
+                let mut headerless = 0u64;
+                let mut labels = 0u64;
+                for (header, origin, _payload) in batch.iter() {
+                    if origin.is_labeled() {
+                        labels += 1;
+                    }
+                    match header {
+                        Some((seq, _)) => tap.observe_committed_seq(seq),
+                        None => headerless += 1,
+                    }
+                }
+                tap.count += batch.len() as u64;
+                tap.producer_labels += labels;
+                if tap.producers.take_catch_up().is_some() {
+                    tap.label_catch_up = true;
+                }
+                note_headerless(tap, headerless);
+                plane.harvest(idx, now_ns, batch);
                 tap.window_harvested = 0;
             } else {
                 // A `--record` tap's staging is emptied at a FLUSH, not here, so
@@ -29931,6 +29992,99 @@ mod frame_coverage_judge_tests {
                 &held_frames_by_writer(frames, &first_origins),
             ),
         )
+    }
+
+    #[test]
+    fn whole_step_zero_frame_not_held_is_surfaced_instead_of_trimmed_ranked_starts() {
+        let records = lockstep();
+        let nodes = BTreeMap::from([(0u32, vec!["ticker".to_string(), "relay".to_string()])]);
+        let trimmed_step1 = trace_window::trim_to_anchor(
+            records.iter().copied(),
+            &BTreeMap::from([(0, 0)]),
+            &nodes,
+        );
+        let whole_step0 = trace_window::keep_all(records.iter().copied(), &nodes);
+        assert!(whole_step0.begins_at_step_zero());
+        assert!(!trimmed_step1.begins_at_step_zero());
+
+        let report = flashback_plane::AnchorReport::Embedded {
+            run_id: RUN,
+            step: 0,
+            nodes: 2,
+            complete: 2,
+            records: 2,
+            fit: anchor_window::AnchorFit::CoversTheClaimedWindow,
+            taken_at_ns: 0,
+            frames_before_anchor_ms: 0,
+            frames_missing_after_anchor_ms: 0,
+            per_rank: BTreeMap::new(),
+            missing_ranks: Vec::new(),
+        };
+        let ranked_err = ResimGap::RankedStarts {
+            starts: BTreeMap::new(),
+            frame_gap: None,
+        };
+        let frame_not_held_err = ResimGap::FrameNotHeld {
+            resume_step: 0,
+            gap: cerulion_core::flashback::resim::FrameGap {
+                step: 1,
+                writer: 42,
+                sequence: 1,
+                held_from: Some(cerulion_core::flashback::resim::HeldFrom {
+                    topic: TICKER_TOPIC.to_string(),
+                    first_sequence: 0,
+                }),
+            },
+        };
+
+        // Case 1: whole begins at step 0 and fails with FrameNotHeld -> carry
+        // whole and surface FrameNotHeld instead of RankedStarts.
+        let (chosen, verdict) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|t| {
+                assert!(t.begins_at_step_zero());
+                Err(frame_not_held_err.clone())
+            },
+        );
+        assert!(chosen.begins_at_step_zero());
+        assert_eq!(verdict, Err(frame_not_held_err));
+
+        // Case 2: whole begins at step 0 and passes -> carry whole and Ok(()).
+        let (chosen_ok, verdict_ok) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Ok(()),
+        );
+        assert!(chosen_ok.begins_at_step_zero());
+        assert_eq!(verdict_ok, Ok(()));
+
+        // Case 3: whole begins at step 0 but fails with a non-FrameNotHeld
+        // refusal -> keep the trimmed trace and its refusal.
+        let (chosen_other, verdict_other) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || whole_step0.clone(),
+            &|_| Err(ResimGap::NoBoundary),
+        );
+        assert!(!chosen_other.begins_at_step_zero());
+        assert_eq!(verdict_other, Err(ranked_err.clone()));
+
+        // Case 4: whole does NOT begin at step 0 -> keep the trimmed trace.
+        let (chosen_late, verdict_late) = select_capture_trace_and_verdict(
+            &report,
+            trimmed_step1.clone(),
+            Err(ranked_err.clone()),
+            || trimmed_step1.clone(),
+            &|_| unreachable!("judge must not be called when whole does not begin at step 0"),
+        );
+        assert!(!chosen_late.begins_at_step_zero());
+        assert_eq!(verdict_late, Err(ranked_err));
     }
 
     /// Step k reads sequence k (the lockstep shape), or the frame of step k - 1
