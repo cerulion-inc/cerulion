@@ -57,7 +57,8 @@ jobs:
           echo ""
           echo "=== ROUTE 1: tools/scripts/install_rust.sh (cerulion-install-rust) ==="
           T1=$(mktemp -d /tmp/repro-route1.XXXXXX)
-          HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH"             sh ./tools/scripts/install_rust.sh >"$T1/out" 2>"$T1/err"
+          HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH" \
+            sh ./tools/scripts/install_rust.sh >"$T1/out" 2>"$T1/err"
           RC1=$?
           echo "ROUTE 1 exit code: $RC1"
           echo "--- ROUTE 1 stdout ---"
@@ -68,7 +69,8 @@ jobs:
           ls -la "$T1/home/.cargo/bin" 2>&1 || true
           if [ -e "$T1/home/.cargo/bin/rustc" ] || [ -L "$T1/home/.cargo/bin/rustc" ]; then
             echo "--- Running CARGO_HOME/bin/rustc -vV ---"
-            HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH"               "$T1/home/.cargo/bin/rustc" -vV 2>&1 || echo "rustc proxy exit: $?"
+            HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH" \
+              "$T1/home/.cargo/bin/rustc" -vV 2>&1 || echo "rustc proxy exit: $?"
           fi
 
           echo ""
@@ -77,19 +79,18 @@ jobs:
           STEM="cerulion-v0.1.0-aarch64-apple-darwin"
           mkdir -p "$T2/fixture/v0.1.0" "$T2/fixture/$STEM" "$T2/install-dir"
           for b in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
-            printf '#!/bin/sh
-echo %s
-' "$b" > "$T2/fixture/$STEM/$b"
+            printf '#!/bin/sh\necho %s\n' "$b" > "$T2/fixture/$STEM/$b"
             chmod 0755 "$T2/fixture/$STEM/$b"
           done
-          printf 'license
-' > "$T2/fixture/$STEM/LICENSE"
+          printf 'license\n' > "$T2/fixture/$STEM/LICENSE"
           cp ./tools/scripts/install_rust.sh "$T2/fixture/$STEM/install_rust.sh"
           chmod 0755 "$T2/fixture/$STEM/install_rust.sh"
           tar -czf "$T2/fixture/v0.1.0/$STEM.tar.gz" -C "$T2/fixture" "$STEM"
           shasum -a 256 "$T2/fixture/v0.1.0/$STEM.tar.gz" | awk '{print $1}' > "$T2/fixture/v0.1.0/$STEM.tar.gz.sha256"
 
-          HOME="$T2/home" CARGO_HOME="$T2/home/.cargo" RUSTUP_HOME="$T2/home/.rustup" PATH="$CLEAN_PATH"             sh ./tools/scripts/install.sh --version v0.1.0 --dir "$T2/install-dir" --base-url "file://$T2/fixture" --no-modify-path             >"$T2/out" 2>"$T2/err"
+          HOME="$T2/home" CARGO_HOME="$T2/home/.cargo" RUSTUP_HOME="$T2/home/.rustup" PATH="$CLEAN_PATH" \
+            sh ./tools/scripts/install.sh --version v0.1.0 --dir "$T2/install-dir" --base-url "file://$T2/fixture" --no-modify-path \
+            >"$T2/out" 2>"$T2/err"
           RC2=$?
           echo "ROUTE 2 exit code: $RC2"
           echo "--- ROUTE 2 stdout ---"
