@@ -31,7 +31,13 @@ EXPECTED_NATIVE_TAGS = frozenset({
     "cp311-abi3-macosx_11_0_arm64",
 })
 PURE_TAG = "py3-none-any"
-PORTABLE_FILES = ("cerulion/__init__.py", "cerulion/rcp.py", "cerulion/_version.py", "cerulion/py.typed")
+PORTABLE_FILES = (
+    "cerulion/__init__.py",
+    "cerulion/rcp.py",
+    "cerulion/so101.py",
+    "cerulion/_version.py",
+    "cerulion/py.typed",
+)
 BASE_LICENSE_FILES = {
     "LICENSE": "LICENSE",
     "NOTICE": "docs/legal/NOTICE",

@@ -683,6 +683,81 @@ fn a_reused_buffer_does_not_wedge_at_the_retention_budget() {
 #[test]
 #[ignore]
 #[serial]
+fn child_loaned_take_growth_aborts_under_real_ld_preload() {
+    if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    assert_eq!(
+        process_verdict(),
+        HandshakeVerdict::Active,
+        "child must run under the real LD_PRELOAD heap hook"
+    );
+    unsafe {
+        std::env::set_var("ROS_DISABLE_LOANED_MESSAGES", "0");
+        let (_node, publisher, subscription) = setup_pair("loangrow");
+        assert!((*subscription).can_loan_messages);
+
+        let _want = publish_scan(publisher, 4, 1.0);
+        let mut loaned: *mut c_void = std::ptr::null_mut();
+        let mut taken = false;
+        assert_eq!(
+            rmw_take_loaned_message(subscription, &mut loaned, &mut taken, std::ptr::null_mut()),
+            RMW_RET_OK
+        );
+        assert!(taken && !loaned.is_null());
+
+        let scan = &*(loaned as *const CScan);
+        let old_ptr = scan.ranges.data as *mut c_void;
+        assert!(!old_ptr.is_null());
+        // Growing a std::vector / rosidl sequence past capacity frees the old
+        // buffer via libc `free()`, which routes through `libcerulion_heaphook.so`
+        // and must abort immediately naming the topic.
+        free(old_ptr);
+        eprintln!("LOANED_GROWTH_DID_NOT_ABORT");
+    }
+}
+
+#[test]
+#[ignore]
+#[serial]
+fn real_ld_preload_loaned_take_growth_aborts_naming_topic() {
+    use std::os::unix::process::ExitStatusExt;
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "child_loaned_take_growth_aborts_under_real_ld_preload",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("LD_PRELOAD", hook_so())
+        .env(CHILD_ENV, "1")
+        .env("ROS_DISABLE_LOANED_MESSAGES", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn child under LD_PRELOAD");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("LOANED_GROWTH_DID_NOT_ABORT"),
+        "freeing a loaned forged array under LD_PRELOAD must abort:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("/rmw_adopt_lx/loangrow/"),
+        "fatal stderr message must name the topic:\n{stderr}"
+    );
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGABRT),
+        "child must terminate via SIGABRT, got {:?}\n{stderr}",
+        out.status
+    );
+}
+
+#[test]
+#[ignore]
+#[serial]
 fn adopted_ranges_survive_fork_as_quarantine_noops() {
     let out = run_child("child_adopt_fork_quarantine");
     assert!(
@@ -697,13 +772,10 @@ fn adopted_ranges_survive_fork_as_quarantine_noops() {
 /// `test <name> ... ok` line whether or not output is captured, so the name
 /// is the one channel a plain `cargo test` always shows.
 ///
-/// The six ignored arms are 3 PARENT arms
-/// (`real_ld_preload_adopted_take_releases_on_free`,
-/// `a_reused_buffer_does_not_wedge_at_the_retention_budget`,
-/// `adopted_ranges_survive_fork_as_quarantine_noops`) plus the 3
-/// `child_*` entrypoints each parent re-execs under the preload — so a
-/// plain `cargo test` on this binary reports `1 passed; 6 ignored`, and
-/// that is this fn plus all of them skipped.
+/// The eight ignored arms are 4 PARENT arms plus the 4 `child_*` entrypoints
+/// each parent re-execs under the preload, so a plain `cargo test` on this
+/// binary reports `1 passed; 8 ignored`, and that is this fn plus all of them
+/// skipped.
 ///
 /// Why the name carries the count at all: a bare `0 passed; N ignored`
 /// line is easily mistaken for green, which makes a run of this binary
@@ -713,6 +785,6 @@ fn adopted_ranges_survive_fork_as_quarantine_noops() {
 /// dead weight. It asserts nothing; the real arms run with
 /// `-- --ignored --test-threads=1` after `cargo build -p cerulion_heaphook`.
 #[test]
-fn box_only_six_ignored_arms_three_parents_and_three_children_run_with_dash_dash_ignored_test_threads_1(
+fn box_only_eight_ignored_arms_four_parents_and_four_children_run_with_dash_dash_ignored_test_threads_1(
 ) {
 }

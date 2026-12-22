@@ -700,19 +700,19 @@ fn block_strategy(event_wait: bool, degraded: bool) -> BlockStrategy {
 }
 
 pub(crate) fn create_guard_condition_raw() -> *mut ffi::rmw_guard_condition_t {
+    create_guard_condition_raw_with_owner(None)
+}
+
+pub(crate) fn create_guard_condition_raw_with_owner(
+    owner: Option<(&str, &str)>,
+) -> *mut ffi::rmw_guard_condition_t {
     let state = Box::new(GuardConditionState::new());
     let gc = Box::new(ffi::rmw_guard_condition_t {
         implementation_identifier: ffi::implementation_identifier_ptr(),
         data: Box::into_raw(state) as *mut std::os::raw::c_void,
         context: std::ptr::null_mut(),
     });
-    // Delivery log / replay: guards are named `gc#n` in creation order.
-    crate::replay::on_entity(
-        crate::replay::log::EntityKind::Guard,
-        gc.data as usize,
-        "",
-        "",
-    );
+    crate::replay::on_guard(gc.data as usize, owner);
     Box::into_raw(gc)
 }
 
@@ -821,10 +821,12 @@ pub struct WaitSetData {
     /// call (buffer reused across calls and iterations). Never contended:
     /// one wait per set at a time is the rcl contract.
     fd_set: Mutex<FdWakeSet>,
-    /// Delivery log / replay only: the index + 1 of the first thread that
-    /// waited on this wait set (0 = none yet). A second thread waiting here
-    /// is the rclcpp MultiThreadedExecutor mark (`replay::detect`). Never
-    /// touched with recording and replay off.
+    /// Delivery log / replay only: wait-set lane owner slot (0 = none yet).
+    /// During recording, stores first waiting thread index + 1 so shared wait
+    /// sets (`rclcpp::MultiThreadedExecutor`) emit `SharedWaitSet` lane links;
+    /// during replay, stores mapped recorded lane + 1 so sibling worker threads
+    /// sharing this wait set resolve to the same lane. Never touched with
+    /// recording and replay off.
     replay_owner: std::sync::atomic::AtomicU32,
     /// PER-CALL: a listener drain failed during this `rmw_wait`, so the fd
     /// path is untrustworthy for the rest of the call (an fd that cannot be
@@ -1435,6 +1437,8 @@ impl WaitSetData {
     /// fired-only drain/probe. Counters attributed here.
     fn fd_block(&self, budget: Duration) -> BlockWake {
         self.fd_blocks.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::notify_wait_entering_block();
         let outcome = self
             .fd_set
             .lock()

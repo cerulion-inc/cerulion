@@ -90,6 +90,13 @@ impl Options {
             return Err(usage(format!("{ANCHOR} requires {RECORD_DELIVERIES_FLAG}")));
         }
         if (at.is_some() || preroll.is_some())
+            && matches!(request, Some(DeliveryRequest::Edit { .. }))
+        {
+            return Err(usage(format!(
+                "{AT} and {PREROLL} cannot be combined with --edit"
+            )));
+        }
+        if (at.is_some() || preroll.is_some())
             && !matches!(request, Some(DeliveryRequest::Replay(_)))
         {
             return Err(usage(format!(

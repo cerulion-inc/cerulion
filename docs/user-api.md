@@ -48,7 +48,7 @@ cerulion graph run perception
 
 Local and offline commands (`workspace`, `node`, `graph validate`, `graph run`,
 `topic` without `--robot`, `schema`, `bag`, `trace`, `flashback`, local `viz`,
-`rcp --sim`, `rcp bench`, `doctor`, `clean`, `completions`, `telemetry`) work
+`rcp --sim`, `rcp bench`, `doctor`, `fleet check`, `fleet verify`, `fleet prepare`, `fleet seal`, `fleet receive`, `fleet diff`, `clean`, `completions`, `telemetry`) work
 without an account sign-in. On a machine that has never signed in, a real-clock
 `graph run` or `node run` with no explicit `network:` egress or ingress block
 runs local-only with one warning and opens no network listener.
@@ -196,10 +196,10 @@ stable through it, showing the rustup installer's stdout only when it fails. Put
 
 | Command | Effect |
 |---|---|
-| `node create <TYPE> [--lang rust\|python] [-i SCHEMA NAME] [-T SCHEMA NAME] [-o SCHEMA NAME] [--policy SPEC] [--raw-ffi]` | New node crate at `nodes/<TYPE>/`, written from the `#[cerulion_node]` macro template (`node new` is an alias). `--lang python` instead creates an embedded-CPython `cdylib` whose logic lives in `node.py`; it rejects `--raw-ffi` with `--raw-ffi applies to Rust nodes only; Python nodes always use the embedded-CPython template`, needs a Cerulion checkout (otherwise: `Python nodes need a Cerulion checkout: cerulion_pynode is not published to a registry`), requires `-T` or `--policy`, and accepts only port names that are Python identifiers, not keywords and not runtime-reserved names. (`--raw-ffi` selects an explicit stable C-table template with local state ownership, panic containment and copied error diagnostics. Its initial tick contains no application logic; implement it before running. The macro template generates the typed port and Sync logic.) `-i` declares a regular input; `-T` declares a TRIGGER input (the new field becomes `#[input(trigger)]` and the node's policy becomes `data_trigger=<NAME>`; a Python port is declared with `trigger=True` and `@cerulion.node(trigger="<NAME>")`). At most ONE `-T` per call. A Rust node takes at most ONE `-i` and ONE `-o` per call (repeat the verb, or use `node modify`, to add more ports); a Python node accepts `-i` and `-o` repeatedly (a `sync_window_ms` Python node needs two or more `-i`), because `node modify` refuses Python nodes; both values of each flag are REQUIRED. Bare SCHEMA names resolve against workspace schemas and built-in ROS 2 messages; see `Port SCHEMA resolution` below. See `--policy` below for the SPEC grammar and the defaulting rules. |
+| `node create <TYPE> [--lang rust\|python] [-i SCHEMA NAME] [-T SCHEMA NAME] [-o SCHEMA NAME] [--policy SPEC] [--raw-ffi]` | New node crate at `nodes/<TYPE>/`, written from the `#[cerulion_node]` macro template (`node new` is an alias). `--lang python` instead creates an embedded-CPython `cdylib` whose logic lives in `node.py`; it rejects `--raw-ffi` with `--raw-ffi applies to Rust nodes only; Python nodes always use the embedded-CPython template`, needs a Cerulion checkout (or `CERULION_SOURCE_ROOT` pointing to one; otherwise: `Python nodes need a Cerulion checkout containing cerulion_pynode. Set CERULION_SOURCE_ROOT to the checkout root.`), requires `-T` or `--policy` (supporting `period_ms`, `data_trigger`, `sync_window_ms`, `unbounded_sync`, and `external`), and accepts only port names that are Python identifiers, not keywords and not runtime-reserved names. (`--raw-ffi` selects an explicit stable C-table template with local state ownership, panic containment and copied error diagnostics. Its initial tick contains no application logic; implement it before running. The macro template generates the typed port and Sync logic.) `-i` declares a regular input; `-T` declares a TRIGGER input (the new field becomes `#[input(trigger)]` and the node's policy becomes `data_trigger=<NAME>`; a Python port is declared with `trigger=True` and `@cerulion.node(trigger="<NAME>")`). At most ONE `-T` per call. A Rust node takes at most ONE `-i` and ONE `-o` per call (repeat the verb, or use `node modify`, to add more ports); a Python node accepts `-i` and `-o` repeatedly (a `sync_window_ms` or `unbounded_sync` Python node needs two or more `-i`) and also supports `node modify`; both values of each flag are REQUIRED. Bare SCHEMA names resolve against workspace schemas and built-in ROS 2 messages; see `Port SCHEMA resolution` below. See `--policy` below for the SPEC grammar and the defaulting rules. |
 | `node delete <TYPE>` | Remove `nodes/<TYPE>/` and its workspace member entry. |
-| `node modify <TYPE> [-i SCHEMA NAME] [-T SCHEMA NAME] [-o SCHEMA NAME] [--policy SPEC]` | Add ports to an existing node and/or change its trigger policy. For macro-form nodes, splices a new `#[input]` / `#[output]` field into the struct directly; the surrounding tick body and any custom helper fields are preserved. A Python node refuses every `node modify` operation: edit `nodes/<TYPE>/node.py` and run `cerulion node build <TYPE>` instead. For an explicit `--raw-ffi` node it regenerates the `INFO_BYTES` JSON instead. `-T SCHEMA NAME` adds a TRIGGER input (equivalent to `-i SCHEMA NAME --policy data_trigger=NAME`). Bare SCHEMA names resolve against workspace schemas and built-in ROS 2 messages; see `Port SCHEMA resolution` below. `--policy SPEC` rewrites the macro's trigger policy atomically; see `--policy` below. |
-| `node build <TYPE> [--release]` | `cargo build` the node crate as a cdylib. For a Python node it first imports `node.py` with the resolved interpreter and regenerates the baked port metadata. Also probes the node's **optional SYSTEM dependencies** and enables each feature whose system library is actually present; see `Optional SYSTEM dependencies` below. The probe report is printed to stderr BEFORE cargo runs (so a build that fails because of an enabled feature still says which feature that was), and a malformed declaration REFUSES the build rather than silently producing a capability-less artifact. Cargo's own output is captured and shown only when the build fails, so one progress line (`Building '<TYPE>'. …`) goes to stderr just before cargo starts; stdout carries only the result line, `Built '<TYPE>'`. The first build of a workspace also compiles the Cerulion runtime and can take a few minutes. Before any of this, a missing or older Rust is offered for install on a terminal, and named with its install command elsewhere; see [Rust for building nodes](#rust-for-building-nodes). |
+| `node modify <TYPE> [-i SCHEMA NAME] [-T SCHEMA NAME] [-o SCHEMA NAME] [--policy SPEC] [--no-trigger]` | Add ports to an existing node and/or change its trigger policy. For macro-form Rust nodes, splices a new `#[input]` / `#[output]` field into the struct directly; the surrounding tick body and any custom helper fields are preserved. For Python nodes, edits `nodes/<TYPE>/node.py` in place as one transaction (inserting imports and port declarations and rewriting `@cerulion.node(...)` while preserving comments, formatting, line endings, and custom code; `--no-trigger` clears input triggers and switches data/sync nodes to a 100 ms period); run `cerulion node build <TYPE>` afterwards to refresh baked metadata and stubs. For an explicit `--raw-ffi` node it regenerates the `INFO_BYTES` JSON instead. `-T SCHEMA NAME` adds a TRIGGER input (equivalent to `-i SCHEMA NAME --policy data_trigger=NAME`). Bare SCHEMA names resolve against workspace schemas and built-in ROS 2 messages; see `Port SCHEMA resolution` below. `--policy SPEC` rewrites the trigger policy atomically; see `--policy` below. |
+| `node build <TYPE> [--release]` | `cargo build` the node crate as a cdylib. For a Python node it first runs the static determinism check on `node.py` and local sibling modules (refusing with `DENY` on wall-clock, unseeded RNG, and thread/process spawning unless `allow_non_deterministic=True`, and warning with `WARN` on live I/O such as sockets, subprocesses, and filesystem reads unless `uses_live_io=True` or `allow_non_deterministic=True`), then imports `node.py` with the resolved interpreter, regenerates the baked port and host metadata, and refreshes workspace message stubs. Also probes the node's **optional SYSTEM dependencies** and enables each feature whose system library is actually present; see `Optional SYSTEM dependencies` below. The probe report is printed to stderr BEFORE cargo runs (so a build that fails because of an enabled feature still says which feature that was), and a malformed declaration REFUSES the build rather than silently producing a capability-less artifact. Cargo's own output is captured and shown only when the build fails, so one progress line (`Building '<TYPE>'. …`) goes to stderr just before cargo starts; stdout carries only the result line, `Built '<TYPE>'`. The first build of a workspace also compiles the Cerulion runtime and can take a few minutes. Before any of this, a missing or older Rust is offered for install on a terminal, and named with its install command elsewhere; see [Rust for building nodes](#rust-for-building-nodes). |
 | `node stage <TYPE> [-i ID] [-g GRAPH] [-I NAME SOURCE]...` | Add the node as an instance in a graph YAML. Repeated `-I name source` wires inputs (`-I image camera/image`). A staged instance carries no prefix of its own: `prefix:` is a GRAPH-level key (set by `graph create -n PREFIX`), so topic resolution for every instance in the file comes from there. |
 | `node run <TYPE> [-p PREFIX] [-i ID] [--release] [--local] [--network off] [--no-cpu-dma-lock] [--no-monitor-wait]` | Run a single node on its own, which is useful for development without a full graph. Runs through `graph run` (a one-node graph, report skipped), so an output whose `schema:` the workspace defines more than once is refused the same way. `-p` sets the topic prefix (default `standalone`) and `-i` the instance id (default: the type name), so an output lands on `/standalone/<TYPE>/<port>` unless you say otherwise. `--local` and `--network off` keep the node's topics, schemas and run metadata unavailable to other machines through every Cerulion daemon. `--release`, `--local`, `--network off`, `--no-cpu-dma-lock` and `--no-monitor-wait` mean what they mean on `graph run`. |
 | `node list` | List all node types in the workspace. |
@@ -507,15 +507,20 @@ named rather than hunting for a missing definition.
 
 ### `cerulion ros2`
 
-The ROS 2 interop family. `run` / `launch` run stock ROS 2 entry points on
-Cerulion transport: swap the command, not the stack. Both are **verbatim
-pass-through wrappers** (Unix only: they stage the environment and `exec()`
-the native ros2). Put Cerulion delivery flags before the ROS arguments, which
-pass through unchanged. See `ros2 run --help` / `ros2 launch --help` for native flags.
+The ROS 2 interop family. `run` and `launch` run stock ROS 2 entry points on
+Cerulion transport: swap the command, not the stack. Put Cerulion delivery
+flags before the ROS arguments, which pass through unchanged. Edit replay
+supervises its child process group; the other modes replace the launcher with
+`ros2` (`exec()`, Unix only). See `ros2 run --help` and `ros2 launch --help`
+for native flags.
 `attach` bridges a live ROS 2 / DDS robot onto Cerulion (there is no
 `cerulion ros attach`: that spelling fails with an error naming this one). `migrate` is a normal verb with its own
 surface (nothing is forwarded, nothing is exec()'d) and carries no platform
 restriction of its own; it runs wherever the clang engine binary does.
+
+With `rmw_cerulion`, publisher counts and publisher details by topic include
+other processes on the same host that share publisher metadata. Subscription
+queries stay local. See [ROS 2 compatibility](ros2_compatibility.md) for limits.
 
 Use `--record-deliveries <DIR>` with `run` or `launch`. With `run`, add
 `--anchor-every <SEC>` to set the capture interval for registered state hooks.
@@ -524,12 +529,18 @@ Use `run --replay-deliveries <LOG>` for a full replay. Add
 `--preroll <SEC>` to choose the warmup duration. A resumed match is marked in
 the verdict. See [ROS 2 replay](ros2_replay.md#resuming-after-a-code-edit).
 
+With `rmw_cerulion`, a reliable publisher's `wait_for_all_acked()` call in
+`rclcpp` can throw. See [publisher acknowledgments](ros2_compatibility.md#publisher-acknowledgments)
+before using the wait to decide when to close a publisher.
+
 | Command | Effect |
 |---|---|
-| `ros2 run [ARGS...]` | `ros2 run demo_nodes_cpp talker` becomes `cerulion ros2 run demo_nodes_cpp talker`; nothing else changes. Stages the child environment: `RMW_IMPLEMENTATION=rmw_cerulion`, the Cerulion lib dir prepended to `LD_LIBRARY_PATH`, a minimal ament prefix (whose `lib/librmw_cerulion.so` links the built cdylib) prepended to `AMENT_PREFIX_PATH`, and an automatic `LD_PRELOAD` of `libcerulion_heaphook.so`, which the Linux packages install beside the binary (one `info` line names the injected path; `CERULION_ROS2_PRELOAD=off` disables). It then **`exec`s** `ros2 run [ARGS...]`. The `cerulion` process BECOMES `ros2`: stdio, Ctrl+C and the exit code all flow through the kernel untouched. Nodes started this way find each other by topic name on the shared-memory plane, but the ros2 CLI graph tools (`ros2 topic list`, `ros2 topic echo`, `ros2 node list`, rqt) do not see Cerulion topics (the rmw's discovery is process-local); inspect them with `cerulion topic list` / `cerulion topic echo`. The rmw cdylib is looked for next to the `cerulion` binary (the Linux packages install it there; in a checkout `cargo build -p rmw_cerulion` puts it there); `CERULION_LIB_DIR` points elsewhere. **Exit codes** are the verb's own only when it never got to `exec`: **69** `librmw_cerulion.so` missing (on Linux the message names the install routes and the override; on macOS it says ROS 2 Jazzy has no macOS binaries and the verbs need a Linux machine), or `--adopt-take` given at all (see below), **127** `ros2` not on `PATH`, **1** any other pre-exec failure, **2** clap's own usage error (bare `cerulion ros2`) or `CERULION_RMW_ADOPT_TAKE` set in the environment WITHOUT `--adopt-take`; a successful `exec` inherits `ros2`'s exit code. A bad package name, a missing launch file or a wrong flag are `ros2`'s own errors, reported by `ros2` itself. **`--adopt-take` is REFUSED by this verb: exit 69.** It is a leading Cerulion flag and is refused even after a delivery flag. It asks for zero-copy plain takes: a take of a forgeable type serves the shared-memory bytes IN PLACE instead of copying them, and the application's own `free` of each sequence releases the sample. That needs `libcerulion_heaphook.so` loaded IN THE NODE, and the launcher hands the hook over as an inherited descriptor (`LD_PRELOAD` names `/proc/self/fd/<N>`, never the hook's path, so no name is resolved a second time between validation and `exec`), but `ros2 run`/`ros2 launch` are a Python CLI that spawns the node as a FURTHER subprocess with `close_fds=True`, so that descriptor is already closed when the node's loader reads `LD_PRELOAD`. The hook would not load and every take would be served by copy, after this verb had already reported success, so the verb refuses at launch instead, naming the cause and the alternative; no two-hop-safe binding scheme exists. **To get zero-copy plain takes, launch the node executable DIRECTLY**: one hop keeps the preload. Run this in a shell that has already sourced your ROS 2 setup; each path variable is PREPENDED to the sourced value, exactly as this verb stages it, because replacing them would drop the distro's own ament index and libraries: `LD_PRELOAD=<lib dir>/libcerulion_heaphook.so${LD_PRELOAD:+:$LD_PRELOAD} LD_LIBRARY_PATH=<lib dir>${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} AMENT_PREFIX_PATH=<ament prefix>${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH} RMW_IMPLEMENTATION=rmw_cerulion CERULION_RMW_ADOPT_TAKE=1 <install>/lib/<pkg>/<executable>`. The refusal message prints that line with your actual paths filled in **when those paths can carry it**. When they cannot, it prints no command at all and says why instead: `LD_PRELOAD` is split by the loader on spaces AND colons (`LD_LIBRARY_PATH` and `AMENT_PREFIX_PATH` on colons), and a path whose bytes are not valid UTF-8 cannot be rendered as text without silently rewriting it, so a pasted command would start the node WITHOUT the hook, or point at a location that does not exist. Quoting does not help: the shell hands the variable through intact and the loader splits its value. Relocate the library to a path with no space, no colon and valid UTF-8 (for example beside the `cerulion` binary), then run the verb again to get the command. Adoption is **Linux/GNU only** either way: the hook interposes glibc's `malloc`/`free`. Two environment variables belong to the child, not to this verb: **`CERULION_RMW_ADOPT_TAKE`** is read by `rmw_cerulion`; this verb does not set it (the flag refuses), and setting it yourself here is refused (exit 2) rather than honoured as a request nothing validated; set it on a node you launch DIRECTLY, with the hook preloaded; and **`CERULION_RMW_ADOPT_TAKE_BUDGET`** (a positive integer) caps how many samples one subscription may hold adopted at once, defaulting to the built-in borrow budget; an unusable value warns and uses the default (once per subscription that reads it, not once per process: creates are rare and each is its own report). |
+| `ros2 run [ARGS...]` | `ros2 run demo_nodes_cpp talker` becomes `cerulion ros2 run demo_nodes_cpp talker`; nothing else changes. Stages the child environment: `RMW_IMPLEMENTATION=rmw_cerulion`, the Cerulion lib dir prepended to `LD_LIBRARY_PATH`, a minimal ament prefix (whose `lib/librmw_cerulion.so` links the built cdylib) prepended to `AMENT_PREFIX_PATH`, and an automatic `LD_PRELOAD` of `libcerulion_heaphook.so`, which the Linux packages install beside the binary (one `info` line names the injected path; `CERULION_ROS2_PRELOAD=off` disables). Outside edit replay it then **`exec`s** `ros2 run [ARGS...]`. The `cerulion` process BECOMES `ros2`: stdio, Ctrl+C and the exit code all flow through the kernel untouched. Nodes started this way find each other by topic name on the shared-memory plane, but the ros2 CLI graph tools (`ros2 topic list`, `ros2 topic echo`, `ros2 node list`, rqt) do not see Cerulion topics (the rmw's discovery is process-local); inspect them with `cerulion topic list` / `cerulion topic echo`. The rmw cdylib is looked for next to the `cerulion` binary (the Linux packages install it there; in a checkout `cargo build -p rmw_cerulion` puts it there); `CERULION_LIB_DIR` points elsewhere. **Exit codes** are the verb's own only when it never got to `exec`: **69** `librmw_cerulion.so` missing (on Linux the message names the install routes and the override; on macOS it says ROS 2 Jazzy has no macOS binaries and the verbs need a Linux machine), or `--adopt-take` given at all (see below), **127** `ros2` not on `PATH`, **1** any other pre-exec failure, **2** clap's own usage error (bare `cerulion ros2`) or `CERULION_RMW_ADOPT_TAKE` set in the environment WITHOUT `--adopt-take`; a successful `exec` inherits `ros2`'s exit code. A bad package name, a missing launch file or a wrong flag are `ros2`'s own errors, reported by `ros2` itself. **`--adopt-take` is REFUSED by this verb: exit 69.** It is a leading Cerulion flag and is refused even after a delivery flag. It asks for zero-copy plain takes: a take of a forgeable type serves the shared-memory bytes IN PLACE instead of copying them, and the application's own `free` of each sequence releases the sample. That needs `libcerulion_heaphook.so` loaded IN THE NODE, and the launcher hands the hook over as an inherited descriptor (`LD_PRELOAD` names `/proc/self/fd/<N>`, never the hook's path, so no name is resolved a second time between validation and `exec`), but `ros2 run`/`ros2 launch` are a Python CLI that spawns the node as a FURTHER subprocess with `close_fds=True`, so that descriptor is already closed when the node's loader reads `LD_PRELOAD`. The hook would not load and every take would be served by copy, after this verb had already reported success, so the verb refuses at launch instead, naming the cause and the alternative; no two-hop-safe binding scheme exists. **To get zero-copy plain takes, launch the node executable DIRECTLY**: one hop keeps the preload. Run this in a shell that has already sourced your ROS 2 setup; each path variable is PREPENDED to the sourced value, exactly as this verb stages it, because replacing them would drop the distro's own ament index and libraries: `LD_PRELOAD=<lib dir>/libcerulion_heaphook.so${LD_PRELOAD:+:$LD_PRELOAD} LD_LIBRARY_PATH=<lib dir>${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} AMENT_PREFIX_PATH=<ament prefix>${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH} RMW_IMPLEMENTATION=rmw_cerulion CERULION_RMW_ADOPT_TAKE=1 <install>/lib/<pkg>/<executable>`. The refusal message prints that line with your actual paths filled in **when those paths can carry it**. When they cannot, it prints no command at all and says why instead: `LD_PRELOAD` is split by the loader on spaces AND colons (`LD_LIBRARY_PATH` and `AMENT_PREFIX_PATH` on colons), and a path whose bytes are not valid UTF-8 cannot be rendered as text without silently rewriting it, so a pasted command would start the node WITHOUT the hook, or point at a location that does not exist. Quoting does not help: the shell hands the variable through intact and the loader splits its value. Relocate the library to a path with no space, no colon and valid UTF-8 (for example beside the `cerulion` binary), then run the verb again to get the command. Adoption is **Linux/GNU only** either way: the hook interposes glibc's `malloc`/`free`. Two environment variables belong to the child, not to this verb: **`CERULION_RMW_ADOPT_TAKE`** is read by `rmw_cerulion`; this verb does not set it (the flag refuses), and setting it yourself here is refused (exit 2) rather than honoured as a request nothing validated; set it on a node you launch DIRECTLY, with the hook preloaded; and **`CERULION_RMW_ADOPT_TAKE_BUDGET`** (a positive integer) caps how many samples one subscription may hold adopted at once, defaulting to the built-in borrow budget; an unusable value warns and uses the default (once per subscription that reads it, not once per process: creates are rare and each is its own report). |
 | `ros2 launch [ARGS...]` | The same staged environment and `exec()`, forwarding to `ros2 launch [ARGS...]`: `ros2 launch demo.launch.py use_rviz:=false`, the `pkg file.launch.py` package form, `--show-args`, all verbatim. Same exit contract, and the same leading-position-only `--adopt-take` (given right after `launch`), refused for the same reason. |
 | `ros2 attach --iface IP [--domain N] [--timeout SECS] [--graph-name NAME] [--topic-prefix PREFIX] [--robot-name NAME] [--dry-run] [--yes]` | Discover a running ROS 2 system's DDS topics, resolve each type, and generate a bridge graph (`graphs/<NAME>.yaml` + `graphs/<NAME>.bridge.yaml`) that carries those topics onto Cerulion. `--iface` is REQUIRED and is the robot-LAN interface IP to run discovery on; it restricts discovery to that interface so a multi-homed host does not drop fragmented discovery data. `--domain` must match the robot's `ROS_DOMAIN_ID` (default 0). `--timeout` is the discovery collection window in seconds (default 5; must be finite and within `(0, 3600]`, rejected at parse time). Types that resolve neither in the workspace `.msg` store nor in the built-in corpus are acquired over the wire from the robot's own `~/get_type_description` service and materialized under `schemas/<pkg>/msg/`; see `docs/schema_resolution.md`. Nothing is written or run until you consent: `--dry-run` prints the discovery report and stops (it wins over `--yes`, and it does not require a workspace; a workspace that is present still supplies its `.msg` store), `--yes` writes and runs non-interactively, and a TTY run asks. Writing or running requires a workspace. A workspace-less dry-run still needs one writable directory outside a workspace: it creates an empty one under `TMPDIR` and removes it again at exit, and on a host where that directory cannot be created the run exits with a notice naming both remedies: Point TMPDIR at a writable location, or run the dry-run from inside a workspace. `--robot-name` sets the generated graph's `prefix:` namespace; it is NOT the announced network identity, which comes from this machine's hostname or `CERULION_ROBOT_IDENTITY`. **Every run's report ends with an automatic MIGRATION section** (no flag; `--dry-run` prints it too): the discovered processes grouped by whether they could run under `rmw_cerulion` instead of being bridged: restartable today (every message type resolves locally), restartable once this attach's acquired schemas are written on consent, or stays bridged (unresolvable types named; endpoints with no `ros_discovery_info` record are worded as absence of evidence, a vendor/raw-DDS process or a node table the window did not observe; and a robot where that is everything gets the zero-restartable line), plus the equivalent `cerulion ros2 launch` line, a paste-ready `ros2:` graph-entry block (`<package>`/`<executable>` placeholders: DDS discovery sees endpoints, not launch metadata), the bridged-vs-native cost facts (a bridged topic pays a per-message CDR decode in the bridge; a native topic has no decode hop and is zero-copy eligible), and a closing pointer at `cerulion ros2 migrate`. Pure rendering over the discovery data already in hand: it never blocks, opens no network, and changes no outcome or exit code. **No visualization node is staged on the robot**: to see the data, run `cerulion viz --robot <name>` on your own machine. |
 | `ros2 migrate [--workspace DIR] [--write] [--yes]` | Migrate the colcon workspace's C++ publish call sites to the ROS 2 **loaned-message API** (`borrow_loaned_message()` → fill → `publish(std::move(loaned))`) wherever a clang AST prover shows the rewrite is behavior-preserving: an AST transform over the workspace's `compile_commands.json` (build with `colcon build --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON` first; the verb names that command when the database is absent), never a regex. The safe pattern is a locally-built message (`std::make_unique`/`std::make_shared`/a stack local) filled and published once, to a provably-fixed `rclcpp::Publisher`, with no other use of the pointer; everything unprovable lands in a **manual-candidates report** with a fixed reason (pointer escapes, built in another function, retained member, conditional publish, publisher not provable, constructor arguments, …). rclpy nodes are **report-only**: rclpy has no loaned-message API upstream, so those keep one copy per side (two copies become one under the launcher's heap hook). Migrating does not couple the workspace to Cerulion; rclcpp falls back to allocate+copy when the rmw cannot loan. **INITIALIZATION, HOWEVER, IS NOT IDENTICAL ON EVERY RMW, and this decides whether a site is safe to migrate.** `make_unique<T>()` VALUE-INITIALIZES: every field the code does not write holds its declared default (a Quaternion's `w=1`, zeros elsewhere). A LOANED message carries that guarantee only where the rmw provides it, and `rclcpp::LoanedMessage` does NOT construct on the can-loan path; it takes the pointer `rcl_borrow_loaned_message` returns and casts it (`rclcpp` jazzy, `loaned_message.hpp`), placement-new'ing `MessageT()` only in the CANNOT-loan branch. So: on `rmw_cerulion` initialization matches `make_unique` on both paths; a loanable (recursively-fixed) type's SHM slot is constructed by running the typesupport's own `init_function` with `MessageInitialization::ALL` (`rmw_borrow_loaned_message` → `init_loaned_payload`, so declared defaults hold), and a type it cannot loan returns `RMW_RET_UNSUPPORTED` so rclcpp heap-constructs it. On ANY rmw that cannot loan the type, rclcpp constructs it too, so that case matches everywhere. But on an rmw that CAN loan and does not initialize, the loaned buffer is **uninitialized, possibly recycled memory**: `rmw_fastrtps`, the ROS 2 default, calls Fast DDS `loan_sample()` with no `LoanInitializationKind` and constructs nothing afterwards, and that parameter's default is `NO_LOAN_INITIALIZATION` ("Do not perform initialization of sample … the user should take care of writing every field on the data type before calling write"). So **the rewrite value-initializes the loaned message itself**: it emits `<loaned>.get() = <MessageT>();` immediately after the borrow, restoring exactly what `make_unique<T>()` gave on every rmw, at the cost of one value-init store on a path that has just taken a loan. It is an ASSIGNMENT rather than a placement-new deliberately: on the cannot-loan path rclcpp has already constructed a real message that may own heap members, and a placement-new over it would leak them, while on the loaning path the type is `is_plain()` and the implicit copy-assignment is trivial (it writes the destination without reading it). Without that store a field the site does not write would read as whatever the loan pool last held, with no compile error and no crash. (Fast DDS loans only "plain" fixed types, so a message with a string or a vector, `std_msgs/String` among them, takes the constructing fallback; a plain one such as `geometry_msgs/Twist` does not, which is why the matrix carries a partially-written `Twist` fixture.) **Dry-run by default**: prints the full unified diff + the candidates report and refreshes the machine-readable manifest at `.cerulion/ros2-migrate-manifest.json` (its only write; atomic). `--write` applies behind consent (a TTY asks; non-TTY requires `--yes`): it REFUSES a dirty git tree, writes **one commit** plus `cerulion-ros2-migration.patch` (undo = `git revert <sha>` or `git apply -R cerulion-ros2-migration.patch`). **One case puts other paths in that commit:** a `pre-commit` hook stages INSIDE `git commit`, after this verb's own index check, so a hook that stages (`git add -A` is the common shape) adds its own paths to the migration commit. Hooks are the user's responsibility; the run does not refuse or unwind, it COMMITS AND WARNS, naming the unplanned paths, and when that warning appears the safe undo is **`git apply -R cerulion-ros2-migration.patch`**, which reverses only the migration's own edits. `git revert <sha>` is NOT an equivalent there: it would undo the hook's paths too. After the commit, `--write` runs `colcon build --packages-select <affected>`: a build failure exits 1 and names the revert path; the commit stays. A Ctrl-C during the write window does not silently strand a partial migration: the interrupt is observed at the write safepoints, the run rolls back what it wrote and refuses, and anything the rollback cannot restore (a write failure) or deliberately preserves (another actor changed the file mid-run) is REPORTED for hand repair, never dropped silently (after the commit exists, an interrupt changes nothing: the commit is the durable state; a hard kill such as SIGKILL can still leave partial state, which is what the patch file and the clean-tree gate's committed baseline are for). While `--write` is applying, it holds the workspace lock (`<workspace>/.cerulion/workspace.lock`), **on Unix** (see the platform note below), so a second Cerulion writer on the same directory (another `ros2 migrate`, or a `ros2 attach` / `node` / `graph` / `schema` command when your Cerulion workspace root IS this colcon workspace) WAITS (with one loud line naming the lock file) instead of interleaving its writes with the migration's. The lock is per-directory: if `--workspace` is not also your Cerulion workspace root, those other verbs lock a different file and do not wait. It is taken after you consent and released before the build, so reading the diff blocks nobody and the build does not hold it; Ctrl-C ends the wait (the run refuses without rewriting a source file or committing anything; the wait may have created the untracked `.cerulion/`, and the message says so) rather than leaving you with a process no ordinary signal can stop. One consequence of the commit happening under the lock: a `pre-commit` hook that itself runs a `cerulion` command which writes this workspace will deadlock; hooks are your responsibility. The dry-run takes no lock and leaves no lock file (so a dry-run run alongside someone else's `--write` can report a half-migrated tree; re-run it if the report looks inconsistent). **Platform note:** the lock is a kernel `flock(2)`, so every guarantee in this paragraph is a UNIX guarantee. On a non-Unix build the guard is a declared-weaker no-op that locks nothing and waits for nobody; two concurrent writers there can interleave. Every `cerulion` workspace writer behaves that way on a non-Unix build. The dry-run diff and the applied bytes come from the same code path (byte-identical by construction); a second run proposes nothing (idempotent). Requires the migration engine binary `cerulion-ros2-migrate-clang` (beside the `cerulion` binary, on `PATH`, or via `CERULION_ROS2_MIGRATE_TOOL`): **exit 69** with container build instructions when absent, never a silently-inert analysis. |
+
+**Replay one ROS 2 process.** `cerulion ros2 run --replay-deliveries <LOG> --edit [--input-bag <BAG>] [--record-out <OUT.mcap>] <pkg> <exe> [args...]` accepts changed arguments and topology and writes `<LOG>.edit.json`. `--input-bag` supplies aligned frames to added subscriptions. `--record-out` saves outputs to a new MCAP file. Both require `--edit`. Replay without `--edit` verifies the original process and writes `<LOG>.verdict.json`; `--verify` selects that default explicitly. Give these options before the package. See [ROS 2 delivery replay](ros2_replay.md).
 
 ### `cerulion viz`
 
@@ -589,6 +600,539 @@ write to it.
 A robot pinned under the name `bench` is reached with `cerulion rcp --eid HEX`, because `cerulion rcp bench` is
 this verb.
 
+### `cerulion fleet test` (experimental)
+
+On Unix with Python 3, run a trusted test command for each required version 2
+case. Use independent, isolated CI fixtures only. Do not target hardware.
+The CLI includes the collector and preserves the test's existing Python
+search paths and ROS middleware. No separate helper installation is required.
+
+```sh
+cerulion fleet test --run-id "$RUN_ID" --build-id "$BUILD_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+The command above supports coverage checks with a CI-supplied build ID.
+It does **not** save the manifest needed by `fleet verify`, Studio release
+checks or `fleet diff`. For a release, use `--inputs` on the CI runner.
+Keep the external build SHA256 as an explicit declared file alongside
+the public inputs and use a pinned runtime identity. See the
+[CI handoff recipe](../tools/fleet/README.md#release-handoff-from-ci).
+
+```sh
+cerulion fleet test --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+Use a nonempty JSON array such as `["test_cell.py", "fixtures/policy.txt"]`.
+Name each regular source or fixture file once, relative to the list. Do not
+include secrets, hidden paths, links, directories, globs or parent traversal.
+The runner neither scans the workspace nor executes entries from the list.
+It hashes the inventory bytes, file names and contents, runtime ID, exact
+test arguments and embedded collector with SHA256. It prints the build and
+run IDs. With `--inputs`, omit `--run-id` to generate one on a fresh run
+or load the saved one on `--resume`. Keep the same mode when resuming.
+
+Run `cerulion fleet collector-id` on the **same CLI build** used for testing.
+It prints a JSON object with the `collector` SHA256 from the embedded Python
+source. Compare it to `command.json` for a local `--inputs` run. This is
+neither the executable hash nor proof of the origin of a saved run.
+
+To pin an approved source tree before a run, use `fleet fingerprint` with
+the same public input list, inventory, runtime ID and literal test arguments:
+
+```sh
+cerulion fleet fingerprint --inputs inputs.json --runtime-id "$RUNTIME_ID" \
+    -- python3 -m pytest -q test_cell.py
+```
+
+On Unix with Python 3, this prints JSON containing `build_id` and `manifest`
+(the contents expected in `command.json`). It never runs the test or opens an
+existing qualification. Compare both fields against the later run in CI.
+Pin the result independently, using a trusted checkout and the same CLI.
+The fingerprint hashes inventory bytes without checking the inventory's
+meaning. It cannot establish runtime identity, test success or approval.
+
+Keep the declared inputs immutable during testing. The runner checks them
+again before publishing. It cannot attest to the runtime or detect a change
+in an undeclared dependency. Derive the external CI digest from the full
+tested dependency set before adding it to the local manifest.
+
+With `--inputs`, even a change to the file status timestamp (`ctime`) during
+testing blocks publication, including when the content hashes still match.
+On a fresh host bind mount, metadata can change after files appear. Stage
+stable copies of the inventory, input list and declared files on the CI
+runner's local filesystem before qualification. Run the tests against those
+copies. If the runner reports metadata drift, inspect the inputs and start
+a fresh run in a new output directory.
+
+Pass the executable and arguments after `--`. The runner never reads a
+command from the workspace. Each invocation gets `FLEET_UNIT`, `FLEET_MODEL`
+and `FLEET_FIRMWARE` to select its fixture. After checking delivery, record
+one observation from the test itself:
+
+```python
+from cerulion_fleet import record
+
+record(unit=device.serial, model=device.model, firmware=device.version,
+       status="pass", commands=len(trace.requests))
+```
+
+Do not copy the requested identity into the observation. For a withdrawal,
+verify the exact refusal and record `refuse` with zero commands. A nonzero
+process exit or missing observation leaves the case unverified.
+
+Cases run one at a time by default. For independent, isolated simulated CI
+stations, pass `--jobs N` before `--` to run up to N different units at once
+(1 to 32). Cases for the same unit always run in inventory order, one at a
+time. The test must isolate its own ROS traffic, files and other resources.
+The runner does not change ROS domains or middleware.
+
+If `ROS_LOG_DIR` is unset or empty, the runner creates a separate `ros-logs`
+directory inside each attempt and passes its absolute path to the command.
+This keeps concurrent ROS launches from sharing a `latest` link. If you
+set `ROS_LOG_DIR` yourself, choose a path outside `--out`. The runner rejects
+paths inside the snapshot before starting a test so that operator logs cannot
+be mistaken for unresolved attempts on resume. Your test must then
+isolate logs for each concurrent launch.
+
+Each case has a deadline of 300 seconds. Set `--timeout-seconds N` before `--`
+to choose a whole number from 1 to 86400. Keep child processes in the test's
+process group. On timeout the runner sends SIGTERM to that group, then
+SIGKILL after a short grace period. It logs the timeout and records exit 124
+and an unverified case even if the test wrote a passing result.
+
+The defaults are `--inventory fleet.json` and `--out qualification`, relative
+to the working directory. Fresh runs require a new directory. The runner
+saves `fleet.json`, `fleet-run.json`, `fleet-results.json` and per-job logs.
+Keep the entire directory. The runner saves each job's `receipt.json` before
+reusing its slot. Each invocation appends new receipts in inventory order,
+regardless of finish order. Pending successes in the public snapshot are
+`unverified`. After checking a private copy and rechecking declared inputs,
+the runner atomically replaces `fleet-results.json` with the checked results.
+An abrupt stop can leave the aggregate incomplete.
+The runner checks the whole inventory even if you select a subset with repeated
+`--unit NAME` flags. Only complete coverage exits 0.
+
+* If the only gaps are cases that never started, repeat the original command
+  with `--resume` before `--` and without `--unit`. The inventory bytes, run ID,
+  build ID and test command must match. Verified cases do not run again.
+* A failed or unverified case stops further tests on that unit. Independent
+  units continue. Failed, unverified and unresolved attempts block resume.
+  An interruption also blocks resume, even during the final check.
+  Inspect the job's `test.log`, correct the problem and start a fresh run
+  with a new run ID and output directory.
+
+### `cerulion fleet check` (experimental)
+
+Check the qualification results for one run and build offline:
+
+```sh
+cerulion fleet check --inventory fleet.json --evidence fleet-results.json \
+    --run-id "$RUN_ID" --build-id "$BUILD_ID" --json
+```
+
+Keep the reviewed inventory in version control, independent of driver profiles.
+Have a trusted runner assign a fresh run ID before launch and compute the build
+ID from all tested inputs. Supply those IDs independently of the receipts.
+Use read-only snapshots. The runner must authenticate them and check each
+job's delivered report and exact outcome before assigning a status.
+
+The checker refuses a sibling `.in-progress` marker beside either file,
+including a broken link. Check the original job logs and reconcile unfinished
+attempts before acting on an unverified result or a missing receipt in a copy.
+
+Use the same integer `version` in the inventory and evidence. The report
+uses that version. The checker never upgrades a snapshot.
+
+* **Version 1 is model-only.** Each case covers a unique combination of
+  `model` and `firmware`. It cannot establish which physical units were tested.
+  Do not include `unit` or `observed_unit`.
+* **Version 2 checks individual units.** Each inventory entry, receipt and
+  output check also requires `unit`. Each receipt must include `observed_unit`.
+  The combination of `unit`, `model` and `firmware` identifies a case. One
+  unit can have separate cases for different firmware versions.
+
+For example, if `west` and `east` share a model and firmware, a passing job
+for `east` still leaves `west` missing. If a job for `west` observes `east`,
+check the runner's unit selection and rerun the case for `west`. Do not
+relabel the receipt. Only an `unverified` job can have a null observation,
+and it never establishes coverage.
+
+Both files are JSON objects. Except for the optional decision fields below,
+all fields for the selected version are required.
+The checker rejects extra fields and duplicate keys. Identifiers,
+including firmware, are strings of 1 to 128 ASCII letters, digits, dots,
+underscores or hyphens. A build ID is a SHA256 digest in 64 lowercase hex digits.
+
+* The inventory has a nonempty `pairs` array. Each object names a unique
+  case and sets `expect` to `pass` or `refuse`.
+* Evidence has a `receipts` array of qualification jobs. Each object contains
+  a unique `job`, `run_id`, `build_id`, `model`, `firmware`, `observed_model`,
+  `observed_firmware`, `status` and `commands`, plus the unit fields for
+  version 2. Keep fault injections separate.
+
+The `commands` key is required. Use an unsigned integer for `pass`, `refuse`
+and `fail`. The collector writes JSON `null` for `unverified`: the number
+of commands is unknown. Older unverified records can contain an integer,
+including zero. Ignore that count. A lost response can follow an executed
+command. Reconcile the endpoint trace before considering a fresh attempt,
+even when a separate failure or an identity mismatch takes precedence.
+Only a verified refusal establishes that the fixture reported no commands.
+
+For a v2 `pass` case, set `expected_decisions` in the reviewed inventory to
+require an ordered list of public decision labels. A passing v2 receipt
+can record `decisions` even without a reference. Both lists use 1 to 64 labels
+matching `[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}`. A required list must match
+exactly. Missing, extra or changed labels fail that job and report the
+one-based positions. For example, `["ok", "review"]` does not match
+`["review", "ok"]`. Neither field applies to a refusal.
+
+Keep the approved list outside editable test expectations. Do not generate
+it from the run being checked. Match the sample order and independently
+verify the sample inputs. This check cannot detect substituted inputs that
+produce the same decisions. Older readers reject the new fields.
+
+Every case needs at least one receipt. All jobs must match the run, build and
+observed identity. A supported pair requires `pass` with at least one command.
+A withdrawn pair requires `refuse` with zero commands. A verified refusal
+confirms withdrawal. It does not indicate support. A `fail` or `unverified`
+job blocks coverage even when another job passes.
+
+Omit `--json` for a human report. JSON includes `version`, `ok`, `run_id`,
+`build_id`, `checks` in inventory order and global `errors` such as unknown
+pairs or repeated jobs. Each check reports the case identity, expectation,
+`reason` and a `state` of `verified`, `missing`, `unverified` or `failed`.
+It does not repeat the decision lists.
+Exit 0 means every check verified with no errors. Exit 1 means incomplete or
+invalid evidence. Unreadable or malformed inputs produce a diagnostic on stderr.
+
+The result describes the named snapshot only. It does not establish the current
+workspace state or authorize motion. The checker never runs workspace commands,
+contacts a robot, signs in or sends telemetry.
+
+### `cerulion fleet prepare` (experimental)
+
+On Linux or macOS, prepare one closed run for **project review**:
+
+```sh
+cerulion fleet prepare --plan protected/proposal --source finished/proposal --output review/proposal
+```
+
+Before launching, save the output of `fleet fingerprint` on the approved
+tree as `fingerprint.json` in a new protected plan directory. Use identical
+inventory, inputs, runtime, collector and test command for collection.
+Choose a fresh run ID in CI and pass it to `fleet test --run-id` with
+`--inputs`. In the same plan, provide `expected.json` in the CI requirements
+format under `fleet verify` below, **omitting** `files`, `inventory_sha256`, `build_id` and each
+case's `job`. Keep the run ID, report mappings and independently approved
+cases. Never derive these from the run under review.
+
+The trusted fixture records two JSON objects under `events/` in that plan:
+
+- `<job>.start`: `run_id`, `job`, `unit`, `model`, `firmware`, `start`.
+- `<job>.end`: `run_id`, `job`, `end`, `exit`.
+
+Use the same increasing integer clock per job. Require a zero process exit
+and exactly one pair per approved target. Protect these events against writes
+from tested code. The source needs `inputs/`, `inventory.json`,
+`qualification/` and `reports/`, as in `fleet verify --release`. Keep only
+approved fields in vendor reports.
+Freeze both trees and use a separate, private CI output parent.
+
+On success the new output contains `release/` without logs and a separate
+`ci.json` for the project gate. Exit 2 means preparation failed. Existing
+outputs are never replaced. CI must authenticate the plan, check application
+semantics and endpoint traces, and explicitly approve the resulting record
+before sealing. Only the release directory belongs in the public export.
+
+### `cerulion fleet seal` (experimental)
+
+On Linux or macOS, run this **in trusted producer CI before transport**:
+
+```sh
+cerulion fleet seal --exports staged/runs --approvals protected/passed \
+    --output protected/register.json
+```
+
+Use a closed public export per stage in `staged/runs/{reference,proposal,rollback,restored}`.
+Each must satisfy [release verification](#cerulion-fleet-verify-experimental).
+Separately, the trusted project gate writes exactly four files in
+`protected/passed`: `reference.json`, `proposal.json`, `rollback.json`,
+`restored.json`. Each is one independently approved record:
+
+| Field | Required value |
+| --- | --- |
+| `version` | 1 |
+| `stage` | Filename stem, matching the approved stage |
+| `ordinal` | Unsigned integer assigned in execution order, strictly increasing |
+| `project_passed` | Boolean true, only after independent application and trace checks |
+| `requirements` | The complete, independent `fleet verify` CI requirements object, including job assignments |
+
+Protect and authenticate the **whole record** for this order. Supply it from
+the trusted CI job, never from delivered materials. The CLI cannot infer
+application approval, detect replay of an entire old order and its approvals,
+or authenticate the producer. Keep inputs immutable and the output directory
+private. The command checks every release, unique runs and jobs, and matching
+builds and input lists for rollback/reference and restored/proposal. It creates
+one new register outside both directories without replacement. The register
+includes expected public fields; keep it separate from exports. Exit 0 on
+success, 2 on refusal. This neither starts tests nor authorizes deployment.
+Use `fleet receive` with both active paths to check the staged application.
+
+Tree digests use the same tagged encoding in the CLI and the Python
+producer. Older experimental register digests are incompatible. Regenerate
+the register in trusted producer CI from the original approved exports,
+never from the delivery.
+
+### `cerulion fleet receive` (experimental)
+
+On Unix, check an immutable delivery of completed, passing CI releases. Each
+stage is one `fleet verify --release` directory. Use a producer register
+from independent trusted storage, never one generated from received files.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json --json
+cerulion fleet receive --delivery delivery --register trusted/register.json --vault originals --json
+```
+
+Start without a vault. A valid release under the wrong name is held even
+if its build matches. A verified `delivered_stage` identifies its source.
+For mismatched public report fields, follow the report path relative to the
+received stage. If both values are lists, the first eight differing positions
+are numbered from 1. The report contents stay out of the handoff.
+To review a recovery, point to separate original exports by stage. Only
+failed stages can select originals. The command never moves files or runs
+tests. Keep `delivery_ok` (original shipment) distinct from `selection_ok`
+(exact set chosen). Exit 0 means the selection verified, even if the
+shipment remains held. Exit 1 means hold; 2 means invalid or unreadable
+evidence, including incomplete qualifications. Inspect the original CI
+records before trying again. Require a fresh check at the point of use.
+
+[Prepare the register](../tools/fleet/README.md#receiving-multiple-releases)
+in trusted CI. The checker enforces the supplied order, run and job pins,
+declared build relationships and file hashes. It does not authenticate
+the register, infer execution order from clocks, establish application
+correctness, inspect a live workspace or authorize deployment.
+
+To check a maintenance cycle, supply **both** active paths instead of a
+vault. Use a separate immutable staging directory containing only
+`inputs.json` and the declared application files. Keep the staged inventory
+and trusted register outside that directory and outside the delivery.
+
+```sh
+cerulion fleet receive --delivery delivery --register trusted/register.json \
+  --active-inputs app --active-inventory approved.json --json
+```
+
+The register must list exactly `reference`, `proposal`, `rollback` and
+`restored` in order. Require `same_build_as` on the last two stages only:
+`reference` for rollback and `proposal` for restoration. Supply the original
+approved reference and three new runs. Each stage must pass independently.
+The checker also compares the input lists byte for byte for each build pair.
+A stale or incomplete active copy exits 2. For changed file contents, the
+diagnostic states whether the file matches the verified reference and
+rollback at the same path. A matching previous inventory is also identified.
+This identifies matching bytes only, not the cause or the state of other
+files. A held delivery has no cycle summary.
+
+On success, `cycle` compares the proposal with the rollback. It lists
+changed declared inputs and added, removed and retained unit/model/firmware
+profiles. A firmware change removes one profile and adds another.
+For retained profiles, the comparison uses the decision labels approved for
+those two runs. Matching builds can have different labels in their CI records.
+`changed_decisions` lists differing positions starting at 1, including
+length changes. `unscored` lists profiles without comparable decision labels.
+Omit `--json` to save the successful cycle as a Markdown attachment. It
+includes the stage runs and builds, the fallback profiles, and a table of
+decision changes. Preserve the exit code and keep errors separate. Never
+use a previous attachment to approve a new delivery.
+
+Position comparisons require the same sample order and meaning. Verify
+physical identity, measurements and application behavior in the project
+gate. The record covers those staged files, not a running installation.
+
+### `cerulion fleet verify` (experimental)
+
+For a release handoff on Unix use a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --release release --requirements trusted/ci.json --json
+```
+
+The release directory must contain exactly `inventory.json` (the order used
+for this release), `qualification/` (the complete local v2 run), `inputs/`
+(`inputs.json` and only its declared files, retaining relative paths) and
+`reports/` (one `<job>.json` per job). Put CI metadata elsewhere. Select
+requirements from outside the release. Directory separation is not proof
+of authenticity. Use immutable evidence and independently trusted CI storage.
+
+This mode always checks both inventories. Do not combine it with individual
+path flags other than `--requirements`. JSON also includes `run_id` and
+`build_id` of the inspected snapshot, including on a blocked report. A
+different release inventory blocks before evaluating per-unit observations;
+`checks` is then empty. A passing report only verifies the supplied evidence.
+It does not check a live workspace or authorize deployment.
+
+On Unix, reconcile one immutable version 2 `fleet test --inputs` directory
+with its public JSON reports and a separate, trusted CI record:
+
+```sh
+cerulion fleet verify --qualification qualification --inputs inputs.json \
+  --requirements ci.json --reports reports --json
+```
+
+When a release includes a second inventory outside the qualification folder,
+also pass `--inventory inventory.json`. Both copies must match the independent
+CI digest byte for byte. On a release digest mismatch, a readable v2 inventory
+can identify up to eight missing approved unit, model and firmware targets.
+Matching targets alone do not prove the inventory is intact.
+Without this flag only the qualification inventory
+is checked. Verification does not cover unlisted release metadata.
+
+Use the archived input list and its declared public files. Put only the
+`<job>.json` reports in `reports`. Omit `--reports` if each report is in its
+own job directory. Keep logs in the collector's normal locations. Use
+regular files without links. Do not resume or change the run during verification.
+
+Keep `ci.json` outside the qualification and report directories and outside
+the release. Replace the placeholders below with
+the trusted runner's values. Pin the approved inventory bytes and each
+declared input with lowercase SHA256. Use the run and build IDs recorded
+by trusted CI at collection, including the build's command, collector and
+runtime identity. Retain the collector's `FLEET_JOB` assignment for each
+case independently at launch. Never infer the pins or expected observations
+from the evidence under review.
+
+```json
+{
+  "version": 1,
+  "run_id": "<run>",
+  "build_id": "<build>",
+  "inventory_sha256": "<inventory digest>",
+  "files": {"test_cell.py": "<file digest>"},
+  "session_field": "session",
+  "unit_field": "serial",
+  "model_field": "family",
+  "firmware_field": "revision",
+  "decisions_field": "labels",
+  "cases": [{
+    "unit": "west", "model": "arm", "firmware": "1",
+    "job": "<32 lowercase hex digits>", "commands": 2,
+    "fields": {"station": "left", "samples": [-1, 1]}
+  }]
+}
+```
+
+* Include exactly one case per inventory triple. Pin its command count and a
+  nonempty set of additional public report fields. Map distinct top-level
+  keys for the job session and observed identity. All selected names match
+  `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Use `decisions_field` for ordered labels
+  pinned by `expected_decisions` in the inventory. For a passing case without
+  an inventory reference, name the report field in `decisions_field` and
+  pin its labels independently in the case's `fields`, for example
+  `"labels": ["hold"]`. Both pins must agree when supplied. Omit the
+  mapping when no labels are recorded.
+* Use JSON strings, booleans, null, signed or unsigned 64-bit integers,
+  arrays and objects. Decimal numbers, duplicate keys and extra job records
+  are invalid. Array order and types matter. Unselected vendor keys are
+  parsed but their values are not compared.
+* Verification checks the build identity, declared bytes, inventory, each
+  request, zero process exit, result, both receipts and the vendor report.
+  It rejects unresolved or repeated attempts. It never executes archived
+  code, reads logs, signs in or sends telemetry. CI still authenticates the
+  artifacts and checks application rules and undeclared dependencies.
+
+Omit `--json` for text. JSON version 1 returns `ok`, global `errors` and
+inventory-ordered `checks` with unit, model, firmware and `mismatches` naming
+files or public fields, without observation values. Exit 0 means verified.
+Exit 1 means blocked with a report. Exit 2 means invalid or unreadable
+inputs, with a diagnostic on stderr and no verdict. On a mismatch inspect
+the named evidence and correct the source before a fresh run.
+
+### `cerulion fleet diff` (experimental)
+
+Compare two saved version 2 `fleet test --inputs` directories on Unix.
+Choose a baseline that verified every case. The runs must have distinct run
+IDs, even when their build IDs match. Copying a directory preserves its run ID.
+
+```sh
+cerulion fleet diff --baseline last-good --candidate qualification --json
+```
+
+Keep both directories immutable. The command reads only `fleet-run.json`,
+`command.json`, `fleet.json` and `fleet-results.json` in each directory. It
+checks the saved build digest, exact inventory bytes and receipt identities,
+then applies the same rules as `fleet check`. It never opens the listed source
+paths, runs tests or executes a saved command.
+
+Omit `--json` for text. JSON version 1 includes `baseline` and `candidate`
+with `run_id`, `build_id` and `ok`, plus these lists of differences:
+
+* `files`: each declared `path` and its `change` (`added`, `removed` or
+  `modified`), sorted by path.
+* `changed`: names of other inputs whose digests differ: `inventory`,
+  `runtime`, `command` or `collector`.
+* `cases`: only changed states, keyed by `unit`, `model` and `firmware`.
+  `before` and `after` distinguish `verified` (passed with commands) from
+  `verified_refusal` (refused without commands). `absent` means the
+  inventory omitted the case. `missing` means it required the case but had
+  no receipt. A recorded failure counts even if the test process exited 0.
+* Optional `decision_changes`: ordered public labels reported by cases
+  verified as passing on both sides, keyed by unit, model and firmware.
+  These can change even if `cases` is empty. A row has `before` and `after`
+  arrays; an empty side means that side did not record labels. An empty list
+  of rows means no differences among the recorded sequences. An omitted
+  list means no matching passing cases recorded labels on either side.
+  Unreported behavior is unknown. See the [JSON adapter](../tools/fleet/README.md#adapt-a-test-that-writes-a-json-report)
+  for `run_json_test` and opt-in recording on v2 receipts.
+
+Exit 0 means the saved candidate verified. Exit 1 includes a report for a
+blocked candidate. Exit 2 gives a diagnostic without a report for an invalid
+comparison, including an unresolved `.in-progress` marker, linked files,
+inconsistent identities or a blocked baseline. Runs using an external
+`--build-id` lack the required input manifest.
+
+On a fresh mount, the same file names and bytes can have new timestamps,
+permissions or owners. These metadata changes alone do not appear in
+`files`. An absolute mount path in the test arguments can change `command`
+even when the source bytes match. Rebuilt artifacts can also contain changed
+paths or timestamps in their bytes and appear as modified.
+
+Differences describe saved evidence only. They do not establish a cause,
+authenticate artifacts, verify current edits or authorize deployment.
+
+#### Hand off a recovery
+
+After a rejected candidate, add a third saved run to check whether it
+verified the exact baseline build:
+
+```sh
+cerulion fleet diff --baseline last-good --candidate rejected --recovery recovered
+```
+
+The report shows the expected unit, model and firmware for each case and
+the observations and command counts reported in all three runs. A zero
+count is a receipt claim, not proof that a device stayed still. Check
+independent device traces for actual activity.
+
+With `--json`, the usual comparison still describes the candidate. The
+additional `recovery` object includes its run and build IDs, `ok` for its
+own checks, `matches_baseline` for exact build equality, and `restored`
+for both plus matching recorded decisions. A missing or changed sequence
+blocks restoration even on an identical build. Its `files`, `changed` and
+optional `decision_changes` compare recovery to baseline. Its
+`cases` cover all three inventories. Each case has a `baseline`,
+`candidate` and `recovery` entry with the expectation, state and receipt.
+A null entry means absent from that inventory. A null receipt means
+missing evidence. An unverified receipt has null `reported_commands`.
+
+In this mode exit 0 requires `restored`. Exit 1 reports a different build,
+decision mismatch or blocked recovery. Exit 2 produces no comparison for invalid inputs,
+including a passing candidate, repeated run or job IDs, or more than one
+receipt per case in a run. Distinct IDs distinguish the saved attempts;
+they do not prove when tests ran or authorize a release.
+
 ### `cerulion doctor`
 
 `cerulion doctor [--json] [--local] [--check ID]... [--udp-target HOST:PORT]... [--timeout-ms MS]` checks this host for problems that slow or stop Cerulion. Each check reads one fact about the machine and reports `pass`, `info` (a fact with no judgement), `warn` (Cerulion works, slower or less reliably in the way the line says), `fail` (a Cerulion feature does not work here as the machine is) or `skip` (the check does not apply on this platform, or was not run on request). Every `warn` and `fail` prints why it matters and the exact command or edit that fixes it. No check needs root, and none writes a file or changes a sysctl or a network setting; `limits.open-files` raises the verb's own soft open-file limit the way `graph run` does, so it reads the limit a graph gets. The verb runs on a machine that has never signed in: the login gate does not run before it. Like every command it sends one usage event when telemetry is on and the network kill switch is not engaged; no finding is in it.
@@ -633,10 +1177,10 @@ The JSON object carries `report_version` (1; it changes only when a field is rem
 | `cerulion bag play <BAG> [-r\|--rate N] [--loop] [--topics TOPIC]... [-s\|--start-offset S] [-u\|--duration D]` | **Playback.** Republish a bag's recorded frames onto local shared memory, wall-paced from the bag's own log times. Every frame goes back out BYTE-VERBATIM, its wire header's `sequence` and `timestamp_ns` intact, under its recorded topic name, in the order the recorder saw them. Nothing is re-executed and no node is loaded: to anything attached to local shared memory this is indistinguishable from a robot publishing, which is what makes it the way to develop a consumer against yesterday's data. Its frames reach every consumer of those topics on this machine. While `cerulion-netd` exports one of those topics for another run, every machine netd serves receives that topic's frames too, and under `CERULION_LAN_ACCESS=open` netd also serves any live topic a peer demands by name; `cerulion-remoted` streams any topic a paired desk with observe access demands; a `cerulion graph run` with an enabled `network:` block runs its own gateway, which serves the topics its `egress:` marks `external: true`, and a `cerulion graph run`, `cerulion node run` or `cerulion ros2 attach` that cannot use `cerulion-netd` runs its own permissive gateway, which serves any live topic a peer demands by name. `--rate` scales the pacing (default 1.0), `--loop` restarts at the end, `--topics` (repeatable) plays a subset, and `--start-offset` / `--duration` bound the span: skip the first S seconds of BAG TIME, and stop after D seconds of it (fractional accepted for both). A topic whose publisher slot is already held by a live producer is refused BY NAME and skipped; the rest still play. Add `--resim` to re-execute instead of republish; see `cerulion bag play <BAG> --resim all` below. |
 | `cerulion bag record [TOPIC...] [-a\|--all] [-e\|--regex PATTERN] [-x\|--exclude PATTERN]... [-o\|--out PATH] [--duration SECS] [--schema-wait-ms MS] [--run[=RUN]] [--compression none\|zstd]` | **Record.** Tap live topics into a standard MCAP bag, the `ros2 bag record` shape, driving Cerulion's production recorder. `--compression` selects `none` (default) or deterministic single-threaded `zstd` chunk compression. Name topics positionally, take everything with `--all`, or select with `--regex` and prune with `--exclude` (repeatable). `-o` defaults to `recording.mcap`; `--duration` stops after N seconds (omit to record until Ctrl+C). **Local payload capture:** this taps THIS machine's shared memory, recording a robot's topics means running this verb ON the robot and copying the file afterwards. Schema resolution may query network peers within its configured budget; `CERULION_RECORD_SCHEMA_DEMAND_MS=0` disables those networked schema lookups. A named topic that is not live here is refused by name. `--schema-wait-ms` (default 2000) is how long each topic's first frame is waited for before the bag is created, so its channel can carry the real wire schema hash; frames seen during the wait are recorded, not dropped, and a topic still silent when it elapses gets a placeholder hash for the life of that bag. `--run` ATTACHES to a live `cerulion graph run`, so the bag describes a RUN, carrying its effective graph, env snapshot, host and run identity, and recording the topics the run declares rather than everything live on the machine. Pass it bare when one run is live; **`--run=<RUN>`, with the `=`, names one** by run id or graph name when several are (several live runs and no id is a refusal, never a guess). Note the `=` is required: `--run foo` attaches to the sole run and records the TOPIC `foo`. Recording begins where it attaches, nothing before that point is recoverable, and the bag says so. `--run` is also the one `bag record` shape whose topic set is INFERRED rather than named, so live-topic discovery is ON for it (a run's declared outputs are not everything it puts on the wire); `CERULION_RECORD_DISCOVERY=off` turns that off. Channels carry the learned wire schema hash; schema resolution adds a qualified name and embeds the required custom definitions when available. Unresolved types remain explicitly unknown. A bare topic recording carries no graph execution context. With `--run`, the recorder also copies the run's graph, environment and identity, and attaches its available scheduler-trace rings. A mid-run resim additionally needs compatible checkpoints: if the run reports a standing Flashback recorder, this recorder leaves its single-consumer state rings alone, so use that recorder's captures for anchored replay. Otherwise it can discover available state rings, without arming checkpoints itself. `bag info` reports the retained context and state coverage; `bag play --resim all --verify` checks the actual recording's prerequisites before comparing outputs. See `docs/flashback.md` for the attach and resume conditions. |
 | `cerulion bag info <BAG>` | Show what a bag holds (topics, frame counts, schemas, time span) without publishing anything. The same pre-scan `bag play` prints. Also the way to read a torn bag: it reports what is readable. |
-| `cerulion bag play <BAG> --resim all [--verify] [-u\|--duration D] [--strict-state] [--allow-param-change] [--record-out FILE] [--report FILE] [--tolerance FILE] [--feed-index-budget BYTES] [--verifier-record-budget COUNT]` | RE-EXECUTE a bag carrying supported execution context, such as a `cerulion graph run --record` recording or a replayable Flashback capture: the bag supplies the graph, the recorded external inputs and the scheduler trace, and your workspace's CURRENT node builds are re-run against them in the environment of the shell you run the resim in. **The recorded environment is compared, never applied**: when the bag carries the recording's `env.json`, the resim prints one `WARNING: environment variable NAME ...` line for each variable that can change the re-execution and differs from the recording or is set only now (a `CERULION_` or `IOX2_` setting, `CARGO_TARGET_DIR`, which Cerulion reads to choose the build directory it loads your node libraries from, an `LD_` or `DYLD_` variable the dynamic linker reads, or a `PYTHON` variable the interpreter that runs Python nodes reads; a name that marks a secret, by the `--record-env` rule, is never one of them), and one `NOTE:` line counting every other recorded variable that is missing now or whose value or hash differs, which `-v` lists (an explicit `RUST_LOG` decides what is logged instead); any other variable that is set only now is not compared. Both modes print them, on a pass and a failure alike, and neither changes the exit code. A run that ends in an error after the re-execution starts (a rank that aborts, or a `--report` that cannot be written) prints only that error, and logs each variable a `WARNING:` line would name as a `WARN` log line instead; a bag refused before the re-execution starts, or one whose node libraries fail to load, is not compared. With `--report`, every variable the terminal lines warn about or count is in the JSON's `env_divergence` array, an aborted run's partial report included, with its `kind` (`Missing`, `ValueChanged`, `HashChanged`, or `Added` for one set only at replay) and its `read_by` (`cerulion`, `dynamic_linker`, `python`, or `null` for the ones the NOTE counts). The re-execution runs on a private shared-memory namespace of its own, so nothing attached to local shared memory or the network sees its frames: a live graph on the same machine, `cerulion bag record`, `cerulion topic echo`, `cerulion-netd`'s egress and the topic streams `cerulion-remoted` serves a paired desk receive neither the frames it re-executes nor the recorded inputs it re-injects (plain `cerulion bag play <BAG>` is the way to drive consumers with a bag). To watch a resim's output with `cerulion viz` or `cerulion topic echo`, run with `--record-out FILE` and then play it back with `cerulion bag play FILE`. The private namespace covers Cerulion topic frames only: a re-executed node that drives hardware or another network directly (for example a node that opens a robot's own command channel in `init`) still does so during a resim, so run a resim of such a node only where its devices are safe to drive or disconnected. A resim holds one of 256 namespace slots while it runs, and with every slot taken or passed over it fails with exit 5. **Bare `--resim all` is NEUTRAL**, it re-executes and reports what happened, makes no claim about whether the result matches the recording, and exits 0 on any completed run; divergence is the output, which is what an edit → build → re-run loop wants. **`--verify` asks for the verdict**: every produced frame is diffed byte-for-byte against the recording, so a code change that alters a node's output is caught as a regression. The outputs of an `external` (driver) node are recorded inputs, not produced frames: the resim never calls its `external_source()`, so it compares the outputs of the nodes that read the driver's recorded frames, and not the driver's own frames, except on a `multi_publisher_topics` topic whose recorded frames the replay cannot attribute to their writers, which is compared over every recorded frame (see [External nodes](#external-nodes-ingress-and-driver-policy) and `docs/bag.md`); a node is a driver when the recording marks it one (each recording records every node's driver flag; a bag recorded before that takes the nodes the build you replay declares `external`, and a warning says so), and the verdict's `NOTE:` lines and the `--report` JSON's `driver_inputs` name the driver nodes, where they came from (`declared_by`) and every topic left out of the comparison. A byte mismatch names the topic's first differing frame, the first field that differs in it and both values, spelled as `cerulion topic echo` prints them (`frame 99 on '<topic>' differs at x: recorded 0.3, replayed 0.25 (recorded 64 B, replayed 64 B)`), or the wire-header field that differs, or the differing byte with the part of the frame it sits in or why the frame was not decoded; `docs/bag.md` describes each form and the `--report` keys. With `--verify` the exit code is 0 = pass, 1 = data violation, 2 = not replay-grade / corrupt bag, 3 = node failure (build load error, or a node PANICKED, a crash is reported as the root cause, never disguised as a data diff; a node that merely returns `Err` is normal behavior and re-runs to 0), 4 = tolerance-config error, 5 = internal, 6 = the re-executed schedule diverged. When several apply, 3 beats 6 beats 1, the report still shows everything. Neutral mode declines exactly the two COMPARISON codes (1 and 6); 2, 3 and 5 mean the re-execution could not be performed and stay loud in both modes. A node SUBSET (`--resim planner,…`) is not supported and is refused by name. `--duration D` covers only the first D SECONDS of BAG TIME; there is no `--max-ticks` step cap, because a per-rank resim has k step axes and no shared step number while every rank's boundary stream shares the GO epoch, so a bound in TIME is rank-uniform where a step count is not (`--max-ticks` is not accepted: clap's unknown-argument error, exit 2, no alias, no shim); `--strict-state` refuses the run unless every executed node's state was restored (inert on a bag that begins at step 0), and `--allow-param-change` resumes a mid-run bag on the param values in force where they differ from the recorded ones instead of refusing (see [`#[param(...)]`](#param-field-attribute)), all legal in EITHER mode, because they shape the RUN rather than the comparison; `--record-out FILE` writes the re-executed frames to a new bag (one channel per graph-produced topic, labelled with the schema the re-executed graph publishes, every frame the re-executed graph published), also legal in EITHER mode; the file must not exist (an existing one is refused with exit 2, never overwritten), a run that is refused or does not finish leaves no file, the recorded external inputs are not copied, and the bag carries no scheduler trace, so it is a recording to read or index and not one `--resim` can re-execute; with `--report` the JSON gains a `record_out` field naming the written path; `--report FILE` writes the machine-readable JSON verdict for CI and `--tolerance FILE` relaxes the diff per field, both require `--verify`, since a neutral run has no verdict to persist or relax; `--feed-index-budget BYTES` bounds the index of recorded frames a `--verify` replay builds to feed each read its recorded frames (default 1 GiB, charged 40 bytes for each frame the replayed reads consume up to `--duration`, on a 64-bit build, and 40 for each producer label of the topics they consume), and a replay that needs more is refused with exit 2 naming the bytes it needs, the budget and the flag; it requires `--verify`, since only a verifying resim feeds reads. A resim of a free-run recording also holds each process or executor unit's reads, the recorded frames it consumes and each pass's recorded schedule in memory, up to `--verifier-record-budget COUNT` records of each (default 3000000; 3000000 reads take about 1 GiB; `0` is refused with exit 2, and the flag needs `--resim` and is legal with or without `--verify`); `--duration` limits the read-log count to the steps inside its window, but the frames it consumes still cover the whole recording, and a lockstep recording is never refused or stood down by it. A unit over the budget is refused with exit 2 only where the resim feeds or gates its recorded reads, naming the count, the budget and, for the reads, the step and time at which it ran past the budget, with raising the flag, `--duration` or a shorter recording as the remedy: a `--verify` of a recording at `trace_format` 8 or later feeds every unit that consumes a topic, and any other resim gates a unit that consumes a topic it produces and no other unit writes. Any other unit over the budget runs, with a warning, and its re-derivation verdict stands down with a note, while the read-log verifier still judges its reads (see `docs/bag.md`). The playback flags (`--rate` / `--loop` / `--topics` / `--start-offset`) are refused under `--resim`, each with its reason, `--start-offset` because a resim re-executes from the anchor the recording carries, not from an arbitrary offset into it. Re-executing a bag recorded on a different architecture or OS WARNS (float results may differ in last-bit ULPs across arches, a byte-mismatch may be arch skew, not a regression) but never refuses. If a produced topic's **output schema changed** since recording, it refuses up front with exit 2 (naming the drifted topics + both layout hashes) rather than an unexplained per-frame byte mismatch, re-record or check out the recording-era schemas. If the build declares `external` a node the recording ran as an ordinary node, or does not declare `external` a node the recording ran as a driver, it refuses up front with exit 2, naming each node and the way it changed; re-record or check out the recording-era node sources. If a free-run bag splits a `block` edge across ranks and the edge's topic has two or more in-graph producers, or has one in-graph producer, is not listed in `multi_publisher_topics:` and the edge's input sets `block_timeout_ms`, it refuses up front with exit 2, naming the edge, the ranks and where the setting comes from: for `block_timeout_ms`, or a `block` from the bag's graph, re-execute an unchanged copy of the bag; for a `block` from a node's declaration, check out the recording-era node sources; or record the run again. If the embedded graph does not build (for example, it sets `block` on a `network.ingress` input), or the edge has one in-graph producer, its input sets `block_timeout_ms` and the graph fails any topology check (a `block_timeout_ms` on a topic `multi_publisher_topics:` lists is one), the edge is not refused by name: unless the bag is refused first (by another check, or by this one for a split edge with two or more in-graph producers) or an earlier rank fails, the replay runs its ranks in order and stops with exit 5 at the first rank whose build fails, after a partial `--report` of the ranks before it. `--resim all` also replays a free-run bag that splits a `block` edge, when the edge's topic has one producer in the graph, its input sets no `block_timeout_ms`, and the graph saved in the bag builds and validates. The replay feeds that edge from the bag and stands its producer down (as `block_gated`, or `suppressible_fire` for a Sync producer), so that producer's fire schedule is not judged, even where a consumer in its own process also holds it; only its `throttle_ms`, and a Sync producer's recorded fires, still are. It checks the edge's credit conservation, or reports that it makes no claim about it and gives the cause, as `docs/replay_determinism_footguns.md` lists. With `--verify`, the split edge's verdict is exit 0 when the replay matches, 1 on a frame-content divergence, and 6 on a fire-schedule or edge-read divergence; every other hold in the bag is judged as it would be for the same graph run in one process. It delivers no block events to the edge's consumer, so a node that reads `BackpressureEvent`s on that input can differ for that reason alone. For why a re-execution diverges (wall clock, unseeded RNG, hash order, cross-host float skew, …) and the sanctioned alternatives, see `docs/replay_determinism_footguns.md`. **There is no separate replay verb**: typing `replay` after `cerulion` is an unrecognized subcommand (exit 2), with no migration message. |
+| `cerulion bag play <BAG> --resim all [--verify] [-u\|--duration D] [--strict-state] [--allow-param-change] [--record-out FILE] [--report FILE] [--tolerance FILE] [--feed-index-budget BYTES] [--verifier-record-budget COUNT]` | RE-EXECUTE a bag carrying supported execution context, such as a `cerulion graph run --record` recording or a replayable Flashback capture: the bag supplies the graph, the recorded external inputs and the scheduler trace, and your workspace's CURRENT node builds are re-run against them in the environment of the shell you run the resim in. **The recorded environment is compared, never applied**: when the bag carries the recording's `env.json`, the resim prints one `WARNING: environment variable NAME ...` line for each variable that can change the re-execution and differs from the recording or is set only now (a `CERULION_` or `IOX2_` setting, `CARGO_TARGET_DIR`, which Cerulion reads to choose the build directory it loads your node libraries from, an `LD_` or `DYLD_` variable the dynamic linker reads, or a `PYTHON` variable the interpreter that runs Python nodes reads; a name that marks a secret, by the `--record-env` rule, is never one of them), and one `NOTE:` line counting every other recorded variable that is missing now or whose value or hash differs, which `-v` lists (an explicit `RUST_LOG` decides what is logged instead); any other variable that is set only now is not compared. Both modes print them, on a pass and a failure alike, and neither changes the exit code. A run that ends in an error after the re-execution starts (a rank that aborts, or a `--report` that cannot be written) prints only that error, and logs each variable a `WARNING:` line would name as a `WARN` log line instead; a bag refused before the re-execution starts, or one whose node libraries fail to load, is not compared. With `--report`, every variable the terminal lines warn about or count is in the JSON's `env_divergence` array, an aborted run's partial report included, with its `kind` (`Missing`, `ValueChanged`, `HashChanged`, or `Added` for one set only at replay) and its `read_by` (`cerulion`, `dynamic_linker`, `python`, or `null` for the ones the NOTE counts). The re-execution runs on a private shared-memory namespace of its own, so nothing attached to local shared memory or the network sees its frames: a live graph on the same machine, `cerulion bag record`, `cerulion topic echo`, `cerulion-netd`'s egress and the topic streams `cerulion-remoted` serves a paired desk receive neither the frames it re-executes nor the recorded inputs it re-injects (plain `cerulion bag play <BAG>` is the way to drive consumers with a bag). To watch a resim's output with `cerulion viz` or `cerulion topic echo`, run with `--record-out FILE` and then play it back with `cerulion bag play FILE`. The private namespace covers Cerulion topic frames only: a re-executed node that drives hardware or another network directly (for example a node that opens a robot's own command channel in `init`) still does so during a resim, so run a resim of such a node only where its devices are safe to drive or disconnected. A resim holds one of 256 namespace slots while it runs, and with every slot taken or passed over it fails with exit 5. **Bare `--resim all` is NEUTRAL**, it re-executes and reports what happened, makes no claim about whether the result matches the recording, and exits 0 on any completed run; divergence is the output, which is what an edit → build → re-run loop wants. **`--verify` asks for the verdict**: every produced frame is diffed byte-for-byte against the recording, so a code change that alters a node's output is caught as a regression. The outputs of an `external` (driver) node are recorded inputs, not produced frames: the resim never calls its `external_source()`, so it compares the outputs of the nodes that read the driver's recorded frames, and not the driver's own frames, except on a `multi_publisher_topics` topic whose recorded frames the replay cannot attribute to their writers, which is compared over every recorded frame (see [External nodes](#external-nodes-ingress-and-driver-policy) and `docs/bag.md`); a node is a driver when the recording marks it one (each recording records every node's driver flag; a bag recorded before that takes the nodes the build you replay declares `external`, and a warning says so), and the verdict's `NOTE:` lines and the `--report` JSON's `driver_inputs` name the driver nodes, where they came from (`declared_by`) and every topic left out of the comparison. A byte mismatch names the topic's first differing frame, the first field that differs in it and both values, spelled as `cerulion topic echo` prints them (`frame 99 on '<topic>' differs at x: recorded 0.3, replayed 0.25 (recorded 64 B, replayed 64 B)`), or the wire-header field that differs, or the differing byte with the part of the frame it sits in or why the frame was not decoded; `docs/bag.md` describes each form and the `--report` keys. With `--verify` the exit code is 0 = pass, 1 = data violation, 2 = not replay-grade / corrupt bag, 3 = node failure (build load error, or a node PANICKED, a crash is reported as the root cause, never disguised as a data diff; a node that merely returns `Err` is normal behavior and re-runs to 0), 4 = tolerance-config error, 5 = internal, 6 = the re-executed schedule diverged. When several apply, 3 beats 6 beats 1, the report still shows everything. Neutral mode declines exactly the two COMPARISON codes (1 and 6); 2, 3 and 5 mean the re-execution could not be performed and stay loud in both modes. A node SUBSET (`--resim planner,…`) is not supported and is refused by name. `--duration D` covers only the first D SECONDS of BAG TIME; there is no `--max-ticks` step cap, because a per-rank resim has k step axes and no shared step number while every rank's boundary stream shares the GO epoch, so a bound in TIME is rank-uniform where a step count is not (`--max-ticks` is not accepted: clap's unknown-argument error, exit 2, no alias, no shim); `--strict-state` refuses the run unless every executed node's state was restored (inert on a bag that begins at step 0), and `--allow-param-change` resumes a mid-run bag on the param values in force where they differ from the recorded ones instead of refusing (see [`#[param(...)]`](#param-field-attribute)), all legal in EITHER mode, because they shape the RUN rather than the comparison; `--record-out FILE` writes the re-executed frames to a new bag (one channel per graph-produced topic, labelled with the schema the re-executed graph publishes, every frame the re-executed graph published), also legal in EITHER mode; the file must not exist (an existing one is refused with exit 2, never overwritten), a run that is refused or does not finish leaves no file, the recorded external inputs are not copied, and the bag carries no scheduler trace, so it is a recording to read or index and not one `--resim` can re-execute; with `--report` the JSON gains a `record_out` field naming the written path; `--report FILE` writes the machine-readable JSON verdict for CI and `--tolerance FILE` relaxes the diff per field, both require `--verify`, since a neutral run has no verdict to persist or relax; `--feed-index-budget BYTES` bounds the index of recorded frames a `--verify` replay builds to feed each read its recorded frames (default 1 GiB, charged 40 bytes for each frame the replayed reads consume up to `--duration`, on a 64-bit build, and 40 for each producer label of the topics they consume), and a replay that needs more is refused with exit 2 naming the bytes it needs, the budget and the flag; it requires `--verify`, since only a verifying resim feeds reads. A resim of a free-run recording also holds each process or executor unit's reads, the recorded frames it consumes and each pass's recorded schedule in memory, up to `--verifier-record-budget COUNT` records of each (default 3000000; 3000000 reads take about 1 GiB; `0` is refused with exit 2, and the flag needs `--resim` and is legal with or without `--verify`); `--duration` limits the read-log count to the steps inside its window, but the frames it consumes still cover the whole recording, and a lockstep recording is never refused or stood down by it. A unit over the budget is refused with exit 2 only where the resim feeds or gates its recorded reads, naming the count, the budget and, for the reads, the step and time at which it ran past the budget, with raising the flag, `--duration` or a shorter recording as the remedy: a `--verify` of a recording at `trace_format` 8 or later feeds every unit that consumes a topic, and any other resim gates a unit that consumes a topic it produces and no other unit writes. Any other unit over the budget runs, with a warning, and its re-derivation verdict stands down with a note, while the read-log verifier still judges its reads (see `docs/bag.md`). On a supported single-worker free-run resume, read-log-steered injection matches external inputs after the prefix skipped at the checkpoint. If a logged read disagrees with the next frame, replay reports `join_mismatch` and falls back to recorded-clock injection for that topic. The playback flags (`--rate` / `--loop` / `--topics` / `--start-offset`) are refused under `--resim`, each with its reason, `--start-offset` because a resim re-executes from the anchor the recording carries, not from an arbitrary offset into it. Re-executing a bag recorded on a different architecture or OS WARNS (float results may differ in last-bit ULPs across arches, a byte-mismatch may be arch skew, not a regression) but never refuses. If a produced topic's **output schema changed** since recording, it refuses up front with exit 2 (naming the drifted topics + both layout hashes) rather than an unexplained per-frame byte mismatch, re-record or check out the recording-era schemas. If the build declares `external` a node the recording ran as an ordinary node, or does not declare `external` a node the recording ran as a driver, it refuses up front with exit 2, naming each node and the way it changed; re-record or check out the recording-era node sources. If a free-run bag splits a `block` edge across ranks and the edge's topic has two or more in-graph producers, or has one in-graph producer, is not listed in `multi_publisher_topics:` and the edge's input sets `block_timeout_ms`, it refuses up front with exit 2, naming the edge, the ranks and where the setting comes from: for `block_timeout_ms`, or a `block` from the bag's graph, re-execute an unchanged copy of the bag; for a `block` from a node's declaration, check out the recording-era node sources; or record the run again. If the embedded graph does not build (for example, it sets `block` on a `network.ingress` input), or the edge has one in-graph producer, its input sets `block_timeout_ms` and the graph fails any topology check (a `block_timeout_ms` on a topic `multi_publisher_topics:` lists is one), the edge is not refused by name: unless the bag is refused first (by another check, or by this one for a split edge with two or more in-graph producers) or an earlier rank fails, the replay runs its ranks in order and stops with exit 5 at the first rank whose build fails, after a partial `--report` of the ranks before it. `--resim all` also replays a free-run bag that splits a `block` edge, when the edge's topic has one producer in the graph, its input sets no `block_timeout_ms`, and the graph saved in the bag builds and validates. The replay feeds that edge from the bag and stands its producer down (as `block_gated`, or `suppressible_fire` for a Sync producer), so that producer's fire schedule is not judged, even where a consumer in its own process also holds it; only its `throttle_ms`, and a Sync producer's recorded fires, still are. It checks the edge's credit conservation, or reports that it makes no claim about it and gives the cause, as `docs/replay_determinism_footguns.md` lists. With `--verify`, the split edge's verdict is exit 0 when the replay matches, 1 on a frame-content divergence, and 6 on a fire-schedule or edge-read divergence; every other hold in the bag is judged as it would be for the same graph run in one process. It delivers no block events to the edge's consumer, so a node that reads `BackpressureEvent`s on that input can differ for that reason alone. For why a re-execution diverges (wall clock, unseeded RNG, hash order, cross-host float skew, …) and the sanctioned alternatives, see `docs/replay_determinism_footguns.md`. **There is no separate replay verb**: typing `replay` after `cerulion` is an unrecognized subcommand (exit 2), with no migration message. |
 | `cerulion bag migrate <BAG> [-o PATH] [--dry-run] [--yes]` | Rewrite a bag whose embedded graph carries keys the graph format does not define, into a **NEW** bag that `bag play --resim` accepts. An older bag may embed your on-disk `graphs/<name>.yaml` rather than the config the run executed, so an undefined setting (a legacy `policy:` block is the one that really happens) travels into the bag and refuses to resim (exit 2). An MCAP attachment is sealed, so there is no way to edit it in place; this writes a corrected copy instead. It lists every key it would remove, with the PATH and the LINE it sits on in the embedded document, and asks before writing: `--dry-run` shows what would go and writes nothing (it wins over `--yes`), `--yes` writes without asking (required when stdin is not a terminal). **Your original bag is never modified**: the migrated bag is a second file, `<name>.migrated.mcap` beside it unless `-o` says otherwise, and an output that already exists is refused rather than overwritten. Every recorded frame (user topics and Cerulion's internal streams alike, with its topic, sequence, timestamps and payload bytes, in the order the recorder wrote them), the scheduler trace, and every other attachment are copied through unchanged (except the header upgrade described below); what changes is `graph.yaml` plus one new `__cerulion/migration.json` attachment recording the date, the source bag's SHA-256, and exactly which keys were removed. A bag recorded by a release with the 32-byte wire header is also migrated when its graph parses, or when it has no graph at all (a `cerulion bag record` bag; then only its frames change and the record carries no graph digests): every whole user frame is written with the current 40-byte header (an untagged step tag) and the record lists those topics under `wire_header_upgraded_topics`; this is the way to play such a bag whose frames exceed the 2 GiB a frame walk will hold upgraded in memory. A bag recorded with the schema hash before hash recipe 4 (a channel whose descriptor says `hash_recipe` 3) is migrated too, whatever its graph: each such channel is written with the current hash on its frames (the first 8 bytes), its descriptor (now `hash_recipe` 4) and its binding in `__cerulion/schemas.json`, using the same mapping `bag play` uses, so a node built with this release takes the migrated bag with no rewrite on play, and the record lists those topics under `hash_recipe_upgraded_topics`. A channel whose recorded hash no single definition in the recording or on this machine reproduces, which `bag play` serves as recorded, is not rewritten here either: the migration refuses and names it, and a frame that does not carry its channel's recorded hash refuses it too. A 32-byte-header frame that cannot be upgraded (shorter than the header, or declaring a size past its end) refuses the migration, since the copy would carry it in the old layout under a descriptor stating the new one; `cerulion bag info` counts such frames. The migrated graph is re-rendered from the parsed config, so YAML comments and key order do not survive it: the same normalization `graph run --record` applies; nothing but Cerulion reads that document, and your own `graphs/<name>.yaml` is not touched by any of this. It REFUSES, rather than guessing, when: the bag's graph already parses, its frames already carry the current header and its channels the current hash recipe (nothing to migrate); the bag carries no embedded graph and its frames and channels are current; the bag already carries a `__cerulion/migration.json` and still needs migrating (the refusal names why; migrate the original recording); the bag is not finalized (a torn bag has no attachment index; `cerulion bag info` reports what is readable in it); or the graph fails to parse for a reason other than an undefined key, which is real YAML damage a rewrite cannot repair. |
 | `cerulion bag slice <INPUT> -o <OUTPUT> [--t0 NS] [--t1 NS] [--topics TOPIC]... [--compression none\|zstd]` | **Slice.** Extract a time- and topic-filtered slice of a finalized `.mcap` bag into a new `.mcap` file without modifying the input. `--t0` and `--t1` set inclusive lower and upper bounds on message `log_time` in nanoseconds (both optional; `--t0 > --t1` is refused). `--topics` accepts repeatable or comma-separated user topics to keep (omit to keep all user topics; unknown or reserved topic names are refused). `--compression` selects `none` or deterministic single-threaded `zstd` chunk compression (omit to preserve the input bag's compression). Preserves schemas, filtered user channels, attachments (including `__cerulion/schemas.json` and `graph.yaml`), and metadata records. Refuses to overwrite the input path or an existing output file, writing through an exclusive sibling scratch file before atomic publication. |
-| `cerulion flashback [--note TEXT] [--pin] [--no-wait]` | **Capture the moment** (Unix only): write a bag covering the last ~30 seconds plus the next ~15, from the rolling window every serving `graph run` already holds. Nothing has to be armed in advance; the window is always on. The capture lands in `recordings/flashbacks/` and the verb WAITS until the bag is written (`--no-wait` returns as soon as the capture is accepted; the accepted line already carries the path it will have). `--note` records a sentence into the capture, so a bag found three weeks later says what it was about. `--pin` exempts it from retention rotation. Turn the whole plane off with `CERULION_FLASHBACK=off`; every size and retention knob is under [Environment variables](#environment-variables), and `docs/flashback.md` has the full model. |
+| `cerulion flashback [--note TEXT] [--pin] [--no-wait]` | **Capture the moment** (Unix only): write a bag covering the last ~30 seconds plus the next ~15, from the rolling window every serving `graph run` already holds. Nothing has to be armed in advance; the window is always on. The capture lands in `recordings/flashbacks/` and the verb WAITS until the bag is written (`--no-wait` returns as soon as the capture is accepted; the accepted line already carries the path it will have). `--note` records a sentence into the capture, so a bag found three weeks later says what it was about. `--pin` exempts it from retention rotation. If live-topic discovery is interrupted, the capture reports incomplete coverage even when it cannot name a missing source. Turn the whole plane off with `CERULION_FLASHBACK=off`; every size and retention knob is under [Environment variables](#environment-variables), and `docs/flashback.md` has the full model. |
 | `cerulion bagd --out PATH ...` | The recorder daemon itself (Unix only): the process `graph run --record` and `cerulion bag record` spawn for you. Run it by hand only when you want to attach a recorder to something already running with settings neither of those verbs exposes; `cerulion bagd --help` lists its full argument surface. Attach-mode channels learn their schema hash from the first frame; configured schema resolution can supply names and definitions. Whole-graph resim additionally requires the graph, the scheduler trace and any needed resume checkpoints; the environment record is optional, and a resim only compares it with its own environment, never applies it. `graph run --record` supplies the run context to this same recorder; invoking `bagd` on topics alone does not create it. |
 | `cerulion telemetry status` / `on` / `off` | Show or change usage telemetry for this machine. `status` prints whether it is on and which setting decided it; `on` and `off` persist the choice in `~/.cerulion/telemetry.json` (a build compiled without the `telemetry` feature reports that telemetry is not compiled and writes nothing). `DO_NOT_TRACK=1` and `CERULION_TELEMETRY=0` (or `false`, `off`, `no`) override the file. Works without signing in. Only a build carrying a telemetry key sends anything, such as one run with `POSTHOG_API_KEY` set; `status` says when the build has no key. No usage event is sent by the CLI while `CERULION_NETWORK` engages the network kill switch or a command runs with `--network off` (on `connect` and `rcp`, any `--network` value that is not blank) or with `--local` on `graph run` and `node run`. A `cerulion-vizd` started while `CERULION_NETWORK` or `CERULION_VIZD_NETWORK` is set to a value that is not blank sends nothing either. A daemon already running keeps the setting it started with; `cerulion viz` says so when it reuses one under the switch, and `cerulion telemetry off` stops its heartbeats. See `docs/telemetry.md` for exactly what is sent. |
 | `cerulion completions <SHELL>` | Print the shell code that enables tab-completion (`zsh` / `bash` / `fish` / `elvish` / `powershell`). Completes subcommands, flags and enum values from the command tree, **plus live names**: topics on `topic echo/info/hz/type/bw` and `viz`, type names on `topic find`, node types on `node build/run/info/...`, graph names on `graph run/levels/partition/...`, workspace + built-in ROS 2 schemas on `schema info`, robot names on `viz --robot` / `connect`, and `.mcap` bags on `bag play` / `bag info`. Install once, per shell (see `docs/cli_completions.md` for the full table); zsh needs TWO lines because the generated script ends in `compdef`, a function `compinit` defines, and macOS's system zshrc never calls it: `echo 'autoload -Uz compinit && (( $+functions[compdef] )) || compinit' >> ~/.zshrc` then `echo 'source <(COMPLETE=zsh cerulion)' >> ~/.zshrc`. These forms regenerate the shell code on demand, so they self-correct across upgrades (redirecting this command into a file also works, but hard-codes the binary's path, so re-run it after an upgrade). **A TAB press never opens the network, never starts a process (`cerulion-netd` least of all), never prints to stderr, and is bounded at 150 ms**: every source is a local directory / `~/.cerulion` file / compile-time static read. Consequence: a REMOTE robot's topics complete only while something HOLDS a mirror of them, and demands are process-scoped; a running `cerulion viz --robot NAME` leaves one standing (vizd holds the demand), `topic echo/info/hz` holds one only for as long as that command runs, and `topic list` demands NOTHING at all (it is a service-directory scan plus a liveliness gather), so with no vizd attach remote topics do not complete. Topic candidates also carry no origin label, because distinguishing a mirror from a local producer costs 620 ms. See `docs/cli_completions.md`. |
@@ -644,6 +1188,9 @@ The JSON object carries `report_version` (1; it changes only when a field is rem
 | `cerulion clean [--report-only]` | Sweep iceoryx2 bookkeeping for **dead nodes only**; live nodes' state is preserved. **It needs no account.** The sweep reads and clears this machine's own bookkeeping, reaches no network and touches nothing on your account, so it runs on a machine that has never signed in: a CI runner, or a fresh install a `kill -9` left wedged, which is exactly the machine that needs it. In addition to the default namespace, it sweeps every lockable resim private namespace slot (reaping dead nodes and removing leftover shared-memory segments, while skipping any slot currently locked by a running resim and refusing symlink or foreign-owned lock files). On macOS it also reports the `/tmp/*.shm_state` population (the per-segment files `iceoryx2` leaves behind when a process is killed, which every dead-node sweep must then read past) and reclaims the ones owned by the current user with a single hard link (`nlink == 1`) whose creating process is **provably gone** (`kill(pid, 0)` says no such process; anything less certain is left in place and reported) **and** whose iceoryx2 namespace has no node registered in any registry the sweep covers: a state file is the whole namespace's name mapping, not one process's, so a namespace that is still in use keeps its file however long ago its first process died. The registries it covers are the one under your configured root path, the one under the compiled-in default root, and any registry one directory below either of them (which is where an isolated test root's registry lives). A process running under a hand-written `root_path` somewhere else entirely is invisible to that search, and its mappings are not protected. The verb makes ONE dead-node sweep per namespace: iceoryx2 0.10 removes a dead port's tag with the rest of its stale resources, so the directory that used to fail `rmdir` forever no longer arises and nothing is left to heal. `--report-only` performs **no side effect at all**: it lists the dead nodes it would sweep, each by the entry name it carries under the registry directory the report names, reports any dead nodes and leftover segments in lockable resim slots, and, for the `.shm_state` half, reports the size of the job rather than a list: how many state files are there, and how many of those are provably dead. It removes none of them, and leaves the registry byte for byte as it found it. Two limits on those figures, both of which the report itself states. Each is what a SHORT scan saw, so each can be a floor. And a count of provably dead files is not a promise they come off: reclamation runs only on a run WITHOUT the flag, and only when that run's own dead-node sweeps (default and lockable resim slots) converged, because a state file is the only name mapping a still-registered dead node has left. A run that leaves one registered says so and stands the reclamation down. The node listing is what the sweep would **attempt**, not a promise each one comes off: iceoryx2 reports insufficient permissions or a version mismatch only when it tries to remove a node, and the report says so under the list. It closes by saying nothing was removed. **You should rarely need this**: `cerulion graph run` sweeps dead nodes at startup under a 2 s budget, and reclaims dead nodes, lockable resim slots, and stale state files at graceful EXIT under another 2 s, where the graph is already over, so nothing you are waiting on is delayed. A run killed with `SIGKILL` skips its own exit pass; the next run that ends gracefully picks that residue up, so a desk that runs graphs heals progressively without you doing anything. Reach for `clean` when you want dead nodes, lockable resim slots, and stale state files cleared at once, or when a run reported that its budget ran out. |
 | `cerulion trace inspect <dir>` | Read legacy publish-trace files (`trace_*.jsonl`, a JSON-Lines record of which topic published which sequence number when, with no payloads) and print a human-readable timeline. `--filter TOPIC`, `--limit N`, `--reverse`. No `cerulion` verb writes these files, so this verb only matters if you already hold some; see [Publish trace (legacy)](#publish-trace-legacy). **Not the recording bag**: `graph run --record` bags are standard **MCAP** (`.mcap`) and are read by `cerulion bag play` (with or without `--resim`), not this command. |
 | `cerulion --verbose <SUBCMD>` | Bump the `cerulion` process's own logging to debug. Node libraries, and the worker processes and the recorder a `graph run` starts, keep their default, and `cerulion bagd` ignores the flag. `RUST_LOG` reaches all of them. |
+
+In `bag info` and the `bag play` banner, `[from the bag's own schema records]`
+identifies the source of a definition. [Rendering also depends on the nested types](bag.md#how-a-played-bag-reaches-the-viewer).
 
 ### Port `SCHEMA` resolution (`node create` / `node modify`)
 
@@ -745,16 +1292,13 @@ Sets the node's trigger policy in one place. Accepted SPECs:
 |---|---|---|
 | `period_ms=N` | `#[cerulion_node(period_ms = N)]` | Fire every N ms. |
 | `sync_window_ms=N` | `#[cerulion_node(sync_window_ms = N)]` | Bounded sync: fire when all of the node's `#[input(trigger)]`-marked inputs receive within an N-ms window (Sync aligns ONLY trigger-marked inputs; a plain `#[input]` is a latest-value read that never gates the fire). |
+| `unbounded_sync` | `#[cerulion_node(unbounded_sync)]` | Unbounded sync: fire when all of the node's trigger-marked inputs have received at least one frame, regardless of arrival window (Python: `@cerulion.node(unbounded_sync=True)`). |
 | `external` | `#[cerulion_node(external)]` | Self-triggering **ingress / driver** node: watches a non-Cerulion signal (a device fd, a blocking SDK) and fires itself. Requires an `external_source()` method; see [External nodes (ingress / drivers)](#external-nodes-ingress-and-driver-policy). |
 | `data_trigger=NAME` (or `trigger=NAME`) | `#[input(trigger)] NAME: T` | Fire on each message arriving on the input named `NAME`. The matching input must be declared in the same call (via `-i` or `-T`) or already exist on the node. |
 
 `N` must be **> 0** for the time-based forms (`period_ms`,
 `sync_window_ms`). Bare forms (e.g. `--policy period_ms` with no `=N`)
 are rejected.
-
-`unbounded_sync` has no `--policy` SPEC: it is **macro-source-only**. Write
-`#[cerulion_node(unbounded_sync)]` on the struct by hand; the CLI rejects
-`--policy unbounded_sync` as an unknown spec.
 
 `-T SCHEMA NAME` is shorthand for `-i SCHEMA NAME --policy
 data_trigger=NAME`; supplying both is accepted only when they name the SAME input (they are rejected when they disagree, and `-T` with a non-data `--policy` is always rejected).
@@ -964,7 +1508,7 @@ One dependency, which is what `cargo add cerulion` writes:
 
 ```toml
 [dependencies]
-cerulion = "2.1.0"
+cerulion = "2.2.0"
 ```
 
 `cerulion` is an umbrella crate that re-exports the other three at a single
@@ -979,8 +1523,8 @@ with `{ workspace = true }`:
 
 ```toml
 [workspace.dependencies]
-cerulion_core = "=2.1.0"
-native_ros2_messages = "=2.1.0"
+cerulion_core = "=2.2.0"
+native_ros2_messages = "=2.2.0"
 ```
 
 Either works. The macros read the package's own `Cargo.toml` at expansion
@@ -1967,9 +2511,10 @@ impl Lidar {
 ```
 
 The stable boundary carries the node error kind with its diagnostic. Rust macro
-nodes and the `--raw-ffi` template preserve it, including `Fatal`; Python errors
-are reported without a kind. Existing libraries from the earlier Rust boundary
-are refused at load and must be rebuilt with `cerulion node build <TYPE>`.
+nodes, the `--raw-ffi` template, and Python nodes preserve every kind across the
+boundary, including `Fatal` (`cerulion.FatalNodeError`). Existing libraries from
+the earlier Rust boundary are refused at load and must be rebuilt with
+`cerulion node build <TYPE>`.
 
 ---
 
@@ -2347,6 +2892,25 @@ one transport. A `ros2:` entry names a ROS 2 process to launch; the run spawns
 it as a supervised child on the same staged environment `cerulion ros2 run`
 uses (`RMW_IMPLEMENTATION=rmw_cerulion`), so its topics land on the shared
 transport beside the native nodes'.
+
+With `rmw_cerulion`, each subscription has its own live queue. A positive
+`KEEP_LAST` depth keeps that many pending messages per publisher, up to the
+transport limit of 16. For example, if two messages arrive while a depth-one
+reader is busy, its next take returns the newer message. A deeper reader on
+the same topic can still take both in order.
+
+Positive `KEEP_LAST` depths require safe overflow on the topic. Without it,
+a full queue can block the publisher or discard the newest message. If the
+topic has safe overflow disabled, subscription creation fails. To use
+`KEEP_LAST`, set `defaults.publish-subscribe.enable-safe-overflow = true`
+in the topic creator's `iceoryx2.toml` and recreate the topic. Changing only
+the reader's settings cannot change an existing topic.
+
+A depth of zero and history policies other than `KEEP_LAST` use the transport
+default of 16. This also bounds `KEEP_ALL`. If the queue depth differs from
+the request, creation warns with both values. Subscription endpoint info and
+`rmw_subscription_get_actual_qos` report the live queue depth. Durability and
+publisher history separately limit what a late subscriber receives.
 
 ```yaml
 nodes:
@@ -3937,10 +4501,27 @@ capture the recent past. These size that window and its retention. All are
 read ONCE at graph start; turning one up mid-run does nothing, restart the
 graph. See `docs/flashback.md`.
 
+For a saved Flashback, `cerulion bag info` reports
+[channel coverage](flashback.md#what-a-capture-covers) separately from the
+first observable frames on late taps.
+
+For free-run captures with several workers that need a mid-run start,
+`anchor.resimmable_reason` reports each worker's first step and checkpoint
+coverage. Missing state is `PARTIAL RECONSTRUCTED` only when the capture
+proves all affected inputs and outputs, otherwise `PARTIAL UNVERIFIED`.
+The checkpoint reader refuses conflicting worker assignments. It checks
+local indices against the trace when the bag maps state rings to workers.
+Even complete checkpoints do not enable multi-worker resume.
+
+Even without `--record`, the capture's `__cerulion/capture_recorder_health.json`
+reports per-topic wire sequence gaps observed since the recorder attached.
+Window retention cuts do not count as gaps.
+
 | Variable | Meaning |
 |---|---|
 | `CERULION_FLASHBACK` | The kill switch: `off` disables the whole capture plane for the run, with a loud line saying so. Read once; nothing re-reads it. (`graph run --no-rings` is the separate, orthogonal switch for the scheduler-trace rings.) |
 | `CERULION_FLASHBACK_ON_<TRIGGER>` | Per-trigger arming, `on` / `off`. The triggers are `WORKER_DEATH`, `PANIC_DISABLE`, `RUN_VANISHED`, `ESTOP`, `DECLARED`, `STALL`, `RATE` (all default **on**) and `SILENT` (default **off**). An unrecognized value keeps the row's default and prints what you typed; it never guesses a direction. |
+| `CERULION_FLASHBACK_STALL_EXCLUDE_TOPICS` | Comma-separated exact topic names that cannot start an automatic `STALL` capture. Use for topics that publish only on request. Default: empty. Wildcards are ignored with a warning. The listed topics remain eligible for other triggers and can still be recorded in captures. |
 | `CERULION_FLASHBACK_DIR` | Where captures land. Default `recordings/flashbacks/`, resolved relative to the directory the graph was run from: a workspace-relative path, like `graphs/` and `nodes/`. |
 | `CERULION_FLASHBACK_WINDOW_MS` | How far BACK the window reaches, in ms. Default **30 000**. Not an arbitrary round number: it is the 15 s forward window plus the 15 s anchor cadence, because a capture covering `[T−15s, T+15s]` needs a checkpoint at or before its own start to be re-runnable. Shortening it below that produces captures anchored *after* the thing that went wrong. |
 | `CERULION_FLASHBACK_WINDOW_MAX_MB` | The hard BYTE ceiling on the rolling frame window, in MiB: the backstop the time span cannot provide (30 s of a small robot and 30 s of four 4K cameras are not the same number of bytes). **Default: derived from the memory this process may actually use**, that figure divided by 16, floored at 320 MiB and ceilinged at 8 GiB. "May actually use" is the tighter of the machine's own total and the cgroup ceiling binding the process (every cgroup from the process's own up to the mount point, and `memory.high` as well as `memory.max` on cgroup v2), so a container sizes its window from its own share rather than from the host it happens to run on; a machine whose memory cannot be read lands on the 320 MiB floor. An explicit value WINS over the derivation (you know something the machine's RAM does not) and it drags the anchor ceiling with it. Set it when the derived window is bigger than you want to stand, or when you want more window than a share of this machine would buy. Past the ceiling it is the only way up. |
@@ -3949,11 +4530,17 @@ graph. See `docs/flashback.md`.
 | `CERULION_FLASHBACK_MAX_STATE_MB` | The arm-time ceiling on a node's captured state, in MiB. The default is DERIVED (the largest footprint whose projected first-tick smear still fits the stall budget, ≈ 673 MiB at the default values), so it moves if that budget or the measured rate does. Raise it for a big-state robot whose duty cycle genuinely has room for the longer smear; you will almost always have to raise `CERULION_FLASHBACK_STATE_RING_MB` with it. It does not apply to an executor unit that shares its process with other units: such a unit captures on its own thread and makes no copy of its process. |
 | `CERULION_FLASHBACK_STATE_RING_MB` | Per-rank state-ring size, in MiB (default **64**). Every executor unit is its own rank, so a process split into N units reserves N rings. The ring must hold the anchors a capture's pre-window needs (`window / cadence + 1` of them), so a big-state robot legitimately needs more and a tiny one is paying for space it can never fill. In a unit that shares its process with other units, the free part of the ring also bounds the state one anchor writes from the unit's own thread. On Linux a run checks that its state rings fit in the free space of `/dev/shm`, beside its scheduler-trace rings when it provisions them, before it creates them: a multi-process run checks every rank's ring together, and a run whose rings do not fit takes no checkpoints and logs a warning naming this knob. The check reads the free space at launch and reserves nothing, so another process that fills `/dev/shm` later can still exhaust it. |
 | `CERULION_FLASHBACK_TRACE_MAX_MB` | Byte ceiling on retained scheduler TRACE, in MiB (default **64**). Past it the oldest records go, and a capture that loses its own resume boundary reports itself NOT resimmable rather than shipping a trace that begins mid-step. A capture whose `handoff.trace` names this ceiling is telling you to raise it. |
-| `CERULION_FLASHBACK_TAP_BUDGET_MB` | Per-topic budget for the standing window tap, in MiB (default **64**). A property of the machine, not of Cerulion: a desk with 128 GB can afford a deeper standing tap than a Jetson. |
+| `CERULION_FLASHBACK_TAP_BUDGET_MB` | Per-topic budget for the standing window tap, in MiB (default **64**). On window-only Flashback runs (without `--record` or `--no-rings`), also sets the create-only iceoryx2 service buffer ceiling for graph-owned single-writer topics (budget divided by slot size, bounded to 16..=1024 slots; external topics use a create-only floor of 64 slots, while non-Flashback runs stay at 16). Neither floor raises the open requirement against pre-existing services. A property of the machine, not of Cerulion: a desk with 128 GB can afford a deeper standing tap than a Jetson. |
 | `CERULION_FLASHBACK_EXCLUDE_TOPICS` | Comma-separated canonical topic names the window does NOT hold, each either exact or a trailing-`*` prefix (`/cam/*`). The lever for buying window SECONDS back on a robot whose state is big: trimming camera topics buys them directly, and it is the axis that still works once the duration knobs are spent. **It governs the WINDOW, never a recording**: `cerulion bag record` and `graph run --record` still record every topic they were asked to. |
 | `CERULION_FLASHBACK_MAX_MB` | Total disk retention across all captures, in MiB. Default **2048**. Oldest captures rotate away when the cap is reached; `cerulion flashback --pin` exempts one. |
 | `CERULION_FLASHBACK_MAX_CAPTURES` | How many captures are kept (default **20**): the second cap, because a byte budget cannot bound inode churn or keep a listing readable. |
 | `CERULION_FLASHBACK_MAX_PER_HOUR` | Rolling-hour cap on captures taken (default **20**). The number every rate-cap refusal quotes; two of the budget are reserved for manual captures. |
+
+Automatic captures have a fixed [60-second cooldown per cause](flashback.md#captures-the-runtime-takes-on-its-own).
+If the cooldown prevents a new stall from starting a capture, the recorder
+retries once at expiry unless the monitor has cleared that stall. A stall
+that joins an open capture gets no separate retry. A continuous stall does
+not repeat.
 
 ### Desk daemons
 
@@ -4366,10 +4953,15 @@ For a Python release listed on PyPI, run `pip install cerulion` with Python
 Building Python nodes with `cerulion_pynode` requires a Cerulion source checkout.
 
 Python-authored nodes must declare exactly one scheduling policy: `period_ms`,
-one input marked `trigger=True`, or `sync_window_ms` for synchronized trigger
-inputs. A `trigger=True` input is refused under `period_ms`, and under
-`trigger=` unless it names that same input. Consequently, `node new --lang python` requires `-T` or `--policy`;
-Python nodes cannot be amended with `node modify`.
+one input marked `trigger=True`, `sync_window_ms` or `unbounded_sync=True` for
+synchronized trigger inputs, or `external=True` for driver nodes (which must
+define `external_source()`). A `trigger=True` input is refused under
+`period_ms` or `external=True`, and under `trigger=` unless it names that same
+input. Consequently, `node new --lang python` requires `-T` or `--policy`, and
+`node modify` updates Python nodes in place. Python nodes also support typed
+`Param` declarations, injected clocks, `@cerulion.on_event` hooks, typed
+`NodeError` subclasses, Flashback state (`cerulion.state`), `Accumulated`
+inputs, and `ctx.raw_ingress()` for external nodes.
 
 The native PyO3 wheels give Python processes raw and schema-aware access to
 the local transport. Frames carry 40-byte wire headers plus payload bytes over

@@ -7,7 +7,7 @@
 //!
 //! | channel | records |
 //! |---|---|
-//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata and anchor records, a `not_replayable` mark, the trailer (last message) |
+//! | [`CH_PROCESS`] | the process header (first message), node, entity, entity-metadata, client-guid and anchor records, a `not_replayable` mark, the trailer (last message) |
 //! | [`CH_WAITS`] | every `rmw_wait` return |
 //! | [`CH_DELIVERIES`] | every take (message, request, response) and every graph-query answer |
 //! | [`CH_OUTPUTS`] | every output (publish, request, response) as a 64-bit FNV-1a hash of its payload |
@@ -54,7 +54,7 @@ pub(crate) const CHUNK_BYTES: usize = 1024 * 1024;
 pub(crate) type EntityId = u32;
 
 /// What an entity is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub(crate) enum EntityKind {
     Subscription = 1,
@@ -307,6 +307,24 @@ pub(crate) enum Record {
         schema_hash: u64,
         aux_schema_hash: u64,
     },
+    ClientGuid {
+        k: u64,
+        id: EntityId,
+        guid: [u8; 16],
+    },
+    SharedWaitSet {
+        k: u64,
+        lane: u32,
+        thread: u32,
+    },
+    RequestSeq {
+        k: u64,
+        entity: EntityId,
+        seq: i64,
+        has_payload: bool,
+        len: u32,
+        hash: u64,
+    },
     Anchor(AnchorRec),
     NotReplayable {
         k: u64,
@@ -326,10 +344,96 @@ const TAG_NOT_REPLAYABLE: u8 = 4;
 const TAG_TRAILER: u8 = 5;
 const TAG_ENTITY_META: u8 = 6;
 const TAG_ANCHOR: u8 = 7;
+const TAG_CLIENT_GUID: u8 = 8;
+const TAG_WAIT_SET_THREAD: u8 = 9;
 const TAG_WAIT: u8 = 10;
 const TAG_TAKE: u8 = 11;
 const TAG_OUTPUT: u8 = 12;
 const TAG_GRAPH: u8 = 13;
+const TAG_REQUEST_SEQ: u8 = 14;
+
+/// Canonical wait-set lane mapping for recorded threads.
+///
+/// For single-threaded executors, every thread is its own lane (`lane_of(t) == t`).
+/// For an `rclcpp::MultiThreadedExecutor`, worker threads that take turns
+/// waiting on one shared `rmw_wait_set_t` are merged into one lane so replay
+/// serves the wait set's recorded units to whichever worker holds `wait_mutex_`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaneMap {
+    parent: std::collections::HashMap<u32, u32>,
+    shared_lanes: std::collections::HashSet<u32>,
+}
+
+impl LaneMap {
+    pub(crate) fn from_records(records: &[Record]) -> Self {
+        let mut pairs = Vec::new();
+        for r in records {
+            if let Record::SharedWaitSet { lane, thread, .. } = *r {
+                if lane != thread {
+                    pairs.push((lane, thread));
+                }
+            }
+        }
+        Self::from_pairs(&pairs)
+    }
+
+    pub(crate) fn from_pairs(pairs: &[(u32, u32)]) -> Self {
+        let mut map = Self::default();
+        for &(a, b) in pairs {
+            map.union(a, b);
+        }
+        // Path-compress and collect every canonical lane with >= 2 threads.
+        let keys: Vec<u32> = map.parent.keys().copied().collect();
+        let mut members: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for k in keys {
+            let root = map.find(k);
+            map.parent.insert(k, root);
+            *members.entry(root).or_default() += 1;
+        }
+        for (root, count) in members {
+            if count >= 2 {
+                map.shared_lanes.insert(root);
+            }
+        }
+        map
+    }
+
+    fn find(&self, mut t: u32) -> u32 {
+        while let Some(&p) = self.parent.get(&t) {
+            if p == t {
+                break;
+            }
+            t = p;
+        }
+        t
+    }
+
+    fn union(&mut self, a: u32, b: u32) {
+        self.parent.entry(a).or_insert(a);
+        self.parent.entry(b).or_insert(b);
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            self.parent.insert(hi, lo);
+        }
+    }
+
+    /// The canonical lane id for recorded thread `thread`.
+    pub(crate) fn lane_of(&self, thread: u32) -> u32 {
+        self.parent.get(&thread).copied().unwrap_or(thread)
+    }
+
+    /// Whether `lane` was shared by at least two recorded threads.
+    pub(crate) fn is_shared(&self, lane: u32) -> bool {
+        self.shared_lanes.contains(&lane)
+    }
+
+    /// Whether any wait set in the recording was shared across threads.
+    pub(crate) fn has_shared(&self) -> bool {
+        !self.shared_lanes.is_empty()
+    }
+}
 
 impl Record {
     /// The channel this record is written on.
@@ -339,12 +443,14 @@ impl Record {
             | Record::Node { .. }
             | Record::Entity(_)
             | Record::EntityMeta { .. }
+            | Record::ClientGuid { .. }
+            | Record::SharedWaitSet { .. }
             | Record::Anchor(_)
             | Record::NotReplayable { .. }
             | Record::Trailer(_) => 0,
             Record::Wait(_) => 1,
             Record::Take(_) | Record::Graph(_) => 2,
-            Record::Output(_) => 3,
+            Record::Output(_) | Record::RequestSeq { .. } => 3,
         }
     }
 
@@ -355,6 +461,9 @@ impl Record {
             Record::Header(_) | Record::Trailer(_) => 0,
             Record::Node { k, .. }
             | Record::EntityMeta { k, .. }
+            | Record::ClientGuid { k, .. }
+            | Record::SharedWaitSet { k, .. }
+            | Record::RequestSeq { k, .. }
             | Record::NotReplayable { k, .. } => *k,
             Record::Anchor(a) => a.k,
             Record::Entity(e) => e.k,
@@ -371,6 +480,9 @@ impl Record {
             Record::Header(_) | Record::Trailer(_) => {}
             Record::Node { k, .. }
             | Record::EntityMeta { k, .. }
+            | Record::ClientGuid { k, .. }
+            | Record::SharedWaitSet { k, .. }
+            | Record::RequestSeq { k, .. }
             | Record::NotReplayable { k, .. } => *k = key,
             Record::Anchor(a) => a.k = key,
             Record::Entity(e) => e.k = key,
@@ -422,6 +534,34 @@ impl Record {
                 w.u64(*depth);
                 w.u64(*schema_hash);
                 w.u64(*aux_schema_hash);
+            }
+            Record::ClientGuid { k, id, guid } => {
+                w.u8(TAG_CLIENT_GUID);
+                w.u64(*k);
+                w.u32(*id);
+                w.raw(guid);
+            }
+            Record::SharedWaitSet { k, lane, thread } => {
+                w.u8(TAG_WAIT_SET_THREAD);
+                w.u64(*k);
+                w.u32(*lane);
+                w.u32(*thread);
+            }
+            Record::RequestSeq {
+                k,
+                entity,
+                seq,
+                has_payload,
+                len,
+                hash,
+            } => {
+                w.u8(TAG_REQUEST_SEQ);
+                w.u64(*k);
+                w.u32(*entity);
+                w.i64(*seq);
+                w.u8(*has_payload as u8);
+                w.u32(*len);
+                w.u64(*hash);
             }
             Record::Anchor(a) => {
                 w.u8(TAG_ANCHOR);
@@ -547,6 +687,18 @@ impl Record {
                 schema_hash: r.u64()?,
                 aux_schema_hash: r.u64()?,
             },
+            TAG_CLIENT_GUID if version >= 2 => {
+                let k = r.u64()?;
+                let id = r.u32()?;
+                let mut guid = [0u8; 16];
+                guid.copy_from_slice(r.raw(16)?);
+                Record::ClientGuid { k, id, guid }
+            }
+            TAG_WAIT_SET_THREAD if version >= 2 => Record::SharedWaitSet {
+                k: r.u64()?,
+                lane: r.u32()?,
+                thread: r.u32()?,
+            },
             TAG_ANCHOR if version >= 2 => {
                 let k = r.u64()?;
                 let thread = r.u32()?;
@@ -656,6 +808,14 @@ impl Record {
                     answer: r.u64()?,
                 })
             }
+            TAG_REQUEST_SEQ if version >= 2 => Record::RequestSeq {
+                k: r.u64()?,
+                entity: r.u32()?,
+                seq: r.i64()?,
+                has_payload: r.flag()?,
+                len: r.u32()?,
+                hash: r.u64()?,
+            },
             other => return Err(format!("unknown record tag {other}")),
         };
         if r.at != buf.len() {
@@ -1145,6 +1305,24 @@ mod tests {
                 schema_hash: 0x1234_5678,
                 aux_schema_hash: 0x9abc_def0,
             },
+            Record::ClientGuid {
+                k: 0,
+                id: 0,
+                guid: [0x5a; 16],
+            },
+            Record::SharedWaitSet {
+                k: 0,
+                lane: 0,
+                thread: 5,
+            },
+            Record::RequestSeq {
+                k: 0,
+                entity: 1,
+                seq: 42,
+                has_payload: true,
+                len: 16,
+                hash: 0xfeed_face_cafe_babe,
+            },
             Record::Anchor(AnchorRec {
                 k: 0,
                 thread: 1,
@@ -1220,6 +1398,18 @@ mod tests {
             })
         );
         node[1] = TAG_ANCHOR;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        node[1] = TAG_CLIENT_GUID;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        node[1] = TAG_WAIT_SET_THREAD;
+        assert!(Record::decode(&node)
+            .unwrap_err()
+            .contains("unknown record tag"));
+        node[1] = TAG_REQUEST_SEQ;
         assert!(Record::decode(&node)
             .unwrap_err()
             .contains("unknown record tag"));
@@ -1330,13 +1520,12 @@ mod tests {
         let cut = flushed_len as usize + (full.len() - flushed_len as usize) / 2;
         std::fs::write(&path, &full[..cut]).unwrap();
         let log = LoadedLog::read(&path).unwrap();
-        // Every record of the first chunk; of the torn one, at most the
-        // records that lie wholly before the cut.
         let n = sample_records().len();
         assert!(
-            log.records.len() >= n && log.records.len() < 2 * n,
-            "{} records recovered",
-            log.records.len()
+            log.records.len() > n && log.records.len() < 2 * n,
+            "{} records recovered (expected strictly between {n} and {})",
+            log.records.len(),
+            2 * n
         );
         assert_eq!(
             &log.records[..n].iter().map(Record::k).collect::<Vec<_>>(),

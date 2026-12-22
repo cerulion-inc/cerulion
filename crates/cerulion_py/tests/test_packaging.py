@@ -39,7 +39,7 @@ def test_source_checkout_uses_cargo_version_before_installed_metadata(tmp_path):
     crate = tmp_path / "cerulion_py"
     package = crate / "python" / "cerulion"
     package.mkdir(parents=True)
-    for name in ("__init__.py", "_version.py", "rcp.py"):
+    for name in ("__init__.py", "_version.py", "rcp.py", "so101.py"):
         copyfile(CRATE_DIR / "python" / "cerulion" / name, package / name)
     (crate / "Cargo.toml").write_text(
         '[package]\nname = "cerulion_py"\nversion = "999.0.0-rc.1"\n', encoding="utf-8",
@@ -97,8 +97,7 @@ def test_pure_mode_native_access_hints_and_preserves_hasattr(tmp_path):
         exec("from cerulion import *", exports)
         assert exports.pop("__builtins__")
         assert set(exports) == {
-            "__version__", "rcp", "RcpAuthError", "RcpClient", "RcpError",
-            "RcpEstopError", "RcpLeaseLockedError", "RcpRefusalError", "RcpTransportError",
+            "__version__", *cerulion._RCP_EXPORTS, *cerulion._SO101_EXPORTS,
         }
         assert exports["RcpClient"] is cerulion.rcp.RcpClient
         assert "connect" not in dir(cerulion)
@@ -150,8 +149,10 @@ def test_init_pyi_matches_runtime_exports(tmp_path):
         for name, (module, attr) in cerulion._NATIVE_EXPORTS.items()
     }
     expected.update({name: ("cerulion.rcp", name) for name in cerulion._RCP_EXPORTS if name != "rcp"})
+    expected.update({name: ("cerulion.so101", name) for name in cerulion._SO101_EXPORTS if name != "so101"})
     expected.update({
         "rcp": ("cerulion", "rcp"),
+        "so101": ("cerulion", "so101"),
         "__version__": ("cerulion._version", "__version__"),
         "_Runtime": ("cerulion._node", "_Runtime"),
     })

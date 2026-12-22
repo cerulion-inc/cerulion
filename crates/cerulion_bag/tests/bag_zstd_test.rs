@@ -7,7 +7,7 @@ use std::io::Cursor;
 
 use cerulion_bag::{
     BagCompleteness, BagError, BagReader, BagWriter, BagWriterConfig, ChunkCompression,
-    TopicSchema, TraceRingRecord, DEFAULT_ZSTD_LEVEL,
+    CompressionErrorKind, TopicSchema, TraceRingRecord, DEFAULT_ZSTD_LEVEL,
 };
 
 fn sensor_topics() -> Vec<TopicSchema> {
@@ -320,55 +320,83 @@ fn zstd_corrupt_crc_mismatch_and_zip_bomb_are_refused_loudly() {
         "expected CRC mismatch Malformed error, got {err:?}"
     );
 
-    // 2. Corrupt Zstd payload bytes.
+    // 2. Corrupt Zstd payload bytes -> Codec error.
     let mut bad_payload = valid_bytes.clone();
     bad_payload[hdr + 44] ^= 0xFF;
     bad_payload[hdr + 45] ^= 0x55;
     let r_corrupt = BagReader::from_bytes(bad_payload);
     assert!(matches!(
         r_corrupt.completeness().expect("completeness"),
-        BagCompleteness::TornTail(BagError::Compression { .. })
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::Codec,
+            ..
+        })
     ));
     assert!(matches!(
         r_corrupt.user_message_index().unwrap_err(),
-        BagError::Compression { .. }
+        BagError::Compression {
+            kind: CompressionErrorKind::Codec,
+            ..
+        }
     ));
 
-    // 3. Zip-bomb: forged huge uncompressed_size (10 GiB) refused BEFORE allocating.
+    // 3. Zip-bomb: forged huge uncompressed_size (10 GiB) refused BEFORE allocating -> LimitExceeded.
     let mut huge_claim = valid_bytes.clone();
     let ten_gib: u64 = 10 * 1024 * 1024 * 1024;
     huge_claim[hdr + 16..hdr + 24].copy_from_slice(&ten_gib.to_le_bytes());
     let r_huge = BagReader::from_bytes(huge_claim);
     assert!(matches!(
         r_huge.completeness().expect("completeness"),
-        BagCompleteness::TornTail(BagError::Compression { .. })
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
+            ..
+        })
     ));
     assert!(matches!(
         r_huge.user_message_index().unwrap_err(),
-        BagError::Compression { .. }
+        BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
+            ..
+        }
     ));
 
-    // 4. Zip-bomb lying with a tiny claimed uncompressed_size (actual data expands past it).
+    // 4. Zip-bomb lying with a tiny claimed uncompressed_size (actual data expands past it) -> Codec.
     let mut tiny_claim = valid_bytes.clone();
     let tiny: u64 = 16;
     tiny_claim[hdr + 16..hdr + 24].copy_from_slice(&tiny.to_le_bytes());
     let r_tiny = BagReader::from_bytes(tiny_claim);
     assert!(matches!(
         r_tiny.completeness().expect("completeness"),
-        BagCompleteness::TornTail(BagError::Compression { .. })
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::Codec,
+            ..
+        })
     ));
     assert!(matches!(
         r_tiny.user_message_index().unwrap_err(),
-        BagError::Compression { .. }
+        BagError::Compression {
+            kind: CompressionErrorKind::Codec,
+            ..
+        }
     ));
 
     // 5. Per-chunk cap seam refuses a legitimate chunk larger than the cap
-    //    through BOTH user_message_index() and streaming messages().
+    //    through completeness(), user_message_index() and streaming messages() -> LimitExceeded.
     let r_capped = BagReader::from_bytes(valid_bytes.clone());
     r_capped.set_max_decompressed_chunk_bytes_for_test(128);
     assert!(matches!(
+        r_capped.completeness().expect("completeness"),
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
+            ..
+        })
+    ));
+    assert!(matches!(
         r_capped.user_message_index().unwrap_err(),
-        BagError::Compression { .. }
+        BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
+            ..
+        }
     ));
     let stream_err = r_capped
         .messages()
@@ -376,22 +404,60 @@ fn zstd_corrupt_crc_mismatch_and_zip_bomb_are_refused_loudly() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap_err();
     assert!(
-        matches!(stream_err, BagError::Compression { .. }),
-        "expected per-chunk Compression error from messages(), got {stream_err:?}"
+        matches!(
+            stream_err,
+            BagError::Compression {
+                kind: CompressionErrorKind::LimitExceeded,
+                ..
+            }
+        ),
+        "expected per-chunk LimitExceeded Compression error from messages(), got {stream_err:?}"
     );
 
-    // 6. Per-bag cap seam refuses streaming messages() across chunks as well.
-    let r_bag_capped = BagReader::from_bytes(valid_bytes);
+    // 6. Per-bag cap seam refuses completeness() and streaming messages() across chunks -> LimitExceeded.
+    let r_bag_capped = BagReader::from_bytes(valid_bytes.clone());
     r_bag_capped.set_max_decompressed_bag_bytes_for_test(128);
+    assert!(matches!(
+        r_bag_capped.completeness().expect("completeness"),
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::LimitExceeded,
+            ..
+        })
+    ));
     let bag_stream_err = r_bag_capped
         .messages()
         .expect("messages iter")
         .collect::<Result<Vec<_>, _>>()
         .unwrap_err();
     assert!(
-        matches!(bag_stream_err, BagError::Compression { .. }),
-        "expected per-bag Compression error from messages(), got {bag_stream_err:?}"
+        matches!(
+            bag_stream_err,
+            BagError::Compression {
+                kind: CompressionErrorKind::LimitExceeded,
+                ..
+            }
+        ),
+        "expected per-bag LimitExceeded Compression error from messages(), got {bag_stream_err:?}"
     );
+
+    // 7. Unknown compression codec -> Unsupported.
+    let mut bad_codec = valid_bytes;
+    bad_codec[hdr + 32..hdr + 36].copy_from_slice(b"lz4x");
+    let r_codec = BagReader::from_bytes(bad_codec);
+    assert!(matches!(
+        r_codec.completeness().expect("completeness"),
+        BagCompleteness::TornTail(BagError::Compression {
+            kind: CompressionErrorKind::Unsupported,
+            ..
+        })
+    ));
+    assert!(matches!(
+        r_codec.user_message_index().unwrap_err(),
+        BagError::Compression {
+            kind: CompressionErrorKind::Unsupported,
+            ..
+        }
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

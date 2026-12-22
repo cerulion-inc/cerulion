@@ -65,7 +65,7 @@ pub mod test_sink;
 pub use catalog::{
     BagSchemaCatalog, SCHEMA_CATALOG_VERSION, SCHEMA_DOCS_ATTACHMENT, SCHEMA_DOCS_MEDIA_TYPE,
 };
-pub use error::{BagError, BagResult};
+pub use error::{BagError, BagResult, CompressionErrorKind};
 pub use hash_remap::{remap_frame_schema_hash, HashRemap, HashRemapMiss};
 pub use producers::{
     ProducerAttribution, ProducerRecord, ProducerRecordKind, PRODUCER_RECORD_SIZE,
