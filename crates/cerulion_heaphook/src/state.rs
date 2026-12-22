@@ -225,53 +225,10 @@ pub fn bootstrap_alloc(size: usize, align: usize, zero: bool) -> *mut c_void {
 
 // ── Thread-local guard + borrow window ──────────────────────────────────────
 
-thread_local! {
-    static GUARD: ReentryFlag = const { ReentryFlag::new() };
-    static WINDOW: RefCell<Option<BorrowWindow>> = const { RefCell::new(None) };
-    /// See [`window_poisoned`].
-    static WINDOW_POISONED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether OUR `atfork` prepare handler set the re-entrancy guard on this
-    /// thread — the parent handler must clear only a
-    /// guard it owns, never one an enclosing interposer frame holds.
-    static ATFORK_GUARD_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether the `atfork` prepare-lock INTERVAL GATE is armed on this thread.
-    /// Published by `atfork_lock` FIRST — before
-    /// the re-entrancy guard is set, and hence before the locks — and cleared
-    /// LAST on both exits (`atfork_unlock` and the child reset: after the
-    /// releases AND after the guard clears) — deliberately WIDER than both
-    /// the locks-held span and the guard's atfork span, so a signal landing
-    /// between ANY two of those steps can never observe "not in the interval"
-    /// while the guard is held or a lock is (or is about to be) held. The
-    /// guard containment is load-bearing: the guard is what routes a free to
-    /// the REENTRANT arm, whose only defense is this gate — see the INVARIANT
-    /// on `atfork_lock`. Widening is the SAFE direction: a managed pointer
-    /// freed in the widened boundary is leaked-and-counted (kind 5,
-    /// `IntervalPtrAction::LeakUnclassified`) instead of falling through to
-    /// glibc `free` of an SHM address (heap corruption). See
-    /// `atfork_interval_classify`.
-    static ATFORK_INTERVAL_ARMED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Whether THIS thread actually holds BOTH global spin locks (set by
-    /// `atfork_lock` AFTER acquiring, cleared by `atfork_unlock` BEFORE
-    /// releasing — and by the child reset FIRST, before its own table
-    /// mutations: the fold mutates the tables with the locks force-open, so
-    /// the child must never classify under this flag).
-    /// While set, the reentrant arm may
-    /// CLASSIFY hook-managed addresses by reading the guarded tables directly
-    /// — sound precisely because no other thread can be mutating them (they
-    /// spin on the locks we hold) and this thread cannot re-enter `with_*`
-    /// (the guard routes everything to the reentrant arm). NOT the interval
-    /// gate (that is `ATFORK_INTERVAL_ARMED` above): this flag only answers
-    /// "are the tables readable", and keeps its acquire-side ordering because
-    /// mis-reading it FALSE while the locks are held merely degrades to the
-    /// conservative leak arm — the safe direction — while setting it before
-    /// the locks would re-open the lock-free-read race the SAFETY comment in
-    /// `atfork_interval_classify` depends on. See `atfork_interval_classify`
-    /// (SHM_FREE_BYPASS fix).
-    static ATFORK_LOCKS_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// Depth of ACTIVE release-callback frames on this thread — see
-    /// [`with_window_suspended`].
-    static WINDOW_SUSPENDED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-}
+use crate::tls_ie::{
+    ATFORK_GUARD_HELD, ATFORK_INTERVAL_ARMED, ATFORK_LOCKS_HELD, GUARD, WINDOW, WINDOW_POISONED,
+    WINDOW_SUSPENDED,
+};
 
 /// Run `f` with this thread's window SUSPENDED. The
 /// release callback runs OUTSIDE the re-entrancy guard by design — its frees
@@ -488,10 +445,14 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
             }
             // Now publish the window. Same-thread, so no TOCTOU with the check
             // above; a window cannot appear between the check and here.
-            WINDOW
+            let armed = WINDOW
                 .try_with(|w| *w.borrow_mut() = Some(BorrowWindow::new(base, tail_limit)))
                 .map(|()| ArmOutcome::Armed)
-                .unwrap_or(ArmOutcome::Unavailable)
+                .unwrap_or(ArmOutcome::Unavailable);
+            if armed == ArmOutcome::Armed {
+                crate::tls_ie::arm_destructor_for_this_thread();
+            }
+            armed
         }
     }
 }
