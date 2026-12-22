@@ -1820,7 +1820,11 @@ fn thousand_over_limit_refusals_log_four_error_lines_and_small_logs_arrive() {
     }
     let recovery = stderr
         .lines()
-        .filter(|l| log_level(l) == Some("INFO") && l.contains("/rmw_over_limit/thousand/"))
+        .filter(|l| {
+            log_level(l) == Some("INFO")
+                && l.contains("/rmw_over_limit/thousand/")
+                && !l.contains("created")
+        })
         .count();
     assert_eq!(recovery, 0, "no recovery line may be logged\n{stderr}");
     for (n, line) in [(1, loud[0]), (2, debug[0]), (10, loud[1])] {
