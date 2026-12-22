@@ -187,6 +187,7 @@ jobs:
             exit 1
           fi
           git worktree add --detach ../tests-only "$tests_only"
+          cp crates/cerulion_remoted/tests/remote_publish_limit_test.rs ../tests-only/crates/cerulion_remoted/tests/remote_publish_limit_test.rs
           git worktree add --detach ../pacing-test "$pacing_test"
           git worktree add --detach ../main-lost-link "$main_base"
           cp crates/cerulion_remoted/tests/lost_link_repro_bench_test.rs ../main-lost-link/crates/cerulion_remoted/tests/lost_link_repro_bench_test.rs
