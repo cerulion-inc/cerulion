@@ -1187,11 +1187,6 @@ impl State {
         // before `GuardConditionState` is freed.
         let guard = unsafe { &*(key as *const GuardConditionState) };
         let triggered = guard.triggered.swap(false, Ordering::AcqRel);
-        if triggered {
-            if let Some(doorbell) = &guard.doorbell {
-                doorbell.drain();
-            }
-        }
         triggered
     }
 }

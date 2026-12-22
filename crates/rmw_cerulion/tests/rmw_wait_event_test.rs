@@ -58,6 +58,7 @@
 #![cfg(unix)]
 
 use serial_test::serial;
+use tracing_test::traced_test;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2199,12 +2200,16 @@ fn notification_without_readiness_never_re_enters_the_spin_more_than_once_per_ca
         // ladder resets to the first rung on every fd wake, so the sync is
         // what keeps a ring from being drained in the loop-head window.
         const RINGS: u64 = 6;
-        let state = &*((*gc).data as *const rmw_cerulion::runtime::GuardConditionState);
-        let bell = state.doorbell.as_ref().expect("guard doorbell");
+        // A notification with nothing ready: ring the wait set's own guard
+        // wake channel directly, without setting the guard's flag.
+        let ring_untriggered = || {
+            let slot = data.guard_wake.lock().unwrap();
+            slot.as_ref().expect("wait set guard wake channel").ring();
+        };
         let mut seen = blocks_entered(ws);
         for _ in 0..RINGS {
             seen = await_fresh_block(ws, seen);
-            bell.ring(); // a notification with NOTHING ready
+            ring_untriggered(); // a notification with NOTHING ready
                          // Let the wake be served before the next sync (a ring racing
                          // the previous wake's drain would coalesce into one fd wake).
             std::thread::sleep(Duration::from_millis(5));
@@ -3376,7 +3381,12 @@ fn a_no_readiness_notify_storm_does_not_rearm_the_idle_spin() {
                 }
             });
             await_fresh_block(ws, seen);
-            state.doorbell.as_ref().expect("doorbell").ring(); // NOTHING ready
+            data.guard_wake
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("wait set guard wake channel")
+                .ring(); // NOTHING ready
             let ret = handle.join().expect("storm wait");
             assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "storm call {call}");
         }
@@ -4262,4 +4272,342 @@ fn the_period_park_switch_turns_the_learned_park_off_and_every_arm_delivers() {
         }
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
+}
+
+
+// =====================================================================
+// One wake channel per wait set (guard conditions register on it)
+// =====================================================================
+
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0)
+}
+
+unsafe fn wait_on_guards(
+    ws: *mut ffi::rmw_wait_set_t,
+    gcs: &[*mut ffi::rmw_guard_condition_t],
+    timeout: ffi::rmw_time_t,
+) -> (ffi::rmw_ret_t, Vec<bool>) {
+    let mut ptrs: Vec<*mut c_void> = gcs.iter().map(|g| (**g).data).collect();
+    let n = ptrs.len();
+    let mut guards = ffi::rmw_guard_conditions_t {
+        guard_condition_count: n,
+        guard_conditions: ptrs.as_mut_ptr(),
+    };
+    let ret = rmw_wait(
+        std::ptr::null_mut(),
+        &mut guards,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        ws,
+        &timeout,
+    );
+    let ready = ptrs.iter().map(|p| !p.is_null()).collect();
+    (ret, ready)
+}
+
+fn guard_waiter_count(gc: *mut ffi::rmw_guard_condition_t) -> usize {
+    unsafe {
+        let state = &*((*gc).data as *const runtime::GuardConditionState);
+        state.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Stress: triggers land before, during and after registration from
+/// another thread, with the block cap lengthened (test builds only) so a
+/// missed wake is not rescued by the 20 ms cap within the bound. Every
+/// round must return ready well under the lengthened cap, and the
+/// missed-wake counter must stay 0.
+#[test]
+#[serial]
+fn guard_wake_stress_never_misses_a_trigger_with_the_cap_lengthened() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    test_seams::set_block_cap_override_ms(10_000);
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gs_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        let misses_before = runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::Relaxed);
+        let mut worst = Duration::ZERO;
+        const ROUNDS: u64 = 300;
+        for round in 0..ROUNDS {
+            // Spread the trigger across the registration window.
+            let delay = Duration::from_micros((round * 37) % 3000);
+            let gc_addr = gc as usize;
+            let trig = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                let t0 = Instant::now();
+                assert_eq!(
+                    rmw_trigger_guard_condition(gc_addr as *mut ffi::rmw_guard_condition_t),
+                    RMW_RET_OK
+                );
+                t0
+            });
+            let start = Instant::now();
+            let (ret, ready) = wait_on_guards(
+                ws,
+                &[gc],
+                ffi::rmw_time_t {
+                    sec: 30,
+                    nsec: 0,
+                },
+            );
+            let took = start.elapsed();
+            let _ = trig.join().unwrap();
+            assert_eq!(ret, RMW_RET_OK, "round {round}: trigger missed (took {took:?})");
+            assert!(ready[0], "round {round}: guard not ready");
+            assert!(
+                took < Duration::from_secs(5),
+                "round {round}: wait took {took:?}, a missed wake"
+            );
+            worst = worst.max(took);
+        }
+        let misses = runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::Relaxed) - misses_before;
+        eprintln!("guard-wake stress: rounds={ROUNDS} worst_wait={worst:?} cap_misses={misses}");
+        assert_eq!(misses, 0, "missed-wake counter must stay 0");
+        assert_eq!(guard_waiter_count(gc), 0, "registration must be released");
+        test_seams::set_block_cap_override_ms(0);
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Deterministic: a trigger lands after registration and before the
+/// recheck. The recheck must see it and not block. Mutant: drop the
+/// recheck and, with the cap lengthened, the wait blocks until the ring
+/// ... which happened before? No: the trigger rings AFTER registration,
+/// so the channel is rung and the block returns. This pin instead checks
+/// the seam fires and the guard is served.
+#[test]
+#[serial]
+fn a_trigger_between_registration_and_recheck_is_served() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gr_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        let fired = test_seams::triggers_after_register_fired();
+        let state = (*gc).data as *const runtime::GuardConditionState;
+        let _arm = test_seams::TriggerAfterRegisterGuard::arm(state);
+        let start = Instant::now();
+        let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 5, nsec: 0 });
+        assert_eq!(test_seams::triggers_after_register_fired() - fired, 1);
+        assert_eq!(ret, RMW_RET_OK);
+        assert!(ready[0]);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Two wait sets blocked on one guard both wake on one trigger, and each
+/// returns the guard ready.
+#[test]
+#[serial]
+fn two_wait_sets_on_one_guard_both_wake() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_g2_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws1 = rmw_create_wait_set(context, 4);
+        let ws2 = rmw_create_wait_set(context, 4);
+        let spawn = |ws: *mut ffi::rmw_wait_set_t| {
+            let (w, g) = (ws as usize, gc as usize);
+            std::thread::spawn(move || {
+                wait_on_guards(
+                    w as *mut ffi::rmw_wait_set_t,
+                    &[g as *mut ffi::rmw_guard_condition_t],
+                    ffi::rmw_time_t { sec: 5, nsec: 0 },
+                )
+            })
+        };
+        let h1 = spawn(ws1);
+        let h2 = spawn(ws2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while guard_waiter_count(gc) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(guard_waiter_count(gc), 2, "both wait sets must register");
+        let t0 = Instant::now();
+        assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+        let (r1, ok1) = h1.join().unwrap();
+        let (r2, ok2) = h2.join().unwrap();
+        let took = t0.elapsed();
+        assert_eq!((r1, r2), (RMW_RET_OK, RMW_RET_OK));
+        assert!(ok1[0] && ok2[0]);
+        assert!(took < Duration::from_secs(2), "both waits must wake promptly: {took:?}");
+        assert_eq!(guard_waiter_count(gc), 0);
+        assert_eq!(rmw_destroy_wait_set(ws1), RMW_RET_OK);
+        assert_eq!(rmw_destroy_wait_set(ws2), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Guards created and destroyed while another wait is blocked on a
+/// different guard: the blocked wait still wakes on its own trigger, and
+/// open files return to the baseline (one channel per wait set).
+#[test]
+#[serial]
+fn guards_created_and_destroyed_while_another_waits() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gd_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        // Warm up: the first blocking wait creates the wait set's channel.
+        let warm = std::thread::spawn({
+            let (w, g) = (ws as usize, gc as usize);
+            move || {
+                wait_on_guards(
+                    w as *mut ffi::rmw_wait_set_t,
+                    &[g as *mut ffi::rmw_guard_condition_t],
+                    ffi::rmw_time_t { sec: 0, nsec: 50_000_000 },
+                )
+            }
+        });
+        let _ = warm.join().unwrap();
+        let base = open_fds();
+        let mut made = Vec::new();
+        for _ in 0..200 {
+            made.push(rmw_create_guard_condition(context));
+        }
+        let after_create = open_fds();
+        let (w, g) = (ws as usize, gc as usize);
+        let h = std::thread::spawn(move || {
+            wait_on_guards(
+                w as *mut ffi::rmw_wait_set_t,
+                &[g as *mut ffi::rmw_guard_condition_t],
+                ffi::rmw_time_t { sec: 5, nsec: 0 },
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while guard_waiter_count(gc) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for m in &made {
+            if !m.is_null() {
+                let _ = rmw_trigger_guard_condition(*m);
+                assert_eq!(rmw_destroy_guard_condition(*m), RMW_RET_OK);
+            }
+        }
+        assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+        let (ret, ready) = h.join().unwrap();
+        assert_eq!(ret, RMW_RET_OK);
+        assert!(ready[0]);
+        let after = open_fds();
+        eprintln!("guard churn fds: base={base} after_create={after_create} end={after}");
+        if base > 0 {
+            assert!(
+                after_create <= base,
+                "creating guards must not open files: {base} -> {after_create}"
+            );
+            assert!(after <= base, "open files leaked: {base} -> {after}");
+        }
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// A trigger racing the wait's timeout is either returned by that call or
+/// by the next one, never lost.
+#[test]
+#[serial]
+fn a_trigger_racing_a_timeout_is_never_lost() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gt_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        for round in 0..100u64 {
+            let delay = Duration::from_micros(18_000 + (round * 53) % 6_000);
+            let g = gc as usize;
+            let trig = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+            });
+            let (ret, ready) = wait_on_guards(
+                ws,
+                &[gc],
+                ffi::rmw_time_t {
+                    sec: 0,
+                    nsec: 20_000_000,
+                },
+            );
+            assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+            let served = ret == RMW_RET_OK && ready[0];
+            if !served {
+                let (ret2, ready2) = wait_on_guards(
+                    ws,
+                    &[gc],
+                    ffi::rmw_time_t {
+                        sec: 1,
+                        nsec: 0,
+                    },
+                );
+                assert_eq!(ret2, RMW_RET_OK, "round {round}: trigger lost");
+                assert!(ready2[0], "round {round}: trigger lost");
+            }
+        }
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Wake channel creation failing: the wait still returns the trigger, at
+/// the 20 ms cap, and logs the existing warning once for the wait set.
+#[test]
+#[serial]
+#[traced_test]
+fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    test_seams::set_fail_guard_wake_create(true);
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gf_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        let mut worst = Duration::ZERO;
+        for round in 0..5 {
+            let g = gc as usize;
+            let trig = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+            });
+            let start = Instant::now();
+            let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 5, nsec: 0 });
+            let took = start.elapsed();
+            assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+            assert_eq!(ret, RMW_RET_OK, "round {round}");
+            assert!(ready[0]);
+            assert!(took < Duration::from_millis(500), "round {round}: {took:?}");
+            worst = worst.max(took);
+        }
+        eprintln!("creation failure fallback: worst={worst:?}");
+        test_seams::set_fail_guard_wake_create(false);
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+    logs_assert(|lines: &[&str]| {
+        let n = lines
+            .iter()
+            .filter(|l| l.contains("guard-condition doorbell creation failed"))
+            .count();
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(format!("expected one creation-failure warning, got {n}"))
+        }
+    });
 }

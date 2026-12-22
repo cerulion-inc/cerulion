@@ -597,50 +597,80 @@ pub fn validate_ros_topic(ros_name: &str) -> Result<&str, RosNameError> {
 }
 
 /// Guard condition state: a flag the waitset probes, set by
-/// `rmw_trigger_guard_condition` from any thread — plus
-/// an fd doorbell so a trigger can WAKE a waiter parked in the
-/// event-driven `rmw_wait` (Linux: eventfd; other unix: pipe).
+/// `rmw_trigger_guard_condition` from any thread, plus the list of wait
+/// sets currently blocked on it.
 ///
-/// The FLAG is the truth; the doorbell is only WHEN to look. `trigger`
-/// stores the flag BEFORE ringing, so a waiter that drains the ring and
-/// then probes the flag never loses a trigger (drain-then-probe is
-/// race-free by that ordering), and a doorbell-less guard (creation
-/// failure — warned loudly, never fatal) still works: a parked waiter
-/// notices the flag at its ≤`PUMP_INTERVAL_MS` (20ms) block cap instead
-/// of instantly.
+/// The FLAG is the truth; a wake is only WHEN to look. A wait set owns ONE
+/// wake channel (Linux: eventfd; other unix: pipe), created on its first
+/// blocking wait that has a guard condition. Before it blocks, the wait
+/// registers that channel on every attached guard, then reads every flag
+/// again; when the call ends it unregisters. `trigger` stores the flag
+/// BEFORE it locks the list, and a wait registers under the same lock
+/// BEFORE it reads the flag, so either the wait sees the flag or the
+/// trigger sees the wait and rings its channel.
+///
+/// A wait set whose channel could not be created (fd exhaustion, warned
+/// once per wait set, never fatal) still works: its blocked wait notices
+/// the flag at its <=`PUMP_INTERVAL_MS` (20ms) block cap instead of
+/// instantly.
 pub struct GuardConditionState {
     pub triggered: AtomicBool,
-    /// `None` only when doorbell creation failed at guard creation
-    /// (fd exhaustion) — the degrade documented above.
-    pub doorbell: Option<cerulion_core::wake::Doorbell>,
+    /// The wake channels of the wait sets blocked on this guard right now.
+    /// The list lives in an `Arc`, and a registered wait keeps its own
+    /// clone, so unregistering after this guard is destroyed still touches
+    /// live memory. Poison is recovered with `into_inner`: the list holds
+    /// plain `Arc`s and is never left half-updated.
+    pub(crate) waiters: Arc<Mutex<Vec<GuardWaiter>>>,
+}
+
+/// One registration: the blocked wait set's wake channel, tagged with the
+/// registration's unique id so a wait removes exactly its own entries.
+#[derive(Clone)]
+pub(crate) struct GuardWaiter {
+    pub(crate) id: u64,
+    pub(crate) wake: Arc<cerulion_core::wake::Doorbell>,
+}
+
+static NEXT_GUARD_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_guard_waiter_id() -> u64 {
+    NEXT_GUARD_WAITER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Waits whose block ran out the full 20 ms cap and whose attached guards
+/// then held a triggered flag: a wake that was missed. Expected 0.
+pub static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Record one missed wake (see [`GUARD_WAKE_CAP_MISSES`]).
+pub(crate) fn note_guard_wake_cap_miss() {
+    GUARD_WAKE_CAP_MISSES.fetch_add(1, Ordering::Relaxed);
 }
 
 impl GuardConditionState {
     pub fn new() -> Self {
-        let doorbell = match cerulion_core::wake::Doorbell::new() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "guard-condition doorbell creation failed — triggers on this \
-                     guard will wake a blocked rmw_wait at its 20ms pump cap \
-                     instead of immediately (check the process fd limit)"
-                );
-                None
-            }
-        };
         Self {
             triggered: AtomicBool::new(false),
-            doorbell,
+            waiters: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Trigger the guard: flag first (the truth), then ring (the wake) —
-    /// see the type docs for why that order is load-bearing.
+    /// Trigger the guard: flag first (the truth), then ring every wait set
+    /// registered on it, ringing under the list lock so a channel that a
+    /// wait set closed or whose fd number was reused is never rung (a wait
+    /// unregisters under the same lock before its channel can close). The
+    /// lock is always taken, even when the list looks empty.
+    ///
+    /// Not safe to call from a raw signal handler: it takes a mutex and,
+    /// on the first allocation of the list, the allocator lock. rclcpp and
+    /// rclpy on Humble and Jazzy trigger guards from a deferred thread,
+    /// not from the signal handler itself.
     pub fn trigger(&self) {
         self.triggered.store(true, Ordering::Release);
-        if let Some(d) = &self.doorbell {
-            d.ring();
+        {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            for w in waiters.iter() {
+                w.wake.ring();
+            }
         }
         crate::replay::on_guard_trigger();
     }
