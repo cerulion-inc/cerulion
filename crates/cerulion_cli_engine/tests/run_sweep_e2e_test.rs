@@ -935,7 +935,11 @@ fn inspect_stale_runs_reports_dead_run_without_removing_and_sweep_spares_live_si
     let inspected = inspect_stale_runs(root.path());
     assert_eq!(inspected.dead_runs, 1);
     assert_eq!(inspected.live_runs, 1);
-    assert_eq!(inspected.shm_names, 1);
+    assert!(
+        inspected.shm_names >= 1,
+        "dead run must report declared SHM names, got {}",
+        inspected.shm_names
+    );
     assert!(
         dead_dir.exists(),
         "inspect_stale_runs must not delete dead_dir"

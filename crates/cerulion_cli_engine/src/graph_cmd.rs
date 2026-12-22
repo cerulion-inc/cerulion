@@ -7768,46 +7768,6 @@ fn descriptor_presize_skipped_by_mutant() -> bool {
 /// boundary, and the process reports the worst outcome: an error, then a
 /// node-fatal verdict, then success.
 
-/// Stop this worker process if the supervisor's stdin pipe hits EOF (including
-/// when the supervisor is SIGKILLed). Runs only when at least one plan carries
-/// `stop_on_stdin_eof: true`, so standalone worker tests with null stdin are
-/// unaffected.
-fn maybe_watch_parent_stdin_eof(plan_paths: &[std::path::PathBuf], running: &Arc<AtomicBool>) {
-    let should_watch = plan_paths.iter().any(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<crate::multiprocess::WorkerPlan>(&raw).ok())
-            .is_some_and(|plan| plan.stop_on_stdin_eof)
-    });
-    if !should_watch {
-        return;
-    }
-    let parent_running = Arc::clone(running);
-    let _ = std::thread::Builder::new()
-        .name("cerulion-parent-watch".to_string())
-        .spawn(move || {
-            use std::io::Read;
-            let mut stdin = std::io::stdin();
-            let mut buf = [0u8; 1];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => {
-                        tracing::warn!("supervisor vanished (stdin EOF); stopping worker");
-                        parent_running.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "supervisor stdin watch failed; stopping worker");
-                        parent_running.store(false, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }
-        });
-}
-
 pub fn graph_run_worker_host(
     workspace_root: &Path,
     plan_paths: &[std::path::PathBuf],
@@ -7899,6 +7859,46 @@ pub fn graph_run_worker_host(
         Some(e) => Err(e),
         None => crate::error::node_fatal_verdict(node_fatal),
     }
+}
+
+/// Stop this worker process if the supervisor's stdin pipe hits EOF (including
+/// when the supervisor is SIGKILLed). Runs only when at least one plan carries
+/// `stop_on_stdin_eof: true`, so standalone worker tests with null stdin are
+/// unaffected.
+fn maybe_watch_parent_stdin_eof(plan_paths: &[std::path::PathBuf], running: &Arc<AtomicBool>) {
+    let should_watch = plan_paths.iter().any(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<crate::multiprocess::WorkerPlan>(&raw).ok())
+            .is_some_and(|plan| plan.stop_on_stdin_eof)
+    });
+    if !should_watch {
+        return;
+    }
+    let parent_running = Arc::clone(running);
+    let _ = std::thread::Builder::new()
+        .name("cerulion-parent-watch".to_string())
+        .spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 1];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        tracing::warn!("supervisor vanished (stdin EOF); stopping worker");
+                        parent_running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "supervisor stdin watch failed; stopping worker");
+                        parent_running.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        });
 }
 
 /// Run ONE worker process of a multi-process deployment from
@@ -12744,6 +12744,9 @@ fn graph_run_supervisor(
                     .to_string(),
             )
         })?;
+    for w in &mut plan.workers {
+        w.stop_on_stdin_eof = true;
+    }
     let mut plan_paths: Vec<std::path::PathBuf> = Vec::with_capacity(plan.workers.len());
     for w in &plan.workers {
         // ONE sanitize charset (`sanitize_ns`) for every group-keyed filename;
@@ -12754,9 +12757,7 @@ fn graph_run_supervisor(
             "plan_{}.json",
             crate::multiprocess::sanitize_ns(&w.group)
         ));
-        let mut stamped = w.clone();
-        stamped.stop_on_stdin_eof = true;
-        let json = serde_json::to_string(&stamped).map_err(|e| {
+        let json = serde_json::to_string(w).map_err(|e| {
             CliError::Validation(format!(
                 "graph run (multi-process): cannot serialize the worker plan for group '{}': {e}",
                 w.group
