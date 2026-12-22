@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -296,7 +297,11 @@ int main(int argc, char **argv) {
   exec_srv.add_node(srv_node);
   exec_cli.add_node(cli_node);
 
-  std::thread th_srv([&exec_srv]() { exec_srv.spin(); });
+  std::atomic<int> srv_tid{0};
+  std::thread th_srv([&]() {
+    srv_tid.store((int)syscall(SYS_gettid), std::memory_order_release);
+    exec_srv.spin();
+  });
   std::thread th_cli([&exec_cli]() { exec_cli.spin(); });
 
   std::printf("META mode=composed nodes=%d bg_topics=%d clients=%d idle_ms=%d vmas=%zu fds=%zu\n",
