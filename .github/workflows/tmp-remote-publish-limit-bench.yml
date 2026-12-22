@@ -154,8 +154,8 @@ jobs:
           grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/process-bench.log || status=1
           runs=$(grep -c '^\[bench\] case=' bench-logs/process-bench.log || true)
           echo "process bench case runs: $runs"
-          # 4 clients x 5 cases x 3 runs, plus 2 CLIs x 4 interrupts x 3 runs.
-          [ "$runs" -eq 84 ] || status=1
+          # 4 clients x 5 cases x 3 runs, plus 2 CLIs x 5 interrupts x 3 runs.
+          [ "$runs" -eq 90 ] || status=1
           exit $status
 
       - name: Lost-link bench (#1635 Case A netns + Case A-Relay)
@@ -198,7 +198,7 @@ jobs:
           # The named test must run and FAIL on the commit that adds it.
           expect_fail() {
             local dir=$1 log=$2 name=$3 extra=$4; shift 4
-            touch "$dir/crates/cerulion_remoted/src/act_verbs.rs"
+            touch "$dir/crates/cerud/src/server.rs" "$dir/crates/cerulion_remoted/src/act_verbs.rs"
             set +e
             (cd "$dir" && CARGO_TARGET_DIR="$FF_TARGET" cargo test "$@" "$name" -- --nocapture $extra) > "$log" 2>&1
             local status=$?
