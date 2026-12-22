@@ -614,13 +614,37 @@ pub fn validate_ros_topic(ros_name: &str) -> Result<&str, RosNameError> {
 /// the flag at its <=`PUMP_INTERVAL_MS` (20ms) block cap instead of
 /// instantly.
 pub struct GuardConditionState {
+    /// The flag and the waiter list, in one `Arc`. A wait that registers
+    /// keeps its own clone, so registering, reading the flag for the
+    /// recheck and the missed-wake counter, and leaving the list go
+    /// through that clone. The readiness probe still reads the guard
+    /// through the raw pointer in the wait's guard array, as on main.
+    /// Poison is
+    /// recovered with `into_inner`: the list holds plain `Arc`s and is never
+    /// left half-updated.
+    pub(crate) shared: Arc<GuardShared>,
+}
+
+/// One guard condition's flag and the wait sets blocked on it.
+pub struct GuardShared {
     pub triggered: AtomicBool,
-    /// The wake channels of the wait sets blocked on this guard right now.
-    /// The list lives in an `Arc`, and a registered wait keeps its own
-    /// clone, so unregistering after this guard is destroyed still touches
-    /// live memory. Poison is recovered with `into_inner`: the list holds
-    /// plain `Arc`s and is never left half-updated.
-    pub(crate) waiters: Arc<Mutex<Vec<GuardWaiter>>>,
+    pub(crate) waiters: Mutex<Vec<GuardWaiter>>,
+}
+
+impl GuardShared {
+    /// Wait-set registrations currently on this guard (test builds only).
+    #[cfg(feature = "test-seams")]
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl std::ops::Deref for GuardConditionState {
+    type Target = GuardShared;
+
+    fn deref(&self) -> &GuardShared {
+        &self.shared
+    }
 }
 
 /// One registration: the blocked wait set's wake channel, tagged with the
@@ -639,7 +663,7 @@ pub(crate) fn next_guard_waiter_id() -> u64 {
 
 /// Waits whose block ran out the full 20 ms cap and whose attached guards
 /// then held a triggered flag: a wake that was missed. Expected 0.
-pub static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Record one missed wake (see [`GUARD_WAKE_CAP_MISSES`]).
 pub(crate) fn note_guard_wake_cap_miss() {
@@ -649,8 +673,10 @@ pub(crate) fn note_guard_wake_cap_miss() {
 impl GuardConditionState {
     pub fn new() -> Self {
         Self {
-            triggered: AtomicBool::new(false),
-            waiters: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(GuardShared {
+                triggered: AtomicBool::new(false),
+                waiters: Mutex::new(Vec::new()),
+            }),
         }
     }
 
