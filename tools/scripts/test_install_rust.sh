@@ -570,7 +570,7 @@ rm "$tools/rustup"
 # libexec/bin/rustup, while sibling rustc and cargo wrappers live beside it
 # (and under the version-stable opt/rustup/bin symlink).
 mkdir -p "$work/homebrew"
-hb_root=$(CDPATH='' cd -- "$work/homebrew" && pwd)
+hb_root=$(CDPATH='' cd -P -- "$work/homebrew" && pwd -P)
 mkdir -p "$hb_root/bin" "$hb_root/opt" "$hb_root/Cellar/rustup/1.29.3/bin"     "$hb_root/Cellar/rustup/1.29.3/libexec/bin"
 cp "$work/rustup-fixture" "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
 chmod +x "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
