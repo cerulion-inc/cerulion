@@ -1,4 +1,4 @@
-name: iceoryx2 8e13a388 shared sender 20x and f8af8ffb clippy
+name: iceoryx2 f8af8ffb clippy and 0a3c19bc compiling tests
 
 on:
   push:
@@ -12,80 +12,65 @@ permissions:
   contents: read
 
 jobs:
-  iox2-8e13a388:
+  f8af8ffb-clippy:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Verify 8e13a388 tree and diff vs 0a3c19bc, run shared_unix_datagram_sender_tests 20x, clippy f8af8ffb
+      - name: Clippy iceoryx2-bb-posix on f8af8ffb
         run: |
           set -uo pipefail
           mkdir -p "$GITHUB_WORKSPACE/logs"
           LOGS="$GITHUB_WORKSPACE/logs"
           git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
           cd /tmp/iox2
-          git fetch --all --tags -q || true
-
-          TARGET=8e13a38842ca7603d7f9ec34a4dab1c4e046f165
-          OLD=0a3c19bc498205e4668a10ac2f8471bf82ce6720
-          WANT_TREE=56caff10b61622b3b36bbd27b3b969aa5509321b
-
-          git checkout "$TARGET"
-          ACTUAL_REV=$(git rev-parse HEAD)
-          ACTUAL_TREE=$(git rev-parse 'HEAD^{tree}')
-          echo "rev=$ACTUAL_REV tree=$ACTUAL_TREE" | tee "$LOGS/meta.txt"
-          if [ "$ACTUAL_TREE" != "$WANT_TREE" ]; then
-            echo "FATAL: tree mismatch $ACTUAL_TREE != $WANT_TREE" | tee -a "$LOGS/meta.txt"
-            exit 1
-          fi
-
-          DIFF_FILES=$(git diff --name-only "$OLD" "$TARGET")
-          echo "=== diff --stat 0a3c19bc..8e13a388 ===" | tee -a "$LOGS/meta.txt"
-          git diff --stat "$OLD" "$TARGET" | tee -a "$LOGS/meta.txt"
-          if [ "$DIFF_FILES" != "iceoryx2-bb/posix/tests/shared_unix_datagram_sender_tests.rs" ]; then
-            echo "FATAL: unexpected diff files: $DIFF_FILES" | tee -a "$LOGS/meta.txt"
-            exit 1
-          fi
-
-          echo "=== compile test binary ==="
-          if ! cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests --no-run > "$LOGS/compile.log" 2>&1; then
-            echo "FATAL: compile failed" | tee -a "$LOGS/meta.txt"
-            tail -40 "$LOGS/compile.log"
-            exit 1
-          fi
-          echo "compile rc=0" | tee -a "$LOGS/meta.txt"
-
-          fail_count=0
-          : > "$LOGS/runs.txt"
-          for i in $(seq 1 20); do
-            rc=0
-            timeout 60 cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests -- --nocapture > "$LOGS/run-$i.log" 2>&1 || rc=$?
-            res=$(grep -E "^test result:" "$LOGS/run-$i.log" | tail -n1 || echo "NO_RESULT")
-            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p")
-            if [ -z "$passed" ]; then passed=0; fi
-            echo "run=$i rc=$rc passed=$passed line=$res" | tee -a "$LOGS/runs.txt"
-            if [ "$rc" -ne 0 ] || [ "$passed" -lt 5 ]; then
-              fail_count=$((fail_count + 1))
-            fi
-          done
-          echo "total_failures=$fail_count / 20" | tee -a "$LOGS/meta.txt"
-
-          echo "=== clippy on f8af8ffb (non-fatal) ==="
+          git fetch origin f8af8ffb -q || git fetch --all -q || true
+          git checkout f8af8ffb
           cargo clippy --version | tee "$LOGS/clippy-f8af8ffb.txt"
-          git checkout f8af8ffb > /dev/null 2>&1 || (git fetch origin f8af8ffb && git checkout f8af8ffb)
+          rustc --version | tee -a "$LOGS/clippy-f8af8ffb.txt"
           git rev-parse HEAD | tee -a "$LOGS/clippy-f8af8ffb.txt"
           crc=0
           cargo clippy -p iceoryx2-bb-posix -- -D warnings > "$LOGS/clippy-f8af8ffb.log" 2>&1 || crc=$?
           echo "clippy_f8af8ffb_rc=$crc" | tee -a "$LOGS/clippy-f8af8ffb.txt"
-          grep -E "^error|-->" "$LOGS/clippy-f8af8ffb.log" | head -30 | tee -a "$LOGS/clippy-f8af8ffb.txt" || true
-
-          if [ "$fail_count" -ne 0 ]; then
-            exit 1
-          fi
+          grep -E "^error|-->" "$LOGS/clippy-f8af8ffb.log" | head -60 | tee -a "$LOGS/clippy-f8af8ffb.txt" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: iox2-8e13a388-check
+          name: iox2-f8af8ffb-clippy
+          path: logs/
+  iox2-0a3c19bc-real-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run compiling tests on 0a3c19bc
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git checkout 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          rc_all=0
+          run_step() {
+            local name="$1"; shift
+            echo "=== $name ==="
+            local rc=0
+            "$@" > "$LOGS/$name.log" 2>&1 || rc=$?
+            echo "$name rc=$rc" | tee -a "$LOGS/exit-codes.txt"
+            grep -E "^test result:|FAILED|panicked|^error(\[|:)" "$LOGS/$name.log" | tail -20 || true
+            if [ "$rc" -ne 0 ]; then rc_all=1; fi
+          }
+          run_step posix-tests-common cargo test -p iceoryx2-bb-posix-tests-common -- --nocapture
+          run_step cal-tests-common cargo test -p iceoryx2-cal-tests-common -- --nocapture
+          run_step iox2-lib cargo test -p iceoryx2 --lib -- --nocapture
+          run_step iox2-tests-common cargo test -p iceoryx2-tests-common -- service_event_tests service_publish_subscribe_tests --nocapture
+          cat "$LOGS/exit-codes.txt"
+          exit $rc_all
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-0a3c19bc-real-tests
           path: logs/
