@@ -1,0 +1,7 @@
+[package]
+name = "iox2-two-proc-check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+iceoryx2 = { path = "/tmp/iox2/iceoryx2" }

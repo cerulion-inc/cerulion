@@ -1,0 +1,149 @@
+name: iceoryx2 47b66b38 check (cal-conformance, core+suites, two-proc static storage)
+
+on:
+  push:
+    branches: [tmp/iox2-47b66b38-check]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cal-conformance:
+    name: cal-conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify 47b66b38 tree and diff vs 076df0cc, run full iceoryx2-cal conformance (1051)
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git fetch --all --tags -q || true
+          TARGET=47b66b3883a33a20eacd30a5d6c9fd70469925a5
+          OLD=076df0cc9f337af084786bc1eca59e8843c654fb
+          WANT_TREE=90e602d36a19f0b9ef58818028577341832a7884
+          git fetch origin "$TARGET" -q || true
+          git checkout "$TARGET"
+          REV=$(git rev-parse HEAD)
+          TREE=$(git rev-parse 'HEAD^{tree}')
+          echo "rev=$REV tree=$TREE" | tee "$LOGS/meta.txt"
+          if [ "$TREE" != "$WANT_TREE" ]; then echo "FATAL: tree mismatch $TREE != $WANT_TREE" | tee -a "$LOGS/meta.txt"; exit 1; fi
+          DIFF_FILES=$(git diff --name-only "$OLD" "$TARGET")
+          git diff --stat "$OLD" "$TARGET" | tee -a "$LOGS/meta.txt"
+          if [ "$DIFF_FILES" != "iceoryx2-cal/src/static_storage/file.rs" ]; then echo "FATAL: unexpected diff: $DIFF_FILES" | tee -a "$LOGS/meta.txt"; exit 1; fi
+
+          rc=0
+          timeout 1200 cargo test -p iceoryx2-cal-conformance-tests --test iceoryx2-cal-conformance-tests-tests > "$LOGS/cal_conformance.log" 2>&1 || rc=$?
+          res=$(grep -E "test result:" "$LOGS/cal_conformance.log" | tail -n1 || echo "NO_RESULT")
+          passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p"); [ -z "$passed" ] && passed=0
+          failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p"); [ -z "$failed" ] && failed=0
+          ran=$((passed + failed))
+          echo "cal_conformance rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee "$LOGS/summary.txt"
+          for t in after_reader_is_created_guard_can_be_dropped read_same_storage_multiple_times_works call_read_multiple_times_works; do
+            grep -E "static_storage_trait_tests::file::static_storage_trait::$t.*ok" "$LOGS/cal_conformance.log" | tee -a "$LOGS/summary.txt" || { echo "MISSING_PASS: $t" | tee -a "$LOGS/summary.txt"; rc=1; }
+          done
+          if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then tail -50 "$LOGS/cal_conformance.log"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-47b66b38-cal-conformance
+          path: logs/
+
+  core-and-suites:
+    name: core-conformance-and-suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run core conformance (3192), posix (330), cal (53), iox2 (30), budget 5x, sender 20x on 47b66b38
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git fetch --all --tags -q || true
+          git checkout 47b66b3883a33a20eacd30a5d6c9fd70469925a5
+          : > "$LOGS/summary.txt"
+          fail=0
+          run_suite() {
+            local label="$1" pkg="$2" tgt="$3" tmo="$4"
+            local log="$LOGS/${label}.log"
+            local rc=0
+            timeout "$tmo" cargo test -p "$pkg" --test "$tgt" > "$log" 2>&1 || rc=$?
+            local res passed failed ran
+            res=$(grep -E "test result:" "$log" | tail -n1 || echo "NO_RESULT")
+            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p"); [ -z "$passed" ] && passed=0
+            failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p"); [ -z "$failed" ] && failed=0
+            ran=$((passed + failed))
+            echo "$label rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/summary.txt"
+            if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then tail -40 "$log"; fail=1; return 1; fi
+            return 0
+          }
+          run_suite 2_core_conformance iceoryx2-conformance-tests iceoryx2-conformance-tests-tests 1200 || exit 1
+          run_suite 3a_posix_tests iceoryx2-bb-posix iceoryx2-bb-posix-tests 900 || exit 1
+          run_suite 3b_cal_tests iceoryx2-cal iceoryx2-cal-tests 900 || exit 1
+          run_suite 3c_iox2_tests iceoryx2 iceoryx2-tests 900 || exit 1
+          : > "$LOGS/budget_5x.txt"
+          for i in $(seq 1 5); do
+            rc=0
+            timeout 120 cargo test -p iceoryx2 --test open_file_budget_tests -- --nocapture > "$LOGS/budget_$i.log" 2>&1 || rc=$?
+            res=$(grep -E "^test result:" "$LOGS/budget_$i.log" | tail -n1 || echo "NO_RESULT")
+            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p"); [ -z "$passed" ] && passed=0
+            failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p"); [ -z "$failed" ] && failed=0
+            ran=$((passed + failed))
+            echo "budget run=$i rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/budget_5x.txt"
+            if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then tail -30 "$LOGS/budget_$i.log"; fail=1; fi
+          done
+          : > "$LOGS/sender_20x.txt"
+          for i in $(seq 1 20); do
+            rc=0
+            timeout 60 cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests -- --nocapture > "$LOGS/sender_$i.log" 2>&1 || rc=$?
+            res=$(grep -E "^test result:" "$LOGS/sender_$i.log" | tail -n1 || echo "NO_RESULT")
+            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p"); [ -z "$passed" ] && passed=0
+            failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p"); [ -z "$failed" ] && failed=0
+            ran=$((passed + failed))
+            echo "sender run=$i rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/sender_20x.txt"
+            if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then tail -30 "$LOGS/sender_$i.log"; fail=1; fi
+          done
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-47b66b38-core-and-suites
+          path: logs/
+
+  two-proc-static-storage:
+    name: two-proc-static-storage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run 2-process file-backed static config test (5 normal + 5 SIGKILL) on 47b66b38 and f8af8ffb
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2 && git fetch --all --tags -q || true
+          for rev in 47b66b3883a33a20eacd30a5d6c9fd70469925a5 f8af8ffb; do
+            echo "=== rev=$rev ==="
+            cd /tmp/iox2 && git checkout -f "$rev"
+            rm -rf /tmp/two-proc-work && cp -r "$GITHUB_WORKSPACE/.github/iox2-two-proc" /tmp/two-proc-work
+            cd /tmp/two-proc-work
+            cargo build --release > "$LOGS/build_${rev:0:8}.log" 2>&1
+            ./target/release/iox2-two-proc-check run "${rev:0:8}" | tee "$LOGS/run_${rev:0:8}.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-47b66b38-two-proc
+          path: logs/
