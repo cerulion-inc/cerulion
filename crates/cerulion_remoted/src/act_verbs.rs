@@ -406,7 +406,7 @@ fn format_publish_span(span: Duration) -> String {
 fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration) -> CerudError {
     let limit_ms = MAX_REMOTE_PUBLISH_SPAN.as_millis();
     usage(format!(
-        "this robot accepts at most {limit_ms} ms of publishing per remote request;          {times} messages {} would take {}. Nothing was published.          Send fewer messages, or use a higher rate that fits in {limit_ms} ms.",
+        "this robot accepts at most {limit_ms} ms of publishing per remote request; {times} messages {} would take {}. Nothing was published. Send fewer messages, or use a higher rate that fits in {limit_ms} ms.",
         format_rate_clause(rate_hz),
         format_publish_span(span),
     ))
@@ -1174,7 +1174,7 @@ impl TopicPublishVerb {
             }
             Some(Stop::ClientUnconfirmed) => {
                 return Err(verb_error(VerbError::Unavailable(
-                    "Nothing was published: the robot could not confirm that the client was still                      connected. If you were trying to stop the robot, use its hardware stop."
+                    "Nothing was published: the robot could not confirm that the client was still connected. If you were trying to stop the robot, use its hardware stop."
                         .to_string(),
                 )));
             }
@@ -1185,7 +1185,7 @@ impl TopicPublishVerb {
                     )));
                 }
                 return Err(verb_error(VerbError::Unavailable(format!(
-                    "the publish was stopped after {sent} of {times} messages because the client                      connection closed{skipped}."
+                    "the publish was stopped after {sent} of {times} messages because the client connection closed{skipped}."
                 ))));
             }
             Some(Stop::SlowRun) => {
@@ -1193,12 +1193,12 @@ impl TopicPublishVerb {
                 if sent < times {
                     if sent == 0 {
                         return Err(verb_error(VerbError::Unavailable(format!(
-                            "the publish was stopped before any message went out because it ran                              longer than {} ms.",
+                            "the publish was stopped before any message went out because it ran longer than {} ms.",
                             MAX_REMOTE_PUBLISH_SPAN.as_millis()
                         ))));
                     }
                     return Err(verb_error(VerbError::Unavailable(format!(
-                        "the publish was stopped after {sent} of {times} messages because it ran                          longer than {} ms{skipped}.",
+                        "the publish was stopped after {sent} of {times} messages because it ran longer than {} ms{skipped}.",
                         MAX_REMOTE_PUBLISH_SPAN.as_millis()
                     ))));
                 }
@@ -1353,6 +1353,11 @@ fn publish_on_manager(
     let mut subscribers = 0usize;
     let mut skipped = 0u64;
     let mut next = Instant::now();
+    // When the first frame's send is entered, after the send gate has run its
+    // checks (slot retries included). A gate that takes long (a client
+    // liveness probe) must not make the later frames overdue, so pacing is
+    // re-based on it once the first frame is out.
+    let mut first_send_entered: Option<Instant> = None;
     while frames < times && running.load(std::sync::atomic::Ordering::Relaxed) {
         if frames > 0 {
             next += period;
@@ -1389,6 +1394,9 @@ fn publish_on_manager(
 
             let mut outcome = None;
             send_gate(&mut || {
+                if frames == 0 {
+                    first_send_entered = Some(Instant::now());
+                }
                 // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`.
                 // Use non-blocking `try_lock` ONLY and never create/open services
                 // here so `engage-estop` is never delayed by injector contention
@@ -1470,6 +1478,11 @@ fn publish_on_manager(
             None => break,
             Some((ReinjectOutcome::Injected { recipients }, attached)) => {
                 frames += 1;
+                if frames == 1 {
+                    if let Some(at) = first_send_entered {
+                        next = at;
+                    }
+                }
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }
@@ -3249,7 +3262,7 @@ mod tests {
         assert_eq!(class_of(err), "usage");
         assert!(
             text.contains(
-                "this robot accepts at most 500 ms of publishing per remote request;                  200 messages at 10 Hz would take 19.9 s. Nothing was published.                  Send fewer messages, or use a higher rate that fits in 500 ms."
+                "this robot accepts at most 500 ms of publishing per remote request; 200 messages at 10 Hz would take 19.9 s. Nothing was published. Send fewer messages, or use a higher rate that fits in 500 ms."
             ),
             "unexpected refusal text: {text}"
         );
@@ -3663,7 +3676,7 @@ mod tests {
         assert_eq!(class_of(err), "unavailable");
         assert!(
             text.contains(
-                "Nothing was published: the robot could not confirm that the client was still                  connected. If you were trying to stop the robot, use its hardware stop."
+                "Nothing was published: the robot could not confirm that the client was still connected. If you were trying to stop the robot, use its hardware stop."
             ),
             "unexpected unconfirmed error: {text}"
         );
@@ -3734,5 +3747,240 @@ mod tests {
             .expect("embedded single-shot must never run liveness probe");
         assert_eq!(out["frames"], 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn remote_publish_errors_from_this_change_never_contain_two_consecutive_spaces() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-spaces");
+        let pid = std::process::id();
+        let mut texts: Vec<String> = Vec::new();
+
+        // Refusal, with and without a rate, and spans printed in ms and s.
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        for args in [
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 200, "rate_hz": 10.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 2}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 7, "rate_hz": 10.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 6, "rate_hz": 10.5}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 100, "rate_hz": 0.5}),
+        ] {
+            texts.push(verb.execute(&args).expect_err("over 500 ms").to_string());
+        }
+        for (times, rate) in [(2u64, 1.0f64), (7, 10.0), (3, 0.0000001)] {
+            texts.push(
+                remote_publish_span_refusal(
+                    times,
+                    Some(rate),
+                    first_to_last_span(times, Some(rate)),
+                )
+                .to_string(),
+            );
+        }
+        texts.push(remote_publish_span_refusal(2, None, first_to_last_span(2, None)).to_string());
+
+        // Slow run, some frames sent, on both transports.
+        for injected in [true, false] {
+            let mut slow =
+                TopicPublishVerb::new(lease()).with_post_send_delay(Duration::from_millis(220));
+            if injected {
+                slow = slow.with_transport(Arc::clone(&manager));
+            }
+            texts.push(
+                slow.execute(&json!({
+                    "topic": format!("/spaces_slow_{injected}_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "slow"},
+                    "times": 6,
+                    "rate_hz": 20.0,
+                    "wait_subscribers_s": 0.0,
+                }))
+                .expect_err("slow run stops")
+                .to_string(),
+            );
+        }
+
+        // Connection already closed before the request runs.
+        let closed = ExecutionContext {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+            liveness_probe: None,
+        };
+        texts.push(
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/spaces_closed_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "x"},
+                    "times": 1,
+                }),
+                &closed,
+            )
+            .expect_err("closed connection publishes nothing")
+            .to_string(),
+        );
+
+        // Connection closed mid-publish, after some frames went out.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let mid = ExecutionContext {
+            cancel: Some(cancel),
+            liveness_probe: None,
+        };
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.store(true, Ordering::Release);
+        });
+        texts.push(
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/spaces_closed_mid_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "x"},
+                    "times": 6,
+                    "rate_hz": 10.0,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &mid,
+            )
+            .expect_err("close mid-publish stops")
+            .to_string(),
+        );
+        t.join().unwrap();
+
+        // Client liveness not confirmed after an aged wait.
+        let unconfirmed = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+        };
+        texts.push(
+            verb.execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/spaces_unconfirmed_{pid}"),
+                    "type": "std_msgs/String",
+                    "message": {"data": "x"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &unconfirmed,
+            )
+            .expect_err("unconfirmed probe publishes nothing")
+            .to_string(),
+        );
+
+        assert!(texts.len() >= 12, "expected every error path: {texts:?}");
+        for text in &texts {
+            assert!(
+                !text.contains("  "),
+                "user-facing error contains two consecutive spaces: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
+        let pid = std::process::id();
+        for injected in [true, false] {
+            let manager = if injected {
+                cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                    .expect("init transport manager")
+            } else {
+                cerulion_core::TransportManager::get_or_init().expect("process transport")
+            };
+            let topic = format!("/probe_pacing_{injected}_{pid}");
+            let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            // No subscriber at first, so the 600 ms subscriber wait runs on and
+            // the request is older than 100 ms when the first frame would go
+            // out. The subscriber attaches 300 ms in, during that wait.
+            let reader = {
+                let manager = Arc::clone(&manager);
+                let topic = topic.clone();
+                let arrivals = Arc::clone(&arrivals);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let sub = manager
+                        .create_subscriber(&topic)
+                        .expect("subscriber attaches");
+                    while !done.load(Ordering::Acquire) {
+                        let _ = sub.try_receive(|_| {
+                            arrivals.lock().unwrap().push(Instant::now());
+                        });
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_c = Arc::clone(&probe_calls);
+            let ctx = ExecutionContext {
+                cancel: None,
+                liveness_probe: Some(Arc::new(move |_, _| {
+                    probe_calls_c.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(400));
+                    LivenessProbeOutcome::Alive
+                })),
+            };
+            let mut verb = TopicPublishVerb::new(lease());
+            if injected {
+                verb = verb.with_transport(Arc::clone(&manager));
+            }
+            let caller = CallerIdentity::verified("desk-pacing");
+            let out = verb
+                .execute_with_context(
+                    &caller,
+                    &json!({
+                        "topic": topic,
+                        "type": "std_msgs/String",
+                        "message": {"data": "pace"},
+                        "times": 6,
+                        "rate_hz": 10.0,
+                        "wait_subscribers_s": 0.6,
+                    }),
+                    &ctx,
+                )
+                .unwrap_or_else(|e| panic!("injected={injected}: publish failed: {e}"));
+            assert_eq!(out["frames"], 6, "injected={injected}");
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                1,
+                "injected={injected}: the slow probe must run once"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while arrivals.lock().unwrap().len() < 6 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+            let at = arrivals.lock().unwrap().clone();
+            assert_eq!(
+                at.len(),
+                6,
+                "injected={injected}: subscriber saw {}",
+                at.len()
+            );
+            let gaps: Vec<u128> = at
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_millis())
+                .collect();
+            let span = at[5].duration_since(at[0]).as_millis();
+            eprintln!("injected={injected} gaps_ms={gaps:?} first_to_last_ms={span}");
+            for (i, gap) in gaps.iter().enumerate() {
+                assert!(
+                    (60..=160).contains(gap),
+                    "injected={injected}: gap {i} was {gap} ms, expected about 100 ms (gaps {gaps:?})"
+                );
+            }
+            assert!(
+                (400..=650).contains(&span),
+                "injected={injected}: first-to-last was {span} ms, expected about 500 ms"
+            );
+        }
     }
 }
