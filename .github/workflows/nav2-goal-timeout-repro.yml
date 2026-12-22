@@ -16,7 +16,7 @@ jobs:
   repro:
     name: ${{ matrix.distro }} ${{ matrix.suite }} action goal timing repro
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +36,6 @@ jobs:
       - name: Configure git safe.directory
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git fetch origin main --depth=50 || git fetch origin main
       - name: Install toolchain and ROS action packages
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
