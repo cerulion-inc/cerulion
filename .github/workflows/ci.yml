@@ -9864,7 +9864,7 @@ jobs:
             aarch64) triple=aarch64-unknown-linux-gnu ;;
             *) echo "unexpected arch $arch"; exit 1 ;;
           esac
-          curl -fsSL -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
           mkdir -p /tmp/cerulion-2.2.0
           tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
           old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
@@ -9911,7 +9911,7 @@ jobs:
             aarch64) triple=aarch64-unknown-linux-gnu ;;
             *) echo "unexpected arch $arch"; exit 1 ;;
           esac
-          curl -fsSL -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
           mkdir -p /tmp/cerulion-2.2.0
           tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
           old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)

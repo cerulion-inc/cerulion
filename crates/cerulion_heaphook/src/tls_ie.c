@@ -21,4 +21,3 @@ __attribute__((visibility("hidden")))
 void *cerulion_heaphook_tls_ptr(void) {
     return &cerulion_heaphook_hook_tls;
 }
-

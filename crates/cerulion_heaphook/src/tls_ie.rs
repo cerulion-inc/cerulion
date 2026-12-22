@@ -119,16 +119,19 @@ fn current() -> Result<*mut HookTls, Destroyed> {
     Ok(ptr)
 }
 
-pub static GUARD: Slot<ReentryFlag> = Slot::new(|t| ptr::addr_of!((*t).guard));
-pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> = Slot::new(|t| ptr::addr_of!((*t).window));
-pub static WINDOW_POISONED: Slot<Cell<bool>> = Slot::new(|t| ptr::addr_of!((*t).window_poisoned));
+pub static GUARD: Slot<ReentryFlag> = Slot::new(|t| unsafe { ptr::addr_of!((*t).guard) });
+pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> =
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).window) });
+pub static WINDOW_POISONED: Slot<Cell<bool>> =
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).window_poisoned) });
 pub static ATFORK_GUARD_HELD: Slot<Cell<bool>> =
-    Slot::new(|t| ptr::addr_of!((*t).atfork_guard_held));
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_guard_held) });
 pub static ATFORK_INTERVAL_ARMED: Slot<Cell<bool>> =
-    Slot::new(|t| ptr::addr_of!((*t).atfork_interval_armed));
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_interval_armed) });
 pub static ATFORK_LOCKS_HELD: Slot<Cell<bool>> =
-    Slot::new(|t| ptr::addr_of!((*t).atfork_locks_held));
-pub static WINDOW_SUSPENDED: Slot<Cell<u32>> = Slot::new(|t| ptr::addr_of!((*t).window_suspended));
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_locks_held) });
+pub static WINDOW_SUSPENDED: Slot<Cell<u32>> =
+    Slot::new(|t| unsafe { ptr::addr_of!((*t).window_suspended) });
 
 static DTOR_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 
