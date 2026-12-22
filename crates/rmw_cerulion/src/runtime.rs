@@ -647,12 +647,52 @@ impl std::ops::Deref for GuardConditionState {
     }
 }
 
+/// One wait set's guard-condition wake doorbell paired with its `rung` flag.
+/// Allocated once on the wait set and reused across waits. Every ring goes
+/// through [`GuardWakeChannel::ring`], which sets `rung` before ringing the
+/// private doorbell so [`GuardWakeChannel::drain_if_rung`] can skip the
+/// `read` syscall when no guard rang the channel.
+pub(crate) struct GuardWakeChannel {
+    doorbell: cerulion_core::wake::Doorbell,
+    rung: AtomicBool,
+}
+
+impl GuardWakeChannel {
+    pub(crate) fn new(doorbell: cerulion_core::wake::Doorbell) -> Self {
+        Self {
+            doorbell,
+            rung: AtomicBool::new(false),
+        }
+    }
+
+    /// Set the `rung` flag and ring the doorbell. The sole path to ring a
+    /// guard doorbell.
+    pub(crate) fn ring(&self) {
+        self.rung.store(true, Ordering::Release);
+        self.doorbell.ring();
+    }
+
+    /// Drain the doorbell only if [`Self::ring`] ran since the last drain.
+    /// Call only when this channel is not on any guard's waiter list so no
+    /// concurrent `ring` can race with clearing `rung`.
+    pub(crate) fn drain_if_rung(&self) {
+        if self.rung.swap(false, Ordering::AcqRel) {
+            self.doorbell.drain();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_fd(&self) -> std::os::unix::io::RawFd {
+        self.doorbell.poll_fd()
+    }
+}
+
 /// One registration: the blocked wait set's wake channel, tagged with the
 /// registration's unique id so a wait removes exactly its own entries.
 #[derive(Clone)]
 pub(crate) struct GuardWaiter {
     pub(crate) id: u64,
-    pub(crate) wake: Arc<cerulion_core::wake::Doorbell>,
+    pub(crate) wake: Arc<GuardWakeChannel>,
 }
 
 static NEXT_GUARD_WAITER_ID: AtomicU64 = AtomicU64::new(1);
