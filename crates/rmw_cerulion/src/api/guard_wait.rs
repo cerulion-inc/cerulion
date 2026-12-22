@@ -3306,14 +3306,14 @@ unsafe fn rmw_wait_live(
                     if guards_released || fallback_due {
                         guards_released = false;
                         if scope != ProbeScope::All {
-                            let clones: Vec<(usize, Arc<runtime::GuardShared>)> =
+                            let guards: &[(usize, Arc<runtime::GuardShared>)] =
                                 match guard_reg.as_ref() {
-                                    Some(reg) => reg.guards.clone(),
-                                    None => guard_shared.clone(),
+                                    Some(reg) => &reg.guards,
+                                    None => &guard_shared,
                                 };
                             let (ns, _, _, _) = ents.counts();
                             let mut ready = ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
-                            for (i, g) in &clones {
+                            for (i, g) in guards {
                                 if g.triggered.swap(false, Ordering::AcqRel) {
                                     ready[ns + i] = true;
                                     any = true;
