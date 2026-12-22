@@ -531,7 +531,8 @@ binds each session to its pairing key over an authenticated transport and
 authorizes each peer and each demanded topic, with revocation. Its wire protocol
 carries the observe direction only (robot to desk topic data). The teleop
 command direction is classified (`teleop` needs `CAP_TELEOP`) but has no
-handler, so no verb takes the control lease or runs under the deadman. The
+handler. The ops protocol's `acquire-lease`, `renew-lease`, `release-lease`
+and `lease-status` verbs take and report the control lease. The
 ops protocol still runs the verbs the robot registers (for example `restart` and
 `engage-estop`), the act verbs among them (§5.1): with `CAP_TELEOP` and
 role ≥ OPERATOR a desk publishes a message on a robot topic (`topic-publish`) or
@@ -605,9 +606,13 @@ preempting an active operator lease additionally requires role `OWNER`.
   TLS-authenticated device key, not the QUIC connection id; e-stop is robot
   state persisting across reconnects until cleared, and a different paired key
   cannot take the floor from the first engager (`crates/cerud/tests/lease_test.rs`
-  pure; `estop_starvation_test.rs` e2e). The deadman window is
-  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); it requires validation
-  against the deployed robot's own stopping behavior before it can be relied on.
+  pure; `estop_starvation_test.rs` e2e). The default deadman window is
+  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); `acquire-lease` sets the
+  lease TTL with `ttl_ms` (30 s by default, 100 ms to 5 minutes). A lease that
+  is not renewed within its TTL lapses. The lapse is noticed only when a later
+  request calls `poll_deadman`, whose result every non-test caller discards, and
+  it frees the lease without sending any stop to the robot. Only an explicit
+  e-stop makes `cerulion-rcpd` publish an `estop` frame.
   See `docs/remote_plane.md`; the doc's figure is pinned against the constant by
   `crates/cerud/tests/constants_test.rs`.
 - **Receipts**: every ops request is authorized, dispatched and receipted into
