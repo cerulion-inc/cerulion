@@ -22,6 +22,26 @@
 #      must hear the talker, the staged ament prefix must link the Humble
 #      archive's library, and stock rclpy under that staged environment must
 #      report rmw_cerulion.
+#   6. With CERULION_HEAPHOOK_DEBUG=1, the talker must print
+#      "cerulion heap hook loaded: abi vN won_malloc=1". The CLI skips a
+#      missing hook silently, so the same assertion is then run against a
+#      copy of the Humble archive without libcerulion_heaphook.so and must
+#      fail there; if it passes without the hook, this check fails.
+#   7. demo_nodes_py talker and listener: the rclpy listener must hear the
+#      rclpy talker.
+#   8. Record /chatter with cerulion bag record while the C++ talker runs,
+#      stop the talker, play the bag back to the C++ listener, and require
+#      the recorded, played and heard counts to be equal and non-zero.
+#   9. cerulion ros2 run --record-deliveries while the single-threaded C++
+#      listener hears the talker, then --replay-deliveries on that log with
+#      no talker running. The verdict file must say identical with
+#      log_complete true and units_recorded == units_served > 0, and the
+#      replayed listener must print what it heard.
+#  10. Nav2: map_server, planner_server and a lifecycle manager under
+#      cerulion ros2 run, with a static map -> base_link transform. The
+#      lifecycle manager must report the managed nodes active, and
+#      ros2 action send_goal /compute_path_to_pose on rmw_cerulion must be
+#      accepted, finish SUCCEEDED and return a path with poses.
 #
 # Env:
 #   MAIN_ARCHIVE    file name under /in of cerulion-VERSION-TARGET.tar.gz
@@ -38,6 +58,7 @@ out=/out
 stage=setup
 talker_pid=
 listener_pid=
+nav2_pids=()
 listener_deadline=60
 identity_deadline=60
 stop_grace=10
@@ -133,7 +154,11 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 # procps: ps for the process-group assertion. demo_nodes_cpp: the talker and
 # the listener.
-apt-get install -y --no-install-recommends ros-humble-demo-nodes-cpp procps
+# demo_nodes_py: the rclpy talker and listener.
+# nav2 packages and tf2_ros: the Nav2 planning goal.
+apt-get install -y --no-install-recommends ros-humble-demo-nodes-cpp ros-humble-demo-nodes-py procps \
+    ros-humble-nav2-map-server ros-humble-nav2-lifecycle-manager ros-humble-nav2-planner \
+    ros-humble-nav2-navfn-planner ros-humble-tf2-ros
 rm -rf /var/lib/apt/lists/*
 
 # Step 3: the shipped CLI.
@@ -198,6 +223,9 @@ cleanup() {
     trap - EXIT
     for pid in "$listener_pid" "$talker_pid"; do
         [ -n "$pid" ] || continue
+        stop_ros2 "$pid" || cleanup_status=1
+    done
+    for pid in "${nav2_pids[@]}"; do
         stop_ros2 "$pid" || cleanup_status=1
     done
     exit "$cleanup_status"
@@ -304,6 +332,328 @@ stop_ros2 "$listener_pid"
 listener_pid=
 stop_ros2 "$talker_pid"
 talker_pid=
+
+dump() {
+    for dump_file in "$@"; do
+        printf '== %s ==\n' "$dump_file" >&2
+        cat "$dump_file" >&2 2>/dev/null || true
+    done
+}
+
+# Step 6: the heap hook from the Humble archive is loaded.
+stage="6 heap hook loaded"
+hook="$humble_dir/libcerulion_heaphook.so"
+[ -f "$hook" ] || die "the Humble archive does not carry libcerulion_heaphook.so"
+hook_line='^cerulion heap hook loaded: abi v[0-9][0-9]* won_malloc=1$'
+
+# check_hook_loaded LIB_DIR LOG: run the talker with LIB_DIR and
+# CERULION_HEAPHOOK_DEBUG=1; pass only if it published and printed the hook's
+# load line with won_malloc=1.
+check_hook_loaded() {
+    hook_dir=$1
+    hook_log=$2
+    set +e
+    CERULION_LIB_DIR="$hook_dir" CERULION_HEAPHOOK_DEBUG=1 \
+        timeout 8 cerulion ros2 run demo_nodes_cpp talker > "$hook_log" 2>&1
+    hook_status=$?
+    set -e
+    pkill -KILL -f 'demo_nodes_cpp/talker' 2>/dev/null || true
+    if ! grep -q 'Publishing:' "$hook_log"; then
+        printf 'hook check: the talker did not publish (exit %s)\n' "$hook_status"
+        return 1
+    fi
+    if ! grep -Eq "$hook_line" "$hook_log"; then
+        printf 'hook check: no "cerulion heap hook loaded ... won_malloc=1" line (exit %s)\n' "$hook_status"
+        return 1
+    fi
+    return 0
+}
+
+if ! check_hook_loaded "$humble_dir" "$out/heaphook.log" | tee "$out/heaphook-result.txt"; then
+    dump "$out/heaphook.log"
+    die "the heap hook from the Humble archive was not reported loaded"
+fi
+grep -F 'auto-injecting the Cerulion heap hook' "$out/heaphook.log" |
+    grep -F "$hook" > /dev/null ||
+    die "the CLI did not preload the heap hook from the Humble archive"
+grep -E "$hook_line" "$out/heaphook.log" | sort -u | tee -a "$out/heaphook-result.txt"
+
+# Negative control: the same assertion must fail without the hook.
+stage="6b heap hook check fails without the hook"
+nohook_dir="$work/humble-no-hook/$humble_stem"
+rm -rf "$work/humble-no-hook"
+mkdir -p "$work/humble-no-hook"
+cp -a "$humble_dir" "$nohook_dir"
+rm -f "$nohook_dir/libcerulion_heaphook.so"
+[ ! -e "$nohook_dir/libcerulion_heaphook.so" ] || die "could not remove the hook from $nohook_dir"
+rm -rf "${HOME:-/root}/.cerulion/ros2"
+set +e
+check_hook_loaded "$nohook_dir" "$out/heaphook-removed.log" | tee "$out/heaphook-removed-result.txt"
+nohook_check=${PIPESTATUS[0]}
+set -e
+if grep -q 'heap hook loaded' "$out/heaphook-removed.log"; then
+    dump "$out/heaphook-removed.log"
+    die "the hook reported loaded with libcerulion_heaphook.so removed from the Humble archive"
+fi
+if [ "$nohook_check" -eq 0 ]; then
+    dump "$out/heaphook-removed.log"
+    die "the heap hook check passed with libcerulion_heaphook.so removed"
+fi
+grep -q 'Publishing:' "$out/heaphook-removed.log" || {
+    dump "$out/heaphook-removed.log"
+    die "without the hook the talker did not run, so the negative control proves nothing about the hook"
+}
+printf 'heap hook check fails as required with libcerulion_heaphook.so removed (the talker still ran)\n' |
+    tee -a "$out/heaphook-removed-result.txt"
+export CERULION_LIB_DIR="$humble_dir"
+rm -rf "${HOME:-/root}/.cerulion/ros2"
+
+# Step 7: the rclpy talker and listener.
+stage="7 rclpy talker and listener"
+start_ros2 "$out/py-talker.log" demo_nodes_py talker
+talker_pid=$started_pid
+sleep 3
+start_ros2 "$out/py-listener.log" demo_nodes_py listener
+listener_pid=$started_pid
+if ! wait_for_line "$out/py-listener.log" 'I heard: \[Hello World: ' "$listener_deadline"; then
+    dump "$out/py-talker.log" "$out/py-listener.log"
+    die "the rclpy listener did not hear the rclpy talker within ${listener_deadline}s"
+fi
+printf 'rclpy listener heard the rclpy talker over the Humble archive\n'
+stop_ros2 "$listener_pid"
+listener_pid=
+stop_ros2 "$talker_pid"
+talker_pid=
+
+# Step 8: record /chatter, play it back, compare counts.
+stage="8 record and play back"
+rm -rf "${HOME:-/root}/.cerulion/ros2"
+bag="$work/chatter.mcap"
+rm -f "$bag"
+start_ros2 "$out/bag-talker.log" demo_nodes_cpp talker
+talker_pid=$started_pid
+if ! wait_for_line "$out/bag-talker.log" 'Publishing:' 30; then
+    dump "$out/bag-talker.log"
+    die "the talker did not publish before recording"
+fi
+set +e
+timeout 60 cerulion bag record /chatter -o "$bag" --duration 5 > "$out/bag-record.log" 2>&1
+record_status=$?
+set -e
+[ "$record_status" -eq 0 ] || {
+    dump "$out/bag-record.log"
+    die "cerulion bag record exited $record_status"
+}
+recorded=$(sed -n 's/^total: \([0-9][0-9]*\) frame(s).*/\1/p' "$out/bag-record.log" | tail -n 1)
+stop_ros2 "$talker_pid"
+talker_pid=
+[ -n "$recorded" ] && [ "$recorded" -gt 0 ] || {
+    dump "$out/bag-record.log"
+    die "cerulion bag record recorded no /chatter frames"
+}
+start_ros2 "$out/bag-play-listener.log" demo_nodes_cpp listener
+listener_pid=$started_pid
+sleep 4
+set +e
+timeout 60 cerulion bag play "$bag" > "$out/bag-play.log" 2>&1
+play_status=$?
+set -e
+sleep 2
+stop_ros2 "$listener_pid"
+listener_pid=
+[ "$play_status" -eq 0 ] || {
+    dump "$out/bag-play.log"
+    die "cerulion bag play exited $play_status"
+}
+played=$(sed -n 's/^total published: \([0-9][0-9]*\).*/\1/p' "$out/bag-play.log" | tail -n 1)
+heard=$(grep -c 'I heard: \[Hello World: ' "$out/bag-play-listener.log" || true)
+printf 'recorded %s, played %s, heard by the listener %s\n' "$recorded" "${played:-none}" "$heard" |
+    tee "$out/bag-result.txt"
+[ -n "$played" ] && [ "$played" -eq "$recorded" ] || {
+    dump "$out/bag-play.log"
+    die "bag play published ${played:-no} frames, but $recorded were recorded"
+}
+[ "$heard" -eq "$recorded" ] || {
+    dump "$out/bag-play-listener.log"
+    die "the listener heard $heard of the $recorded recorded messages"
+}
+
+# Step 9: record deliveries of one single-threaded listener, then replay them.
+stage="9 record and replay deliveries"
+rm -rf "${HOME:-/root}/.cerulion/ros2"
+dl_dir="$work/deliveries"
+rm -rf "$dl_dir"
+mkdir -p "$dl_dir"
+start_ros2 "$out/deliveries-talker.log" demo_nodes_cpp talker
+talker_pid=$started_pid
+sleep 3
+start_ros2 "$out/deliveries-record.log" --record-deliveries "$dl_dir" demo_nodes_cpp listener
+listener_pid=$started_pid
+if ! wait_for_line "$out/deliveries-record.log" 'I heard: \[Hello World: ' "$listener_deadline"; then
+    dump "$out/deliveries-talker.log" "$out/deliveries-record.log"
+    die "the listener did not hear the talker while recording deliveries"
+fi
+sleep 5
+stop_ros2 "$listener_pid"
+listener_pid=
+stop_ros2 "$talker_pid"
+talker_pid=
+set -- "$dl_dir"/*.rdl.mcap
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    ls -la "$dl_dir" >&2 || true
+    die "expected exactly one delivery log in $dl_dir, found $#"
+fi
+dl_log=$1
+case "$(basename "$dl_log")" in
+    listener-*) ;;
+    *) die "the delivery log is not the listener's: $dl_log" ;;
+esac
+if pgrep -f 'demo_nodes_cpp/talker' > /dev/null 2>&1; then
+    die "a talker is still running before the replay"
+fi
+setsid timeout 60 cerulion ros2 run --replay-deliveries "$dl_log" demo_nodes_cpp listener \
+    > "$out/deliveries-replay.log" 2>&1 &
+listener_pid=$!
+if ! wait_for_line "$dl_log.verdict.json" '"verdict"' 50; then
+    stop_ros2 "$listener_pid"
+    listener_pid=
+    dump "$out/deliveries-replay.log"
+    die "the replay wrote no verdict file within 50s"
+fi
+sleep 1
+stop_ros2 "$listener_pid"
+listener_pid=
+cp "$dl_log.verdict.json" "$out/deliveries-verdict.json"
+cat "$out/deliveries-verdict.json"
+verdict_field() {
+    sed -n "s/^ *\"$1\": \([^,]*\),*$/\1/p" "$out/deliveries-verdict.json" | tr -d ' '
+}
+verdict=$(verdict_field verdict)
+complete=$(verdict_field log_complete)
+units_recorded=$(verdict_field units_recorded)
+units_served=$(verdict_field units_served)
+replayed=$(grep -c 'I heard: \[Hello World: ' "$out/deliveries-replay.log" || true)
+printf 'replay verdict %s, log_complete %s, units recorded %s, served %s, replayed messages %s\n' \
+    "$verdict" "$complete" "$units_recorded" "$units_served" "$replayed" | tee "$out/deliveries-result.txt"
+[ "$verdict" = '"identical"' ] || die "the delivery replay verdict is $verdict, not identical"
+[ "$complete" = true ] || die "the delivery log is not complete (log_complete $complete)"
+[ -n "$units_recorded" ] && [ "$units_recorded" -gt 0 ] || die "the delivery log recorded no units"
+[ "$units_served" = "$units_recorded" ] ||
+    die "the replay served $units_served of $units_recorded recorded units"
+[ "$replayed" -gt 0 ] || {
+    dump "$out/deliveries-replay.log"
+    die "the replayed listener printed no received message"
+}
+
+# Step 10: a Nav2 planning goal.
+stage="10 nav2 planning goal"
+rm -rf "${HOME:-/root}/.cerulion/ros2"
+nav2_dir="$work/nav2"
+rm -rf "$nav2_dir"
+mkdir -p "$nav2_dir"
+python3 - "$nav2_dir" <<'PY'
+import sys
+d = sys.argv[1]
+w = h = 40
+with open(f"{d}/map.pgm", "wb") as f:
+    f.write(b"P5\n%d %d\n255\n" % (w, h) + bytes([254] * (w * h)))
+with open(f"{d}/map.yaml", "w") as f:
+    f.write(
+        "image: map.pgm\nmode: trinary\nresolution: 0.05\norigin: [0.0, 0.0, 0.0]\n"
+        "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n"
+    )
+PY
+cat > "$nav2_dir/planner.yaml" <<'YAML'
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 1.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_navfn_planner/NavfnPlanner"
+      tolerance: 0.5
+      use_astar: false
+      allow_unknown: true
+    global_costmap:
+      global_costmap:
+        ros__parameters:
+          update_frequency: 1.0
+          publish_frequency: 1.0
+          global_frame: map
+          robot_base_frame: base_link
+          robot_radius: 0.1
+          resolution: 0.05
+          track_unknown_space: true
+          plugins: ["static_layer", "inflation_layer"]
+          static_layer:
+            plugin: "nav2_costmap_2d::StaticLayer"
+            map_subscribe_transient_local: True
+          inflation_layer:
+            plugin: "nav2_costmap_2d::InflationLayer"
+            inflation_radius: 0.2
+            cost_scaling_factor: 3.0
+YAML
+start_ros2 "$out/nav2-tf.log" tf2_ros static_transform_publisher --frame-id map --child-frame-id base_link
+nav2_pids+=("$started_pid")
+# The CLI stages the ament prefix on first use; processes started together
+# race on creating it ("File exists"). Let the first one finish staging.
+staged_wait=0
+while ! ls -d "${HOME:-/root}"/.cerulion/ros2/prefix-* > /dev/null 2>&1; do
+    [ "$staged_wait" -lt 30 ] || die "the CLI did not stage an ament prefix within 30s"
+    sleep 1
+    staged_wait=$((staged_wait + 1))
+done
+sleep 2
+start_ros2 "$out/nav2-map-server.log" nav2_map_server map_server --ros-args -p yaml_filename:="$nav2_dir/map.yaml"
+nav2_pids+=("$started_pid")
+start_ros2 "$out/nav2-planner.log" nav2_planner planner_server --ros-args --params-file "$nav2_dir/planner.yaml"
+nav2_pids+=("$started_pid")
+sleep 3
+start_ros2 "$out/nav2-lifecycle-manager.log" nav2_lifecycle_manager lifecycle_manager --ros-args \
+    -p autostart:=true -p node_names:="[map_server, planner_server]"
+nav2_pids+=("$started_pid")
+if ! wait_for_line "$out/nav2-lifecycle-manager.log" 'Managed nodes are active' 60; then
+    dump "$out/nav2-tf.log" "$out/nav2-map-server.log" "$out/nav2-planner.log" "$out/nav2-lifecycle-manager.log"
+    die "the Nav2 lifecycle manager did not activate map_server and planner_server within 60s"
+fi
+printf 'Nav2 lifecycle manager: managed nodes are active\n'
+set -- "${HOME:-/root}"/.cerulion/ros2/prefix-*
+if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
+    die "expected exactly one staged ament prefix under ~/.cerulion/ros2, found $#"
+fi
+nav2_prefix=$1
+[ "$(sha256sum "$nav2_prefix/lib/librmw_cerulion.so" | cut -d' ' -f1)" = "$humble_sha" ] ||
+    die "the Nav2 nodes staged a library that is not the Humble archive's librmw_cerulion.so"
+set +e
+RMW_IMPLEMENTATION=rmw_cerulion \
+LD_LIBRARY_PATH="$humble_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+AMENT_PREFIX_PATH="$nav2_prefix${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}" \
+    timeout 60 ros2 action send_goal /compute_path_to_pose nav2_msgs/action/ComputePathToPose \
+    "{goal: {header: {frame_id: map}, pose: {position: {x: 1.5, y: 1.5, z: 0.0}, orientation: {w: 1.0}}}, use_start: true, start: {header: {frame_id: map}, pose: {position: {x: 0.3, y: 0.3, z: 0.0}, orientation: {w: 1.0}}}}" \
+    > "$out/nav2-goal.log" 2>&1
+goal_status=$?
+set -e
+nav2_poses=$(grep -c '^ *- header:' "$out/nav2-goal.log" || true)
+[ "$goal_status" -eq 0 ] || {
+    dump "$out/nav2-goal.log" "$out/nav2-planner.log"
+    die "ros2 action send_goal /compute_path_to_pose exited $goal_status"
+}
+grep -q '^Goal accepted' "$out/nav2-goal.log" || {
+    dump "$out/nav2-goal.log"
+    die "the Nav2 planning goal was not accepted"
+}
+grep -q '^Goal finished with status: SUCCEEDED' "$out/nav2-goal.log" || {
+    dump "$out/nav2-goal.log" "$out/nav2-planner.log"
+    die "the Nav2 planning goal did not finish with SUCCEEDED"
+}
+[ "$nav2_poses" -gt 1 ] || {
+    dump "$out/nav2-goal.log"
+    die "the Nav2 planning goal returned $nav2_poses poses"
+}
+printf 'Nav2 planning goal accepted and SUCCEEDED with %s poses\n' "$nav2_poses" | tee "$out/nav2-result.txt"
+for pid in "${nav2_pids[@]}"; do
+    stop_ros2 "$pid"
+done
+nav2_pids=()
 
 stage="done"
 printf 'VERIFY_RMW_HUMBLE_ARCHIVE_PASS %s\n' "$target" | tee "$out/result.txt"
