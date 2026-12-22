@@ -2,15 +2,15 @@
 //! The live SPDP/SEDP discovery backend — a [`DdsDiscovery`] impl over
 //! `ros2-client`/`rustdds`.
 //!
-//! [`LiveDiscovery::discover`] builds a one-per-process [`DiscoveryParticipant`],
+//! [`LiveDiscovery::discover`] builds a one-per-process [`RawDiscoveryParticipant`],
 //! starts the node spinner, and runs a bounded discovery window on one
 //! `smol::LocalExecutor` (the demos-bridge pump's exact executor shape). The
 //! window harvest has TWO halves (the wire rung):
 //!
 //! * **Endpoints — a loss-proof DB SNAPSHOT.** At window end we snapshot the
 //!   participant's internal DiscoveryDB via rustdds 0.14.2's
-//!   [`DiscoveryParticipant::discovered_writers`] /
-//!   [`discovered_readers`](DiscoveryParticipant::discovered_readers) accessors
+//!   [`crate::participant::DiscoveryParticipant::discovered_writers`] /
+//!   [`discovered_readers`](crate::participant::DiscoveryParticipant::discovered_readers) accessors
 //!   and map each `DiscoveredWriterData`/`DiscoveredReaderData` into a DDS-free
 //!   [`DiscoveredEndpoint`] (`snapshot_endpoints` → the pure
 //!   `map_snapshot_endpoints`). The DB is maintained by rustdds's own discovery
@@ -126,8 +126,7 @@ impl DdsDiscovery for LiveDiscovery {
         if decode_failures > 1 {
             tracing::warn!(
                 total_failures = decode_failures,
-                suppressed = decode_failures - 1,
-                "cerulion_dds: suppressed repeated ros_discovery_info decode failures during window"
+                "cerulion_dds: ros_discovery_info decode failures observed during window"
             );
         }
 

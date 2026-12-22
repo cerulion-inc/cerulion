@@ -338,12 +338,8 @@ pub(crate) mod adapter {
             encoding: RepresentationIdentifier,
         ) -> Result<DecodedPei, Self::Error> {
             let endian = match encoding {
-                RepresentationIdentifier::CDR_LE | RepresentationIdentifier::PL_CDR_LE => {
-                    CdrEndian::Little
-                }
-                RepresentationIdentifier::CDR_BE | RepresentationIdentifier::PL_CDR_BE => {
-                    CdrEndian::Big
-                }
+                RepresentationIdentifier::CDR_LE => CdrEndian::Little,
+                RepresentationIdentifier::CDR_BE => CdrEndian::Big,
                 other => {
                     return Err(PeiDecodeError::UnsupportedEncoding(format!("{other:?}")));
                 }
@@ -654,7 +650,7 @@ mod tests {
             let err = adapter::PeiCdrDecoder
                 .decode_bytes(&[], enc)
                 .expect_err("PL_CDR must be rejected");
-            assert_eq!(err, PeiDecodeError::UnsupportedEncoding(enc.as_bytes()));
+            assert_eq!(err, PeiDecodeError::UnsupportedEncoding(format!("{enc:?}")));
         }
     }
 }
