@@ -12,8 +12,10 @@ The files are in the folder `cerulion-rmw-humble-@VERSION@-<target>`, where
 
 ## Install
 
-Install `cerulion` @VERSION@ first, then download this archive and its
-checksum file from the same release, `v@VERSION@`.
+These steps apply once the release that ships this archive is published.
+Install `cerulion` @VERSION@ first, then get this archive and its checksum
+file from the same release, `v@VERSION@`. The archive and the CLI must be
+the same version.
 
 On amd64:
 
