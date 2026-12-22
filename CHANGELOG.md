@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Live viewer (`cerulion-vizd`) now decodes messages from publishers using either schema hash recipe 3 (Cerulion 2.1.0 and earlier) or recipe 4 (2.2.0+), with remote definition verification and conflict invalidation.
+
 ## [2.2.0] - 2026-12-21
 
 ### Migration
