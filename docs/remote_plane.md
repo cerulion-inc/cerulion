@@ -251,7 +251,8 @@ The lease TTL is set by `ttl_ms` on `acquire-lease`: **30 s** when omitted
 (`DEFAULT_OPS_LEASE_TTL_MS`), from 100 ms to 5 minutes
 (`MIN_OPS_LEASE_TTL_MS` to `MAX_OPS_LEASE_TTL_MS`, `crates/cerud/src/lease.rs`).
 A `renew-lease` or a repeated `acquire-lease` by the holder can change it with
-its own `ttl_ms`, and keeps the current TTL when `ttl_ms` is omitted. The
+its own `ttl_ms`. When `ttl_ms` is omitted, `renew-lease` keeps the current
+TTL, while a repeated `acquire-lease` resets it to 30 s. The
 **500 ms** constant `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM`
 (`crates/cerud/src/constants.rs`) is the lease state's default window. It is
 used as the TTL only for a lease granted with no TTL, and `acquire-lease`
