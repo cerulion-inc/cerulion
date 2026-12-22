@@ -1,0 +1,59 @@
+name: tmp-humble-clip-capture
+on:
+  push:
+    branches: [tmp/capture-humble-attach-clip]
+jobs:
+  capture-real-humble-attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ros:humble-ros-base
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Install build deps and demo_nodes_cpp
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config clang libclang-dev ros-humble-demo-nodes-cpp
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: stable
+      - name: Build cerulion CLI and undecodable PEI publisher
+        run: |
+          cargo build --locked -p cerulion_cli --bin cerulion
+          cargo build --locked -p cerulion_dds --example publish_bad_pei
+      - name: Capture Case 1 (real Humble talker) and Case 2 (real undecodable ros_discovery_info)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/capture
+          source /opt/ros/humble/setup.bash
+
+          # Case 1: Real ROS 2 Humble talker on domain 44
+          export ROS_DOMAIN_ID=44
+          ros2 run demo_nodes_cpp talker > /tmp/ros2_talker.log 2>&1 &
+          TALKER_PID=$!
+          for _ in $(seq 1 30); do
+            if grep -q "Publishing:" /tmp/ros2_talker.log 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          ./target/debug/cerulion ros2 attach --dry-run --iface 127.0.0.1 --domain-id 44 --timeout 5 > /tmp/capture/case1_humble_talker.txt 2>&1 || true
+          kill "$TALKER_PID" 2>/dev/null || true
+          wait "$TALKER_PID" 2>/dev/null || true
+
+          # Case 2: Real undecodable bytes on ros_discovery_info on domain 45
+          DDS_IFACE=127.0.0.1 DDS_DOMAIN=45 RUN_SECS=12 ./target/debug/examples/publish_bad_pei > /tmp/bad_pei.log 2>&1 &
+          BAD_PID=$!
+          sleep 1
+          ./target/debug/cerulion ros2 attach --dry-run --iface 127.0.0.1 --domain-id 45 --timeout 4 > /tmp/capture/case2_bad_pei.txt 2>&1 || true
+          kill "$BAD_PID" 2>/dev/null || true
+          wait "$BAD_PID" 2>/dev/null || true
+
+          echo "=== CASE 1 ==="
+          cat /tmp/capture/case1_humble_talker.txt
+          echo "=== CASE 2 ==="
+          cat /tmp/capture/case2_bad_pei.txt
+      - name: Upload captured real outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: humble-attach-transcripts
+          path: /tmp/capture/
