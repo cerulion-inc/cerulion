@@ -82,7 +82,8 @@ private:
 
 class BgNavNode : public rclcpp::Node {
 public:
-  BgNavNode(const std::string &name, int idx, int bg_topics) : Node(name) {
+  BgNavNode(const std::string &name, int idx, int bg_topics)
+      : Node(name, rclcpp::NodeOptions().start_parameter_services(false).start_parameter_event_publisher(false)) {
     for (int t = 0; t < bg_topics; ++t) {
       std::string topic = "/bg_nav/n" + std::to_string(idx) + "/t" + std::to_string(t);
       pubs_.push_back(this->create_publisher<std_msgs::msg::String>(topic, 10));

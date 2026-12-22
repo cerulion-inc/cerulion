@@ -314,32 +314,32 @@ def main():
         # 20 fresh processes x 5 fresh clients = 100 fresh first replies at ~11,000 iox2 VMAs
         r = run_composed(args.bin_path, out_dir, "cer_main_11k",
                          make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
+                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
         results_composed.append(summarize_composed(r))
 
         # skip_madvise at ~11,000 VMAs with SAME 100 fresh first replies (20x5)
         r = run_composed(args.bin_path, out_dir, "cer_main_11k_skip_madvise",
                          make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1", "CERULION_REPRO_SKIP_MADVISE": "1"}),
-                         nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
+                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
         results_composed.append(summarize_composed(r))
 
         # Timing-overhead check without CERULION_REPRO_TIMING (5x5 = 25 fresh first replies)
         r = run_composed(args.bin_path, out_dir, "cer_main_11k_notiming",
                          make_env("rmw_cerulion", main_lib),
-                         nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
+                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
         results_composed.append(summarize_composed(r))
 
         # Patched v2.2.0 at ~11,000 VMAs (20x5 = 100 fresh first replies)
         r = run_composed(args.bin_path, out_dir, "cer_220_inst_11k",
                          make_env("rmw_cerulion", v220_inst_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
+                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
         results_composed.append(summarize_composed(r))
 
         # Public uninstrumented v2.2.0 (if staged for this distro; otherwise explicit NOT RUN)
         if v220_pub_lib and (Path(v220_pub_lib) / "librmw_cerulion.so").is_file():
             r = run_composed(args.bin_path, out_dir, "cer_220_pub_11k",
                              make_env("rmw_cerulion", v220_pub_lib),
-                             nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
+                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
             results_composed.append(summarize_composed(r))
         else:
             not_run.append(f"cer_220_pub_11k: NOT RUN (public 2.2.0 librmw_cerulion.so not available for {ros_distro})")
@@ -347,7 +347,7 @@ def main():
         # Fast DDS control at ~11k equivalent topology
         r = run_composed(args.bin_path, out_dir, "fastdds_11k",
                          make_env("rmw_fastrtps_cpp"),
-                         nodes=13, bg_topics=28, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
+                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
         results_composed.append(summarize_composed(r))
 
     elif args.suite == "1k-first":
@@ -377,7 +377,7 @@ def main():
         results_composed.append(summarize_composed(r))
 
         # Other first-time calls at ~1k and ~11k VMAs (main + patched v2.2.0)
-        for tag, n, bg, reps in [("1k", 6, 6, 20), ("11k", 13, 28, 10)]:
+        for tag, n, bg, reps in [("1k", 6, 6, 20), ("11k", 6, 225, 10)]:
             rf = run_first_calls(args.bin_path, out_dir, f"first_calls_main_{tag}",
                                  make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
                                  nodes=n, bg_topics=bg, repeats=reps)
