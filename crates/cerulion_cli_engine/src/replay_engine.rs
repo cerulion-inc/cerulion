@@ -5327,6 +5327,20 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     //     rank's clock, which it then skips). Root cause first — the same
     //     precedence the exit codes use.
     let plans = build_rank_plans(coordination, &config, &rank_tables, &boundary_summaries)?;
+    let rank_first_steps: BTreeMap<u32, u64> =
+        plans.iter().map(|p| (p.rank(), p.first_step())).collect();
+    // A rolling capture can omit startup. A continuous recording can have a late join.
+    if coordination == CoordinationMode::FreeRun && plans.len() > 1 {
+        if let Some(start) = cerulion_core::flashback::resim::mixed_start(&rank_first_steps) {
+            if coverage.as_ref().is_some_and(|c| c.window_capture)
+                || crate::replay_state::is_flashback_capture(&recorded_messages.reader)
+            {
+                return Err(ReplayError::StateRestore {
+                    reason: start.sentence(),
+                });
+            }
+        }
+    }
     let driver_feeds = plan_driver_topic_feeds(
         &config,
         &classes,
@@ -5516,8 +5530,6 @@ pub fn run_engine(inputs: ReplayInputs, nodes: ReplayNodes) -> Result<ReplayOutc
     } else {
         Vec::new()
     };
-    let rank_first_steps: BTreeMap<u32, u64> =
-        plans.iter().map(|p| (p.rank(), p.first_step())).collect();
     // ── 4a. The BAG SIDE of the read-log enforcement, for EVERY rank, BEFORE
     //        the first pass ────────────────────────────────────────────────
     //
@@ -8631,17 +8643,9 @@ fn resolve_resume(
     if first.step == 0 {
         return Ok(None); // from start: the constructor's state IS the state.
     }
-    // The MANIFEST-level refusals come first, in the order the capture judge
-    // (`cerulion_core::flashback::resim::judge_resimmable`) asks them, so a
-    // capture's `resimmable_reason` and this resim's first refusal are the SAME
-    // sentence on every shape: the state-ring ambiguity (a property of the
-    // state coverage) before anything about a particular step's records, then
-    // the rank-count gate below. `read_bag_anchors` reads only the state
-    // channel, so hoisting it above the rank tables changes no plan, only
-    // which of two refusals a malformed bag reads first (a bag fault now
-    // precedes an internal manifest-drift report, never the reverse).
+    // Inspection can separate workers, but this plan still has one clock.
     let anchors =
-        crate::replay_state::read_bag_anchors(&recorded_messages.reader).map_err(|refusal| {
+        crate::replay_state::read_resume_anchors(&recorded_messages.reader).map_err(|refusal| {
             ReplayError::StateRestore {
                 reason: refusal.to_string(),
             }
@@ -8671,10 +8675,6 @@ fn resolve_resume(
     // Keyed on the EXPLICIT stamp: an absent `coordination` key resolves to
     // `Lockstep` (`RecorderInfo::coordination`), so no unstamped bag can
     // reach this arm and no lockstep resume is affected.
-    // Ordered AFTER the state-ring refusal above on purpose: a real multi-rank
-    // capture declares several state rings and reads `MultiRingAmbiguous` here
-    // and in its own manifest alike; this arm is the backstop for the
-    // multi-rank free-run bag whose state plane declares nothing to refuse on.
     if coordination == CoordinationMode::FreeRun && rank_tables.len() > 1 {
         return Err(ReplayError::FreeRunResumeUnsupported {
             first_step: first.step,
@@ -11159,10 +11159,11 @@ fn fold_step_fire_plan(
 // ===========================================================================
 
 /// Every step of this rank's recording at which a FIFO `Data` node's burst
-/// ended on a trailing refill ([`fifo_trailing_refills`]), from one walk of the
+/// ([`fifo_trailing_refills`]) or a per-set `Sync` node's burst
+/// ([`sync_trailing_refills`]) ended on a trailing refill, from one walk of the
 /// rank's recorded boundaries and fires up to the `--duration` bound. Run
-/// before step 0. Empty, with no walk, when the rank declares no FIFO `Data`
-/// node with a refill hook or its verification declined.
+/// before step 0. Empty, with no walk, when the rank declares no refillable
+/// `Data` or per-set `Sync` node or its verification declined.
 ///
 /// # Errors
 ///
@@ -11176,11 +11177,12 @@ fn derive_trailing_refills(
     stops: &replay_rederive::PassStops,
 ) -> Result<BTreeMap<u64, Vec<String>>, ReplayError> {
     let mut out = BTreeMap::new();
-    let any_fifo = verification.decls.iter().any(|d| {
-        matches!(d.trigger, replay_rederive::TriggerDecl::Data { .. })
-            && runtime.has_trigger_refill(&d.node_id)
+    let any_refillable = verification.decls.iter().any(|d| match d.trigger {
+        replay_rederive::TriggerDecl::Data { .. } => runtime.has_trigger_refill(&d.node_id),
+        replay_rederive::TriggerDecl::Sync { .. } => runtime.has_sync_ops(&d.node_id),
+        _ => false,
     });
-    if !any_fifo || verification.declined.is_some() {
+    if !any_refillable || verification.declined.is_some() {
         return Ok(out);
     }
     let trust =
@@ -11189,6 +11191,8 @@ fn derive_trailing_refills(
     let mut fire_cursors = RankedFireCursors::single_rank(pass.trace, rank)?;
     let mut fires: Vec<RecordedFire> = Vec::new();
     let mut carries: std::collections::HashMap<String, replay_rederive::FifoCarry> =
+        std::collections::HashMap::new();
+    let mut sync_carries: std::collections::HashMap<String, replay_rederive::SyncTrailingCarry> =
         std::collections::HashMap::new();
     // The main loop's `--duration` bound: a step it never executes plans
     // nothing.
@@ -11214,7 +11218,7 @@ fn derive_trailing_refills(
             .filter(|&target| executes(target));
         fires.clear();
         fire_cursors.pull_merged_step_fires(boundary.step, pass.rank_tables, &mut fires)?;
-        let trailing = fifo_trailing_refills(
+        let mut trailing = fifo_trailing_refills(
             verification,
             &fires,
             boundary.step,
@@ -11226,6 +11230,18 @@ fn derive_trailing_refills(
             &|node: &str| runtime.has_trigger_refill(node),
             &mut carries,
         );
+        trailing.extend(sync_trailing_refills(
+            verification,
+            &fires,
+            boundary.step,
+            boundary.target_ns,
+            next_clock_ns,
+            trust,
+            resumed,
+            stops,
+            &|node: &str| runtime.has_sync_ops(node),
+            &mut sync_carries,
+        ));
         if !trailing.is_empty() {
             out.insert(boundary.step, trailing);
         }
@@ -11323,6 +11339,62 @@ fn fifo_trailing_refills(
             trust,
         );
         if judged.outcome == Ok(1) && fired > 0 {
+            out.push(decl.node_id.clone());
+        }
+    }
+    out
+}
+
+/// The per-set `Sync` nodes whose recorded burst at `step` ended on a
+/// post-fire refill pop (`replay_rederive::SyncTrailingCarry`): the node fired
+/// at least once, the read log holds a trigger-input drain pop beyond the
+/// fired sets, and the cap or a pre-fire check that could defer the node at
+/// this step (its throttle window, a full `block` slot, or a cross-rank
+/// `block` edge) left the refilled set unfired.
+#[allow(clippy::too_many_arguments)]
+fn sync_trailing_refills(
+    verification: &PassVerification,
+    fires: &[RecordedFire],
+    step: u64,
+    clock_ns: u64,
+    next_clock_ns: Option<u64>,
+    trust: replay_rederive::RoleTrust,
+    resumed: bool,
+    stops: &replay_rederive::PassStops,
+    has_sync_ops: &dyn Fn(&str) -> bool,
+    carries: &mut std::collections::HashMap<String, replay_rederive::SyncTrailingCarry>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if verification.declined.is_some() {
+        return out;
+    }
+    let no_reads = Vec::new();
+    let reads = verification.reads_by_step.get(&step).unwrap_or(&no_reads);
+    let step_fires: Vec<(&str, u64)> = fires
+        .iter()
+        .map(|f| (f.node_id.as_ref(), f.fire_time_ns))
+        .collect();
+    for decl in &verification.decls {
+        let replay_rederive::TriggerDecl::Sync { trigger_inputs, .. } = &decl.trigger else {
+            continue;
+        };
+        if !has_sync_ops(&decl.node_id) {
+            continue;
+        }
+        let carry = carries.entry(decl.node_id.clone()).or_insert_with(|| {
+            replay_rederive::SyncTrailingCarry::new(decl, trigger_inputs, resumed, stops)
+        });
+        let fired = u32::try_from(fires.iter().filter(|f| *f.node_id == *decl.node_id).count())
+            .unwrap_or(u32::MAX);
+        if carry.step(
+            fired,
+            step,
+            clock_ns,
+            next_clock_ns,
+            &step_fires,
+            reads,
+            trust,
+        ) {
             out.push(decl.node_id.clone());
         }
     }
@@ -15590,11 +15662,6 @@ fn decode_enforcement_read(
 /// "no coverage" shapes rather than with a guess, so a hole shows up as a
 /// reported stand-down instead of a schedule nobody can justify.
 #[allow(clippy::too_many_lines)]
-// EIGHTEEN arguments. `roles_stamped` is a per-BAG contract term resolved once
-// at `run_engine` entry beside `coordination`, so it arrives the same way every
-// other pass input does.
-// Bundling the other borrows into a struct only to satisfy the ceiling would not
-// make the function clearer.
 #[allow(clippy::too_many_arguments)]
 fn prepare_pass_verification(
     plan: &RankPlan,
@@ -15604,6 +15671,7 @@ fn prepare_pass_verification(
     config: &GraphConfig,
     node_infos: &IndexMap<String, cerulion_core::graph::NodeInfo>,
     inject_topics: &[String],
+    skipped_prefix: &BTreeMap<String, usize>,
     // The graph-produced topics this rank both produces and
     // consumes: the edges whose recorded reads the gate ENFORCES. Empty on
     // every lockstep pass and on every rank split that keeps a producer and its
@@ -16192,7 +16260,9 @@ fn prepare_pass_verification(
             frames,
             edges,
         };
-        let mut topic_plan = replay_inject::plan_topic_injection(&replay, &local_producers);
+        let origin = skipped_prefix.get(topic).copied().unwrap_or(0);
+        let mut topic_plan =
+            replay_inject::plan_topic_injection_inner(&replay, &local_producers, origin, false);
         // A `--duration` cut before the topic's first read leaves no edge to
         // steer from. When the rank reads the topic past the cut, the window
         // read nothing, so the topic is steered empty rather than stood down to
@@ -16212,7 +16282,12 @@ fn prepare_pass_verification(
                     end,
                 )?
             {
-                topic_plan = replay_inject::plan_topic_injection_covered(&replay, &local_producers);
+                topic_plan = replay_inject::plan_topic_injection_inner(
+                    &replay,
+                    &local_producers,
+                    origin,
+                    true,
+                );
             }
         }
         // Steered or not, the injector re-publishes these frames by their
@@ -17143,6 +17218,7 @@ fn plan_pass_verification(
         pass.config,
         pass.node_infos,
         &topics.inject_topics,
+        pass.skipped_prefix,
         &topics.enforce_topics,
         pass.roles_stamped,
         pass.kind_width,
@@ -17750,8 +17826,9 @@ fn run_rank_pass(
     let mut rederive_stops = resume.map_or_else(replay_rederive::PassStops::none, |r| {
         replay_rederive::PassStops::at_anchor(r.anchor.step, r.stops.stopped())
     });
-    // Per step, the FIFO `Data` nodes whose recorded burst ended on a trailing
-    // refill (`fifo_trailing_refills`), derived from the recording alone in a
+    // Per step, the FIFO `Data` and per-set `Sync` nodes whose recorded burst
+    // ended on a trailing refill (`fifo_trailing_refills` /
+    // `sync_trailing_refills`), derived from the recording alone in a
     // walk of this rank's boundaries and fires before step 0, so a fed pass
     // refuses an inconsistent recording before it executes anything.
     let trailing_refills = if lockstep {
@@ -25037,15 +25114,12 @@ struct Injector {
     /// Frames the steered schedule named past the topic's recorded total —
     /// planned but never injected, because the feed provably cannot serve them.
     over_planned: usize,
-    /// How many frames this injector has POPPED off the shared
-    /// feed — the position of its next unread frame in the topic's file order.
+    /// The next unread frame's ordinal in the whole recording, including
+    /// the prefix the feed skipped on resume.
     ///
-    /// Distinct from `injected`, which counts frames PUBLISHED: the two
-    /// diverge only on the intra-step slot path, which walks PAST a frame a
-    /// LOCAL producer publishes live (see `stage_slot_frames`).
-    /// Maintained on every arm. The recorded-clock window arm injects every
-    /// frame it pops, so there it is the frame index [`DriverCopies::count`]
-    /// reads, and a steered topic never takes that arm.
+    /// Unlike `injected`, this also counts frames passed over for local
+    /// producers. [`DriverCopies::count`] uses this ordinal on the
+    /// recorded-clock path.
     feed_position: usize,
     /// Frames walked past on the feed because a LOCAL producer
     /// publishes them — report-only, and structurally zero until a co-located
@@ -27135,44 +27209,8 @@ fn open_injectors(
     transport: &Arc<TransportManager>,
     external: &[String],
     recorded_messages: &RecordedMessages,
-    // See `open_captures`. An injector that counted frames the
-    // feed will never hand it would think the topic still had more to serve,
-    // defeating the walk-to-EOF guard — so the count is read from the SAME
-    // map the feed skips by, whatever that map holds.
-    //
-    // The lookup is NOT always zero (the claim that once
-    // stood here was wrong): an EXTERNAL topic's resume prefix is chained into this
-    // map, and `inject_topics.extend` walks PRODUCED topics on a split
-    // multi-publisher pass. And it seeds TWO things, not one: the exhaustion
-    // count AND `feed_position`. `DueFrame::frame_index` is a WHOLE-RECORDING
-    // ordinal (`collect_topic_frame_index` walks with no skip) while the feed
-    // starts POST-skip (`FrameFeed::ensure_front` discards `pending_skip`
-    // first), so a cursor that started at 0 would walk `frame_index` frames
-    // past a post-skip front and over-advance by the prefix on every planned
-    // injection.
-    //
-    // Skip and steer now reach one pass together — a one-worker-rank free-run
-    // bag resumes mid-run, so its external topics carry a skip on the pass
-    // whose read log plans their injection. What they do NOT yet do is drive
-    // one topic together, and the reason is no longer a chain of distant gates:
-    // `plan_topic_injection`'s own positional cursor counts a topic's frames
-    // from ordinal 0, while a resumed pass's read log names frames from the
-    // skipped prefix on, so the planner reads the two as disagreeing about the
-    // stream and stands the topic down (`join_mismatch`) onto the
-    // recorded-clock window. MEASURED, and pinned by
-    // `a_resumed_one_rank_free_run_pass_injects_from_the_skipped_prefix`, which
-    // fails the day that origin moves.
-    //
-    // So the seed below is DEFENSIVE, and it is right for a reason that does
-    // not depend on which arm drives: the two numbers are ordinals of the SAME
-    // stream — this topic's frames in file order as `RecordedMessages` holds
-    // them, counted from frame 0 with no skip. `frame_index` is that ordinal by
-    // construction; every contributor to `skipped_prefix` (the pre-anchor
-    // produced split, the capture-window prefix, the service cursor) names a
-    // LEADING run of that same stream, and `FrameFeed` discards exactly that
-    // many, so the feed's front IS ordinal `skipped_prefix[topic]`. Seeding the
-    // cursor there states the front's ordinal rather than assuming it is zero,
-    // which is what puts both walks on ONE origin.
+    // The feed discards this prefix, but the schedule uses whole-recording
+    // ordinals. Seed the injector's position with the feed's first ordinal.
     skipped_prefix: &BTreeMap<String, usize>,
     // The read-log-steered schedules this pass planned, keyed by
     // topic. EMPTY on every lockstep replay and on every free-run topic that
@@ -43922,6 +43960,270 @@ mod trailing_refill_tests {
         let v = verification(vec![unified("n")], &rows);
         let got = derive(&v, &rows, STAMPED, true, true);
         assert_eq!(got, vec![(5, vec![]), (6, vec!["n".to_string()])]);
+    }
+
+    fn sync_decl(
+        id: &str,
+        throttle_ns: Option<u64>,
+        holds: replay_rederive::BlockHoldEdges,
+    ) -> replay_rederive::NodeDecl {
+        replay_rederive::NodeDecl {
+            node_id: id.to_string(),
+            trigger: replay_rederive::TriggerDecl::Sync {
+                trigger_inputs: vec!["a".to_string(), "b".to_string()],
+                window_ns: Some(50 * MS),
+            },
+            throttle_ns,
+            may_be_held_by: holds,
+            held_across_ranks: false,
+            has_non_trigger_inputs: false,
+            trigger_input_capacities: BTreeMap::new(),
+        }
+    }
+
+    fn sync_read(
+        id: &str,
+        input: &str,
+        kind: ReadOutcomeKind,
+        role: ReadSiteRole,
+    ) -> replay_rederive::RecordedRead {
+        replay_rederive::RecordedRead {
+            node_id: id.to_string(),
+            input: input.to_string(),
+            kind,
+            served_seq: Some(1),
+            popped: 1,
+            wire_stamp_ns: None,
+            role,
+            writer: None,
+        }
+    }
+
+    fn sync_verification(decls: Vec<replay_rederive::NodeDecl>, rows: &[Row]) -> PassVerification {
+        let mut v = PassVerification::inert();
+        v.decls = decls;
+        v.reads_by_step =
+            rows.iter()
+                .map(|(step, _, nodes)| {
+                    let reads = nodes
+                        .iter()
+                        .flat_map(|&(id, pops, _, body)| {
+                            let drain_reads: Vec<replay_rederive::RecordedRead> = if id == "fusion"
+                            {
+                                (0..pops)
+                                    .flat_map(|_| {
+                                        [
+                                            sync_read(
+                                                id,
+                                                "a",
+                                                ReadOutcomeKind::DrainedBatch,
+                                                ReadSiteRole::Drain,
+                                            ),
+                                            sync_read(
+                                                id,
+                                                "b",
+                                                ReadOutcomeKind::DrainedBatch,
+                                                ReadSiteRole::Drain,
+                                            ),
+                                        ]
+                                    })
+                                    .collect()
+                            } else {
+                                (0..pops)
+                                    .map(|_| {
+                                        read(id, ReadOutcomeKind::DrainedBatch, ReadSiteRole::Drain)
+                                    })
+                                    .collect()
+                            };
+                            drain_reads.into_iter().chain((0..body).map(move |_| {
+                                read(id, ReadOutcomeKind::Served, ReadSiteRole::Body)
+                            }))
+                        })
+                        .collect();
+                    (*step, reads)
+                })
+                .collect();
+        v
+    }
+
+    fn derive_sync(
+        v: &PassVerification,
+        rows: &[Row],
+        trust: replay_rederive::RoleTrust,
+        resumed: bool,
+        has_sync_ops: bool,
+    ) -> Vec<(u64, Vec<String>)> {
+        let mut carries = std::collections::HashMap::new();
+        rows.iter()
+            .enumerate()
+            .map(|(i, (step, clock_us, nodes))| {
+                let at = clock_us * 1_000;
+                let next_clock_ns = rows.get(i + 1).map(|(_, us, _)| us * 1_000);
+                let fires: Vec<RecordedFire> = nodes
+                    .iter()
+                    .flat_map(|&(id, _, fired, _)| {
+                        (0..fired).map(move |_| RecordedFire {
+                            node_id: Arc::from(id),
+                            step: *step,
+                            fire_time_ns: at,
+                            global_level: 0,
+                            rank: None,
+                            discarded: false,
+                        })
+                    })
+                    .collect();
+                let marked = sync_trailing_refills(
+                    v,
+                    &fires,
+                    *step,
+                    at,
+                    next_clock_ns,
+                    trust,
+                    resumed,
+                    &replay_rederive::PassStops::none(),
+                    &|_: &str| has_sync_ops,
+                    &mut carries,
+                );
+                (*step, marked)
+            })
+            .collect()
+    }
+
+    /// A held per-set `Sync` node marks its post-fire refill steps (11, 21, 31)
+    /// deterministically; an unheld `Sync` node on the same rows marks nothing.
+    #[test]
+    fn a_block_held_sync_node_marks_its_post_fire_refill_steps() {
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 1, 0), ("sink", 1, 1, 1)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (2, 10_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (3, 15_000, vec![("fusion", 1, 0, 0), ("sink", 0, 0, 0)]),
+            (10, 50_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (11, 55_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (20, 100_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (21, 105_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+            (30, 150_000, vec![("fusion", 0, 0, 0), ("sink", 0, 1, 1)]),
+            (31, 155_000, vec![("fusion", 1, 1, 0), ("sink", 1, 0, 0)]),
+        ];
+        let held = sync_verification(
+            vec![
+                sync_decl("fusion", None, holds("fusion", "sink", 2, &rows)),
+                decl(
+                    "sink",
+                    replay_rederive::FifoDrain::Separate,
+                    Some(50 * MS),
+                    replay_rederive::BlockHoldEdges::none(),
+                ),
+            ],
+            &rows,
+        );
+        assert_eq!(
+            marked(derive_sync(&held, &rows, STAMPED, false, true)),
+            vec![11, 21, 31]
+        );
+        assert_eq!(
+            derive_sync(&held, &rows, STAMPED, false, true),
+            derive_sync(&held, &rows, STAMPED, false, true),
+            "two walks of one recording are one plan"
+        );
+
+        let unheld = sync_verification(
+            vec![sync_decl(
+                "fusion",
+                None,
+                replay_rederive::BlockHoldEdges::none(),
+            )],
+            &rows,
+        );
+        assert!(marked(derive_sync(&unheld, &rows, STAMPED, false, true)).is_empty());
+    }
+
+    /// A cross-rank held `Sync` node marks its post-fire refill steps; no
+    /// `sync_ops`, a declined verification, or a truncated read marks nothing.
+    #[test]
+    fn sync_trailing_refills_cross_rank_and_guards() {
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 0, 0)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0)]),
+            (2, 10_000, vec![("fusion", 0, 1, 0)]),
+        ];
+        let mut cross_rank = sync_decl("fusion", None, replay_rederive::BlockHoldEdges::none());
+        cross_rank.held_across_ranks = true;
+        let v = sync_verification(vec![cross_rank.clone()], &rows);
+        assert_eq!(
+            marked(derive_sync(&v, &rows, STAMPED, false, true)),
+            vec![1]
+        );
+        // No sync_ops -> marks nothing.
+        assert!(marked(derive_sync(&v, &rows, STAMPED, false, false)).is_empty());
+        // Declined verification -> marks nothing.
+        let mut declined = sync_verification(vec![cross_rank.clone()], &rows);
+        declined.declined = Some(VerifierDecline::ReadLogBudget(ReadLogOverrun {
+            reads: 2,
+            budget: 1,
+            step: 0,
+            time: None,
+        }));
+        assert!(marked(derive_sync(&declined, &rows, STAMPED, false, true)).is_empty());
+        // Truncated read clears carry and marks nothing at that step.
+        let mut trunc = sync_verification(vec![cross_rank], &rows);
+        trunc.reads_by_step.entry(1).or_default().push(sync_read(
+            "fusion",
+            "a",
+            ReadOutcomeKind::Truncated,
+            ReadSiteRole::Drain,
+        ));
+        assert!(marked(derive_sync(&trunc, &rows, STAMPED, false, true)).is_empty());
+    }
+
+    /// A held `Sync` node with a non-trigger context input
+    /// (`has_non_trigger_inputs == true`) preserves unread trigger heads across
+    /// an early-returning tick (step 0: pops pair A, fires once, sends nothing
+    /// because context is absent) so when context arrives at step 1 (fires on
+    /// re-offered pair A, fills depth-1 `block` slot, live refills pair B) the
+    /// planner still marks step 1 for a trailing refill.
+    #[test]
+    fn sync_trailing_refills_preserves_carry_across_early_return_on_missing_context() {
+        // Step 0: fusion fires once (early return, no frame sent to sink) after
+        // popping pair A. Step 1: context arrives, fusion fires once on pair A,
+        // sends 1 frame into depth-1 sink, and live refills pair B (1 pop).
+        let rows: Vec<Row> = vec![
+            (0, 0, vec![("fusion", 1, 1, 0)]),
+            (1, 5_000, vec![("fusion", 1, 1, 0)]),
+        ];
+        // Depth-1 block slot holding only step 1's single emitted frame.
+        let slot = replay_rederive::BlockHoldEdges::new(vec![replay_rederive::BlockHoldEdge {
+            consumer_node: "sink".to_string(),
+            consumer_input: "inp".to_string(),
+            depth: 1,
+            record: replay_rederive::SlotRecord::Counted {
+                frame_stamps: vec![5_000 * 1_000],
+                drain: replay_rederive::BodyDrain::PerFrame,
+            },
+            reads_before: replay_rederive::ReadsBefore::Unknown,
+            producer_sends: replay_rederive::SendsPerFire::AtMostOne,
+        }]);
+
+        let mut with_ctx = sync_decl("fusion", None, slot.clone());
+        with_ctx.has_non_trigger_inputs = true;
+        let v_ctx = sync_verification(vec![with_ctx], &rows);
+        assert_eq!(
+            marked(derive_sync(&v_ctx, &rows, STAMPED, false, true)),
+            vec![1],
+            "unread heads from step 0 must survive so step 1's refill pop is marked"
+        );
+
+        // Control 1: without non-trigger inputs, step 0 consumes pair A so step
+        // 1 has carried_in=0, popped=1, fired=1 and marks nothing.
+        let no_ctx = sync_decl("fusion", None, slot);
+        let v_no_ctx = sync_verification(vec![no_ctx], &rows);
+        assert!(marked(derive_sync(&v_no_ctx, &rows, STAMPED, false, true)).is_empty());
+
+        // Control 2: unheld node with non-trigger inputs marks nothing.
+        let mut unheld_ctx = sync_decl("fusion", None, replay_rederive::BlockHoldEdges::none());
+        unheld_ctx.has_non_trigger_inputs = true;
+        let v_unheld = sync_verification(vec![unheld_ctx], &rows);
+        assert!(marked(derive_sync(&v_unheld, &rows, STAMPED, false, true)).is_empty());
     }
 }
 
