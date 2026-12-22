@@ -76,7 +76,7 @@ pub mod wire_header_attribute;
 pub use kind::{TransportKind, TRANSPORT_KIND};
 pub use marker_teardown::TeardownWait;
 #[doc(hidden)]
-pub use shm_guard::{shm_pool_advice_scans_run, shm_safety_checks_run};
+pub use shm_guard::{repro_log, repro_tid, shm_pool_advice_scans_run, shm_safety_checks_run};
 
 use std::sync::{Arc, OnceLock};
 // Only the test-only `LivelinessCleaner` invocation

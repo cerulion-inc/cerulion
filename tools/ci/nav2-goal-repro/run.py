@@ -631,11 +631,120 @@ def run_leftover_service(bin_path: str, out_dir: Path, main_lib: str, v220_lib: 
     (out_dir / "leftover-service.json").write_text(json.dumps(results, indent=2))
 
 
+
+
+def run_fix_11k(bin_path: str, out_dir: Path, main_lib: str, fix_lib: str,
+                nofsync_so: str, iters: int, machine: str) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    require_lib(fix_lib, "CERULION_EXTRA_LIB")
+    if not Path(nofsync_so).is_file():
+        raise RuntimeError(f"REQUIRED libnofsync.so missing: {nofsync_so}")
+
+    print(f"=== FIX-11K machine={machine} iters={iters}x5={iters*5}/arm (main, main_skip, fix, fix_nofsync) ===", flush=True)
+    arms = [
+        ("main", main_lib, {}),
+        ("main_skip", main_lib, {"CERULION_REPRO_SKIP_MADVISE": "1"}),
+        ("fix", fix_lib, {}),
+        ("fix_nofsync", fix_lib, {"LD_PRELOAD": nofsync_so}),
+    ]
+    for i in range(iters):
+        for label, lib_dir, extra in arms:
+            set_iox2_root("disk")
+            env = make_env("rmw_cerulion", lib_dir, extra)
+            p = subprocess.run(
+                [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+                 "--clients", "5", "--goals", "2", "--timeout-ms", "5000"],
+                env=env, text=True, capture_output=True, timeout=180,
+            )
+            (out_dir / f"fix_m{machine}_{label}_t{i}.stdout.log").write_text(p.stdout)
+            (out_dir / f"fix_m{machine}_{label}_t{i}.stderr.log").write_text(p.stderr)
+            if p.returncode != 0:
+                raise RuntimeError(f"[fix-11k {label} t{i}] exited {p.returncode}: {p.stderr[-500:]}")
+            if label == "fix_nofsync" and "[NOFSYNC_STATS]" not in p.stderr:
+                raise RuntimeError(f"[fix-11k fix_nofsync t{i}] missing [NOFSYNC_STATS]!")
+        if (i + 1) % 4 == 0:
+            print(f"  fix-11k completed {i + 1}/{iters} interleaved iterations ({cpu_load_str()})", flush=True)
+
+
+def run_fix_verify(bin_path: str, out_dir: Path, fix_lib: str, machine: str) -> None:
+    require_lib(fix_lib, "CERULION_EXTRA_LIB")
+    print(f"=== FIX-VERIFY machine={machine} (strace /proc/self/maps + madvise + live /proc/pid/smaps nh/dc) ===", flush=True)
+
+    # 1. Two untimed strace runs: count openat(/proc/self/maps) and madvise(MADV_NOHUGEPAGE / MADV_DONTDUMP)
+    strace_summary = []
+    for k in range(2):
+        set_iox2_root("disk")
+        env = make_env("rmw_cerulion", fix_lib)
+        st_out = out_dir / f"fix_verify_m{machine}_strace_{k}.log"
+        p = subprocess.run(
+            ["strace", "-f", "-e", "trace=openat,madvise", "-o", str(st_out),
+             bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+             "--clients", "5", "--goals", "2", "--timeout-ms", "5000"],
+            env=env, text=True, capture_output=True, timeout=180,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(f"[fix-verify strace {k}] rc={p.returncode}: {p.stderr[-400:]}")
+        txt = st_out.read_text(errors="replace")
+        maps_opens = sum(1 for l in txt.splitlines() if '"/proc/self/maps"' in l)
+        madv_nh = sum(1 for l in txt.splitlines() if "madvise(" in l and "MADV_NOHUGEPAGE" in l)
+        madv_dd = sum(1 for l in txt.splitlines() if "madvise(" in l and "MADV_DONTDUMP" in l)
+        madv_all = sum(1 for l in txt.splitlines() if "madvise(" in l)
+        row = {"run": k, "maps_opens": maps_opens, "madvise_total": madv_all,
+               "madvise_nohugepage": madv_nh, "madvise_dontdump": madv_dd}
+        strace_summary.append(row)
+        print(f"  strace[{k}]: {row}", flush=True)
+        # Keep only summary + first 100 matching lines to keep artifact small
+        interesting = [l for l in txt.splitlines() if '"/proc/self/maps"' in l or "MADV_NOHUGEPAGE" in l or "MADV_DONTDUMP" in l]
+        (out_dir / f"fix_verify_m{machine}_strace_{k}_excerpt.log").write_text("\n".join(interesting[:200]))
+        st_out.unlink(missing_ok=True)
+
+    # 2. Live /proc/<pid>/smaps check on iox2_ mappings for VmFlags nh and dc
+    set_iox2_root("disk")
+    env = make_env("rmw_cerulion", fix_lib)
+    proc = subprocess.Popen(
+        [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+         "--clients", "5", "--goals", "2", "--idle-ms", "8000", "--timeout-ms", "5000"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    time.sleep(5.0)
+    smaps_txt = Path(f"/proc/{proc.pid}/smaps").read_text(errors="replace")
+    out_s, err_s = proc.communicate(timeout=60)
+    total_iox2 = 0
+    with_nh = 0
+    with_dc = 0
+    with_both = 0
+    missing_examples = []
+    cur_path = None
+    for line in smaps_txt.splitlines():
+        if "iox2_" in line and "-" in line.split()[0]:
+            cur_path = line.strip()
+        elif cur_path is not None and line.startswith("VmFlags:"):
+            flags = set(line.split()[1:])
+            total_iox2 += 1
+            has_nh = "nh" in flags
+            has_dc = "dc" in flags
+            if has_nh: with_nh += 1
+            if has_dc: with_dc += 1
+            if has_nh and has_dc: with_both += 1
+            elif len(missing_examples) < 15:
+                missing_examples.append({"vma": cur_path, "flags": sorted(flags)})
+            cur_path = None
+    smaps_res = {
+        "total_iox2_vmas": total_iox2, "with_nh": with_nh, "with_dc": with_dc,
+        "with_both_nh_and_dc": with_both, "missing_examples": missing_examples,
+        "proc_rc": proc.returncode,
+    }
+    print(f"  smaps: total={total_iox2} nh={with_nh} dc={with_dc} both={with_both}", flush=True)
+    (out_dir / f"fix_verify_m{machine}.json").write_text(json.dumps({
+        "machine": machine, "strace": strace_summary, "smaps": smaps_res
+    }, indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "leftover-service", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "leftover-service", "smoke"], default="11k")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--shard", default="0")
     ap.add_argument("--machine", default="0")
@@ -653,6 +762,13 @@ def main():
 
     print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
 
+    if args.suite == "fix-11k":
+        run_fix_11k(args.bin_path, out_dir, main_lib, os.environ.get("CERULION_EXTRA_LIB", ""),
+                    nofsync_so, args.iters, args.machine)
+        return
+    if args.suite == "fix-verify":
+        run_fix_verify(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""), args.machine)
+        return
     if args.suite == "fsync-match-11k":
         run_fsync_match_11k(args.bin_path, out_dir, main_lib,
                             os.environ.get("FSYNC_TRACE_SO", "/tmp/libfsync_trace.so"),
