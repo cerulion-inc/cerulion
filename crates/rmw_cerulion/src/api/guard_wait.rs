@@ -3147,6 +3147,12 @@ unsafe fn rmw_wait_live(
         // registration: the next pass reads every guard's flag through
         // the shared clones, on top of whatever scope it probes.
         let mut guards_released = false;
+        // The previous block timed out while guards were attached but
+        // this wait set has no registration (its wake channel could not
+        // be created): the next pass reads every guard's flag through
+        // the shared clones, because a timed-out pass probes nothing and
+        // the process-wide pump may not run for this thread.
+        let mut unregistered_timeout = false;
         // The previous block ran out the full 20 ms cap.
         let mut cap_timeout = false;
 
@@ -3295,18 +3301,22 @@ unsafe fn rmw_wait_live(
                     // flag through the clones (a consuming swap, as the
                     // probe does). Subscriptions, services and clients
                     // keep main's fired-only, probe-before-drain pass.
-                    if guards_released {
+                    let fallback_due = unregistered_timeout && phase == Phase::Timeout;
+                    unregistered_timeout = false;
+                    if guards_released || fallback_due {
                         guards_released = false;
                         if scope != ProbeScope::All {
-                            if let Some(reg) = guard_reg.as_ref() {
-                                let (ns, _, _, _) = ents.counts();
-                                let mut ready =
-                                    ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
-                                for (i, g) in &reg.guards {
-                                    if g.triggered.swap(false, Ordering::AcqRel) {
-                                        ready[ns + i] = true;
-                                        any = true;
-                                    }
+                            let clones: Vec<(usize, Arc<runtime::GuardShared>)> =
+                                match guard_reg.as_ref() {
+                                    Some(reg) => reg.guards.clone(),
+                                    None => guard_shared.clone(),
+                                };
+                            let (ns, _, _, _) = ents.counts();
+                            let mut ready = ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            for (i, g) in &clones {
+                                if g.triggered.swap(false, Ordering::AcqRel) {
+                                    ready[ns + i] = true;
+                                    any = true;
                                 }
                             }
                         }
@@ -3468,7 +3478,8 @@ unsafe fn rmw_wait_live(
                     let note_at: Option<Instant> = None;
                     // After a wake: leave every list, then drain the
                     // channel, then the next pass reads every guard's
-                    // flag (full probe). The next block registers again.
+                    // flag through the shared clones. The next block
+                    // registers again.
                     if !skip_block && outcome != BlockWake::Timeout {
                         if let Some(reg) = guard_reg.as_mut() {
                             reg.release();
@@ -3477,13 +3488,20 @@ unsafe fn rmw_wait_live(
                     }
                     // The recheck found a flag set: do not block. Leave
                     // every list, drain, and let the next pass read every
-                    // guard's flag through the full probe.
+                    // guard's flag through the shared clones.
                     if skip_block {
                         if let Some(reg) = guard_reg.as_mut() {
                             reg.release();
                         }
                         guards_released = true;
                         continue;
+                    }
+                    if !skip_block
+                        && outcome == BlockWake::Timeout
+                        && guard_reg.is_none()
+                        && !guard_shared.is_empty()
+                    {
+                        unregistered_timeout = true;
                     }
                     if !skip_block && outcome == BlockWake::Timeout && budget >= BLOCK_CAP {
                         cap_timeout = true;
