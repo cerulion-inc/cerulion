@@ -429,11 +429,11 @@ impl Rig {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(server) = self.server.take() {
-            let _ = bounded("server stop", server).await;
-        }
-        self.desk_ep.close().await;
         self.robot_ep.close().await;
+        self.desk_ep.close().await;
+        if let Some(server) = self.server.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        }
     }
 }
 
@@ -680,19 +680,19 @@ async fn bench_estop_mid_publish_and_during_probe() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let conn = rig.connect().await;
-            let args = publish_args(&topic, 6, 10.0, if during_probe { 0.3 } else { 0.0 });
+            let args = publish_args(&topic, 6, 10.0, if during_probe { 0.5 } else { 0.0 });
             let call_conn = conn.clone();
             let call =
                 tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
 
             let engaged_at;
             if during_probe {
-                // The wait ends near 300 ms and the probe starts. Slow the link
-                // so the probe is still waiting for its ack when the e-stop
-                // is engaged over a direct connection that bypasses the proxy.
-                tokio::time::sleep(Duration::from_millis(330)).await;
-                rig.proxy.impair(300, 0);
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                // Slow the link at 150 ms (while still waiting for the subscriber
+                // that attaches at 250 ms) so the 800 ms RTT probe is in flight
+                // when e-stop is engaged over a direct connection at 330 ms.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                rig.proxy.impair(400, 0);
+                tokio::time::sleep(Duration::from_millis(180)).await;
                 engaged_at = Instant::now();
                 let estop = rig.direct_call("engage-estop", json!({})).await;
                 assert!(estop.is_ok(), "engage-estop failed: {estop:?}");

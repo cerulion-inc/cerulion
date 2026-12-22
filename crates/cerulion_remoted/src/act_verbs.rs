@@ -3761,7 +3761,7 @@ mod tests {
             json!({"topic": "/x", "type": "std_msgs/String", "times": 200, "rate_hz": 10.0}),
             json!({"topic": "/x", "type": "std_msgs/String", "times": 2}),
             json!({"topic": "/x", "type": "std_msgs/String", "times": 7, "rate_hz": 10.0}),
-            json!({"topic": "/x", "type": "std_msgs/String", "times": 6, "rate_hz": 10.5}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 6, "rate_hz": 9.5}),
             json!({"topic": "/x", "type": "std_msgs/String", "times": 100, "rate_hz": 0.5}),
         ] {
             texts.push(verb.execute(&args).expect_err("over 500 ms").to_string());
