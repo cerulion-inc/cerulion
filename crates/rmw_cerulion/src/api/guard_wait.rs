@@ -2153,8 +2153,6 @@ impl GuardWaitRegistration {
         if !self.registered {
             return;
         }
-        #[cfg(feature = "test-seams")]
-        crate::test_seams::maybe_trigger_guard_before_release();
         for (_, g) in &self.guards {
             let mut l = g.waiters.lock().unwrap_or_else(|e| e.into_inner());
             l.retain(|w| w.id != self.id);
@@ -2228,11 +2226,7 @@ impl WaitSetData {
                     if !self.guard_wake_warned.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             error = %e,
-                            concat!(
-                                "guard-condition doorbell creation failed — ", // dash-ok
-                                "triggers on this guard will wake a blocked rmw_wait at its ",
-                                "20ms pump cap instead of immediately (check the process fd limit)"
-                            )
+                            "guard-condition doorbell creation failed — triggers on this guard will wake a blocked rmw_wait at its 20ms pump cap instead of immediately (check the process fd limit)" // dash-ok
                         );
                     }
                 }

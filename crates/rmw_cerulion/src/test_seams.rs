@@ -948,46 +948,6 @@ pub(crate) fn maybe_trigger_guard_after_register() {
     }
 }
 
-/// A trigger to run once, right before a wait leaves its guards' lists and
-/// drains its wake channel in `release`.
-static TRIGGER_BEFORE_RELEASE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-static TRIGGERS_BEFORE_RELEASE_FIRED: AtomicU64 = AtomicU64::new(0);
-
-pub struct TriggerBeforeReleaseGuard;
-
-impl TriggerBeforeReleaseGuard {
-    pub fn arm(trigger: impl FnOnce() + Send + 'static) -> Self {
-        *TRIGGER_BEFORE_RELEASE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trigger));
-        Self
-    }
-}
-
-impl Drop for TriggerBeforeReleaseGuard {
-    fn drop(&mut self) {
-        *TRIGGER_BEFORE_RELEASE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
-pub fn triggers_before_release_fired() -> u64 {
-    TRIGGERS_BEFORE_RELEASE_FIRED.load(Ordering::SeqCst)
-}
-
-pub(crate) fn maybe_trigger_guard_before_release() {
-    let armed = TRIGGER_BEFORE_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(trigger) = armed {
-        trigger();
-        TRIGGERS_BEFORE_RELEASE_FIRED.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 /// Make every wait set's guard wake channel creation fail, to exercise the
 /// fallback to the 20 ms cap.
 static FAIL_GUARD_WAKE_CREATE: AtomicBool = AtomicBool::new(false);
