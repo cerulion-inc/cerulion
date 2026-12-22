@@ -715,8 +715,10 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                     },
                 );
                 command.process_group(0);
+                let t0 = Instant::now();
                 let mut child = command.spawn().expect("spawn client");
                 let pid = child.id();
+                let mut receipt_seen_ms: Option<u128> = None;
 
                 if during_wait {
                     // Wait until the robot logs the intent receipt so we know the
@@ -725,6 +727,7 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                     while robot.receipt_count() == receipts_before && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(20));
                     }
+                    receipt_seen_ms = Some(t0.elapsed().as_millis());
                     std::thread::sleep(Duration::from_millis(150));
                 } else {
                     let first = counter
@@ -738,8 +741,9 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                         ));
                     }
                 }
+                let kids_before = children_named(pid, "cerulion-connectd");
                 let interrupted_at = Instant::now();
-                let mut child_note = String::new();
+                let signal_sent_ms = interrupted_at.duration_since(t0).as_millis();
                 match interrupt {
                     Interrupt::CtrlCGroupDuringWait | Interrupt::CtrlCMidPublish => {
                         // A terminal Ctrl+C delivers SIGINT to the foreground process group.
@@ -754,20 +758,24 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                         signal(&format!("-{pid}"), "-KILL");
                     }
                     Interrupt::KillParentOnlyMidPublish => {
-                        let kids = children_named(pid, "cerulion-connectd");
                         signal(&pid.to_string(), "-KILL");
-                        std::thread::sleep(Duration::from_millis(100));
-                        let survivors: Vec<u32> =
-                            kids.iter().copied().filter(|k| alive(*k)).collect();
-                        child_note = format!("connectd_children={kids:?} surviving={survivors:?}");
                     }
                 }
+                std::thread::sleep(Duration::from_millis(150));
+                let survivors: Vec<u32> =
+                    kids_before.iter().copied().filter(|k| alive(*k)).collect();
+                let mut sub_scheduled_ms: Option<u128> = None;
                 if during_wait {
-                    // Attach the subscriber AFTER SIGINT so cold relay handshake time
-                    // never races with the delayed subscriber.
-                    counter = Some(ShmCounter::start_after(&topic, Duration::from_millis(600)));
+                    // Attach the subscriber strictly AFTER SIGINT (signal_sent_ms + 600 ms)
+                    // so cold relay handshake time never races with the delayed subscriber.
+                    sub_scheduled_ms = Some(t0.elapsed().as_millis() + 450);
+                    counter = Some(ShmCounter::start_after(&topic, Duration::from_millis(450)));
                 }
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
+                let child_exited_ms = t0.elapsed().as_millis();
+                let child_note = format!(
+                    "receipt_seen_ms={receipt_seen_ms:?} signal_sent_ms={signal_sent_ms} sub_scheduled_ms={sub_scheduled_ms:?} child_exited_ms={child_exited_ms} connectd_children={kids_before:?} surviving={survivors:?}"
+                );
                 if during_wait {
                     std::thread::sleep(Duration::from_secs(2));
                 } else {

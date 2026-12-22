@@ -86,7 +86,7 @@ fn pk(k: &SigningKey) -> PublicKey {
 fn build_ops_robot(
     dir: &Path,
     robot_key: [u8; 32],
-    desk_key: [u8; 32],
+    desk_keys: &[[u8; 32]],
 ) -> (Arc<PairingAuthorizer>, Arc<OpsServing>) {
     let store_path = dir.join("trust_store");
     let index_path = dir.join("device_index.json");
@@ -102,7 +102,9 @@ fn build_ops_robot(
     store.save(MAC_KEY).unwrap();
 
     let mut index = cerulion_remoted::DeviceAccountIndex::new().with_path(&index_path);
-    index.bind(PublicKey(desk_key), OWNER);
+    for key in desk_keys {
+        index.bind(PublicKey(*key), OWNER);
+    }
     index.save(MAC_KEY).unwrap();
 
     let shared = SharedTrust::new(store, index, MAC_KEY.to_vec());
@@ -694,13 +696,25 @@ async fn bench_estop_mid_publish_and_during_probe() {
                 tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
 
             let engaged_at;
+            let mut probe_packet_seen_at: Option<Instant> = None;
             if during_probe {
-                // Slow the proxy link at 150 ms (while still waiting for the subscriber
-                // that attaches at 250 ms) so the 800 ms RTT probe is in flight when
-                // e-stop is engaged via the dedicated direct endpoint at 330 ms.
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                // Slow the proxy link at 120 ms (while still waiting for the subscriber
+                // that attaches at 250 ms), then wait until the proxy deterministically
+                // observes the probe packet entering the 400 ms one-way (800 ms RTT) delay.
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 rig.proxy.impair(400, 0);
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                let forwarded_before_probe = rig.proxy.forwarded.load(Ordering::Acquire);
+                let probe_wait = Instant::now() + Duration::from_secs(3);
+                while rig.proxy.forwarded.load(Ordering::Acquire) == forwarded_before_probe
+                    && Instant::now() < probe_wait
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert!(
+                    rig.proxy.forwarded.load(Ordering::Acquire) > forwarded_before_probe,
+                    "estop_during_probe run {run}: never observed probe packet enter proxy"
+                );
+                probe_packet_seen_at = Some(Instant::now());
                 engaged_at = Instant::now();
                 let estop = rig.direct_call("engage-estop", json!({})).await;
                 assert!(estop.is_ok(), "engage-estop failed: {estop:?}");
@@ -719,21 +733,39 @@ async fn bench_estop_mid_publish_and_during_probe() {
             let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
             let reply_at = Instant::now();
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let (frame_count, after_estop) = if during_probe {
+            let (frame_count, after_estop, first_frame_ms, last_frame_ms) = if during_probe {
                 let got = verify_zero_frames_with_sentinel(&topic, log);
-                (got, got)
+                (got, got, "none".to_string(), "none".to_string())
             } else {
                 let arrivals = log.finish();
                 let after = arrivals.iter().filter(|t| **t > engaged_at).count();
-                (arrivals.len(), after)
+                let first = arrivals
+                    .first()
+                    .map(|t| ms_between(t0, *t).to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                let last = arrivals
+                    .last()
+                    .map(|t| ms_between(t0, *t).to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                (arrivals.len(), after, first, last)
             };
+            let probe_ms = probe_packet_seen_at
+                .map(|t| ms_between(t0, t).to_string())
+                .unwrap_or_else(|| "none".to_string());
             eprintln!(
-                "[bench] case={case} run={run} frames={frame_count} frames_after_estop_sent={after_estop} estop_sent_at_ms={} estop_done_at_ms={} estop_round_trip_ms={} reply_at_ms={} reply={reply:?}",
+                "[bench] case={case} run={run} frames={frame_count} frames_after_estop_sent={after_estop} probe_in_flight_at_ms={probe_ms} estop_sent_at_ms={} estop_done_at_ms={} estop_round_trip_ms={} reply_at_ms={} first_frame_ms={first_frame_ms} last_frame_ms={last_frame_ms} reply={reply:?}",
                 ms_between(t0, engaged_at),
                 ms_between(t0, estop_done),
                 ms_between(engaged_at, estop_done),
                 ms_between(t0, reply_at),
             );
+            if let Some(probe_seen) = probe_packet_seen_at {
+                assert!(
+                    ms_between(probe_seen, estop_done) < 700,
+                    "estop_during_probe run {run}: e-stop completed {} ms after probe entered 800 ms RTT proxy (probe may not have been in flight)",
+                    ms_between(probe_seen, estop_done)
+                );
+            }
             let arrivals_len = frame_count;
             let reply_text = format!("{reply:?}");
             assert!(
