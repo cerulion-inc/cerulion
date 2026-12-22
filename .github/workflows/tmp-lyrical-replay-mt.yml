@@ -59,23 +59,11 @@ jobs:
 
           echo "=== Building main ($MAIN_SHA) release test binary ==="
           (cd /tmp/wt-main && cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run --message-format=json) > "$LOGS/build-main.json" 2> "$LOGS/build-main.stderr"
-          MAIN_BIN=$(python3 -c 'import json,sys
-for line in open(sys.argv[1]):
-    try: d=json.loads(line)
-    except: continue
-    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable"):
-        print(d["executable"])
-' "$LOGS/build-main.json" | tail -n 1)
+          MAIN_BIN=$(python3 -c 'import json,sys; print([d["executable"] for l in open(sys.argv[1]) if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable")][-1])' "$LOGS/build-main.json")
 
           echo "=== Building fix ($FIX_SHA) release test binary ==="
           (cd /tmp/wt-fix && cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run --message-format=json) > "$LOGS/build-fix.json" 2> "$LOGS/build-fix.stderr"
-          FIX_BIN=$(python3 -c 'import json,sys
-for line in open(sys.argv[1]):
-    try: d=json.loads(line)
-    except: continue
-    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable"):
-        print(d["executable"])
-' "$LOGS/build-fix.json" | tail -n 1)
+          FIX_BIN=$(python3 -c 'import json,sys; print([d["executable"] for l in open(sys.argv[1]) if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable")][-1])' "$LOGS/build-fix.json")
 
           [ -x "$MAIN_BIN" ] || { echo "FATAL: MAIN_BIN missing: $MAIN_BIN"; cat "$LOGS/build-main.stderr"; exit 1; }
           [ -x "$FIX_BIN" ]  || { echo "FATAL: FIX_BIN missing: $FIX_BIN"; cat "$LOGS/build-fix.stderr"; exit 1; }
