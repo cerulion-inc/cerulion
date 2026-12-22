@@ -1,0 +1,62 @@
+name: iceoryx2 combined build and test
+
+on:
+  push:
+    branches: [tmp/iox2-combined-build-test]
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  iox2-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Build and test iceoryx2 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git checkout 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          git rev-parse HEAD
+
+          echo "=== cargo build ==="
+          cargo build -p iceoryx2-bb-posix -p iceoryx2-cal -p iceoryx2 --tests > "$GITHUB_WORKSPACE/logs/iox2-build.log" 2>&1
+          echo "iox2 build rc=0"
+
+          echo "=== memory_mapping tests ==="
+          cargo test -p iceoryx2-bb-posix --lib memory_mapping -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-posix-mmap.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-posix-mmap.log" | tail -30
+
+          echo "=== shared_unix_datagram_sender_tests ==="
+          cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-posix-dgram.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-posix-dgram.log" | tail -30
+
+          echo "=== iceoryx2-cal lib tests ==="
+          cargo test -p iceoryx2-cal --lib -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-cal.log" 2>&1
+          grep -E "^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-cal.log" | tail -30
+
+          echo "=== open_file_budget_tests ==="
+          cargo test -p iceoryx2 --test open_file_budget_tests -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-open-files.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-open-files.log" | tail -30
+
+          echo "=== clippy (recorded, non-fatal for pre-existing upstream lints) ==="
+          if cargo clippy -p iceoryx2-bb-posix -p iceoryx2-cal -p iceoryx2 --all-targets -- -D warnings > "$GITHUB_WORKSPACE/logs/iox2-clippy.log" 2>&1; then
+            echo "iox2 clippy rc=0"
+          else
+            echo "iox2 clippy rc=$? (recorded in logs/iox2-clippy.log)"
+            grep -E "^error|-->" "$GITHUB_WORKSPACE/logs/iox2-clippy.log" | head -30 || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-combined-build-test
+          path: logs/
