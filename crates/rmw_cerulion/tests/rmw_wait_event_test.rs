@@ -3322,7 +3322,6 @@ fn a_no_readiness_notify_storm_does_not_rearm_the_idle_spin() {
         assert!(!gc.is_null());
         let ws = rmw_create_wait_set(context, 4);
         let data = &*((*ws).data as *const WaitSetData);
-        let state = &*((*gc).data as *const runtime::GuardConditionState);
         let gc_addr = (*gc).data as usize;
         let ws_addr = ws as usize;
 
@@ -4311,11 +4310,7 @@ unsafe fn wait_on_guards(
 fn guard_waiter_count(gc: *mut ffi::rmw_guard_condition_t) -> usize {
     unsafe {
         let state = &*((*gc).data as *const runtime::GuardConditionState);
-        state
-            .waiters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        state.waiter_count()
     }
 }
 

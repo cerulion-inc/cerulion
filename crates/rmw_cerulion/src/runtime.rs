@@ -629,6 +629,14 @@ pub struct GuardShared {
     pub(crate) waiters: Mutex<Vec<GuardWaiter>>,
 }
 
+impl GuardShared {
+    /// Wait-set registrations currently on this guard (test builds only).
+    #[cfg(feature = "test-seams")]
+    pub fn waiter_count(&self) -> usize {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 impl std::ops::Deref for GuardConditionState {
     type Target = GuardShared;
 
