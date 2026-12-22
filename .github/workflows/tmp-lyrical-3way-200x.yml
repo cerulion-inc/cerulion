@@ -1,0 +1,157 @@
+name: Tmp Lyrical replay_mt 3-way 200x idle + 200x CPU-load (6945a414 vs bad6e6d6 vs 60c9a1da)
+
+on:
+  push:
+    branches: [tmp/lyrical-replay-mt-3way-200x]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lyrical-3way-200x:
+    name: Lyrical 3-way 200x idle + 200x CPU-load
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ros:lyrical-ros-base
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install the bindgen toolchain
+        run: |
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential curl ca-certificates git clang libclang-dev pkg-config procps
+      - name: Install Rust (stable, with rustfmt)
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Build 3 commits and run 200x idle + 200x CPU-load rotating rounds
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          set +u; source /opt/ros/lyrical/setup.bash; set -u
+          LOGS="${RUNNER_TEMP}/lyrical-3way-logs"
+          mkdir -p "$LOGS"
+
+          MAIN_SHA="6945a414"
+          PR_SHA="bad6e6d610536f1a3616d3e79ef9f93d21d3c7f6"
+          FIX_SHA="60c9a1da4096375cf5f81dfd286d7afc85fd1a2c"
+          TEST_NAME="shared_wait_set_multithreaded_executor_replays_identically_detects_divergence_and_edits"
+
+          git fetch origin "$PR_SHA" 2>/dev/null || true
+          git worktree add --detach /tmp/wt-main "$MAIN_SHA"
+          git worktree add --detach /tmp/wt-pr   "$PR_SHA"
+          git worktree add --detach /tmp/wt-fix  "$FIX_SHA"
+
+          {
+            echo "=== WORKTREE COMMITS ==="
+            echo "main HEAD: $(git -C /tmp/wt-main rev-parse HEAD)  tree: $(git -C /tmp/wt-main rev-parse 'HEAD^{tree}')"
+            echo "pr   HEAD: $(git -C /tmp/wt-pr   rev-parse HEAD)  tree: $(git -C /tmp/wt-pr   rev-parse 'HEAD^{tree}')"
+            echo "fix  HEAD: $(git -C /tmp/wt-fix  rev-parse HEAD)  tree: $(git -C /tmp/wt-fix  rev-parse 'HEAD^{tree}')"
+            echo "ROS_DISTRO=${ROS_DISTRO:-} nproc=$(nproc) __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=${__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT:-}"
+            rustc --version
+          } | tee "$LOGS/provenance.txt"
+
+          build_bin() {
+            local tag="$1" wt="$2"
+            (cd "$wt" && cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run --message-format=json) > "$LOGS/build-${tag}.json" 2> "$LOGS/build-${tag}.stderr"
+            python3 -c 'import json,sys; print([d["executable"] for l in open(sys.argv[1]) if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable")][-1])' "$LOGS/build-${tag}.json"
+          }
+
+          MAIN_BIN=$(build_bin main /tmp/wt-main)
+          PR_BIN=$(build_bin pr /tmp/wt-pr)
+          FIX_BIN=$(build_bin fix /tmp/wt-fix)
+
+          {
+            echo "=== BUILT TEST BINARIES ==="
+            echo "MAIN_BIN=$MAIN_BIN  $(sha256sum "$MAIN_BIN" | awk '{print $1}')"
+            echo "PR_BIN=$PR_BIN      $(sha256sum "$PR_BIN"   | awk '{print $1}')"
+            echo "FIX_BIN=$FIX_BIN    $(sha256sum "$FIX_BIN"  | awk '{print $1}')"
+          } | tee -a "$LOGS/provenance.txt"
+
+          declare -A PASS FAIL WT BIN
+          WT[main]=/tmp/wt-main; BIN[main]="$MAIN_BIN"
+          WT[pr]=/tmp/wt-pr;     BIN[pr]="$PR_BIN"
+          WT[fix]=/tmp/wt-fix;   BIN[fix]="$FIX_BIN"
+
+          run_condition() {
+            local cond="$1"
+            for b in main pr fix; do
+              PASS["${cond}_${b}"]=0
+              FAIL["${cond}_${b}"]=0
+            done
+            set +e
+            for r in $(seq 1 200); do
+              case $((r % 3)) in
+                1) order=(main pr fix) ;;
+                2) order=(pr fix main) ;;
+                0) order=(fix main pr) ;;
+              esac
+              for b in "${order[@]}"; do
+                local out="$LOGS/${cond}-r${r}-${b}.log"
+                (cd "${WT[$b]}" && timeout --kill-after=15 120 "${BIN[$b]}" --exact --test-threads=1 "$TEST_NAME") > "$out" 2>&1
+                rc=$?
+                if [ "$rc" -eq 0 ] && grep -qE "^test ${TEST_NAME} \.\.\. ok$" "$out"; then
+                  PASS["${cond}_${b}"]=$((PASS["${cond}_${b}"] + 1))
+                  rm -f "$out"
+                else
+                  FAIL["${cond}_${b}"]=$((FAIL["${cond}_${b}"] + 1))
+                  echo "FAIL cond=$cond round=$r build=$b rc=$rc file=$(basename "$out")" | tee -a "$LOGS/failures-index.txt"
+                fi
+              done
+              if [ $((r % 50)) -eq 0 ]; then
+                echo "progress cond=$cond round=$r/200 main=${PASS[${cond}_main]}/${FAIL[${cond}_main]} pr=${PASS[${cond}_pr]}/${FAIL[${cond}_pr]} fix=${PASS[${cond}_fix]}/${FAIL[${cond}_fix]}"
+              fi
+            done
+            set -e
+          }
+
+          echo "=== CONDITION 1: lane_idle (200 rounds x 3 builds, no SHM wipe, no extra load) ==="
+          run_condition lane_idle
+
+          echo "=== CONDITION 2: cpu_load (200 rounds x 3 builds, $(nproc) busy spinners) ==="
+          SPIN_PIDS=()
+          for _ in $(seq 1 "$(nproc)"); do
+            python3 -c 'while True: pass' &
+            SPIN_PIDS+=($!)
+          done
+          trap 'for p in "${SPIN_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done' EXIT
+          run_condition cpu_load
+          for p in "${SPIN_PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+          wait 2>/dev/null || true
+
+          {
+            echo "=== SUMMARY ==="
+            for cond in lane_idle cpu_load; do
+              echo "Condition: $cond"
+              for b in main pr fix; do
+                p=${PASS["${cond}_${b}"]}
+                f=${FAIL["${cond}_${b}"]}
+                echo "  $b: pass=$p fail=$f total=$((p + f))"
+              done
+            done
+          } | tee "$LOGS/summary.txt"
+
+          echo "=== FAILED RUNS DETAIL ===" | tee "$LOGS/failures.txt"
+          shopt -s nullglob
+          for f in "$LOGS"/lane_idle-r*.log "$LOGS"/cpu_load-r*.log; do
+            {
+              echo "--- FAILED: $(basename "$f") ---"
+              cat "$f"
+            } | tee -a "$LOGS/failures.txt"
+          done
+      - name: Upload 3-way Lyrical logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyrical-replay-mt-3way-200x
+          path: ${{ runner.temp }}/lyrical-3way-logs
