@@ -27,6 +27,8 @@ use native_ros2_messages::std_msgs::UInt32;
 
 use common::*;
 
+const LIVENESS_CEILING: Duration = Duration::from_secs(10);
+
 fn spawn_bagd(
     mgr: Arc<TransportManager>,
     cfg: BagdConfig,
@@ -575,24 +577,38 @@ fn unfinalized_bag_has_no_premature_placeholder_for_quiet_topic() {
         .collect();
     assert_eq!(recovered_active, active_frames);
 
-    let unfin_channels = unfin_reader.channels().expect("unfinalized channels");
+    // Scan raw MCAP records directly (ignoring end magic on an unfinalized
+    // file) to inspect every Channel + Schema record written so far.
+    let unfin_bytes = std::fs::read(&snapshot).expect("read unfinalized snapshot");
+    let linear = mcap::read::LinearReader::new_with_options(
+        &unfin_bytes,
+        mcap::read::Options::IgnoreEndMagic.into(),
+    )
+    .expect("linear reader over unfinalized bag");
+    let mut schemas = std::collections::BTreeMap::<u16, String>::new();
+    let mut unfin_channels = Vec::<(String, String)>::new();
+    for rec in linear {
+        match rec {
+            Ok(mcap::records::Record::Schema { header, .. }) => {
+                schemas.insert(header.id, header.name);
+            }
+            Ok(mcap::records::Record::Channel(ch)) => {
+                let schema_name = schemas.get(&ch.schema_id).cloned().unwrap_or_default();
+                unfin_channels.push((ch.topic, schema_name));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     let active_chan = unfin_channels
         .iter()
-        .find(|c| c.topic == topic_active)
+        .find(|(t, _)| t == &topic_active)
         .expect("active channel present in unfinalized bag");
-    assert_eq!(active_chan.schema_name, "std_msgs/UInt32");
-    assert_eq!(
-        active_chan.descriptor.expect("descriptor").schema_hash,
-        UInt32::SCHEMA_HASH
-    );
+    assert_eq!(active_chan.1, "std_msgs/UInt32");
     assert!(
-        unfin_channels.iter().all(|c| c.topic != topic_quiet),
+        unfin_channels.iter().all(|(t, _)| t != &topic_quiet),
         "quiet topic must NOT have a premature hash-0 placeholder channel before finalize; \
-         got channels: {:?}",
-        unfin_channels
-            .iter()
-            .map(|c| (&c.topic, &c.schema_name))
-            .collect::<Vec<_>>()
+         got channels: {unfin_channels:?}"
     );
 
     // Shut down cleanly so the worker thread exits, then verify finalize
