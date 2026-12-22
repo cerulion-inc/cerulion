@@ -1440,6 +1440,74 @@ fn parameter_events_subscription_opens_a_service_created_by_220() {
     unsafe { assert_subscription_opens_v220_service("/parameter_events", parameter_event_ts()) }
 }
 
+const ENV_OVER_LIMIT_CASE: &str = "CER_RMW_OVER_LIMIT_CASE";
+/// Marker carried by every over-limit /rosout refusal line.
+const OVER_LIMIT: &str = "exceeds this publisher's slice ceiling of 1048576 bytes";
+
+/// The approved refusal text, written out here; `frame` is the refused frame length.
+fn over_limit_text(frame: usize, topic: &str) -> String {
+    format!(
+        "message of {frame} bytes on topic '{topic}' (rcl_interfaces/Log) exceeds this publisher's slice ceiling of {MIB} bytes. Set CERULION_RMW_SLICE_CEILING=rcl_interfaces/Log:{frame} to at least {frame} bytes and restart the process."
+    )
+}
+
+/// Level token of a tracing line written to stderr, if any.
+fn log_level(line: &str) -> Option<&'static str> {
+    line.split(": ")
+        .next()
+        .unwrap_or(line)
+        .split_whitespace()
+        .find(|t| ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"].contains(t))
+        .map(|t| match t {
+            "ERROR" => "ERROR",
+            "DEBUG" => "DEBUG",
+            "INFO" => "INFO",
+            "WARN" => "WARN",
+            _ => "TRACE",
+        })
+}
+
+fn has_field(line: &str, key: &str, value: &str) -> bool {
+    let needle = format!("{key}={value}");
+    line.split_whitespace().any(|t| t == needle)
+}
+
+/// Run one over-limit child case in its own process, with debug logs on,
+/// and return its stderr. The child checks the refusals and delivery;
+/// the parent checks the log lines.
+fn run_over_limit_child(case: &str) -> String {
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "rosout_override_join_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ENV_CHILD, "1")
+        .env(ENV_TOPIC, "/rmw_over_limit/unused/rosout")
+        .env(ENV_OVER_LIMIT_CASE, case)
+        .env("RUST_LOG", "rmw_cerulion=debug,cerulion_core=debug")
+        .output()
+        .expect("spawn over-limit child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "over-limit child {case} failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    stderr
+}
+
+fn over_limit_lines<'a>(stderr: &'a str, level: &str) -> Vec<&'a str> {
+    stderr
+        .lines()
+        .filter(|l| log_level(l) == Some(level) && l.contains(OVER_LIMIT))
+        .collect()
+}
+
+
 #[test]
 #[ignore = "subprocess helper invoked by rosout_override_publisher_opens_existing_topic"]
 fn rosout_override_join_child() {
@@ -1448,6 +1516,184 @@ fn rosout_override_join_child() {
     }
     let topic_str = std::env::var(ENV_TOPIC).expect("topic env");
     unsafe {
+        // Over-limit refusal latch cases run in this child process, where
+        // nothing has set the ROS error text before the first refusal.
+        if let Ok(case) = std::env::var(ENV_OVER_LIMIT_CASE) {
+            let suffix = unique_suffix();
+            let ts = log_ts();
+            let (_, node) = setup_node(&format!("over_limit_child_{suffix}"));
+            let topic_str = format!("/rmw_over_limit/{case}/{suffix}/rosout");
+            let topic = CString::new(topic_str.clone()).expect("topic");
+            let qos = default_qos();
+            let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+            let big = CLog {
+                level: 20,
+                name: CRosString::pattern(MIB + 4096),
+            };
+            let small = CLog {
+                level: 20,
+                name: CRosString::pattern(64),
+            };
+            match case.as_str() {
+                "thousand" => {
+                    let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+                    let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+                    assert!(!sub.is_null(), "rosout subscription");
+                    let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &opts);
+                    assert!(!publisher.is_null(), "rosout publisher");
+                    std::thread::sleep(Duration::from_millis(300));
+                    for i in 1..=1000usize {
+                        let serialized = i % 2 == 0;
+                        let asks_before = ffi::rcl_error_asks();
+                        let (ret, frame_len) = if serialized {
+                            let mut frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
+                            frame.allocator = ffi::default_allocator();
+                            assert_eq!(
+                                rmw_serialize(&big as *const CLog as *const c_void, ts, &mut frame),
+                                RMW_RET_OK,
+                                "rmw_serialize of a log"
+                            );
+                            let len = frame.buffer_length;
+                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            if let Some(dealloc) = frame.allocator.deallocate {
+                                dealloc(frame.buffer as *mut c_void, frame.allocator.state);
+                            }
+                            (ret, Some(len))
+                        } else {
+                            let ret = rmw_publish(
+                                publisher,
+                                &big as *const CLog as *const c_void,
+                                std::ptr::null_mut(),
+                            );
+                            (ret, None)
+                        };
+                        assert_ne!(ret, RMW_RET_OK, "an over-limit /rosout log must be refused");
+                        assert_eq!(
+                            ffi::rcl_error_asks(),
+                            asks_before + 1,
+                            "every refusal must set the rmw error state exactly once (serialized={serialized})"
+                        );
+                        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+                        let frame = match frame_len {
+                            Some(len) => len,
+                            None => err
+                                .strip_prefix("message of ")
+                                .and_then(|s| s.split(' ').next())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or_else(|| panic!("refusal text must start with the frame size: {err}")),
+                        };
+                        assert!(frame > MIB, "refused frame must be over 1 MiB");
+                        assert_eq!(err, over_limit_text(frame, &topic_str), "refusal text");
+                        let ret = if serialized {
+                            let mut frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
+                            frame.allocator = ffi::default_allocator();
+                            assert_eq!(
+                                rmw_serialize(&small as *const CLog as *const c_void, ts, &mut frame),
+                                RMW_RET_OK,
+                                "rmw_serialize of a log"
+                            );
+                            let _len = frame.buffer_length;
+                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            if let Some(dealloc) = frame.allocator.deallocate {
+                                dealloc(frame.buffer as *mut c_void, frame.allocator.state);
+                            }
+                            ret
+                        } else {
+                            let ret = rmw_publish(
+                                publisher,
+                                &small as *const CLog as *const c_void,
+                                std::ptr::null_mut(),
+                            );
+                            ret
+                        };
+                        assert_eq!(
+                            ret, RMW_RET_OK,
+                            "a small /rosout log must publish after refusal {i}"
+                        );
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut got = CLog {
+                            level: 0,
+                            name: CRosString::empty(),
+                        };
+                        let mut taken = false;
+                        while !taken && Instant::now() < deadline {
+                            assert_eq!(
+                                rmw_take(
+                                    sub,
+                                    &mut got as *mut CLog as *mut c_void,
+                                    &mut taken,
+                                    std::ptr::null_mut()
+                                ),
+                                RMW_RET_OK,
+                                "rmw_take failed"
+                            );
+                            if !taken {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        assert!(taken, "the small log after refusal {i} must arrive");
+                        assert_eq!(got.name.size, 64, "small log {i} arrived with another size");
+                        assert!(got.name.matches_pattern(), "small log {i} arrived damaged");
+                    }
+                    assert_eq!(drain(sub, || CLog { level: 0, name: CRosString::empty() }), 0);
+                    assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+                    assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+                }
+                "two" => {
+                    let a = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &opts);
+                    let b = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &opts);
+                    assert!(!a.is_null() && !b.is_null(), "two rosout publishers");
+                    for (publisher, serialized) in [(a, false), (b, true), (a, true), (b, false)] {
+                        let asks_before = ffi::rcl_error_asks();
+                        let (ret, frame_len) = if serialized {
+                            let mut frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
+                            frame.allocator = ffi::default_allocator();
+                            assert_eq!(
+                                rmw_serialize(&big as *const CLog as *const c_void, ts, &mut frame),
+                                RMW_RET_OK,
+                                "rmw_serialize of a log"
+                            );
+                            let len = frame.buffer_length;
+                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            if let Some(dealloc) = frame.allocator.deallocate {
+                                dealloc(frame.buffer as *mut c_void, frame.allocator.state);
+                            }
+                            (ret, Some(len))
+                        } else {
+                            let ret = rmw_publish(
+                                publisher,
+                                &big as *const CLog as *const c_void,
+                                std::ptr::null_mut(),
+                            );
+                            (ret, None)
+                        };
+                        assert_ne!(ret, RMW_RET_OK, "an over-limit /rosout log must be refused");
+                        assert_eq!(
+                            ffi::rcl_error_asks(),
+                            asks_before + 1,
+                            "every refusal must set the rmw error state exactly once (serialized={serialized})"
+                        );
+                        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+                        let frame = match frame_len {
+                            Some(len) => len,
+                            None => err
+                                .strip_prefix("message of ")
+                                .and_then(|s| s.split(' ').next())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or_else(|| panic!("refusal text must start with the frame size: {err}")),
+                        };
+                        assert!(frame > MIB, "refused frame must be over 1 MiB");
+                        assert_eq!(err, over_limit_text(frame, &topic_str), "refusal text");
+                    }
+                    assert_eq!(rmw_destroy_publisher(node, a), RMW_RET_OK);
+                    assert_eq!(rmw_destroy_publisher(node, b), RMW_RET_OK);
+                }
+                other => panic!("unknown over-limit case {other}"),
+            }
+            assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+            return;
+        }
+
         let (_, node) = setup_node("rosout_override_child");
         let qos = transient_local_depth_1000_qos();
         let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
@@ -1511,3 +1757,64 @@ stderr:
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
+
+/// 1,000 over-limit refusals on one /rosout publisher, alternating plain and
+/// serialized, with a small log between each pair. Exactly four lines are
+/// logged at error level (the 1st, 10th, 100th and 1,000th refusal), the
+/// refusals in between are logged at debug level, no recovery line is
+/// logged, the small logs arrive, and every refusal sets the error text.
+#[test]
+#[serial]
+fn thousand_over_limit_refusals_log_four_error_lines_and_small_logs_arrive() {
+    let stderr = run_over_limit_child("thousand");
+    let loud = over_limit_lines(&stderr, "ERROR");
+    assert_eq!(
+        loud.len(),
+        4,
+        "1,000 refusals must log exactly 4 error lines (1st, 10th, 100th, 1,000th): {loud:#?}\n{stderr}"
+    );
+    let debug = over_limit_lines(&stderr, "DEBUG");
+    assert_eq!(
+        debug.len(),
+        996,
+        "the other 996 refusals must be logged at debug level\n{stderr}"
+    );
+    assert!(
+        !loud[0].contains("total_failures="),
+        "the first line stays as before, without counts: {}",
+        loud[0]
+    );
+    for (line, total, suppressed) in [
+        (loud[1], "10", "8"),
+        (loud[2], "100", "97"),
+        (loud[3], "1000", "996"),
+    ] {
+        assert!(
+            has_field(line, "total_failures", total) && has_field(line, "suppressed", suppressed),
+            "decade line must carry total_failures={total} and suppressed={suppressed}: {line}"
+        );
+    }
+    let recovery = stderr
+        .lines()
+        .filter(|l| log_level(l) == Some("INFO") && l.contains("/rmw_over_limit/thousand/"))
+        .count();
+    assert_eq!(recovery, 0, "no recovery line may be logged\n{stderr}");
+    for (n, line) in [(1, loud[0]), (2, debug[0]), (10, loud[1])] {
+        eprintln!("OVER_LIMIT_LOG refusal {n}: {line}");
+    }
+}
+
+/// Two publishers on one /rosout topic each log their own first over-limit
+/// refusal at error level.
+#[test]
+#[serial]
+fn two_publishers_on_one_topic_each_log_their_first_over_limit_refusal() {
+    let stderr = run_over_limit_child("two");
+    let loud = over_limit_lines(&stderr, "ERROR");
+    assert_eq!(
+        loud.len(),
+        2,
+        "two publishers must each log their own first refusal: {loud:#?}\n{stderr}"
+    );
+}
+

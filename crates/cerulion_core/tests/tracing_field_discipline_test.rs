@@ -567,8 +567,13 @@ const DECLARED_SITES: &[Declared] = &[
     Declared {
         path: "rmw_cerulion/src/api/pubsub.rs",
         interpolation: 0,
-        pass_through: 2,
-        messages: &["{fallback}#1fbb968f", "{text}#bf0d7d04"],
+        pass_through: 4,
+        messages: &[
+            "{fallback}#1fbb968f",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+            "{text}#bf0d7d04",
+        ],
         reason: "PASS-THROUGH: `report_publish_failure` logs `fallback`, one of \
                  the constant texts `publish failed` or `SHM loan failed` the \
                  publish paths logged before, when a publish fails for any \

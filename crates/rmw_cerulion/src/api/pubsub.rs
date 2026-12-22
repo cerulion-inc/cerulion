@@ -1159,6 +1159,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             windowed_borrow: windowed_geo,
             borrow_degrades: std::sync::Mutex::new(Default::default()),
             wrong_thread_returns: std::sync::Mutex::new(Default::default()),
+            over_ceiling_refusals: std::sync::Mutex::new(Default::default()),
             borrow_adopted_frames: std::sync::atomic::AtomicU64::new(0),
             borrow_copied_frames: std::sync::atomic::AtomicU64::new(0),
         });
@@ -1636,7 +1637,7 @@ fn over_ceiling_message(
 ///
 /// When the frame is larger than the publisher's slice ceiling
 /// (LoanError::ExceedsMaxLoanSize), log the refusal text at error level the
-/// first time this topic refuses a message, set the rcl error string to the
+/// first time this publisher refuses a message, set the rcl error string to the
 /// same text so the caller can read it, and return RMW_RET_ERROR. Any other
 /// failure logs the fallback text exactly as before and returns
 /// RMW_RET_ERROR, with no size advice. Error path only: a publish that fits never calls it.
@@ -1658,19 +1659,32 @@ pub(crate) fn report_publish_failure(
         ceiling,
         data.bridge.layout().is_fixed(),
     );
-    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let first = LOGGED
-        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(data.topic.clone());
-    if first {
-        tracing::error!(
+    // One latch per publisher, for the over-limit condition only. The limit
+    // is fixed for the publisher's life, so a smaller message getting
+    // through is not a recovery: on_success is never called.
+    let decision = lock_regime_latch(&data.over_ceiling_refusals).on_failure();
+    match decision {
+        RegimeDecision::Loud => tracing::error!(
             topic = %data.topic,
             type_name = %data.bridge.qualified_name(),
             frame_bytes = frame,
             "{text}"
-        );
+        ),
+        RegimeDecision::StillFailing { total, suppressed } => tracing::error!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            total_failures = total,
+            suppressed,
+            "{text}"
+        ),
+        RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            suppressed,
+            "{text}"
+        ),
     }
     let _ = ffi::rcutils_set_error_state_best_effort(&text);
     ffi::RMW_RET_ERROR
