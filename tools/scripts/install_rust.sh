@@ -157,9 +157,15 @@ rustup_lock=$rustup_home/.cerulion-rustup-setup.lock
 cargo_lock=$cargo_home/.cerulion-cargo-setup.lock
 rustup_lock_held=0 cargo_lock_held=0
 fresh_rustup=0
+created_rustup_proxy=0 created_cargo_proxy=0 created_rustc_proxy=0
 cleanup_setup() {
     setup_status=$?
     trap '' HUP INT TERM
+    if [ "$setup_status" -ne 0 ]; then
+        [ "$created_rustup_proxy" -eq 0 ] || rm -f "$cargo_home/bin/rustup" || setup_status=1
+        [ "$created_cargo_proxy" -eq 0 ] || rm -f "$cargo_home/bin/cargo" || setup_status=1
+        [ "$created_rustc_proxy" -eq 0 ] || rm -f "$cargo_home/bin/rustc" || setup_status=1
+    fi
     [ -z "$temp" ] || rm -rf "$temp" || setup_status=1
     release_setup_lock "$cargo_claim" "$cargo_lock" "$cargo_lock_held" || setup_status=1
     release_setup_lock "$rustup_claim" "$rustup_lock" "$rustup_lock_held" || setup_status=1
@@ -242,24 +248,118 @@ fi
 stable_cargo=$("$rustup" run stable cargo --version 2>/dev/null) ||
     die "stable Rust has no usable Cargo; Cerulion binaries have not been replaced"
 
+# Resolves symlinks on $1 (an absolute path) to its canonical path, bounded to
+# 40 hops so a symlink loop cannot hang.
+resolve_symlink() {
+    resolve_path=$1
+    resolve_hops=0
+    while [ -L "$resolve_path" ]; do
+        [ "$resolve_hops" -lt 40 ] || return 1
+        resolve_target=$(readlink "$resolve_path" 2>/dev/null) || return 1
+        case "$resolve_target" in
+            /*) resolve_path=$resolve_target ;;
+            *)
+                resolve_parent=$(dirname -- "$resolve_path")
+                resolve_path="$resolve_parent/$resolve_target"
+                ;;
+        esac
+        resolve_dir=$(CDPATH='' cd -- "$(dirname -- "$resolve_path")" 2>/dev/null && pwd) || return 1
+        resolve_path="$resolve_dir/${resolve_path##*/}"
+        resolve_hops=$((resolve_hops + 1))
+    done
+    printf '%s\n' "$resolve_path"
+}
+
+# When a resolved binary lives under a Homebrew Cellar directory
+# (<prefix>/Cellar/<formula>/<version>/bin), return <prefix>/opt/<formula>/bin
+# if it exists so proxy symlinks survive brew upgrade.
+homebrew_opt_bin() {
+    case "$1" in
+        */Cellar/*/*/bin)
+            hb_prefix=${1%/Cellar/*/*/bin}
+            hb_after_cellar=${1#"$hb_prefix/Cellar/"}
+            hb_formula=${hb_after_cellar%%/*}
+            hb_opt_bin="$hb_prefix/opt/$hb_formula/bin"
+            if [ -d "$hb_opt_bin" ]; then
+                printf '%s\n' "$hb_opt_bin"
+                return 0
+            fi
+            ;;
+    esac
+    return 1
+}
+
+proxy_rustc_ok() {
+    proxy_compiler=$(RUSTUP_TOOLCHAIN=stable "$1" -vV 2>/dev/null) || return 1
+    proxy_release=$(printf '%s\n' "$proxy_compiler" | sed -n 's/^release: //p')
+    [ "$proxy_release" = "$stable" ]
+}
+
+proxy_cargo_ok() {
+    proxy_cargo=$(RUSTUP_TOOLCHAIN=stable "$1" --version 2>/dev/null) || return 1
+    [ "$proxy_cargo" = "$stable_cargo" ]
+}
+
+# Links an absent $cargo_home/bin/$1 proxy to the first candidate that selects
+# the installed stable toolchain: $rustup itself (multicall binary), then a
+# sibling in Homebrew's version-stable opt/<formula>/bin, then a sibling beside
+# the resolved rustup target, then a sibling beside $rustup as invoked.
+create_tool_proxy() {
+    proxy_name=$1
+    proxy_path=$cargo_home/bin/$proxy_name
+    proxy_check=$2
+    for proxy_target in "$rustup" \
+        ${rustup_opt_bin:+"$rustup_opt_bin/$proxy_name"} \
+        ${resolved_rustup_dir:+"$resolved_rustup_dir/$proxy_name"} \
+        "$rustup_dir/$proxy_name"; do
+        [ -n "$proxy_target" ] || continue
+        if [ ! -x "$proxy_target" ] || [ -d "$proxy_target" ]; then continue; fi
+        rm -f "$proxy_path"
+        ln -s "$proxy_target" "$proxy_path" || die "could not create Rust proxy: $proxy_path"
+        if "$proxy_check" "$proxy_path"; then
+            return 0
+        fi
+    done
+    rm -f "$proxy_path"
+    return 1
+}
+
 # A PATH-installed rustup need not have proxies in a custom Cargo home. Add
 # only absent paths; never replace an existing executable or dangling symlink.
+# Wrapper scripts (such as Homebrew's /opt/homebrew/bin/rustup) ignore $0, so
+# rustc and cargo fall back to sibling wrappers when $rustup is not multicall.
+resolved_rustup_dir=''
+rustup_opt_bin=''
+if resolved_rustup=$(resolve_symlink "$rustup"); then
+    resolved_rustup_dir=$(dirname -- "$resolved_rustup")
+    rustup_opt_bin=$(homebrew_opt_bin "$resolved_rustup_dir") || rustup_opt_bin=''
+fi
 mkdir -p "$cargo_home/bin"
-for proxy in rustup cargo rustc; do
-    proxy_path=$cargo_home/bin/$proxy
-    if [ ! -e "$proxy_path" ] && [ ! -L "$proxy_path" ]; then
-        ln -s "$rustup" "$proxy_path" || die "could not create Rust proxy: $proxy_path"
-    fi
-done
-proxy_compiler=$(RUSTUP_TOOLCHAIN=stable "$cargo_home/bin/rustc" -vV) ||
-    die "Cargo home's rustc proxy is unusable; existing files were preserved"
-proxy_release=$(printf '%s\n' "$proxy_compiler" | sed -n 's/^release: //p')
-[ "$proxy_release" = "$stable" ] ||
-    die "Cargo home's rustc proxy does not select stable Rust; existing files were preserved"
-proxy_cargo=$(RUSTUP_TOOLCHAIN=stable "$cargo_home/bin/cargo" --version) ||
-    die "Cargo home's cargo proxy is unusable; existing files were preserved"
-[ "$proxy_cargo" = "$stable_cargo" ] ||
-    die "Cargo home's cargo proxy does not match stable Rust's Cargo; existing files were preserved"
+if [ ! -e "$cargo_home/bin/rustup" ] && [ ! -L "$cargo_home/bin/rustup" ]; then
+    ln -s "$rustup" "$cargo_home/bin/rustup" || die "could not create Rust proxy: $cargo_home/bin/rustup"
+    created_rustup_proxy=1
+fi
+if [ ! -e "$cargo_home/bin/rustc" ] && [ ! -L "$cargo_home/bin/rustc" ]; then
+    created_rustc_proxy=1
+    create_tool_proxy rustc proxy_rustc_ok ||
+        die "Cargo home's rustc proxy does not select stable Rust; existing files were preserved"
+else
+    proxy_compiler=$(RUSTUP_TOOLCHAIN=stable "$cargo_home/bin/rustc" -vV) ||
+        die "Cargo home's rustc proxy is unusable; existing files were preserved"
+    proxy_release=$(printf '%s\n' "$proxy_compiler" | sed -n 's/^release: //p')
+    [ "$proxy_release" = "$stable" ] ||
+        die "Cargo home's rustc proxy does not select stable Rust; existing files were preserved"
+fi
+if [ ! -e "$cargo_home/bin/cargo" ] && [ ! -L "$cargo_home/bin/cargo" ]; then
+    created_cargo_proxy=1
+    create_tool_proxy cargo proxy_cargo_ok ||
+        die "Cargo home's cargo proxy does not match stable Rust's Cargo; existing files were preserved"
+else
+    proxy_cargo=$(RUSTUP_TOOLCHAIN=stable "$cargo_home/bin/cargo" --version) ||
+        die "Cargo home's cargo proxy is unusable; existing files were preserved"
+    [ "$proxy_cargo" = "$stable_cargo" ] ||
+        die "Cargo home's cargo proxy does not match stable Rust's Cargo; existing files were preserved"
+fi
 
 # Only a missing default becomes stable; an existing one stays as it is. This
 # comes after every refusal above, so a refused run leaves the default alone.

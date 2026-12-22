@@ -565,6 +565,96 @@ rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
 mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
 rm "$tools/rustup"
 
+# Homebrew-style wrapper rustup: /opt/homebrew/bin/rustup symlinks to a wrapper
+# script in Cellar/rustup/<ver>/bin/rustup that ignores $0 and execs
+# libexec/bin/rustup, while sibling rustc and cargo wrappers live beside it
+# (and under the version-stable opt/rustup/bin symlink).
+hb_root=$work/homebrew
+mkdir -p "$hb_root/bin" "$hb_root/opt" "$hb_root/Cellar/rustup/1.29.3/bin"     "$hb_root/Cellar/rustup/1.29.3/libexec/bin"
+cp "$work/rustup-fixture" "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
+chmod +x "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustup"
+ln -s rustup "$hb_root/Cellar/rustup/1.29.3/libexec/bin/rustc"
+ln -s rustup "$hb_root/Cellar/rustup/1.29.3/libexec/bin/cargo"
+for hb_tool in rustup rustc cargo; do
+    cat > "$hb_root/Cellar/rustup/1.29.3/bin/$hb_tool" <<EOF
+#!/bin/sh
+exec "$hb_root/Cellar/rustup/1.29.3/libexec/bin/$hb_tool" "\$@"
+EOF
+    chmod +x "$hb_root/Cellar/rustup/1.29.3/bin/$hb_tool"
+done
+ln -s ../Cellar/rustup/1.29.3 "$hb_root/opt/rustup"
+ln -s "$hb_root/Cellar/rustup/1.29.3/bin/rustup" "$hb_root/bin/rustup"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-rustup.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-rustup.log"
+for proxy in rustup cargo rustc; do
+    [ -L "$CARGO_HOME/bin/$proxy" ]
+done
+[ "$(readlink "$CARGO_HOME/bin/rustc")" = "$hb_root/opt/rustup/bin/rustc" ] ||
+    { printf 'error: rustc proxy did not use version-stable opt path: %s\n' "$(readlink "$CARGO_HOME/bin/rustc")" >&2; exit 1; }
+[ "$(readlink "$CARGO_HOME/bin/cargo")" = "$hb_root/opt/rustup/bin/cargo" ] ||
+    { printf 'error: cargo proxy did not use version-stable opt path: %s\n' "$(readlink "$CARGO_HOME/bin/cargo")" >&2; exit 1; }
+"$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+"$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+# Idempotent rerun leaves Homebrew-backed proxies and settings untouched.
+: > "$CARGO_HOME/calls"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-repeat.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-repeat.log"
+if grep -Fq 'toolchain install' "$CARGO_HOME/calls"; then
+    printf '%s\n' 'error: Homebrew rustup rerun reinstalled stable' >&2; exit 1
+fi
+# Existing default is preserved when creating proxies for Homebrew wrapper.
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME/fixture-toolchains"
+printf '%s\n' '1.80.0' > "$RUSTUP_HOME/fixture-toolchains/1.80.0"
+printf '%s\n' 'default_toolchain = "1.80.0"' 'profile = "minimal"' > "$RUSTUP_HOME/settings.toml"
+PATH="$hb_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-keep-default.log"
+grep -Fq 'your default toolchain was kept' "$work/homebrew-keep-default.log"
+[ "$(cat "$RUSTUP_HOME/settings.toml")" = "$(printf '%s\n' 'default_toolchain = "1.80.0"' 'profile = "minimal"')" ]
+RUSTUP_TOOLCHAIN=stable "$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+RUSTUP_TOOLCHAIN=stable "$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
+# Failed setup with a wrapper that ignores $0 and has no sibling rustc/cargo:
+# must exit non-zero, leave no broken links in CARGO_HOME/bin, set no default,
+# and preserve any pre-existing files or links the user already had.
+broken_wrap=$work/broken-wrapper
+mkdir -p "$broken_wrap/bin" "$broken_wrap/libexec"
+cp "$work/rustup-fixture" "$broken_wrap/libexec/rustup"
+chmod +x "$broken_wrap/libexec/rustup"
+cat > "$broken_wrap/bin/rustup" <<EOF
+#!/bin/sh
+exec "$broken_wrap/libexec/rustup" "\$@"
+EOF
+chmod +x "$broken_wrap/bin/rustup"
+if PATH="$broken_wrap/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/wrapper-fail.log" 2>&1; then
+    printf '%s\n' 'error: wrapper without sibling proxies was accepted' >&2; exit 1
+fi
+for proxy in rustup cargo rustc; do
+    if [ -e "$CARGO_HOME/bin/$proxy" ] || [ -L "$CARGO_HOME/bin/$proxy" ]; then
+        printf 'error: failed setup left behind %s/bin/%s\n' "$CARGO_HOME" "$proxy" >&2; exit 1
+    fi
+done
+[ ! -e "$RUSTUP_HOME/settings.toml" ] || ! grep -Fq 'default_toolchain' "$RUSTUP_HOME/settings.toml"
+# Pre-existing file in CARGO_HOME/bin must survive a failed setup while newly
+# created links are still rolled back.
+mkdir -p "$CARGO_HOME/bin"
+printf '%s\n' '#!/bin/sh' 'echo user-cargo' > "$CARGO_HOME/bin/cargo"
+chmod +x "$CARGO_HOME/bin/cargo"
+cp "$CARGO_HOME/bin/cargo" "$work/user-cargo-before"
+if PATH="$broken_wrap/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/wrapper-fail-preserve.log" 2>&1; then
+    printf '%s\n' 'error: wrapper without sibling proxies was accepted with pre-existing cargo' >&2; exit 1
+fi
+cmp "$work/user-cargo-before" "$CARGO_HOME/bin/cargo" ||
+    { printf '%s\n' 'error: failed setup modified or removed pre-existing cargo' >&2; exit 1; }
+for proxy in rustup rustc; do
+    if [ -e "$CARGO_HOME/bin/$proxy" ] || [ -L "$CARGO_HOME/bin/$proxy" ]; then
+        printf 'error: failed setup left behind newly created %s/bin/%s\n' "$CARGO_HOME" "$proxy" >&2; exit 1
+    fi
+done
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
 # Exercise the real installer transaction: a failed toolchain install cannot
 # replace any of the existing sibling binaries, and success activates all three.
 # The installers below run on a PATH of plain utilities, so a Rust the host has
