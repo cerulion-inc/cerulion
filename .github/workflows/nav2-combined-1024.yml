@@ -1,4 +1,4 @@
-name: Nav2 combined 1024 ulimit check (5 Humble + 5 Jazzy)
+name: Nav2 combined 1024 ulimit check (5 Humble + 5 Jazzy, no 2.2.0 peer + separate late-peer run)
 
 on:
   push:
@@ -46,8 +46,9 @@ jobs:
           mkdir -p logs
           cp .github/nav2-1024/nav2_goal_runner.py /tmp/nav2_goal_runner.py
           cp .github/nav2-1024/v220_peer.py /tmp/v220_peer.py
+          cp .github/nav2-1024/probe_pe_slots.py /tmp/probe_pe_slots.py
           cp .github/nav2-1024/run_nav2_1024.sh /tmp/run_nav2_1024.sh
-          chmod +x /tmp/nav2_goal_runner.py /tmp/v220_peer.py /tmp/run_nav2_1024.sh
+          chmod +x /tmp/nav2_goal_runner.py /tmp/v220_peer.py /tmp/probe_pe_slots.py /tmp/run_nav2_1024.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -80,7 +81,7 @@ jobs:
             touch /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
             sha256sum /tmp/prefix_fix/bin/* | tee logs/bins-sha256.txt
 
-            # Build v2.2.0 librmw_cerulion.so for the 2.2.0 peer process
+            # Build v2.2.0 librmw_cerulion.so for the separate late-peer run
             git worktree add -f --detach /tmp/wt_220 v2.2.0
             (
               cd /tmp/wt_220
@@ -93,7 +94,7 @@ jobs:
             git worktree remove --force /tmp/wt_220
           } 2>&1 | tee logs/build-summary.txt
 
-      - name: Run 5 Nav2 runs at hard+soft ulimit -n 1024 (preload ON)
+      - name: Run 5 Nav2 runs at hard+soft ulimit -n 1024 (no 2.2.0 peer) + 1 separate late-peer run
         run: |
           set -euo pipefail
           set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
@@ -103,5 +104,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nav2-1024-${{ matrix.distro }}-logs
+          name: nav2-1024-${{ matrix.distro }}-logs-v2
           path: logs/
