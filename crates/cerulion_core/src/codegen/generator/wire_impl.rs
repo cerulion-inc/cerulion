@@ -707,6 +707,11 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "rcl_interfaces/ParameterEventDescriptors"
         => Some(TIER_MEDIUM),
 
+        // rcl_interfaces: /rosout log lines. 1 MiB is not one of the five
+        // tiers; it holds a long log line with margin and still gives the
+        // full 32 subscriber slots (1 GiB / 1 MiB = 1024, clamped to 32).
+        "rcl_interfaces/Log" => Some(1024 * 1024),
+
         // ─────────────── TIER_SMALL — 256 KiB ───────────────
         // sensor_msgs: typical scans + joint states.
         // (Joy / CameraInfo / BatteryState / LaserEcho moved to TIER_TINY —
@@ -1026,8 +1031,7 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "vision_msgs/Classification"
         | "vision_msgs/Detection2D"
         | "vision_msgs/Detection3D"
-        // rcl_interfaces: /rosout log entries and parameter metadata.
-        | "rcl_interfaces/Log"
+        // rcl_interfaces: parameter metadata.
         | "rcl_interfaces/ParameterDescriptor"
         | "rcl_interfaces/ListParametersResult"
         => Some(TIER_SMALL),
