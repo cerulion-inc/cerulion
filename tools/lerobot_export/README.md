@@ -1,127 +1,113 @@
 # Cerulion to LeRobot v3 Exporter
 
-Standalone Python tool that exports Cerulion MCAP recordings (`.mcap`) into
-[Hugging Face LeRobot v3](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)
-datasets. Export only; importing LeRobot datasets into Cerulion is not supported.
+Standalone exporter that converts Cerulion MCAP recordings (`.mcap`) into Hugging Face
+LeRobot v3 datasets (`codebase_version: "v3.0"`) loadable by `LeRobotDataset`.
 
-## Supported Cerulion MCAP schemas
+Export only (no import).
 
-The reader decodes Cerulion MCAP channels (`schema.encoding == "cerulion"`,
-wire header v1 32-byte and v2 40-byte) directly in pure Python and skips
-reserved `__cerulion/*` channels:
+## Reader
 
-- **Joint state and action topics**:
-  - `sensor_msgs/JointState` binary Cerulion wire frames (positions, optional
-    velocities and efforts, aligned by joint name)
-  - SO-101 JSON-in-wire-frame payloads (`SO101_JSON_SCHEMA_HASH`) emitted by
-    `cerulion.so101.NativeTopicAdapter(use_typed_schema=False)`
-  - Plain JSON `JointState` MCAP channels
-- **Camera topics**:
-  - `sensor_msgs/Image` (`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`)
-  - `sensor_msgs/CompressedImage` (JPEG, PNG, WebP)
+Recordings are read through `cerulion.Bag` (`crates/cerulion_py/python/cerulion/_bag.py`):
 
-When `--state-topic`, `--action-topic`, or `--camera` are omitted, the reader
-auto-detects standard `/so101/...` and `/go2/...` topic layouts.
+- `sensor_msgs/JointState` (typed wire view)
+- `sensor_msgs/Image` (`rgb8`, `bgr8`, `rgba8`, `bgra8`, `mono8`)
+- `sensor_msgs/CompressedImage` (PNG/JPEG)
+- SO-101 JSON-in-wire fallback (`SO101_JSON_SCHEMA_HASH = 0x534F3130315F4A53`)
 
-## Resampling rule
+Reserved `__cerulion/*` channels (such as `__cerulion/scheduler_trace`) are skipped.
 
-Cerulion topics record asynchronously at independent rates. Exporting to
-LeRobot v3 aligns all selected streams onto one deterministic fixed-rate grid:
+## Causal Time-Based Pairing Rules
 
-1. **Shared overlap window (no extrapolation)**:
-   - `t_start_ns = max(stream.first_timestamp_ns for stream in required_streams)`
-   - `t_end_ns = min(stream.last_timestamp_ns for stream in required_streams)`
-   - Recordings with no overlap (`t_end_ns < t_start_ns`) are rejected.
-2. **Uniform fixed-rate grid at integer `fps` Hz**:
-   - `t_k = t_start_ns + round(k * 1_000_000_000 / fps)` for `k = 0, 1, ...`
-     while `t_k <= t_end_ns`.
-   - Original recording timestamps are used only to align and sample the
-     streams and are not required to survive in the output; LeRobot v3 writes
-     uniform `timestamp = k / fps` per episode.
-3. **Numeric streams (`observation.state`, `action`)**:
-   - `linear` (default): piecewise linear interpolation between bracketing
-     samples `t_i <= t_k <= t_{i+1}` (exact value when `t_i == t_k`).
-   - `nearest`: nearest sample by `|t_sample - t_k|` (ties break to the
-     earlier sample).
-   - `previous`: zero-order hold (latest sample with `t_sample <= t_k`).
-   - Duplicate timestamps within a stream keep the last sample before
-     resampling.
-   - Joint vectors are aligned by joint name across all state and action
-     samples using either `--joint-names` / `ResamplingPolicy.joint_names` or
-     the first state sample's order.
-4. **Camera streams (`observation.images.<name>`)**:
-   - Always `nearest` (nearest-neighbor frame by `|t_frame - t_k|`, ties break
-     to the earlier frame). Images are never linearly blended.
+For each recording, streams are paired on a uniform fixed-rate grid at integer `fps` Hz over
+the shared overlap window:
+
+```text
+t_start_ns = max(stream.first_ts_ns for stream in required_streams)
+t_end_ns   = min(stream.last_ts_ns  for stream in required_streams)
+t_k        = t_start_ns + round(k * 1_000_000_000 / fps),  t_k <= t_end_ns
+```
+
+At each output frame time `t`:
+
+1. **State and cameras (causal):** select the latest sample with timestamp `<= t`. A sample
+   after `t` is never used.
+2. **Action (windowed with hold):** select the first command in the half-open window
+   `[t + delay, t + delay + 1/fps)`, where `delay` comes from `--action-delay-ms` (default `0`).
+   If no command falls in that window, hold the latest command strictly before `t + delay`
+   (subject to `--max-action-age-ms`) and count the frame in `held_action_frames`.
+3. **Maximum age at `t`:** checked at every output frame time `t` (not sample-to-sample spacing):
+   - State: `--max-state-age-ms` (default `100` ms)
+   - Camera: `--max-camera-age-ms` (default `150` ms)
+   - Held action: `--max-action-age-ms` (default `100` ms)
+4. **Gap handling (`--on-gap`):**
+   - `error` (default): stop before writing any output with an error naming the stream,
+     gap start time, and gap length.
+   - `split`: end the current episode before the gap and start a new episode at frame 0 /
+     timestamp 0 after the gap. Frames are never silently dropped mid-episode and joined
+     across a gap.
+5. **Late-starting streams:** if one or more streams start later than the earliest stream,
+   export emits a warning naming the late stream(s) and the duration cropped from the start.
+
+Original recording timestamps are not required to survive in the exported dataset; the export
+report records `"pairing": "time"` and the count of held-action frames.
+
+## Clock and Timestamp Rules
+
+- **Default (`--timestamp-source log_time`):** uses MCAP `log_time` for every stream.
+  `cerulion_bagd` copies `log_time` from the publisher's wire `timestamp_ns`
+  (`crates/cerulion_bagd/src/lib.rs`), so it reflects publish time rather than recorder
+  arrival time.
+- **Opt-in (`--timestamp-source message_header`):** uses `header.stamp` from every message.
+  Errors if any message has no stamp (`0.0s`). The two timestamp sources are never mixed in
+  one export.
+- **Clock checks:** errors if any stream's timestamps go backwards or if streams do not
+  overlap. Topics published from different machines or restarted processes can run on
+  different clocks; a smaller clock offset between machines cannot be detected automatically.
+
+## Data Safety
+
+- **Finite values:** errors on `NaN` or `Inf` in state or action, naming the topic, joint,
+  and timestamp.
+- **Independent joint layouts:** state and action maintain separate joint name lists so
+  action-only joints (such as a gripper) are preserved in `action`.
+- **Unnamed joints:** unnamed joints are never matched to named joints by position. Unnamed
+  streams require an explicit mapping (`--state-joint-names` / `--action-joint-names`).
+- **Aspect ratio:** `--image-size HEIGHTxWIDTH` errors if the requested size does not
+  preserve the camera's aspect ratio.
+- **Safe overwrite:** with `--overwrite`, inputs are validated and the replacement dataset is
+  written and finalized in a sibling staging directory before replacing the target output. A
+  failed export leaves the existing dataset intact.
+- **CLI errors:** expected errors print a single `error: ...` line on stderr with exit code 2.
 
 ## Installation
 
+Install the local `cerulion` Python extension and this tool into a Python >= 3.11 venv:
+
 ```bash
-uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -e "tools/lerobot_export[dev]"
+python -m venv /tmp/lerobot-venv
+VIRTUAL_ENV=/tmp/lerobot-venv maturin develop --release -m crates/cerulion_py/Cargo.toml
+/tmp/lerobot-venv/bin/pip install -e "tools/lerobot_export[dev]"
 ```
 
-## CLI usage
+## Usage
 
 ```bash
-.venv/bin/python -m cerulion_lerobot_export \
+cerulion-lerobot-export \
   --input episode_0.mcap \
-  --input episode_1.mcap \
   --output /tmp/so101_lerobot_v3 \
-  --repo-id local/so101-demo \
-  --fps 30 \
+  --repo-id local/so101_demo \
   --robot-type so101 \
-  --task "pick and place block" \
-  --state-topic /so101/joint_states \
-  --action-topic /so101/joint_commands \
-  --camera top=/so101/camera/top/image_raw \
-  --camera wrist=/so101/camera/wrist/compressed \
-  --state-resampling linear \
-  --action-resampling linear
+  --fps 30 \
+  --action-delay-ms 0 \
+  --max-state-age-ms 100 \
+  --max-camera-age-ms 150 \
+  --max-action-age-ms 100 \
+  --on-gap error \
+  --task "pick and place"
 ```
 
-Pass `--no-videos` to store frames as parquet images instead of MP4 videos.
-
-## Python API
-
-```python
-from pathlib import Path
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from cerulion_lerobot_export import (
-    CameraTopicSpec,
-    ExportConfig,
-    ResamplingPolicy,
-    TopicMapping,
-    export_mcap_to_lerobot,
-)
-
-result = export_mcap_to_lerobot(
-    Path("episode_0.mcap"),
-    ExportConfig(
-        repo_id="local/so101-demo",
-        output_dir=Path("/tmp/so101_lerobot_v3"),
-        robot_type="so101",
-        task="pick and place block",
-        resampling=ResamplingPolicy(
-            fps=30,
-            state_mode="linear",
-            action_mode="linear",
-        ),
-        topic_mapping=TopicMapping(
-            state_topic="/so101/joint_states",
-            action_topic="/so101/joint_commands",
-            cameras=(
-                CameraTopicSpec(name="top", topic="/so101/camera/top/image_raw"),
-            ),
-        ),
-    ),
-)
-
-dataset = LeRobotDataset(repo_id=result.repo_id, root=result.output_dir)
-print(len(dataset), dataset[0]["observation.state"], dataset[0]["action"])
-```
-
-## Running tests
+## Running Tests
 
 ```bash
-.venv/bin/python -m pytest tools/lerobot_export/tests -v
+PYTHONPATH=tools/lerobot_export /tmp/lerobot-venv/bin/python -m pytest -p no:cacheprovider tools/lerobot_export/tests -v
 ```

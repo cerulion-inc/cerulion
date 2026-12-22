@@ -2,45 +2,35 @@
 
 from __future__ import annotations
 
+import io
 import json
-import struct
-import subprocess
-import sys
+import math
 from pathlib import Path
+import struct
+import warnings
 
+import cerulion
+from cerulion import _typed
+from cerulion.msgs import sensor_msgs
+from lerobot.datasets.lerobot_dataset import CODEBASE_VERSION, LeRobotDataset
 import numpy as np
+from PIL import Image as PILImage
 import pytest
-import torch
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from mcap.writer import CompressionType, Writer as McapWriter
 
 from cerulion_lerobot_export import (
     CameraTopicSpec,
     ExportConfig,
-    ResamplingPolicy,
+    ExportError,
+    PairingPolicy,
     TopicMapping,
     export_mcap_to_lerobot,
-    export_recordings_to_lerobot,
-    inspect_mcap_topics,
     read_cerulion_mcap,
-    resample_episode,
+    resample_recording,
 )
-from cerulion_lerobot_export.wire import (
-    CERULION_SCHEMA_ENCODING,
-    DEFAULT_HASH_RECIPE,
-    DESCRIPTOR_VERSION,
-    SO101_JSON_SCHEMA_HASH,
-    WIRE_HEADER_V1_SIZE,
-    WIRE_HEADER_V2_SIZE,
-    JointStateMessage,
-    SchemaDescriptor,
-    decode_joint_state_wire,
-    encode_compressed_image_wire,
-    encode_image_wire,
-    encode_joint_state_wire,
-)
+from cerulion_lerobot_export.cli import main as cli_main
+from cerulion_lerobot_export.reader import SO101_JSON_SCHEMA_HASH
 
-SO101_JOINTS: tuple[str, ...] = (
+SO101_JOINTS = (
     "shoulder_pan",
     "shoulder_lift",
     "elbow_flex",
@@ -49,772 +39,807 @@ SO101_JOINTS: tuple[str, ...] = (
     "gripper",
 )
 
-GO2_JOINTS: tuple[str, ...] = (
-    "FL_hip",
-    "FL_thigh",
-    "FL_calf",
-    "FR_hip",
-    "FR_thigh",
-    "FR_calf",
-    "RL_hip",
-    "RL_thigh",
-    "RL_calf",
-    "RR_hip",
-    "RR_thigh",
-    "RR_calf",
+GO2_JOINTS = (
+    "FL_hip_joint",
+    "FL_thigh_joint",
+    "FL_calf_joint",
+    "FR_hip_joint",
+    "FR_thigh_joint",
+    "FR_calf_joint",
+    "RL_hip_joint",
+    "RL_thigh_joint",
+    "RL_calf_joint",
+    "RR_hip_joint",
+    "RR_thigh_joint",
+    "RR_calf_joint",
 )
 
+_JS_SCHEMAS = sensor_msgs.JointState.__cerulion_schemas__
+_JS_HASH = sensor_msgs.JointState.__cerulion_schema_hash__
+_IMG_SCHEMAS = sensor_msgs.Image.__cerulion_schemas__
+_IMG_HASH = sensor_msgs.Image.__cerulion_schema_hash__
+_CIMG_SCHEMAS = sensor_msgs.CompressedImage.__cerulion_schemas__
+_CIMG_HASH = sensor_msgs.CompressedImage.__cerulion_schema_hash__
 
-def _state_oracle(t_sec: float, joint_count: int) -> np.ndarray:
-    """Analytical linear trajectory: q_j(t) = 0.1 * (j + 1) + 0.25 * (j + 1) * t."""
-    idx = np.arange(1, joint_count + 1, dtype=np.float64)
-    return 0.1 * idx + 0.25 * idx * t_sec
+
+def _encode_joint_state(
+    *,
+    names: tuple[str, ...],
+    position: list[float],
+    log_time_ns: int,
+    sequence: int,
+    header_stamp_ns: int | None = None,
+    velocity: list[float] | None = None,
+    effort: list[float] | None = None,
+) -> bytes:
+    stamp_ns = log_time_ns if header_stamp_ns is None else header_stamp_ns
+    return bytes(
+        _typed._encode_message(
+            _JS_SCHEMAS,
+            "sensor_msgs/JointState",
+            {
+                "header": {
+                    "stamp": {
+                        "sec": stamp_ns // 1_000_000_000,
+                        "nanosec": stamp_ns % 1_000_000_000,
+                    },
+                    "frame_id": "base_link",
+                },
+                "name": list(names),
+                "position": position,
+                "velocity": velocity if velocity is not None else [],
+                "effort": effort if effort is not None else [],
+            },
+            log_time_ns,
+            sequence=sequence,
+        )
+    )
 
 
-def _action_oracle(t_sec: float, joint_count: int) -> np.ndarray:
-    """Analytical linear command trajectory: a_j(t) = -0.05 * (j + 1) + 0.4 * (j + 1) * t."""
-    idx = np.arange(1, joint_count + 1, dtype=np.float64)
-    return -0.05 * idx + 0.4 * idx * t_sec
+def _encode_rgb_image(
+    *,
+    rgb: np.ndarray,
+    log_time_ns: int,
+    sequence: int,
+    header_stamp_ns: int | None = None,
+    encoding: str = "rgb8",
+) -> bytes:
+    stamp_ns = log_time_ns if header_stamp_ns is None else header_stamp_ns
+    h, w, _ = rgb.shape
+    raw = rgb[:, :, ::-1] if encoding == "bgr8" else rgb
+    return bytes(
+        _typed._encode_message(
+            _IMG_SCHEMAS,
+            "sensor_msgs/Image",
+            {
+                "header": {
+                    "stamp": {
+                        "sec": stamp_ns // 1_000_000_000,
+                        "nanosec": stamp_ns % 1_000_000_000,
+                    },
+                    "frame_id": "camera",
+                },
+                "height": h,
+                "width": w,
+                "encoding": encoding,
+                "is_bigendian": 0,
+                "step": w * 3,
+                "data": np.ascontiguousarray(raw, dtype=np.uint8).reshape(-1),
+            },
+            log_time_ns,
+            sequence=sequence,
+        )
+    )
+
+
+def _encode_compressed_png(
+    *,
+    rgb: np.ndarray,
+    log_time_ns: int,
+    sequence: int,
+    header_stamp_ns: int | None = None,
+) -> bytes:
+    stamp_ns = log_time_ns if header_stamp_ns is None else header_stamp_ns
+    buf = io.BytesIO()
+    PILImage.fromarray(rgb).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    return bytes(
+        _typed._encode_message(
+            _CIMG_SCHEMAS,
+            "sensor_msgs/CompressedImage",
+            {
+                "header": {
+                    "stamp": {
+                        "sec": stamp_ns // 1_000_000_000,
+                        "nanosec": stamp_ns % 1_000_000_000,
+                    },
+                    "frame_id": "camera",
+                },
+                "format": "png",
+                "data": np.frombuffer(png_bytes, dtype=np.uint8),
+            },
+            log_time_ns,
+            sequence=sequence,
+        )
+    )
+
+
+def _encode_so101_json_frame(
+    payload_dict: dict[str, object],
+    *,
+    timestamp_ns: int,
+    sequence: int,
+) -> bytes:
+    payload = json.dumps(payload_dict).encode("utf-8")
+    header = struct.pack(
+        "<QQQQQ",
+        SO101_JSON_SCHEMA_HASH,
+        40 + len(payload),
+        sequence,
+        timestamp_ns,
+        0,
+    )
+    return header + payload
 
 
 def _solid_rgb(height: int, width: int, r: int, g: int, b: int) -> np.ndarray:
-    img = np.empty((height, width, 3), dtype=np.uint8)
+    img = np.zeros((height, width, 3), dtype=np.uint8)
     img[:, :, 0] = r
     img[:, :, 1] = g
     img[:, :, 2] = b
     return img
 
 
-def _write_so101_cerulion_mcap(
+def _write_bag(
     path: Path,
     *,
-    duration_s: float = 1.0,
-    base_ns: int = 1_700_000_000_000_000_000,
-    state_hz: int = 50,
-    action_hz: int = 25,
-    camera_hz: int = 20,
-    reverse_action_joint_order: bool = False,
-    compression: CompressionType = CompressionType.ZSTD,
+    state_topic: str = "/so101/joint_states",
+    action_topic: str = "/so101/joint_commands",
+    camera_topic: str | None = "/so101/camera/top/image_raw",
+    state_samples: list[tuple[int, tuple[str, ...], list[float], int | None]],
+    action_samples: list[tuple[int, tuple[str, ...], list[float], int | None]],
+    camera_samples: list[tuple[int, np.ndarray, int | None]] | None = None,
+    compressed_camera: bool = False,
+) -> Path:
+    with cerulion.create_bag(str(path)) as w:
+        w.register_topic(state_topic, "sensor_msgs/JointState", _JS_HASH)
+        w.register_topic(action_topic, "sensor_msgs/JointState", _JS_HASH)
+        if camera_topic is not None and camera_samples is not None:
+            if compressed_camera:
+                w.register_topic(camera_topic, "sensor_msgs/CompressedImage", _CIMG_HASH)
+            else:
+                w.register_topic(camera_topic, "sensor_msgs/Image", _IMG_HASH)
+
+        for seq, (ts_ns, names, pos, hdr_ns) in enumerate(state_samples):
+            w.write_message(
+                state_topic,
+                _encode_joint_state(
+                    names=names,
+                    position=pos,
+                    log_time_ns=ts_ns,
+                    sequence=seq,
+                    header_stamp_ns=hdr_ns,
+                ),
+                log_time_ns=ts_ns,
+            )
+        for seq, (ts_ns, names, pos, hdr_ns) in enumerate(action_samples):
+            w.write_message(
+                action_topic,
+                _encode_joint_state(
+                    names=names,
+                    position=pos,
+                    log_time_ns=ts_ns,
+                    sequence=seq,
+                    header_stamp_ns=hdr_ns,
+                ),
+                log_time_ns=ts_ns,
+            )
+        if camera_topic is not None and camera_samples is not None:
+            for seq, (ts_ns, rgb, hdr_ns) in enumerate(camera_samples):
+                raw = (
+                    _encode_compressed_png(
+                        rgb=rgb, log_time_ns=ts_ns, sequence=seq, header_stamp_ns=hdr_ns
+                    )
+                    if compressed_camera
+                    else _encode_rgb_image(
+                        rgb=rgb, log_time_ns=ts_ns, sequence=seq, header_stamp_ns=hdr_ns
+                    )
+                )
+                w.write_message(camera_topic, raw, log_time_ns=ts_ns)
+    return path
+
+
+def _ms(v: float) -> int:
+    return int(round(v * 1_000_000))
+
+
+# ---------------------------------------------------------------------------
+# 1. Causal state & camera: step at 40 ms is absent from the 33 ms frame
+# ---------------------------------------------------------------------------
+def test_step_at_40ms_is_absent_from_state_and_camera_at_33ms_frame(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    bag_path = _write_bag(
+        tmp_path / "causal_step.mcap",
+        state_samples=[
+            (base + _ms(0), ("j0",), [1.0], None),
+            (base + _ms(40), ("j0",), [9.0], None),
+            (base + _ms(100), ("j0",), [9.0], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0",), [0.1], None),
+            (base + _ms(40), ("j0",), [0.2], None),
+            (base + _ms(70), ("j0",), [0.3], None),
+            (base + _ms(100), ("j0",), [0.4], None),
+        ],
+        camera_samples=[
+            (base + _ms(0), _solid_rgb(16, 24, 10, 0, 0), None),
+            (base + _ms(40), _solid_rgb(16, 24, 250, 0, 0), None),
+            (base + _ms(100), _solid_rgb(16, 24, 250, 0, 0), None),
+        ],
+    )
+
+    streams = read_cerulion_mcap(bag_path)
+    episodes = resample_recording(streams, PairingPolicy(fps=30))
+    assert len(episodes) == 1
+    ep = episodes[0]
+    # Grid at 30 fps over [0, 100ms]: t0=0ms, t1=33.333ms, t2=66.667ms, t3=100ms
+    assert ep.frame_count == 4
+
+    # Frame 1 (33.333ms) MUST still see the 0ms state (1.0) and camera (R=10), NOT the 40ms step!
+    assert np.isclose(ep.state[1, 0], 1.0)
+    assert int(ep.cameras["top"][1, 0, 0, 0]) == 10
+
+    # Frame 2 (66.667ms) sees the 40ms step (9.0 and R=250).
+    assert np.isclose(ep.state[2, 0], 9.0)
+    assert int(ep.cameras["top"][2, 0, 0, 0]) == 250
+
+
+# ---------------------------------------------------------------------------
+# 2. Action window [t + delay, t + delay + 1/fps): 40 ms -> 33 ms frame, exact t -> t
+# ---------------------------------------------------------------------------
+def test_action_window_at_30fps_and_exact_t_and_delay(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    t1 = base + round(1 * 1_000_000_000 / 30)  # 33_333_333 ns
+    t2 = base + round(2 * 1_000_000_000 / 30)  # 66_666_667 ns
+    bag_path = _write_bag(
+        tmp_path / "action_window.mcap",
+        state_samples=[
+            (base + _ms(0), ("j0",), [0.0], None),
+            (base + _ms(33), ("j0",), [1.0], None),
+            (base + _ms(66), ("j0",), [2.0], None),
+            (base + _ms(100), ("j0",), [3.0], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0",), [10.0], None),     # exact t0 -> frame 0
+            (base + _ms(40), ("j0",), [20.0], None),    # in [33.333ms, 66.667ms) -> frame 1
+            (base + _ms(55), ("j0",), [99.0], None),    # second cmd in same window -> ignored
+            (t2, ("j0",), [30.0], None),                # exact t2 -> frame 2
+            (base + _ms(100), ("j0",), [40.0], None),   # exact t3 -> frame 3
+        ],
+        camera_samples=[
+            (base + _ms(0), _solid_rgb(16, 24, 5, 5, 5), None),
+            (base + _ms(100), _solid_rgb(16, 24, 5, 5, 5), None),
+        ],
+    )
+
+    streams = read_cerulion_mcap(bag_path)
+    ep = resample_recording(streams, PairingPolicy(fps=30))[0]
+    assert ep.frame_count == 4
+    assert ep.held_action_frames == 0
+    np.testing.assert_allclose(ep.action[:, 0], [10.0, 20.0, 30.0, 40.0])
+
+    # Verify --action-delay-ms shifts the window: with delay=10ms, frame 0 window is [10ms, 43.333ms),
+    # which picks up the 40ms command (20.0)!
+    ep_delayed = resample_recording(streams, PairingPolicy(fps=30, action_delay_ms=10.0))[0]
+    assert np.isclose(ep_delayed.action[0, 0], 20.0)
+
+
+# ---------------------------------------------------------------------------
+# 3. Held action when no command in window, counted; error past held-action limit
+# ---------------------------------------------------------------------------
+def test_held_action_is_counted_and_errors_past_limit(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    # At 30 fps (period ~33.33ms), actions at 0ms and 130ms:
+    # t0=0ms: fresh (0ms)
+    # t1=33.33ms: held (age 33.33ms <= 100ms)
+    # t2=66.67ms: held (age 66.67ms <= 100ms)
+    # t3=100ms: held (age 100.0ms <= 100ms) -> window [100ms, 133.33ms) HAS 130ms -> fresh!
+    bag_ok = _write_bag(
+        tmp_path / "held_ok.mcap",
+        state_samples=[(base + _ms(t), ("j0",), [float(t)], None) for t in range(0, 160, 20)],
+        action_samples=[
+            (base + _ms(0), ("j0",), [7.0], None),
+            (base + _ms(130), ("j0",), [8.0], None),
+            (base + _ms(140), ("j0",), [9.0], None),
+        ],
+        camera_samples=[(base + _ms(t), _solid_rgb(16, 24, 1, 2, 3), None) for t in range(0, 160, 40)],
+    )
+    ep = resample_recording(read_cerulion_mcap(bag_ok), PairingPolicy(fps=30))[0]
+    assert ep.held_action_frames == 2  # frames at 33.33ms and 66.67ms held 7.0
+    assert np.isclose(ep.action[1, 0], 7.0)
+    assert np.isclose(ep.action[2, 0], 7.0)
+    assert np.isclose(ep.action[3, 0], 8.0)
+
+    # Now make the action gap exceed max_action_age_ms (100ms):
+    # Actions at 0ms and 200ms -> at t4=133.33ms, held age is 133.33ms > 100ms -> error!
+    bag_stale = _write_bag(
+        tmp_path / "held_stale.mcap",
+        state_samples=[(base + _ms(t), ("j0",), [float(t)], None) for t in range(0, 220, 20)],
+        action_samples=[
+            (base + _ms(0), ("j0",), [7.0], None),
+            (base + _ms(200), ("j0",), [8.0], None),
+        ],
+        camera_samples=[(base + _ms(t), _solid_rgb(16, 24, 1, 2, 3), None) for t in range(0, 220, 40)],
+    )
+    with pytest.raises(ExportError, match=r"action.*start=.*length="):
+        resample_recording(read_cerulion_mcap(bag_stale), PairingPolicy(fps=30))
+
+
+# ---------------------------------------------------------------------------
+# 4. Offset timestamps and dropped messages: each action gets the right observation
+# ---------------------------------------------------------------------------
+def test_offset_timestamps_and_dropped_messages_pair_correctly(tmp_path: Path) -> None:
+    base = 2_000_000_000
+    # State at irregular offsets with a dropped sample (still within 100ms age)
+    state_samples = [
+        (base + _ms(0), ("j0",), [100.0], None),
+        (base + _ms(12), ("j0",), [101.0], None),
+        # dropped ~45ms sample
+        (base + _ms(85), ("j0",), [102.0], None),
+        (base + _ms(118), ("j0",), [103.0], None),
+        (base + _ms(160), ("j0",), [104.0], None),
+    ]
+    # Actions at offset times
+    action_samples = [
+        (base + _ms(5), ("j0",), [1.0], None),    # [0, 33.33) -> frame 0
+        (base + _ms(38), ("j0",), [2.0], None),   # [33.33, 66.67) -> frame 1
+        # dropped command in [66.67, 100) -> frame 2 holds 2.0
+        (base + _ms(105), ("j0",), [3.0], None),  # [100, 133.33) -> frame 3
+        (base + _ms(140), ("j0",), [4.0], None),  # [133.33, 166.67) -> frame 4
+    ]
+    # Camera starts at 0ms, frames at 0, 50, 120, 160ms
+    camera_samples = [
+        (base + _ms(0), _solid_rgb(16, 24, 10, 0, 0), None),
+        (base + _ms(50), _solid_rgb(16, 24, 20, 0, 0), None),
+        (base + _ms(120), _solid_rgb(16, 24, 30, 0, 0), None),
+        (base + _ms(160), _solid_rgb(16, 24, 40, 0, 0), None),
+    ]
+    bag_path = _write_bag(
+        tmp_path / "offset_dropped.mcap",
+        state_samples=state_samples,
+        action_samples=action_samples,
+        camera_samples=camera_samples,
+    )
+    # Overlap starts at 5ms (action starts 5ms late -> triggers crop warning!), ends at 140ms.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ep = resample_recording(read_cerulion_mcap(bag_path), PairingPolicy(fps=30))[0]
+
+    assert any("cropped" in str(w.message) for w in caught)
+    assert ep.warnings and "5.000ms" in ep.warnings[0]
+
+    # Grid starting at t_start=5ms:
+    # k=0: t=5ms     -> state<=5ms: 100.0; cam<=5ms: 10; action in [5, 38.33): 1.0 (5ms)
+    # k=1: t=38.33ms -> state<=38.33ms: 101.0 (12ms); cam<=38.33ms: 10 (0ms); action in [38.33, 71.67): none -> held 2.0 (38ms)
+    # k=2: t=71.67ms -> state<=71.67ms: 101.0 (12ms); cam<=71.67ms: 20 (50ms); action in [71.67, 105): none -> held 2.0 (38ms)
+    # k=3: t=105ms   -> state<=105ms: 102.0 (85ms); cam<=105ms: 20 (50ms); action in [105, 138.33): 3.0 (105ms)
+    # k=4: t=138.33ms-> state<=138.33ms: 103.0 (118ms); cam<=138.33ms: 30 (120ms); action in [138.33, 171.67): 4.0 (140ms)
+    assert ep.frame_count == 5
+    np.testing.assert_allclose(ep.state[:, 0], [100.0, 101.0, 101.0, 102.0, 103.0])
+    np.testing.assert_allclose(ep.action[:, 0], [1.0, 2.0, 2.0, 3.0, 4.0])
+    assert [int(ep.cameras["top"][i, 0, 0, 0]) for i in range(5)] == [10, 10, 20, 20, 30]
+    assert ep.held_action_frames == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. Gap errors by default; --on-gap split gives two episodes starting at 0
+# ---------------------------------------------------------------------------
+def test_gap_errors_by_default_and_split_creates_two_episodes_starting_at_zero(
+    tmp_path: Path,
 ) -> None:
-    """Write a realistic Cerulion MCAP recording for a 6-DOF SO-101 arm with 2 cameras."""
-    js_desc = SchemaDescriptor(
-        descriptor_version=DESCRIPTOR_VERSION,
-        hash_recipe=DEFAULT_HASH_RECIPE,
-        schema_hash=0x1010_2020_3030_4040,
-        wire_fixed_size=0,
-        wire_header_version=2,
-    ).encode()
-    img_desc = SchemaDescriptor(
-        descriptor_version=DESCRIPTOR_VERSION,
-        hash_recipe=DEFAULT_HASH_RECIPE,
-        schema_hash=0x2020_3030_4040_5050,
-        wire_fixed_size=16,
-        wire_header_version=2,
-    ).encode()
-    comp_desc = SchemaDescriptor(
-        descriptor_version=DESCRIPTOR_VERSION,
-        hash_recipe=DEFAULT_HASH_RECIPE,
-        schema_hash=0x3030_4040_5050_6060,
-        wire_fixed_size=0,
-        wire_header_version=2,
-    ).encode()
-    sched_desc = SchemaDescriptor(
-        descriptor_version=DESCRIPTOR_VERSION,
-        hash_recipe=DEFAULT_HASH_RECIPE,
-        schema_hash=0,
-        wire_fixed_size=40,
-        wire_header_version=2,
-    ).encode()
+    base = 1_000_000_000
+    # 0..100ms valid, then 250ms state gap (100ms -> 350ms), then 350..450ms valid.
+    state_times = [0, 33, 66, 100, 350, 383, 416, 450]
+    action_times = list(range(0, 460, 25))
+    cam_times = list(range(0, 460, 33))
 
-    with path.open("wb") as f:
-        writer = McapWriter(f, compression=compression)
-        writer.start(profile="cerulion", library="cerulion_bag_test")
+    bag_path = _write_bag(
+        tmp_path / "gap.mcap",
+        state_samples=[(base + _ms(t), ("j0",), [float(t)], None) for t in state_times],
+        action_samples=[(base + _ms(t), ("j0",), [float(t)], None) for t in action_times],
+        camera_samples=[(base + _ms(t), _solid_rgb(16, 24, 50, 60, 70), None) for t in cam_times],
+    )
 
-        js_schema_id = writer.register_schema(
-            name="sensor_msgs/JointState",
-            encoding=CERULION_SCHEMA_ENCODING,
-            data=js_desc,
-        )
-        img_schema_id = writer.register_schema(
-            name="sensor_msgs/Image",
-            encoding=CERULION_SCHEMA_ENCODING,
-            data=img_desc,
-        )
-        comp_schema_id = writer.register_schema(
-            name="sensor_msgs/CompressedImage",
-            encoding=CERULION_SCHEMA_ENCODING,
-            data=comp_desc,
-        )
-        sched_schema_id = writer.register_schema(
-            name="cerulion.SchedulerTrace",
-            encoding=CERULION_SCHEMA_ENCODING,
-            data=sched_desc,
-        )
-
-        state_ch = writer.register_channel(
-            topic="/so101/joint_states",
-            message_encoding=CERULION_SCHEMA_ENCODING,
-            schema_id=js_schema_id,
-        )
-        action_ch = writer.register_channel(
-            topic="/so101/joint_commands",
-            message_encoding=CERULION_SCHEMA_ENCODING,
-            schema_id=js_schema_id,
-        )
-        top_cam_ch = writer.register_channel(
-            topic="/so101/camera/top/image_raw",
-            message_encoding=CERULION_SCHEMA_ENCODING,
-            schema_id=img_schema_id,
-        )
-        wrist_cam_ch = writer.register_channel(
-            topic="/so101/camera/wrist/compressed",
-            message_encoding=CERULION_SCHEMA_ENCODING,
-            schema_id=comp_schema_id,
-        )
-        sched_ch = writer.register_channel(
-            topic="__cerulion/scheduler_trace",
-            message_encoding=CERULION_SCHEMA_ENCODING,
-            schema_id=sched_schema_id,
-        )
-
-        # Include a reserved __cerulion/* record to verify it is ignored.
-        writer.add_message(
-            channel_id=sched_ch,
-            log_time=base_ns,
-            publish_time=base_ns,
-            data=b"\x00" * 40,
-        )
-
-        # State stream at state_hz from t=0.0 to t=duration_s inclusive.
-        n_state = int(round(duration_s * state_hz)) + 1
-        for i in range(n_state):
-            t_s = i / state_hz
-            ts_ns = base_ns + round(t_s * 1_000_000_000)
-            pos = _state_oracle(t_s, len(SO101_JOINTS))
-            vel = np.full(len(SO101_JOINTS), 0.25, dtype=np.float64) * np.arange(1, 7)
-            frame = encode_joint_state_wire(
-                JointStateMessage(
-                    timestamp_ns=ts_ns,
-                    frame_id="so101_base",
-                    names=SO101_JOINTS,
-                    positions=pos,
-                    velocities=vel,
-                    efforts=np.zeros(len(SO101_JOINTS), dtype=np.float64),
-                ),
-                sequence=i,
+    out_err = tmp_path / "should_not_exist"
+    with pytest.raises(ExportError, match=r"state \(/so101/joint_states\).*start=.*length="):
+        export_mcap_to_lerobot(
+            ExportConfig(
+                input_paths=(bag_path,),
+                output_dir=out_err,
+                pairing=PairingPolicy(fps=30, on_gap="error"),
+                use_videos=False,
             )
-            writer.add_message(
-                channel_id=state_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=frame,
-            )
+        )
+    # Must fail BEFORE writing any output.
+    assert not out_err.exists()
 
-        # Action stream at action_hz from t=0.0 to t=duration_s inclusive.
-        n_action = int(round(duration_s * action_hz)) + 1
-        act_names = tuple(reversed(SO101_JOINTS)) if reverse_action_joint_order else SO101_JOINTS
-        for i in range(n_action):
-            t_s = i / action_hz
-            ts_ns = base_ns + round(t_s * 1_000_000_000)
-            pos = _action_oracle(t_s, len(SO101_JOINTS))
-            if reverse_action_joint_order:
-                pos = pos[::-1].copy()
-            frame = encode_joint_state_wire(
-                JointStateMessage(
-                    timestamp_ns=ts_ns,
-                    frame_id="so101_base",
-                    names=act_names,
-                    positions=pos,
-                    velocities=np.empty(0, dtype=np.float64),
-                    efforts=np.empty(0, dtype=np.float64),
-                ),
-                sequence=i,
-            )
-            writer.add_message(
-                channel_id=action_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=frame,
-            )
+    # With on_gap="split", we get two episodes, each starting at timestamp 0.0 / frame_index 0.
+    out_split = tmp_path / "split_dataset"
+    result = export_mcap_to_lerobot(
+        ExportConfig(
+            input_paths=(bag_path,),
+            output_dir=out_split,
+            pairing=PairingPolicy(fps=30, on_gap="split"),
+            use_videos=False,
+        )
+    )
+    assert result.num_episodes == 2
+    assert result.pairing == "time"
 
-        # Camera streams at camera_hz (raw rgb8 for top, JPEG compressed for wrist).
-        n_cam = int(round(duration_s * camera_hz)) + 1
-        for i in range(n_cam):
-            t_s = i / camera_hz
-            ts_ns = base_ns + round(t_s * 1_000_000_000)
-            red = min(255, 20 + i * 10)
-            blue = max(0, 240 - i * 10)
-            top_rgb = _solid_rgb(32, 48, red, 100, blue)
-            wrist_rgb = _solid_rgb(32, 48, blue, 180, red)
-            writer.add_message(
-                channel_id=top_cam_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=encode_image_wire(
-                    top_rgb,
-                    timestamp_ns=ts_ns,
-                    frame_id="top_cam",
-                    encoding="rgb8",
-                    sequence=i,
-                ),
-            )
-            writer.add_message(
-                channel_id=wrist_cam_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=encode_compressed_image_wire(
-                    wrist_rgb,
-                    timestamp_ns=ts_ns,
-                    frame_id="wrist_cam",
-                    image_format="jpeg",
-                    sequence=i,
-                ),
-            )
+    ds = LeRobotDataset(repo_id=result.repo_id, root=out_split)
+    assert ds.num_episodes == 2
+    assert len(ds) == result.total_frames
 
-        writer.finish()
+    ep0_start = ds[0]
+    ep1_start = ds[result.episode_frame_counts[0]]
+    assert int(ep0_start["episode_index"]) == 0
+    assert int(ep0_start["frame_index"]) == 0
+    assert float(ep0_start["timestamp"]) == pytest.approx(0.0, abs=1e-6)
+    assert int(ep1_start["episode_index"]) == 1
+    assert int(ep1_start["frame_index"]) == 0
+    assert float(ep1_start["timestamp"]) == pytest.approx(0.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 6. Missing stamps error in message_header mode; backwards timestamps error
+# ---------------------------------------------------------------------------
+def test_missing_stamp_in_message_header_mode_and_backwards_timestamps_error(
+    tmp_path: Path,
+) -> None:
+    base = 1_000_000_000
+    # Missing header stamp (0s, 0ns) while log_time is valid:
+    # log_time mode succeeds; message_header mode MUST error (never mixes sources).
+    bag_nostamp = _write_bag(
+        tmp_path / "nostamp.mcap",
+        state_samples=[
+            (base + _ms(0), ("j0",), [0.0], 0),
+            (base + _ms(33), ("j0",), [1.0], 0),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0",), [0.0], base + _ms(0)),
+            (base + _ms(33), ("j0",), [1.0], base + _ms(33)),
+        ],
+        camera_samples=[
+            (base + _ms(0), _solid_rgb(16, 24, 1, 2, 3), base + _ms(0)),
+            (base + _ms(33), _solid_rgb(16, 24, 1, 2, 3), base + _ms(33)),
+        ],
+    )
+    # Default log_time mode works cleanly.
+    streams_log = read_cerulion_mcap(bag_nostamp, timestamp_source="log_time")
+    assert len(streams_log.states) == 2
+
+    # Opt-in message_header mode rejects missing stamp.
+    with pytest.raises(ExportError, match=r"Missing message header stamp"):
+        read_cerulion_mcap(bag_nostamp, timestamp_source="message_header")
+
+    # Backwards timestamps in a stream MUST error.
+    bag_backwards = _write_bag(
+        tmp_path / "backwards.mcap",
+        state_samples=[
+            (base + _ms(50), ("j0",), [0.0], None),
+            (base + _ms(20), ("j0",), [1.0], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0",), [0.0], None),
+            (base + _ms(60), ("j0",), [1.0], None),
+        ],
+        camera_samples=None,
+        camera_topic=None,
+    )
+    with pytest.raises(ExportError, match=r"Timestamps went backwards"):
+        read_cerulion_mcap(bag_backwards)
+
+
+# ---------------------------------------------------------------------------
+# 7. NaN/Inf, extra gripper joint in action, unnamed joints, failed overwrite
+# ---------------------------------------------------------------------------
+def test_nan_and_inf_error_names_topic_joint_and_time(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    bag_nan = _write_bag(
+        tmp_path / "nan_state.mcap",
+        state_samples=[
+            (base + _ms(0), ("j0", "j1"), [0.0, 1.0], None),
+            (base + _ms(33), ("j0", "j1"), [0.0, math.nan], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0", "j1"), [0.0, 1.0], None),
+            (base + _ms(33), ("j0", "j1"), [0.0, 1.0], None),
+        ],
+        camera_samples=None,
+        camera_topic=None,
+    )
+    with pytest.raises(ExportError, match=r"/so101/joint_states.*j1.*1\.033000s"):
+        resample_recording(read_cerulion_mcap(bag_nan), PairingPolicy(fps=30))
+
+    bag_inf = _write_bag(
+        tmp_path / "inf_action.mcap",
+        state_samples=[
+            (base + _ms(0), ("j0",), [0.0], None),
+            (base + _ms(33), ("j0",), [0.0], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0",), [0.0], None),
+            (base + _ms(33), ("j0",), [math.inf], None),
+        ],
+        camera_samples=None,
+        camera_topic=None,
+    )
+    with pytest.raises(ExportError, match=r"/so101/joint_commands.*j0.*1\.033000s"):
+        resample_recording(read_cerulion_mcap(bag_inf), PairingPolicy(fps=30))
+
+
+def test_extra_gripper_joint_in_action_preserved_in_lerobot_dataset(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    arm_only = SO101_JOINTS[:-1]  # 5 arm joints
+    arm_plus_gripper = SO101_JOINTS  # 6 joints including gripper
+
+    bag_path = _write_bag(
+        tmp_path / "extra_gripper.mcap",
+        state_samples=[
+            (base + _ms(t), arm_only, [float(j) + t * 0.001 for j in range(5)], None)
+            for t in range(0, 150, 20)
+        ],
+        action_samples=[
+            (base + _ms(t), arm_plus_gripper, [float(j) + 0.5 for j in range(6)], None)
+            for t in range(0, 150, 20)
+        ],
+        camera_samples=[
+            (base + _ms(t), _solid_rgb(16, 24, 100, 120, 140), None)
+            for t in range(0, 150, 33)
+        ],
+    )
+
+    out_dir = tmp_path / "gripper_ds"
+    result = export_mcap_to_lerobot(
+        ExportConfig(
+            input_paths=(bag_path,),
+            output_dir=out_dir,
+            robot_type="so101",
+            pairing=PairingPolicy(fps=30),
+            use_videos=False,
+        )
+    )
+    assert len(result.state_feature_names) == 5
+    assert len(result.action_feature_names) == 6
+    assert "gripper.pos" not in result.state_feature_names
+    assert "gripper.pos" in result.action_feature_names
+
+    ds = LeRobotDataset(repo_id=result.repo_id, root=out_dir)
+    assert ds[0]["observation.state"].shape == (5,)
+    assert ds[0]["action"].shape == (6,)
+    assert float(ds[0]["action"][5]) == pytest.approx(5.5, abs=1e-5)
+
+
+def test_unnamed_joints_error_unless_explicit_mapping_provided(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    bag_unnamed = _write_bag(
+        tmp_path / "unnamed.mcap",
+        state_samples=[
+            (base + _ms(0), (), [0.1, 0.2], None),
+            (base + _ms(33), (), [0.3, 0.4], None),
+        ],
+        action_samples=[
+            (base + _ms(0), ("j0", "j1"), [0.5, 0.6], None),
+            (base + _ms(33), ("j0", "j1"), [0.7, 0.8], None),
+        ],
+        camera_samples=None,
+        camera_topic=None,
+    )
+    with pytest.raises(ExportError, match=r"unnamed joints"):
+        resample_recording(read_cerulion_mcap(bag_unnamed), PairingPolicy(fps=30))
+
+    # Explicit mapping allows unnamed joints safely.
+    ep = resample_recording(
+        read_cerulion_mcap(bag_unnamed),
+        PairingPolicy(fps=30, state_joint_names=("j0", "j1")),
+    )[0]
+    assert ep.state_joint_names == ("j0", "j1")
+    np.testing.assert_allclose(ep.state[0], [0.1, 0.2])
+
+
+def test_failed_overwrite_leaves_existing_dataset_intact(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    good_bag = _write_bag(
+        tmp_path / "good.mcap",
+        state_samples=[(base + _ms(t), ("j0",), [1.0], None) for t in range(0, 120, 20)],
+        action_samples=[(base + _ms(t), ("j0",), [2.0], None) for t in range(0, 120, 20)],
+        camera_samples=[(base + _ms(t), _solid_rgb(16, 24, 1, 2, 3), None) for t in range(0, 120, 33)],
+    )
+    bad_bag = _write_bag(
+        tmp_path / "bad.mcap",
+        state_samples=[(base + _ms(0), ("j0",), [math.nan], None)],
+        action_samples=[(base + _ms(0), ("j0",), [2.0], None)],
+        camera_samples=[(base + _ms(0), _solid_rgb(16, 24, 1, 2, 3), None)],
+    )
+
+    out_dir = tmp_path / "ds_overwrite"
+    first = export_mcap_to_lerobot(
+        ExportConfig(
+            input_paths=(good_bag,),
+            output_dir=out_dir,
+            pairing=PairingPolicy(fps=30),
+            use_videos=False,
+        )
+    )
+    sentinel = out_dir / "sentinel.txt"
+    sentinel.write_text("original-dataset-intact", encoding="utf-8")
+
+    # Failed export with overwrite=True MUST leave existing output_dir untouched.
+    with pytest.raises(ExportError):
+        export_mcap_to_lerobot(
+            ExportConfig(
+                input_paths=(bad_bag,),
+                output_dir=out_dir,
+                pairing=PairingPolicy(fps=30),
+                use_videos=False,
+                overwrite=True,
+            )
+        )
+    assert sentinel.read_text(encoding="utf-8") == "original-dataset-intact"
+    ds = LeRobotDataset(repo_id=first.repo_id, root=out_dir)
+    assert len(ds) == first.total_frames
+
+
+# ---------------------------------------------------------------------------
+# 8. Aspect ratio enforcement, SO-101/Go2/JSON-in-wire end-to-end, CLI one-line errors
+# ---------------------------------------------------------------------------
+def test_image_size_preserves_aspect_ratio_or_errors(tmp_path: Path) -> None:
+    base = 1_000_000_000
+    bag_path = _write_bag(
+        tmp_path / "aspect.mcap",
+        state_samples=[(base + _ms(t), ("j0",), [0.0], None) for t in range(0, 100, 20)],
+        action_samples=[(base + _ms(t), ("j0",), [0.0], None) for t in range(0, 100, 20)],
+        camera_samples=[(base + _ms(t), _solid_rgb(24, 32, 10, 20, 30), None) for t in range(0, 100, 33)],
+    )
+    # 24x32 (3:4) -> 12x16 (3:4) succeeds.
+    ep = resample_recording(
+        read_cerulion_mcap(bag_path), PairingPolicy(fps=30, image_size=(12, 16))
+    )[0]
+    assert ep.cameras["top"].shape[1:] == (12, 16, 3)
+
+    # 24x32 -> 16x16 (1:1) distorts aspect ratio -> error.
+    with pytest.raises(ExportError, match=r"aspect ratio"):
+        resample_recording(
+            read_cerulion_mcap(bag_path), PairingPolicy(fps=30, image_size=(16, 16))
+        )
 
 
 @pytest.mark.parametrize("use_videos", [True, False])
-def test_so101_mcap_exports_and_loads_in_lerobot_dataset(
-    tmp_path: Path,
-    use_videos: bool,
+def test_so101_and_go2_export_and_load_in_lerobot_dataset(
+    tmp_path: Path, use_videos: bool
 ) -> None:
-    mcap_path = tmp_path / "so101_episode.mcap"
-    _write_so101_cerulion_mcap(
-        mcap_path,
-        duration_s=1.0,
-        reverse_action_joint_order=True,
+    base = 5_000_000_000
+    bag_so101 = _write_bag(
+        tmp_path / f"so101_{use_videos}.mcap",
+        state_samples=[
+            (base + _ms(t), SO101_JOINTS, [0.1 * j + t * 0.001 for j in range(6)], None)
+            for t in range(0, 350, 20)
+        ],
+        action_samples=[
+            (base + _ms(t), SO101_JOINTS, [0.2 * j + t * 0.001 for j in range(6)], None)
+            for t in range(0, 350, 20)
+        ],
+        camera_samples=[
+            (base + _ms(t), _solid_rgb(32, 48, (t // 2) % 256, 80, 120), None)
+            for t in range(0, 350, 33)
+        ],
+        compressed_camera=not use_videos,
     )
-
-    # Reserved __cerulion/* channels are hidden from user topic inspection.
-    topics = inspect_mcap_topics(mcap_path)
-    assert [t.topic for t in topics] == [
-        "/so101/camera/top/image_raw",
-        "/so101/camera/wrist/compressed",
-        "/so101/joint_commands",
-        "/so101/joint_states",
-    ]
-
-    out_dir = tmp_path / f"lerobot_so101_vid_{use_videos}"
-    fps = 10
+    out_dir = tmp_path / f"so101_ds_{use_videos}"
     result = export_mcap_to_lerobot(
-        mcap_path,
         ExportConfig(
-            repo_id="local/so101-test",
+            input_paths=(bag_so101,),
             output_dir=out_dir,
+            repo_id="local/so101_test",
             robot_type="so101",
-            task="reach target",
+            task="pick block",
+            pairing=PairingPolicy(fps=30),
             use_videos=use_videos,
-            resampling=ResamplingPolicy(
-                fps=fps,
-                state_mode="linear",
-                action_mode="linear",
-            ),
-        ),
+        )
     )
+    assert result.codebase_version == CODEBASE_VERSION
+    assert result.pairing == "time"
 
-    # 1.0s at 10 Hz inclusive of endpoints -> 11 frames (t = 0.0, 0.1, ..., 1.0).
-    assert result.codebase_version == "v3.0"
-    assert result.num_episodes == 1
-    assert result.total_frames == 11
-    assert result.episode_frame_counts == (11,)
-    assert result.camera_keys == (
-        "observation.images.top",
-        "observation.images.wrist",
-    )
-
-    # Load back with the real Hugging Face LeRobotDataset v3 reader.
-    ds = LeRobotDataset(repo_id="local/so101-test", root=out_dir)
-    assert ds.meta.info.codebase_version == "v3.0"
-    assert ds.meta.info.robot_type == "so101"
-    assert ds.fps == fps
+    ds = LeRobotDataset(repo_id=result.repo_id, root=out_dir)
+    assert ds.meta.info.codebase_version == CODEBASE_VERSION
     assert ds.num_episodes == 1
-    assert len(ds) == 11
-
-    for k in range(len(ds)):
-        sample = ds[k]
-        t_s = k / fps
-        expected_state = torch.tensor(
-            _state_oracle(t_s, len(SO101_JOINTS)), dtype=torch.float32
-        )
-        expected_action = torch.tensor(
-            _action_oracle(t_s, len(SO101_JOINTS)), dtype=torch.float32
-        )
-        assert torch.allclose(sample["observation.state"], expected_state, atol=1e-5)
-        assert torch.allclose(sample["action"], expected_action, atol=1e-5)
-        assert sample["episode_index"].item() == 0
-        assert sample["frame_index"].item() == k
-        assert sample["observation.images.top"].shape == (3, 32, 48)
-        assert sample["observation.images.wrist"].shape == (3, 32, 48)
-
-    # Verify camera channel pairing on first and last frames (top transitions red up, blue down).
-    first_top = ds[0]["observation.images.top"]
-    last_top = ds[10]["observation.images.top"]
-    assert last_top[0].mean().item() > first_top[0].mean().item() + 0.4
-    assert first_top[2].mean().item() > last_top[2].mean().item() + 0.4
+    assert len(ds) == result.total_frames
+    assert ds[0]["observation.state"].shape == (6,)
+    assert ds[0]["action"].shape == (6,)
+    assert ds[0]["observation.images.top"].shape == (3, 32, 48)
 
 
-def test_go2_mcap_exports_and_loads_in_lerobot_dataset(tmp_path: Path) -> None:
-    """Verify a 12-DOF Go2 recording with compressed front camera loads in LeRobotDataset."""
-    mcap_path = tmp_path / "go2_episode.mcap"
-    base_ns = 1_800_000_000_000_000_000
-    js_desc = SchemaDescriptor(2, DEFAULT_HASH_RECIPE, 0xAAAA, 0, 2).encode()
-    comp_desc = SchemaDescriptor(2, DEFAULT_HASH_RECIPE, 0xBBBB, 0, 2).encode()
-
-    with mcap_path.open("wb") as f:
-        writer = McapWriter(f, compression=CompressionType.NONE)
-        writer.start(profile="cerulion", library="cerulion_bag_test")
-        js_sid = writer.register_schema("sensor_msgs/JointState", CERULION_SCHEMA_ENCODING, js_desc)
-        cam_sid = writer.register_schema(
-            "sensor_msgs/CompressedImage", CERULION_SCHEMA_ENCODING, comp_desc
-        )
-        st_ch = writer.register_channel("/go2/joint_states", CERULION_SCHEMA_ENCODING, js_sid)
-        act_ch = writer.register_channel("/go2/joint_commands", CERULION_SCHEMA_ENCODING, js_sid)
-        cam_ch = writer.register_channel(
-            "/go2/camera/front/compressed", CERULION_SCHEMA_ENCODING, cam_sid
-        )
-
-        for i in range(21):  # 0.0s .. 0.5s at 40 Hz
-            t_s = i / 40.0
-            ts_ns = base_ns + round(t_s * 1_000_000_000)
-            writer.add_message(
-                st_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=encode_joint_state_wire(
-                    JointStateMessage(
-                        timestamp_ns=ts_ns,
-                        frame_id="base_link",
-                        names=GO2_JOINTS,
-                        positions=_state_oracle(t_s, len(GO2_JOINTS)),
-                        velocities=np.empty(0, dtype=np.float64),
-                        efforts=np.empty(0, dtype=np.float64),
-                    ),
-                    schema_hash=0xAAAA,
-                    sequence=i,
+def test_so101_json_in_wire_fallback_reads_through_cerulion_bag(tmp_path: Path) -> None:
+    base = 3_000_000_000
+    bag_path = tmp_path / "so101_json.mcap"
+    with cerulion.create_bag(str(bag_path)) as w:
+        w.register_topic("/so101/joint_states", "cerulion/so101/JointStateJson", SO101_JSON_SCHEMA_HASH)
+        w.register_topic("/so101/joint_commands", "cerulion/so101/JointCommandJson", SO101_JSON_SCHEMA_HASH)
+        for seq, t in enumerate(range(0, 120, 20)):
+            ts = base + _ms(t)
+            w.write_message(
+                "/so101/joint_states",
+                _encode_so101_json_frame(
+                    {"name": list(SO101_JOINTS), "position": [0.1 * j for j in range(6)]},
+                    timestamp_ns=ts,
+                    sequence=seq,
                 ),
+                log_time_ns=ts,
             )
-            writer.add_message(
-                act_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=encode_joint_state_wire(
-                    JointStateMessage(
-                        timestamp_ns=ts_ns,
-                        frame_id="base_link",
-                        names=GO2_JOINTS,
-                        positions=_action_oracle(t_s, len(GO2_JOINTS)),
-                        velocities=np.empty(0, dtype=np.float64),
-                        efforts=np.empty(0, dtype=np.float64),
-                    ),
-                    schema_hash=0xAAAA,
-                    sequence=i,
+            w.write_message(
+                "/so101/joint_commands",
+                _encode_so101_json_frame(
+                    {"name": list(SO101_JOINTS), "position": [0.2 * j for j in range(6)]},
+                    timestamp_ns=ts,
+                    sequence=seq,
                 ),
+                log_time_ns=ts,
             )
-            if i % 2 == 0:  # 20 Hz camera
-                writer.add_message(
-                    cam_ch,
-                    log_time=ts_ns,
-                    publish_time=ts_ns,
-                    data=encode_compressed_image_wire(
-                        _solid_rgb(32, 48, 50 + i * 5, 120, 200),
-                        timestamp_ns=ts_ns,
-                        frame_id="front_cam",
-                        image_format="jpeg",
-                        schema_hash=0xBBBB,
-                        sequence=i // 2,
-                    ),
-                )
-        writer.finish()
 
-    out_dir = tmp_path / "lerobot_go2"
-    export_mcap_to_lerobot(
-        mcap_path,
-        ExportConfig(
-            repo_id="local/go2-walk",
-            output_dir=out_dir,
-            robot_type="go2",
-            task="trot forward",
-            resampling=ResamplingPolicy(fps=20),
-        ),
+    streams = read_cerulion_mcap(bag_path)
+    ep = resample_recording(streams, PairingPolicy(fps=30))[0]
+    assert ep.frame_count == 4
+    np.testing.assert_allclose(ep.state[0], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5])
+    np.testing.assert_allclose(ep.action[0], [0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+
+
+def test_cli_happy_path_and_one_line_error_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = 1_000_000_000
+    bag_path = _write_bag(
+        tmp_path / "cli_ok.mcap",
+        state_samples=[(base + _ms(t), GO2_JOINTS, [0.1 * j for j in range(12)], None) for t in range(0, 150, 20)],
+        action_samples=[(base + _ms(t), GO2_JOINTS, [0.2 * j for j in range(12)], None) for t in range(0, 150, 20)],
+        camera_samples=[(base + _ms(t), _solid_rgb(16, 24, 10, 20, 30), None) for t in range(0, 150, 33)],
+        state_topic="/go2/joint_states",
+        action_topic="/go2/joint_commands",
+        camera_topic="/go2/camera/front/image_raw",
     )
-
-    ds = LeRobotDataset(repo_id="local/go2-walk", root=out_dir)
-    assert ds.num_episodes == 1
-    assert len(ds) == 11  # 0.5s at 20 Hz inclusive -> 11 frames
-    assert ds[0]["observation.state"].shape == (12,)
-    assert ds[0]["action"].shape == (12,)
-    assert ds[0]["observation.images.front"].shape == (3, 32, 48)
-    assert torch.allclose(
-        ds[5]["observation.state"],
-        torch.tensor(_state_oracle(0.25, 12), dtype=torch.float32),
-        atol=1e-5,
-    )
-    assert torch.allclose(
-        ds[5]["action"],
-        torch.tensor(_action_oracle(0.25, 12), dtype=torch.float32),
-        atol=1e-5,
-    )
-
-
-def test_so101_json_in_wire_frame_exports_cleanly(tmp_path: Path) -> None:
-    """Verify compatibility with cerulion.so101.NativeTopicAdapter(use_typed_schema=False)."""
-    mcap_path = tmp_path / "so101_json_wire.mcap"
-    base_ns = 1_750_000_000_000_000_000
-    wire_hdr = struct.Struct("<QIIIIQQ")
-
-    def build_json_wire_frame(payload_dict: dict, ts_ns: int, seq: int) -> bytes:
-        body = json.dumps(payload_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        return (
-            wire_hdr.pack(
-                SO101_JSON_SCHEMA_HASH,
-                WIRE_HEADER_V2_SIZE + len(body),
-                0,
-                0,
-                seq,
-                ts_ns,
-                0,
-            )
-            + body
-        )
-
-    js_desc = SchemaDescriptor(2, DEFAULT_HASH_RECIPE, SO101_JSON_SCHEMA_HASH, 0, 2).encode()
-    with mcap_path.open("wb") as f:
-        writer = McapWriter(f, compression=CompressionType.NONE)
-        writer.start(profile="cerulion", library="cerulion_so101_json_test")
-        sid = writer.register_schema("sensor_msgs/JointState", CERULION_SCHEMA_ENCODING, js_desc)
-        st_ch = writer.register_channel("/so101/joint_states", CERULION_SCHEMA_ENCODING, sid)
-        act_ch = writer.register_channel("/so101/joint_commands", CERULION_SCHEMA_ENCODING, sid)
-
-        for i in range(6):  # 0.0s .. 0.5s at 10 Hz
-            t_s = i / 10.0
-            ts_ns = base_ns + round(t_s * 1_000_000_000)
-            writer.add_message(
-                st_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=build_json_wire_frame(
-                    {
-                        "stamp_ns": ts_ns,
-                        "frame_id": "so101_base",
-                        "name": list(SO101_JOINTS),
-                        "position": _state_oracle(t_s, 6).tolist(),
-                        "velocity": [],
-                        "effort": [],
-                    },
-                    ts_ns,
-                    i,
-                ),
-            )
-            writer.add_message(
-                act_ch,
-                log_time=ts_ns,
-                publish_time=ts_ns,
-                data=build_json_wire_frame(
-                    {
-                        "stamp_ns": ts_ns,
-                        "frame_id": "so101_base",
-                        "name": list(SO101_JOINTS),
-                        "position": _action_oracle(t_s, 6).tolist(),
-                        "velocity": [],
-                        "effort": [],
-                    },
-                    ts_ns,
-                    i,
-                ),
-            )
-        writer.finish()
-
-    out_dir = tmp_path / "lerobot_so101_json"
-    result = export_mcap_to_lerobot(
-        mcap_path,
-        ExportConfig(
-            repo_id="local/so101-json",
-            output_dir=out_dir,
-            use_videos=False,
-            resampling=ResamplingPolicy(fps=10),
-        ),
-    )
-    assert result.total_frames == 6
-    ds = LeRobotDataset(repo_id="local/so101-json", root=out_dir)
-    assert len(ds) == 6
-    assert torch.allclose(
-        ds[3]["observation.state"],
-        torch.tensor(_state_oracle(0.3, 6), dtype=torch.float32),
-        atol=1e-5,
-    )
-    assert torch.allclose(
-        ds[3]["action"],
-        torch.tensor(_action_oracle(0.3, 6), dtype=torch.float32),
-        atol=1e-5,
-    )
-
-
-def test_multi_episode_export_preserves_episode_boundaries(tmp_path: Path) -> None:
-    ep0 = tmp_path / "ep0.mcap"
-    ep1 = tmp_path / "ep1.mcap"
-    _write_so101_cerulion_mcap(ep0, duration_s=0.4, base_ns=1_000_000_000_000)
-    _write_so101_cerulion_mcap(ep1, duration_s=0.6, base_ns=2_000_000_000_000)
-
-    out_dir = tmp_path / "lerobot_multi"
-    result = export_recordings_to_lerobot(
-        [ep0, ep1],
-        ExportConfig(
-            repo_id="local/so101-multi",
-            output_dir=out_dir,
-            use_videos=False,
-            resampling=ResamplingPolicy(fps=10),
-        ),
-        tasks=["grasp cube", "place cube"],
-    )
-    assert result.num_episodes == 2
-    assert result.episode_frame_counts == (5, 7)
-    assert result.total_frames == 12
-
-    ds = LeRobotDataset(repo_id="local/so101-multi", root=out_dir)
-    assert ds.num_episodes == 2
-    assert len(ds) == 12
-    assert ds[4]["episode_index"].item() == 0
-    assert ds[5]["episode_index"].item() == 1
-    assert ds[5]["frame_index"].item() == 0
-    # First frame of episode 1 starts at local t=0.0.
-    assert torch.allclose(
-        ds[5]["observation.state"],
-        torch.tensor(_state_oracle(0.0, 6), dtype=torch.float32),
-        atol=1e-5,
-    )
-
-
-def test_resampling_modes_oracle_and_tie_breaking(tmp_path: Path) -> None:
-    """Verify linear, nearest (tie breaks to earlier sample), and previous modes."""
-    mcap_path = tmp_path / "resample_oracle.mcap"
-    base_ns = 1_000_000_000
-    js_desc = SchemaDescriptor(2, DEFAULT_HASH_RECIPE, 0x1111, 0, 2).encode()
-
-    # Samples at t = 0.0s (val=0.0) and t = 0.2s (val=10.0).
-    # Grid at fps=10 samples t = 0.0s, 0.1s (exact midpoint!), 0.2s.
-    with mcap_path.open("wb") as f:
-        writer = McapWriter(f, compression=CompressionType.NONE)
-        writer.start(profile="cerulion", library="oracle")
-        sid = writer.register_schema("sensor_msgs/JointState", CERULION_SCHEMA_ENCODING, js_desc)
-        st_ch = writer.register_channel("/so101/joint_states", CERULION_SCHEMA_ENCODING, sid)
-        act_ch = writer.register_channel("/so101/joint_commands", CERULION_SCHEMA_ENCODING, sid)
-
-        for idx, (t_ns, st_v, act_v) in enumerate(
-            [
-                (base_ns, 0.0, 100.0),
-                (base_ns + 200_000_000, 10.0, 200.0),
-            ]
-        ):
-            writer.add_message(
-                st_ch,
-                log_time=t_ns,
-                publish_time=t_ns,
-                data=encode_joint_state_wire(
-                    JointStateMessage(
-                        timestamp_ns=t_ns,
-                        frame_id="",
-                        names=("j0",),
-                        positions=np.array([st_v], dtype=np.float64),
-                        velocities=np.empty(0, dtype=np.float64),
-                        efforts=np.empty(0, dtype=np.float64),
-                    ),
-                    schema_hash=0x1111,
-                    sequence=idx,
-                ),
-            )
-            writer.add_message(
-                act_ch,
-                log_time=t_ns,
-                publish_time=t_ns,
-                data=encode_joint_state_wire(
-                    JointStateMessage(
-                        timestamp_ns=t_ns,
-                        frame_id="",
-                        names=("j0",),
-                        positions=np.array([act_v], dtype=np.float64),
-                        velocities=np.empty(0, dtype=np.float64),
-                        efforts=np.empty(0, dtype=np.float64),
-                    ),
-                    schema_hash=0x1111,
-                    sequence=idx,
-                ),
-            )
-        writer.finish()
-
-    streams = read_cerulion_mcap(mcap_path)
-
-    ep_linear = resample_episode(
-        streams, ResamplingPolicy(fps=10, state_mode="linear", action_mode="linear")
-    )
-    np.testing.assert_allclose(ep_linear.states[:, 0], [0.0, 5.0, 10.0], atol=1e-6)
-    np.testing.assert_allclose(ep_linear.actions[:, 0], [100.0, 150.0, 200.0], atol=1e-6)
-
-    ep_nearest = resample_episode(
-        streams, ResamplingPolicy(fps=10, state_mode="nearest", action_mode="nearest")
-    )
-    # At exact midpoint t=0.1s, tie breaks deterministically to earlier sample (0.0 / 100.0).
-    np.testing.assert_allclose(ep_nearest.states[:, 0], [0.0, 0.0, 10.0], atol=1e-6)
-    np.testing.assert_allclose(ep_nearest.actions[:, 0], [100.0, 100.0, 200.0], atol=1e-6)
-
-    ep_prev = resample_episode(
-        streams, ResamplingPolicy(fps=10, state_mode="previous", action_mode="previous")
-    )
-    np.testing.assert_allclose(ep_prev.states[:, 0], [0.0, 0.0, 10.0], atol=1e-6)
-    np.testing.assert_allclose(ep_prev.actions[:, 0], [100.0, 100.0, 200.0], atol=1e-6)
-
-
-def test_determinism_two_exports_match_exactly(tmp_path: Path) -> None:
-    mcap_path = tmp_path / "det.mcap"
-    _write_so101_cerulion_mcap(mcap_path, duration_s=0.5)
-
-    out_a = tmp_path / "det_a"
-    out_b = tmp_path / "det_b"
-    cfg_a = ExportConfig(
-        repo_id="local/det",
-        output_dir=out_a,
-        use_videos=False,
-        resampling=ResamplingPolicy(fps=15),
-    )
-    cfg_b = ExportConfig(
-        repo_id="local/det",
-        output_dir=out_b,
-        use_videos=False,
-        resampling=ResamplingPolicy(fps=15),
-    )
-    res_a = export_mcap_to_lerobot(mcap_path, cfg_a)
-    res_b = export_mcap_to_lerobot(mcap_path, cfg_b)
-    assert res_a.total_frames == res_b.total_frames
-
-    ds_a = LeRobotDataset(repo_id="local/det", root=out_a)
-    ds_b = LeRobotDataset(repo_id="local/det", root=out_b)
-    assert len(ds_a) == len(ds_b)
-    for k in range(len(ds_a)):
-        assert torch.equal(ds_a[k]["observation.state"], ds_b[k]["observation.state"])
-        assert torch.equal(ds_a[k]["action"], ds_b[k]["action"])
-
-
-def test_v1_wire_header_decoding() -> None:
-    """Confirm v1 32-byte wire headers decode cleanly."""
-    v2_frame = encode_joint_state_wire(
-        JointStateMessage(
-            timestamp_ns=42_000_000,
-            frame_id="arm",
-            names=("a", "b"),
-            positions=np.array([1.25, -2.5], dtype=np.float64),
-            velocities=np.empty(0, dtype=np.float64),
-            efforts=np.empty(0, dtype=np.float64),
-        ),
-        schema_hash=0x9999,
-        sequence=7,
-    )
-    # Strip step_tag (bytes 32..40) and adjust total_size and offset_table_offset by -8.
-    schema_hash, total_size, ot_off, ot_cnt, seq, ts_ns, _step = struct.unpack_from(
-        "<QIIIIQQ", v2_frame, 0
-    )
-    v1_hdr = struct.pack(
-        "<QIIIIQ",
-        schema_hash,
-        total_size - 8,
-        ot_off - 8,
-        ot_cnt,
-        seq,
-        ts_ns,
-    )
-    assert len(v1_hdr) == WIRE_HEADER_V1_SIZE
-    v1_frame = v1_hdr + v2_frame[WIRE_HEADER_V2_SIZE:]
-    decoded = decode_joint_state_wire(v1_frame, wire_header_version=1)
-    assert decoded.timestamp_ns == 42_000_000
-    assert decoded.frame_id == "arm"
-    assert decoded.names == ("a", "b")
-    np.testing.assert_allclose(decoded.positions, [1.25, -2.5])
-
-
-def test_error_arms_non_overlapping_and_existing_output(tmp_path: Path) -> None:
-    mcap_path = tmp_path / "disjoint.mcap"
-    js_desc = SchemaDescriptor(2, DEFAULT_HASH_RECIPE, 0x2222, 0, 2).encode()
-    with mcap_path.open("wb") as f:
-        writer = McapWriter(f, compression=CompressionType.NONE)
-        writer.start(profile="cerulion", library="err_test")
-        sid = writer.register_schema("sensor_msgs/JointState", CERULION_SCHEMA_ENCODING, js_desc)
-        st_ch = writer.register_channel("/so101/joint_states", CERULION_SCHEMA_ENCODING, sid)
-        act_ch = writer.register_channel("/so101/joint_commands", CERULION_SCHEMA_ENCODING, sid)
-        # Disjoint time ranges: state at t=1s, action at t=5s.
-        writer.add_message(
-            st_ch,
-            log_time=1_000_000_000,
-            publish_time=1_000_000_000,
-            data=encode_joint_state_wire(
-                JointStateMessage(1_000_000_000, "", ("j0",), np.array([0.0]), np.empty(0), np.empty(0)),
-                schema_hash=0x2222,
-            ),
-        )
-        writer.add_message(
-            act_ch,
-            log_time=5_000_000_000,
-            publish_time=5_000_000_000,
-            data=encode_joint_state_wire(
-                JointStateMessage(5_000_000_000, "", ("j0",), np.array([1.0]), np.empty(0), np.empty(0)),
-                schema_hash=0x2222,
-            ),
-        )
-        writer.finish()
-
-    with pytest.raises(ValueError, match="no overlapping time window"):
-        export_mcap_to_lerobot(
-            mcap_path,
-            ExportConfig(repo_id="local/err", output_dir=tmp_path / "out_disjoint"),
-        )
-
-    existing_dir = tmp_path / "already_exists"
-    existing_dir.mkdir()
-    with pytest.raises(FileExistsError, match="already exists"):
-        export_mcap_to_lerobot(
-            mcap_path,
-            ExportConfig(repo_id="local/err", output_dir=existing_dir, overwrite=False),
-        )
-
-
-def test_cli_end_to_end(tmp_path: Path) -> None:
-    mcap_path = tmp_path / "cli_so101.mcap"
-    _write_so101_cerulion_mcap(mcap_path, duration_s=0.4)
     out_dir = tmp_path / "cli_out"
-
-    proc = subprocess.run(
+    rc = cli_main(
         [
-            sys.executable,
-            "-m",
-            "cerulion_lerobot_export",
             "--input",
-            str(mcap_path),
+            str(bag_path),
             "--output",
             str(out_dir),
-            "--repo-id",
-            "local/so101-cli",
             "--fps",
-            "10",
+            "30",
             "--robot-type",
-            "so101",
-            "--task",
-            "cli smoke test",
-            "--state-topic",
-            "/so101/joint_states",
-            "--action-topic",
-            "/so101/joint_commands",
-            "--camera",
-            "top=/so101/camera/top/image_raw",
+            "go2",
             "--no-videos",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
+        ]
     )
-    payload = json.loads(proc.stdout)
-    assert payload["codebase_version"] == "v3.0"
-    assert payload["num_episodes"] == 1
-    assert payload["total_frames"] == 5
-    assert payload["camera_keys"] == ["observation.images.top"]
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["pairing"] == "time"
+    assert report["timestamp_source"] == "log_time"
+    assert report["held_action_frames"] == 0
+    assert report["num_episodes"] == 1
 
-    ds = LeRobotDataset(repo_id="local/so101-cli", root=out_dir)
-    assert len(ds) == 5
-    assert ds[0]["observation.images.top"].shape == (3, 32, 48)
+    # Expected CLI error: missing file -> one clear line on stderr, no traceback.
+    rc_err = cli_main(
+        [
+            "--input",
+            str(tmp_path / "does_not_exist.mcap"),
+            "--output",
+            str(tmp_path / "unused"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_err == 2
+    assert captured.out == ""
+    err_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert len(err_lines) == 1
+    assert err_lines[0].startswith("error: ")
+    assert "Traceback" not in captured.err
