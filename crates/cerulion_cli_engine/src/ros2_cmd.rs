@@ -1773,6 +1773,13 @@ pub fn ament_prefix_path(lib_dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
+const STAGING_DIR_PREFIX: &str = ".staging-";
+#[cfg(unix)]
+const STAGING_LINK_PREFIX: &str = ".rmw-link-";
+#[cfg(unix)]
+const STAGING_LOCK_SUFFIX: &str = ".lock";
+
+#[cfg(unix)]
 fn next_staging_id() -> (u32, u64, u64) {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -1788,14 +1795,154 @@ fn next_staging_id() -> (u32, u64, u64) {
 }
 
 #[cfg(unix)]
-fn replace_link_atomically(staged_lib: &Path, target: &Path, link: &Path) -> std::io::Result<()> {
-    let (pid, seq, token) = next_staging_id();
-    let tmp_link = staged_lib.join(format!(".{RMW_LIB_FILENAME}.{pid}.{seq}.{token:016x}"));
-    std::os::unix::fs::symlink(target, &tmp_link)?;
-    if let Err(e) = std::fs::rename(&tmp_link, link) {
-        let _ = std::fs::remove_file(&tmp_link);
-        return Err(e);
+fn same_inode(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
+#[cfg(unix)]
+fn remove_staging_path(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
     }
+}
+
+/// Exclusive kernel-released lease (`flock`) protecting an in-progress hidden
+/// staging entry. Acquired and inode-verified BEFORE the entry is created, and
+/// unlinked/released ONLY AFTER the entry is renamed away or deleted, so a
+/// sweeper can tell live builders from killed ones without relying on PIDs.
+#[cfg(unix)]
+struct StagingLease {
+    entry_path: PathBuf,
+    lock_path: PathBuf,
+    committed: bool,
+    _lock_file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl StagingLease {
+    fn acquire(dir: &Path, entry_prefix: &str) -> std::io::Result<Self> {
+        for _ in 0..8 {
+            let (pid, seq, token) = next_staging_id();
+            let entry_name = format!("{entry_prefix}{pid}-{seq}-{token:016x}");
+            let entry_path = dir.join(&entry_name);
+            let lock_path = dir.join(format!("{entry_name}{STAGING_LOCK_SUFFIX}"));
+            let file = match std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => continue,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(e);
+                }
+            }
+            if !same_inode(&file, &lock_path) {
+                continue;
+            }
+            return Ok(Self {
+                entry_path,
+                lock_path,
+                committed: false,
+                _lock_file: file,
+            });
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not acquire a unique staging lease",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.entry_path
+    }
+
+    fn mark_committed(&mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        if !self.committed {
+            remove_staging_path(&self.entry_path);
+        }
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Best-effort cleanup of leftover hidden staging entries from killed runs.
+/// Skips any entry whose companion `.lock` file is still locked (or cannot be
+/// locked), so live builders are never disturbed. On a clean directory this is
+/// a single `read_dir` with no extra syscalls.
+#[cfg(unix)]
+fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut candidates = std::collections::BTreeSet::new();
+    for entry in read_dir.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with(entry_prefix) {
+            continue;
+        }
+        let base = name.strip_suffix(STAGING_LOCK_SUFFIX).unwrap_or(&name);
+        candidates.insert(base.to_string());
+    }
+    for base in candidates {
+        let entry_path = dir.join(&base);
+        let lock_path = dir.join(format!("{base}{STAGING_LOCK_SUFFIX}"));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(lock_file) => {
+                if lock_file.try_lock().is_err() {
+                    continue;
+                }
+                if !same_inode(&lock_file, &lock_path) {
+                    continue;
+                }
+                remove_staging_path(&entry_path);
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                remove_staging_path(&entry_path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn replace_link_atomically(staged_lib: &Path, target: &Path, link: &Path) -> std::io::Result<()> {
+    let mut lease = StagingLease::acquire(staged_lib, STAGING_LINK_PREFIX)?;
+    std::os::unix::fs::symlink(target, lease.path())?;
+    std::fs::rename(lease.path(), link)?;
+    lease.mark_committed();
     Ok(())
 }
 
@@ -1825,51 +1972,61 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
         };
 
         // Fast path: prefix is already staged with the expected symlink.
+        // Still run best-effort cleanup so leftovers from a killed concurrent
+        // run do not linger once the prefix is already valid.
         if std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+            sweep_stale_entries(&staged_lib, STAGING_LINK_PREFIX);
             return Ok(prefix);
         }
 
         std::fs::create_dir_all(state_dir).map_err(stage_err)?;
 
-        // Stage a complete prefix in a hidden sibling directory and publish it
-        // in one rename so concurrent callers never observe a half-built prefix
-        // and dot-prefixed temp dirs never match `prefix-*` globs after a crash.
-        let (pid, seq, token) = next_staging_id();
-        let tmp_prefix = state_dir.join(format!(".staging-{pid}-{seq}-{token:016x}"));
-        let tmp_lib = tmp_prefix.join("lib");
-        let tmp_link = tmp_lib.join(RMW_LIB_FILENAME);
-        let build_result = std::fs::create_dir_all(&tmp_lib)
-            .and_then(|()| std::os::unix::fs::symlink(&target, &tmp_link));
-        if let Err(e) = build_result {
-            let _ = std::fs::remove_dir_all(&tmp_prefix);
-            return Err(stage_err(e));
-        }
+        // Stage a complete prefix under an exclusive lockfile lease in a hidden
+        // sibling directory and publish it in one rename so concurrent callers
+        // never observe a half-built prefix and dot-prefixed temp dirs never
+        // match `prefix-*` globs after a crash.
+        let published = {
+            let mut lease =
+                StagingLease::acquire(state_dir, STAGING_DIR_PREFIX).map_err(stage_err)?;
+            let tmp_lib = lease.path().join("lib");
+            let tmp_link = tmp_lib.join(RMW_LIB_FILENAME);
+            std::fs::create_dir_all(&tmp_lib)
+                .and_then(|()| std::os::unix::fs::symlink(&target, &tmp_link))
+                .map_err(stage_err)?;
 
-        match std::fs::rename(&tmp_prefix, &prefix) {
-            Ok(()) => return Ok(prefix),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                let _ = std::fs::remove_dir_all(&tmp_prefix);
+            match std::fs::rename(lease.path(), &prefix) {
+                Ok(()) => {
+                    lease.mark_committed();
+                    true
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    false
+                }
+                Err(e) => return Err(stage_err(e)),
             }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp_prefix);
-                return Err(stage_err(e));
-            }
+        };
+
+        if published {
+            sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+            return Ok(prefix);
         }
 
         // Another caller published `prefix`, or an older/crashed run left a
         // partial or stale prefix behind. Re-check first; if still missing or
         // stale, repair `lib/<rmw>` via temp symlink + rename so a live symlink
         // is never unlinked out from under another process.
-        if std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
-            return Ok(prefix);
+        if !std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
+            replace_link_atomically(&staged_lib, &target, &link).map_err(stage_err)?;
         }
-        std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
-        replace_link_atomically(&staged_lib, &target, &link).map_err(stage_err)?;
+        sweep_stale_entries(state_dir, STAGING_DIR_PREFIX);
+        sweep_stale_entries(&staged_lib, STAGING_LINK_PREFIX);
         Ok(prefix)
     }
 }

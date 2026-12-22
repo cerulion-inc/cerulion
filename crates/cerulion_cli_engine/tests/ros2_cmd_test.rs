@@ -4087,6 +4087,286 @@ fn staging_recovers_partial_and_stale_prefixes_under_concurrency() {
     assert_eq!(std::fs::read_link(&link4).expect("link"), expected_target);
 }
 
+/// Leftover hidden staging dirs and repair symlinks from a killed run (whose
+/// kernel locks were released on process death) are removed by a later run,
+/// including on the fast path when the prefix is already valid.
+#[cfg(unix)]
+#[test]
+fn staging_cleans_up_dead_leftovers_even_when_prefix_is_valid() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = root.path().join("state");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+
+    let prefix = stage_ament_prefix_under(&state, &lib).expect("initial stage");
+    let staged_lib = prefix.join("lib");
+
+    // Simulate a killed builder: lockfiles exist and were locked then released
+    // (as the kernel does on SIGKILL), leaving both a hidden staging dir and a
+    // hidden repair symlink behind.
+    let dead_dir = state.join(".staging-99999-0-deadbeef00000000");
+    let dead_dir_lock = state.join(".staging-99999-0-deadbeef00000000.lock");
+    {
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&dead_dir_lock)
+            .expect("create dead dir lock");
+        f.try_lock().expect("lock dead dir");
+        std::fs::create_dir_all(dead_dir.join("lib")).expect("create dead dir");
+        std::os::unix::fs::symlink(
+            lib.join(RMW_LIB_FILENAME),
+            dead_dir.join("lib").join(RMW_LIB_FILENAME),
+        )
+        .expect("dead dir link");
+    }
+
+    let dead_link = staged_lib.join(".rmw-link-99999-0-deadbeef00000000");
+    let dead_link_lock = staged_lib.join(".rmw-link-99999-0-deadbeef00000000.lock");
+    {
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&dead_link_lock)
+            .expect("create dead link lock");
+        f.try_lock().expect("lock dead link");
+        std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &dead_link)
+            .expect("create dead link");
+    }
+
+    // Prefix is already valid (fast path): cleanup must still sweep the dead
+    // leftovers.
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("fast path"),
+        prefix
+    );
+    assert!(!dead_dir.exists(), "dead staging dir must be removed");
+    assert!(
+        !dead_dir_lock.exists(),
+        "dead staging dir lock must be removed"
+    );
+    assert!(
+        std::fs::symlink_metadata(&dead_link).is_err(),
+        "dead repair symlink must be removed"
+    );
+    assert!(
+        !dead_link_lock.exists(),
+        "dead repair symlink lock must be removed"
+    );
+}
+
+/// An in-progress staging dir or repair symlink whose companion lockfile is
+/// still held by a live builder survives another run's cleanup, and is cleaned
+/// up once that lock is released.
+#[cfg(unix)]
+#[test]
+fn staging_cleanup_preserves_in_progress_live_staging_entries() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = root.path().join("state");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+
+    let prefix = stage_ament_prefix_under(&state, &lib).expect("initial stage");
+    let staged_lib = prefix.join("lib");
+
+    // Hold live exclusive flock leases on both a hidden staging dir and a
+    // hidden repair symlink.
+    let live_dir = state.join(".staging-live-0-cafe000000000001");
+    let live_dir_lock_path = state.join(".staging-live-0-cafe000000000001.lock");
+    let live_dir_lock = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&live_dir_lock_path)
+        .expect("create live dir lock");
+    live_dir_lock.try_lock().expect("lock live dir");
+    std::fs::create_dir_all(live_dir.join("lib")).expect("create live dir");
+
+    let live_link = staged_lib.join(".rmw-link-live-0-cafe000000000002");
+    let live_link_lock_path = staged_lib.join(".rmw-link-live-0-cafe000000000002.lock");
+    let live_link_lock = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&live_link_lock_path)
+        .expect("create live link lock");
+    live_link_lock.try_lock().expect("lock live link");
+    std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &live_link).expect("create live link");
+
+    // Another run's cleanup must leave both live entries untouched.
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("concurrent run"),
+        prefix
+    );
+    assert!(live_dir.is_dir(), "live staging dir must survive cleanup");
+    assert!(
+        live_dir_lock_path.exists(),
+        "live dir lock must survive cleanup"
+    );
+    assert!(
+        std::fs::symlink_metadata(&live_link).is_ok(),
+        "live repair symlink must survive cleanup"
+    );
+    assert!(
+        live_link_lock_path.exists(),
+        "live link lock must survive cleanup"
+    );
+
+    // Once the live locks are released (builder dies), the next run cleans
+    // everything up.
+    drop(live_dir_lock);
+    drop(live_link_lock);
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("post-death cleanup"),
+        prefix
+    );
+    assert!(!live_dir.exists(), "released staging dir must be cleaned");
+    assert!(
+        !live_dir_lock_path.exists(),
+        "released dir lock must be cleaned"
+    );
+    assert!(
+        std::fs::symlink_metadata(&live_link).is_err(),
+        "released repair symlink must be cleaned"
+    );
+    assert!(
+        !live_link_lock_path.exists(),
+        "released link lock must be cleaned"
+    );
+}
+
+/// Helper invoked as a child process by
+/// `staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process`.
+/// Acquires an exclusive flock on `<base>.lock`, creates `<base>/lib`, signals
+/// readiness on stdout, then blocks on stdin until EOF or SIGKILL.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn staging_lease_child_helper() {
+    use std::io::{Read, Write};
+
+    let Ok(dir) = std::env::var("CER_TEST_LEASE_DIR") else {
+        return;
+    };
+    let base = std::env::var("CER_TEST_LEASE_BASE").expect("CER_TEST_LEASE_BASE");
+    let dir_path = Path::new(&dir);
+    let lock_path = dir_path.join(format!("{base}.lock"));
+    let entry_path = dir_path.join(&base);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("create child lock");
+    lock_file.try_lock().expect("lock child lease");
+    std::fs::create_dir_all(entry_path.join("lib")).expect("create child staging dir");
+
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "READY").expect("write ready");
+    stdout.flush().expect("flush ready");
+
+    // Block until parent closes stdin (or SIGKILLs us); hold `lock_file` alive.
+    let mut buf = [0u8; 1];
+    let _ = std::io::stdin().read(&mut buf);
+    drop(lock_file);
+}
+
+/// Real-process test: spawn one live builder next to one builder killed via
+/// SIGKILL partway through staging (synchronised over pipes, no fixed sleeps).
+/// A later `stage_ament_prefix_under` call must remove the killed process's
+/// leftover and leave the live process's staging dir and lockfile untouched.
+#[cfg(unix)]
+#[test]
+fn staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = root.path().join("state");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+
+    let prefix = stage_ament_prefix_under(&state, &lib).expect("initial stage");
+    let exe = std::env::current_exe().expect("current_exe");
+
+    let spawn_builder = |base: &str| {
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "staging_lease_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CER_TEST_LEASE_DIR", &state)
+            .env("CER_TEST_LEASE_BASE", base)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn lease helper");
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read child stdout");
+            assert!(n > 0, "child exited before signalling READY");
+            if line.trim() == "READY" {
+                break;
+            }
+        }
+        (child, reader)
+    };
+
+    let live_base = ".staging-live-proc-0000000000000001";
+    let dead_base = ".staging-dead-proc-0000000000000002";
+    let (mut live_child, _live_stdout) = spawn_builder(live_base);
+    let (mut dead_child, _dead_stdout) = spawn_builder(dead_base);
+
+    // SIGKILL the dead builder and reap it so the kernel releases its flock.
+    dead_child.kill().expect("sigkill dead builder");
+    let _ = dead_child.wait().expect("wait dead builder");
+
+    // A later run sweeps the killed builder's leftover and leaves the live
+    // builder's staging dir + lockfile alone.
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("cleanup run"),
+        prefix
+    );
+    assert!(
+        !state.join(dead_base).exists(),
+        "SIGKILLed builder's staging dir must be removed"
+    );
+    assert!(
+        !state.join(format!("{dead_base}.lock")).exists(),
+        "SIGKILLed builder's lockfile must be removed"
+    );
+    assert!(
+        state.join(live_base).is_dir(),
+        "live builder's staging dir must survive cleanup"
+    );
+    assert!(
+        state.join(format!("{live_base}.lock")).exists(),
+        "live builder's lockfile must survive cleanup"
+    );
+
+    // Let the live builder exit, then verify the next run cleans up its files.
+    drop(live_child.stdin.take());
+    let status = live_child.wait().expect("wait live builder");
+    assert!(status.success(), "live builder exited cleanly: {status}");
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("final cleanup"),
+        prefix
+    );
+    assert!(!state.join(live_base).exists());
+    assert!(!state.join(format!("{live_base}.lock")).exists());
+}
+
 // ── Classification ──────────────────────────────────────────────────────────
 
 /// The exec-failure classification: `NotFound` = ros2 not on PATH (127);
