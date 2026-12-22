@@ -668,7 +668,7 @@ impl ServiceServer {
                 let slice_len = std::env::var("CERULION_REPRO_SVC_SLICE_LEN")
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok())
-                    .and_then(MaxSliceLen::new)
+                    .and_then(MaxSliceLen::try_new)
                     .unwrap_or(self.reply_max_slice_len);
                 // Explicit single-writer reply-topic
                 // provisioning (the role is known here, never sniffed from the name).

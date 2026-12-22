@@ -439,7 +439,7 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
         let _ = (site, shm_prefix);
         return;
     }
-    if site == PoolAdviseSite::Publisher
+    if matches!(site, PoolAdviseSite::Publisher)
         && std::env::var_os("CERULION_REPRO_SKIP_MADVISE").is_some()
     {
         return;
@@ -483,7 +483,7 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
             dontfork_ns += t1.elapsed().as_nanos();
         }
     }
-    if repro_timing && site == PoolAdviseSite::Publisher {
+    if repro_timing && matches!(site, PoolAdviseSite::Publisher) {
         eprintln!(
             "[REPRO_SHM] vmas={} advised={} read_maps_us={} nohuge_us={} dontfork_us={} total_us={}",
             ranges.len(),
