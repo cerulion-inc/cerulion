@@ -1,0 +1,96 @@
+name: distro lookup graph humble proof
+
+on:
+  push:
+    branches: [ci/distro-lookup-graph-humble]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  proof:
+    name: Build 31153d44 and local fix, test, mutate, and run humble graph A/B/C + Item 1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build AFTER (local fix), run clippy, tests, and Item 2 mutation check
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/art/before /tmp/art/after
+          git rev-parse HEAD
+          cargo build --locked -p cerulion_cli -p cerulion_heaphook
+          cp target/debug/cerulion target/debug/libcerulion_heaphook.so /tmp/art/after/
+          {
+            cargo fmt --all -- --check
+            cargo clippy --locked -p cerulion_cli_engine --all-targets -- -D warnings
+            cargo test --locked -p cerulion_cli_engine --lib doctor::ros
+            cargo test --locked -p cerulion_cli_engine --test ros2_cmd_test
+          } 2>&1 | tee /tmp/art/tests.log
+          # Item 2 mutation test: force Jazzy (Some(_)) to pick humble_system_dir when Humble lib exists
+          python3 - <<'PY'
+          p = "crates/cerulion_cli_engine/src/ros2_cmd.rs"
+          s = open(p).read()
+          old = "        Some(_) => exe_dir.to_path_buf(),"
+          new = "        Some(_) => if humble_system_dir.join(RMW_LIB_FILENAME).exists() { humble_system_dir.to_path_buf() } else { exe_dir.to_path_buf() },"
+          assert old in s, "mutation target not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          PY
+          set +e
+          cargo test --locked -p cerulion_cli_engine --test ros2_cmd_test jazzy_selects_jazzy_dir_even_when_humble_library_is_installed 2>&1 | tee /tmp/art/mutation.log
+          mut_rc=${PIPESTATUS[0]}
+          set -e
+          echo "MUTATION_TEST_EXIT=$mut_rc" | tee -a /tmp/art/mutation.log
+          git checkout -- crates/cerulion_cli_engine/src/ros2_cmd.rs
+          if [ "$mut_rc" -eq 0 ]; then
+            echo "ERROR: mutation survived!" >&2
+            exit 1
+          fi
+      - name: Build BEFORE (31153d44) and native timer node
+        run: |
+          set -euo pipefail
+          cp ci-graph/talk_listen.yaml /tmp/art/talk_listen.yaml
+          cp ci-graph/graph-humble.sh /tmp/art/graph-humble.sh
+          git checkout --detach 31153d442943a4628c708880caf1fab94b83fbd2
+          git rev-parse HEAD
+          cargo build --locked -p cerulion_cli -p cerulion_heaphook
+          cp target/debug/cerulion target/debug/libcerulion_heaphook.so /tmp/art/before/
+          sha256sum /tmp/art/before/* /tmp/art/after/*
+          cp /tmp/art/talk_listen.yaml examples/basic_timer/graphs/talk_listen.yaml
+          cd examples/basic_timer
+          /tmp/art/before/cerulion node build timer
+          cd ../..
+          cp -a examples/basic_timer /tmp/art/ws
+      - name: Download libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 50970304339 -R cerulion-inc/cerulion -n rmw-jazzy-so -D /tmp/art/jazzy
+          gh run download 50969822515 -R cerulion-inc/cerulion -n rmw-humble-x86_64-unknown-linux-gnu -D /tmp/art/humble
+      - name: Run in ros:humble-ros-base with demo_nodes_cpp
+        run: |
+          set -euo pipefail
+          docker run --rm -v /tmp/art:/artifacts ros:humble-ros-base bash -c '
+            set -e
+            apt-get update -qq >/dev/null
+            apt-get install -y -qq ros-humble-demo-nodes-cpp >/dev/null
+            bash /artifacts/graph-humble.sh 2>&1 | tee /artifacts/graph-humble.log
+          '
+      - name: Upload logs and captured outputs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distro-lookup-graph-humble-proof
+          path: |
+            /tmp/art/graph-humble.log
+            /tmp/art/tests.log
+            /tmp/art/mutation.log
+            /tmp/art/out/
+          if-no-files-found: warn

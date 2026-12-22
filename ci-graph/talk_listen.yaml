@@ -1,0 +1,21 @@
+args:
+  step: 2
+prefix: basic_timer
+nodes:
+  - id: timer
+    type: timer
+    params:
+      step: ${step}
+    outputs:
+      - name: count
+        schema: std_msgs/Int32
+
+  - id: talker
+    ros2:
+      package: demo_nodes_cpp
+      executable: talker
+
+  - id: listener
+    ros2:
+      package: demo_nodes_cpp
+      executable: listener
