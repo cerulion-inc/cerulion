@@ -1059,6 +1059,91 @@ fn oversized_log_is_refused_and_later_logs_arrive(transient_local: bool) {
         assert_eq!(got.name.size, 64);
         assert!(got.name.matches_pattern(), "normal log arrived damaged");
 
+        // The same over-limit log, sent as a serialized frame the way bag
+        // playback sends it, must be refused with the same error text.
+        if !transient_local {
+            let mut big_frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
+            big_frame.allocator = ffi::default_allocator();
+            assert_eq!(
+                rmw_serialize(&big as *const CLog as *const c_void, ts, &mut big_frame),
+                RMW_RET_OK,
+                "rmw_serialize of the over-limit log"
+            );
+            let frame_len = big_frame.buffer_length;
+            assert!(frame_len > MIB, "serialized log frame must be over 1 MiB");
+            let ret = rmw_publish_serialized_message(publisher, &big_frame, std::ptr::null_mut());
+            assert_ne!(
+                ret, RMW_RET_OK,
+                "a serialized /rosout frame over 1 MiB must be refused"
+            );
+            let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+            let want = format!(
+                "message of {frame_len} bytes on topic '{topic_str}' (rcl_interfaces/Log) exceeds this publisher's slice ceiling of {MIB} bytes. Set CERULION_RMW_SLICE_CEILING=rcl_interfaces/Log:{frame_len} to at least {frame_len} bytes and restart the process."
+            );
+            assert_eq!(
+                err, want,
+                "serialized refusal must carry the over-limit text"
+            );
+            assert_eq!(
+                drain(sub, empty_log),
+                0,
+                "the refused serialized log must not arrive"
+            );
+            if let Some(dealloc) = big_frame.allocator.deallocate {
+                dealloc(big_frame.buffer as *mut c_void, big_frame.allocator.state);
+            }
+
+            let mut small_frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
+            small_frame.allocator = ffi::default_allocator();
+            assert_eq!(
+                rmw_serialize(&small as *const CLog as *const c_void, ts, &mut small_frame),
+                RMW_RET_OK,
+                "rmw_serialize of the normal log"
+            );
+            assert!(
+                small_frame.buffer_length < MIB,
+                "serialized normal log must be under 1 MiB"
+            );
+            assert_eq!(
+                rmw_publish_serialized_message(publisher, &small_frame, std::ptr::null_mut()),
+                RMW_RET_OK,
+                "a serialized /rosout frame under 1 MiB must publish after the refusal"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = empty_log();
+            let mut taken = false;
+            while !taken && Instant::now() < deadline {
+                assert_eq!(
+                    rmw_take(
+                        sub,
+                        &mut got as *mut CLog as *mut c_void,
+                        &mut taken,
+                        std::ptr::null_mut()
+                    ),
+                    RMW_RET_OK,
+                    "rmw_take failed"
+                );
+                if !taken {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(
+                taken,
+                "a serialized /rosout frame under 1 MiB must arrive after the refusal"
+            );
+            assert_eq!(got.name.size, 64);
+            assert!(
+                got.name.matches_pattern(),
+                "serialized normal log arrived damaged"
+            );
+            if let Some(dealloc) = small_frame.allocator.deallocate {
+                dealloc(
+                    small_frame.buffer as *mut c_void,
+                    small_frame.allocator.state,
+                );
+            }
+        }
+
         assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
         assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
