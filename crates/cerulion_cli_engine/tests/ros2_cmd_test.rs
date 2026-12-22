@@ -4827,3 +4827,40 @@ fn lib_dir_without_heaphook_warns_naming_folder_without_fallback() {
         "graph path must not fall back to an installed heap hook"
     );
 }
+
+#[test]
+fn humble_refuses_unstamped_library_beside_binary_and_names_humble_package() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("bin");
+    let humble_dir = tmp.path().join("empty-humble-dir");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble");
+    // Unstamped library beside binary (no embedded distro=... bindings=... caps= stamp).
+    std::fs::write(exe_dir.join(RMW_LIB_FILENAME), b"unstamped-so-bytes")
+        .expect("write unstamped stub");
+
+    let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+        None,
+        Some("humble"),
+        Some("2"),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("resolves to humble dir");
+    assert_eq!(
+        dirs.rmw_dir, humble_dir,
+        "unstamped library beside binary must not be used under ROS_DISTRO=humble"
+    );
+    assert_eq!(dirs.hook_dir, exe_dir);
+
+    let msg = cerulion_cli_engine::ros2_cmd::missing_rmw_lib_message_for_distro(
+        "linux",
+        &dirs.rmw_dir.join(RMW_LIB_FILENAME),
+        Some("humble"),
+    );
+    assert!(msg.contains("cerulion-rmw-humble"), "msg: {msg}");
+    assert_eq!(
+        classify(&cerulion_cli_engine::error::CliError::Validation(msg)),
+        EXIT_UNAVAILABLE
+    );
+}

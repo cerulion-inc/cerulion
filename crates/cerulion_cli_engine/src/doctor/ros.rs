@@ -358,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn foxy_and_galactic_are_incompatible_while_lyrical_and_rolling_match() {
+        for (baked, runtime) in [("foxy", "galactic"), ("galactic", "foxy")] {
+            let o = decide_rmw(
+                "linux",
+                Ok(Path::new(LIB)),
+                true,
+                Some(baked),
+                Some(runtime),
+                None,
+            );
+            assert_eq!(o.status, Status::Fail, "{baked} under {runtime} must fail");
+            assert!(o
+                .summary
+                .contains(&format!("built for ROS 2 {baked}, not {runtime}")));
+        }
+        for (baked, runtime) in [("lyrical", "rolling"), ("rolling", "lyrical")] {
+            let o = decide_rmw(
+                "linux",
+                Ok(Path::new(LIB)),
+                true,
+                Some(baked),
+                Some(runtime),
+                None,
+            );
+            assert_eq!(o.status, Status::Pass, "{baked} under {runtime} must pass");
+        }
+    }
+
+    #[test]
     fn macos_is_not_applicable_whatever_the_reading() {
         let o = decide_rmw(
             "macos",

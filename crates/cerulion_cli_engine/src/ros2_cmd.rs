@@ -1620,16 +1620,20 @@ pub fn rmw_distro_compatible(baked: &str, runtime: &str) -> bool {
     if baked.is_empty() || runtime.is_empty() {
         return true;
     }
-    if baked == "vendored-dev" || baked == "era:lyrical" {
+    if baked == "vendored-dev" {
         return matches!(runtime.as_str(), "lyrical" | "rolling");
+    }
+    if let Some(era_token) = baked.strip_prefix("era:") {
+        return match era_token {
+            "jazzy" => runtime == "jazzy",
+            "lyrical" => matches!(runtime.as_str(), "lyrical" | "rolling"),
+            _ => false,
+        };
     }
     baked == runtime
         || matches!(
             (baked.as_str(), runtime.as_str()),
-            ("foxy", "galactic")
-                | ("galactic", "foxy")
-                | ("lyrical", "rolling")
-                | ("rolling", "lyrical")
+            ("lyrical", "rolling") | ("rolling", "lyrical")
         )
 }
 

@@ -76,7 +76,7 @@
 9 crates/cerulion_cli_engine/src/replay_state.rs
 13 crates/cerulion_cli_engine/src/resim_cmd.rs
 2 crates/cerulion_cli_engine/src/robot_cmd.rs
-43 crates/cerulion_cli_engine/src/ros2_cmd.rs
+41 crates/cerulion_cli_engine/src/ros2_cmd.rs
 34 crates/cerulion_cli_engine/src/ros2_graph.rs
 84 crates/cerulion_cli_engine/src/ros2_migrate.rs
 79 crates/cerulion_cli_engine/src/ros_cmd.rs
