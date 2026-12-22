@@ -32,7 +32,7 @@ jobs:
           components: rustfmt, clippy
       - name: fmt, clippy, tests
         run: |
-          set -uo pipefail
+          set +e; set -uo pipefail
           set +u; source /opt/ros/jazzy/setup.bash; set -u
           export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
