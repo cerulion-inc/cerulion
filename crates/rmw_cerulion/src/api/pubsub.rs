@@ -1564,6 +1564,86 @@ unsafe fn capture_struct_output(data: &PublisherData, msg: *const c_void) {
     }
 }
 
+/// The iceoryx2 loan error Display for a loan larger than the publisher's
+/// slice ceiling.
+const EXCEEDS_MAX_LOAN_SIZE: &str = "LoanError::ExceedsMaxLoanSize";
+
+/// Whether a failed loan or publish failed because the frame is larger than
+/// the publisher's slice ceiling, as opposed to any other loan failure.
+fn is_over_ceiling(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Loan { reason, .. } if reason == EXCEEDS_MAX_LOAN_SIZE
+    )
+}
+
+/// The refusal text for a frame larger than its publisher's slice ceiling.
+/// A fixed-layout type gets the first sentence only, because
+/// CERULION_RMW_SLICE_CEILING entries naming a fixed-layout type are ignored.
+fn over_ceiling_message(
+    frame: usize,
+    topic: &str,
+    type_name: &str,
+    ceiling: u32,
+    fixed_layout: bool,
+) -> String {
+    let first = format!(
+        "message of {frame} bytes on topic '{topic}' ({type_name}) exceeds this publisher's slice ceiling of {ceiling} bytes."
+    );
+    if fixed_layout {
+        first
+    } else {
+        format!(
+            "{first} Set CERULION_RMW_SLICE_CEILING={type_name}:{frame} to at least {frame} bytes and restart the process."
+        )
+    }
+}
+
+/// Handle a failed publish loan or raw publish.
+///
+/// When the frame is larger than the publisher's slice ceiling
+/// (LoanError::ExceedsMaxLoanSize), log the refusal text at error level the
+/// first time this topic refuses a message, set the rcl error string to the
+/// same text so the caller can read it, and return RMW_RET_ERROR. Any other
+/// failure logs the fallback text exactly as before and returns fallback_ret,
+/// with no size advice. Error path only: a publish that fits never calls it.
+fn report_publish_failure(
+    data: &PublisherData,
+    ceiling: u32,
+    error: &TransportError,
+    frame: usize,
+    fallback: &str,
+    fallback_ret: rmw_ret_t,
+) -> rmw_ret_t {
+    if !is_over_ceiling(error) {
+        tracing::error!(topic = %data.topic, error = %error, "{fallback}");
+        return fallback_ret;
+    }
+    let text = over_ceiling_message(
+        frame,
+        &data.topic,
+        data.bridge.qualified_name(),
+        ceiling,
+        data.bridge.layout().is_fixed(),
+    );
+    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let first = LOGGED
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data.topic.clone());
+    if first {
+        tracing::error!(
+            topic = %data.topic,
+            type_name = %data.bridge.qualified_name(),
+            frame_bytes = frame,
+            "{text}"
+        );
+    }
+    let _ = ffi::rcutils_set_error_state_best_effort(&text);
+    ffi::RMW_RET_ERROR
+}
+
 /// # Safety
 /// rmw ABI contract: `ros_message` points at a valid message of the
 /// publisher's type.
@@ -1649,6 +1729,8 @@ unsafe fn publish_impl(
                 }
             }
             capture_frame_output(&frame);
+            let ceiling = inner.publisher.max_slice_len().get();
+            let frame_len = frame.len();
             match inner.publisher.publish_raw(&frame) {
                 Ok(_recipients) => {
                     // Native history: TRANSIENT_LOCAL
@@ -1667,10 +1749,14 @@ unsafe fn publish_impl(
                     wake_after_send(&mut inner.publisher, &data.topic);
                     RMW_RET_OK
                 }
-                Err(e) => {
-                    tracing::error!(topic = %data.topic, error = %e, "publish failed");
-                    RMW_RET_ERROR
-                }
+                Err(e) => report_publish_failure(
+                    data,
+                    ceiling,
+                    &e,
+                    frame_len,
+                    "publish failed",
+                    RMW_RET_ERROR,
+                ),
             }
         } else {
             // VOLATILE hot path (flatten-into-loan): size
@@ -1686,11 +1772,18 @@ unsafe fn publish_impl(
                     return RMW_RET_ERROR;
                 }
             };
+            let ceiling = inner.publisher.max_slice_len().get();
             let mut loan = match inner.publisher.loan_raw_uninit(frame_size) {
                 Ok(l) => l,
                 Err(e) => {
-                    tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
-                    return RMW_RET_ERROR;
+                    return report_publish_failure(
+                        data,
+                        ceiling,
+                        &e,
+                        frame_size,
+                        "SHM loan failed",
+                        RMW_RET_ERROR,
+                    );
                 }
             };
             // Placeholder sequence (0) for the same no-burned-numbers
@@ -1863,11 +1956,18 @@ pub unsafe extern "C" fn rmw_borrow_loaned_message(
         // typesupport's `init_function` on the payload — the loaned
         // message's REAL construction. repr(C) padding stays unwritten
         // until the publish path zeroes the layout's pad ranges.
+        let ceiling = inner.publisher.max_slice_len().get();
         let mut loan = match inner.publisher.loan_raw_uninit(frame_len) {
             Ok(l) => l,
             Err(e) => {
-                tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
-                return RMW_RET_BAD_ALLOC;
+                return report_publish_failure(
+                    data,
+                    ceiling,
+                    &e,
+                    frame_len,
+                    "SHM loan failed",
+                    RMW_RET_BAD_ALLOC,
+                );
             }
         };
         let bytes = loan.bytes_uninit_mut();
@@ -2314,11 +2414,18 @@ unsafe fn publish_copy_of_slot_struct(
             return RMW_RET_ERROR;
         }
     };
+    let ceiling = inner.publisher.max_slice_len().get();
     let mut copy_loan = match inner.publisher.loan_raw_uninit(frame_size) {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
-            return RMW_RET_ERROR;
+            return report_publish_failure(
+                data,
+                ceiling,
+                &e,
+                frame_size,
+                "SHM loan failed",
+                RMW_RET_ERROR,
+            );
         }
     };
     let written = match data
