@@ -478,8 +478,8 @@ const IGNORED_ARM_INVENTORY: &[(&str, &str, &str, &str)] = &[
         "reads a real /proc/self/smaps for the nh VmFlag; the sibling CI arms in this file are deliberately NOT ignored",
     ),
     (
-        "shm_advice_at_mapping_iox2_test.rs",
-        "measure_arm_time_pass_at_11000_mappings",
+        "shm_guard_madvise_iox2_test.rs",
+        "advice_at_mapping::measure_arm_time_pass_at_11000_mappings",
         "linux-only",
         "maps 11,000 VMAs to time the arm-time /proc/self/maps sweep on demand",
     ),
