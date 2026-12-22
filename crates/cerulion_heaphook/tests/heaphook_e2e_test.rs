@@ -158,17 +158,31 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
         .parent()
         .expect("workspace root")
         .join(crate_dir);
-    assert_fresh_in_root(bin, &root, build_hint);
+    assert_fresh_inputs(
+        bin,
+        &root.join("src"),
+        &root.join("Cargo.toml"),
+        &root.join("build.rs"),
+        build_hint,
+    );
 }
 
-fn assert_fresh_in_root(bin: &Path, root: &Path, build_hint: &str) {
+/// The freshness comparison over one crate's inputs: its `src/` directory, its
+/// `Cargo.toml`, and its `build.rs` (checked only when present).
+fn assert_fresh_inputs(
+    bin: &Path,
+    src_dir: &Path,
+    manifest: &Path,
+    build_rs: &Path,
+    build_hint: &str,
+) {
     let bin_m = bin
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or_else(|e| panic!("cannot read mtime of built artifact {}: {e}", bin.display()));
 
     // Newest of: every `.rs`, `.c`, and `.h` under `src/`, `Cargo.toml`, and `build.rs` if present.
-    let mut newest = newest_src_mtime(&root.join("src")).unwrap_or_else(|e| {
+    let mut newest = newest_src_mtime(src_dir).unwrap_or_else(|e| {
         panic!(
             "cannot establish artifact `{}` freshness: {e}",
             bin.display()
@@ -176,7 +190,6 @@ fn assert_fresh_in_root(bin: &Path, root: &Path, build_hint: &str) {
     });
     // Cargo.toml is REQUIRED — a crate without a manifest is a harness bug, not a
     // silent skip.
-    let manifest = root.join("Cargo.toml");
     let manifest_m = manifest
         .metadata()
         .and_then(|m| m.modified())
@@ -186,7 +199,6 @@ fn assert_fresh_in_root(bin: &Path, root: &Path, build_hint: &str) {
     // maps metadata ERRORS to false (the same fail-open class the directory
     // check already closes — an unreadable build.rs would silently skip), so stat it directly
     // and fail loudly on anything but a genuine NotFound.
-    let build_rs = root.join("build.rs");
     match build_rs.metadata() {
         Ok(m) => {
             let build_m = m
@@ -200,10 +212,12 @@ fn assert_fresh_in_root(bin: &Path, root: &Path, build_hint: &str) {
 
     assert!(
         newest <= bin_m,
-        "artifact `{}` is STALE — a source or manifest input under {} was edited after it \
-         was built. Rebuild: {build_hint}",
+        "artifact `{}` is STALE: `{}`, `{}` or `{}` was edited after it was built. \
+         Rebuild: {build_hint}",
         bin.display(),
-        root.display()
+        src_dir.display(),
+        manifest.display(),
+        build_rs.display()
     );
 }
 
@@ -1157,7 +1171,7 @@ fn late_destructor_registering_segments_does_not_deadlock() {
 }
 
 /// Editing a C source under `src/` (such as `src/tls_ie.c`) must make
-/// `assert_fresh` reject a binary built before that edit.
+/// the freshness check reject a binary built before that edit.
 #[test]
 fn assert_fresh_rejects_newer_c_source() {
     let dir = std::env::temp_dir().join(format!(
@@ -1167,21 +1181,53 @@ fn assert_fresh_rejects_newer_c_source() {
     let _ = std::fs::remove_dir_all(&dir);
     let src = dir.join("src");
     std::fs::create_dir_all(&src).expect("create temp src dir");
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"t\"\n").expect("write Cargo.toml");
-    std::fs::write(src.join("lib.rs"), "").expect("write lib.rs");
-    std::fs::write(src.join("tls_ie.c"), "int x = 0;\n").expect("write tls_ie.c");
+    let manifest = dir.join("Cargo.toml");
+    let build_rs = dir.join("build.rs");
+    let lib_rs = src.join("lib.rs");
+    let tls_c = src.join("tls_ie.c");
     let bin = dir.join("libfake.so");
+    std::fs::write(&manifest, "[package]\nname = \"t\"\n").expect("write Cargo.toml");
+    std::fs::write(&build_rs, "").expect("write build.rs");
+    std::fs::write(&lib_rs, "").expect("write lib.rs");
+    std::fs::write(&tls_c, "int x = 0;\n").expect("write tls_ie.c");
     std::fs::write(&bin, b"old").expect("write fake bin");
 
-    // Sleep past coarse filesystem mtime granularity, then update only the C file.
-    std::thread::sleep(Duration::from_millis(50));
-    std::fs::write(src.join("tls_ie.c"), "int x = 1;\n").expect("rewrite tls_ie.c");
+    // Explicit mtimes, no sleep: every input except the C source is older than
+    // the binary, so only the C source can make the check fail.
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_mtime = |path: &Path, t: SystemTime| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(t))
+            .unwrap_or_else(|e| panic!("set mtime of {}: {e}", path.display()));
+    };
+    for path in [&manifest, &build_rs, &lib_rs, &tls_c] {
+        set_mtime(path, base);
+    }
+    set_mtime(&bin, base + Duration::from_secs(100));
+    let check = || {
+        std::panic::catch_unwind(|| {
+            assert_fresh_inputs(
+                &bin,
+                &src,
+                &manifest,
+                &build_rs,
+                "cargo build -p cerulion_heaphook",
+            );
+        })
+    };
 
-    let res = std::panic::catch_unwind(|| {
-        assert_fresh_in_root(&bin, &dir, "cargo build -p cerulion_heaphook");
-    });
+    // Control: with the C source older than the binary too, the tree is fresh.
+    if let Err(e) = check() {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::panic::resume_unwind(e);
+    }
+
+    set_mtime(&tls_c, base + Duration::from_secs(200));
+    let res = check();
     let _ = std::fs::remove_dir_all(&dir);
-    let err = res.expect_err("assert_fresh must reject a binary older than src/tls_ie.c");
+    let err = res.expect_err("the freshness check must reject a binary older than src/tls_ie.c");
     let msg = err
         .downcast_ref::<String>()
         .map(String::as_str)
