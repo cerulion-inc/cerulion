@@ -86,22 +86,22 @@ fn unique_topic(prefix: &str) -> String {
 }
 
 struct RmwSession {
-    ctx: ffi::rmw_context_t,
+    ctx: Box<ffi::rmw_context_t>,
     node: *mut ffi::rmw_node_t,
 }
 
 impl RmwSession {
     fn new(name: &str) -> Self {
         let mut opts = ffi::rmw_init_options_t::default();
-        let mut ctx = ffi::rmw_context_t::default();
+        let mut ctx = Box::new(ffi::rmw_context_t::default());
         // SAFETY: Valid pointers for rmw_init_options_init / rmw_init / rmw_create_node.
         unsafe {
             let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
             assert_eq!(rmw_init_options_init(&mut opts, allocator), RMW_RET_OK);
-            assert_eq!(rmw_init(&opts, &mut ctx), RMW_RET_OK);
+            assert_eq!(rmw_init(&opts, &mut *ctx), RMW_RET_OK);
             let cname = CString::new(name).unwrap();
             let cns = CString::new("/").unwrap();
-            let node = rmw_create_node(&mut ctx, cname.as_ptr(), cns.as_ptr());
+            let node = rmw_create_node(&mut *ctx, cname.as_ptr(), cns.as_ptr());
             assert!(!node.is_null());
             let _ = rmw_init_options_fini(&mut opts);
             Self { ctx, node }
@@ -142,8 +142,8 @@ impl Drop for RmwSession {
         // SAFETY: Owned node and context created in `RmwSession::new`.
         unsafe {
             let _ = rmw_destroy_node(self.node);
-            let _ = rmw_shutdown(&mut self.ctx);
-            let _ = rmw_context_fini(&mut self.ctx);
+            let _ = rmw_shutdown(&mut *self.ctx);
+            let _ = rmw_context_fini(&mut *self.ctx);
         }
     }
 }
