@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: fmt, clippy, tests
+      - name: fmt, clippy, full rmw_cerulion tests
         run: |
           set -euo pipefail
           rc=0
@@ -59,32 +59,16 @@ jobs:
           else
             c=$?; echo "test rc=$c"; rc=1
           fi
-          grep -E "^test result|FAILED|panicked|failures:|NOT TESTED" logs/test.log | head -120
+          grep -E "^test result|FAILED|panicked|failures:|NOT TESTED|two-wait-sets|creation failure|guard-wake stress" logs/test.log | head -120 || true
           exit $rc
-      - name: period-park tests on x86
-        if: always()
-        run: |
-          set -euo pipefail
-          set +u; source /opt/ros/jazzy/setup.bash; set -u
-          uname -m
-          grep -o -w -E 'waitpkg|monitorx|mwaitx' /proc/cpuinfo | sort | uniq -c || echo "no waitpkg/monitorx flag"
-          grep -m1 'model name' /proc/cpuinfo || true
-          cargo clippy -p rmw_cerulion --features period-park --all-targets -- -D warnings > logs/clippy-period.log 2>&1
-          cargo test -p rmw_cerulion --features period-park --test rmw_wait_event_test -- --test-threads=1 --nocapture > logs/test-period.log 2>&1
-          grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/test-period.log | head -200
-          if grep -q "NOT TESTED: a_trigger_before_registration_skips_the_predicted_plan" logs/test-period.log; then
-            echo "period-park predicted-plan test reported NOT TESTED"
-            exit 1
-          fi
-          grep -q "test a_trigger_before_registration_skips_the_predicted_plan ... ok" logs/test-period.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guard-wake-checks
+          name: guard-wake-checks-x64
           path: logs/
 
-  breaks:
-    runs-on: ubuntu-latest
+  period-park-arm64:
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     container:
       image: ros:jazzy-ros-base
@@ -101,55 +85,201 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: break patches and creation-failure comparison
+      - name: period-park arm64 pass and revert-skip-plan-fix break
         run: |
           set -euo pipefail
           set +u; source /opt/ros/jazzy/setup.bash; set -u
           mkdir -p logs
-          rc=0
-          T=rmw_wait_event_test
+          uname -m
+          lscpu | head -20 || true
+          T=a_trigger_before_registration_skips_the_predicted_plan
 
-          echo "=== creation failure on HEAD ==="
-          cargo test -p rmw_cerulion --test $T -- --test-threads=1 --nocapture guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning > logs/creation-head.log 2>&1
-          grep "creation failure fallback" logs/creation-head.log
+          echo "=== arm64 clippy ==="
+          cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/arm64-clippy.log 2>&1
+          echo "arm64 clippy rc=0"
 
-          run_break() {
-            name=$1; patch=$2; features=$3; filter=$4
-            echo "=== break $name ==="
-            git checkout HEAD -- crates/rmw_cerulion
-            git apply --check ".guard-wake-patches/$patch"
-            git apply ".guard-wake-patches/$patch"
-            git diff --stat
-            if cargo test -p rmw_cerulion $features --test $T -- --test-threads=1 --nocapture $filter > "logs/break-$name.log" 2>&1; then
-              echo "break $name: tests PASSED (expected failure)"
-              rc=1
-            else
-              echo "break $name: tests failed as expected"
-            fi
-            grep -E "^test |^test result|panicked|NOT TESTED|creation failure fallback|period park recheck|took" "logs/break-$name.log" | head -60
-            git checkout HEAD -- crates/rmw_cerulion
-          }
-
-          run_break unregistered-timeout revert-unregistered-timeout-fix.patch "" guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning
-          run_break skip-plan revert-skip-plan-fix.patch "--features period-park" a_trigger_before_registration_skips_the_predicted_plan
-          run_break recheck deliberate-break-recheck.patch "" "guard_wake_stress_never_misses a_trigger_before_registration_is_found"
-
-          echo "=== creation failure on 2cd5e4f4 src ==="
-          git checkout 2cd5e4f4 -- crates/rmw_cerulion/src
-          # 2cd5e4f4 predates the explicit-reference compile fix; apply only that line.
-          sed -i 's/^            (\*(\(handle as \*const GuardConditionState\)))$/            (\&*(\1))/' crates/rmw_cerulion/src/api/guard_wait.rs
-          git diff -- crates/rmw_cerulion/src/api/guard_wait.rs
-          cargo test -p rmw_cerulion --test $T --no-run > logs/creation-2cd5e4f4-build.log 2>&1
-          if cargo test -p rmw_cerulion --test $T -- --test-threads=1 --nocapture guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning > logs/creation-2cd5e4f4.log 2>&1; then
-            echo "2cd5e4f4 test rc=0"
-          else
-            echo "2cd5e4f4 test rc=$?"
+          echo "=== arm64 period-park pass ==="
+          cargo test -p rmw_cerulion --test rmw_wait_event_test -- --test-threads=1 --nocapture "$T" > logs/arm64-pass.log 2>&1
+          grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/arm64-pass.log
+          if grep -q "NOT TESTED:" logs/arm64-pass.log; then
+            echo "arm64 pass printed NOT TESTED"
+            exit 1
           fi
-          grep "creation failure fallback" logs/creation-2cd5e4f4.log
+          grep -q "test $T ... ok" logs/arm64-pass.log
+
+          echo "=== arm64 revert-skip-plan-fix break ==="
+          git apply --check .guard-wake-patches/revert-skip-plan-fix.patch
+          git apply .guard-wake-patches/revert-skip-plan-fix.patch
+          if cargo test -p rmw_cerulion --test rmw_wait_event_test -- --test-threads=1 --nocapture "$T" > logs/arm64-break.log 2>&1; then
+            echo "arm64 break: test PASSED (expected failure)"
+            grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/arm64-break.log || true
+            git checkout HEAD -- crates/rmw_cerulion
+            exit 1
+          else
+            echo "arm64 break: test failed as expected"
+            grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/arm64-break.log || true
+          fi
+          if grep -q "NOT TESTED:" logs/arm64-break.log; then
+            echo "arm64 break printed NOT TESTED"
+            git checkout HEAD -- crates/rmw_cerulion
+            exit 1
+          fi
           git checkout HEAD -- crates/rmw_cerulion
-          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guard-wake-breaks
+          name: guard-wake-arm64
+          path: logs/
+
+  two-wait-sets-on-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ros:jazzy-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain deps
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: run two_wait_sets_on_one_guard_each_trigger_wakes_one on main 6945a414
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          mkdir -p logs
+          git checkout -q 6945a414
+          python3 - <<'PY'
+          p = "crates/rmw_cerulion/tests/rmw_wait_event_test.rs"
+          s = open(p).read()
+          test_fn = """
+          #[test]
+          #[serial]
+          fn two_wait_sets_on_one_guard_each_trigger_wakes_one() {
+              let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+              unsafe {
+                  let suffix = unique_suffix();
+                  let (context, node, _opts) = setup_node(&format!("wev_g2_{suffix}"));
+                  let gc = rmw_create_guard_condition(context);
+                  let ws1 = rmw_create_wait_set(context, 4);
+                  let ws2 = rmw_create_wait_set(context, 4);
+                  let (tx, rx) = std::sync::mpsc::channel();
+                  let spawn = |id: u8, ws: *mut ffi::rmw_wait_set_t| {
+                      let (w, g) = (ws as usize, gc as usize);
+                      let tx = tx.clone();
+                      std::thread::spawn(move || {
+                          let mut gc_ptrs = [(*(g as *mut ffi::rmw_guard_condition_t)).data];
+                          let mut guards = ffi::rmw_guard_conditions_t {
+                              guard_condition_count: 1,
+                              guard_conditions: gc_ptrs.as_mut_ptr(),
+                          };
+                          let t = ffi::rmw_time_t { sec: 5, nsec: 0 };
+                          let ret = rmw_wait(
+                              std::ptr::null_mut(),
+                              &mut guards,
+                              std::ptr::null_mut(),
+                              std::ptr::null_mut(),
+                              std::ptr::null_mut(),
+                              w as *mut ffi::rmw_wait_set_t,
+                              &t,
+                          );
+                          let _ = tx.send((id, ret, !gc_ptrs[0].is_null()));
+                      })
+                  };
+                  let h1 = spawn(1, ws1);
+                  let h2 = spawn(2, ws2);
+                  let deadline = Instant::now() + Duration::from_secs(3);
+                  while (blocks_entered(ws1) == 0 || blocks_entered(ws2) == 0)
+                      && Instant::now() < deadline
+                  {
+                      std::thread::sleep(Duration::from_millis(1));
+                  }
+                  assert!(blocks_entered(ws1) >= 1 && blocks_entered(ws2) >= 1);
+
+                  assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+                  let (first_id, r1, ok1) = rx
+                      .recv_timeout(Duration::from_secs(2))
+                      .expect("first wait set must wake promptly");
+                  assert_eq!(r1, RMW_RET_OK);
+                  assert!(ok1);
+
+                  let loser_ws = if first_id == 1 { ws2 } else { ws1 };
+                  let cpu_before = process_cpu();
+                  let blocks_before = blocks_entered(loser_ws);
+                  assert!(
+                      rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                      "losing wait set must not return early after the first trigger"
+                  );
+                  let cpu_delta = process_cpu().saturating_sub(cpu_before);
+                  let blocks_delta = blocks_entered(loser_ws).saturating_sub(blocks_before);
+                  eprintln!(
+                      "main two-wait-sets loser idle 150ms: cpu={cpu_delta:?} blocks={blocks_delta}"
+                  );
+                  assert!(cpu_delta < Duration::from_millis(50));
+                  assert!(blocks_delta < 300);
+
+                  assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+                  let (second_id, r2, ok2) = rx
+                      .recv_timeout(Duration::from_secs(2))
+                      .expect("second wait set must wake on the next trigger");
+                  assert_ne!(second_id, first_id);
+                  assert_eq!(r2, RMW_RET_OK);
+                  assert!(ok2);
+
+                  h1.join().unwrap();
+                  h2.join().unwrap();
+                  let loser_data = &*((*loser_ws).data as *const WaitSetData);
+                  assert_eq!(loser_data.spin_probes.load(Ordering::Relaxed), 0);
+                  assert_eq!(rmw_destroy_wait_set(ws1), RMW_RET_OK);
+                  assert_eq!(rmw_destroy_wait_set(ws2), RMW_RET_OK);
+                  assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+                  assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+              }
+          }
+          """
+          open(p, "w").write(s + "\n" + test_fn)
+          PY
+          cargo test -p rmw_cerulion --test rmw_wait_event_test -- --test-threads=1 --nocapture two_wait_sets_on_one_guard_each_trigger_wakes_one > logs/main-two-wait-sets.log 2>&1
+          grep -E "^test |^test result|main two-wait-sets|FAILED|panicked" logs/main-two-wait-sets.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guard-wake-main-two-wait-sets
+          path: logs/
+
+  iceoryx2-combined-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Clone, build and test iceoryx2 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git checkout 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          git rev-parse HEAD
+          cargo clippy -p iceoryx2-bb-posix -p iceoryx2-cal -p iceoryx2 --all-targets -- -D warnings > "$GITHUB_WORKSPACE/logs/iox2-clippy.log" 2>&1
+          echo "iox2 clippy rc=0"
+          cargo test -p iceoryx2-bb-posix --lib memory_mapping -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-posix-mmap.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-posix-mmap.log" | tail -30
+          cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-posix-dgram.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-posix-dgram.log" | tail -30
+          cargo test -p iceoryx2-cal --lib -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-cal.log" 2>&1
+          grep -E "^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-cal.log" | tail -30
+          cargo test -p iceoryx2 --test open_file_budget_tests -- --nocapture > "$GITHUB_WORKSPACE/logs/iox2-open-files.log" 2>&1
+          grep -E "^test |^test result|FAILED|panicked" "$GITHUB_WORKSPACE/logs/iox2-open-files.log" | tail -30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-combined-check
           path: logs/
