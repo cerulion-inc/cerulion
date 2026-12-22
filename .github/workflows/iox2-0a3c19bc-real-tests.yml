@@ -1,0 +1,88 @@
+name: iceoryx2 0a3c19bc real test targets (with f8af8ffb fallback on failure)
+
+on:
+  push:
+    branches: [tmp/iox2-0a3c19bc-real-tests]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  iox2-real-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run iceoryx2-bb-posix-tests, iceoryx2-cal-tests, iceoryx2-tests on 0a3c19bc (and f8af8ffb on failure)
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git fetch --all --tags -q || true
+          git checkout 0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          git rev-parse HEAD | tee "$LOGS/meta.txt"
+          git rev-parse "HEAD^{tree}" | tee -a "$LOGS/meta.txt"
+
+          : > "$LOGS/summary.txt"
+          FAILED_TARGETS=()
+
+          run_target() {
+            local rev_tag="$1" pkg="$2" tgt="$3"
+            local log="$LOGS/${rev_tag}_${tgt}.log"
+            local list_log="$LOGS/${rev_tag}_${tgt}.list.txt"
+            echo "=== [$rev_tag] $pkg --test $tgt ==="
+            timeout 600 cargo test -p "$pkg" --test "$tgt" -- --list > "$list_log" 2>&1 || true
+            local rc=0
+            timeout 900 cargo test -p "$pkg" --test "$tgt" > "$log" 2>&1 || rc=$?
+            local res
+            res=$(grep -E "test result:" "$log" | tail -n1 || echo "NO_RESULT")
+            local passed failed
+            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p")
+            failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p")
+            if [ -z "$passed" ]; then passed=0; fi
+            if [ -z "$failed" ]; then failed=0; fi
+            local ran=$((passed + failed))
+            local uds shm evt
+            uds=$(grep -ciE "unix_datagram_socket" "$list_log" || true)
+            shm=$(grep -ciE "shared_memory" "$list_log" || true)
+            evt=$(grep -ciE "event" "$list_log" || true)
+            echo "rev=$rev_tag pkg=$pkg target=$tgt rc=$rc ran=$ran passed=$passed failed=$failed list_uds=$uds list_shm=$shm list_event=$evt res=$res" | tee -a "$LOGS/summary.txt"
+            grep -iE "unix_datagram_socket|shared_memory|service_event" "$list_log" | head -15 > "$LOGS/${rev_tag}_${tgt}.sample_names.txt" || true
+            if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then
+              return 1
+            fi
+            return 0
+          }
+
+          run_target 0a3c19bc iceoryx2-bb-posix iceoryx2-bb-posix-tests || FAILED_TARGETS+=("iceoryx2-bb-posix:iceoryx2-bb-posix-tests")
+          run_target 0a3c19bc iceoryx2-cal iceoryx2-cal-tests || FAILED_TARGETS+=("iceoryx2-cal:iceoryx2-cal-tests")
+          run_target 0a3c19bc iceoryx2 iceoryx2-tests || FAILED_TARGETS+=("iceoryx2:iceoryx2-tests")
+
+          if [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
+            echo "=== Running failed targets on f8af8ffb ===" | tee -a "$LOGS/summary.txt"
+            git fetch origin f8af8ffb -q || true
+            git checkout f8af8ffb
+            git rev-parse HEAD | tee -a "$LOGS/summary.txt"
+            for spec in "${FAILED_TARGETS[@]}"; do
+              pkg="${spec%%:*}"
+              tgt="${spec##*:}"
+              run_target f8af8ffb "$pkg" "$tgt" || true
+            done
+          fi
+
+          echo "=== FINAL SUMMARY ==="
+          cat "$LOGS/summary.txt"
+          if [ "${#FAILED_TARGETS[@]}" -gt 0 ]; then
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-0a3c19bc-real-tests-v2
+          path: logs/
