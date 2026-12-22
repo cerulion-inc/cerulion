@@ -1507,7 +1507,6 @@ fn over_limit_lines<'a>(stderr: &'a str, level: &str) -> Vec<&'a str> {
         .collect()
 }
 
-
 #[test]
 #[ignore = "subprocess helper invoked by rosout_override_publisher_opens_existing_topic"]
 fn rosout_override_join_child() {
@@ -1554,7 +1553,11 @@ fn rosout_override_join_child() {
                                 "rmw_serialize of a log"
                             );
                             let len = frame.buffer_length;
-                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            let ret = rmw_publish_serialized_message(
+                                publisher,
+                                &frame,
+                                std::ptr::null_mut(),
+                            );
                             if let Some(dealloc) = frame.allocator.deallocate {
                                 dealloc(frame.buffer as *mut c_void, frame.allocator.state);
                             }
@@ -1580,7 +1583,9 @@ fn rosout_override_join_child() {
                                 .strip_prefix("message of ")
                                 .and_then(|s| s.split(' ').next())
                                 .and_then(|s| s.parse().ok())
-                                .unwrap_or_else(|| panic!("refusal text must start with the frame size: {err}")),
+                                .unwrap_or_else(|| {
+                                    panic!("refusal text must start with the frame size: {err}")
+                                }),
                         };
                         assert!(frame > MIB, "refused frame must be over 1 MiB");
                         assert_eq!(err, over_limit_text(frame, &topic_str), "refusal text");
@@ -1588,23 +1593,30 @@ fn rosout_override_join_child() {
                             let mut frame: ffi::rmw_serialized_message_t = std::mem::zeroed();
                             frame.allocator = ffi::default_allocator();
                             assert_eq!(
-                                rmw_serialize(&small as *const CLog as *const c_void, ts, &mut frame),
+                                rmw_serialize(
+                                    &small as *const CLog as *const c_void,
+                                    ts,
+                                    &mut frame
+                                ),
                                 RMW_RET_OK,
                                 "rmw_serialize of a log"
                             );
                             let _len = frame.buffer_length;
-                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            let ret = rmw_publish_serialized_message(
+                                publisher,
+                                &frame,
+                                std::ptr::null_mut(),
+                            );
                             if let Some(dealloc) = frame.allocator.deallocate {
                                 dealloc(frame.buffer as *mut c_void, frame.allocator.state);
                             }
                             ret
                         } else {
-                            let ret = rmw_publish(
+                            rmw_publish(
                                 publisher,
                                 &small as *const CLog as *const c_void,
                                 std::ptr::null_mut(),
-                            );
-                            ret
+                            )
                         };
                         assert_eq!(
                             ret, RMW_RET_OK,
@@ -1635,7 +1647,13 @@ fn rosout_override_join_child() {
                         assert_eq!(got.name.size, 64, "small log {i} arrived with another size");
                         assert!(got.name.matches_pattern(), "small log {i} arrived damaged");
                     }
-                    assert_eq!(drain(sub, || CLog { level: 0, name: CRosString::empty() }), 0);
+                    assert_eq!(
+                        drain(sub, || CLog {
+                            level: 0,
+                            name: CRosString::empty()
+                        }),
+                        0
+                    );
                     assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
                     assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
                 }
@@ -1654,7 +1672,11 @@ fn rosout_override_join_child() {
                                 "rmw_serialize of a log"
                             );
                             let len = frame.buffer_length;
-                            let ret = rmw_publish_serialized_message(publisher, &frame, std::ptr::null_mut());
+                            let ret = rmw_publish_serialized_message(
+                                publisher,
+                                &frame,
+                                std::ptr::null_mut(),
+                            );
                             if let Some(dealloc) = frame.allocator.deallocate {
                                 dealloc(frame.buffer as *mut c_void, frame.allocator.state);
                             }
@@ -1680,7 +1702,9 @@ fn rosout_override_join_child() {
                                 .strip_prefix("message of ")
                                 .and_then(|s| s.split(' ').next())
                                 .and_then(|s| s.parse().ok())
-                                .unwrap_or_else(|| panic!("refusal text must start with the frame size: {err}")),
+                                .unwrap_or_else(|| {
+                                    panic!("refusal text must start with the frame size: {err}")
+                                }),
                         };
                         assert!(frame > MIB, "refused frame must be over 1 MiB");
                         assert_eq!(err, over_limit_text(frame, &topic_str), "refusal text");
@@ -1817,4 +1841,3 @@ fn two_publishers_on_one_topic_each_log_their_first_over_limit_refusal() {
         "two publishers must each log their own first refusal: {loud:#?}\n{stderr}"
     );
 }
-
