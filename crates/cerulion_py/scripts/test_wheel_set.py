@@ -29,7 +29,7 @@ MARKER = (
 METADATA = (
     f"Metadata-Version: 2.4\nName: cerulion\nVersion: {VERSION}\n"
     "Description-Content-Type: text/markdown\n"
-    "Requires-Python: >=3.11\n"
+    "Requires-Python: >=3.10\n"
     f"Requires-Dist: numpy>=1.26; {MARKER}\n"
     "License-Expression: AGPL-3.0-only\n"
     + "".join(f"License-File: {name}\n" for name in LICENSES)
@@ -224,7 +224,7 @@ def test_verify_rejects_bad_wheel_name_and_tag(wheel_set, rename, message):
 @pytest.mark.parametrize(
     ("tag", "name", "before", "after", "message"),
     [
-        (PURE_TAG, f"{INFO}/METADATA", b"Requires-Python: >=3.11", b"Requires-Python: >=3.10", "Requires-Python must be >=3.11"),
+        (PURE_TAG, f"{INFO}/METADATA", b"Requires-Python: >=3.10", b"Requires-Python: >=3.9", "Requires-Python must be >=3.10"),
         (PURE_TAG, f"{INFO}/METADATA", b"\n\n# Cerulion", b"\nRequires-Dist: requests>=2\n\n# Cerulion", "METADATA must declare only one conditional numpy>=1.26 requirement"),
         (PURE_TAG, f"{INFO}/METADATA", b"# Cerulion", b"# RCP", "METADATA differs"),
         (PURE_TAG, f"{INFO}/METADATA", b"# Cerulion\n", b"", "non-empty Markdown description"),
@@ -291,7 +291,7 @@ def test_pip_probes_detect_incompatible_requires_python(wheel_set):
     dist, check = wheel_set
     native = _wheel(dist, LINUX_X64)
     files = _archive(native)
-    files[f"{INFO}/METADATA"] = METADATA.replace(b"Requires-Python: >=3.11", b"Requires-Python: >=3.13")
+    files[f"{INFO}/METADATA"] = METADATA.replace(b"Requires-Python: >=3.10", b"Requires-Python: >=3.13")
     _rewrite(native, files)
     assert any(
         "pip selection for manylinux_2_28_x86_64/cp311/cp311" in error

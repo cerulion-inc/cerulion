@@ -26,6 +26,9 @@ from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
 EXPECTED_NATIVE_TAGS = frozenset({
+    "cp310-cp310-manylinux_2_28_x86_64",
+    "cp310-cp310-manylinux_2_28_aarch64",
+    "cp310-cp310-macosx_11_0_arm64",
     "cp311-abi3-manylinux_2_28_x86_64",
     "cp311-abi3-manylinux_2_28_aarch64",
     "cp311-abi3-macosx_11_0_arm64",
@@ -57,12 +60,18 @@ _MARKER_PLATFORMS = {
     "win_arm64": ("win32", "Windows", "ARM64", "nt"),
 }
 _FIXED_PURE_PROBES = (
+    ("win_amd64", "310", "cp", "cp310"),
     ("win_amd64", "311", "cp", "cp311"),
+    ("win_amd64", "314", "cp", "cp314"),
+    ("macosx_10_15_x86_64", "310", "cp", "cp310"),
     ("macosx_10_15_x86_64", "313", "cp", "cp313"),
+    ("macosx_10_15_x86_64", "314", "cp", "cp314"),
+    ("manylinux_2_17_x86_64", "310", "cp", "cp310"),
     ("manylinux_2_17_x86_64", "311", "cp", "cp311"),
     ("musllinux_1_2_x86_64", "311", "cp", "cp311"),
     ("manylinux_2_28_x86_64", "311", "pp", "pypy311_pp73"),
     ("manylinux_2_28_x86_64", "313", "cp", "cp313t"),
+    ("manylinux_2_28_x86_64", "314", "cp", "cp314t"),
 )
 
 
@@ -266,7 +275,7 @@ def _marker_errors(metadata: EmailMessage, native_platform: str | None) -> list[
     errors = []
     for platform, implementation, expected in cases:
         os_id, system, machine, os_name = _MARKER_PLATFORMS[platform]
-        for version in ("3.11", "3.13"):
+        for version in ("3.10", "3.11", "3.13", "3.14"):
             environment = {
                 "implementation_name": implementation,
                 "implementation_version": version + ".0" if implementation == "cpython" else "7.3.19",
@@ -292,8 +301,8 @@ def _metadata_errors(metadata: EmailMessage, version: Version) -> list[str]:
         errors.append("METADATA Name must be cerulion")
     if metadata.get_all("Version") != [str(version)]:
         errors.append(f"METADATA Version must match filename version {version}")
-    if metadata.get_all("Requires-Python") != [">=3.11"]:
-        errors.append("METADATA Requires-Python must be >=3.11")
+    if metadata.get_all("Requires-Python") != [">=3.10"]:
+        errors.append("METADATA Requires-Python must be >=3.10")
     if metadata.get_all("Description-Content-Type") != ["text/markdown"] or not str(
         metadata.get_payload() or ""
     ).strip() or metadata.is_multipart():
@@ -333,15 +342,18 @@ def _member_errors(wheel: Wheel, licenses: dict[str, bytes]) -> list[str]:
 def _pip_probe_errors(dist_dir: Path, wheels: dict[str, Wheel]) -> list[str]:
     probes: list[tuple[str, str, str, str, str | None]] = [(*probe, PURE_TAG) for probe in _FIXED_PURE_PROBES]
     probes.extend([
-        ("win_amd64", "310", "cp", "cp310", None),
-        ("manylinux_2_28_x86_64", "310", "cp", "cp310", None),
+        ("win_amd64", "39", "cp", "cp39", None),
+        ("manylinux_2_28_x86_64", "39", "cp", "cp39", None),
     ])
     for tag in sorted(wheels.keys() & EXPECTED_NATIVE_TAGS):
-        platform = tag.split("-", 2)[2]
-        for version in ("311", "313"):
-            probes.append((platform, version, "cp", f"cp{version}", tag))
-        if platform != "manylinux_2_28_x86_64":
-            probes.append((platform, "313", "cp", "cp313t", PURE_TAG))
+        py_tag, abi_tag, platform = tag.split("-", 2)
+        if py_tag == "cp310" and abi_tag == "cp310":
+            probes.append((platform, "310", "cp", "cp310", tag))
+        else:
+            for version in ("311", "313", "314"):
+                probes.append((platform, version, "cp", f"cp{version}", tag))
+            if platform != "manylinux_2_28_x86_64":
+                probes.append((platform, "313", "cp", "cp313t", PURE_TAG))
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
         for index, (platform, version, implementation, abi, expected_tag) in enumerate(probes):

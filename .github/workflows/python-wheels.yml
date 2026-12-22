@@ -81,14 +81,27 @@ jobs:
         with:
           name: third-party-licenses
           path: crates/cerulion_py
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+      - name: Build cp311-abi3 wheel (Python 3.11-3.14)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: "1.16.0"
           working-directory: crates/cerulion_py
           target: ${{ matrix.rust_target }}
           manylinux: ${{ matrix.manylinux }}
           rust-toolchain: "1.95.0"
-          args: --release --locked --out dist
+          args: --release --locked -i python3.11 --out dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      - name: Build cp310 wheel (Python 3.10, non-abi3)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: "1.16.0"
+          working-directory: crates/cerulion_py
+          target: ${{ matrix.rust_target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: "1.95.0"
+          args: --release --locked --no-default-features -i python3.10 --out dist
       - name: Build interop fixture
         working-directory: crates/cerulion_py
         env:
@@ -130,17 +143,23 @@ jobs:
           mkdir dist checksums
           for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64; do
             files=( "native-wheels/wheel-$platform/"* )
-            if [ "${#files[@]}" -ne 1 ] || [[ "${files[0]}" != *.whl ]] || [ ! -f "${files[0]}" ]; then
-              echo "::error::Expected exactly one wheel artifact for $platform"
+            if [ "${#files[@]}" -ne 2 ]; then
+              echo "::error::Expected two wheel artifacts (cp311-abi3 and cp310) for $platform, got ${#files[@]}"
               exit 1
             fi
-            cp "${files[0]}" dist/
+            for file in "${files[@]}"; do
+              if [[ "$file" != *.whl ]] || [ ! -f "$file" ]; then
+                echo "::error::Unexpected wheel artifact for $platform: $file"
+                exit 1
+              fi
+              cp "$file" dist/
+            done
           done
 
           export SOURCE_DATE_EPOCH
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           script=crates/cerulion_py/scripts/wheel_set.py
-          python "$script" derive-pure dist/*manylinux_2_28_x86_64.whl --out-dir dist
+          python "$script" derive-pure dist/*-cp311-abi3-manylinux_2_28_x86_64.whl --out-dir dist
           args=( --crate-dir crates/cerulion_py --root-dir . --require-third-party-inventory )
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/python-v* ]]; then
             if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -178,7 +197,7 @@ jobs:
             os: ubuntu-22.04-arm
           - tag: macosx_11_0_arm64
             os: macos-15
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -197,6 +216,7 @@ jobs:
         env:
           CERULION_PY_FIXTURE: ${{ runner.temp }}/fixture/cerulion_py_fixture
           EXPECTED_PLATFORM: ${{ matrix.platform.tag }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           unset PYTHONPATH
@@ -216,7 +236,8 @@ jobs:
 
           installs = {entry["metadata"]["name"].lower(): entry for entry in json.loads(Path("report.json").read_text(encoding="utf-8"))["install"]}
           selected = urlsplit(installs["cerulion"]["download_info"]["url"]).path
-          assert selected.endswith("-cp311-abi3-" + os.environ["EXPECTED_PLATFORM"] + ".whl"), selected
+          expected_abi = "cp310-cp310" if os.environ["PYTHON_VERSION"] == "3.10" else "cp311-abi3"
+          assert selected.endswith(f"-{expected_abi}-" + os.environ["EXPECTED_PLATFORM"] + ".whl"), selected
           assert "numpy" in installs
           PY
 
@@ -236,6 +257,7 @@ jobs:
           tests="$GITHUB_WORKSPACE/crates/cerulion_py/tests"
           "$py" -m pytest -p no:cacheprovider -q \
             "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
+            "$tests/test_bag.py" "$tests/test_transport_async.py" \
             "$tests/test_schemas.py" "$tests/test_docs.py"
       - name: Import RCP from a native wheel without NumPy
         if: matrix.python-version == '3.11'
@@ -274,7 +296,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, macos-15-intel]
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.10", "3.11", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -350,7 +372,7 @@ jobs:
           sha256sum --strict -c ../checksums/SHA256SUMS.txt
           shopt -s nullglob
           wheels=( *.whl )
-          [ "${#wheels[@]}" -eq 4 ] && [ "$(wc -l < ../checksums/SHA256SUMS.txt)" -eq 4 ]
+          [ "${#wheels[@]}" -eq 7 ] && [ "$(wc -l < ../checksums/SHA256SUMS.txt)" -eq 7 ]
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
