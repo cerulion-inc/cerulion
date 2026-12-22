@@ -4574,11 +4574,24 @@ fn a_trigger_racing_a_timeout_is_never_lost() {
 #[traced_test]
 fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
     let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
-    test_seams::set_fail_guard_wake_create(true);
     let _seam_reset = SeamReset;
     unsafe {
         let suffix = unique_suffix();
         let (context, node, _opts) = setup_node(&format!("wev_gf_{suffix}"));
+        // Create and warm up the second wait set before forcing creation
+        // failure so only ws fails creation and logs the one warning.
+        let gc2 = rmw_create_guard_condition(context);
+        let ws2 = rmw_create_wait_set(context, 4);
+        let _ = wait_on_guards(
+            ws2,
+            &[gc2],
+            ffi::rmw_time_t {
+                sec: 0,
+                nsec: 1_000_000,
+            },
+        );
+
+        test_seams::set_fail_guard_wake_create(true);
         let gc = rmw_create_guard_condition(context);
         let ws = rmw_create_wait_set(context, 4);
         let mut worst = Duration::ZERO;
@@ -4586,12 +4599,15 @@ fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
             let g = gc as usize;
             let trig = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(5));
-                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+                let t0 = Instant::now();
+                let rc = rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t);
+                (rc, t0)
             });
-            let start = Instant::now();
             let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 5, nsec: 0 });
-            let took = start.elapsed();
-            assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+            let t1 = Instant::now();
+            let (trig_rc, t0) = trig.join().unwrap();
+            let took = t1.saturating_duration_since(t0);
+            assert_eq!(trig_rc, RMW_RET_OK);
             assert_eq!(ret, RMW_RET_OK, "round {round}");
             assert!(ready[0]);
             assert!(took < Duration::from_millis(500), "round {round}: {took:?}");
@@ -4599,14 +4615,11 @@ fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
         }
         eprintln!("creation failure fallback: worst={worst:?}");
 
-        // Second wait set on another thread, waiting on its own guard.
-        // Its calls compete for the process-wide publisher pump, so the
-        // first wait set cannot rely on a pumped pass to read its guards
-        // after a timed-out block. Without the guard read after such a
-        // block, the first wait can sit well past the 20 ms cap; the race
-        // may need several rounds to show.
-        let gc2 = rmw_create_guard_condition(context);
-        let ws2 = rmw_create_wait_set(context, 4);
+        // Second wait set on another thread, waiting on its own guard with
+        // a 1 ms timeout. Its calls compete for the process-wide 20 ms
+        // publisher pump while ws backs off to the 20 ms cap (40 ms delay
+        // before triggering). Without the guard read after a timed-out
+        // block, ws only notices the trigger when it wins the pump.
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy = {
             let stop = std::sync::Arc::clone(&stop);
@@ -4618,34 +4631,43 @@ fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
                         &[g2 as *mut ffi::rmw_guard_condition_t],
                         ffi::rmw_time_t {
                             sec: 0,
-                            nsec: 5_000_000,
+                            nsec: 1_000_000,
                         },
                     );
                 }
             })
         };
-        let mut worst_busy = Duration::ZERO;
-        for round in 0..50 {
+        const BUSY_ROUNDS: usize = 30;
+        let mut busy_times = Vec::with_capacity(BUSY_ROUNDS);
+        for round in 0..BUSY_ROUNDS {
             let g = gc as usize;
             let trig = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(5));
-                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+                std::thread::sleep(Duration::from_millis(40));
+                let t0 = Instant::now();
+                let rc = rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t);
+                (rc, t0)
             });
-            let start = Instant::now();
             let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 5, nsec: 0 });
-            let took = start.elapsed();
-            assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+            let t1 = Instant::now();
+            let (trig_rc, t0) = trig.join().unwrap();
+            let took = t1.saturating_duration_since(t0);
+            assert_eq!(trig_rc, RMW_RET_OK);
             assert_eq!(ret, RMW_RET_OK, "busy round {round}");
             assert!(ready[0]);
-            assert!(
-                took < Duration::from_millis(500),
-                "busy round {round}: {took:?}, guards not read after a timed-out block"
-            );
-            worst_busy = worst_busy.max(took);
+            busy_times.push(took);
         }
         stop.store(true, Ordering::Relaxed);
         busy.join().unwrap();
-        eprintln!("creation failure fallback with a second wait set: worst={worst_busy:?}");
+        busy_times.sort_unstable();
+        let median_busy = busy_times[busy_times.len() / 2];
+        let worst_busy = *busy_times.last().unwrap();
+        eprintln!(
+            "creation failure fallback with a second wait set: rounds={BUSY_ROUNDS} median={median_busy:?} worst={worst_busy:?}"
+        );
+        assert!(
+            worst_busy < Duration::from_millis(500),
+            "worst trigger-to-return {worst_busy:?} (median {median_busy:?}), guards not read after a timed-out block"
+        );
         assert_eq!(rmw_destroy_wait_set(ws2), RMW_RET_OK);
         assert_eq!(rmw_destroy_guard_condition(gc2), RMW_RET_OK);
         assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
@@ -4914,7 +4936,11 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
             assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
             return;
         }
-        // Seam case under the same conditions.
+        // Seam case under the same conditions. The feeder keeps running, so
+        // a message can arrive before wait starts and make the entry probe
+        // return early without reaching registration. Drain and retry up to
+        // a bounded limit until the hook fires, and stop on the exact wait
+        // where it fired so a missed wake cannot be retried into a pass.
         let fired = test_seams::triggers_before_register_fired();
         let g = gc as usize;
         let _arm = test_seams::TriggerBeforeRegisterGuard::arm(move || {
@@ -4923,17 +4949,41 @@ fn a_trigger_before_registration_skips_the_predicted_plan() {
                 RMW_RET_OK
             );
         });
-        let parks_before_seam = data.predicted_parks.load(Ordering::Relaxed);
-        let start = Instant::now();
-        let (ret, ready) = wait(30_000);
-        let took = start.elapsed();
-        let parks_after = data.predicted_parks.load(Ordering::Relaxed);
+        const MAX_SEAM_ATTEMPTS: usize = 50;
+        let mut seam_outcome = None;
+        for attempt in 0..MAX_SEAM_ATTEMPTS {
+            drain();
+            let parks_before_attempt = data.predicted_parks.load(Ordering::Relaxed);
+            let start = Instant::now();
+            let (ret, ready) = wait(30_000);
+            let took = start.elapsed();
+            let parks_after_attempt = data.predicted_parks.load(Ordering::Relaxed);
+            let fired_now = test_seams::triggers_before_register_fired() - fired;
+            if fired_now > 0 {
+                seam_outcome = Some((
+                    attempt + 1,
+                    fired_now,
+                    ret,
+                    ready,
+                    took,
+                    parks_before_attempt,
+                    parks_after_attempt,
+                ));
+                break;
+            }
+        }
         stop.store(true, Ordering::Relaxed);
         feeder.join().unwrap();
+        let (attempts, fired_delta, ret, ready, took, parks_before_seam, parks_after) =
+            seam_outcome.unwrap_or_else(|| {
+                panic!(
+                    "trigger-before-register hook never fired within {MAX_SEAM_ATTEMPTS} waits (subscription was always ready at entry)"
+                )
+            });
         eprintln!(
-            "period park recheck: predicted_parks control {parks_before} -> {parks_control}, seam {parks_before_seam} -> {parks_after}, took {took:?}"
+            "period park recheck: attempts={attempts} predicted_parks control {parks_before} -> {parks_control}, seam {parks_before_seam} -> {parks_after}, took {took:?}"
         );
-        assert_eq!(test_seams::triggers_before_register_fired() - fired, 1);
+        assert_eq!(fired_delta, 1);
         assert_eq!(
             ret, RMW_RET_OK,
             "trigger before registration missed (took {took:?})"
