@@ -698,6 +698,10 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "vision_msgs/Detection2DArray"
         | "vision_msgs/Detection3DArray"
         | "vision_msgs/LabelInfo"
+        // nav_msgs and geometry_msgs types named by the unlisted-type audit:
+        // goal lists and trajectories are pose sequences like nav_msgs/Path.
+        | "nav_msgs/Goals"
+        | "nav_msgs/Trajectory"
         // rcl_interfaces: /parameter_events carries robot_description URDFs
         // (matching std_msgs/String at 4 MiB) and needs the full 32 subscriber
         // slots across multi-node ROS 2 stacks such as Nav2.
@@ -1199,6 +1203,8 @@ pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize>
         | "lifecycle_msgs/State"
         | "lifecycle_msgs/Transition"
         | "bond/Status"
+        // geometry_msgs: stamped velocity with two frame id strings; small like a twist.
+        | "geometry_msgs/VelocityWithCovarianceStamped"
         => Some(TIER_TINY),
 
         // ─────────────── Unlisted: `None` — POLICY LIVES IN THE CALLERS ───
