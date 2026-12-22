@@ -13,20 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fsync-match-11k:
-    name: ${{ matrix.distro }} 11k fsync-match + fix arm (machine ${{ matrix.machine }})
+  jazzy-fix-verify:
+    name: jazzy fix-verify (strace maps/madvise + live smaps nh/dc)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        distro: [humble, jazzy]
-        machine: [0, 1]
+    timeout-minutes: 30
     container:
-      image: ros:${{ matrix.distro }}-ros-base
+      image: ros:jazzy-ros-base
       options: --shm-size=4g
     env:
-      ROS_DISTRO: ${{ matrix.distro }}
+      ROS_DISTRO: jazzy
       CARGO_TERM_COLOR: never
       __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
     steps:
@@ -36,11 +31,11 @@ jobs:
       - name: Configure git safe.directory
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Install toolchain and ROS action packages
+      - name: Install toolchain and Jazzy packages
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace util-linux \
-            ros-${ROS_DISTRO}-rclcpp-action ros-${ROS_DISTRO}-example-interfaces ros-${ROS_DISTRO}-std-msgs ros-${ROS_DISTRO}-rmw-fastrtps-cpp
+            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace \
+            ros-jazzy-rclcpp-action ros-jazzy-example-interfaces ros-jazzy-std-msgs ros-jazzy-rmw-fastrtps-cpp
       - name: Install Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
@@ -51,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
           files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
           hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
           echo "hash=$hh" >> "$GITHUB_OUTPUT"
@@ -62,68 +57,45 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-
-            cargo-rmw-distros-${{ matrix.distro }}-
-      - name: Build main, fix/shm-advice-at-mapping, repro_bin, shims
+            cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-
+            cargo-rmw-distros-jazzy-
+      - name: Build fix/shm-advice-at-mapping and repro_bin
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
-          cargo build --locked -p rmw_cerulion --release
-          mkdir -p /tmp/cer_main/lib /tmp/cer_fix/lib
-          cp -f target/release/librmw_cerulion.so /tmp/cer_main/lib/librmw_cerulion.so
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
           git fetch origin fix/shm-advice-at-mapping
           FIX_SHA=$(git rev-parse origin/fix/shm-advice-at-mapping)
-          echo "Building fix/shm-advice-at-mapping at $FIX_SHA"
           git worktree add --detach /tmp/wt-fix "$FIX_SHA"
           git config --global --add safe.directory /tmp/wt-fix
           CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
+          mkdir -p /tmp/cer_fix/lib /tmp/jazzy-fix-verify
           cp -f target/release/librmw_cerulion.so /tmp/cer_fix/lib/librmw_cerulion.so
-          mkdir -p /tmp/fsync-match-results
-          echo "$FIX_SHA" > /tmp/fsync-match-results/fix_sha.txt
-          gcc -shared -fPIC -O2 -o /tmp/libfsync_trace.so tools/ci/nav2-goal-repro/fsync_trace.c -ldl
-          gcc -shared -fPIC -O2 -o /tmp/libnofsync.so tools/ci/nav2-goal-repro/nofsync.c
+          echo "$FIX_SHA" > /tmp/jazzy-fix-verify/fix_sha.txt
           cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/repro-build -j
-      - name: Run 20x5 interleaved fsync-match (disk_traced, disk_nolog, disk_nofsync, tmpfs)
+      - name: Run fix-verify on Jazzy
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
-          ulimit -n 65536 || ulimit -n
-          CERULION_MAIN_LIB=/tmp/cer_main/lib FSYNC_TRACE_SO=/tmp/libfsync_trace.so NOFSYNC_SO=/tmp/libnofsync.so \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/fsync-match-results --suite fsync-match-11k --iters 20 --machine "${{ matrix.machine }}"
-      - name: Run 12x5 interleaved fix-11k (main, main_skip, fix, fix_nofsync)
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
-          ulimit -n 65536 || ulimit -n
-          CERULION_MAIN_LIB=/tmp/cer_main/lib CERULION_EXTRA_LIB=/tmp/cer_fix/lib NOFSYNC_SO=/tmp/libnofsync.so \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/fsync-match-results --suite fix-11k --iters 12 --machine "${{ matrix.machine }}"
-      - name: Verify fix (strace maps/madvise + live smaps nh/dc)
-        if: matrix.machine == 0
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
           ulimit -n 65536 || ulimit -n
           CERULION_EXTRA_LIB=/tmp/cer_fix/lib \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/fsync-match-results --suite fix-verify --machine "${{ matrix.machine }}"
-      - name: Upload results
+            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/jazzy-fix-verify --suite fix-verify --machine 0
+      - name: Upload jazzy-fix-verify results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-fsync-and-fix-11k-${{ matrix.distro }}-m${{ matrix.machine }}
-          path: /tmp/fsync-match-results
+          name: nav2-jazzy-fix-verify
+          path: /tmp/jazzy-fix-verify
           retention-days: 3
 
   leftover-service:
-    name: humble leftover .service repeat-abort + cerulion clean test
+    name: humble leftover .service repeat-abort + cerulion clean (reopened PubSub)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     container:
       image: ros:humble-ros-base
       options: --shm-size=4g
@@ -197,6 +169,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-leftover-service
+          name: nav2-leftover-service-pubsub
           path: /tmp/leftover-svc-results
           retention-days: 3

@@ -570,9 +570,21 @@ def run_leftover_service(bin_path: str, out_dir: Path, main_lib: str, v220_lib: 
         svc_files = sorted((IOX2_ROOT / "services").glob("*.service"))
         if not svc_files:
             raise RuntimeError(f"No .service files found under {IOX2_ROOT}/services!")
-        target_rel = str(svc_files[0].relative_to(IOX2_ROOT))
-        orig_sz = svc_files[0].stat().st_size
-        orig_mode = oct(svc_files[0].stat().st_mode & 0o777)
+        # Pick the PublishSubscribe .service file that repro_bin ALWAYS opens on startup (/rosout or /parameter_events or send_goal)
+        chosen = None
+        for sf in svc_files:
+            raw_b = sf.read_bytes()
+            if b"rosout" in raw_b or b"parameter_events" in raw_b or b"compute_path_to_pose" in raw_b:
+                if b"PublishSubscribe" in raw_b:
+                    chosen = sf
+                    break
+        if chosen is None:
+            # Fallback: largest .service file (PublishSubscribe > Event)
+            chosen = max(svc_files, key=lambda f: f.stat().st_size)
+        target_rel = str(chosen.relative_to(IOX2_ROOT))
+        orig_sz = chosen.stat().st_size
+        orig_mode = oct(chosen.stat().st_mode & 0o777)
+        print(f"  [{ver_label}] selected {target_rel} ({orig_sz} B, {orig_mode})", flush=True)
 
         snap = Path("/tmp/iox2_leftover_svc_snap")
         if snap.exists():
