@@ -260,7 +260,7 @@ struct SharedKeyCtx<'a> {
     guards: &'a HashSet<EntityId>,
     mutex_entities: &'a HashSet<EntityId>,
     timer_mutex_entities: &'a HashMap<usize, Vec<EntityId>>,
-    prev_entity_take_k: &'a HashMap<u64, u64>,
+    prev_drain_take_k: &'a HashMap<u64, u64>,
 }
 
 impl Schedule {
@@ -486,11 +486,23 @@ impl Schedule {
                 }
             }
 
-            let mut prev_entity_take_k: HashMap<u64, u64> = HashMap::new();
-            let mut last_take_for_entity: HashMap<EntityId, u64> = HashMap::new();
+            let mut prev_drain_take_k: HashMap<u64, u64> = HashMap::new();
+            let mut last_take_on_thread_entity: HashMap<(u32, EntityId), (u64, Option<usize>)> =
+                HashMap::new();
+            let mut last_wait_for_thread: HashMap<u32, usize> = HashMap::new();
+            let mut dwp = 0usize;
             for &t in lane_takes {
-                if let Some(prev) = last_take_for_entity.insert(t.entity, t.k) {
-                    prev_entity_take_k.insert(t.k, prev);
+                while dwp < lane_waits.len() && lane_waits[dwp].k <= t.k {
+                    last_wait_for_thread.insert(lane_waits[dwp].thread, dwp);
+                    dwp += 1;
+                }
+                let cur_wait = last_wait_for_thread.get(&t.thread).copied();
+                if let Some((prev_k, prev_wait)) =
+                    last_take_on_thread_entity.insert((t.thread, t.entity), (t.k, cur_wait))
+                {
+                    if prev_wait == cur_wait {
+                        prev_drain_take_k.insert(t.k, prev_k);
+                    }
                 }
             }
             let lane_mutex = s.mutex_entities.get(&lane).cloned().unwrap_or_default();
@@ -500,7 +512,7 @@ impl Schedule {
                 guards,
                 mutex_entities: &lane_mutex,
                 timer_mutex_entities: &timer_mutex_entities,
-                prev_entity_take_k: &prev_entity_take_k,
+                prev_drain_take_k: &prev_drain_take_k,
             };
             for (pos, &wi) in idxs.iter().enumerate() {
                 if elide[pos] {
@@ -608,7 +620,7 @@ impl Schedule {
         // allowing a sibling worker to dequeue `take_k` out of the batch.
         let blocked_by_prior_take = |take_k: u64, pinned_k: u64| -> bool {
             shared_key_ctx.is_some_and(|ctx| {
-                ctx.prev_entity_take_k
+                ctx.prev_drain_take_k
                     .get(&take_k)
                     .is_some_and(|&prev_k| prev_k > pinned_k)
             })
@@ -3015,6 +3027,55 @@ mod tests {
             assert_eq!(gate.served(), s.units.len());
             assert_eq!(tq.lock().unwrap().unserved(), 0);
         }
+    }
+
+    #[test]
+    fn shared_lane_timer_first_keeps_pre_clock_pin_for_separate_worker_callbacks() {
+        // Worker 0 waits for A at k=8; worker 5 waits for [A, GUARD] at k=10
+        // and emits a timer output at k=11; /clock advances at k=13; then
+        // worker 0 takes A at k=14 and worker 5 separately takes A at k=15.
+        // Because k=14 and k=15 are on different workers (not a same-thread
+        // batch/drain), wait(10)'s continuation unit for A must stay pinned at
+        // k=12 (before /clock at 13) so the executor does not observe the later
+        // clock tick and fire an extra timer before serving A.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let waits = [
+            WaitRec {
+                k: 7,
+                thread: 1,
+                ret: RMW_RET_OK,
+                timeout_ns: -1,
+                attached: vec![CLOCK],
+                ready: vec![CLOCK],
+            },
+            wait(8, 0, RMW_RET_OK, &[A]),
+            wait(10, 5, RMW_RET_OK, &[A, GUARD]),
+        ];
+        let takes = [take(13, 1, CLOCK), take(14, 0, A), take(15, 5, A)];
+        let mut wait_outputs = HashMap::new();
+        wait_outputs.insert(10u64, 11u64);
+
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &wait_outputs,
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (7, vec![CLOCK]),
+                (8, vec![A]),
+                (10, vec![GUARD]),
+                (12, vec![A]),
+            ]
+        );
+        assert_eq!(s.units[3].retire_on_take, Some((15, A)));
     }
 
     #[test]
