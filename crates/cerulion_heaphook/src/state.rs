@@ -333,30 +333,6 @@ pub fn mid_bump_poison_hook_for_test() {
 /// load-bearing: allocator calls arrive during thread teardown (glibc/libstdc++
 /// pthread-key destructors free memory after Rust's thread-locals are gone), and
 /// a `with` there would PANIC and abort the process out of `extern "C" free`.
-#[cfg(test)]
-#[inline]
-pub fn with_guard<R>(f: impl FnOnce() -> R, reentrant: impl FnOnce() -> R) -> R {
-    // Set the flag (if clear) inside try_with; run f OUTSIDE so the flag stays
-    // set for the duration — a re-entrant allocator call during f() re-enters
-    // here, sees the flag set, and takes the real-allocator branch.
-    match GUARD.try_with(|g| g.try_set()) {
-        Ok(true) => {
-            let out = f();
-            let _ = GUARD.try_with(|g| g.clear());
-            out
-        }
-        Ok(false) => reentrant(), // re-entrant → real allocator (the caller is us)
-        // TLS DESTROYED (late thread teardown): still run `f`, i.e. still
-        // CLASSIFY. The re-entrancy guard is a thread-local, but the segment
-        // registry and quarantine are GLOBAL — a destructor freeing a
-        // quarantined/registered SHM pointer must NOT bypass classification and
-        // reach glibc `free`. Running `f` unguarded is safe: the window
-        // thread-local reads absent (`try_with` → `absent`), and any allocation
-        // `f` triggers re-enters here, hits this same Err arm, and its window
-        // bump falls through to the real allocator — no recursion, no bump.
-        Err(_) => f(),
-    }
-}
 
 /// Fast-path guard for hooked allocator entries: fetches this thread's
 /// initial-exec TLS block once and hands it to `f` so downstream window/poison
@@ -507,26 +483,6 @@ pub fn disarm_window() -> Option<Option<crate::window::EscapeKind>> {
         crate::tls_ie::set_window_armed(false);
     }
     taken.map(|w| w.escape())
-}
-
-/// Run `f` against this thread's armed window (mutable), or `absent` if none (or
-/// the TLS is destroyed — see [`with_guard`] for why `try_with` is required).
-#[cfg(test)]
-pub fn with_window_mut<R>(f: impl FnOnce(&mut BorrowWindow) -> R, absent: impl FnOnce() -> R) -> R {
-    // A poisoned cell may be stuck mid-borrow — never touch it.
-    // A release callback's allocations must not bump
-    // the caller's window — suspended reads as absent.
-    if window_poisoned() || window_suspended() {
-        return absent();
-    }
-    match WINDOW.try_with(|w| {
-        w.try_borrow_mut()
-            .ok()
-            .and_then(|mut slot| slot.as_mut().map(f))
-    }) {
-        Ok(Some(r)) => r,
-        _ => absent(),
-    }
 }
 
 /// Run `f` against this thread's armed window (shared), or `absent` if none (or
@@ -863,14 +819,6 @@ pub fn end_release_handoff(start: usize) {
     with_quarantine(|q| {
         let _ = q.close_handoff(start);
     });
-}
-
-/// If `addr` is in this thread's armed window, latch the reallocation escape and
-/// return the pointer's ledger size (the exact bytes to move to the real heap);
-/// otherwise `None`. Thread-local, so no cross-thread race.
-#[cfg(test)]
-pub fn window_realloc_escape(addr: usize) -> Option<usize> {
-    window_realloc_escape_tls(crate::tls_ie::current_block(), addr)
 }
 
 #[inline(always)]
