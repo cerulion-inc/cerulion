@@ -1406,6 +1406,27 @@ pub struct ClientData {
 // `ipc_threadsafe::Service` (Send+Sync), so `Mutex<ServiceClient>` and
 // therefore `ClientData` are Send+Sync by construction.
 
+#[cfg(cerulion_has_event_callback)]
+impl Drop for SubscriptionData {
+    fn drop(&mut self) {
+        crate::api::events::unregister_entity_callback(self as *const Self as usize);
+    }
+}
+
+#[cfg(cerulion_has_event_callback)]
+impl Drop for ServiceData {
+    fn drop(&mut self) {
+        crate::api::events::unregister_entity_callback(self as *const Self as usize);
+    }
+}
+
+#[cfg(cerulion_has_event_callback)]
+impl Drop for ClientData {
+    fn drop(&mut self) {
+        crate::api::events::unregister_entity_callback(self as *const Self as usize);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ros_topic_to_cerulion, RosNameError};
