@@ -100,23 +100,15 @@ pub(crate) fn cap_slice_ceiling(
     }
 }
 
-/// The one warning emitted when a default ceiling is capped: what was
-/// reduced, why, and what to do.
-pub(crate) fn capped_slice_warning(
-    topic: &str,
-    capped: CappedSlice,
-    budget: Option<u64>,
-) -> String {
+/// The one warning emitted per process when a default ceiling is capped: the
+/// detected limit, the default, the capped value, and how to override it.
+pub(crate) fn capped_slice_warning(capped: CappedSlice, budget: Option<u64>) -> String {
     format!(
-        "topic {topic}: default slice ceiling reduced from {} to {} bytes because this \
-         process can map {} bytes of virtual address space (kernel user address size or \
-         RLIMIT_AS), and {} large-message publishers at the default would not fit. Messages \
-         larger than the reduced ceiling are refused. To choose a different ceiling, set \
-         CERULION_RMW_SLICE_CEILING=<pkg/Type>:<bytes>, which is never capped.",
+        "rmw slice ceiling capped: this process can map {} bytes of virtual address space          (the kernel user address size, or a lower RLIMIT_AS), so default slice ceilings above          {} bytes are reduced to fit; the first capped topic went from {} to {} bytes. Messages          larger than a topic's capped ceiling are refused. To keep a larger ceiling for a type,          set CERULION_RMW_SLICE_CEILING=<pkg/Type>:<bytes>, which is never capped. Later capped          topics in this process are not logged.",
+        budget.map_or_else(|| "an unknown number of".to_string(), |b| b.to_string()),
+        capped.slice_len.get(),
         capped.uncapped.get(),
         capped.slice_len.get(),
-        budget.map_or_else(|| "unknown".to_string(), |b| b.to_string()),
-        LARGE_PUBLISHERS_SIZED_FOR,
     )
 }
 
@@ -205,17 +197,18 @@ mod tests {
     }
 
     #[test]
-    fn warning_names_what_changed_why_and_what_to_do() {
+    fn warning_names_limit_default_capped_value_and_override() {
         let out = cap_slice_ceiling(HUGE, false, Some(1 << 39));
-        let text = capped_slice_warning("/cam/image_raw", out, Some(1 << 39));
+        let text = capped_slice_warning(out, Some(1 << 39));
         assert!(
-            text.contains("reduced from 134217728 to 48234496 bytes"),
+            text.contains("can map 549755813888 bytes of virtual address space"),
             "{text}"
         );
         assert!(
-            text.contains("549755813888 bytes of virtual address space"),
+            text.contains("default slice ceilings above 48234496 bytes"),
             "{text}"
         );
+        assert!(text.contains("from 134217728 to 48234496 bytes"), "{text}");
         assert!(text.contains("CERULION_RMW_SLICE_CEILING"), "{text}");
     }
 }

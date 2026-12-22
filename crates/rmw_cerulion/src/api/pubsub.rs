@@ -375,12 +375,49 @@ pub(crate) unsafe fn bridge_for(
 /// every type on the catch-all (pinned by
 /// `slice_ceiling_tests::the_lookup_key_is_the_bridges_pkg_type_name_not_the_ros_graph_spelling`).
 ///
-/// Cold path: called once per `rmw_create_publisher`, never per message.
-fn slice_len_for(bridge: &AnyBridge) -> MaxSliceLen {
-    slice_len_with_overrides(bridge, rmw_slice_ceiling_overrides())
+/// Cold path: called once per endpoint creation, never per message.
+/// The ceiling this endpoint resolves, plus whether an explicit
+/// CERULION_RMW_SLICE_CEILING entry set it. Only a variable-layout type can
+/// carry an explicit override; an entry naming a fixed-layout type is ignored,
+/// so it never counts as explicit. Cold path, once per endpoint creation.
+fn slice_resolution_for(bridge: &AnyBridge) -> (MaxSliceLen, bool) {
+    let overrides = rmw_slice_ceiling_overrides();
+    let explicit = !bridge.layout().is_fixed() && overrides.get(bridge.qualified_name()).is_some();
+    (slice_len_with_overrides(bridge, overrides), explicit)
 }
 
-/// The pure decision under [`slice_len_for`], parameterized on the parsed
+/// The publisher slice ceiling for this endpoint after the address-space cap,
+/// with the one process-wide warning when the cap reduced a default. The
+/// returned [`CappedSlice::uncapped`] is the ceiling history depth and the
+/// subscriber floor derive from, so a capped slice never raises the
+/// subscriber slot count. Cold path, once per endpoint creation.
+///
+/// [`CappedSlice::uncapped`]: crate::address_space_cap::CappedSlice::uncapped
+fn address_space_capped_slice(
+    bridge: &AnyBridge,
+    topic: &str,
+) -> crate::address_space_cap::CappedSlice {
+    let (resolved, explicit) = slice_resolution_for(bridge);
+    let budget = cerulion_core::transport::usable_address_space_bytes();
+    let capped = crate::address_space_cap::cap_slice_ceiling(resolved, explicit, budget);
+    if capped.was_capped() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                topic = %topic,
+                type_name = %bridge.qualified_name(),
+                usable_address_space_bytes = budget,
+                default_slice_ceiling = capped.uncapped.get(),
+                capped_slice_ceiling = capped.slice_len.get(),
+                "{}",
+                crate::address_space_cap::capped_slice_warning(capped, budget)
+            );
+        });
+    }
+    capped
+}
+
+/// The pure decision under [`slice_resolution_for`], parameterized on the parsed
 /// override set (oracle-testable without env mutation).
 ///
 /// * FIXED layout: the provably-exact `WireHeader + fixed section` bound,
@@ -415,7 +452,7 @@ fn slice_len_with_overrides(bridge: &AnyBridge, overrides: &SliceCeilingOverride
 /// never heal in-process — and a ROS graph can create many publishers of one
 /// type, so a bare per-creation `warn!` floods stderr despite parse-once. One
 /// [`FailureRegimeLatch`] per TYPE NAME (a keyed registry, not a
-/// `PublisherData` field — `slice_len_for` runs before any handle exists), so
+/// `PublisherData` field — `slice_resolution_for` runs before any handle exists), so
 /// a second fixed type still gets its own loud head. There is deliberately no
 /// `on_success` call: no in-process event can end the regime, and the decade
 /// re-announcements bound the total at `log10(creations)` lines.
@@ -831,7 +868,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // tuple, and the clamp constant can move without touching the gate.
         // The per-type slice ceiling also sets the topic's history limit
         // (`ros_topic_history_depth`), the clamp below and the create floor.
-        let slice_len = slice_len_for(&bridge);
+        let capped = address_space_capped_slice(&bridge, &ros_topic);
+        let slice_len = capped.uncapped;
+        let publisher_slice_len = capped.slice_len;
         let history_limit = ros_topic_history_depth(slice_len);
         let durability = resolve_publisher_durability((*qos).durability);
         let (history, depth_governs_retention) =
@@ -909,7 +948,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         topic_config.create_subscriber_floor = Some(ros_topic_create_subscribers(slice_len));
         let windowed_geo = windowed_borrow_geometry(
             &bridge,
-            slice_len.get() as usize,
+            publisher_slice_len.get() as usize,
             crate::heaphook::active_hook().is_some(),
         );
         if windowed_geo.is_none()
@@ -922,7 +961,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
             tracing::warn!(
                 topic = %topic,
                 type_name = %bridge.qualified_name(),
-                slice_ceiling = slice_len.get(),
+                slice_ceiling = publisher_slice_len.get(),
                 "windowed borrow DISABLED for this topic: its slice ceiling \
                  cannot hold the borrow slot geometry (WireHeader + message \
                  struct); publishes use the copy path — raise the per-type \
@@ -950,7 +989,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         }
         let publisher = match rt.transport.create_publisher_with_topic_config(
             &topic,
-            slice_len,
+            publisher_slice_len,
             history,
             topic_config,
         ) {
@@ -2806,7 +2845,11 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // subscription carries the publisher's floors too, the subscriber
         // floor from the same per-type slice ceiling the publisher uses.
         topic_config.create_publisher_floor = Some(ROS_TOPIC_CREATE_PUBLISHERS);
-        let slice_len = slice_len_for(&bridge);
+        // History depth and the subscriber floor derive from the uncapped
+        // ceiling, the same value the publisher uses for them, so a
+        // subscription that creates the topic first creates the service the
+        // publisher would have.
+        let slice_len = address_space_capped_slice(&bridge, &topic).uncapped;
         let history_limit = ros_topic_history_depth(slice_len);
         topic_config.create_subscriber_floor = Some(ros_topic_create_subscribers(slice_len));
         // The same history floor the publisher carries, so a subscription
