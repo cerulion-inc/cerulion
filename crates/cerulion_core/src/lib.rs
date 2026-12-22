@@ -140,6 +140,8 @@ pub mod oracle_mutant;
 pub mod lat_probe;
 #[allow(missing_docs)]
 pub mod message;
+#[allow(missing_docs)]
+pub mod trace_ring;
 // The PURE per-topic rate/liveness watchdog
 // engine. It lived in `cerulion_viz` while its only consumer was the desk
 // daemon; the Flashback monitors-verdict trigger gave it a SECOND consumer —

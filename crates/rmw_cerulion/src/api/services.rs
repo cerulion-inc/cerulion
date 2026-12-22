@@ -375,6 +375,22 @@ unsafe fn take_request_live(
         }
         *taken = false;
         let data = &*((*service).data as *const ServiceData);
+        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_svc = if tr_armed {
+            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_SRV_TAKE_START,
+                id,
+                0,
+                0,
+                sr,
+                sw,
+            );
+            id
+        } else {
+            0
+        };
         // Poisoned = wedged: never re-enter torn iceoryx2 state.
         let Some(mut server) = runtime::lock_unpoisoned(&data.server) else {
             tracing::error!("entity wedged by an earlier panic; failing call");
@@ -461,6 +477,17 @@ unsafe fn take_request_live(
                 Err(_) => 0,
             };
         }
+        if tr_armed {
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_SRV_TAKE_END,
+                tr_svc,
+                u32::from(got.is_some()),
+                got.map_or(0, |e| e.sequence),
+                sr,
+                sw,
+            );
+        }
         RMW_RET_OK
     })
 }
@@ -506,6 +533,22 @@ unsafe fn send_response_live(
             client_guid,
             sequence: (*request_header).sequence_number,
         };
+        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_svc = if tr_armed {
+            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_SRV_SEND_START,
+                id,
+                0,
+                envelope.sequence,
+                sr,
+                sw,
+            );
+            id
+        } else {
+            0
+        };
         // Flatten the response through the bridge into the service payload.
         let _downgrades = crate::rosidl_buffer::PublishScope::open(&data.service_name);
         let payload = match data.response_bridge.flatten_payload_only(ros_response) {
@@ -528,6 +571,17 @@ unsafe fn send_response_live(
                 RMW_RET_ERROR
             }
         };
+        if tr_armed {
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_SRV_SEND_END,
+                tr_svc,
+                u32::from(ret == RMW_RET_OK),
+                envelope.sequence,
+                sr,
+                sw,
+            );
+        }
         pending(
             (
                 (*service).data as usize,
@@ -756,6 +810,22 @@ unsafe fn send_request_live(
             return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
         }
         let data = &*((*client).data as *const ClientData);
+        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_svc = if tr_armed {
+            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_CLI_SEND_START,
+                id,
+                0,
+                0,
+                sr,
+                sw,
+            );
+            id
+        } else {
+            0
+        };
         let _downgrades = crate::rosidl_buffer::PublishScope::open(&data.service_name);
         let payload = match data.request_bridge.flatten_payload_only(ros_request) {
             Ok(p) => p,
@@ -772,6 +842,17 @@ unsafe fn send_request_live(
         };
         match client_guard.send_request(&payload) {
             Ok(seq) => {
+                if tr_armed {
+                    let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+                    cerulion_core::trace_ring::record(
+                        cerulion_core::trace_ring::EV_CLI_SEND_END,
+                        tr_svc,
+                        1,
+                        seq,
+                        sr,
+                        sw,
+                    );
+                }
                 pending(((*client).data as usize, seq, data.gid), true);
                 *sequence_id = seq;
                 crate::replay::capture_service_frame(
@@ -858,6 +939,22 @@ unsafe fn take_response_live(
         }
         *taken = false;
         let data = &*((*client).data as *const ClientData);
+        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_svc = if tr_armed {
+            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_CLI_TAKE_START,
+                id,
+                0,
+                0,
+                sr,
+                sw,
+            );
+            id
+        } else {
+            0
+        };
         // Poisoned = wedged: never re-enter torn iceoryx2 state.
         let Some(mut client_guard) = runtime::lock_unpoisoned(&data.client) else {
             tracing::error!("entity wedged by an earlier panic; failing call");
@@ -921,6 +1018,17 @@ unsafe fn take_response_live(
                 Ok(rt) => rt.transport.clock().now_ns() as i64,
                 Err(_) => 0,
             };
+        }
+        if tr_armed {
+            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_CLI_TAKE_END,
+                tr_svc,
+                u32::from(got_seq.is_some()),
+                got_seq.unwrap_or(0),
+                sr,
+                sw,
+            );
         }
         RMW_RET_OK
     })

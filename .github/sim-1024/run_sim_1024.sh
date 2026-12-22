@@ -110,7 +110,7 @@ fi
 
 DISTRO="${2:?distro}"
 LOGS="$(realpath -m "${3:?logs}")"
-TARGET_RUNS=5
+TARGET_RUNS="${TARGET_RUNS:-5}"
 MAX_REPLACEMENTS="${MAX_REPLACEMENTS:-3}"
 mkdir -p "$LOGS"
 
@@ -266,6 +266,10 @@ run_one() {
     ulimit -S -n 1024
     ulimit -H -n 1024
     export CERULION_GUARD_WAKE_MISSES_OUT="$misses_log"
+    if [ "${ENABLE_ACK_TRACE:-0}" = "1" ]; then
+      mkdir -p "$LOGS/${tag}_traces"
+      export CERULION_ACK_TRACE_DIR="$LOGS/${tag}_traces"
+    fi
     unset CERULION_ROS2_PRELOAD CERULION_RMW_SLICE_CEILING || true
     echo "launch ulimit_n soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
     exec xvfb-run -a "$CERULION_BIN" ros2 launch nav2_bringup tb3_simulation_launch.py headless:=True use_rviz:=True
@@ -334,6 +338,10 @@ run_one() {
     ulimit -S -n 1024
     ulimit -H -n 1024
     export CERULION_GUARD_WAKE_MISSES_OUT="$misses_log"
+    if [ "${ENABLE_ACK_TRACE:-0}" = "1" ]; then
+      mkdir -p "$LOGS/${tag}_traces"
+      export CERULION_ACK_TRACE_DIR="$LOGS/${tag}_traces"
+    fi
     unset CERULION_ROS2_PRELOAD CERULION_RMW_SLICE_CEILING || true
     export RMW_IMPLEMENTATION=rmw_cerulion
     export LD_LIBRARY_PATH="/tmp/prefix_fix/bin:${LD_LIBRARY_PATH_ORIG:-}"

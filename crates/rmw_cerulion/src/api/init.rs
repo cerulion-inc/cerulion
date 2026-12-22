@@ -315,6 +315,7 @@ pub unsafe extern "C" fn rmw_init(
                              against installed headers, ROS_DISTRO set)."
                         );
                     }
+                    cerulion_core::trace_ring::init_from_env();
                     tracing::info!(
                         built_for = %crate::era::built_for(),
                         "rmw_cerulion initialized"
@@ -382,6 +383,7 @@ pub unsafe extern "C" fn rmw_shutdown(context: *mut ffi::rmw_context_t) -> rmw_r
             return RMW_RET_OK;
         }
         // Delivery log: flush what is recorded. Replay: write the verdict so far.
+        cerulion_core::trace_ring::dump_to_env_dir("shutdown");
         crate::replay::on_shutdown();
         tracing::info!("rmw_cerulion shutdown");
         RMW_RET_OK

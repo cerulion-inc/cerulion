@@ -2053,6 +2053,109 @@ fn set_timer_slack_once() {}
 ///
 /// # Safety
 /// Same contract as [`check_ready`].
+unsafe fn trace_wait_svc_info(
+    services: *mut ffi::rmw_services_t,
+    clients: *mut ffi::rmw_clients_t,
+) -> (bool, u16, u32) {
+    let mut has_srv = false;
+    let mut has_cli = false;
+    let mut chosen: Option<&str> = None;
+    let mut first: Option<&str> = None;
+    if !services.is_null() {
+        let svcs = &*services;
+        for i in 0..svcs.service_count {
+            let h = *svcs.services.add(i);
+            if !h.is_null() {
+                has_srv = true;
+                let name = &(*(h as *const ServiceData)).service_name;
+                if first.is_none() {
+                    first = Some(name.as_str());
+                }
+                if chosen.is_none() && name.contains("send_goal") {
+                    chosen = Some(name.as_str());
+                }
+            }
+        }
+    }
+    if !clients.is_null() {
+        let cls = &*clients;
+        for i in 0..cls.client_count {
+            let h = *cls.clients.add(i);
+            if !h.is_null() {
+                has_cli = true;
+                let name = &(*(h as *const ClientData)).service_name;
+                if first.is_none() {
+                    first = Some(name.as_str());
+                }
+                if chosen.is_none() && name.contains("send_goal") {
+                    chosen = Some(name.as_str());
+                }
+            }
+        }
+    }
+    if !has_srv && !has_cli {
+        return (false, 0, 0);
+    }
+    let id = chosen
+        .or(first)
+        .map(cerulion_core::trace_ring::intern_service)
+        .unwrap_or(0);
+    let mask = u32::from(has_srv) | (u32::from(has_cli) << 1);
+    (true, id, mask)
+}
+
+unsafe fn trace_ready_mask(
+    subscriptions: *mut ffi::rmw_subscriptions_t,
+    guard_conditions: *mut ffi::rmw_guard_conditions_t,
+    services: *mut ffi::rmw_services_t,
+    clients: *mut ffi::rmw_clients_t,
+) -> (u32, u16) {
+    let mut mask = 0u32;
+    let mut ready_svc: Option<&str> = None;
+    if !subscriptions.is_null() {
+        let subs = &*subscriptions;
+        if (0..subs.subscriber_count).any(|i| !(*subs.subscribers.add(i)).is_null()) {
+            mask |= 1;
+        }
+    }
+    if !guard_conditions.is_null() {
+        let gs = &*guard_conditions;
+        if (0..gs.guard_condition_count).any(|i| !(*gs.guard_conditions.add(i)).is_null()) {
+            mask |= 2;
+        }
+    }
+    if !services.is_null() {
+        let svcs = &*services;
+        for i in 0..svcs.service_count {
+            let h = *svcs.services.add(i);
+            if !h.is_null() {
+                mask |= 4;
+                let name = &(*(h as *const ServiceData)).service_name;
+                if ready_svc.is_none() || name.contains("send_goal") {
+                    ready_svc = Some(name.as_str());
+                }
+            }
+        }
+    }
+    if !clients.is_null() {
+        let cls = &*clients;
+        for i in 0..cls.client_count {
+            let h = *cls.clients.add(i);
+            if !h.is_null() {
+                mask |= 8;
+                let name = &(*(h as *const ClientData)).service_name;
+                if ready_svc.is_none() || name.contains("send_goal") {
+                    ready_svc = Some(name.as_str());
+                }
+            }
+        }
+    }
+    let id = ready_svc
+        .map(cerulion_core::trace_ring::intern_service)
+        .unwrap_or(0);
+    (mask, id)
+}
+
 unsafe fn count_attached_entities(
     subscriptions: *mut ffi::rmw_subscriptions_t,
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
@@ -3158,7 +3261,36 @@ unsafe fn rmw_wait_live(
         // The previous block ran out the full 20 ms cap.
         let mut cap_timeout = false;
 
+        let (tr_wait_on, tr_wait_svc, tr_wait_mask) = if cerulion_core::trace_ring::is_armed() {
+            trace_wait_svc_info(services, clients)
+        } else {
+            (false, 0, 0)
+        };
+        let tr_wait_t0 = if tr_wait_on {
+            let t_ns = if wait_timeout.is_null() {
+                u64::MAX
+            } else {
+                let t = &*wait_timeout;
+                t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec)
+            };
+            cerulion_core::trace_ring::record(
+                cerulion_core::trace_ring::EV_WAIT_ENTER,
+                tr_wait_svc,
+                tr_wait_mask
+                    | (u32::from(event_wait) << 2)
+                    | (u32::from(ws.degraded.load(Ordering::Relaxed)) << 3),
+                0,
+                t_ns,
+                ws.block_rung_us.load(Ordering::Relaxed),
+            );
+            cerulion_core::trace_ring::now_ns()
+        } else {
+            0
+        };
+        let mut tr_iters: u64 = 0;
+
         loop {
+            tr_iters += 1;
             // Pump THIS process's publisher events (throttled): late
             // joiners get TRANSIENT_LOCAL history even from publishers
             // that never publish again (robot_description-class topics).
@@ -3345,6 +3477,19 @@ unsafe fn rmw_wait_live(
                     // A delivered call re-arms the next call's entry spin.
                     ws.spin_disarmed.store(false, Ordering::Relaxed);
                 }
+                if tr_wait_on {
+                    let (rmask, rsvc) =
+                        trace_ready_mask(subscriptions, guard_conditions, services, clients);
+                    let dt = cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0) as u64;
+                    cerulion_core::trace_ring::record(
+                        cerulion_core::trace_ring::EV_WAIT_EXIT,
+                        if rsvc != 0 { rsvc } else { tr_wait_svc },
+                        1 | (rmask << 4),
+                        0,
+                        dt,
+                        tr_iters,
+                    );
+                }
                 return RMW_RET_OK;
             }
             // EXIT 2 — deadline (zero-timeout calls land here on their
@@ -3363,6 +3508,21 @@ unsafe fn rmw_wait_live(
                             ws.ladder_reset(&ladder, &mut ladder_resets_owed, 1);
                             ws.spin_disarmed.store(false, Ordering::Relaxed);
                         }
+                        if tr_wait_on {
+                            let (rmask, rsvc) =
+                                trace_ready_mask(subscriptions, guard_conditions, services, clients);
+                            let dt =
+                                cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0)
+                                    as u64;
+                            cerulion_core::trace_ring::record(
+                                cerulion_core::trace_ring::EV_WAIT_EXIT,
+                                if rsvc != 0 { rsvc } else { tr_wait_svc },
+                                1 | (rmask << 4),
+                                0,
+                                dt,
+                                tr_iters,
+                            );
+                        }
                         return RMW_RET_OK;
                     }
                     if event_wait {
@@ -3374,6 +3534,18 @@ unsafe fn rmw_wait_live(
                         // wakes as productivity would let it re-arm every
                         // iteration and defeat the idle bound.
                         ws.spin_disarmed.store(true, Ordering::Relaxed);
+                    }
+                    if tr_wait_on {
+                        let dt =
+                            cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0) as u64;
+                        cerulion_core::trace_ring::record(
+                            cerulion_core::trace_ring::EV_WAIT_EXIT,
+                            tr_wait_svc,
+                            0,
+                            0,
+                            dt,
+                            tr_iters,
+                        );
                     }
                     return RMW_RET_TIMEOUT;
                 }
@@ -3453,6 +3625,19 @@ unsafe fn rmw_wait_live(
                     let predicted = plan.map(|plan| ws.predicted_wait(plan));
                     #[cfg(not(cerulion_period_park))]
                     let predicted: Option<BlockWake> = None;
+                    let tr_blk_t0 = if tr_wait_on {
+                        cerulion_core::trace_ring::record(
+                            cerulion_core::trace_ring::EV_WAIT_BLOCK_START,
+                            tr_wait_svc,
+                            u32::from(skip_block) | (u32::from(this_block_parks) << 1),
+                            0,
+                            budget.as_nanos() as u64,
+                            tr_iters,
+                        );
+                        cerulion_core::trace_ring::now_ns()
+                    } else {
+                        0
+                    };
                     let outcome = if skip_block {
                         // A guard flag was set at the recheck: do not block.
                         BlockWake::Fd
@@ -3473,6 +3658,27 @@ unsafe fn rmw_wait_live(
                     } else {
                         ws.fd_block(budget)
                     };
+                    if tr_wait_on {
+                        let dt =
+                            cerulion_core::trace_ring::now_ns().saturating_sub(tr_blk_t0) as u64;
+                        let oc: u32 = if skip_block {
+                            4
+                        } else {
+                            match outcome {
+                                BlockWake::Fd => 1,
+                                BlockWake::Bell(_) => 2,
+                                BlockWake::Timeout => 3,
+                            }
+                        };
+                        cerulion_core::trace_ring::record(
+                            cerulion_core::trace_ring::EV_WAIT_BLOCK_END,
+                            tr_wait_svc,
+                            oc,
+                            0,
+                            dt,
+                            tr_iters,
+                        );
+                    }
                     // The wake's instant, read only by a call that predicts.
                     #[cfg(cerulion_period_park)]
                     let note_at = (parked && predict).then(Instant::now);

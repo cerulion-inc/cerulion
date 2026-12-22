@@ -644,17 +644,49 @@ impl ServiceServer {
         envelope: &ServiceEnvelope,
         payload: &[u8],
     ) -> TransportResult<()> {
+        let tr_armed = crate::trace_ring::is_armed();
+        let tr_svc = if tr_armed {
+            crate::trace_ring::intern_service(&self.service)
+        } else {
+            0
+        };
+        let _io_guard = crate::trace_ring::IoTraceGuard::enter(tr_svc, envelope.sequence);
         let publisher = match self.reply_pubs.entry(envelope.client_guid) {
             std::collections::btree_map::Entry::Vacant(vacant) => {
                 let topic = reply_topic(&self.service, &envelope.client_guid);
+                let tr_t0 = if tr_armed {
+                    crate::trace_ring::record(
+                        crate::trace_ring::EV_SRV_PUB_CREATE_START,
+                        tr_svc,
+                        0,
+                        envelope.sequence,
+                        0,
+                        0,
+                    );
+                    crate::trace_ring::now_ns()
+                } else {
+                    0
+                };
                 // Explicit single-writer reply-topic
                 // provisioning (the role is known here, never sniffed from the name).
-                let publisher = self.transport.create_publisher_with_topic_config(
+                let created = self.transport.create_publisher_with_topic_config(
                     &topic,
                     self.reply_max_slice_len,
                     0,
                     TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
-                )?;
+                );
+                if tr_armed {
+                    let dt = crate::trace_ring::now_ns().saturating_sub(tr_t0) as u64;
+                    crate::trace_ring::record(
+                        crate::trace_ring::EV_SRV_PUB_CREATE_END,
+                        tr_svc,
+                        0,
+                        envelope.sequence,
+                        dt,
+                        u64::from(created.is_ok()),
+                    );
+                }
+                let publisher = created?;
                 tracing::debug!(
                     service = %self.service,
                     topic = %topic,
@@ -675,8 +707,32 @@ impl ServiceServer {
             self.clock.now_ns(),
         )?;
         // Drain our own listener before notifying — see send_request.
+        let tr_pub_t0 = if tr_armed {
+            crate::trace_ring::record(
+                crate::trace_ring::EV_SRV_PUBLISH_START,
+                tr_svc,
+                0,
+                envelope.sequence,
+                frame.len() as u64,
+                0,
+            );
+            crate::trace_ring::now_ns()
+        } else {
+            0
+        };
         publisher.check_subscriber_events();
         let recipients = publisher.publish_raw(&frame)?;
+        if tr_armed {
+            let dt = crate::trace_ring::now_ns().saturating_sub(tr_pub_t0) as u64;
+            crate::trace_ring::record(
+                crate::trace_ring::EV_SRV_PUBLISH_END,
+                tr_svc,
+                0,
+                envelope.sequence,
+                dt,
+                recipients as u64,
+            );
+        }
         if recipients == 0 {
             // Responding into the void: the client's reply subscriber is
             // gone (or never existed — fabricated envelope). The request
@@ -690,7 +746,32 @@ impl ServiceServer {
         }
         // Wake a client blocked in a wait — see send_request for why
         // publish_raw itself does not notify.
-        if let Err(e) = publisher.notify_sent_sample() {
+        let tr_not_t0 = if tr_armed {
+            crate::trace_ring::record(
+                crate::trace_ring::EV_SRV_NOTIFY_START,
+                tr_svc,
+                0,
+                envelope.sequence,
+                0,
+                0,
+            );
+            crate::trace_ring::now_ns()
+        } else {
+            0
+        };
+        let not_res = publisher.notify_sent_sample();
+        if tr_armed {
+            let dt = crate::trace_ring::now_ns().saturating_sub(tr_not_t0) as u64;
+            crate::trace_ring::record(
+                crate::trace_ring::EV_SRV_NOTIFY_END,
+                tr_svc,
+                0,
+                envelope.sequence,
+                dt,
+                u64::from(not_res.is_ok()),
+            );
+        }
+        if let Err(e) = not_res {
             tracing::debug!(service = %self.service, error = ?e, "response notify failed");
         }
         if recipients == 0 {
@@ -733,7 +814,7 @@ impl ServiceServer {
         let hash_latch = &mut self.request_hash_mismatches;
         let short_latch = &mut self.short_request_frames;
         let mut delivered = false;
-        let mut new_client: Option<[u8; 16]> = None;
+        let mut new_client: Option<([u8; 16], i64)> = None;
         loop {
             let got = self.request_sub.try_receive_one(|msg| {
                 if msg.header().schema_hash != expected_hash {
@@ -773,7 +854,7 @@ impl ServiceServer {
                         let prev = match last_seen.insert(envelope.client_guid, envelope.sequence) {
                             Some(prev) => prev,
                             None => {
-                                new_client = Some(envelope.client_guid);
+                                new_client = Some((envelope.client_guid, envelope.sequence));
                                 0
                             }
                         };
@@ -810,8 +891,38 @@ impl ServiceServer {
                 }
             })?;
             if delivered || !got {
-                if let Some(arrived) = new_client {
+                if let Some((arrived, seq)) = new_client {
+                    let tr_armed = crate::trace_ring::is_armed();
+                    let tr_svc = if tr_armed {
+                        crate::trace_ring::intern_service(&self.service)
+                    } else {
+                        0
+                    };
+                    let tr_t0 = if tr_armed {
+                        crate::trace_ring::record(
+                            crate::trace_ring::EV_SRV_FORGET_START,
+                            tr_svc,
+                            0,
+                            seq,
+                            self.last_seen_seq.len() as u64,
+                            self.reply_pubs.len() as u64,
+                        );
+                        crate::trace_ring::now_ns()
+                    } else {
+                        0
+                    };
                     self.forget_departed_clients(&arrived);
+                    if tr_armed {
+                        let dt = crate::trace_ring::now_ns().saturating_sub(tr_t0) as u64;
+                        crate::trace_ring::record(
+                            crate::trace_ring::EV_SRV_FORGET_END,
+                            tr_svc,
+                            0,
+                            seq,
+                            dt,
+                            self.reply_pubs.len() as u64,
+                        );
+                    }
                 }
                 return Ok(delivered);
             }

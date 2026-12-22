@@ -61,4 +61,6 @@ mod interpose;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod state;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod io_trace;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod tls_ie;

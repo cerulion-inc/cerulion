@@ -1,0 +1,127 @@
+name: Nav2 goal ack in-memory trace (Humble, ulimit -n 1024)
+
+on:
+  push:
+    branches: [ci/nav2-ack-trace]
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "JSON array of shard indices, e.g. [1,2,3,4]"
+        required: false
+        default: "[1]"
+      runs_per_shard:
+        description: "Number of valid Humble Nav2 runs per shard"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.set.outputs.shards }}
+      runs_per_shard: ${{ steps.set.outputs.runs_per_shard }}
+    steps:
+      - id: set
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "shards=${{ github.event.inputs.shards }}" >> "$GITHUB_OUTPUT"
+            echo "runs_per_shard=${{ github.event.inputs.runs_per_shard }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "shards=[1]" >> "$GITHUB_OUTPUT"
+            echo "runs_per_shard=1" >> "$GITHUB_OUTPUT"
+          fi
+
+  humble-trace:
+    name: Humble Nav2 ack trace shard ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    container:
+      image: ros:humble-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build toolchain, Nav2 sim, RViz2, Xvfb
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          NAV2_PKGS="ros-humble-nav2-bringup ros-humble-turtlebot3-gazebo ros-humble-turtlebot3-simulations ros-humble-rviz2"
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential cmake curl ca-certificates git clang libclang-dev \
+            pkg-config procps python3 xvfb libgl1-mesa-dri $NAV2_PKGS
+          mkdir -p logs
+          cp .github/sim-1024/nav2_goal_runner.py /tmp/nav2_goal_runner.py
+          cp .github/sim-1024/probe_pe_slots.py /tmp/probe_pe_slots.py
+          cp .github/sim-1024/run_sim_1024.sh /tmp/run_sim_1024.sh
+          chmod +x /tmp/nav2_goal_runner.py /tmp/probe_pe_slots.py /tmp/run_sim_1024.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Build instrumented rmw_cerulion, cerulion_heaphook, cerulion_cli
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/humble/setup.bash; set -u
+          export PATH="$HOME/.cargo/bin:$PATH"
+          IOX_WANT=47b66b3883a33a20eacd30a5d6c9fd70469925a5
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "tree: $(git rev-parse 'HEAD^{tree}')"
+            grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | sort | uniq -c
+            bad=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | grep -vc "rev=$IOX_WANT" || true)
+            n=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | wc -l)
+            if [ "$n" -eq 0 ] || [ "$bad" -ne 0 ]; then
+              echo "FATAL: Cargo.lock mismatch"
+              exit 1
+            fi
+            export CERULION_RMW_EXPECT_BINDINGS=system
+            cargo build --locked --release -p rmw_cerulion -p cerulion_heaphook -p cerulion_cli > logs/build-combined.log 2>&1 || { tail -60 logs/build-combined.log; exit 1; }
+            mkdir -p /tmp/prefix_fix/bin /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport
+            cp target/release/cerulion /tmp/prefix_fix/bin/cerulion
+            cp target/release/librmw_cerulion.so /tmp/prefix_fix/bin/librmw_cerulion.so
+            cp target/release/libcerulion_heaphook.so /tmp/prefix_fix/bin/libcerulion_heaphook.so
+            touch /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
+            sha256sum /tmp/prefix_fix/bin/* | tee logs/bins-sha256.txt
+          } 2>&1 | tee logs/build-summary.txt
+
+      - name: Run Humble Nav2 runs with in-memory ack trace (ulimit -n 1024)
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/humble/setup.bash; set -u
+          export ENABLE_ACK_TRACE=1
+          export TARGET_RUNS="${{ needs.plan.outputs.runs_per_shard }}"
+          export MAX_REPLACEMENTS=2
+          bash /tmp/run_sim_1024.sh main5 humble logs
+
+      - name: Upload traces, launch/goal logs, and summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav2-ack-trace-shard-${{ matrix.shard }}
+          path: |
+            logs/*_traces/
+            logs/*_launch.log
+            logs/*_goal.log
+            logs/summary-*.txt
+            logs/valid_results.txt
+            logs/all_attempts.txt
+            logs/build-summary.txt
