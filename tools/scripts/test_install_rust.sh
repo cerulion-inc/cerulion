@@ -616,6 +616,39 @@ RUSTUP_TOOLCHAIN=stable "$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.9
 rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
 mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
 
+# Symlinked PATH directory with a relative rustup symlink containing '..':
+# kernel resolves '..' from the physical directory, not the logical symlinked
+# PATH directory. Proxy links must still resolve to the version-stable opt/ path.
+hb_sym_root=$work/homebrew-sym
+mkdir -p "$hb_sym_root/brew/bin" "$hb_sym_root/brew/opt" \
+    "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin" \
+    "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin"
+hb_sym_root=$(CDPATH='' cd -P -- "$hb_sym_root" && pwd -P)
+cp "$work/rustup-fixture" "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustup"
+chmod +x "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustup"
+ln -s rustup "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/rustc"
+ln -s rustup "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/cargo"
+for hb_tool in rustup rustc cargo; do
+    cat > "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin/$hb_tool" <<EOF
+#!/bin/sh
+exec "$hb_sym_root/brew/Cellar/rustup/1.29.3/libexec/bin/$hb_tool" "\$@"
+EOF
+    chmod +x "$hb_sym_root/brew/Cellar/rustup/1.29.3/bin/$hb_tool"
+done
+ln -s ../Cellar/rustup/1.29.3 "$hb_sym_root/brew/opt/rustup"
+ln -s ../Cellar/rustup/1.29.3/bin/rustup "$hb_sym_root/brew/bin/rustup"
+ln -s "$hb_sym_root/brew/bin" "$hb_sym_root/bin"
+PATH="$hb_sym_root/bin:$tools" sh "$script_dir/install_rust.sh" > "$work/homebrew-sym-rustup.log"
+grep -Fxq 'Rust/Cargo 1.98.0 is ready.' "$work/homebrew-sym-rustup.log"
+[ "$(readlink "$CARGO_HOME/bin/rustc")" = "$hb_sym_root/brew/opt/rustup/bin/rustc" ] ||
+    { printf 'error: symlinked PATH rustc proxy did not use opt path: %s\n' "$(readlink "$CARGO_HOME/bin/rustc")" >&2; exit 1; }
+[ "$(readlink "$CARGO_HOME/bin/cargo")" = "$hb_sym_root/brew/opt/rustup/bin/cargo" ] ||
+    { printf 'error: symlinked PATH cargo proxy did not use opt path: %s\n' "$(readlink "$CARGO_HOME/bin/cargo")" >&2; exit 1; }
+"$CARGO_HOME/bin/rustc" -vV | grep -Fxq 'release: 1.98.0'
+"$CARGO_HOME/bin/cargo" --version | grep -Fxq 'cargo 1.98.0 (fixture)'
+rm -rf "$CARGO_HOME" "$RUSTUP_HOME"
+mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+
 # Failed setup with a wrapper that ignores $0 and has no sibling rustc/cargo:
 # must exit non-zero, leave no broken links in CARGO_HOME/bin, set no default,
 # and preserve any pre-existing files or links the user already had.

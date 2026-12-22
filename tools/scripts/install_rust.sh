@@ -259,11 +259,11 @@ resolve_symlink() {
         case "$resolve_target" in
             /*) resolve_path=$resolve_target ;;
             *)
-                resolve_parent=$(dirname -- "$resolve_path")
+                resolve_parent=$(CDPATH='' cd -P -- "$(dirname -- "$resolve_path")" 2>/dev/null && pwd -P) || return 1
                 resolve_path="$resolve_parent/$resolve_target"
                 ;;
         esac
-        resolve_dir=$(CDPATH='' cd -- "$(dirname -- "$resolve_path")" 2>/dev/null && pwd) || return 1
+        resolve_dir=$(CDPATH='' cd -P -- "$(dirname -- "$resolve_path")" 2>/dev/null && pwd -P) || return 1
         resolve_path="$resolve_dir/${resolve_path##*/}"
         resolve_hops=$((resolve_hops + 1))
     done
