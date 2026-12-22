@@ -3828,7 +3828,7 @@ R_WITHDRAWN = 'qz' + 'rkv-withdrawn'     # 410: taken down, and still a not-foun
 R_ONEWORD = 'qz' + 'rkvsolo'             # no separator: the shape cannot see it
 CANNED_FORGE = {(RO, R_SELF): 200, (RO, R_PUB): 200, (RO, R_PRIV): 404, (RO, R_GONE): 404,
                 (RO, R_SLOW): 429, (RO, R_WITHDRAWN): 410, (RO, R_ONEWORD): 404}
-EXPECTED_ARMS = 305
+EXPECTED_ARMS = 310
 
 
 COND_RX = re.compile(r'^  conversation:$.*?^    if: >-\n(.*?)^    runs-on:', re.S | re.M)
@@ -6913,6 +6913,109 @@ def self_test(out, base_env, argv0):
             rc_slow is None and slow_seen == REF_ATTEMPTS
             and rc_noloc is None and len(a_seen) == 1,
             'slow=%s seen=%d' % (rc_slow, len(a_seen)))
+
+        # The attachment probe's error arms, through a function seated in
+        # ATTACH_OPENER: transport errors, timeouts, and the deadline around a retry.
+        def a_seat(fn, call):
+            timeouts, waits = [], []
+
+            def wrapped(req, timeout=None):
+                timeouts.append(timeout)
+                return fn(req)
+
+            was, was_sleep = ATTACH_OPENER[0], time.sleep
+            ATTACH_OPENER[0] = _Seated(wrapped)
+            time.sleep = waits.append
+            try:
+                got = call()
+            finally:
+                ATTACH_OPENER[0], time.sleep = was, was_sleep
+            return got, timeouts, waits
+
+        def a_raise(exc):
+            def fn(req):
+                raise exc
+            return fn
+
+        down, down_t, down_w = a_seat(a_raise(urllib.error.URLError('down')),
+                                      lambda: attachment_status(A_OPEN))
+        quiet, quiet_t, quiet_w = a_seat(a_raise(TimeoutError('quiet')),
+                                         lambda: attachment_status(A_OPEN))
+        arm('ref-an-attachment-transport-error-or-timeout-is-retried-bounded-then-no-answer',
+            down is None and quiet is None
+            and len(down_t) == REF_ATTEMPTS and len(quiet_t) == REF_ATTEMPTS
+            and down_w == [REF_BACKOFF, REF_BACKOFF * 2]
+            and quiet_w == [REF_BACKOFF, REF_BACKOFF * 2],
+            'down=%s %s %s quiet=%s %s %s' % (down, down_t, down_w, quiet, quiet_t, quiet_w))
+
+        def a_busy(req):
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        busy, busy_t, busy_w = a_seat(a_busy, lambda: attachment_status(A_OPEN))
+        starved, starved_t, starved_w = a_seat(a_busy, lambda: attachment_status(A_OPEN, 0.05))
+        arm('ref-an-attachment-deadline-caps-the-request-timeout-and-stops-the-retry',
+            busy is None and len(busy_t) == REF_ATTEMPTS
+            and starved is None and len(starved_t) == 1 and not starved_w
+            and starved_t == [0.1],
+            'busy=%s %s %s starved=%s %s %s' % (busy, busy_t, busy_w,
+                                                starved, starved_t, starved_w))
+        # Clock driven: each attempt costs the full request timeout on a fake
+        # clock, so a budget of 7.6 s pays for one attempt and not for the
+        # backoff plus a second one.
+        a_clock, a_seen_t, a_slept = [0.0], [], []
+
+        def a_timed(req, timeout=None):
+            a_seen_t.append(timeout)
+            a_clock[0] += REF_TIMEOUT
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        was, was_sleep = ATTACH_OPENER[0], time.sleep
+        ATTACH_OPENER[0] = _Seated(a_timed)
+        time.sleep = lambda s: (a_slept.append(s),
+                                a_clock.__setitem__(0, a_clock[0] + s))
+        try:
+            a_short = attachment_status(A_OPEN, 7.6, clock=lambda: a_clock[0])
+        finally:
+            ATTACH_OPENER[0], time.sleep = was, was_sleep
+        arm('ref-an-attachment-budget-that-cannot-pay-for-a-retry-spends-no-backoff',
+            a_short is None and a_seen_t == [REF_TIMEOUT] and a_slept == []
+            and a_clock[0] <= 7.6,
+            'code=%s seen=%s slept=%s spent=%s' % (a_short, a_seen_t, a_slept, a_clock[0]))
+        # A backoff that overruns its wait: priced again after the sleep, the
+        # retry it had earned is dropped.
+        a_late, a_seen_l, a_slept_l = [0.0], [], []
+
+        def a_slow(req, timeout=None):
+            a_seen_l.append(timeout)
+            a_late[0] += 1.0
+            raise urllib.error.HTTPError(req.full_url, 503, 'busy', {}, None)
+
+        ATTACH_OPENER[0] = _Seated(a_slow)
+        time.sleep = lambda s: (a_slept_l.append(s),
+                                a_late.__setitem__(0, a_late[0] + 30.0))
+        try:
+            a_over = attachment_status(A_OPEN, 20.0, clock=lambda: a_late[0])
+        finally:
+            ATTACH_OPENER[0], time.sleep = was, was_sleep
+        arm('ref-an-attachment-backoff-that-overran-cancels-the-retry-it-had-earned',
+            a_over is None and a_slept_l == [REF_BACKOFF] and len(a_seen_l) == 1,
+            'code=%s seen=%s slept=%s' % (a_over, a_seen_l, a_slept_l))
+        # And the run's own verdict on an attachment nobody could reach.
+        res_down = RefResolver()
+        v_down = a_seat(a_raise(urllib.error.URLError('down')),
+                        lambda: res_down.attachment_verdict(A_OPEN))[0]
+        (rc_down, lines_down) = a_seat(
+            a_raise(TimeoutError('quiet')),
+            lambda: a_body('walkthrough: ' + a_url(A_OPEN), fetch=None))[0]
+        arm('ref-an-attachment-nobody-could-reach-is-unqueried-and-a-non-run',
+            v_down == 'unqueried'
+            and list(res_down.unqueried.values()) == [
+                (ATTACH_OWNER + '/' + ATTACH_REPO + '/' + A_OPEN, 'transport URLError')]
+            and rc_down == EXIT_NORUN
+            and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ')
+                    and ln.endswith(' (transport TimeoutError)') for ln in lines_down),
+            'verdict=%s %s rc=%s %s' % (v_down, list(res_down.unqueried.values()), rc_down,
+                                       [ln for ln in lines_down if 'QUERIED' in ln]))
 
         # --- contract 9: the guard's own files scan clean; the control does not ----------
         guard_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(argv0)),
