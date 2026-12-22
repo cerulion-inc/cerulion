@@ -739,6 +739,15 @@ async fn bench_estop_mid_publish_and_during_probe() {
             } else {
                 let arrivals = log.finish();
                 let after = arrivals.iter().filter(|t| **t > engaged_at).count();
+                let last_after_estop_ms = arrivals
+                    .iter()
+                    .filter(|t| **t > engaged_at)
+                    .last()
+                    .map(|t| format!("{:.2}", t.duration_since(engaged_at).as_secs_f64() * 1000.0))
+                    .unwrap_or_else(|| "none".to_string());
+                eprintln!(
+                    "[bench] case={case} run={run} estop_frames_after={after} estop_last_frame_after_ms={last_after_estop_ms}"
+                );
                 let first = arrivals
                     .first()
                     .map(|t| ms_between(t0, *t).to_string())

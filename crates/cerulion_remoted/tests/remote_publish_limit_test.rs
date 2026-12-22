@@ -260,15 +260,20 @@ async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
 
     // Wait for the first frame to arrive, then immediately close the connection.
     let mut received = 0usize;
+    let mut arrivals: Vec<Instant> = Vec::new();
     let wait_first = Instant::now() + Duration::from_secs(5);
     while received == 0 && Instant::now() < wait_first {
-        let _ = sub.try_receive(|_| received += 1);
+        let _ = sub.try_receive(|_| {
+            received += 1;
+            arrivals.push(Instant::now());
+        });
         if received == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     assert!(received >= 1, "expected at least one initial frame");
 
+    let closed_at = Instant::now();
     conn.close(0u32.into(), b"client closed mid-publish");
     drop(conn);
     desk_ep.close().await;
@@ -276,9 +281,22 @@ async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
     // Drain through the rest of the 500 ms window + margin.
     let drain_until = Instant::now() + Duration::from_millis(800);
     while Instant::now() < drain_until {
-        let _ = sub.try_receive(|_| received += 1);
+        let _ = sub.try_receive(|_| {
+            received += 1;
+            arrivals.push(Instant::now());
+        });
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let after_close: Vec<f64> = arrivals
+        .iter()
+        .filter(|t| **t >= closed_at)
+        .map(|t| t.duration_since(closed_at).as_secs_f64() * 1000.0)
+        .collect();
+    println!(
+        "disconnect_mid_publish: frames={received} frames_after_close={} last_frame_after_close_ms={:.2}",
+        after_close.len(),
+        after_close.last().copied().unwrap_or(0.0)
+    );
 
     let _ = stop_tx.send(());
     let _ = bounded("server stop", server).await;
