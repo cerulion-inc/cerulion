@@ -197,8 +197,13 @@ const NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES: &[&str] = &[
 /// in [`NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES`], otherwise
 /// [`ros_topic_history_depth`]. The publisher and the subscription both call
 /// this, so they create and open with the same per-type value.
-fn ros_topic_history_depth_for_type(qualified_name: &str, slice_len: MaxSliceLen) -> usize {
-    if NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&qualified_name) {
+fn ros_topic_history_depth_for_type(
+    bridge: &AnyBridge,
+    slice_len: MaxSliceLen,
+    overrides: &SliceCeilingOverrides,
+) -> usize {
+    let _ = overrides;
+    if NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&bridge.qualified_name()) {
         ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH
     } else {
         ros_topic_history_depth(slice_len)
@@ -926,7 +931,8 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // The per-type slice ceiling also sets the topic's history limit
         // (`ros_topic_history_depth`), the clamp below and the create floor.
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth_for_type(bridge.qualified_name(), slice_len);
+        let history_limit =
+            ros_topic_history_depth_for_type(&bridge, slice_len, rmw_slice_ceiling_overrides());
         let durability = resolve_publisher_durability((*qos).durability);
         let (history, depth_governs_retention) =
             if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
@@ -3027,7 +3033,8 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // floor from the same per-type slice ceiling the publisher uses.
         topic_config.create_publisher_floor = Some(ROS_TOPIC_CREATE_PUBLISHERS);
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth_for_type(bridge.qualified_name(), slice_len);
+        let history_limit =
+            ros_topic_history_depth_for_type(&bridge, slice_len, rmw_slice_ceiling_overrides());
         topic_config.create_subscriber_floor = Some(ros_topic_create_subscribers(slice_len));
         // The same history floor the publisher carries, so a subscription
         // that creates the topic first creates the service any TRANSIENT_LOCAL
@@ -5811,7 +5818,6 @@ pub(crate) fn default_actual_qos() -> ffi::rmw_qos_profile_t {
 // mutation; the parsed override set is handed in directly)
 // =====================================================================
 
-#[cfg(test)]
 mod slice_ceiling_tests {
     use super::*;
     use crate::ffi::introspection_cpp::{CppMessageMember, CppMessageMembers};
@@ -6390,6 +6396,82 @@ mod reliability_resolution_tests {
             for _ in 0..3 {
                 assert_eq!(resolve_publisher_reliability(requested), first);
             }
+        }
+    }
+
+    mod history_depth_for_type_tests {
+        use super::*;
+
+        fn msl(bytes: u32) -> MaxSliceLen {
+            MaxSliceLen::try_new(bytes).expect("slice len")
+        }
+
+        /// A type newly listed in the slice ceiling table keeps history 12 when
+        /// no CERULION_RMW_SLICE_CEILING entry names it, and follows its slice
+        /// size (16 at 1 MiB) when one does, as 2.2.0 does for every type.
+        #[test]
+        fn a_newly_listed_type_keeps_history_12_only_without_an_override() {
+            let log = variable_bridge("rcl_interfaces__msg", "Log");
+            let none = SliceCeilingOverrides::default();
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &none),
+                12,
+                "rcl_interfaces/Log without an override keeps history 12"
+            );
+            let one_mib = SliceCeilingOverrides::parse("rcl_interfaces/Log:1048576");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &one_mib),
+                16,
+                "rcl_interfaces/Log with a 1 MiB override takes history 16, as on 2.2.0"
+            );
+            let other = SliceCeilingOverrides::parse("rcl_interfaces/ParameterEvent:1048576");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &other),
+                12,
+                "an override naming another type does not apply to rcl_interfaces/Log"
+            );
+            let graph_spelling = SliceCeilingOverrides::parse("rcl_interfaces/msg/Log:1048576");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &graph_spelling),
+                12,
+                "the rosidl pkg/msg/Type spelling is skipped by the parser, so no override applies"
+            );
+            let invalid = SliceCeilingOverrides::parse("rcl_interfaces/Log:0");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &invalid),
+                12,
+                "an invalid entry is skipped by the parser, so no override applies"
+            );
+            let big = SliceCeilingOverrides::parse("rcl_interfaces/Log:134217728");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&log, msl(128 * 1024 * 1024), &big),
+                12,
+                "a 128 MiB override takes history 12 by slice size"
+            );
+        }
+
+        /// Every type in the newly listed history list keeps 12 without an
+        /// override; a type that is not in the list keeps the slice-size rule.
+        #[test]
+        fn every_newly_listed_type_keeps_history_12_and_other_types_follow_slice_size() {
+            let none = SliceCeilingOverrides::default();
+            assert_eq!(NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.len(), 18);
+            for name in NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES {
+                let (pkg, ty) = name.split_once('/').expect("pkg/Type");
+                let bridge = variable_bridge(&format!("{pkg}__msg"), ty);
+                assert_eq!(bridge.qualified_name(), *name);
+                assert_eq!(
+                    ros_topic_history_depth_for_type(&bridge, msl(16 * 1024), &none),
+                    12,
+                    "{name} keeps history 12"
+                );
+            }
+            let string = variable_bridge("std_msgs__msg", "String");
+            assert_eq!(
+                ros_topic_history_depth_for_type(&string, msl(4 * 1024 * 1024), &none),
+                16,
+                "std_msgs/String was listed before and keeps history 16"
+            );
         }
     }
 }
