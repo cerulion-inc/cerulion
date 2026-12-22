@@ -289,3 +289,85 @@ async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
         "closing the connection after frame 1 should stop before all 6 frames (got {received})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn remote_publish_half_closed_stream_does_not_cancel_healthy_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x55; 32]).await;
+    let desk_ep = disabled_endpoint([0x56; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    let topic = format!("/remote_limit/half_close_{}", std::process::id());
+    let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
+        .await
+        .expect("dial ok");
+    let (mut send, mut recv) = bounded("open bi", open_frame_stream(&conn))
+        .await
+        .expect("open bi ok");
+
+    // 1. Handshake over raw BE-u32 cerud frames.
+    let hello = cerud::protocol::encode(&cerud::protocol::Hello::current()).unwrap();
+    send.write_all(&(hello.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    send.write_all(&hello).await.unwrap();
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await.unwrap();
+    let mut ack_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    recv.read_exact(&mut ack_buf).await.unwrap();
+
+    // 2. Send topic-publish (3 frames at 10 Hz = 200 ms) and half-close the send side.
+    let req = cerud::protocol::Request {
+        id: 1,
+        verb: "topic-publish".to_string(),
+        args: json!({
+            "topic": topic,
+            "type": "std_msgs/String",
+            "message": {"data": "half-close-ok"},
+            "times": 3,
+            "rate_hz": 10.0,
+            "wait_subscribers_s": 0.0,
+        }),
+    };
+    let req_bytes = cerud::protocol::encode(&req).unwrap();
+    send.write_all(&(req_bytes.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    send.write_all(&req_bytes).await.unwrap();
+    send.finish().unwrap();
+
+    // 3. The QUIC connection is still open, so the robot completes the publish and replies.
+    recv.read_exact(&mut len_buf).await.unwrap();
+    let mut resp_buf = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+    recv.read_exact(&mut resp_buf).await.unwrap();
+    let resp: cerud::protocol::Response = cerud::protocol::decode(&resp_buf).unwrap();
+
+    conn.close(0u32.into(), b"done");
+    drop(conn);
+    desk_ep.close().await;
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    robot_ep.close().await;
+
+    match resp {
+        cerud::protocol::Response::Ok { result, .. } => {
+            assert_eq!(
+                result["frames"], 3,
+                "half-closed stream must still publish all 3 frames"
+            );
+        }
+        other => panic!("expected Response::Ok on half-closed stream, got {other:?}"),
+    }
+}

@@ -8,6 +8,8 @@
 //! check, and receipts every call.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use crate::error::CerudResult;
 use crate::transport::CallerIdentity;
@@ -19,6 +21,15 @@ pub mod restart;
 pub use inventory::InventoryVerb;
 pub use log_tail::LogTailVerb;
 pub use restart::RestartVerb;
+
+/// Per-session execution context supplied by [`crate::server::OpsServer`] to
+/// [`VerbHandler::execute_with_context`].
+#[derive(Clone, Default)]
+pub struct ExecutionContext {
+    /// Set to `true` when the client connection closes or the session deadline
+    /// expires. Long-running verbs poll this to stop promptly.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
 
 /// A mechanical ops verb.
 pub trait VerbHandler: Send + Sync {
@@ -46,6 +57,22 @@ pub trait VerbHandler: Send + Sync {
     ) -> CerudResult<serde_json::Value> {
         let _ = caller;
         self.execute(args)
+    }
+
+    /// Run the verb with both the authenticated [`CallerIdentity`] and the
+    /// per-session [`ExecutionContext`].
+    ///
+    /// [`crate::server`] dispatches every verb through this method. It defaults
+    /// to [`VerbHandler::execute_with_caller`], so verbs that do not need
+    /// per-session cancellation require no changes.
+    fn execute_with_context(
+        &self,
+        caller: &CallerIdentity,
+        args: &serde_json::Value,
+        ctx: &ExecutionContext,
+    ) -> CerudResult<serde_json::Value> {
+        let _ = ctx;
+        self.execute_with_caller(caller, args)
     }
 
     /// Whether this verb has an externally-visible side effect (restarts a
@@ -134,5 +161,17 @@ mod tests {
         assert_eq!(v.execute_with_caller(&verified, &args).unwrap(), expected);
         assert_eq!(v.execute_with_caller(&local, &args).unwrap(), expected);
         assert_eq!(v.execute(&args).unwrap(), expected);
+    }
+
+    #[test]
+    fn execute_with_context_defaults_to_execute_with_caller() {
+        let v = EchoCallerVerb;
+        let args = serde_json::json!({ "k": 1 });
+        let verified = CallerIdentity::verified("deadbeef");
+        let ctx = ExecutionContext::default();
+        assert_eq!(
+            v.execute_with_context(&verified, &args, &ctx).unwrap(),
+            v.execute_with_caller(&verified, &args).unwrap()
+        );
     }
 }

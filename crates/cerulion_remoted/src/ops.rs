@@ -87,6 +87,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,7 +100,9 @@ use cerud::receipt::ReceiptLog;
 use cerud::server::OpsServer;
 use cerud::transport::{CallerIdentity, OpsConnection};
 use cerud::verbs::restart::{RestartGate, RestartStep};
-use cerud::verbs::{InventoryVerb, LogTailVerb, RestartVerb, VerbHandler, VerbRegistry};
+use cerud::verbs::{
+    ExecutionContext, InventoryVerb, LogTailVerb, RestartVerb, VerbHandler, VerbRegistry,
+};
 use cerulion_msgio::text::VerbError;
 
 use crate::authorizer::PairingAuthorizer;
@@ -573,12 +576,30 @@ impl OpsServing {
         } else {
             Box::new(PreloadedRead::new(preloaded, ops_stream))
         };
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_close = Arc::clone(&cancel);
+        let closed_conn = connection.clone();
+        let _close_watcher = AbortOnDrop(tokio::spawn(async move {
+            let _ = closed_conn.closed().await;
+            cancel_on_close.store(true, Ordering::Release);
+        }));
+        let session_ctx = ExecutionContext {
+            cancel: Some(Arc::clone(&cancel)),
+        };
+
         let server = self.server.clone();
         let mut join = tokio::task::spawn_blocking(move || {
             if server.receipt_sink_poisoned() {
                 Err(ReceiptSinkPoisoned)
             } else {
-                Ok(server.serve_connection(OpsConnection { stream, caller }))
+                Ok(server
+                    .serve_connection_with_context(OpsConnection { stream, caller }, session_ctx))
             }
         });
         #[cfg(any(test, feature = "test-seam"))]
@@ -600,6 +621,7 @@ impl OpsServing {
                     "cerulion_remoted ops: session exceeded its deadline; closing the connection to \
                      unwedge the blocking session (an authed-then-stalled peer must not hold its \
                      session task/connection indefinitely) — other sessions are unaffected");
+                cancel.store(true, Ordering::Release);
                 close(&connection);
                 // Now bounded: the blocking read errors on the reset stream and
                 // serve_connection returns, freeing the session's blocking task.

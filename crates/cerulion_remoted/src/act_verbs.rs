@@ -56,12 +56,12 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerud::lease::EstopState;
 use cerud::transport::CallerIdentity;
-use cerud::verbs::VerbHandler;
+use cerud::verbs::{ExecutionContext, VerbHandler};
 use cerud::{CerudError, CerudResult};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::{Clock, FullQueueSend, RealClock, ReinjectOutcome, TransportManager};
@@ -121,6 +121,15 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a `topic-publish` may run in all (subscriber wait plus
 /// frames), inside the ops session's 120 s deadline.
 const MAX_PUBLISH_SPAN: Duration = Duration::from_secs(90);
+
+/// Maximum allowed span from the first message to the last message of a remote
+/// `topic-publish` request.
+pub const MAX_REMOTE_PUBLISH_SPAN: Duration = Duration::from_millis(500);
+
+/// Grace margin above [`MAX_REMOTE_PUBLISH_SPAN`] before a slow publish is
+/// stopped, so normal scheduler jitter does not drop the last message of an
+/// exact-500 ms request.
+pub const REMOTE_PUBLISH_OVERRUN_MARGIN: Duration = Duration::from_millis(50);
 
 /// When the watcher stops a `topic-publish` that is still running: the 90 s
 /// span the request was checked against plus room for the encode and the
@@ -298,8 +307,98 @@ enum Stop {
     LeaseRequired,
     /// The embedded host runtime is shutting down.
     Shutdown,
+    /// The client connection closed or the ops session deadline fired.
+    ConnectionClosed,
+    /// Publishing ran longer than [`MAX_REMOTE_PUBLISH_SPAN`] plus
+    /// [`REMOTE_PUBLISH_OVERRUN_MARGIN`] after the first frame was sent.
+    SlowRun,
     /// The deadline passed.
     Deadline,
+}
+
+#[derive(Clone)]
+struct SlowRunWatch {
+    first_send_at: Arc<OnceLock<Instant>>,
+    frames_done: Arc<AtomicBool>,
+    limit: Duration,
+}
+
+/// Exact span from the first message to the last message of `times` messages
+/// at `rate_hz`: zero for a single message, `(times - 1) / rate` otherwise.
+/// Computing directly from `(times - 1) / rate` avoids refusing exact-500 ms
+/// inputs whose per-frame period rounds up by a nanosecond (for example
+/// 4 at 6 Hz or 31 at 60 Hz).
+pub(crate) fn first_to_last_span(times: u64, rate_hz: Option<f64>) -> Duration {
+    if times <= 1 {
+        return Duration::ZERO;
+    }
+    let rate = rate_hz.unwrap_or(publish::DEFAULT_REPEAT_RATE_HZ);
+    if !(rate.is_finite() && rate > 0.0) {
+        return Duration::MAX;
+    }
+    let secs = ((times - 1) as f64) / rate;
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
+}
+
+fn trim_decimal(mut raw: String) -> String {
+    if raw.contains('.') {
+        while raw.ends_with('0') {
+            raw.pop();
+        }
+        if raw.ends_with('.') {
+            raw.pop();
+        }
+    }
+    raw
+}
+
+fn format_rate_clause(rate_hz: Option<f64>) -> String {
+    match rate_hz {
+        None => "at the default 1 Hz".to_string(),
+        Some(rate) => {
+            let formatted = if rate.fract() == 0.0 && rate.abs() < 1e15 {
+                format!("{rate:.0}")
+            } else {
+                trim_decimal(format!("{rate:.6}"))
+            };
+            format!("at {formatted} Hz")
+        }
+    }
+}
+
+fn format_publish_span(span: Duration) -> String {
+    if span >= Duration::from_secs(100_000_000) {
+        return "more than 500 ms".to_string();
+    }
+    if span >= Duration::from_secs(1) {
+        let secs = span.as_secs_f64();
+        let raw = if secs >= 10.0 {
+            format!("{secs:.1}")
+        } else {
+            format!("{secs:.3}")
+        };
+        return format!("{} s", trim_decimal(raw));
+    }
+    let micros = span.as_micros();
+    if micros >= 501_000 {
+        format!("{} ms", (micros + 500) / 1_000)
+    } else if micros >= 500_100 {
+        format!(
+            "{} ms",
+            trim_decimal(format!("{:.1}", (micros as f64) / 1_000.0))
+        )
+    } else {
+        "over 500 ms".to_string()
+    }
+}
+
+fn remote_publish_span_refusal(times: u64, rate_hz: Option<f64>, span: Duration) -> CerudError {
+    let limit_ms = MAX_REMOTE_PUBLISH_SPAN.as_millis();
+    usage(format!(
+        "this robot accepts at most {limit_ms} ms of publishing per remote request;          {times} messages {} would take {}. Nothing was published.          Send fewer messages, or use a higher rate that fits in {limit_ms} ms.",
+        format_rate_clause(rate_hz),
+        format_publish_span(span),
+    ))
 }
 
 /// Run `op` with a running flag that a watcher thread clears when, given
@@ -312,8 +411,23 @@ fn watched_with_shutdown<R>(
     shutdown: Option<&Arc<AtomicBool>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
+    watched_with_controls(lease, verb, deadline, shutdown, None, None, op)
+}
+
+fn watched_with_controls<R>(
+    lease: &EstopLease,
+    verb: &'static str,
+    deadline: Option<Instant>,
+    shutdown: Option<&Arc<AtomicBool>>,
+    cancel: Option<&Arc<AtomicBool>>,
+    slow_run: Option<SlowRunWatch>,
+    op: impl FnOnce(&AtomicBool) -> R,
+) -> (R, Option<Stop>) {
     if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return (op(&AtomicBool::new(false)), Some(Stop::Shutdown));
+    }
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return (op(&AtomicBool::new(false)), Some(Stop::ConnectionClosed));
     }
     if refuse_under_estop(lease, verb).is_err() {
         return (op(&AtomicBool::new(false)), Some(Stop::Estop));
@@ -321,11 +435,12 @@ fn watched_with_shutdown<R>(
     let running = Arc::new(AtomicBool::new(true));
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (running, done, lease, shutdown) = (
+        let (running, done, lease, shutdown, cancel) = (
             running.clone(),
             done.clone(),
             lease.clone(),
             shutdown.cloned(),
+            cancel.cloned(),
         );
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
@@ -334,8 +449,21 @@ fn watched_with_shutdown<R>(
                     .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
                 {
                     Some(Stop::Shutdown)
+                } else if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    Some(Stop::ConnectionClosed)
                 } else if deadline.is_some_and(|at| Instant::now() >= at) {
                     Some(Stop::Deadline)
+                } else if slow_run.as_ref().is_some_and(|watch| {
+                    !watch.frames_done.load(std::sync::atomic::Ordering::Acquire)
+                        && watch
+                            .first_send_at
+                            .get()
+                            .is_some_and(|at| Instant::now() >= *at + watch.limit)
+                }) {
+                    Some(Stop::SlowRun)
                 } else if estop_reads_engaged(&lease) {
                     Some(Stop::Estop)
                 } else {
@@ -544,6 +672,8 @@ pub struct TopicPublishVerb {
     transport: Option<Arc<TransportManager>>,
     injectors: SharedInjectorCache,
     shutdown: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    post_send_delay: Option<Duration>,
 }
 
 impl TopicPublishVerb {
@@ -559,6 +689,8 @@ impl TopicPublishVerb {
             transport: None,
             injectors: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: None,
+            #[cfg(test)]
+            post_send_delay: None,
         }
     }
 
@@ -601,7 +733,20 @@ impl TopicPublishVerb {
         self
     }
 
-    fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
+    /// Inject a deterministic sleep after each sent frame (before the last) so
+    /// tests can exercise slow-run stopping on both publish loops.
+    #[cfg(test)]
+    fn with_post_send_delay(mut self, delay: Duration) -> Self {
+        self.post_send_delay = Some(delay);
+        self
+    }
+
+    fn execute_inner(
+        &self,
+        caller_id: Option<&str>,
+        args: &Value,
+        ctx: Option<&ExecutionContext>,
+    ) -> CerudResult<Value> {
         // A single-shot request's admission, read on the clock that stamps its
         // frame before anything else runs: its age counts from here.
         let admission = self.single_shot_only.then(|| Admission {
@@ -665,6 +810,10 @@ impl TopicPublishVerb {
             publish::DEFAULT_WAIT_SUBSCRIBERS,
         )?;
         let period = publish::publish_period(times, rate_hz).map_err(verb_error)?;
+        let publish_span = first_to_last_span(times, rate_hz);
+        if publish_span > MAX_REMOTE_PUBLISH_SPAN {
+            return Err(remote_publish_span_refusal(times, rate_hz, publish_span));
+        }
         let frames_span = publish::frames_span(period, times);
         if wait.saturating_add(frames_span) > MAX_PUBLISH_SPAN {
             return Err(usage(format!(
@@ -701,7 +850,26 @@ impl TopicPublishVerb {
             }
             None => None,
         };
+        let cancel = if self.single_shot_only {
+            None
+        } else {
+            ctx.and_then(|c| c.cancel.as_ref())
+        };
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(verb_error(VerbError::Unavailable(
+                "Nothing was published because the client connection closed.".to_string(),
+            )));
+        }
         let deadline = Instant::now() + PUBLISH_DEADLINE;
+        let slow_run_limit = MAX_REMOTE_PUBLISH_SPAN + REMOTE_PUBLISH_OVERRUN_MARGIN;
+        let first_send_at: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
+        let frames_done = Arc::new(AtomicBool::new(false));
+        let slow_run = (!self.single_shot_only).then(|| SlowRunWatch {
+            first_send_at: Arc::clone(&first_send_at),
+            frames_done: Arc::clone(&frames_done),
+            limit: slow_run_limit,
+        });
+        let mut sent_count: u64 = 0;
         let mut send_stop: Option<Stop> = None;
         let (report, stop) = if let Some(manager) = manager {
             crate::wire::wire_servable(
@@ -723,11 +891,13 @@ impl TopicPublishVerb {
             let _remote_lease = manager
                 .acquire_remote_topic_lease(&canonical_topic)
                 .map_err(|error| verb_error(VerbError::Unavailable(error.to_string())))?;
-            watched_with_shutdown(
+            watched_with_controls(
                 &self.lease,
                 TOPIC_PUBLISH,
                 Some(deadline),
                 self.shutdown.as_ref(),
+                cancel,
+                slow_run,
                 |running| {
                     publish_on_manager(
                         manager,
@@ -741,36 +911,63 @@ impl TopicPublishVerb {
                         &name,
                         admission,
                         running,
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::ConnectionClosed);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
+                            if !self.single_shot_only
+                                && first_send_at
+                                    .get()
+                                    .is_some_and(|at| at.elapsed() > slow_run_limit)
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
+                                send_stop = Some(Stop::SlowRun);
+                                return;
                             }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
+                            {
+                                SendGateOutcome::Sent => {
+                                    let _ = first_send_at.set(Instant::now());
+                                    sent_count += 1;
+                                    if sent_count >= times {
+                                        frames_done
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(delay) = self.post_send_delay {
+                                        if sent_count < times {
+                                            std::thread::sleep(delay);
+                                        }
+                                    }
+                                }
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -789,11 +986,13 @@ impl TopicPublishVerb {
             // The publish loop polls the running flag in the subscriber wait,
             // between frames and in the linger, and sends each frame through
             // send_unless_blocked.
-            watched_with_shutdown(
+            watched_with_controls(
                 &self.lease,
                 TOPIC_PUBLISH,
                 Some(deadline),
                 self.shutdown.as_ref(),
+                cancel,
+                slow_run,
                 |running| {
                     publish::publish_message_gated(
                         &req,
@@ -801,36 +1000,62 @@ impl TopicPublishVerb {
                         &name,
                         running,
                         |_| (),
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if cancel
+                                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::ConnectionClosed);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
+                            if first_send_at
+                                .get()
+                                .is_some_and(|at| at.elapsed() > slow_run_limit)
+                            {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
+                                send_stop = Some(Stop::SlowRun);
+                                return;
                             }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
+                            {
+                                SendGateOutcome::Sent => {
+                                    let _ = first_send_at.set(Instant::now());
+                                    sent_count += 1;
+                                    if sent_count >= times {
+                                        frames_done
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(delay) = self.post_send_delay {
+                                        if sent_count < times {
+                                            std::thread::sleep(delay);
+                                        }
+                                    }
+                                }
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -876,6 +1101,31 @@ impl TopicPublishVerb {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the embedded host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
+            }
+            Some(Stop::ConnectionClosed) => {
+                if sent == 0 {
+                    return Err(verb_error(VerbError::Unavailable(
+                        "Nothing was published because the client connection closed.".to_string(),
+                    )));
+                }
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the publish was stopped after {sent} of {times} messages because the client                      connection closed{skipped}."
+                ))));
+            }
+            Some(Stop::SlowRun) => {
+                // Never report a slow-run error if every requested message already went out.
+                if sent < times {
+                    if sent == 0 {
+                        return Err(verb_error(VerbError::Unavailable(format!(
+                            "the publish was stopped before any message went out because it ran                              longer than {} ms.",
+                            MAX_REMOTE_PUBLISH_SPAN.as_millis()
+                        ))));
+                    }
+                    return Err(verb_error(VerbError::Unavailable(format!(
+                        "the publish was stopped after {sent} of {times} messages because it ran                          longer than {} ms{skipped}.",
+                        MAX_REMOTE_PUBLISH_SPAN.as_millis()
+                    ))));
+                }
             }
             Some(Stop::Deadline) => {
                 return Err(verb_error(VerbError::Internal(format!(
@@ -1182,11 +1432,20 @@ impl VerbHandler for TopicPublishVerb {
     }
 
     fn execute(&self, args: &Value) -> CerudResult<Value> {
-        self.execute_inner(None, args)
+        self.execute_inner(None, args, None)
     }
 
     fn execute_with_caller(&self, caller: &CallerIdentity, args: &Value) -> CerudResult<Value> {
-        self.execute_inner(Some(&caller.id), args)
+        self.execute_inner(Some(&caller.id), args, None)
+    }
+
+    fn execute_with_context(
+        &self,
+        caller: &CallerIdentity,
+        args: &Value,
+        ctx: &ExecutionContext,
+    ) -> CerudResult<Value> {
+        self.execute_inner(Some(&caller.id), args, Some(ctx))
     }
 }
 
@@ -3016,6 +3275,228 @@ mod tests {
                 .execute(&args)
                 .unwrap_or_else(|e| panic!("case {idx} ({args}) must be allowed: {e}"));
             assert_eq!(out["frames"], times, "case {idx}");
+        }
+    }
+
+    #[test]
+    fn remote_publish_slow_run_stops_early_on_injected_and_process_transports() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+
+        // 1. Injected transport (publish_on_manager).
+        let injected_topic = format!("/remote_limit_slow_inj_{}", std::process::id());
+        let injected_verb = TopicPublishVerb::new(lease())
+            .with_transport(Arc::clone(&manager))
+            .with_post_send_delay(Duration::from_millis(220));
+        let err = injected_verb
+            .execute(&json!({
+                "topic": injected_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "slow"},
+                "times": 6,
+                "rate_hz": 20.0,
+                "wait_subscribers_s": 0.0,
+            }))
+            .expect_err("slow injected publish must stop early");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("the publish was stopped after ")
+                && text.contains(" of 6 messages because it ran longer than 500 ms."),
+            "unexpected slow-run error (injected): {text}"
+        );
+
+        // 2. Process transport (publish_message_gated).
+        let process_topic = format!("/remote_limit_slow_proc_{}", std::process::id());
+        let process_verb =
+            TopicPublishVerb::new(lease()).with_post_send_delay(Duration::from_millis(220));
+        let err = process_verb
+            .execute(&json!({
+                "topic": process_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "slow"},
+                "times": 6,
+                "rate_hz": 20.0,
+                "wait_subscribers_s": 0.0,
+            }))
+            .expect_err("slow process publish must stop early");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("the publish was stopped after ")
+                && text.contains(" of 6 messages because it ran longer than 500 ms."),
+            "unexpected slow-run error (process): {text}"
+        );
+    }
+
+    #[test]
+    fn remote_publish_context_cancel_during_wait_publishes_nothing() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let verb = TopicPublishVerb::new(lease()).with_transport(manager);
+        let topic = format!("/remote_limit_ctx_cancel_{}", std::process::id());
+        let caller = CallerIdentity::verified("desk-cancel");
+        let ctx = ExecutionContext {
+            cancel: Some(cancel),
+        };
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 5.0,
+                }),
+                &ctx,
+            )
+            .expect_err("cancel during wait must stop with zero published");
+        t.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("Nothing was published because the client connection closed."),
+            "unexpected cancel error: {text}"
+        );
+    }
+
+    #[test]
+    fn embedded_single_shot_ignores_session_cancel_and_behaves_unchanged() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let topic = format!("/teleop_single_shot_unchanged_{}", std::process::id());
+        let allowed = BTreeSet::from([topic.clone()]);
+        let verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(allowed)
+            .with_single_shot_only()
+            .with_single_shot_max_age(UNHURRIED_WINDOW)
+            .with_transport(manager);
+        let caller = CallerIdentity::verified("phone-teleop");
+        let ctx = ExecutionContext {
+            cancel: Some(Arc::new(AtomicBool::new(true))),
+        };
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "cmd"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+            .expect("embedded single-shot must stay unchanged");
+        assert_eq!(out["frames"], 1);
+    }
+
+    #[test]
+    #[ignore = "measurement bench: prints first-to-last overshoot over 30 runs idle and loaded"]
+    fn measure_exact_500ms_overshoot_idle_and_loaded() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        const RUNS: usize = 30;
+
+        for loaded in [false, true] {
+            let stop_burn = Arc::new(AtomicBool::new(false));
+            let mut burners = Vec::new();
+            if loaded {
+                for _ in 0..4 {
+                    let flag = Arc::clone(&stop_burn);
+                    burners.push(std::thread::spawn(move || {
+                        let mut acc = 1u64;
+                        while !flag.load(Ordering::Relaxed) {
+                            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            std::hint::black_box(acc);
+                        }
+                    }));
+                }
+            }
+
+            for use_injected in [true, false] {
+                let label = format!(
+                    "{}_{}",
+                    if use_injected { "injected" } else { "process" },
+                    if loaded { "loaded" } else { "idle" }
+                );
+                let mut overshoots_ms = Vec::with_capacity(RUNS);
+                let mut dropped = 0usize;
+                for run in 0..RUNS {
+                    let topic = format!("/overshoot_{label}_{}_{run}", std::process::id());
+                    let verb = if use_injected {
+                        TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager))
+                    } else {
+                        TopicPublishVerb::new(lease())
+                    };
+                    let started = Instant::now();
+                    let res = verb.execute(&json!({
+                        "topic": topic,
+                        "type": "std_msgs/String",
+                        "message": {"data": "m"},
+                        "times": 6,
+                        "rate_hz": 10.0,
+                        "wait_subscribers_s": 0.0,
+                    }));
+                    let elapsed = started.elapsed();
+                    match res {
+                        Ok(v) if v["frames"] == 6 => {
+                            // Process transport includes a 500 ms post-publish linger.
+                            let publish_elapsed = if use_injected {
+                                elapsed
+                            } else {
+                                elapsed.saturating_sub(Duration::from_millis(500))
+                            };
+                            let overshoot = publish_elapsed
+                                .saturating_sub(MAX_REMOTE_PUBLISH_SPAN)
+                                .as_secs_f64()
+                                * 1000.0;
+                            overshoots_ms.push(overshoot);
+                        }
+                        _ => dropped += 1,
+                    }
+                }
+                overshoots_ms.sort_by(|a, b| a.total_cmp(b));
+                let p50 = overshoots_ms
+                    .get(overshoots_ms.len() / 2)
+                    .copied()
+                    .unwrap_or(0.0);
+                let p95 = overshoots_ms
+                    .get((overshoots_ms.len() * 95) / 100)
+                    .copied()
+                    .unwrap_or(0.0);
+                let max = overshoots_ms.last().copied().unwrap_or(0.0);
+                eprintln!(
+                    "overshoot[{label}]: runs={RUNS} dropped={dropped} p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms margin={}ms",
+                    REMOTE_PUBLISH_OVERRUN_MARGIN.as_millis()
+                );
+                assert_eq!(
+                    dropped, 0,
+                    "{label}: dropped last message on exact-500ms request"
+                );
+            }
+
+            stop_burn.store(true, Ordering::Relaxed);
+            for b in burners {
+                let _ = b.join();
+            }
         }
     }
 }
