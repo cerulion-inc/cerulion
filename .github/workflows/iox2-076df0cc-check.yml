@@ -1,0 +1,93 @@
+name: iceoryx2 076df0cc shared sender 20x and open_file_budget 5x
+
+on:
+  push:
+    branches: [tmp/iox2-076df0cc-check]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  iox2-076df0cc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify diff vs 0a3c19bc, run shared_unix_datagram_sender_tests 20x and open_file_budget_tests 5x
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git fetch --all --tags -q || true
+          TARGET=076df0cc9f337af084786bc1eca59e8843c654fb
+          OLD=0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          git fetch origin "$TARGET" -q || true
+          git checkout "$TARGET"
+          echo "rev=$(git rev-parse HEAD) tree=$(git rev-parse HEAD^{tree})" | tee "$LOGS/meta.txt"
+          echo "=== git diff --stat 0a3c19bc..076df0cc ===" | tee -a "$LOGS/meta.txt"
+          git diff --stat "$OLD" "$TARGET" | tee -a "$LOGS/meta.txt"
+          DIFF_FILES=$(git diff --name-only "$OLD" "$TARGET" | sort)
+          EXPECTED=$(printf "iceoryx2-bb/posix/tests/shared_unix_datagram_sender_tests.rs\niceoryx2/tests/open_file_budget_tests.rs")
+          if [ "$DIFF_FILES" != "$EXPECTED" ]; then
+            echo "FATAL: unexpected diff files:" | tee -a "$LOGS/meta.txt"
+            echo "$DIFF_FILES" | tee -a "$LOGS/meta.txt"
+            exit 1
+          fi
+
+          overall_fail=0
+          : > "$LOGS/sender_runs.txt"
+          echo "=== compile shared_unix_datagram_sender_tests ==="
+          if ! timeout 600 cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests --no-run > "$LOGS/sender_compile.log" 2>&1; then
+            echo "sender_compile=FAILED" | tee -a "$LOGS/meta.txt"
+            tail -40 "$LOGS/sender_compile.log"
+            overall_fail=1
+          else
+            echo "sender_compile=OK" | tee -a "$LOGS/meta.txt"
+            for i in $(seq 1 20); do
+              rc=0
+              timeout 60 cargo test -p iceoryx2-bb-posix --test shared_unix_datagram_sender_tests -- --nocapture > "$LOGS/sender_run_$i.log" 2>&1 || rc=$?
+              res=$(grep -E "^test result:" "$LOGS/sender_run_$i.log" | tail -n1 || echo "NO_RESULT")
+              passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p")
+              failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p")
+              if [ -z "$passed" ]; then passed=0; fi
+              if [ -z "$failed" ]; then failed=0; fi
+              ran=$((passed + failed))
+              echo "sender run=$i rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/sender_runs.txt"
+              if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then overall_fail=1; fi
+            done
+          fi
+
+          : > "$LOGS/budget_runs.txt"
+          echo "=== compile open_file_budget_tests ==="
+          if ! timeout 600 cargo test -p iceoryx2 --test open_file_budget_tests --no-run > "$LOGS/budget_compile.log" 2>&1; then
+            echo "budget_compile=FAILED" | tee -a "$LOGS/meta.txt"
+            tail -40 "$LOGS/budget_compile.log"
+            overall_fail=1
+          else
+            echo "budget_compile=OK" | tee -a "$LOGS/meta.txt"
+            for i in $(seq 1 5); do
+              rc=0
+              timeout 120 cargo test -p iceoryx2 --test open_file_budget_tests -- --nocapture > "$LOGS/budget_run_$i.log" 2>&1 || rc=$?
+              res=$(grep -E "^test result:" "$LOGS/budget_run_$i.log" | tail -n1 || echo "NO_RESULT")
+              passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p")
+              failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p")
+              if [ -z "$passed" ]; then passed=0; fi
+              if [ -z "$failed" ]; then failed=0; fi
+              ran=$((passed + failed))
+              echo "budget run=$i rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/budget_runs.txt"
+              if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then overall_fail=1; fi
+            done
+          fi
+
+          exit $overall_fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-076df0cc-check
+          path: logs/
