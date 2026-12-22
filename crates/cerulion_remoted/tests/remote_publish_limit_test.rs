@@ -28,8 +28,8 @@ use serial_test::serial;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 const T_NOW: u64 = 1_000_000_000_000;
-const ROBOT_ID: RobotId = RobotId([0x41; 16]);
-const OWNER: AccountId = AccountId([0x42; 16]);
+const ROBOT_ID: RobotId = RobotId([0x41; 32]);
+const OWNER: AccountId = AccountId([0x42; 32]);
 const CHASSIS: [u8; 32] = [0x43; 32];
 const MAC_KEY: &[u8] = b"remote-publish-limit-test-mac-key";
 
@@ -79,11 +79,12 @@ fn build_ops_robot(
     let index_path = dir.join("device_index.json");
     let receipt_path = dir.join("receipts.log");
     let root_set = RootSet::new(vec![pk(&sk(1))], 1).unwrap();
-    let mut store = TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, CHASSIS, T_NOW)
-        .unwrap()
-        .with_path(&store_path);
+    let mut store =
+        TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, &CHASSIS, T_NOW)
+            .unwrap()
+            .with_path(&store_path);
     store
-        .claim(OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+        .claim(OWNER, &CHASSIS, PrincipalKind::Human, T_NOW)
         .unwrap();
     store.save(MAC_KEY).unwrap();
 
