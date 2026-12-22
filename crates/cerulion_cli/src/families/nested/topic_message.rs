@@ -47,7 +47,7 @@ enum TopicMessageAction {
         #[arg(long, value_name = "NAME", conflicts_with = "local",
               add = ArgValueCandidates::new(completion::robot_names))]
         robot: Option<String>,
-        /// How many frames to publish
+        /// How many frames to publish (remote `--robot` caps first-to-last span at 500 ms)
         #[arg(long, value_name = "N", default_value_t = 1,
               value_parser = clap::value_parser!(u64).range(1..))]
         times: u64,

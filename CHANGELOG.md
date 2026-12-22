@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Remote `topic-publish` (`cerulion topic pub --robot` and remote ops callers) now caps repeated publishing at 500 ms from first frame to last (`(times - 1) / rate_hz <= 0.5 s`), stops a running publish if it overruns 500 ms past its first send or if the client connection closes, and runs a 1 s transport reachability probe before the first frame when a request has aged more than 100 ms on the robot.
+
 ## [2.2.0] - 2026-12-21
 
 ### Migration

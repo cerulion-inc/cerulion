@@ -648,11 +648,30 @@ stopped before its request goes out sends none, and a publish sends each
 frame, and a call its request, only while it holds the lease's lock and reads
 the latch clear. The rcp plane shares this latch: an rcp `estop` engages it,
 and while it is engaged rcp tool calls other than `estop` are refused (the rcp
-plane below). A
-publish is
-refused when its subscriber wait plus its frames at the rate exceed 90 s, and
-is stopped if it is still running 100 s after it started (a frame that takes
-longer to send than its period delays the rest). A topic under
+plane below). A remote `topic-publish` request is refused before publishing when its
+first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
+500 ms is allowed; default `rate_hz` is 1.0, so `times: 2` without `rate_hz`
+is refused; `times: 1` has span 0). A running remote publish is stopped if
+it runs more than 500 ms plus a 50 ms margin past its first send, or when the
+client's QUIC connection closes or the session deadline fires (the session's
+`ExecutionContext` carries a per-session `cancel` flag; closing only the
+client's write half of the bidi stream does not cancel a healthy call). If
+the first frame of a non-single-shot publish would go out more than 100 ms
+after the robot read the request (whether the subscriber wait matched or
+timed out), the robot runs one transport reachability probe on a separate
+one-way QUIC stream with a 1 s total budget (outside the e-stop lease lock,
+watching e-stop, shutdown, and connection close) and publishes nothing if it
+is not acknowledged. Worst case is about 1.5 s of publishing after the
+client's last sign of life (up to 1 s for the probe acknowledgement plus up
+to 500 ms of publishing). The probe only proves the client's network process
+is alive (killing only the parent `cerulion` CLI process can leave its
+`cerulion-connectd act` child alive and still acknowledging probes); a request
+delayed in transit that finds a subscriber immediately skips the probe; if the
+client never receives the reply, the outcome is unknown; and the actuator
+node still needs its own command timeout. Embedded single-shot publishing
+(`with_single_shot_only`) keeps its own freshness window and never runs the
+probe or connection-close cancel. The outer 90 s wait-plus-frames cap and
+100 s total-run stop remain in place. A topic under
 `/__cerulion` is refused. `service-call` also returns `response_text`.
 
 Each verb answers in one order: `topic-publish` and `service-call` read the

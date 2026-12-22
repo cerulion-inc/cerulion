@@ -310,9 +310,25 @@ in the directory `CERULION_REMOTED_SCHEMAS_DIR` names. Publishing and calling
 a service need an access row with the teleoperate capability; a snapshot
 needs observe. The output and exit codes are the local ones; a snapshot's
 JPEG is written on this machine. A robot that cannot be reached exits 3, and
-one that refuses the call exits 1 with its reason. Ctrl+C ends the command on
-this machine only: a publish already running on the robot sends its remaining
-frames, and engaging the robot's e-stop stops it. While `CERULION_NETWORK`
+one that refuses the call exits 1 with its reason. A remote `topic pub --robot` request is capped at 500 ms of publishing from
+first frame to last (`(times - 1) / rate <= 0.5 s`, default 1 Hz when
+`--rate` is omitted, so `--times 2` without `--rate` is refused; a single
+frame with `--times 1` is always allowed). Requests over 500 ms are refused
+with exit 2 before anything is published, and a running remote publish stops
+after 500 ms from its first send (plus a 50 ms scheduling margin) or when its
+client connection closes. If the first frame would go out more than 100 ms
+after the robot read the request (including after a subscriber wait that
+matches or times out), the robot sends one 1 s transport probe before
+publishing and publishes nothing if it is not acknowledged. Worst case is
+about 1.5 s of publishing after the client's last sign of life (up to 1 s for
+the probe acknowledgement plus up to 500 ms of publishing). That probe only
+proves the client's network process is reachable: `cerulion topic pub --robot`
+spawns `cerulion-connectd act` as a child, so killing only the parent
+`cerulion` process can leave the child alive and still acknowledging probes.
+A request delayed in transit that finds a subscriber immediately skips the
+probe; if the client never receives the reply, whether the publish ran is
+unknown; and the actuator node still needs its own command timeout. Engaging
+the robot's e-stop stops an active publish. While `CERULION_NETWORK`
 engages the kill-switch, `--robot` is refused with exit 2 before anything is
 sent to the robot, and before the login gate, so a machine that never signed
 in gets the refusal rather than a sign-in. The value is read as the run and
