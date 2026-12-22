@@ -1426,3 +1426,255 @@ fn mp_record_bag_carries_the_workspace_schema_text_across_the_supervisor_spawn()
     assert_eq!(catalog.hashes.len(), 1);
     assert_eq!(catalog.hashes[0].qualified, "geometry_msgs/Vector3");
 }
+
+/// SIGKILLing the multi-process `graph run --record` supervisor must not leave
+/// its workers or recorder running, must leave a finalized bag, and must leave
+/// only dead-run leftovers that `cerulion doctor` flags and `cerulion clean`
+/// removes without touching a sibling live run.
+#[test]
+#[serial]
+fn mp_record_sigkill_stops_workers_and_recorder_and_clean_reaps_leftovers() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct PidCleanup(Vec<u32>);
+    impl Drop for PidCleanup {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                if send_signal(pid, 0) {
+                    send_signal(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cerulion_home = tempfile::tempdir().unwrap();
+    let clean_cwd = tempfile::tempdir().unwrap();
+    let iox2_root = clean_cwd.path().join("iox2-root");
+    std::fs::create_dir_all(&iox2_root).unwrap();
+    std::fs::create_dir_all(clean_cwd.path().join("config")).unwrap();
+    let escaped_root = iox2_root
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    std::fs::write(
+        clean_cwd.path().join("config/iceoryx2.toml"),
+        format!("[global]\nroot-path = \"{escaped_root}\"\n"),
+    )
+    .unwrap();
+
+    build_mp_workspace(tmp.path(), "mpreckill");
+    let home_str = cerulion_home.path().to_str().unwrap();
+    let (mut guard, stdout_path, stderr_path) = spawn_mp_record_with_mode(
+        tmp.path(),
+        &[],
+        &[ENGINE_DEBUG, ("CERULION_HOME", home_str)],
+        SpawnExecutionMode::Default,
+    );
+    let _bagd_guard = BagdGuard::arm();
+    let sup_pid = guard.id();
+
+    let recordings = tmp.path().join("recordings");
+    let bag = wait_for_bag(&recordings, Duration::from_secs(90)).unwrap_or_else(|| {
+        panic!(
+            "bagd never created the bag\nstdout:\n{}\nstderr:\n{}",
+            read_file(&stdout_path),
+            read_file(&stderr_path)
+        )
+    });
+    wait_for_bag_state(
+        &bag,
+        "both ranks boundary streams before SIGKILL",
+        RECORDED_WINDOW_TIMEOUT,
+        |snap| {
+            snap.boundaries_for_rank(0) >= RECORDED_WINDOW_BOUNDARIES
+                && snap.boundaries_for_rank(1) >= RECORDED_WINDOW_BOUNDARIES
+        },
+    );
+
+    let p0_pid = worker_pid_for_group(sup_pid, "p0", Duration::from_secs(10))
+        .expect("locate p0 worker pid before SIGKILL");
+    let p1_pid = worker_pid_for_group(sup_pid, "p1", Duration::from_secs(10))
+        .expect("locate p1 worker pid before SIGKILL");
+    let bagd_pid =
+        find_bagd_pid(&bag, Duration::from_secs(10)).expect("locate bagd pid before SIGKILL");
+    let _cleanup = PidCleanup(vec![p0_pid, p1_pid, bagd_pid]);
+
+    assert!(
+        send_signal(p0_pid, 0),
+        "p0 worker must be alive before kill"
+    );
+    assert!(
+        send_signal(p1_pid, 0),
+        "p1 worker must be alive before kill"
+    );
+    assert!(send_signal(bagd_pid, 0), "bagd must be alive before kill");
+
+    // Plant a sibling LIVE run directory inside the same CERULION_HOME/runs
+    // holding a real flock and a real SHM trace ring. `cerulion clean` must
+    // leave this live run untouched when reclaiming the killed run.
+    let runs_root = cerulion_home.path().join("runs");
+    let live_dir = runs_root.join("sibling_live_00000000000000000000000000000001");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    let _live_lock = cerulion_cli_engine::run_lock::RunLock::acquire(&live_dir.join("run.lock"))
+        .expect("acquire sibling live run lock");
+    let live_ring_tag = format!("re24_live_ring_{}", std::process::id());
+    let live_ring_owner =
+        cerulion_core::shm_ring::ShmRingOwner::create(&live_ring_tag, 64, 16, 0, b"live")
+            .expect("create sibling live ring");
+    let live_ring_name = live_ring_owner.name().to_string();
+    let live_run_json = serde_json::json!({
+        "run_id": "0x00000000000000000000000000000001",
+        "rings": [{ "tag": live_ring_tag, "rank": 0 }]
+    });
+    std::fs::write(
+        live_dir.join("run.json"),
+        serde_json::to_vec(&live_run_json).unwrap(),
+    )
+    .unwrap();
+
+    // SIGKILL the supervisor directly.
+    assert!(
+        send_signal(sup_pid, libc::SIGKILL),
+        "send SIGKILL to supervisor"
+    );
+    let sup_status = guard
+        .wait_bounded(Duration::from_secs(15))
+        .expect("supervisor must exit after SIGKILL");
+    assert!(
+        !sup_status.success(),
+        "SIGKILLed supervisor must not exit 0"
+    );
+
+    // 1. Workers must stop promptly after supervisor death.
+    let wait_exit = |pid: u32, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !send_signal(pid, 0) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !send_signal(pid, 0)
+    };
+    let p0_exited = wait_exit(p0_pid, Duration::from_secs(10));
+    let p1_exited = wait_exit(p1_pid, Duration::from_secs(10));
+    let bagd_exited = wait_exit(bagd_pid, Duration::from_secs(20));
+    assert!(
+        p0_exited && p1_exited,
+        "workers must exit after supervisor SIGKILL (p0 {p0_pid} exited={p0_exited}, p1 {p1_pid} exited={p1_exited}, bagd {bagd_pid} exited={bagd_exited})"
+    );
+    assert!(
+        bagd_exited,
+        "bagd recorder ({bagd_pid}) must exit after supervisor SIGKILL"
+    );
+
+    // 2. Finalized bag must open cleanly and contain recorded frames.
+    let reader = BagReader::open(&bag).expect("open bag finalized after supervisor SIGKILL");
+    let (msgs, completeness) = reader.recover_messages().expect("recover messages");
+    assert!(
+        completeness.is_finalized(),
+        "bag must be finalized after supervisor SIGKILL, got {completeness:?}"
+    );
+    assert!(
+        !msgs.is_empty(),
+        "finalized bag must contain recorded frames"
+    );
+
+    // Identify the killed run directory and its declared SHM names before clean.
+    let dead_dirs: Vec<PathBuf> = std::fs::read_dir(&runs_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p != &live_dir)
+        .collect();
+    assert!(
+        !dead_dirs.is_empty(),
+        "killed run directory must exist under {}",
+        runs_root.display()
+    );
+
+    let run_cli = |args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_cerulion"))
+            .args(args)
+            .current_dir(clean_cwd.path())
+            .env("CERULION_HOME", cerulion_home.path())
+            .env("CERULION_NETWORK", "off")
+            .output()
+            .expect("spawn cerulion cli");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 3. `cerulion doctor` must warn on shm.stale-nodes while killed leftovers remain.
+    let (_doc_ok, doc_out, doc_err) = run_cli(&["doctor", "--json", "--check", "shm.stale-nodes"]);
+    let doc_json: serde_json::Value = serde_json::from_str(&doc_out).unwrap_or_else(|e| {
+        panic!("parse doctor --json: {e}\nstdout:\n{doc_out}\nstderr:\n{doc_err}")
+    });
+    let stale_check = doc_json["checks"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["id"] == "shm.stale-nodes"))
+        .unwrap_or_else(|| panic!("missing shm.stale-nodes in doctor output:\n{doc_out}"));
+    assert_eq!(
+        stale_check["status"].as_str(),
+        Some("warn"),
+        "doctor shm.stale-nodes must warn while killed run leftovers remain: {stale_check}"
+    );
+
+    // 4. `cerulion clean --report-only` must report leftovers and remove nothing.
+    let (rep_ok, rep_out, rep_err) = run_cli(&["clean", "--report-only"]);
+    assert!(
+        rep_ok,
+        "clean --report-only failed\nstdout:\n{rep_out}\nstderr:\n{rep_err}"
+    );
+    assert!(
+        dead_dirs.iter().all(|d| d.exists()),
+        "clean --report-only must not remove killed run directories"
+    );
+    assert!(
+        live_dir.exists(),
+        "clean --report-only must not remove live run"
+    );
+
+    // 5. `cerulion clean` must remove the killed run leftovers and leave the live run untouched.
+    let (clean_ok, clean_out, clean_err) = run_cli(&["clean"]);
+    assert!(
+        clean_ok,
+        "clean failed\nstdout:\n{clean_out}\nstderr:\n{clean_err}"
+    );
+    assert!(
+        dead_dirs.iter().all(|d| !d.exists()),
+        "cerulion clean must remove killed run directories; remaining: {:?}\nstdout:\n{clean_out}",
+        dead_dirs.iter().filter(|d| d.exists()).collect::<Vec<_>>()
+    );
+    assert!(
+        live_dir.exists() && live_dir.join("run.json").exists(),
+        "cerulion clean must never remove files of a live run"
+    );
+    // Live ring SHM object must still be openable.
+    let _live_consumer = cerulion_core::shm_ring::ShmRingConsumer::open(&live_ring_name)
+        .expect("cerulion clean must never unlink a live run's SHM ring");
+
+    // 6. `cerulion doctor` must no longer warn about the killed run's leftovers.
+    let (_doc2_ok, doc2_out, doc2_err) =
+        run_cli(&["doctor", "--json", "--check", "shm.stale-nodes"]);
+    let doc2_json: serde_json::Value = serde_json::from_str(&doc2_out).unwrap_or_else(|e| {
+        panic!("parse post-clean doctor --json: {e}\nstdout:\n{doc2_out}\nstderr:\n{doc2_err}")
+    });
+    let stale_after = doc2_json["checks"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|c| c["id"] == "shm.stale-nodes"))
+        .unwrap_or_else(|| panic!("missing shm.stale-nodes after clean:\n{doc2_out}"));
+    assert_eq!(
+        stale_after["readings"]["stale_runs"].as_u64(),
+        Some(0),
+        "post-clean doctor must report 0 stale runs: {stale_after}"
+    );
+
+    drop(live_ring_owner);
+}
