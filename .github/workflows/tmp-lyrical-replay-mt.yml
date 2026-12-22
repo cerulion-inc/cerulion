@@ -1,0 +1,140 @@
+name: Tmp Lyrical replay_mt alternating 30x (main 6945a414 vs fix 60c9a1da)
+
+on:
+  push:
+    branches: [tmp/lyrical-replay-mt-30x]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lyrical-replay-mt-30x:
+    name: Lyrical rmw_replay_mt_xproc_test 30x alternating (6945a414 vs 60c9a1da)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ros:lyrical-ros-base
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install the bindgen toolchain
+        run: |
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential curl ca-certificates git clang libclang-dev pkg-config procps
+      - name: Install Rust (stable, with rustfmt)
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Build both commits and run 30 alternating passes
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/lyrical/setup.bash; set -u
+          LOGS="/tmp/lyrical-mt-logs"
+          mkdir -p "$LOGS"
+
+          MAIN_SHA="6945a414"
+          FIX_SHA="60c9a1da4096375cf5f81dfd286d7afc85fd1a2c"
+          TEST_NAME="shared_wait_set_multithreaded_executor_replays_identically_detects_divergence_and_edits"
+
+          git worktree add --detach /tmp/wt-main "$MAIN_SHA"
+          git worktree add --detach /tmp/wt-fix  "$FIX_SHA"
+
+          {
+            echo "=== WORKTREE COMMITS ==="
+            echo "main HEAD: $(git -C /tmp/wt-main rev-parse HEAD)  tree: $(git -C /tmp/wt-main rev-parse 'HEAD^{tree}')"
+            echo "fix  HEAD: $(git -C /tmp/wt-fix  rev-parse HEAD)  tree: $(git -C /tmp/wt-fix  rev-parse 'HEAD^{tree}')"
+            echo "ROS_DISTRO=${ROS_DISTRO:-}  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT=${__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT:-}"
+            rustc --version
+            cargo --version
+          } | tee "$LOGS/provenance.txt"
+
+          echo "=== Building main ($MAIN_SHA) release test binary ==="
+          (cd /tmp/wt-main && cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run --message-format=json) > "$LOGS/build-main.json" 2> "$LOGS/build-main.stderr"
+          MAIN_BIN=$(python3 -c 'import json,sys
+for line in open(sys.argv[1]):
+    try: d=json.loads(line)
+    except: continue
+    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable"):
+        print(d["executable"])
+' "$LOGS/build-main.json" | tail -n 1)
+
+          echo "=== Building fix ($FIX_SHA) release test binary ==="
+          (cd /tmp/wt-fix && cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run --message-format=json) > "$LOGS/build-fix.json" 2> "$LOGS/build-fix.stderr"
+          FIX_BIN=$(python3 -c 'import json,sys
+for line in open(sys.argv[1]):
+    try: d=json.loads(line)
+    except: continue
+    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_replay_mt_xproc_test" and d.get("executable"):
+        print(d["executable"])
+' "$LOGS/build-fix.json" | tail -n 1)
+
+          [ -x "$MAIN_BIN" ] || { echo "FATAL: MAIN_BIN missing: $MAIN_BIN"; cat "$LOGS/build-main.stderr"; exit 1; }
+          [ -x "$FIX_BIN" ]  || { echo "FATAL: FIX_BIN missing: $FIX_BIN"; cat "$LOGS/build-fix.stderr"; exit 1; }
+
+          {
+            echo "=== BUILT TEST BINARIES ==="
+            echo "MAIN_BIN=$MAIN_BIN"
+            sha256sum "$MAIN_BIN"
+            echo "FIX_BIN=$FIX_BIN"
+            sha256sum "$FIX_BIN"
+          } | tee -a "$LOGS/provenance.txt"
+
+          main_pass=0; main_fail=0
+          fix_pass=0;  fix_fail=0
+
+          set +e
+          for i in $(seq -w 1 30); do
+            rm -rf /tmp/iceoryx2 /dev/shm/iox2_* 2>/dev/null || true
+            (cd /tmp/wt-main && timeout --kill-after=30 300 "$MAIN_BIN" --exact --nocapture --test-threads=1 "$TEST_NAME") > "$LOGS/main-run-$i.log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -qE "^test ${TEST_NAME} \.\.\. ok$" "$LOGS/main-run-$i.log"; then
+              main_pass=$((main_pass + 1))
+              echo "run $i main: PASS (rc=$rc)" | tee -a "$LOGS/results.txt"
+            else
+              main_fail=$((main_fail + 1))
+              echo "run $i main: FAIL (rc=$rc)" | tee -a "$LOGS/results.txt"
+            fi
+
+            rm -rf /tmp/iceoryx2 /dev/shm/iox2_* 2>/dev/null || true
+            (cd /tmp/wt-fix && timeout --kill-after=30 300 "$FIX_BIN" --exact --nocapture --test-threads=1 "$TEST_NAME") > "$LOGS/fix-run-$i.log" 2>&1
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -qE "^test ${TEST_NAME} \.\.\. ok$" "$LOGS/fix-run-$i.log"; then
+              fix_pass=$((fix_pass + 1))
+              echo "run $i fix : PASS (rc=$rc)" | tee -a "$LOGS/results.txt"
+            else
+              fix_fail=$((fix_fail + 1))
+              echo "run $i fix : FAIL (rc=$rc)" | tee -a "$LOGS/results.txt"
+            fi
+          done
+          set -e
+
+          {
+            echo "=== SUMMARY ==="
+            echo "main (6945a414): pass=$main_pass fail=$main_fail total=$((main_pass + main_fail))"
+            echo "fix  (60c9a1da): pass=$fix_pass fail=$fix_fail total=$((fix_pass + fix_fail))"
+          } | tee "$LOGS/summary.txt"
+
+          echo "=== FAILED RUNS DETAIL ===" | tee "$LOGS/failures.txt"
+          for f in "$LOGS"/main-run-*.log "$LOGS"/fix-run-*.log; do
+            if ! grep -qE "^test ${TEST_NAME} \.\.\. ok$" "$f"; then
+              {
+                echo "--- FAILED: $(basename "$f") ---"
+                cat "$f"
+              } | tee -a "$LOGS/failures.txt"
+            fi
+          done
+      - name: Upload Lyrical replay_mt logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyrical-replay-mt-30x
+          path: /tmp/lyrical-mt-logs
