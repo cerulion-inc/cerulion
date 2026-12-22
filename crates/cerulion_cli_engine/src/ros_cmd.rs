@@ -2558,36 +2558,35 @@ pub fn render_migration_report(inp: &MigrationReportInputs) -> String {
     if nothing_restartable {
         // The everything-stays-bridged line (a robot
         // with zero restartable nodes must say so plainly).
-        if inp.nodes.is_empty() {
-            let saw_discovery_writer = inp
+        if inp.nodes.is_empty() && inp.ros_discovery_info_decode_failures > 0 {
+            out.push_str(&format!(
+                "\nNo restartable process can be named: ros_discovery_info data arrived \
+                 during the window, but {} sample(s) could not be decoded. Every discovered \
+                 topic stays on the dds_bridge; where a topic's type already resolves, its \
+                 line below says what a restart would buy.\n",
+                inp.ros_discovery_info_decode_failures
+            ));
+        } else if inp.nodes.is_empty()
+            && inp
                 .endpoints
                 .iter()
-                .any(|e| e.dds_topic == "ros_discovery_info" && e.kind == EndpointKind::Writer);
-            if inp.ros_discovery_info_decode_failures > 0 {
-                out.push_str(&format!(
-                    "\nNo restartable process can be named: ros_discovery_info data arrived \
-                     during the window, but {} sample(s) could not be decoded. Every discovered \
-                     topic stays on the dds_bridge; where a topic's type already resolves, its \
-                     line below says what a restart would buy.\n",
-                    inp.ros_discovery_info_decode_failures
-                ));
-            } else if saw_discovery_writer {
-                out.push_str(
-                    "\nNo restartable process can be named: a ros_discovery_info publisher was \
-                     discovered, but no node table sample arrived during the window (try \
-                     lengthening --timeout). Every discovered topic stays on the dds_bridge; \
-                     where a topic's type already resolves, its line below says what a restart \
-                     would buy.\n",
-                );
-            } else {
-                out.push_str(
-                    "\nNo restartable process can be named: no ROS 2 node table was seen \
-                     (nothing published ros_discovery_info during the window — vendor/raw-DDS \
-                     processes, or the table was simply not observed). Every discovered topic \
-                     stays on the dds_bridge; where a topic's type already resolves, its line \
-                     below says what a restart would buy.\n",
-                );
-            }
+                .any(|e| e.dds_topic == "ros_discovery_info" && e.kind == EndpointKind::Writer)
+        {
+            out.push_str(
+                "\nNo restartable process can be named: a ros_discovery_info publisher was \
+                 discovered, but no node table sample arrived during the window (try \
+                 lengthening --timeout). Every discovered topic stays on the dds_bridge; \
+                 where a topic's type already resolves, its line below says what a restart \
+                 would buy.\n",
+            );
+        } else if inp.nodes.is_empty() {
+            out.push_str(
+                "\nNo restartable process can be named: no ROS 2 node table was seen \
+                 (nothing published ros_discovery_info during the window — vendor/raw-DDS \
+                 processes, or the table was simply not observed). Every discovered topic \
+                 stays on the dds_bridge; where a topic's type already resolves, its line \
+                 below says what a restart would buy.\n",
+            );
         } else {
             out.push_str(
                 "\nNo process here is restartable under rmw_cerulion yet — every attributed \
