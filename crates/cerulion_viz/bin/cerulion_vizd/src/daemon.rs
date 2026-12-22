@@ -1444,8 +1444,6 @@ impl Absorbed {
 }
 
 impl SeedState {
-    /// Fold `incoming` into [`docs`](Self::docs), keeping only what is genuinely
-    /// NEW, and report what changed.
     /// Record incoming schema docs in the session-wide history so any
     /// later definition conflict invalidates recipe-3 decoding for the
     /// affected type closure until the viewer restarts.
@@ -1460,7 +1458,8 @@ impl SeedState {
         changed
     }
 
-    /// Merge `incoming` schema docs into the held set.
+    /// Fold `incoming` into [`docs`](Self::docs), keeping only what is genuinely
+    /// NEW, and report what changed.
     ///
     /// "New" is by QUALIFIED NAME, with a byte-different text for a name already
     /// held counting as new and REPLACING it. Replacing rather than ignoring is
@@ -4511,10 +4510,11 @@ impl Ctx {
             return Response::error(Some(id), msg, Some(topic));
         }
 
-        // 1. Resolve the topic's ROS type → the wire hash. A pinned schema the
-        //    walker already knows is a network-free fast path; otherwise the type
-        //    is catalog-resolved (schema-less) and/or its closure fetched + seeded
-        //    over netd's query plane. An account route keeps its authorization
+        // 1. Resolve the topic's ROS type → the wire hash. A pinned schema also
+        //    reads the robot's catalog hash (one catalog query), so a recipe-3
+        //    robot gets its recipe-3 hash; otherwise the type is catalog-resolved
+        //    (schema-less) and/or its closure fetched + seeded over netd's query
+        //    plane. An account route keeps its authorization
         //    and metadata errors without opening vizd's transient LAN session.
         let (schema_name, schema_hash) =
             match self.resolve_remote_type(&topic, &robot, schema.as_deref()) {
@@ -4530,8 +4530,8 @@ impl Ctx {
         // 2a. Honor the CERULION_VIZD_NETWORK=off kill-switch: a LOCAL-ONLY vizd does
         //     not do remote viz, so refuse the remote attach here (the schema-less
         //     path already fails earlier in `resolve_remote_type` — its catalog fetch
-        //     needs the session; this guard covers the pinned-schema path, which
-        //     resolves the hash locally without touching the network). The netd demand
+        //     needs the session; this guard also covers the pinned-schema path, whose
+        //     catalog lookup fails quietly when the network is off). The netd demand
         //     plane has its OWN network independent of vizd's, but a user who set vizd
         //     off means "no remote viz from vizd" — keep that contract loud + exact.
         if self.manager.network().is_none() {
