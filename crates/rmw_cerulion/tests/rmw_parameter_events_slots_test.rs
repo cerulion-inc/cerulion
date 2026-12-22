@@ -1218,7 +1218,7 @@ fn thirty_third_rosout_publisher_fails_with_topic_and_limit_in_rmw_error() {
 // Opening a service that 2.2.0 created.
 //
 // 2.2.0 treats rcl_interfaces/Log, rcl_interfaces/ParameterEvent and the
-// other types this PR lists as unlisted (128 MiB slices), so an rmw
+// other newly listed types as unlisted (128 MiB slices), so an rmw
 // endpoint in 2.2.0 creates their topics with history 12 and a subscriber
 // buffer ceiling of 16 (and iceoryx2's default 8 subscriber slots). A
 // process running this build must still open such a service.
