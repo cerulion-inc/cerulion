@@ -71,7 +71,8 @@ jobs:
           git -C "$SRC" status --porcelain | tee -a /tmp/skip-empty-results/versions.txt
           git -C "$SRC" apply --verbose "$GITHUB_WORKSPACE/tools/ci/nav2-goal-repro/skip-fsync-empty-files.patch"
           TREE=$(git -C "$SRC" write-tree 2>/dev/null || true)
-          git -C "$SRC" add -A
+          # -u: stage only tracked changes; cargo checkouts carry an untracked .cargo-ok marker
+          git -C "$SRC" add -u
           TREE=$(git -C "$SRC" write-tree)
           echo "fork_tree_after_patch=$TREE" | tee -a /tmp/skip-empty-results/versions.txt
           if [ "$TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
