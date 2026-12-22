@@ -147,6 +147,13 @@ jobs:
           CERULION_RMW_TOOLCHAIN: 1.95.0
         run: tools/scripts/build_rmw.sh humble . "$RUNNER_TEMP/rmw"
 
+      # The build-output check from the Humble release build workflow: the
+      # three outputs exist, build-env.txt records ROS_DISTRO=humble, the
+      # library matches the runner's architecture, its glibc requirements fit
+      # Ubuntu 22.04, and stock rclpy loads it in ros:humble-ros-base.
+      - name: Check the Humble build outputs, architecture, glibc floor and load
+        run: tools/scripts/verify_rmw_release_build.sh humble "$RUNNER_TEMP/rmw"
+
       - name: Upload rmw library and evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

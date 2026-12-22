@@ -62,7 +62,7 @@ stage="1 platform"
     printf '== /etc/os-release ==\n'
     cat /etc/os-release
     printf '== glibc ==\n'
-    ldd --version | head -n 1
+    ldd --version || true
     printf '== uname -m ==\n'
     uname -m
 } | tee "$out/platform.txt"
@@ -73,7 +73,7 @@ if [ "${ID:-}" != ubuntu ] || [ "${VERSION_ID:-}" != "22.04" ]; then
 fi
 [ "$(uname -m)" = "$want_machine" ] ||
     die "the container runs on $(uname -m), but TARGET $target needs $want_machine"
-glibc_version=$(ldd --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+glibc_version=$(ldd --version 2>&1 | sed -n 1p | grep -oE '[0-9]+\.[0-9]+$' || true)
 [ -n "$glibc_version" ] || die "could not read the glibc version from ldd --version"
 printf 'platform: Ubuntu %s, glibc %s, %s\n' "$VERSION_ID" "$glibc_version" "$(uname -m)" |
     tee -a "$out/platform.txt"
