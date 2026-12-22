@@ -10,83 +10,108 @@ permissions:
 
 jobs:
   repro-macos:
-    name: Repro Homebrew rustup (macos-15)
+    name: Verify Homebrew rustup fix (macos-15)
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
-      - name: Install Homebrew rustup and inspect it
+      - name: Install Homebrew rustup and verify both routes (main vs fix)
         run: |
           set -eu
           brew install rustup
-          echo "=== ls -la /opt/homebrew/bin/rustup ==="
-          ls -la /opt/homebrew/bin/rustup
-          echo "=== cat /opt/homebrew/bin/rustup ==="
-          cat /opt/homebrew/bin/rustup
-          echo "=== cat /opt/homebrew/opt/rustup/bin/rustc ==="
-          cat /opt/homebrew/opt/rustup/bin/rustc
-          echo "=== cat /opt/homebrew/opt/rustup/bin/cargo ==="
-          cat /opt/homebrew/opt/rustup/bin/cargo
-          echo "=== ls -la /opt/homebrew/opt/rustup/libexec/bin ==="
-          ls -la /opt/homebrew/opt/rustup/libexec/bin || true
-
-      - name: Reproduce cerulion-install-rust and install.sh with isolated homes and stripped PATH
-        run: |
-          set +e
-          set -u
           CLEAN_PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-          echo "=== Verify stripped PATH has rustup but no rustc/cargo ==="
+          echo "=== Verify stripped PATH has Homebrew rustup and no rustc/cargo ==="
           PATH="$CLEAN_PATH" command -v rustup
-          PATH="$CLEAN_PATH" command -v rustc && { echo "UNEXPECTED: rustc on PATH"; exit 1; }
-          PATH="$CLEAN_PATH" command -v cargo && { echo "UNEXPECTED: cargo on PATH"; exit 1; }
+          PATH="$CLEAN_PATH" rustup --version
+          ! PATH="$CLEAN_PATH" command -v rustc
+          ! PATH="$CLEAN_PATH" command -v cargo
+
+          make_fixture() {
+            fix_dir=$1
+            rust_script=$2
+            stem="cerulion-0.1.0-aarch64-apple-darwin"
+            mkdir -p "$fix_dir/v0.1.0" "$fix_dir/$stem"
+            for b in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
+              printf '#!/bin/sh\necho %s\n' "$b" > "$fix_dir/$stem/$b"
+              chmod 0755 "$fix_dir/$stem/$b"
+            done
+            printf 'license\n' > "$fix_dir/$stem/LICENSE"
+            cp "$rust_script" "$fix_dir/$stem/install_rust.sh"
+            chmod 0755 "$fix_dir/$stem/install_rust.sh"
+            tar -czf "$fix_dir/v0.1.0/$stem.tar.gz" -C "$fix_dir" "$stem"
+            shasum -a 256 "$fix_dir/v0.1.0/$stem.tar.gz" | awk '{print $1}' > "$fix_dir/v0.1.0/$stem.tar.gz.sha256"
+          }
 
           echo ""
-          echo "=== ROUTE 1: tools/scripts/install_rust.sh (cerulion-install-rust) ==="
-          T1=$(mktemp -d /tmp/repro-route1.XXXXXX)
-          HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH" \
-            sh ./tools/scripts/install_rust.sh >"$T1/out" 2>"$T1/err"
-          RC1=$?
-          echo "ROUTE 1 exit code: $RC1"
-          echo "--- ROUTE 1 stdout ---"
-          cat "$T1/out"
-          echo "--- ROUTE 1 stderr ---"
-          cat "$T1/err"
-          echo "--- ROUTE 1 CARGO_HOME/bin ---"
-          ls -la "$T1/home/.cargo/bin" 2>&1 || true
-          if [ -e "$T1/home/.cargo/bin/rustc" ] || [ -L "$T1/home/.cargo/bin/rustc" ]; then
-            echo "--- Running CARGO_HOME/bin/rustc -vV ---"
-            HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH" \
-              "$T1/home/.cargo/bin/rustc" -vV 2>&1
-            echo "rustc proxy exit: $?"
-          fi
+          echo "=== BEFORE FIX (origin/main): ROUTE 2 install.sh ==="
+          T_MAIN=$(mktemp -d /tmp/repro-main-r2.XXXXXX)
+          git show origin/main:tools/scripts/install_rust.sh > "$T_MAIN/main_install_rust.sh"
+          chmod 0755 "$T_MAIN/main_install_rust.sh"
+          make_fixture "$T_MAIN/fixture" "$T_MAIN/main_install_rust.sh"
+          mkdir -p "$T_MAIN/install-dir"
+          set +e
+          HOME="$T_MAIN/home" CARGO_HOME="$T_MAIN/home/.cargo" RUSTUP_HOME="$T_MAIN/home/.rustup" PATH="$CLEAN_PATH" \
+            sh ./tools/scripts/install.sh --version v0.1.0 --dir "$T_MAIN/install-dir" --base-url "file://$T_MAIN/fixture" --no-modify-path \
+            >"$T_MAIN/out" 2>"$T_MAIN/err"
+          RC_MAIN=$?
+          set -e
+          echo "MAIN ROUTE 2 exit code: $RC_MAIN"
+          echo "--- MAIN ROUTE 2 stdout ---"
+          cat "$T_MAIN/out"
+          echo "--- MAIN ROUTE 2 stderr ---"
+          cat "$T_MAIN/err"
+          echo "--- MAIN ROUTE 2 install-dir ---"
+          ls -la "$T_MAIN/install-dir"
+          echo "--- MAIN ROUTE 2 CARGO_HOME/bin ---"
+          ls -la "$T_MAIN/home/.cargo/bin" || true
+          [ "$RC_MAIN" -ne 0 ] || { echo "ERROR: expected main route 2 to fail"; exit 1; }
+          [ ! -e "$T_MAIN/install-dir/cerulion" ] || { echo "ERROR: main route 2 installed cerulion despite failure"; exit 1; }
 
           echo ""
-          echo "=== ROUTE 2: tools/scripts/install.sh with local fixture carrying install_rust.sh ==="
-          T2=$(mktemp -d /tmp/repro-route2.XXXXXX)
-          STEM="cerulion-v0.1.0-aarch64-apple-darwin"
-          mkdir -p "$T2/fixture/v0.1.0" "$T2/fixture/$STEM" "$T2/install-dir"
-          for b in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
-            printf '#!/bin/sh\necho %s\n' "$b" > "$T2/fixture/$STEM/$b"
-            chmod 0755 "$T2/fixture/$STEM/$b"
-          done
-          printf 'license\n' > "$T2/fixture/$STEM/LICENSE"
-          cp ./tools/scripts/install_rust.sh "$T2/fixture/$STEM/install_rust.sh"
-          chmod 0755 "$T2/fixture/$STEM/install_rust.sh"
-          tar -czf "$T2/fixture/v0.1.0/$STEM.tar.gz" -C "$T2/fixture" "$STEM"
-          shasum -a 256 "$T2/fixture/v0.1.0/$STEM.tar.gz" | awk '{print $1}' > "$T2/fixture/v0.1.0/$STEM.tar.gz.sha256"
+          echo "=== AFTER FIX: ROUTE 1 tools/scripts/install_rust.sh (cerulion-install-rust) ==="
+          T_FIX1=$(mktemp -d /tmp/fix-r1.XXXXXX)
+          HOME="$T_FIX1/home" CARGO_HOME="$T_FIX1/home/.cargo" RUSTUP_HOME="$T_FIX1/home/.rustup" PATH="$CLEAN_PATH" \
+            sh ./tools/scripts/install_rust.sh >"$T_FIX1/out" 2>"$T_FIX1/err"
+          echo "FIX ROUTE 1 exit code: $?"
+          echo "--- FIX ROUTE 1 stdout ---"
+          cat "$T_FIX1/out"
+          echo "--- FIX ROUTE 1 stderr ---"
+          cat "$T_FIX1/err"
+          echo "--- FIX ROUTE 1 CARGO_HOME/bin ---"
+          ls -la "$T_FIX1/home/.cargo/bin"
+          HOME="$T_FIX1/home" CARGO_HOME="$T_FIX1/home/.cargo" RUSTUP_HOME="$T_FIX1/home/.rustup" PATH="$CLEAN_PATH" \
+            "$T_FIX1/home/.cargo/bin/rustc" -vV
+          HOME="$T_FIX1/home" CARGO_HOME="$T_FIX1/home/.cargo" RUSTUP_HOME="$T_FIX1/home/.rustup" PATH="$CLEAN_PATH" \
+            "$T_FIX1/home/.cargo/bin/cargo" --version
 
-          HOME="$T2/home" CARGO_HOME="$T2/home/.cargo" RUSTUP_HOME="$T2/home/.rustup" PATH="$CLEAN_PATH" \
-            sh ./tools/scripts/install.sh --version v0.1.0 --dir "$T2/install-dir" --base-url "file://$T2/fixture" --no-modify-path \
-            >"$T2/out" 2>"$T2/err"
-          RC2=$?
-          echo "ROUTE 2 exit code: $RC2"
-          echo "--- ROUTE 2 stdout ---"
-          cat "$T2/out"
-          echo "--- ROUTE 2 stderr ---"
-          cat "$T2/err"
-          echo "--- ROUTE 2 install-dir ---"
-          ls -la "$T2/install-dir" 2>&1 || true
-          echo "--- ROUTE 2 CARGO_HOME/bin ---"
-          ls -la "$T2/home/.cargo/bin" 2>&1 || true
-          exit 0
+          echo ""
+          echo "=== AFTER FIX: ROUTE 2 tools/scripts/install.sh ==="
+          T_FIX2=$(mktemp -d /tmp/fix-r2.XXXXXX)
+          make_fixture "$T_FIX2/fixture" "./tools/scripts/install_rust.sh"
+          mkdir -p "$T_FIX2/install-dir"
+          HOME="$T_FIX2/home" CARGO_HOME="$T_FIX2/home/.cargo" RUSTUP_HOME="$T_FIX2/home/.rustup" PATH="$CLEAN_PATH" \
+            sh ./tools/scripts/install.sh --version v0.1.0 --dir "$T_FIX2/install-dir" --base-url "file://$T_FIX2/fixture" --no-modify-path \
+            >"$T_FIX2/out" 2>"$T_FIX2/err"
+          echo "FIX ROUTE 2 exit code: $?"
+          echo "--- FIX ROUTE 2 stdout ---"
+          cat "$T_FIX2/out"
+          echo "--- FIX ROUTE 2 stderr ---"
+          cat "$T_FIX2/err"
+          echo "--- FIX ROUTE 2 install-dir ---"
+          ls -la "$T_FIX2/install-dir"
+          echo "--- FIX ROUTE 2 CARGO_HOME/bin ---"
+          ls -la "$T_FIX2/home/.cargo/bin"
+          [ -x "$T_FIX2/install-dir/cerulion" ]
+          ! grep -Fq "cerulion login" "$T_FIX2/out"
+          HOME="$T_FIX2/home" CARGO_HOME="$T_FIX2/home/.cargo" RUSTUP_HOME="$T_FIX2/home/.rustup" PATH="$CLEAN_PATH" \
+            "$T_FIX2/home/.cargo/bin/rustc" -vV
+          HOME="$T_FIX2/home" CARGO_HOME="$T_FIX2/home/.cargo" RUSTUP_HOME="$T_FIX2/home/.rustup" PATH="$CLEAN_PATH" \
+            "$T_FIX2/home/.cargo/bin/cargo" --version
+
+      - name: Run script self-tests on macOS
+        run: |
+          ./tools/scripts/test_install_rust.sh
+          ./tools/scripts/install.sh --self-test
