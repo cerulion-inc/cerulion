@@ -3867,4 +3867,107 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
+        let pid = std::process::id();
+        for injected in [true, false] {
+            let manager = if injected {
+                cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                    .expect("init transport manager")
+            } else {
+                cerulion_core::TransportManager::get_or_init().expect("process transport")
+            };
+            let topic = format!("/probe_pacing_{injected}_{pid}");
+            let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+            let done = Arc::new(AtomicBool::new(false));
+            // No subscriber at first, so the 600 ms subscriber wait runs on and
+            // the request is older than 100 ms when the first frame would go
+            // out. The subscriber attaches 300 ms in, during that wait.
+            let reader = {
+                let manager = Arc::clone(&manager);
+                let topic = topic.clone();
+                let arrivals = Arc::clone(&arrivals);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    let sub = manager
+                        .create_subscriber(&topic)
+                        .expect("subscriber attaches");
+                    while !done.load(Ordering::Acquire) {
+                        let _ = sub.try_receive(|_| {
+                            arrivals.lock().unwrap().push(Instant::now());
+                        });
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+
+            let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probe_calls_c = Arc::clone(&probe_calls);
+            let ctx = ExecutionContext {
+                cancel: None,
+                liveness_probe: Some(Arc::new(move |_, _| {
+                    probe_calls_c.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(400));
+                    LivenessProbeOutcome::Alive
+                })),
+            };
+            let mut verb = TopicPublishVerb::new(lease());
+            if injected {
+                verb = verb.with_transport(Arc::clone(&manager));
+            }
+            let caller = CallerIdentity::verified("desk-pacing");
+            let out = verb
+                .execute_with_context(
+                    &caller,
+                    &json!({
+                        "topic": topic,
+                        "type": "std_msgs/String",
+                        "message": {"data": "pace"},
+                        "times": 6,
+                        "rate_hz": 10.0,
+                        "wait_subscribers_s": 0.6,
+                    }),
+                    &ctx,
+                )
+                .unwrap_or_else(|e| panic!("injected={injected}: publish failed: {e}"));
+            assert_eq!(out["frames"], 6, "injected={injected}");
+            assert_eq!(
+                probe_calls.load(Ordering::Relaxed),
+                1,
+                "injected={injected}: the slow probe must run once"
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while arrivals.lock().unwrap().len() < 6 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+            let at = arrivals.lock().unwrap().clone();
+            assert_eq!(
+                at.len(),
+                6,
+                "injected={injected}: subscriber saw {}",
+                at.len()
+            );
+            let gaps: Vec<u128> = at
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_millis())
+                .collect();
+            let span = at[5].duration_since(at[0]).as_millis();
+            eprintln!("injected={injected} gaps_ms={gaps:?} first_to_last_ms={span}");
+            for (i, gap) in gaps.iter().enumerate() {
+                assert!(
+                    (60..=160).contains(gap),
+                    "injected={injected}: gap {i} was {gap} ms, expected about 100 ms (gaps {gaps:?})"
+                );
+            }
+            assert!(
+                (400..=650).contains(&span),
+                "injected={injected}: first-to-last was {span} ms, expected about 500 ms"
+            );
+        }
+    }
 }
