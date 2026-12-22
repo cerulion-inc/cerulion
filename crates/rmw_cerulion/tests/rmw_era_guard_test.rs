@@ -2078,3 +2078,29 @@ fn every_ros_distro_strip_is_declared() {
         &DECLARED_OPAQUE_STRIPS,
     );
 }
+
+#[test]
+#[serial]
+#[traced_test]
+fn jazzy_library_refuses_humble_runtime_and_names_humble_package() {
+    let _baked = BakedDistroOverrideGuard::set("jazzy");
+    let _env = EnvVarGuard::set("ROS_DISTRO", "humble");
+
+    let mut options: rmw_init_options_t = unsafe { std::mem::zeroed() };
+    let allocator: rcutils_allocator_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe { rmw_init_options_init(&mut options, allocator) };
+    assert_eq!(
+        ret, RMW_RET_ERROR,
+        "a jazzy-built .so must refuse rmw_init_options_init under ROS_DISTRO=humble"
+    );
+    assert!(
+        DISTRO_MISMATCH_REFUSAL.contains("cerulion-rmw-humble"),
+        "DISTRO_MISMATCH_REFUSAL must name the Humble package"
+    );
+    assert!(
+        logs_contain("cerulion-rmw-humble")
+            && logs_contain("baked_ros_distro=jazzy")
+            && logs_contain("runtime_ros_distro=humble"),
+        "the refusal log must name cerulion-rmw-humble and both distros"
+    );
+}

@@ -3786,6 +3786,7 @@ fn lib_dir_env_overrides_and_empty_is_loud() {
     }
     {
         let _g = EnvVarGuard::unset(LIB_DIR_ENV);
+        let _d = EnvVarGuard::unset("ROS_DISTRO");
         let resolved = resolve_lib_dir().expect("default must resolve");
         // The default is the test binary's own directory.
         let exe_dir = std::env::current_exe()
@@ -4585,5 +4586,244 @@ fn a_preload_path_swapped_to_a_fifo_after_the_open_neither_blocks_nor_misreads()
         "the ORIGINAL file's exports must still be reported — a re-open by path would find \
          the FIFO that replaced it, and a writer-less FIFO blocks forever, hanging the \
          launcher with no output. got {verdict:?}"
+    );
+}
+
+// ── ROS_DISTRO library lookup & split deb layout ───────────────────────────
+
+#[test]
+fn distro_lookup_selects_humble_dir_without_falling_through_to_jazzy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("bin");
+    let humble_dir = tmp.path().join("rmw-humble");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble");
+    // Place a Jazzy-stamped library beside the binary (the main deb layout).
+    std::fs::write(
+        exe_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=jazzy bindings=generated caps=is_key\0",
+    )
+    .expect("write jazzy stub");
+
+    // 1. Jazzy (and unset) use exe_dir for both rmw and hook.
+    for distro in [None, Some("jazzy"), Some("lyrical")] {
+        let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+            None,
+            distro,
+            Some("2"),
+            Some(&exe_dir),
+            &humble_dir,
+        )
+        .expect("must resolve");
+        assert_eq!(dirs.rmw_dir, exe_dir, "distro={distro:?}");
+        assert_eq!(dirs.hook_dir, exe_dir, "distro={distro:?}");
+    }
+
+    // 2. Humble without the Humble library NEVER falls through to Jazzy.
+    let missing = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+        None,
+        Some("humble"),
+        Some("2"),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("resolves to humble dir");
+    assert_eq!(missing.rmw_dir, humble_dir);
+    assert_eq!(missing.hook_dir, exe_dir);
+    let msg = cerulion_cli_engine::ros2_cmd::missing_rmw_lib_message_for_distro(
+        "linux",
+        &missing.rmw_dir.join(RMW_LIB_FILENAME),
+        Some("humble"),
+    );
+    assert!(msg.contains("cerulion-rmw-humble"), "msg: {msg}");
+    assert_eq!(
+        classify(&cerulion_cli_engine::error::CliError::Validation(msg)),
+        EXIT_UNAVAILABLE
+    );
+
+    // 3. Once the Humble library is installed in humble_dir, rmw_dir splits from hook_dir.
+    std::fs::write(
+        humble_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write humble stub");
+    let present = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+        None,
+        Some("humble"),
+        Some("2"),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("resolves split dirs");
+    assert_eq!(present.rmw_dir, humble_dir);
+    assert_eq!(present.hook_dir, exe_dir);
+
+    // 4. CERULION_LIB_DIR still wins for both rmw_dir and hook_dir under Humble.
+    let custom = tmp.path().join("custom-archive");
+    std::fs::create_dir_all(&custom).expect("mkdir custom");
+    let override_dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+        Some(custom.as_os_str()),
+        Some("humble"),
+        Some("2"),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("override resolves");
+    assert_eq!(override_dirs.rmw_dir, custom);
+    assert_eq!(override_dirs.hook_dir, custom);
+}
+
+#[test]
+fn humble_archive_beside_binary_works_when_humble_stamped() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("archive-bin");
+    let humble_dir = tmp.path().join("missing-system-humble");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir archive-bin");
+    std::fs::write(
+        exe_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write humble archive stub");
+
+    let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_from(
+        None,
+        Some("humble"),
+        Some("2"),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("archive humble resolves");
+    assert_eq!(dirs.rmw_dir, exe_dir);
+    assert_eq!(dirs.hook_dir, exe_dir);
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn split_deb_layout_stages_humble_rmw_and_bin_heaphook_for_ros2_run_and_graph() {
+    let _preload = EnvVarGuard::unset(ROS2_PRELOAD_ENV);
+    let _adopt = EnvVarGuard::unset(ADOPT_TAKE_CHILD_ENV);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("usr-bin");
+    let humble_dir = tmp.path().join("usr-lib-cerulion-rmw-humble");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble");
+    // Deb layout: humble rmw lives ONLY in humble_dir; heap hook lives ONLY in bin_dir.
+    std::fs::write(
+        humble_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write humble rmw");
+    std::fs::write(bin_dir.join(HEAPHOOK_FILENAME), b"hook").expect("write hook");
+    assert!(!humble_dir.join(HEAPHOOK_FILENAME).exists());
+    assert!(!bin_dir.join(RMW_LIB_FILENAME).exists());
+
+    let prefix = stage_ament_prefix_under(&state_dir, &humble_dir).expect("stage prefix");
+
+    // 1. cerulion ros2 run path
+    let plan = cerulion_cli_engine::ros2_cmd::build_ros2_passthrough_plan_for_host_with_hook_dir(
+        Ros2NativeVerb::Run,
+        &[
+            std::ffi::OsString::from("demo_nodes_cpp"),
+            std::ffi::OsString::from("talker"),
+        ],
+        &humble_dir,
+        &bin_dir,
+        &prefix,
+        HostAbi::current(),
+    )
+    .expect("ros2 run plan must succeed under split deb layout");
+    let env_map: std::collections::BTreeMap<&str, String> = plan
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        env_map["LD_LIBRARY_PATH"].starts_with(&humble_dir.display().to_string()),
+        "LD_LIBRARY_PATH must point at humble dir: {}",
+        env_map["LD_LIBRARY_PATH"]
+    );
+    assert!(
+        env_map["LD_PRELOAD"].starts_with(&bin_dir.join(HEAPHOOK_FILENAME).display().to_string()),
+        "LD_PRELOAD must inject hook from bin dir: {}",
+        env_map["LD_PRELOAD"]
+    );
+
+    // 2. cerulion graph run (ros2: entry) path
+    let dirs = cerulion_cli_engine::ros2_cmd::LibDirs {
+        rmw_dir: humble_dir.clone(),
+        hook_dir: bin_dir.clone(),
+    };
+    let graph_env: std::collections::BTreeMap<String, String> =
+        cerulion_cli_engine::ros2_graph::stage_ros2_child_env_for_dirs(&dirs)
+            .expect("graph ros2 child env must succeed under split deb layout")
+            .into_iter()
+            .collect();
+    assert!(
+        graph_env["LD_LIBRARY_PATH"].starts_with(&humble_dir.display().to_string()),
+        "graph LD_LIBRARY_PATH must point at humble dir: {}",
+        graph_env["LD_LIBRARY_PATH"]
+    );
+    assert!(
+        graph_env["LD_PRELOAD"].starts_with(&bin_dir.join(HEAPHOOK_FILENAME).display().to_string()),
+        "graph LD_PRELOAD must inject hook from bin dir: {}",
+        graph_env["LD_PRELOAD"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+#[tracing_test::traced_test]
+fn lib_dir_without_heaphook_warns_naming_folder_without_fallback() {
+    let _preload = EnvVarGuard::unset(ROS2_PRELOAD_ENV);
+    let _adopt = EnvVarGuard::unset(ADOPT_TAKE_CHILD_ENV);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let custom_dir = tmp.path().join("custom-rmw-only");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&custom_dir).expect("mkdir custom");
+    std::fs::write(
+        custom_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write rmw");
+    assert!(!custom_dir.join(HEAPHOOK_FILENAME).exists());
+
+    let custom_str = custom_dir.display().to_string();
+    let _lib_env = EnvVarGuard::set(LIB_DIR_ENV, &custom_str);
+    let prefix = stage_ament_prefix_under(&state_dir, &custom_dir).expect("stage prefix");
+
+    // 1. cerulion ros2 run path warns and does not inject any fallback LD_PRELOAD.
+    let plan = cerulion_cli_engine::ros2_cmd::build_ros2_passthrough_plan_for_host_with_hook_dir(
+        Ros2NativeVerb::Run,
+        &[
+            std::ffi::OsString::from("demo_nodes_cpp"),
+            std::ffi::OsString::from("talker"),
+        ],
+        &custom_dir,
+        &custom_dir,
+        &prefix,
+        HostAbi::current(),
+    )
+    .expect("plan must succeed without hook");
+    assert!(
+        !plan.env.iter().any(|(k, _)| k == "LD_PRELOAD"),
+        "must not fall back to an installed heap hook"
+    );
+    assert!(
+        logs_contain(&custom_str) && logs_contain("libcerulion_heaphook.so"),
+        "warning must name the CERULION_LIB_DIR folder and libcerulion_heaphook.so"
+    );
+
+    // 2. cerulion graph run (ros2: entry) path shares the same warning and no-fallback rule.
+    let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs().expect("resolve dirs");
+    assert_eq!(dirs.rmw_dir, custom_dir);
+    assert_eq!(dirs.hook_dir, custom_dir);
+    let graph_env = cerulion_cli_engine::ros2_graph::stage_ros2_child_env_for_dirs(&dirs)
+        .expect("graph env must succeed without hook");
+    assert!(
+        !graph_env.iter().any(|(k, _)| k == "LD_PRELOAD"),
+        "graph path must not fall back to an installed heap hook"
     );
 }
