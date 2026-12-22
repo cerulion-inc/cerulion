@@ -69,15 +69,15 @@ jobs:
             sed -e "s|url \"https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-aarch64-apple-darwin.tar.gz\"|url \"file://$archive\"|" \
                 "$PROOF/cerulion-real.rb" > "$tap/cerulion.rb"
             python3 - "$tap/cerulion.rb" "$sha" <<'PY'
-          import sys, re
-          path, sha = sys.argv[1], sys.argv[2]
-          s = open(path).read()
-          marker = 'aarch64-apple-darwin.tar.gz"'
-          i = s.index(marker)
-          j = s.index('sha256 "', i) + len('sha256 "')
-          s = s[:j] + sha + s[j+64:]
-          open(path, "w").write(s)
-          PY
+import sys, re
+path, sha = sys.argv[1], sys.argv[2]
+s = open(path).read()
+marker = 'aarch64-apple-darwin.tar.gz"'
+i = s.index(marker)
+j = s.index('sha256 "', i) + len('sha256 "')
+s = s[:j] + sha + s[j+64:]
+open(path, "w").write(s)
+PY
             diff -u "$PROOF/cerulion-real.rb" "$tap/cerulion.rb" > "$PROOF/formula-$label.diff" || true
             echo "=== formula diff ($label) ==="
             cat "$PROOF/formula-$label.diff"
