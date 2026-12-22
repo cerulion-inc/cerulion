@@ -4260,8 +4260,8 @@ mod tests {
                 Duration::ZERO,
             )
             .expect_err("a span past 550 ms must stop before the last message");
-            assert_eq!(class_of(err), "unavailable", "injected={injected}");
             let text = err.to_string();
+            assert_eq!(class_of(err), "unavailable", "injected={injected}");
             // Frame 1 at 0, frame 2 at 115, frame 3 at 230, frame 4 at 345,
             // frame 5 at 460, then 575 ms before frame 6: stopped after 5.
             let expected =
