@@ -622,7 +622,7 @@ const ICEORYX2_SHM_SUFFIXES: &[&str] = &[
 ];
 
 #[cfg(all(
-    iceoryx2_shm_advice_at_mapping,
+    any(test, iceoryx2_shm_advice_at_mapping),
     any(target_os = "linux", target_os = "android")
 ))]
 fn iceoryx2_shm_dir() -> std::borrow::Cow<'static, str> {
@@ -709,16 +709,12 @@ pub(crate) fn all_iceoryx2_shm_vma_ranges_in_dir(
 /// iceoryx2 shared-memory block mapped in this process (any prefix, whichever
 /// linked library mapped it) before the arm-time ledger is read.
 #[cfg(all(
-    iceoryx2_shm_advice_at_mapping,
+    any(test, iceoryx2_shm_advice_at_mapping),
     any(target_os = "linux", target_os = "android")
 ))]
-pub(crate) fn exclude_all_iceoryx2_shm_at_arm() {
-    if cfg!(feature = "local-transport") {
-        return;
-    }
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return;
-    };
+fn exclude_iceoryx2_shm_from_maps_path(maps_path: &std::path::Path) -> Result<(), i32> {
+    let maps =
+        std::fs::read_to_string(maps_path).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
     let dir = iceoryx2_shm_dir();
     let ranges = all_iceoryx2_shm_vma_ranges_in_dir(&maps, &dir);
     for (start, end) in ranges {
@@ -733,6 +729,18 @@ pub(crate) fn exclude_all_iceoryx2_shm_at_arm() {
             );
         }
     }
+    Ok(())
+}
+
+#[cfg(all(
+    iceoryx2_shm_advice_at_mapping,
+    any(target_os = "linux", target_os = "android")
+))]
+pub(crate) fn exclude_all_iceoryx2_shm_at_arm() -> Result<(), i32> {
+    if cfg!(feature = "local-transport") {
+        return Ok(());
+    }
+    exclude_iceoryx2_shm_from_maps_path(std::path::Path::new("/proc/self/maps"))
 }
 
 #[cfg(test)]
@@ -1172,5 +1180,35 @@ zzzz-yyyy rw-s 00000000 00:1f 11111    /dev/shm/iox2_bad
             ],
             "must match iceoryx2 segments under any prefix (including deleted) and skip state ring and private maps"
         );
+    }
+
+    #[cfg(not(feature = "local-transport"))]
+    #[test]
+    fn arm_time_suffix_list_matches_iceoryx2_config_defaults() {
+        let svc = iceoryx2::config::Config::default().global.service;
+        let defaults = [
+            svc.data_segment_suffix.as_str(),
+            svc.dynamic_config_storage_suffix.as_str(),
+            svc.connection_suffix.as_str(),
+            svc.event_connection_suffix.as_str(),
+            svc.blackboard_mgmt_suffix.as_str(),
+            svc.blackboard_data_suffix.as_str(),
+        ];
+        for suffix in defaults {
+            assert!(
+                ICEORYX2_SHM_SUFFIXES.contains(&suffix),
+                "iceoryx2 default SHM suffix {suffix:?} is missing from ICEORYX2_SHM_SUFFIXES"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn arm_time_scan_returns_errno_when_maps_is_unreadable() {
+        let err = exclude_iceoryx2_shm_from_maps_path(std::path::Path::new(
+            "/nonexistent_cerulion_proc_maps_path",
+        ))
+        .expect_err("unreadable maps path must return Err(errno), not succeed silently");
+        assert_eq!(err, libc::ENOENT);
     }
 }

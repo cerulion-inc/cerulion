@@ -376,8 +376,14 @@ pub fn sweep_birth_exclusions_at_arm() -> ForkExclusionSweep {
         iceoryx2_shm_advice_at_mapping,
         any(target_os = "linux", target_os = "android")
     ))]
-    {
-        crate::transport::shm_guard::exclude_all_iceoryx2_shm_at_arm();
+    if let Err(errno) = crate::transport::shm_guard::exclude_all_iceoryx2_shm_at_arm() {
+        record_birth_exclusion(ExclusionOutcome::Failed(errno));
+        tracing::warn!(
+            mapping = ForkExcludedMapping::IceoryxPool.label(),
+            errno,
+            "could NOT exclude a mapping from fork inheritance; a capture child \
+             that reads it would see live, torn bytes instead of faulting"
+        );
     }
     let mut sweep = ForkExclusionSweep {
         excluded: BIRTH_EXCLUDED.load(Relaxed),
