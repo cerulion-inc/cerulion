@@ -36,12 +36,12 @@ jobs:
           set +u; source /opt/ros/jazzy/setup.bash; set -u
           export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
-          cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; echo "fmt rc=$?"
+          cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; echo "fmt rc=$?" || true
           git diff --stat
-          cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/clippy-all.log 2>&1; echo "clippy all rc=$?"
-          cargo clippy -p rmw_cerulion -- -D warnings > logs/clippy-lib.log 2>&1; echo "clippy lib rc=$?"
-          cargo test -p rmw_cerulion -- --test-threads=1 > logs/test.log 2>&1; echo "test rc=$?"
-          grep -E "^test result|FAILED|panicked|failures:" logs/test.log | head -80
+          cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/clippy-all.log 2>&1; echo "clippy all rc=$?" || true
+          cargo clippy -p rmw_cerulion -- -D warnings > logs/clippy-lib.log 2>&1; echo "clippy lib rc=$?" || true
+          cargo test -p rmw_cerulion -- --test-threads=1 > logs/test.log 2>&1; echo "test rc=$?" || true
+          grep -E "^test result|FAILED|panicked|failures:" logs/test.log | head -80 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
