@@ -563,7 +563,7 @@ jobs:
   # Packs the Humble rmw archives once, the way the release job packs the
   # Lyrical ones: the Humble library, plus the heap hook and the license
   # files from the Linux archive of the same target, so CERULION_LIB_DIR can
-  # name the unpacked directory alone. `verify-rmw-humble` checks these
+  # name the versioned folder that holds the library. `verify-rmw-humble` checks these
   # tarballs and `release` uploads the same files, so the check covers the
   # archive that ships. Runs on a plain dispatch too, so it can be proven
   # without pushing a tag.
@@ -612,6 +612,8 @@ jobs:
             tar xzf "$main" -C extract
             cp "$lib" "$stem/librmw_cerulion.so"
             cp "$src/libcerulion_heaphook.so" "$src/LICENSE" "$src/NOTICE" "$src/LICENSE-BSD-3-CLAUSE" "$src/THIRD-PARTY-LICENSES.md" "$stem/"
+            tools/scripts/render_humble_rmw_readme.sh "$version" "$stem/README.md"
+            chmod 0644 "$stem/README.md"
             chmod +x "$stem/librmw_cerulion.so" "$stem/libcerulion_heaphook.so"
             tar czf "humble-assets/$stem.tar.gz" "$stem"
             (cd humble-assets && sha256sum "$stem.tar.gz" > "$stem.tar.gz.sha256")

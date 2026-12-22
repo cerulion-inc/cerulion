@@ -1257,6 +1257,11 @@ jobs:
       - name: Public-surface gate (examples, docs, media, benchmarks, shipped text, figures)
         run: ./tools/scripts/check_public_surface.sh
 
+      # The Humble archive README is rendered from docs/humble-rmw-archive.md,
+      # and the Humble section of docs/install.md must carry the same steps.
+      - name: Humble rmw archive README matches docs/install.md
+        run: ./tools/scripts/render_humble_rmw_readme.sh --check
+
       # The README shows its logo and two schematics through <picture>, one
       # fixed-palette file per GitHub theme, because an SVG inside an <img>
       # follows the viewer's operating system and never the GitHub theme they

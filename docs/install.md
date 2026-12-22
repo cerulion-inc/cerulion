@@ -8,13 +8,98 @@ The [README](../README.md#install) has the commands for the install script, Home
 
 1. It downloads the release archive for your platform and verifies its SHA-256 checksum.
 2. It provisions Rust, as described in the next section. A failure here stops the install before any binary is touched, so an existing Cerulion install stays as it was.
-3. It places `cerulion`, `cerulion-netd`, `cerulion-connectd`, `cerulion-remoted` and `cerulion-rcpd` in `CERULION_INSTALL_DIR` (default `~/.cerulion/bin`). On Linux it also places `librmw_cerulion.so` and `libcerulion_heaphook.so` beside them: the ROS 2 Jazzy rmw that `cerulion ros2 run` and `cerulion ros2 launch` use, and the heap hook they preload into ROS 2 nodes. The macOS archives carry neither, because ROS 2 Jazzy has no macOS binaries. The installer does not place a Lyrical library; for ROS 2 Lyrical, each release also publishes `cerulion-rmw-lyrical-<version>-<target>.tar.gz` for Linux x86_64 and ARM64, holding the Lyrical `librmw_cerulion.so` and the heap hook: unpack it and set `CERULION_LIB_DIR` to the unpacked directory. It is built and tested in CI but has not been run on a robot. Earlier archives predate `cerulion-rcpd` (and v1.0.0 predates `cerulion-remoted` as well). Installing an older archive places the programs it carries, and removes a `cerulion-remoted` or `cerulion-rcpd` that a later release left in the install directory along with the installer's link to it. From 2.1.0 every archive also carries `harness/`, the agent harness tree, which the installer places beside the programs, where the CLI reads it. A `cerulion` built with `cargo install` has none beside it; the [harness guide](harness.md#try-it) says how it runs one. It replaces a `harness/` that its own install marker records placing, and an archive without one removes that tree. The installer treats that folder as its own for as long as its marker records placing one, so keep your own files elsewhere; an install whose rollback cannot put the previous tree back stops recording it, or, when it cannot rewrite the marker, warns you to move that folder away before the next install. Any other `harness/` in the install directory stops the install of an archive that carries one, before anything changes, and is otherwise left alone. The tree gets no group or other write, and neither does the install directory or any folder above it that the installer creates for it; an install directory that every user can already write is left as it is with a warning, because `cerulion rcp` then does not use the harness there.
+3. It places `cerulion`, `cerulion-netd`, `cerulion-connectd`, `cerulion-remoted` and `cerulion-rcpd` in `CERULION_INSTALL_DIR` (default `~/.cerulion/bin`). On Linux it also places `librmw_cerulion.so` and `libcerulion_heaphook.so` beside them: the ROS 2 Jazzy rmw that `cerulion ros2 run` and `cerulion ros2 launch` use, and the heap hook they preload into ROS 2 nodes. The macOS archives carry neither, because ROS 2 Jazzy has no macOS binaries. The installer does not place a Lyrical library; for ROS 2 Lyrical, each release also publishes `cerulion-rmw-lyrical-<version>-<target>.tar.gz` for Linux x86_64 and ARM64, holding the Lyrical `librmw_cerulion.so` and the heap hook: unpack it and set `CERULION_LIB_DIR` to the versioned folder inside it, the one that holds `librmw_cerulion.so`. It is built and tested in CI but has not been run on a robot. Earlier archives predate `cerulion-rcpd` (and v1.0.0 predates `cerulion-remoted` as well). Installing an older archive places the programs it carries, and removes a `cerulion-remoted` or `cerulion-rcpd` that a later release left in the install directory along with the installer's link to it. From 2.1.0 every archive also carries `harness/`, the agent harness tree, which the installer places beside the programs, where the CLI reads it. A `cerulion` built with `cargo install` has none beside it; the [harness guide](harness.md#try-it) says how it runs one. It replaces a `harness/` that its own install marker records placing, and an archive without one removes that tree. The installer treats that folder as its own for as long as its marker records placing one, so keep your own files elsewhere; an install whose rollback cannot put the previous tree back stops recording it, or, when it cannot rewrite the marker, warns you to move that folder away before the next install. Any other `harness/` in the install directory stops the install of an archive that carries one, before anything changes, and is otherwise left alone. The tree gets no group or other write, and neither does the install directory or any folder above it that the installer creates for it; an install directory that every user can already write is left as it is with a warning, because `cerulion rcp` then does not use the harness there.
 4. Last, it puts the programs on the PATH:
    - It links `cerulion`, `cerulion-netd`, `cerulion-connectd`, `cerulion-remoted` and `cerulion-rcpd` into `~/.local/bin`, creating the directory if needed. The default `~/.profile` on Debian and Ubuntu puts that directory on the PATH of a bash or sh login once it exists. When `~/.local/bin` is not on the PATH of the shell running the installer, `/usr/local/bin` is on it and you can write there without `sudo`, the programs are linked there too, unless other accounts could not follow the link into the install directory (a root install under `/root`, or a macOS home directory) or a different `cerulion` is already on the PATH. They are also not linked there when another account could change what the links run: when `/usr/local/bin`, the install directory, a directory above either, or one of the programs (including the parent directories of a symlinked program's target) is group- or world-writable (a sticky `/tmp` included), is owned by an account other than root or you, or carries a macOS ACL that allows writes. The installer then prints a warning naming that directory or program, removes any existing links in `/usr/local/bin` that directly point to this install (leaving links alone with a warning if `/usr/local/bin` itself is unsafe to unlink in), and keeps only the `~/.local/bin` links. A name already taken by a file or another link is left alone, with a warning.
    - It writes `~/.cerulion/env` (and `env.fish`), which puts the install directory and, when this run installed Rust, `~/.cargo/bin` at the front of the PATH. It then adds one marked line that sources it to `~/.profile`, to the bash startup files that already exist, to `.zshenv` when zsh is present, and to fish's `conf.d` when fish is present. A rerun finds its line and adds nothing.
    - Its last line says what to do in the terminal you ran it from. A piped installer runs as a child process and cannot change that shell's PATH, so when `cerulion` (or Cargo) is not already found there, the line names the one command that fixes it, `. ~/.cerulion/env` (`source ~/.cerulion/env.fish` in fish). The README's one-liner ends with that command, so nothing more is needed. Otherwise the line says `cerulion` is ready.
 
    Set `CERULION_NO_MODIFY_PATH=1` (or pass `--no-modify-path`) to leave your startup files and `~/.local/bin` alone; the installer then prints the PATH line for you to add yourself.
+
+<!-- humble-rmw-archive:start -->
+## ROS 2 Humble rmw archive
+
+This archive holds the `rmw_cerulion` library built for ROS 2 Humble, plus the
+heap hook it preloads. It is for `cerulion` <version> on Ubuntu 22.04 with
+ROS 2 Humble. Use it with the `cerulion` CLI of the same version. The Linux
+release archive and the Debian package carry the ROS 2 Jazzy library, which
+refuses to load on Humble.
+
+The files are in the folder `cerulion-rmw-humble-<version>-<target>`, where
+`<target>` is `x86_64-unknown-linux-gnu` on amd64 or
+`aarch64-unknown-linux-gnu` on arm64.
+
+### Install
+
+Install `cerulion` <version> first, then download this archive and its
+checksum file from the same release, `v<version>`.
+
+On amd64:
+
+```bash
+curl -fsSLO https://github.com/cerulion-inc/cerulion/releases/download/v<version>/cerulion-rmw-humble-<version>-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/cerulion-inc/cerulion/releases/download/v<version>/cerulion-rmw-humble-<version>-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c cerulion-rmw-humble-<version>-x86_64-unknown-linux-gnu.tar.gz.sha256
+mkdir -p humble-rmw
+tar xzf cerulion-rmw-humble-<version>-x86_64-unknown-linux-gnu.tar.gz -C humble-rmw
+export CERULION_LIB_DIR="$PWD/humble-rmw/cerulion-rmw-humble-<version>-x86_64-unknown-linux-gnu"
+```
+
+On arm64:
+
+```bash
+curl -fsSLO https://github.com/cerulion-inc/cerulion/releases/download/v<version>/cerulion-rmw-humble-<version>-aarch64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/cerulion-inc/cerulion/releases/download/v<version>/cerulion-rmw-humble-<version>-aarch64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c cerulion-rmw-humble-<version>-aarch64-unknown-linux-gnu.tar.gz.sha256
+mkdir -p humble-rmw
+tar xzf cerulion-rmw-humble-<version>-aarch64-unknown-linux-gnu.tar.gz -C humble-rmw
+export CERULION_LIB_DIR="$PWD/humble-rmw/cerulion-rmw-humble-<version>-aarch64-unknown-linux-gnu"
+```
+
+`sha256sum -c` prints `OK`. `CERULION_LIB_DIR` must name the versioned
+folder that holds `librmw_cerulion.so`, not the folder you unpacked into. If
+it names the parent folder, `cerulion ros2 run` stops with exit code 69 and
+`required Cerulion library missing: .../librmw_cerulion.so`.
+
+Check that the folder holds the library:
+
+```bash
+ls "$CERULION_LIB_DIR/librmw_cerulion.so"
+```
+
+### Run
+
+```bash
+source /opt/ros/humble/setup.bash
+cerulion ros2 run demo_nodes_cpp talker
+```
+
+Export `CERULION_LIB_DIR` in every shell that runs `cerulion ros2 run` or
+`cerulion ros2 launch` on Humble.
+
+### When CERULION_LIB_DIR is not set
+
+Without `CERULION_LIB_DIR`, the CLI loads the Jazzy library beside the
+`cerulion` binary. On Humble that library refuses to load, and the node exits
+with code 250. The error contains:
+
+```text
+rmw_cerulion: this .so was built for a DIFFERENT ROS distro than this environment
+...
+Rebuild rmw_cerulion inside the runtime distro (bindgen against its installed headers), or fix ROS_DISTRO. entry=rmw_init_options_init baked_ros_distro=jazzy runtime_ros_distro=humble
+```
+
+You do not need to rebuild anything. Set `CERULION_LIB_DIR` to the versioned
+folder of this archive, as shown above, and run the command again.
+
+### What was tested
+
+On Ubuntu 22.04, on amd64 and arm64, with `cerulion` <version> and this
+archive: the C++ `demo_nodes_cpp` talker and listener exchanged messages, the
+Python `demo_nodes_py` talker and listener exchanged messages, a recording of
+`/chatter` played back with the same message count, and delivery record and
+replay of the single-threaded C++ listener reported `identical`.
+<!-- humble-rmw-archive:end -->
 
 ## Uninstall
 
