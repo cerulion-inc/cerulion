@@ -438,7 +438,7 @@ def run_leftover_test(bin_path: str, out_dir: Path, main_lib: str, v220_lib: str
         snap = Path("/tmp/iox2_leftover_snap")
         if snap.exists():
             shutil.rmtree(snap)
-        shutil.copytree(IOX2_ROOT, snap)
+        shutil.copytree(IOX2_ROOT, snap, ignore=shutil.ignore_patterns("*.event"))
 
         for key, (orig_path, rel, orig_sz, orig_mode) in by_kind.items():
             for trunc_mode in ["zero", "half"]:
@@ -446,7 +446,7 @@ def run_leftover_test(bin_path: str, out_dir: Path, main_lib: str, v220_lib: str
                     continue
                 # Restore snapshot
                 shutil.rmtree(IOX2_ROOT, ignore_errors=True)
-                shutil.copytree(snap, IOX2_ROOT)
+                shutil.copytree(snap, IOX2_ROOT, ignore=shutil.ignore_patterns("*.event"))
                 target = IOX2_ROOT / rel
                 st_mode = target.stat().st_mode & 0o777
                 new_sz = 0 if trunc_mode == "zero" else orig_sz // 2
@@ -530,7 +530,7 @@ def main():
         require_lib(main_lib, "CERULION_MAIN_LIB")
         r = run_composed(args.bin_path, out_dir, "check_11k",
                          make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=225, clients=1, goals=2, idle_ms=0, repeats=1, expect_timing=True)
+                         nodes=6, bg_topics=207, clients=1, goals=2, idle_ms=0, repeats=1, expect_timing=True)
         s = summarize_composed(r)
         print(f"11k-check: vmas={s['vmas']} fds={s['fds']} g1={s['g1_med_us']}us never_ok={s['never_ok']}", flush=True)
         if not (10500 <= s["vmas"] <= 11700):
@@ -559,26 +559,26 @@ def main():
         ]:
             r = run_composed(args.bin_path, out_dir, label,
                              make_env("rmw_cerulion", lib, extra_env),
-                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=reps, expect_timing=expect_t)
+                             nodes=6, bg_topics=207, clients=5, goals=2, idle_ms=0, repeats=reps, expect_timing=expect_t)
             results_composed.append(summarize_composed(r))
 
         if extra_lib and (Path(extra_lib) / "librmw_cerulion.so").is_file():
             r = run_composed(args.bin_path, out_dir, extra_label,
                              make_env("rmw_cerulion", extra_lib, {"CERULION_REPRO_TIMING": "1"}),
-                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
+                             nodes=6, bg_topics=207, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
             results_composed.append(summarize_composed(r))
 
         if v220_pub_lib and (Path(v220_pub_lib) / "librmw_cerulion.so").is_file():
             r = run_composed(args.bin_path, out_dir, "cer_220_pub_11k",
                              make_env("rmw_cerulion", v220_pub_lib),
-                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
+                             nodes=6, bg_topics=207, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
             results_composed.append(summarize_composed(r))
         else:
             not_run.append(f"cer_220_pub_11k: NOT RUN (public 2.2.0 not staged for {ros_distro})")
 
         r = run_composed(args.bin_path, out_dir, "fastdds_11k",
                          make_env("rmw_fastrtps_cpp"),
-                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
+                         nodes=6, bg_topics=207, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
         results_composed.append(summarize_composed(r))
 
     print("\n=== COMPOSED SUMMARY (us) ===")
