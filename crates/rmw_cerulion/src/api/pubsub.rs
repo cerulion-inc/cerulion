@@ -369,15 +369,15 @@ unsafe fn bridge_for_create(
     entity_kind: &str,
     ros_topic: &str,
 ) -> Option<Arc<AnyBridge>> {
-    let handle = match super::resolve_introspection_checked(type_support) {
-        Ok(h) => h,
-        Err(super::IntrospectionResolveError::RefusedByCppGate) => return None,
-        Err(super::IntrospectionResolveError::Missing) => {
+    let Some(handle) = super::resolve_introspection(type_support) else {
+        // The C++ bridge gate sets its own rcl error when it refuses, so
+        // only a plain resolution failure gets the message below.
+        if super::cpp_typesupport_gate().refusal_message().is_none() {
             let _ = ffi::rcutils_set_error_state_best_effort(&format!(
                 "{entity_kind} creation failed for topic '{ros_topic}': invalid or unsupported message type support"
             ));
-            return None;
         }
+        return None;
     };
     let bridge = match handle {
         super::IntrospectionHandle::C(members) => BridgedMessage::new(members).map(AnyBridge::C),

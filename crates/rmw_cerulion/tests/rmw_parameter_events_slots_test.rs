@@ -748,44 +748,56 @@ fn thirty_third_parameter_event_publisher_fails_with_topic_and_limit_in_rmw_erro
     }
 }
 
-#[test]
-#[serial]
-fn rosout_bond_and_lifecycle_topics_accept_more_than_eight_subscribers() {
+fn twelve_subscribers_on(
+    label: &str,
+    topic_str: String,
+    ts: *const ffi::rosidl_message_type_support_t,
+) {
     unsafe {
-        let suffix = unique_suffix();
-        let (_, node) = setup_node(&format!("pe_sys_{suffix}"));
+        let (_, node) = setup_node(&format!("pe_sys_{label}_{}", unique_suffix()));
         let qos = default_qos();
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
-
-        let cases = [
-            ("rosout", format!("/rmw_pe/rosout_{suffix}"), log_ts()),
-            ("bond", format!("/rmw_pe/bond_{suffix}"), bond_status_ts()),
-            (
-                "lifecycle",
-                format!("/rmw_pe/lifecycle_{suffix}"),
-                transition_event_ts(),
-            ),
-        ];
-
-        for (label, topic_str, ts) in cases {
-            let topic = CString::new(topic_str.clone()).expect("topic");
-            let mut subs = Vec::with_capacity(12);
-            for idx in 0..12 {
-                let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
-                assert!(
-                    !s.is_null(),
-                    "{label}: subscriber {idx} of 12 must succeed, got error: {:?}",
-                    ffi::last_rcl_error_text()
-                );
-                subs.push(s);
-            }
-            for s in subs {
-                assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
-            }
+        let topic = CString::new(topic_str).expect("topic");
+        let mut subs = Vec::with_capacity(12);
+        for idx in 0..12 {
+            let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+            assert!(
+                !s.is_null(),
+                "{label}: subscriber {idx} of 12 must succeed, got error: {:?}",
+                ffi::last_rcl_error_text()
+            );
+            subs.push(s);
         }
-
+        for s in subs {
+            assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
+        }
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
+}
+
+#[test]
+#[serial]
+fn rosout_accepts_more_than_eight_subscribers() {
+    let suffix = unique_suffix();
+    twelve_subscribers_on("rosout", format!("/rmw_pe/rosout_{suffix}"), log_ts());
+}
+
+#[test]
+#[serial]
+fn bond_accepts_more_than_eight_subscribers() {
+    let suffix = unique_suffix();
+    twelve_subscribers_on("bond", format!("/rmw_pe/bond_{suffix}"), bond_status_ts());
+}
+
+#[test]
+#[serial]
+fn lifecycle_transition_event_accepts_more_than_eight_subscribers() {
+    let suffix = unique_suffix();
+    twelve_subscribers_on(
+        "lifecycle",
+        format!("/rmw_pe/lifecycle_{suffix}"),
+        transition_event_ts(),
+    );
 }
 
 #[test]
