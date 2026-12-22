@@ -91,32 +91,36 @@ jobs:
           if [ "$COPY_TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
             echo "COPIED FORK TREE MISMATCH: $COPY_TREE"; exit 1
           fi
-          PATCH_CFG=(
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2.path="/tmp/iox2-patched/iceoryx2"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-concurrency.path="/tmp/iox2-patched/iceoryx2-bb/concurrency"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-container.path="/tmp/iox2-patched/iceoryx2-bb/container"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-derive-macros.path="/tmp/iox2-patched/iceoryx2-bb/derive-macros"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-elementary.path="/tmp/iox2-patched/iceoryx2-bb/elementary"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-elementary-traits.path="/tmp/iox2-patched/iceoryx2-bb/elementary-traits"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-flatbuffers.path="/tmp/iox2-patched/iceoryx2-bb/flatbuffers"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-linux.path="/tmp/iox2-patched/iceoryx2-bb/linux"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-lock-free.path="/tmp/iox2-patched/iceoryx2-bb/lock-free"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-loggers.path="/tmp/iox2-patched/iceoryx2-bb/loggers"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-memory.path="/tmp/iox2-patched/iceoryx2-bb/memory"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-posix.path="/tmp/iox2-patched/iceoryx2-bb/posix"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-print.path="/tmp/iox2-patched/iceoryx2-bb/print"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-system-types.path="/tmp/iox2-patched/iceoryx2-bb/system-types"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-cal.path="/tmp/iox2-patched/iceoryx2-cal"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-log.path="/tmp/iox2-patched/iceoryx2-log/log"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-log-types.path="/tmp/iox2-patched/iceoryx2-log/types"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-concurrency-sync.path="/tmp/iox2-patched/iceoryx2-pal/concurrency-sync"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-configuration.path="/tmp/iox2-patched/iceoryx2-pal/configuration"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-os-api.path="/tmp/iox2-patched/iceoryx2-pal/os-api"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-posix.path="/tmp/iox2-patched/iceoryx2-pal/posix"'
-            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-print.path="/tmp/iox2-patched/iceoryx2-pal/print"'
-          )
+          # [patch] via --config did not replace the git iceoryx2 crates (smoke 51075403173:
+          # failed to select a version for iceoryx2-bb-concurrency). Point the temporary
+          # worktree's git dependencies at the patched copy instead. Not committed.
+          # Rewrite git iceoryx2 deps in the temporary worktree to the patched copy.
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2 = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2 = { path = "/tmp/iox2-patched/iceoryx2" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-concurrency = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-concurrency = { path = "/tmp/iox2-patched/iceoryx2-bb/concurrency" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-container = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-container = { path = "/tmp/iox2-patched/iceoryx2-bb/container" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-derive-macros = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-derive-macros = { path = "/tmp/iox2-patched/iceoryx2-bb/derive-macros" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-elementary = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-elementary = { path = "/tmp/iox2-patched/iceoryx2-bb/elementary" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-elementary-traits = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-elementary-traits = { path = "/tmp/iox2-patched/iceoryx2-bb/elementary-traits" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-flatbuffers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-flatbuffers = { path = "/tmp/iox2-patched/iceoryx2-bb/flatbuffers" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-linux = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-linux = { path = "/tmp/iox2-patched/iceoryx2-bb/linux" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-lock-free = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-lock-free = { path = "/tmp/iox2-patched/iceoryx2-bb/lock-free" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-loggers = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-loggers = { path = "/tmp/iox2-patched/iceoryx2-bb/loggers" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-memory = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-memory = { path = "/tmp/iox2-patched/iceoryx2-bb/memory" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-posix = { path = "/tmp/iox2-patched/iceoryx2-bb/posix" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-print = { path = "/tmp/iox2-patched/iceoryx2-bb/print" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-bb-system-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-bb-system-types = { path = "/tmp/iox2-patched/iceoryx2-bb/system-types" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-cal = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-cal = { path = "/tmp/iox2-patched/iceoryx2-cal" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-log = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-log = { path = "/tmp/iox2-patched/iceoryx2-log/log" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-log-types = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-log-types = { path = "/tmp/iox2-patched/iceoryx2-log/types" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-pal-concurrency-sync = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-pal-concurrency-sync = { path = "/tmp/iox2-patched/iceoryx2-pal/concurrency-sync" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-pal-configuration = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-pal-configuration = { path = "/tmp/iox2-patched/iceoryx2-pal/configuration" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-pal-os-api = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-pal-os-api = { path = "/tmp/iox2-patched/iceoryx2-pal/os-api" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-pal-posix = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-pal-posix = { path = "/tmp/iox2-patched/iceoryx2-pal/posix" }|'
+          find /tmp/wt-fix -name Cargo.toml -print0 | xargs -0 sed -i 's|^iceoryx2-pal-print = { git = "https://github.com/cerulion-inc/iceoryx2", rev = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8" }|iceoryx2-pal-print = { path = "/tmp/iox2-patched/iceoryx2-pal/print" }|'
+          left=$(grep -R --include=Cargo.toml -l 'cerulion-inc/iceoryx2' /tmp/wt-fix || true)
+          if [ -n "$left" ]; then echo "git iceoryx2 deps remain:"; echo "$left"; exit 1; fi
           cp /tmp/wt-fix/Cargo.lock /tmp/skip-empty-results/Cargo.lock.before-patch
-          cargo build --manifest-path /tmp/wt-fix/Cargo.toml -p rmw_cerulion --release "${PATCH_CFG[@]}"
+          cargo build --manifest-path /tmp/wt-fix/Cargo.toml -p rmw_cerulion --release
           cp -f target/release/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so
           cp /tmp/wt-fix/Cargo.lock /tmp/skip-empty-results/Cargo.lock.after-patch
           if diff -q /tmp/skip-empty-results/Cargo.lock.before-patch /tmp/skip-empty-results/Cargo.lock.after-patch >/dev/null; then
