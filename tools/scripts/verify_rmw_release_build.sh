@@ -15,13 +15,15 @@
 #      architecture);
 #   4. every glibc symbol version the library requires is at most the one
 #      Ubuntu 22.04 ships (GLIBC_2.35), the oldest Ubuntu a Humble host runs;
-#   5. inside a clean ros:DISTRO-ros-base container, ldd resolves every
+#   5. the library defines and exports every rmw function that Humble's
+#      rmw_implementation looks up in the library it loads (87 functions);
+#   6. inside a clean ros:DISTRO-ros-base container, ldd resolves every
 #      dependency and stock rclpy loads the library as its rmw
 #      (get_rmw_implementation_identifier returns rmw_cerulion), which runs
 #      the load-time distro guard against that distro's ROS_DISTRO.
 #
 # Env:
-#   CERULION_RMW_VERIFY_IMAGE   container image for step 5
+#   CERULION_RMW_VERIFY_IMAGE   container image for step 6
 #                               (default ros:DISTRO-ros-base)
 set -eu
 
@@ -51,9 +53,7 @@ so="$out/librmw_cerulion.so"
 # Ubuntu 22.04, the Humble platform, ships glibc 2.35.
 glibc_ceiling_minor=35
 
-for tool in file readelf; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
-done
+command -v readelf >/dev/null 2>&1 || die "readelf is required"
 
 # 1. The three release outputs.
 for f in librmw_cerulion.so librmw_cerulion.so.evidence.txt build-env.txt; do
@@ -100,31 +100,144 @@ if [ "$highest_major" -gt 2 ] ||
 fi
 printf 'glibc floor ok: highest GLIBC_%s <= GLIBC_2.%s (Ubuntu 22.04)\n' "$highest" "$glibc_ceiling_minor"
 
-# 5. Load it in a clean container of the distro.
+# 5. The rmw functions Humble's loader looks up. The list is Humble's, so a
+# library built for another distro is not held to it.
+if [ "$distro" = humble ]; then
+    # The names are the 87 that rmw_implementation 2.8.6 (ros2/rmw_implementation
+    # tag 2.8.6, the humble branch head) resolves with dlsym: rmw_init and the 86
+    # in prefetch_symbols(), in rmw_implementation/src/functions.cpp. Only defined
+    # symbols with global or weak binding and default or protected visibility
+    # count; an undefined (UND) entry is a reference, not an export.
+    humble_rmw_symbols='
+        rmw_borrow_loaned_message
+        rmw_client_request_publisher_get_actual_qos
+        rmw_client_response_subscription_get_actual_qos
+        rmw_client_set_on_new_response_callback
+        rmw_compare_gids_equal
+        rmw_context_fini
+        rmw_count_publishers
+        rmw_count_subscribers
+        rmw_create_client
+        rmw_create_guard_condition
+        rmw_create_node
+        rmw_create_publisher
+        rmw_create_service
+        rmw_create_subscription
+        rmw_create_wait_set
+        rmw_deserialize
+        rmw_destroy_client
+        rmw_destroy_guard_condition
+        rmw_destroy_node
+        rmw_destroy_publisher
+        rmw_destroy_service
+        rmw_destroy_subscription
+        rmw_destroy_wait_set
+        rmw_event_set_callback
+        rmw_feature_supported
+        rmw_fini_publisher_allocation
+        rmw_fini_subscription_allocation
+        rmw_get_client_names_and_types_by_node
+        rmw_get_gid_for_publisher
+        rmw_get_implementation_identifier
+        rmw_get_node_names
+        rmw_get_node_names_with_enclaves
+        rmw_get_publisher_names_and_types_by_node
+        rmw_get_publishers_info_by_topic
+        rmw_get_serialization_format
+        rmw_get_serialized_message_size
+        rmw_get_service_names_and_types
+        rmw_get_service_names_and_types_by_node
+        rmw_get_subscriber_names_and_types_by_node
+        rmw_get_subscriptions_info_by_topic
+        rmw_get_topic_names_and_types
+        rmw_init
+        rmw_init_options_copy
+        rmw_init_options_fini
+        rmw_init_options_init
+        rmw_init_publisher_allocation
+        rmw_init_subscription_allocation
+        rmw_node_get_graph_guard_condition
+        rmw_publish
+        rmw_publish_loaned_message
+        rmw_publish_serialized_message
+        rmw_publisher_assert_liveliness
+        rmw_publisher_count_matched_subscriptions
+        rmw_publisher_event_init
+        rmw_publisher_get_actual_qos
+        rmw_publisher_get_network_flow_endpoints
+        rmw_publisher_wait_for_all_acked
+        rmw_qos_profile_check_compatible
+        rmw_return_loaned_message_from_publisher
+        rmw_return_loaned_message_from_subscription
+        rmw_send_request
+        rmw_send_response
+        rmw_serialize
+        rmw_service_request_subscription_get_actual_qos
+        rmw_service_response_publisher_get_actual_qos
+        rmw_service_server_is_available
+        rmw_service_set_on_new_request_callback
+        rmw_set_log_severity
+        rmw_shutdown
+        rmw_subscription_count_matched_publishers
+        rmw_subscription_event_init
+        rmw_subscription_get_actual_qos
+        rmw_subscription_get_content_filter
+        rmw_subscription_get_network_flow_endpoints
+        rmw_subscription_set_content_filter
+        rmw_subscription_set_on_new_message_callback
+        rmw_take
+        rmw_take_event
+        rmw_take_loaned_message
+        rmw_take_loaned_message_with_info
+        rmw_take_request
+        rmw_take_response
+        rmw_take_serialized_message
+        rmw_take_serialized_message_with_info
+        rmw_take_with_info
+        rmw_trigger_guard_condition
+        rmw_wait
+    '
+    dynsyms=$(readelf --dyn-syms -W "$so") || die "readelf cannot read the dynamic symbols of $so"
+    exported=$(printf '%s\n' "$dynsyms" |
+        awk 'NR > 3 && $4 == "FUNC" && $7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") && ($6 == "DEFAULT" || $6 == "PROTECTED") { sub(/@.*$/, "", $8); print $8 }' |
+        sort -u)
+    missing=''
+    for sym in $humble_rmw_symbols; do
+        printf '%s\n' "$exported" | grep -qx "$sym" || missing="$missing $sym"
+    done
+    [ -z "$missing" ] || die "$so does not export these rmw functions that humble looks up:$missing"
+    printf 'rmw symbols ok: all 87 rmw functions humble looks up are exported\n'
+fi
+
+# 6. Load it in a clean container of the distro.
 command -v docker >/dev/null 2>&1 || die "docker is required to load the library in $image"
 docker run --rm \
     -e CERULION_RMW_DISTRO="$distro" \
+    -e CERULION_RMW_VERIFY_ROOT="${CERULION_RMW_VERIFY_ROOT:-}" \
     -v "$out":/rmw:ro \
     "$image" \
     bash -c '
 set -euo pipefail
 distro=$CERULION_RMW_DISTRO
+# Empty in the container. The offline self-test sets it to a directory that
+# stands in for the container root, so the checks below run without docker.
+root=${CERULION_RMW_VERIFY_ROOT:-}
 set +u
 # shellcheck disable=SC1090,SC1091
-source "/opt/ros/$distro/setup.bash"
+source "$root/opt/ros/$distro/setup.bash"
 set -u
 [ "${ROS_DISTRO:-}" = "$distro" ] || { echo "expected ROS_DISTRO=$distro, got ${ROS_DISTRO:-}"; exit 1; }
 ldd --version || true
-mkdir -p /tmp/prefix/lib
-cp /rmw/librmw_cerulion.so /tmp/prefix/lib/librmw_cerulion.so
-ldd /tmp/prefix/lib/librmw_cerulion.so
-if ldd /tmp/prefix/lib/librmw_cerulion.so | grep -q "not found"; then
+mkdir -p "$root/tmp/prefix/lib"
+cp "$root/rmw/librmw_cerulion.so" "$root/tmp/prefix/lib/librmw_cerulion.so"
+ldd "$root/tmp/prefix/lib/librmw_cerulion.so"
+if ldd "$root/tmp/prefix/lib/librmw_cerulion.so" | grep -q "not found"; then
     echo "ldd reports a missing dependency inside $distro"
     exit 1
 fi
 export RMW_IMPLEMENTATION=rmw_cerulion
-export AMENT_PREFIX_PATH="/tmp/prefix:${AMENT_PREFIX_PATH}"
-export LD_LIBRARY_PATH="/tmp/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export AMENT_PREFIX_PATH="$root/tmp/prefix:${AMENT_PREFIX_PATH}"
+export LD_LIBRARY_PATH="$root/tmp/prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 timeout 120 python3 - <<PY
 import rclpy
 from rclpy.utilities import get_rmw_implementation_identifier

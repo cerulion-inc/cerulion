@@ -4,10 +4,14 @@
 # tools/scripts/verify_rmw_release_build.sh.
 #
 # Offline, and builds nothing. readelf, uname and docker are PATH shims: the
-# fake readelf prints an ELF header and a version-info section chosen by
-# environment variables, the fake uname names the host architecture, and the
-# fake docker writes the container output a case asks for and exits with the
-# status it asks for. The output directory is a fixture of three files.
+# fake readelf prints an ELF header, a version-info section and a dynamic
+# symbol table chosen by environment variables, and the fake uname names the
+# host architecture. The fake docker either writes the container output a case
+# asks for and exits with the status it asks for, or, for the cases of the
+# checks that run inside the container, runs the container script the verifier
+# passes it with bash, against a directory that stands in for the container
+# root, with ldd, timeout and python3 replaced by shims. The output directory
+# is a fixture of three files.
 #
 # Each case asserts the exit status and, for a rejection, the message that
 # names its cause. One FAIL line and exit 1 on the first failing case, then
@@ -39,6 +43,26 @@ case "${1:-}" in
         printf '  Type:                              %s\n' "${FAKE_ELF_TYPE:-DYN (Shared object file)}"
         printf '  Machine:                           %s\n' "${FAKE_ELF_MACHINE:-Advanced Micro Devices X86-64}"
         ;;
+    --dyn-syms)
+        # Defined, exported functions, then every name again as an undefined
+        # reference, then any extra entries a case adds.
+        printf '\nSymbol table .dynsym contains entries:\n'
+        printf '   Num:    Value          Size Type    Bind   Vis      Ndx Name\n'
+        if [ "${FAKE_RMW_SYMBOLS:-all}" = all ]; then
+            syms=$humble_rmw_symbols
+        else
+            syms=''
+        fi
+        for s in $syms; do
+            [ "$s" = "${FAKE_RMW_MISSING:-}" ] && continue
+            printf '%5d: 0000000000001000    32 FUNC    GLOBAL DEFAULT   11 %s\n' 1 "$s"
+        done
+        for s in $humble_rmw_symbols; do
+            printf '%5d: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND %s\n' 1 "$s"
+        done
+        if [ -n "${FAKE_RMW_EXTRA:-}" ]; then printf '%b\n' "$FAKE_RMW_EXTRA"; fi
+        exit 0
+        ;;
     --version-info)
         if [ "${FAKE_NO_GLIBC:-0}" != 1 ]; then
             printf 'Version needs section:\n'
@@ -52,10 +76,58 @@ esac
 EOF
 cat > "$work/bin/docker" <<'EOF'
 #!/bin/sh
-printf '%s\n' "${FAKE_DOCKER_OUTPUT:-rclpy loaded: rmw_cerulion}"
-exit "${FAKE_DOCKER_STATUS:-0}"
+if [ "${FAKE_DOCKER_EXEC:-0}" != 1 ]; then
+    printf '%s\n' "${FAKE_DOCKER_OUTPUT:-rclpy loaded: rmw_cerulion}"
+    exit "${FAKE_DOCKER_STATUS:-0}"
+fi
+# Run the container script, the last argument, as the container would, with
+# the -e variables and the -v mount, rooted at the stand-in directory.
+mount=''
+prev=''
+for a in "$@"; do
+    if [ "$prev" = "-e" ]; then export "$a"; fi
+    if [ "$prev" = "-v" ]; then mount=${a%%:*}; fi
+    prev=$a
+    script=$a
+done
+export CERULION_RMW_VERIFY_ROOT="$FAKE_CONTAINER_ROOT"
+rm -rf "$FAKE_CONTAINER_ROOT/rmw"
+ln -s "$mount" "$FAKE_CONTAINER_ROOT/rmw"
+exec bash -c "$script"
 EOF
-chmod +x "$work/bin/uname" "$work/bin/readelf" "$work/bin/docker"
+cat > "$work/bin/ldd" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "ldd (fake) 2.35"; exit 0; fi
+if [ "${FAKE_LDD_NOT_FOUND:-0}" = 1 ]; then
+    printf '\tlibmissing.so.1 => not found\n'
+else
+    printf '\tlibc.so.6 => /lib/libc.so.6\n'
+fi
+EOF
+cat > "$work/bin/timeout" <<'EOF'
+#!/bin/sh
+shift
+exec "$@"
+EOF
+cat > "$work/bin/python3" <<'EOF'
+#!/bin/sh
+cat > /dev/null
+printf '%s\n' "${FAKE_DOCKER_OUTPUT:-rclpy loaded: rmw_cerulion}"
+EOF
+chmod +x "$work/bin/uname" "$work/bin/readelf" "$work/bin/docker" \
+    "$work/bin/ldd" "$work/bin/timeout" "$work/bin/python3"
+
+# The rmw names the verifier holds a Humble library to, read from the verifier.
+humble_rmw_symbols=$(sed -n "/humble_rmw_symbols='/,/^    '$/p" "$verify" | sed '1d;$d')
+export humble_rmw_symbols
+[ "$(printf "%s\n" "$humble_rmw_symbols" | grep -c .)" -eq 87 ] ||
+    fail "read $(printf "%s\n" "$humble_rmw_symbols" | grep -c .) rmw names from the verifier, wanted 87"
+
+# A stand-in for the container root, whose setup.bash sets the ROS_DISTRO a
+# case asks for.
+FAKE_CONTAINER_ROOT="$work/container"
+export FAKE_CONTAINER_ROOT
+mkdir -p "$FAKE_CONTAINER_ROOT/opt/ros/humble"
 
 cases=0
 
@@ -165,6 +237,50 @@ fresh_out
 expect "a pass line that is not the whole line is rejected" 1 "did not load rmw_cerulion" \
     FAKE_DOCKER_OUTPUT="rclpy loaded: rmw_cerulion (fallback)"
 
+fresh_out
+expect "a library that exports all 87 rmw functions humble looks up passes" 0 "rmw symbols ok: all 87"
+
+fresh_out
+expect "a library that exports no rmw functions is rejected" 1 "does not export these rmw functions" \
+    FAKE_RMW_SYMBOLS=none
+
+fresh_out
+expect "a library missing exactly one rmw function is rejected, naming it" 1 \
+    "does not export these rmw functions that humble looks up: rmw_take_event" \
+    FAKE_RMW_MISSING=rmw_take_event
+set +e
+env PATH="$work/bin:$PATH" FAKE_RMW_MISSING=rmw_take_event sh "$verify" humble "$work/out" > "$work/log" 2>&1
+set -e
+[ "$(grep -c 'does not export these rmw functions that humble looks up: rmw_take_event$' "$work/log")" -eq 1 ] ||
+    fail "one missing rmw function is not named alone"
+printf 'ok: only the missing rmw function is named\n'
+
+fresh_out
+expect "an rmw function that is only an undefined reference does not count as exported" 1 \
+    "does not export these rmw functions that humble looks up: rmw_wait" FAKE_RMW_MISSING=rmw_wait
+
+# The checks inside the container: the fake docker runs the real container
+# script against the stand-in root.
+fresh_out
+printf 'export ROS_DISTRO=humble AMENT_PREFIX_PATH=/opt/ros/humble\n' > "$FAKE_CONTAINER_ROOT/opt/ros/humble/setup.bash"
+expect "the container script passes when ROS_DISTRO is humble and ldd resolves everything" 0 \
+    "VERIFY_RMW_RELEASE_BUILD_PASS humble x86_64" FAKE_DOCKER_EXEC=1
+
+fresh_out
+printf 'export ROS_DISTRO=jazzy AMENT_PREFIX_PATH=/opt/ros/jazzy\n' > "$FAKE_CONTAINER_ROOT/opt/ros/humble/setup.bash"
+expect "a container whose ROS_DISTRO is not humble is rejected" 1 \
+    "expected ROS_DISTRO=humble, got jazzy" FAKE_DOCKER_EXEC=1
+
+fresh_out
+printf 'export AMENT_PREFIX_PATH=/opt/ros/humble\n' > "$FAKE_CONTAINER_ROOT/opt/ros/humble/setup.bash"
+expect "a container with no ROS_DISTRO is rejected" 1 \
+    "expected ROS_DISTRO=humble, got" FAKE_DOCKER_EXEC=1
+
+fresh_out
+printf 'export ROS_DISTRO=humble AMENT_PREFIX_PATH=/opt/ros/humble\n' > "$FAKE_CONTAINER_ROOT/opt/ros/humble/setup.bash"
+expect "a library with a dependency ldd cannot find inside the container is rejected" 1 \
+    "ldd reports a missing dependency inside humble" FAKE_DOCKER_EXEC=1 FAKE_LDD_NOT_FOUND=1
+
 set +e
 sh "$verify" humble > /dev/null 2>&1
 status=$?
@@ -191,5 +307,5 @@ grep -qF "no such output directory" "$work/log" || fail "a missing output direct
 cases=$((cases + 1))
 printf 'ok: a missing output directory is rejected\n'
 
-[ "$cases" -ge 23 ] || fail "only $cases cases ran, wanted at least 23"
+[ "$cases" -ge 31 ] || fail "only $cases cases ran, wanted at least 31"
 printf 'test_verify_rmw_release_build: %s cases passed\n' "$cases"
