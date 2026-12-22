@@ -2107,12 +2107,14 @@ unsafe fn count_attached_entities(
 /// Dropped on every exit of the call, which releases it if still held.
 ///
 /// Each held entry is an `Arc` clone of the guard's shared flag and list,
-/// taken where the fd snapshot turns the guard into a reference. After
-/// that, nothing here reads a guard through its raw pointer.
+/// taken where the fd snapshot turns the guard into a reference. The
+/// clones cover registering, the recheck, the counter and leaving the
+/// list. The readiness probe still reads each guard through the raw
+/// pointer in the caller's guard array, as on main.
 struct GuardWaitRegistration {
     id: u64,
     wake: Arc<cerulion_core::wake::Doorbell>,
-    guards: Vec<Arc<runtime::GuardShared>>,
+    guards: Vec<(usize, Arc<runtime::GuardShared>)>,
     registered: bool,
 }
 
@@ -2129,7 +2131,7 @@ impl GuardWaitRegistration {
         // wait is on any guard's list, so only the recheck can find it.
         #[cfg(feature = "test-seams")]
         crate::test_seams::maybe_trigger_guard_before_register();
-        for g in &self.guards {
+        for (_, g) in &self.guards {
             let mut l = g.waiters.lock().unwrap_or_else(|e| e.into_inner());
             l.push(runtime::GuardWaiter {
                 id: self.id,
@@ -2151,7 +2153,7 @@ impl GuardWaitRegistration {
         if !self.registered {
             return;
         }
-        for g in &self.guards {
+        for (_, g) in &self.guards {
             let mut l = g.waiters.lock().unwrap_or_else(|e| e.into_inner());
             l.retain(|w| w.id != self.id);
         }
@@ -2159,12 +2161,25 @@ impl GuardWaitRegistration {
         self.wake.drain();
     }
 
+    /// Whether this wait set's guard wake channel is readable now: a
+    /// trigger rang it and nothing drained it yet. One nonblocking sweep
+    /// of the watched fds; the next pass that reads the fired list runs
+    /// its own sweep first.
+    fn channel_rung(&self, ws: &WaitSetData) -> bool {
+        let mut set = ws.fd_set.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = set.check();
+        let table = ws.fd_entities.lock().unwrap_or_else(|e| e.into_inner());
+        set.fired()
+            .iter()
+            .any(|&fi| table.get(fi) == Some(&EntityRef::GuardWake))
+    }
+
     /// Whether any attached guard holds a triggered flag (a load, never a
     /// consume), read through the shared clones.
     fn any_triggered(&self) -> bool {
         self.guards
             .iter()
-            .any(|g| g.triggered.load(Ordering::Acquire))
+            .any(|(_, g)| g.triggered.load(Ordering::Acquire))
     }
 }
 
@@ -2237,7 +2252,7 @@ impl WaitSetData {
     /// `EntityRef::GuardWake`.
     fn guard_registration(
         &self,
-        guards: Vec<Arc<runtime::GuardShared>>,
+        guards: Vec<(usize, Arc<runtime::GuardShared>)>,
     ) -> Option<GuardWaitRegistration> {
         if guards.is_empty() {
             return None;
@@ -2282,7 +2297,7 @@ unsafe fn collect_wake_fds(
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
     services: *mut ffi::rmw_services_t,
     clients: *mut ffi::rmw_clients_t,
-    guard_shared: &mut Vec<Arc<runtime::GuardShared>>,
+    guard_shared: &mut Vec<(usize, Arc<runtime::GuardShared>)>,
 ) {
     if !subscriptions.is_null() {
         let subs = &*subscriptions;
@@ -2307,10 +2322,10 @@ unsafe fn collect_wake_fds(
                 continue;
             }
             // The same read of the guard main does here. The wait keeps
-            // this clone of the guard's shared flag and list, and after
-            // this point reads the guard only through the clone.
+            // this clone for registering, the recheck, the counter and
+            // leaving the list. The probe still reads the raw pointer.
             let state = &*(handle as *const GuardConditionState);
-            guard_shared.push(Arc::clone(&state.shared));
+            guard_shared.push((i, Arc::clone(&state.shared)));
         }
     }
     if !services.is_null() {
@@ -2419,11 +2434,9 @@ unsafe fn drain_entity(
                 inner.subscriber.drain_event_notifications()?;
             }
         }
-        EntityRef::Guard(i) => {
-            // Nothing per guard to drain: the wait set's channel is the
-            // GuardWake entry of the snapshot.
-            let _ = i;
-        }
+        // Nothing per guard to drain: the wait set's channel is the
+        // GuardWake entry of the snapshot.
+        EntityRef::Guard(_) => {}
         EntityRef::GuardWake => {
             if let Some(w) = ws
                 .guard_wake
@@ -2683,15 +2696,10 @@ unsafe fn consume_from_mask(ws: &WaitSetData, ents: Entities) {
             if handle.is_null() {
                 continue;
             }
-            if is_ready(EntityRef::Guard(i)) {
-                let state = &*(handle as *const GuardConditionState);
+            if !is_ready(EntityRef::Guard(i)) {
                 // The FLAG was already consumed AT the probe (an atomic
-                // swap — see `probe_entity`); only the doorbell byte is
-                // drained here. Storing false here again would erase a
-                // trigger that landed between probe and consume (the
-                // LOST_WAKE race this ordering exists to close).
-                let _ = state;
-            } else {
+                // swap, see `probe_entity`). Nothing per guard is
+                // drained here any more.
                 *guards.guard_conditions.add(i) = std::ptr::null_mut();
             }
         }
@@ -2807,23 +2815,17 @@ unsafe fn drain_wake_signals(
         }
     }
     if !guard_conditions.is_null() {
-        let guards = &*guard_conditions;
-        for i in 0..guards.guard_condition_count {
-            let handle = *guards.guard_conditions.add(i);
-            if handle.is_null() {
-                continue;
+        // Nothing per guard to drain: drain the wait set's own channel.
+        if (*guard_conditions).guard_condition_count > 0 {
+            if let Some(w) = ws
+                .guard_wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                ws.drain_calls.fetch_add(1, Ordering::Relaxed);
+                w.drain();
             }
-            let _ = handle;
-        }
-        if guard_conditions.is_null() || (*guard_conditions).guard_condition_count == 0 {
-        } else if let Some(w) = ws
-            .guard_wake
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            ws.drain_calls.fetch_add(1, Ordering::Relaxed);
-            w.drain();
         }
     }
     if !services.is_null() {
@@ -3082,7 +3084,7 @@ unsafe fn rmw_wait_live(
         // Shared flag and list of each attached guard, cloned by the fd
         // snapshot below. Empty when no guard is attached or the wait is
         // not event-driven.
-        let mut guard_shared: Vec<Arc<runtime::GuardShared>> = Vec::new();
+        let mut guard_shared: Vec<(usize, Arc<runtime::GuardShared>)> = Vec::new();
         let mut sub_topics: Vec<String> = Vec::new();
         {
             let mut fd_set = ws.fd_set.lock().unwrap_or_else(|e| e.into_inner());
@@ -3141,9 +3143,10 @@ unsafe fn rmw_wait_live(
         // across blocks that time out, released after every wake, and
         // dropped on every exit of the call.
         let mut guard_reg: Option<GuardWaitRegistration> = None;
-        // A wake released the registration: the next pass reads every
-        // guard's flag through the full probe.
-        let mut released_by_wake = false;
+        // A wake (or a recheck that found a flag) released the
+        // registration: the next pass reads every guard's flag through
+        // the shared clones, on top of whatever scope it probes.
+        let mut guards_released = false;
         // The previous block ran out the full 20 ms cap.
         let mut cap_timeout = false;
 
@@ -3161,7 +3164,10 @@ unsafe fn rmw_wait_live(
             // reported. Counted before this pass probes (and consumes) it.
             if cap_timeout {
                 cap_timeout = false;
-                if guard_reg.as_ref().is_some_and(|reg| reg.any_triggered()) {
+                if guard_reg
+                    .as_ref()
+                    .is_some_and(|reg| reg.any_triggered() && !reg.channel_rung(ws))
+                {
                     runtime::note_guard_wake_cap_miss();
                 }
             }
@@ -3227,8 +3233,7 @@ unsafe fn rmw_wait_live(
                         }
                         Phase::Timeout => {}
                     }
-                    let scope = if pumped || phase == Phase::Entry || released_by_wake {
-                        released_by_wake = false;
+                    let scope = if pumped || phase == Phase::Entry {
                         ProbeScope::All
                     } else if phase == Phase::Woke {
                         ProbeScope::Fired
@@ -3283,6 +3288,28 @@ unsafe fn rmw_wait_live(
                             ents,
                         )
                         .0;
+                    }
+                    // After a wake the registration left every list and the
+                    // channel was drained, so a guard trigger since then
+                    // rang nothing this pass can see. Read every guard's
+                    // flag through the clones (a consuming swap, as the
+                    // probe does). Subscriptions, services and clients
+                    // keep main's fired-only, probe-before-drain pass.
+                    if guards_released {
+                        guards_released = false;
+                        if scope != ProbeScope::All {
+                            if let Some(reg) = guard_reg.as_ref() {
+                                let (ns, _, _, _) = ents.counts();
+                                let mut ready =
+                                    ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
+                                for (i, g) in &reg.guards {
+                                    if g.triggered.swap(false, Ordering::AcqRel) {
+                                        ready[ns + i] = true;
+                                        any = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if any {
                         // Fault seam (`test-seams` builds only): one extra
@@ -3405,7 +3432,7 @@ unsafe fn rmw_wait_live(
                     // Period-learned park: a regular topic's window that opens inside
                     // this budget replaces the block (kernel lead, then a park on its bell).
                     #[cfg(cerulion_period_park)]
-                    let plan = if parked && predict {
+                    let plan = if parked && predict && !skip_block {
                         ws.predicted_plan(budget)
                     } else {
                         None
@@ -3445,7 +3472,7 @@ unsafe fn rmw_wait_live(
                     if !skip_block && outcome != BlockWake::Timeout {
                         if let Some(reg) = guard_reg.as_mut() {
                             reg.release();
-                            released_by_wake = true;
+                            guards_released = true;
                         }
                     }
                     // The recheck found a flag set: do not block. Leave
@@ -3455,7 +3482,7 @@ unsafe fn rmw_wait_live(
                         if let Some(reg) = guard_reg.as_mut() {
                             reg.release();
                         }
-                        released_by_wake = true;
+                        guards_released = true;
                         continue;
                     }
                     if !skip_block && outcome == BlockWake::Timeout && budget >= BLOCK_CAP {

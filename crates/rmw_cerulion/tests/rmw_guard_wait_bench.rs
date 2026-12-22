@@ -27,14 +27,9 @@ fn pct(sorted: &[u64], p: f64) -> u64 {
 }
 
 fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid, writable timespec.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(rc, 0);
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    // /proc/thread-self/schedstat: "<cpu ns> <runqueue wait ns> <slices>".
+    let s = std::fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+    s.split_whitespace().next().unwrap().parse().unwrap()
 }
 
 struct Fixture {
@@ -190,5 +185,226 @@ fn guard_wait_bench() {
             cpu / 1_000_000,
             100.0 * cpu as f64 / wall as f64
         );
+    }
+}
+
+// (d) about 50 subscriptions and 10 guards, woken by one message.
+
+fn cstr(s: &str) -> *const std::os::raw::c_char {
+    std::ffi::CString::new(s).expect("cstr").into_raw()
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CPoint {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+fn point_ts() -> *const ffi::rosidl_message_type_support_t {
+    let member = |name: &str, offset: u32| ffi::rosidl_typesupport_introspection_c__MessageMember {
+        name_: cstr(name),
+        type_id_: 2,
+        offset_: offset,
+        ..Default::default()
+    };
+    let members = vec![member("x", 0), member("y", 8), member("z", 16)];
+    let members = Box::leak(members.into_boxed_slice());
+    let mm = Box::leak(Box::new(
+        ffi::rosidl_typesupport_introspection_c__MessageMembers {
+            message_namespace_: cstr("guard_wait_bench__msg"),
+            message_name_: cstr("BenchPoint"),
+            member_count_: members.len() as u32,
+            size_of_: std::mem::size_of::<CPoint>(),
+            members_: members.as_ptr(),
+            ..Default::default()
+        },
+    ));
+    Box::leak(Box::new(ffi::rosidl_message_type_support_t {
+        typesupport_identifier: cstr("rosidl_typesupport_introspection_c"),
+        data: mm as *const _ as *const c_void,
+        ..Default::default()
+    }))
+}
+
+#[test]
+#[ignore = "measurement, run explicitly with --ignored --nocapture"]
+fn subs_and_guards_bench() {
+    const SUBS: usize = 50;
+    const GUARDS: usize = 10;
+    let inf = ffi::rmw_time_t { sec: 10, nsec: 0 };
+    unsafe {
+        let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+        let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+        assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+        let context: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+        assert_eq!(rmw_init(&*options, context), RMW_RET_OK);
+        let name = std::ffi::CString::new("subs_guards_bench").unwrap();
+        let ns = std::ffi::CString::new("/").unwrap();
+        let node = rmw_create_node(context, name.as_ptr(), ns.as_ptr());
+        assert!(!node.is_null());
+        let ws = rmw_create_wait_set(context, 128);
+        let ts = point_ts();
+        let qos = ffi::rmw_qos_profile_t {
+            history: ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST,
+            depth: 8,
+            reliability: ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+            durability: ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE,
+            deadline: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            lifespan: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            liveliness: ffi::RMW_QOS_POLICY_LIVELINESS_AUTOMATIC,
+            liveliness_lease_duration: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            avoid_ros_namespace_conventions: false,
+        };
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let mut subs = Vec::new();
+        let mut pubs = Vec::new();
+        for i in 0..SUBS {
+            let topic = std::ffi::CString::new(format!("/guard_wait_bench/s{i}")).unwrap();
+            let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+            let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+            assert!(!s.is_null() && !p.is_null());
+            subs.push(s);
+            pubs.push(p);
+        }
+        let guards: Vec<_> = (0..GUARDS)
+            .map(|_| rmw_create_guard_condition(context))
+            .collect();
+
+        let wait = || {
+            let mut sp: Vec<*mut c_void> = subs.iter().map(|s| (**s).data).collect();
+            let mut sa = ffi::rmw_subscriptions_t {
+                subscriber_count: sp.len(),
+                subscribers: sp.as_mut_ptr(),
+            };
+            let mut gp: Vec<*mut c_void> = guards.iter().map(|g| (**g).data).collect();
+            let mut ga = ffi::rmw_guard_conditions_t {
+                guard_condition_count: gp.len(),
+                guard_conditions: gp.as_mut_ptr(),
+            };
+            let ret = rmw_wait(
+                &mut sa,
+                &mut ga,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &inf,
+            );
+            (ret, sp.iter().filter(|p| !p.is_null()).count())
+        };
+        let take_all = |s: *mut ffi::rmw_subscription_t| {
+            let mut out = CPoint::default();
+            let mut taken = false;
+            loop {
+                assert_eq!(
+                    rmw_take(
+                        s,
+                        &mut out as *mut _ as *mut c_void,
+                        &mut taken,
+                        std::ptr::null_mut()
+                    ),
+                    RMW_RET_OK
+                );
+                if !taken {
+                    break;
+                }
+            }
+        };
+
+        let mut d = Vec::with_capacity(SAMPLES / 4);
+        for k in 0..SAMPLES / 4 {
+            let idx = k % SUBS;
+            let p = pubs[idx] as usize;
+            let h = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let msg = CPoint {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                };
+                let t = Instant::now();
+                assert_eq!(
+                    rmw_publish(
+                        p as *mut ffi::rmw_publisher_t,
+                        &msg as *const _ as *const c_void,
+                        std::ptr::null_mut()
+                    ),
+                    RMW_RET_OK
+                );
+                t
+            });
+            let (ret, ready_subs) = wait();
+            let t1 = Instant::now();
+            let t0 = h.join().unwrap();
+            assert_eq!(ret, RMW_RET_OK);
+            assert!(ready_subs >= 1, "no subscription ready");
+            take_all(subs[idx]);
+            d.push(t1.saturating_duration_since(t0).as_nanos() as u64);
+        }
+        d.sort_unstable();
+        println!(
+            "BENCH case=d_one_message subs={SUBS} guards={GUARDS} samples={} median={} p99={} min={} max={} unit=ns",
+            d.len(),
+            pct(&d, 0.5),
+            pct(&d, 0.99),
+            d.first().copied().unwrap_or(0),
+            d.last().copied().unwrap_or(0),
+        );
+
+        // Idle CPU with the same wait set.
+        let short = ffi::rmw_time_t {
+            sec: 0,
+            nsec: 100_000_000,
+        };
+        let wait_short = || {
+            let mut sp: Vec<*mut c_void> = subs.iter().map(|s| (**s).data).collect();
+            let mut sa = ffi::rmw_subscriptions_t {
+                subscriber_count: sp.len(),
+                subscribers: sp.as_mut_ptr(),
+            };
+            let mut gp: Vec<*mut c_void> = guards.iter().map(|g| (**g).data).collect();
+            let mut ga = ffi::rmw_guard_conditions_t {
+                guard_condition_count: gp.len(),
+                guard_conditions: gp.as_mut_ptr(),
+            };
+            rmw_wait(
+                &mut sa,
+                &mut ga,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &short,
+            )
+        };
+        let cpu0 = thread_cpu_ns();
+        let wall0 = Instant::now();
+        let mut calls = 0u64;
+        while wall0.elapsed() < IDLE {
+            assert_eq!(wait_short(), ffi::RMW_RET_TIMEOUT);
+            calls += 1;
+        }
+        let cpu = thread_cpu_ns() - cpu0;
+        let wall = wall0.elapsed().as_nanos() as u64;
+        println!(
+            "BENCH case=d_idle subs={SUBS} guards={GUARDS} calls={calls} wall_ms={} thread_cpu_ms={} cpu_pct={:.2}",
+            wall / 1_000_000,
+            cpu / 1_000_000,
+            100.0 * cpu as f64 / wall as f64
+        );
+
+        let _ = rmw_destroy_wait_set(ws);
+        for (s, p) in subs.iter().zip(&pubs) {
+            let _ = rmw_destroy_subscription(node, *s);
+            let _ = rmw_destroy_publisher(node, *p);
+        }
+        for g in &guards {
+            let _ = rmw_destroy_guard_condition(*g);
+        }
+        let _ = rmw_destroy_node(node);
+        let _ = rmw_shutdown(context);
     }
 }

@@ -4650,3 +4650,185 @@ fn a_trigger_before_registration_is_found_by_the_recheck() {
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
+
+/// A guard destroyed right after a wait on it returns leaves nothing
+/// registered, and the next waits on the other guards still work.
+#[test]
+#[serial]
+fn a_guard_destroyed_after_its_wait_returns_leaves_nothing_registered() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gx_{suffix}"));
+        let a = rmw_create_guard_condition(context);
+        let b = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        for round in 0..20 {
+            let g = a as usize;
+            let trig = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+            });
+            let (ret, ready) = wait_on_guards(ws, &[a, b], ffi::rmw_time_t { sec: 5, nsec: 0 });
+            assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+            assert_eq!(ret, RMW_RET_OK, "round {round}");
+            assert!(ready[0], "round {round}");
+            assert_eq!(
+                guard_waiter_count(a),
+                0,
+                "round {round}: a still registered"
+            );
+            assert_eq!(
+                guard_waiter_count(b),
+                0,
+                "round {round}: b still registered"
+            );
+        }
+        assert_eq!(rmw_destroy_guard_condition(a), RMW_RET_OK);
+        let g = b as usize;
+        let trig = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t)
+        });
+        let start = Instant::now();
+        let (ret, ready) = wait_on_guards(ws, &[b], ffi::rmw_time_t { sec: 5, nsec: 0 });
+        assert_eq!(trig.join().unwrap(), RMW_RET_OK);
+        assert_eq!(ret, RMW_RET_OK);
+        assert!(ready[0]);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(guard_waiter_count(b), 0);
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(b), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// Period parking on: a trigger lands before registration, so only the
+/// recheck finds it. The recheck must skip the predicted plan too;
+/// otherwise the predicted wait runs and, with the cap lengthened, the
+/// call keeps blocking until the cap.
+#[cfg(cerulion_period_park)]
+#[test]
+#[serial]
+fn a_trigger_before_registration_skips_the_predicted_plan() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    let _monitor_unset = MonitorWaitUnset::new();
+    let _period_unset = PeriodParkUnset::new();
+    test_seams::set_block_cap_override_ms(10_000);
+    unsafe {
+        let suffix = unique_suffix();
+        let ts = point_ts(&format!("WevGp{suffix}"));
+        let (context, node, _opts) = setup_node(&format!("wev_gp_{suffix}"));
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let topic = CString::new(format!("/rmw_wev/gp/{suffix}")).expect("topic");
+        let subscription = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!subscription.is_null() && !publisher.is_null());
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 8);
+        let data = &*((*ws).data as *const WaitSetData);
+        let wait = |ms: u64| {
+            let mut slot = [(*subscription).data];
+            let mut subs = ffi::rmw_subscriptions_t {
+                subscriber_count: 1,
+                subscribers: slot.as_mut_ptr(),
+            };
+            let mut gc_ptrs = [(*gc).data];
+            let mut guards = ffi::rmw_guard_conditions_t {
+                guard_condition_count: 1,
+                guard_conditions: gc_ptrs.as_mut_ptr(),
+            };
+            let t = ffi::rmw_time_t {
+                sec: ms / 1000,
+                nsec: (ms % 1000) * 1_000_000,
+            };
+            let ret = rmw_wait(
+                &mut subs,
+                &mut guards,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &t,
+            );
+            (ret, !gc_ptrs[0].is_null())
+        };
+        // Teach the learner a regular 10 ms period.
+        for k in 0..30u32 {
+            let msg = CPoint {
+                x: f64::from(k),
+                y: 0.0,
+                z: 0.0,
+            };
+            assert_eq!(
+                rmw_publish(
+                    publisher,
+                    &msg as *const _ as *const c_void,
+                    std::ptr::null_mut()
+                ),
+                RMW_RET_OK
+            );
+            let _ = wait(100);
+            let mut out = CPoint::default();
+            let mut taken = false;
+            loop {
+                assert_eq!(
+                    rmw_take(
+                        subscription,
+                        &mut out as *mut _ as *mut c_void,
+                        &mut taken,
+                        std::ptr::null_mut()
+                    ),
+                    RMW_RET_OK
+                );
+                if !taken {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let predicting_before = data.predicting_waits.load(Ordering::Relaxed);
+        // Control: an idle wait long enough to block, to see prediction engage.
+        let _ = wait(300);
+        let predicting_after = data.predicting_waits.load(Ordering::Relaxed);
+        let parks_before = data.predicted_parks.load(Ordering::Relaxed);
+        let fired = test_seams::triggers_before_register_fired();
+        let g = gc as usize;
+        let _arm = test_seams::TriggerBeforeRegisterGuard::arm(move || {
+            assert_eq!(
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t),
+                RMW_RET_OK
+            );
+        });
+        let start = Instant::now();
+        let (ret, ready) = wait(30_000);
+        let took = start.elapsed();
+        let parks_after = data.predicted_parks.load(Ordering::Relaxed);
+        test_seams::set_block_cap_override_ms(0);
+        eprintln!(
+            "period park recheck: predicting {} -> {}, predicted_parks {} -> {}, took {took:?}",
+            predicting_before, predicting_after, parks_before, parks_after
+        );
+        assert_eq!(test_seams::triggers_before_register_fired() - fired, 1);
+        assert_eq!(
+            ret, RMW_RET_OK,
+            "trigger before registration missed (took {took:?})"
+        );
+        assert!(ready);
+        assert!(
+            took < Duration::from_secs(5),
+            "wait took {took:?}: the recheck did not skip the block"
+        );
+        assert_eq!(
+            parks_after, parks_before,
+            "the predicted plan ran after the recheck"
+        );
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}

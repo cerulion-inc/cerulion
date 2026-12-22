@@ -615,9 +615,11 @@ pub fn validate_ros_topic(ros_name: &str) -> Result<&str, RosNameError> {
 /// instantly.
 pub struct GuardConditionState {
     /// The flag and the waiter list, in one `Arc`. A wait that registers
-    /// keeps its own clone, so after registration it reads the flag and
-    /// leaves the list through that clone and never through the guard's
-    /// raw pointer, even if the guard is destroyed meanwhile. Poison is
+    /// keeps its own clone, so registering, reading the flag for the
+    /// recheck and the missed-wake counter, and leaving the list go
+    /// through that clone. The readiness probe still reads the guard
+    /// through the raw pointer in the wait's guard array, as on main.
+    /// Poison is
     /// recovered with `into_inner`: the list holds plain `Arc`s and is never
     /// left half-updated.
     pub(crate) shared: Arc<GuardShared>,
