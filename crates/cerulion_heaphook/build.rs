@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Compile the initial-exec TLS block. A missing C compiler fails the build.
+//! Compile the initial-exec TLS block.
 
 fn main() {
     println!("cargo:rerun-if-changed=src/tls_ie.c");
@@ -13,9 +13,5 @@ fn main() {
         .pic(true)
         .flag_if_supported("-fvisibility=hidden")
         .warnings(true);
-    if let Err(err) = build.try_compile("cerulion_heaphook_tls_ie") {
-        panic!(
-            "cerulion_heaphook needs a C compiler to build its initial-exec thread storage (src/tls_ie.c): {err}"
-        );
-    }
+    build.compile("cerulion_heaphook_tls_ie");
 }

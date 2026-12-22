@@ -241,12 +241,10 @@ impl BorrowWindow {
     }
 }
 
-/// Round `addr` up to a multiple of `align`, overflow-checked. Works for any
-/// non-power-of-two `align` too (`posix_memalign`/`aligned_alloc` guarantee a
-/// power of two, but the checked ceil form is sound regardless). `align == 0`
-/// is treated as `1`.
-#[inline]
-pub fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -> bool {
+/// Append `entry` to `ledger` without reaching `Vec::push`'s out-of-memory
+/// panic path. Returns `false`, leaving `ledger` unchanged, if growing it
+/// fails; the caller then treats the bump as an overflow.
+fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -> bool {
     if ledger.len() == ledger.capacity() && ledger.try_reserve(1).is_err() {
         return false;
     }
@@ -260,7 +258,12 @@ pub fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -
     }
 }
 
-pub(crate) fn align_up(addr: usize, align: usize) -> Option<usize> {
+/// Round `addr` up to a multiple of `align`, overflow-checked. Works for any
+/// non-power-of-two `align` too (`posix_memalign`/`aligned_alloc` guarantee a
+/// power of two, but the checked ceil form is sound regardless). `align == 0`
+/// is treated as `1`.
+#[inline]
+pub fn align_up(addr: usize, align: usize) -> Option<usize> {
     let align = align.max(1);
     let rem = addr % align;
     if rem == 0 {

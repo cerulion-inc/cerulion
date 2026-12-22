@@ -351,7 +351,12 @@ impl SegmentRegistry {
             seg.handoff_refs = seg.handoff_refs.saturating_add(1);
             true
         } else {
-            push_segment_fallible(
+            // `false` means existing persistent coverage with no close owed, so
+            // a failed insert must not return it: the caller would unregister
+            // the segment and release it without quarantine coverage. The
+            // reserved-spare invariant should make this unreachable; abort, as
+            // the allocating push did on out-of-memory before.
+            if !push_segment_fallible(
                 &mut self.segments,
                 Segment {
                     start,
@@ -361,7 +366,10 @@ impl SegmentRegistry {
                     handoff_refs: 1,
                     persistent: false,
                 },
-            )
+            ) {
+                std::process::abort();
+            }
+            true
         }
     }
 
