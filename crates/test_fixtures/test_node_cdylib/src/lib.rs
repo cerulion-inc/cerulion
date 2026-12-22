@@ -418,6 +418,11 @@ impl RetainedOutput {
 /// statically linked copy of `cerulion_core` and `iceoryx2`, keeping the
 /// manager and publisher alive behind the returned opaque handle until
 /// `cerulion_test_drop_iox2_publisher` is called.
+///
+/// # Safety
+///
+/// `prefix_out` must be valid for writes of `prefix_cap` bytes and
+/// `prefix_len` must be a valid, aligned pointer to a `usize`.
 #[no_mangle]
 pub unsafe extern "C" fn cerulion_test_map_iox2_publisher(
     prefix_out: *mut u8,
@@ -455,6 +460,11 @@ pub unsafe extern "C" fn cerulion_test_map_iox2_publisher(
 }
 
 /// Drop the opaque handle returned by `cerulion_test_map_iox2_publisher`.
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer previously returned by
+/// `cerulion_test_map_iox2_publisher` and not yet dropped.
 #[no_mangle]
 pub unsafe extern "C" fn cerulion_test_drop_iox2_publisher(ptr: *mut std::ffi::c_void) {
     if !ptr.is_null() {

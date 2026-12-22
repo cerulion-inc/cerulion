@@ -604,7 +604,13 @@ pub(crate) fn advise_shm_pools_no_hugepage(_site: PoolAdviseSite, _shm_prefix: &
 /// Cerulion's own state ring (`/dev/shm/cer_rg_<hex>`) has no such suffix, so
 /// matching these excludes every iceoryx2 block under ANY prefix without ever
 /// touching the state ring.
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    test,
+    all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
+    )
+))]
 const ICEORYX2_SHM_SUFFIXES: &[&str] = &[
     ".data",
     ".dynamic",
@@ -647,7 +653,13 @@ fn iceoryx2_shm_dir() -> std::borrow::Cow<'static, str> {
 /// Parse every `MAP_SHARED` iceoryx2 shared-memory VMA in `maps_contents`
 /// under `shm_dir`, regardless of `global.prefix` or which linked copy of
 /// iceoryx2 mapped it. Pure helper (no I/O) so unit tests can pin it directly.
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    test,
+    all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
+    )
+))]
 pub(crate) fn all_iceoryx2_shm_vma_ranges_in_dir(
     maps_contents: &str,
     shm_dir: &str,
@@ -1141,7 +1153,6 @@ zzzz-yyyy rw-s 00000000 00:1f 11111    /dev/shm/iox2_bad
         assert_eq!(events.lock().unwrap().len(), 2);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn arm_time_iceoryx2_scan_matches_any_prefix_and_skips_state_ring() {
         let maps = "\
