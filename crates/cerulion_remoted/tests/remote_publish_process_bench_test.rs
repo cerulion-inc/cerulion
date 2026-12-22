@@ -655,7 +655,8 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
 
 #[derive(Clone, Copy, Debug)]
 enum Interrupt {
-    CtrlCDuringWait,
+    CtrlCGroupDuringWait,
+    CtrlCParentOnlyDuringWait,
     CtrlCMidPublish,
     KillGroupMidPublish,
     KillParentOnlyMidPublish,
@@ -664,7 +665,8 @@ enum Interrupt {
 impl Interrupt {
     fn label(self) -> &'static str {
         match self {
-            Interrupt::CtrlCDuringWait => "ctrl_c_during_wait",
+            Interrupt::CtrlCGroupDuringWait => "ctrl_c_group_during_wait",
+            Interrupt::CtrlCParentOnlyDuringWait => "ctrl_c_parent_only_during_wait",
             Interrupt::CtrlCMidPublish => "ctrl_c_mid_publish",
             Interrupt::KillGroupMidPublish => "sigkill_process_group_mid_publish",
             Interrupt::KillParentOnlyMidPublish => "sigkill_parent_only_mid_publish",
@@ -677,7 +679,8 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
         let robot = Robot::start(true);
         let home = desk_home();
         for interrupt in [
-            Interrupt::CtrlCDuringWait,
+            Interrupt::CtrlCGroupDuringWait,
+            Interrupt::CtrlCParentOnlyDuringWait,
             Interrupt::CtrlCMidPublish,
             Interrupt::KillGroupMidPublish,
             Interrupt::KillParentOnlyMidPublish,
@@ -686,11 +689,14 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 let case = interrupt.label();
                 let topic = topic_for(case, client, run);
                 let receipts_before = robot.receipt_count();
-                let during_wait = matches!(interrupt, Interrupt::CtrlCDuringWait);
-                let counter = if during_wait {
-                    ShmCounter::start_after(&topic, Duration::from_millis(2200))
+                let during_wait = matches!(
+                    interrupt,
+                    Interrupt::CtrlCGroupDuringWait | Interrupt::CtrlCParentOnlyDuringWait
+                );
+                let mut counter = if during_wait {
+                    None
                 } else {
-                    ShmCounter::start(&topic)
+                    Some(ShmCounter::start(&topic))
                 };
                 let (times, rate, wait) = if during_wait {
                     (6u64, 10.0f64, 6.0f64)
@@ -721,7 +727,10 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 } else {
-                    let first = counter.wait_for_first(Duration::from_secs(20));
+                    let first = counter
+                        .as_ref()
+                        .unwrap()
+                        .wait_for_first(Duration::from_secs(20));
                     if first.is_none() {
                         failures.push(format!(
                             "{case} {} run {run}: no first frame",
@@ -732,9 +741,14 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 let interrupted_at = Instant::now();
                 let mut child_note = String::new();
                 match interrupt {
-                    Interrupt::CtrlCDuringWait | Interrupt::CtrlCMidPublish => {
+                    Interrupt::CtrlCGroupDuringWait | Interrupt::CtrlCMidPublish => {
                         // A terminal Ctrl+C delivers SIGINT to the foreground process group.
                         signal(&format!("-{pid}"), "-INT");
+                    }
+                    Interrupt::CtrlCParentOnlyDuringWait => {
+                        // Parent-only SIGINT (e.g. kill -INT <pid>): documents that
+                        // cerulion-connectd does not receive SIGINT and continues.
+                        signal(&pid.to_string(), "-INT");
                     }
                     Interrupt::KillGroupMidPublish => {
                         signal(&format!("-{pid}"), "-KILL");
@@ -748,30 +762,37 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                         child_note = format!("connectd_children={kids:?} surviving={survivors:?}");
                     }
                 }
+                if during_wait {
+                    // Attach the subscriber AFTER SIGINT so cold relay handshake time
+                    // never races with the delayed subscriber.
+                    counter = Some(ShmCounter::start_after(&topic, Duration::from_millis(600)));
+                }
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
                 if during_wait {
-                    std::thread::sleep(Duration::from_secs(3));
+                    std::thread::sleep(Duration::from_secs(2));
                 } else {
                     std::thread::sleep(Duration::from_millis(900));
                 }
                 let receipts_after = robot.receipt_count();
-                let (frame_count, span, last_after_interrupt) = if during_wait {
-                    let got = verify_zero_frames_with_sentinel(&topic, counter);
-                    (got, 0, "none".to_string())
-                } else {
-                    let frames = counter.finish();
-                    let last = frames
-                        .last()
-                        .map(|l| {
-                            if *l >= interrupted_at {
-                                format!("{}", l.duration_since(interrupted_at).as_millis())
-                            } else {
-                                "before".to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| "none".to_string());
-                    (frames.len(), span_ms(&frames), last)
-                };
+                let counter = counter.unwrap();
+                let (frame_count, span, last_after_interrupt) =
+                    if matches!(interrupt, Interrupt::CtrlCGroupDuringWait) {
+                        let got = verify_zero_frames_with_sentinel(&topic, counter);
+                        (got, 0, "none".to_string())
+                    } else {
+                        let frames = counter.finish();
+                        let last = frames
+                            .last()
+                            .map(|l| {
+                                if *l >= interrupted_at {
+                                    format!("{}", l.duration_since(interrupted_at).as_millis())
+                                } else {
+                                    "before".to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| "none".to_string());
+                        (frames.len(), span_ms(&frames), last)
+                    };
                 eprintln!(
                     "[bench] case={case} client={} run={run} frames={frame_count} span_ms={span} receipts_delta={} last_frame_after_interrupt_ms={last_after_interrupt} exit={:?} {child_note} stderr={:?}",
                     client.label(),
@@ -782,7 +803,8 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 let reached_robot = receipts_after > receipts_before;
                 let ok = reached_robot
                     && match interrupt {
-                        Interrupt::CtrlCDuringWait => frame_count == 0,
+                        Interrupt::CtrlCGroupDuringWait => frame_count == 0,
+                        Interrupt::CtrlCParentOnlyDuringWait => frame_count <= 6,
                         Interrupt::KillGroupMidPublish => span <= 650,
                         _ => frame_count <= 6,
                     };

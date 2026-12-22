@@ -360,6 +360,7 @@ struct Rig {
     _dir: tempfile::TempDir,
     robot_ep: Endpoint,
     desk_ep: Endpoint,
+    estop_ep: Endpoint,
     proxy: UdpLinkProxy,
     desk_target: EndpointAddr,
     direct_target: EndpointAddr,
@@ -372,10 +373,11 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let robot_ep = disabled_endpoint([seed; 32]).await;
         let desk_ep = disabled_endpoint([seed.wrapping_add(0x40); 32]).await;
+        let estop_ep = disabled_endpoint([seed.wrapping_add(0x80); 32]).await;
         let (classify, ops) = build_ops_robot(
             dir.path(),
             *robot_ep.id().as_bytes(),
-            *desk_ep.id().as_bytes(),
+            &[*desk_ep.id().as_bytes(), *estop_ep.id().as_bytes()],
         );
         let robot_socks = loopback_of(&robot_ep.bound_sockets());
         let robot_v4 = *robot_socks
@@ -394,6 +396,7 @@ impl Rig {
             _dir: dir,
             robot_ep,
             desk_ep,
+            estop_ep,
             proxy,
             desk_target,
             direct_target,
@@ -412,11 +415,12 @@ impl Rig {
         .expect("dial ok")
     }
 
-    /// Call one verb on its own connection, bypassing the proxy.
+    /// Call one verb from a dedicated endpoint that only knows the direct
+    /// loopback address (never the proxy), so proxy impairment cannot delay it.
     async fn direct_call(&self, verb: &'static str, args: Value) -> Result<Value, String> {
         let conn = bounded(
             "direct dial",
-            dial(&self.desk_ep, self.direct_target.clone(), alpn::OPS),
+            dial(&self.estop_ep, self.direct_target.clone(), alpn::OPS),
         )
         .await
         .expect("direct dial ok");
@@ -429,10 +433,13 @@ impl Rig {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
+        // Close the robot endpoint first so any blackholed QUIC session drops its
+        // HoldReason::Session immediately, then assert serve_planes exits cleanly.
         self.robot_ep.close().await;
         self.desk_ep.close().await;
+        self.estop_ep.close().await;
         if let Some(server) = self.server.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+            let _ = bounded("server stop", server).await;
         }
     }
 }
@@ -671,6 +678,8 @@ async fn bench_estop_mid_publish_and_during_probe() {
             let rig = Rig::start(0x30 + (ci * 4 + run) as u8).await;
             let topic = topic_for(case, run);
             let during_probe = *case == "estop_during_probe";
+            let conn = rig.connect().await;
+            let t0 = Instant::now();
             let log = if during_probe {
                 FrameLog::start_after(&topic, Duration::from_millis(250))
             } else {
@@ -679,7 +688,6 @@ async fn bench_estop_mid_publish_and_during_probe() {
             if !during_probe {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let conn = rig.connect().await;
             let args = publish_args(&topic, 6, 10.0, if during_probe { 0.5 } else { 0.0 });
             let call_conn = conn.clone();
             let call =
@@ -687,9 +695,9 @@ async fn bench_estop_mid_publish_and_during_probe() {
 
             let engaged_at;
             if during_probe {
-                // Slow the link at 150 ms (while still waiting for the subscriber
-                // that attaches at 250 ms) so the 800 ms RTT probe is in flight
-                // when e-stop is engaged over a direct connection at 330 ms.
+                // Slow the proxy link at 150 ms (while still waiting for the subscriber
+                // that attaches at 250 ms) so the 800 ms RTT probe is in flight when
+                // e-stop is engaged via the dedicated direct endpoint at 330 ms.
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 rig.proxy.impair(400, 0);
                 tokio::time::sleep(Duration::from_millis(180)).await;
@@ -709,20 +717,24 @@ async fn bench_estop_mid_publish_and_during_probe() {
             rig.proxy.impair(0, 0);
 
             let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
+            let reply_at = Instant::now();
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let arrivals = if during_probe {
+            let (frame_count, after_estop) = if during_probe {
                 let got = verify_zero_frames_with_sentinel(&topic, log);
-                assert_eq!(got, 0, "e-stop during the probe must publish zero frames");
-                Vec::new()
+                (got, got)
             } else {
-                log.finish()
+                let arrivals = log.finish();
+                let after = arrivals.iter().filter(|t| **t > engaged_at).count();
+                (arrivals.len(), after)
             };
-            let after_estop = arrivals.iter().filter(|t| **t > engaged_at).count();
             eprintln!(
-                "[bench] case={case} run={run} frames={} frames_after_estop_sent={after_estop} estop_round_trip_ms={} reply={reply:?}",
-                arrivals.len(),
+                "[bench] case={case} run={run} frames={frame_count} frames_after_estop_sent={after_estop} estop_sent_at_ms={} estop_done_at_ms={} estop_round_trip_ms={} reply_at_ms={} reply={reply:?}",
+                ms_between(t0, engaged_at),
+                ms_between(t0, estop_done),
                 ms_between(engaged_at, estop_done),
+                ms_between(t0, reply_at),
             );
+            let arrivals_len = frame_count;
             let reply_text = format!("{reply:?}");
             assert!(
                 reply_text.contains("e-stop"),
@@ -730,12 +742,11 @@ async fn bench_estop_mid_publish_and_during_probe() {
             );
             if during_probe {
                 assert_eq!(
-                    arrivals.len(),
-                    0,
+                    arrivals_len, 0,
                     "e-stop during the probe must publish zero frames"
                 );
             } else {
-                assert!(arrivals.len() < 6, "e-stop mid-publish must stop early");
+                assert!(arrivals_len < 6, "e-stop mid-publish must stop early");
             }
             call_conn_close(&conn);
             rig.stop().await;
