@@ -187,10 +187,9 @@ const MIRROR_BUSY_DELAYS: [Duration; 7] = [
 ];
 
 /// The clock the busy-mirror retry budget is read from and its backoffs sleep
-/// on. Every constructor installs [`MirrorBusyClock::MONOTONIC`]. The budget's
-/// end is also the retry round trips' I/O deadline, which `bounded_round_trip`
-/// measures on the monotonic clock, so a clock whose `now` runs behind the
-/// monotonic one shortens that deadline.
+/// on. Every constructor installs [`MirrorBusyClock::MONOTONIC`]. Each attempt's
+/// control I/O deadline stays on [`ROUNDTRIP_TIMEOUT`] measured by
+/// `bounded_round_trip`; this clock bounds only Busy retry scheduling.
 #[derive(Debug, Clone, Copy)]
 struct MirrorBusyClock {
     now: fn() -> Instant,
@@ -1089,9 +1088,10 @@ impl NetdClient {
         let mut retries = 0;
         loop {
             let id = self.next_request_id();
-            // Keep the existing normal round-trip budget. Only a completed Busy
-            // reply starts the smaller absolute budget for all retry I/O/backoff.
-            let deadline = retry_deadline.unwrap_or_else(|| Instant::now() + ROUNDTRIP_TIMEOUT);
+            // Every attempt keeps the normal round-trip budget so an accepted
+            // retry can complete a cold WAN dial, pairing, and mirror setup.
+            // `retry_deadline` bounds only whether another Busy backoff runs.
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
             let response = self.bounded_round_trip(&request(id), deadline)?;
             if let Response::Error(error) = &response {
                 if error.id == Some(id) && is_transient_mirror_refusal(&error.error, &key) {
