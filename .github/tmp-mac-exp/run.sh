@@ -26,9 +26,13 @@ fi
 uptime | tee -a "$OUT_DIR/env.txt" || true
 
 # ---- PART A: standalone Rust sleep + pacing benchmark (no cerulion code) ----
-echo "=== PART A: sleep_bench ==="
-rustc -O "$EXP_DIR/sleep_bench.rs" -o "$OUT_DIR/sleep_bench"
-"$OUT_DIR/sleep_bench" | tee "$OUT_DIR/part_a_sleep_bench.txt"
+if [ "\${SKIP_PART_A:-0}" = "1" ]; then
+  echo "=== PART A: skipped (SKIP_PART_A=1, already captured in run 51097566858) ==="
+else
+  echo "=== PART A: sleep_bench ==="
+  rustc -O "$EXP_DIR/sleep_bench.rs" -o "$OUT_DIR/sleep_bench"
+  "$OUT_DIR/sleep_bench" | tee "$OUT_DIR/part_a_sleep_bench.txt"
+fi
 
 # Helper to create a clean detached worktree at a commit, sharing target dir for build speed
 WT_BASE="${WT_BASE:-/tmp/mac-exp-wt}"
@@ -52,7 +56,7 @@ git -C "$REPO_ROOT" worktree add --detach "$WT_BASE/b0" "$PR_SHA"
 (
   cd "$WT_BASE/b0"
   git apply "$EXP_DIR/overshoot_no_abort.patch"
-  cargo test --locked -p cerulion_remoted --lib --features iroh-remote     act_verbs::tests::measure_exact_500ms_overshoot_idle_and_loaded     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_b0_unchanged_overshoot.txt"
+  cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_exact_500ms_overshoot_idle_and_loaded     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_b0_unchanged_overshoot.txt"
 )
 
 # ---- PART B: yield_now pacing diagnosis patch on a03884e8 ----
@@ -62,13 +66,13 @@ git -C "$REPO_ROOT" worktree add --detach "$WT_BASE/b" "$PR_SHA"
   cd "$WT_BASE/b"
   git apply "$EXP_DIR/yield_pacing.patch"
   git apply "$EXP_DIR/overshoot_no_abort.patch"
-  cargo test --locked -p cerulion_remoted --lib --features iroh-remote     act_verbs::tests::measure_exact_500ms_overshoot_idle_and_loaded     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_b_yield_overshoot.txt"
+  cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_exact_500ms_overshoot_idle_and_loaded     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_b_yield_overshoot.txt"
 
   echo "=== PART B: yield_now lib tests ($RUNS runs) ===" | tee "$OUT_DIR/part_b_yield_lib_summary.txt"
   pass=0
   fail=0
   for i in $(seq 1 "$RUNS"); do
-    if cargo test --locked -p cerulion_remoted --lib --features iroh-remote       >"$OUT_DIR/part_b_yield_lib_$i.txt" 2>&1; then
+    if cargo test --locked -p cerulion_remoted --lib       >"$OUT_DIR/part_b_yield_lib_$i.txt" 2>&1; then
       pass=$((pass + 1))
       echo "run $i: PASS" | tee -a "$OUT_DIR/part_b_yield_lib_summary.txt"
     else
@@ -98,7 +102,7 @@ av.write_text(s[:idx] + "
 }
 ")
 PY
-  cargo test --locked -p cerulion_remoted --lib --features iroh-remote     act_verbs::tests::measure_watcher_stop_latency_a03884e8     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_a03884e8.txt"
+  cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_watcher_stop_latency_a03884e8     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_a03884e8.txt"
 )
 
 # ---- PART C2: watcher stop latency on main ----
@@ -119,7 +123,7 @@ av.write_text(s[:idx] + "
 }
 ")
 PY
-  cargo test --locked -p cerulion_remoted --lib --features iroh-remote     act_verbs::tests::measure_watcher_stop_latency_main     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_main.txt"
+  cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_watcher_stop_latency_main     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_main.txt"
 )
 
 echo "=== DONE ==="

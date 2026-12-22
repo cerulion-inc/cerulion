@@ -34,10 +34,11 @@ jobs:
           MAIN_SHA: 6945a4142216ea9ad45fcf7864173f2835814fd8
           PR_SHA: a03884e83968f0d325cb5467f598a161fef93a0c
           RUNS: "20"
+          SKIP_PART_A: "1"
         run: bash .github/tmp-mac-exp/run.sh
       - name: Compile-check recording test (ubuntu-latest)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --locked --no-run -p cerulion_remoted --test remote_publish_process_bench_test --features iroh-remote
+        run: cargo test --locked --no-run -p cerulion_remoted --test remote_publish_process_bench_test
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
