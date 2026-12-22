@@ -1,0 +1,45 @@
+name: guard wake checks
+
+on:
+  push:
+    branches: [tmp/guard-wake-checks]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ros:jazzy-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain deps
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt, clippy, tests
+        run: |
+          set -uo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          export CERULION_RMW_EXPECT_BINDINGS=system
+          mkdir -p logs
+          cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; echo "fmt rc=$?"
+          git diff --stat
+          cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/clippy-all.log 2>&1; echo "clippy all rc=$?"
+          cargo clippy -p rmw_cerulion -- -D warnings > logs/clippy-lib.log 2>&1; echo "clippy lib rc=$?"
+          cargo test -p rmw_cerulion -- --test-threads=1 > logs/test.log 2>&1; echo "test rc=$?"
+          grep -E "^test result|FAILED|panicked|failures:" logs/test.log | head -80
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guard-wake-checks
+          path: logs/
