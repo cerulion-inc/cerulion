@@ -827,8 +827,8 @@ fn tls_resize_fixture() -> &'static TlsResizeFixture {
         std::fs::create_dir_all(&dir).expect("create tls_resize fixture dir");
 
         for i in 1..=TLS_RESIZE_DSO_COUNT {
-            let src = dir.join(format!("libtls_repro_{i}.c"));
-            let so = dir.join(format!("libtls_repro_{i}.so"));
+            let src = dir.join(format!("tls_repro_{i}.c"));
+            let so = dir.join(format!("tls_repro_{i}.so"));
             std::fs::write(
                 &src,
                 format!(

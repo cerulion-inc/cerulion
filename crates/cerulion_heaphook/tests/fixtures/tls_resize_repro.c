@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i <= n; i++) {
         char path[512];
-        snprintf(path, sizeof(path), "%s/libtls_repro_%d.so", dir, i);
+        snprintf(path, sizeof(path), "%s/tls_repro_%d.so", dir, i);
         void *h = dlopen(path, RTLD_NOW);
         if (!h) {
             fprintf(stderr, "dlopen %s failed: %s\n", path, dlerror());
