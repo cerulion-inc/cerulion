@@ -5825,6 +5825,7 @@ pub(crate) fn default_actual_qos() -> ffi::rmw_qos_profile_t {
 // mutation; the parsed override set is handed in directly)
 // =====================================================================
 
+#[cfg(test)]
 mod slice_ceiling_tests {
     use super::*;
     use crate::ffi::introspection_cpp::{CppMessageMember, CppMessageMembers};
@@ -6212,6 +6213,82 @@ mod slice_ceiling_tests {
         );
         assert_eq!(slice_len_with_overrides(&colons, &narrowed).get(), 1024);
     }
+
+    /// A type newly listed in the slice ceiling table keeps history 12 when
+    /// no CERULION_RMW_SLICE_CEILING entry names it, and follows its slice
+    /// size (16 at 1 MiB) when one does, as 2.2.0 does for every type.
+    #[test]
+    fn a_newly_listed_type_keeps_history_12_only_without_an_override() {
+        let log = variable_bridge("rcl_interfaces__msg", "Log");
+        let none = SliceCeilingOverrides::default();
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, MaxSliceLen::const_new(1024 * 1024), &none),
+            12,
+            "rcl_interfaces/Log without an override keeps history 12"
+        );
+        let one_mib = SliceCeilingOverrides::parse("rcl_interfaces/Log:1048576");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, MaxSliceLen::const_new(1024 * 1024), &one_mib),
+            16,
+            "rcl_interfaces/Log with a 1 MiB override takes history 16, as on 2.2.0"
+        );
+        let other = SliceCeilingOverrides::parse("rcl_interfaces/ParameterEvent:1048576");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, MaxSliceLen::const_new(1024 * 1024), &other),
+            12,
+            "an override naming another type does not apply to rcl_interfaces/Log"
+        );
+        let graph_spelling = SliceCeilingOverrides::parse("rcl_interfaces/msg/Log:1048576");
+        assert_eq!(
+            ros_topic_history_depth_for_type(
+                &log,
+                MaxSliceLen::const_new(1024 * 1024),
+                &graph_spelling
+            ),
+            12,
+            "the rosidl pkg/msg/Type spelling is skipped by the parser, so no override applies"
+        );
+        let invalid = SliceCeilingOverrides::parse("rcl_interfaces/Log:0");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, MaxSliceLen::const_new(1024 * 1024), &invalid),
+            12,
+            "an invalid entry is skipped by the parser, so no override applies"
+        );
+        let big = SliceCeilingOverrides::parse("rcl_interfaces/Log:134217728");
+        assert_eq!(
+            ros_topic_history_depth_for_type(&log, MaxSliceLen::const_new(128 * 1024 * 1024), &big),
+            12,
+            "a 128 MiB override takes history 12 by slice size"
+        );
+    }
+
+    /// Every type in the newly listed history list keeps 12 without an
+    /// override; a type that is not in the list keeps the slice-size rule.
+    #[test]
+    fn every_newly_listed_type_keeps_history_12_and_other_types_follow_slice_size() {
+        let none = SliceCeilingOverrides::default();
+        assert_eq!(NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.len(), 18);
+        for name in NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES {
+            let (pkg, ty) = name.split_once('/').expect("pkg/Type");
+            let bridge = variable_bridge(&format!("{pkg}__msg"), ty);
+            assert_eq!(bridge.qualified_name(), *name);
+            assert_eq!(
+                ros_topic_history_depth_for_type(&bridge, MaxSliceLen::const_new(16 * 1024), &none),
+                12,
+                "{name} keeps history 12"
+            );
+        }
+        let string = variable_bridge("std_msgs__msg", "String");
+        assert_eq!(
+            ros_topic_history_depth_for_type(
+                &string,
+                MaxSliceLen::const_new(4 * 1024 * 1024),
+                &none
+            ),
+            16,
+            "std_msgs/String was listed before and keeps history 16"
+        );
+    }
 }
 
 /// The durability resolvers against hand-written verdicts: BEST_AVAILABLE by
@@ -6403,82 +6480,6 @@ mod reliability_resolution_tests {
             for _ in 0..3 {
                 assert_eq!(resolve_publisher_reliability(requested), first);
             }
-        }
-    }
-
-    mod history_depth_for_type_tests {
-        use super::*;
-
-        fn msl(bytes: u32) -> MaxSliceLen {
-            MaxSliceLen::try_new(bytes).expect("slice len")
-        }
-
-        /// A type newly listed in the slice ceiling table keeps history 12 when
-        /// no CERULION_RMW_SLICE_CEILING entry names it, and follows its slice
-        /// size (16 at 1 MiB) when one does, as 2.2.0 does for every type.
-        #[test]
-        fn a_newly_listed_type_keeps_history_12_only_without_an_override() {
-            let log = variable_bridge("rcl_interfaces__msg", "Log");
-            let none = SliceCeilingOverrides::default();
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &none),
-                12,
-                "rcl_interfaces/Log without an override keeps history 12"
-            );
-            let one_mib = SliceCeilingOverrides::parse("rcl_interfaces/Log:1048576");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &one_mib),
-                16,
-                "rcl_interfaces/Log with a 1 MiB override takes history 16, as on 2.2.0"
-            );
-            let other = SliceCeilingOverrides::parse("rcl_interfaces/ParameterEvent:1048576");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &other),
-                12,
-                "an override naming another type does not apply to rcl_interfaces/Log"
-            );
-            let graph_spelling = SliceCeilingOverrides::parse("rcl_interfaces/msg/Log:1048576");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &graph_spelling),
-                12,
-                "the rosidl pkg/msg/Type spelling is skipped by the parser, so no override applies"
-            );
-            let invalid = SliceCeilingOverrides::parse("rcl_interfaces/Log:0");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(1024 * 1024), &invalid),
-                12,
-                "an invalid entry is skipped by the parser, so no override applies"
-            );
-            let big = SliceCeilingOverrides::parse("rcl_interfaces/Log:134217728");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&log, msl(128 * 1024 * 1024), &big),
-                12,
-                "a 128 MiB override takes history 12 by slice size"
-            );
-        }
-
-        /// Every type in the newly listed history list keeps 12 without an
-        /// override; a type that is not in the list keeps the slice-size rule.
-        #[test]
-        fn every_newly_listed_type_keeps_history_12_and_other_types_follow_slice_size() {
-            let none = SliceCeilingOverrides::default();
-            assert_eq!(NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.len(), 18);
-            for name in NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES {
-                let (pkg, ty) = name.split_once('/').expect("pkg/Type");
-                let bridge = variable_bridge(&format!("{pkg}__msg"), ty);
-                assert_eq!(bridge.qualified_name(), *name);
-                assert_eq!(
-                    ros_topic_history_depth_for_type(&bridge, msl(16 * 1024), &none),
-                    12,
-                    "{name} keeps history 12"
-                );
-            }
-            let string = variable_bridge("std_msgs__msg", "String");
-            assert_eq!(
-                ros_topic_history_depth_for_type(&string, msl(4 * 1024 * 1024), &none),
-                16,
-                "std_msgs/String was listed before and keeps history 16"
-            );
         }
     }
 }
