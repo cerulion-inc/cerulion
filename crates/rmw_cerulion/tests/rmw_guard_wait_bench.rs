@@ -408,3 +408,95 @@ fn subs_and_guards_bench() {
         let _ = rmw_shutdown(context);
     }
 }
+
+#[test]
+#[ignore]
+fn subs_and_guards_idle_only_bench() {
+    const SUBS: usize = 50;
+    const GUARDS: usize = 10;
+    let idle_secs: u64 = std::env::var("CERULION_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let idle_dur = Duration::from_secs(idle_secs);
+    unsafe {
+        let context = Box::into_raw(Box::new(ffi::rmw_context_t::default()));
+        let init_opts = ffi::rmw_init_options_t::default();
+        assert_eq!(rmw_init(&init_opts, context), RMW_RET_OK);
+        let name = std::ffi::CString::new("bench_idle_node").unwrap();
+        let ns = std::ffi::CString::new("/").unwrap();
+        let node = rmw_create_node(context, name.as_ptr(), ns.as_ptr());
+        assert!(!node.is_null());
+        let ws = rmw_create_wait_set(context, 0);
+        assert!(!ws.is_null());
+        let ts = point_type_support();
+        let qos = ffi::rmw_qos_profile_t::default();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let mut subs = Vec::new();
+        let mut pubs = Vec::new();
+        for i in 0..SUBS {
+            let topic = std::ffi::CString::new(format!("/guard_wait_idle_bench/s{i}")).unwrap();
+            let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+            let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+            assert!(!s.is_null() && !p.is_null());
+            subs.push(s);
+            pubs.push(p);
+        }
+        let guards: Vec<_> = (0..GUARDS)
+            .map(|_| rmw_create_guard_condition(context))
+            .collect();
+
+        let short = ffi::rmw_time_t {
+            sec: 0,
+            nsec: 100_000_000,
+        };
+        let wait_short = || {
+            let mut sp: Vec<*mut c_void> = subs.iter().map(|s| (**s).data).collect();
+            let mut sa = ffi::rmw_subscriptions_t {
+                subscriber_count: sp.len(),
+                subscribers: sp.as_mut_ptr(),
+            };
+            let mut gp: Vec<*mut c_void> = guards.iter().map(|g| (**g).data).collect();
+            let mut ga = ffi::rmw_guard_conditions_t {
+                guard_condition_count: gp.len(),
+                guard_conditions: gp.as_mut_ptr(),
+            };
+            rmw_wait(
+                &mut sa,
+                &mut ga,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws,
+                &short,
+            )
+        };
+        let cpu0 = thread_cpu_ns();
+        let wall0 = Instant::now();
+        let mut calls = 0u64;
+        while wall0.elapsed() < idle_dur {
+            assert_eq!(wait_short(), ffi::RMW_RET_TIMEOUT);
+            calls += 1;
+        }
+        let cpu = thread_cpu_ns() - cpu0;
+        let wall = wall0.elapsed().as_nanos() as u64;
+        println!(
+            "BENCH case=d_idle_long subs={SUBS} guards={GUARDS} calls={calls} wall_us={} thread_cpu_us={} cpu_pct={:.4}",
+            wall / 1_000,
+            cpu / 1_000,
+            100.0 * cpu as f64 / wall as f64
+        );
+
+        let _ = rmw_destroy_wait_set(ws);
+        for (s, p) in subs.iter().zip(&pubs) {
+            let _ = rmw_destroy_subscription(node, *s);
+            let _ = rmw_destroy_publisher(node, *p);
+        }
+        for g in &guards {
+            let _ = rmw_destroy_guard_condition(*g);
+        }
+        let _ = rmw_destroy_node(node);
+        let _ = rmw_shutdown(context);
+    }
+}

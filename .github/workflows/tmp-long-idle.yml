@@ -1,0 +1,120 @@
+name: Tmp Long Idle Bench (60s x 10 pairs, main 6945a414 vs fix 60c9a1da)
+
+on:
+  push:
+    branches: [tmp/guard-wake-long-idle]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  long-idle:
+    name: Long idle 50 subs + 10 guards (60s x 10 pairs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both commits with identical bench file and run 10 alternating 60s pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOGS="${RUNNER_TEMP}/long-idle-logs"
+          mkdir -p "$LOGS"
+
+          MAIN_SHA="6945a414"
+          FIX_SHA="60c9a1da4096375cf5f81dfd286d7afc85fd1a2c"
+          BENCH_SRC="$(pwd)/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs"
+
+          git worktree add --detach /tmp/wt-main "$MAIN_SHA"
+          git worktree add --detach /tmp/wt-fix  "$FIX_SHA"
+          cp -f "$BENCH_SRC" /tmp/wt-main/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs
+          cp -f "$BENCH_SRC" /tmp/wt-fix/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs
+
+          {
+            echo "=== PROVENANCE ==="
+            echo "main HEAD: $(git -C /tmp/wt-main rev-parse HEAD)  tree: $(git -C /tmp/wt-main rev-parse 'HEAD^{tree}')"
+            echo "fix  HEAD: $(git -C /tmp/wt-fix  rev-parse HEAD)  tree: $(git -C /tmp/wt-fix  rev-parse 'HEAD^{tree}')"
+            echo "bench sha256 (main): $(sha256sum /tmp/wt-main/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs)"
+            echo "bench sha256 (fix ): $(sha256sum /tmp/wt-fix/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs)"
+            echo "runner cpu:"
+            lscpu | grep -E 'Model name|CPU\(s\):' || true
+          } | tee "$LOGS/provenance.txt"
+
+          (cd /tmp/wt-main && cargo test --locked -p rmw_cerulion --release --test rmw_guard_wait_bench --no-run --message-format=json) > "$LOGS/build-main.json" 2> "$LOGS/build-main.stderr"
+          MAIN_BIN=$(python3 -c 'import json,sys; print([d["executable"] for l in open(sys.argv[1]) if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_guard_wait_bench" and d.get("executable")][-1])' "$LOGS/build-main.json")
+
+          (cd /tmp/wt-fix && cargo test --locked -p rmw_cerulion --release --test rmw_guard_wait_bench --no-run --message-format=json) > "$LOGS/build-fix.json" 2> "$LOGS/build-fix.stderr"
+          FIX_BIN=$(python3 -c 'import json,sys; print([d["executable"] for l in open(sys.argv[1]) if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rmw_guard_wait_bench" and d.get("executable")][-1])' "$LOGS/build-fix.json")
+
+          {
+            echo "MAIN_BIN=$MAIN_BIN  $(sha256sum "$MAIN_BIN" | awk '{print $1}')"
+            echo "FIX_BIN=$FIX_BIN   $(sha256sum "$FIX_BIN" | awk '{print $1}')"
+          } | tee -a "$LOGS/provenance.txt"
+
+          run_sample() {
+            local pair="$1" order="$2" which="$3" bin="$4"
+            rm -rf /tmp/iceoryx2 /dev/shm/iox2_* 2>/dev/null || true
+            local out="$LOGS/pair-${pair}-${which}.log"
+            CERULION_IDLE_SECS=60 "$bin" --ignored --exact --nocapture --test-threads=1 subs_and_guards_idle_only_bench > "$out" 2>&1
+            local line
+            line=$(grep 'BENCH case=d_idle_long' "$out")
+            echo "pair=$pair order=$order build=$which $line" | tee -a "$LOGS/samples.txt"
+          }
+
+          for p in $(seq 1 10); do
+            if [ $((p % 2)) -eq 1 ]; then
+              run_sample "$p" "main_first" "main" "$MAIN_BIN"
+              run_sample "$p" "main_first" "fix"  "$FIX_BIN"
+            else
+              run_sample "$p" "fix_first" "fix"  "$FIX_BIN"
+              run_sample "$p" "fix_first" "main" "$MAIN_BIN"
+            fi
+          done
+
+          python3 - "$LOGS/samples.txt" <<'PY' | tee "$LOGS/summary.txt"
+          import re, statistics, sys
+          rows = []
+          for line in open(sys.argv[1]):
+              kv = dict(re.findall(r"(w+)=([^s]+)", line))
+              rows.append(kv)
+          by_pair = {}
+          for r in rows:
+              by_pair.setdefault(int(r["pair"]), {})[r["build"]] = r
+          main_pcts, fix_pcts, main_us, fix_us = [], [], [], []
+          higher = 0
+          print("=== ALL 10 PAIRS (20 SAMPLES) ===")
+          for p in sorted(by_pair):
+              m, f = by_pair[p]["main"], by_pair[p]["fix"]
+              mp, fp = float(m["cpu_pct"]), float(f["cpu_pct"])
+              mu, fu = int(m["thread_cpu_us"]), int(f["thread_cpu_us"])
+              main_pcts.append(mp); fix_pcts.append(fp)
+              main_us.append(mu); fix_us.append(fu)
+              if fp > mp:
+                  higher += 1
+              print(f"pair {p:2d} ({m['order']:10s}): main={mu:6d} us ({mp:.4f}%)  fix={fu:6d} us ({fp:.4f}%)  delta={fp-mp:+.4f} pp")
+          m_med_pct = statistics.median(main_pcts)
+          f_med_pct = statistics.median(fix_pcts)
+          m_med_us = statistics.median(main_us)
+          f_med_us = statistics.median(fix_us)
+          diff_pp = f_med_pct - m_med_pct
+          print("=== SUMMARY ===")
+          print(f"main median: {m_med_us:.1f} us ({m_med_pct:.4f}% of 1 core)")
+          print(f"fix  median: {f_med_us:.1f} us ({f_med_pct:.4f}% of 1 core)")
+          print(f"median diff (fix - main): {diff_pp:+.4f} percentage points ({f_med_us - m_med_us:+.1f} us)")
+          print(f"pairs where fix > main: {higher}/10")
+          print(f"bar (<= +0.03 pp): {'PASS' if diff_pp <= 0.03 else 'EXCEEDS BAR'}")
+          PY
+      - name: Upload long-idle logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guard-wake-long-idle
+          path: ${{ runner.temp }}/long-idle-logs
