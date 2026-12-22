@@ -119,7 +119,6 @@ jobs:
           ls -la /opt/homebrew/bin/rustup; cat /opt/homebrew/bin/rustup
 
           echo; echo "=== brew install from the temporary local tap (fixed archive) ==="
-          run brew tap-new --no-git local/placeholder >/dev/null 2>&1 || true
           TAPDIR="$(brew --repository)/Library/Taps/local/homebrew-cerulion-check"
           mkdir -p "$TAPDIR/Formula"
           cp "$RUNNER_TEMP/taps/fixed/homebrew-cerulion-local/Formula/cerulion.rb" "$TAPDIR/Formula/cerulion.rb"
