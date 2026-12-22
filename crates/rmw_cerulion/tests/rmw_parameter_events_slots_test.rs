@@ -1216,3 +1216,123 @@ fn thirty_third_rosout_publisher_fails_with_topic_and_limit_in_rmw_error() {
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
+
+// =====================================================================
+// Opening a service that 2.2.0 created.
+//
+// 2.2.0 treats rcl_interfaces/Log, rcl_interfaces/ParameterEvent and the
+// other types this PR lists as unlisted (128 MiB slices), so an rmw
+// endpoint in 2.2.0 creates their topics with history 12 and a subscriber
+// buffer ceiling of 16 (and iceoryx2's default 8 subscriber slots). A
+// process running this build must still open such a service.
+// =====================================================================
+
+/// The history and buffer ceiling 2.2.0 creates for an unlisted type.
+const V220_UNLISTED_HISTORY: usize = 12;
+const V220_UNLISTED_BUFFER: usize = 16;
+const V220_UNLISTED_SLICE: u32 = 128 * 1024 * 1024;
+
+unsafe fn transient_local_depth_1000_qos() -> ffi::rmw_qos_profile_t {
+    let mut qos = default_qos();
+    qos.depth = 1000;
+    qos.durability = ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL;
+    qos
+}
+
+/// Creates the topic the way a 2.2.0 rmw endpoint creates a topic of an
+/// unlisted type, and keeps the service alive through a holder.
+unsafe fn create_v220_unlisted_service(
+    topic: &str,
+) -> (
+    cerulion_core::transport::publisher::CerulionPublisher,
+    cerulion_core::transport::subscriber::CerulionSubscriber,
+) {
+    let rt = rmw_cerulion::runtime::runtime().expect("runtime");
+    let mut cfg = rt.transport.default_topic_config();
+    cfg.subscriber_max_buffer_size = V220_UNLISTED_BUFFER;
+    cfg.create_publisher_floor = Some(32);
+    cfg.create_subscriber_floor = Some(8);
+    cfg.create_history_floor = Some(V220_UNLISTED_HISTORY);
+    let msl = cerulion_core::wire::MaxSliceLen::try_new(V220_UNLISTED_SLICE).expect("slice len");
+    let creator = rt
+        .transport
+        .create_publisher_with_topic_config(topic, msl, 0, cfg)
+        .expect("create the 2.2.0-shaped service");
+    let holder = rt
+        .transport
+        .create_subscriber_open_only(topic)
+        .expect("service holder");
+    (creator, holder)
+}
+
+unsafe fn assert_publisher_opens_v220_service(
+    topic: &str,
+    ts: *const ffi::rosidl_message_type_support_t,
+) {
+    let suffix = unique_suffix();
+    let (_, node) = setup_node(&format!("v220_pub_{suffix}"));
+    let (_creator, _holder) = create_v220_unlisted_service(topic);
+    let qos = transient_local_depth_1000_qos();
+    let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+    let ctopic = CString::new(topic).expect("topic");
+    let publisher = rmw_create_publisher(node, ts, ctopic.as_ptr(), &qos, &opts);
+    let err = ffi::last_rcl_error_text();
+    eprintln!(
+        "V220_OPEN publisher {topic}: created={} error={err:?}",
+        !publisher.is_null()
+    );
+    assert!(
+        !publisher.is_null(),
+        "a TRANSIENT_LOCAL depth-1000 publisher must open {topic} created by 2.2.0 (history {V220_UNLISTED_HISTORY}, buffer {V220_UNLISTED_BUFFER}); error: {err:?}"
+    );
+    assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+unsafe fn assert_subscription_opens_v220_service(
+    topic: &str,
+    ts: *const ffi::rosidl_message_type_support_t,
+) {
+    let suffix = unique_suffix();
+    let (_, node) = setup_node(&format!("v220_sub_{suffix}"));
+    let (_creator, _holder) = create_v220_unlisted_service(topic);
+    let qos = transient_local_depth_1000_qos();
+    let opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+    let ctopic = CString::new(topic).expect("topic");
+    let subscription = rmw_create_subscription(node, ts, ctopic.as_ptr(), &qos, &opts);
+    let err = ffi::last_rcl_error_text();
+    eprintln!(
+        "V220_OPEN subscription {topic}: created={} error={err:?}",
+        !subscription.is_null()
+    );
+    assert!(
+        !subscription.is_null(),
+        "a TRANSIENT_LOCAL depth-1000 subscription must open {topic} created by 2.2.0 (history {V220_UNLISTED_HISTORY}, buffer {V220_UNLISTED_BUFFER}); error: {err:?}"
+    );
+    assert_eq!(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+}
+
+#[test]
+#[serial]
+fn rosout_publisher_opens_a_service_created_by_220() {
+    unsafe { assert_publisher_opens_v220_service("/rosout", log_ts()) }
+}
+
+#[test]
+#[serial]
+fn rosout_subscription_opens_a_service_created_by_220() {
+    unsafe { assert_subscription_opens_v220_service("/rosout", log_ts()) }
+}
+
+#[test]
+#[serial]
+fn parameter_events_publisher_opens_a_service_created_by_220() {
+    unsafe { assert_publisher_opens_v220_service("/parameter_events", parameter_event_ts()) }
+}
+
+#[test]
+#[serial]
+fn parameter_events_subscription_opens_a_service_created_by_220() {
+    unsafe { assert_subscription_opens_v220_service("/parameter_events", parameter_event_ts()) }
+}
