@@ -2631,6 +2631,103 @@ mod tests {
     }
 
     #[test]
+    fn shared_lane_back_to_back_sibling_waits_before_first_take_preserve_all_units() {
+        // Two back-to-back waits on worker 0 (k=8 and k=10) both report [A, B]
+        // ready before worker 5 issues its first B take (k=12) since worker 5's
+        // last wait (k=5), followed by a second B take (k=13) from the sibling
+        // ready queue without worker 5 waiting again. Both B takes are
+        // non-empty and must consume the two unmatched B entries on waits 8
+        // and 10 instead of collapsing k=13 onto wait 8 and dropping wait 10's
+        // B unit.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let waits = [
+            wait(1, 0, RMW_RET_OK, &[A]),
+            wait(3, 5, RMW_RET_OK, &[B]),
+            wait(5, 5, RMW_RET_OK, &[A, B]),
+            wait(8, 0, RMW_RET_OK, &[A, B]),
+            wait(10, 0, RMW_RET_OK, &[A, B]),
+        ];
+        let takes = [
+            take(2, 0, A),
+            take(4, 5, B),
+            take(6, 5, A),
+            take(7, 0, B),
+            take(9, 0, A),
+            take(11, 0, A),
+            take(12, 5, B),
+            take(13, 5, B),
+        ];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(matched.get(&12), Some(&8));
+        assert_eq!(
+            matched.get(&13),
+            Some(&10),
+            "second B take must consume wait(10)'s unmatched B entry"
+        );
+
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (2, vec![A]),
+                (4, vec![B]),
+                (6, vec![A]),
+                (7, vec![B]),
+                (9, vec![A]),
+                (11, vec![A]),
+                (12, vec![B]),
+                (13, vec![B]),
+            ]
+        );
+
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        let mut delivered = Vec::new();
+        loop {
+            match gate.wait_turn_for(0, 0, |_| panic!("no stall")) {
+                Turn::Serve(idx) => {
+                    for &ent in &s.units[idx].ready {
+                        let name = if ent == A { "sub:/a#0" } else { "sub:/b#0" };
+                        let served = tq.serve(Some(0), ent, TakeKind::Message, name);
+                        assert!(served.mismatch.is_none(), "{served:?}");
+                        let rec = served.rec.expect("take");
+                        gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+                        delivered.push((ent, rec.k));
+                    }
+                }
+                Turn::Exhausted => break,
+                other => panic!("unexpected turn {other:?}"),
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (A, 2),
+                (B, 4),
+                (A, 6),
+                (B, 7),
+                (A, 9),
+                (A, 11),
+                (B, 12),
+                (B, 13),
+            ]
+        );
+        assert_eq!(gate.served(), s.units.len());
+        assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
     fn shared_lane_guarded_drain_retires_subscription_preserving_guard_and_supports_second_callback(
     ) {
         // Worker 0 waits A at k=10 and takes A at k=11; sibling wait(12)
