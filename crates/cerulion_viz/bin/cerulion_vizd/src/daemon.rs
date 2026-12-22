@@ -281,7 +281,7 @@ pub const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
 /// A topic's resolved schema + archetype (computed ONCE from the first decodable
 /// frame — a topic's schema is stable).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Resolved {
     /// The qualified schema name (`pkg/Type`).
     schema: String,
@@ -319,6 +319,10 @@ struct TopicStat {
     /// Whether the once-per-topic local recipe-3 custom-type warning has been
     /// emitted for this tap.
     local_recipe3_warned: bool,
+    /// Walker generation at which [`Self::resolved`] was last verified against a
+    /// live frame. When the walker has not been replaced (`resolved_walker_gen ==
+    /// current_gen`), already-resolved topics skip per-frame re-resolution.
+    resolved_walker_gen: u64,
     /// The ORIGIN ROBOT whose data THIS tap carries.
     ///
     /// Written only through [`DaemonState::set_origin_robot`], which releases the
@@ -1442,6 +1446,21 @@ impl Absorbed {
 impl SeedState {
     /// Fold `incoming` into [`docs`](Self::docs), keeping only what is genuinely
     /// NEW, and report what changed.
+    /// Record incoming schema docs in the session-wide history so any
+    /// later definition conflict invalidates recipe-3 decoding for the
+    /// affected type closure until the viewer restarts.
+    fn record_historical(&mut self, incoming: Vec<SchemaDoc>) -> bool {
+        let mut changed = false;
+        for doc in incoming {
+            if !self.historical_docs.contains(&doc) {
+                self.historical_docs.push(doc);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Merge `incoming` schema docs into the held set.
     ///
     /// "New" is by QUALIFIED NAME, with a byte-different text for a name already
     /// held counting as new and REPLACING it. Replacing rather than ignoring is
@@ -1461,17 +1480,6 @@ impl SeedState {
     /// A merge is REVERSIBLE: every replacement records the incumbent in
     /// [`Absorbed::previous`] so [`rollback`](Self::rollback) can restore it when
     /// the rebuilt walker refuses the replacement.
-    fn record_historical(&mut self, incoming: Vec<SchemaDoc>) -> bool {
-        let mut changed = false;
-        for doc in incoming {
-            if !self.historical_docs.contains(&doc) {
-                self.historical_docs.push(doc);
-                changed = true;
-            }
-        }
-        changed
-    }
-
     fn absorb(&mut self, incoming: Vec<SchemaDoc>) -> Absorbed {
         let mut out = Absorbed::default();
         for doc in incoming {
@@ -1601,6 +1609,10 @@ struct Ctx {
     /// the write lock to install a rebuilt walker. Distinct from the render
     /// worker's own walker (grown in lockstep via `SeedState::pending_worker_swap`).
     walker: Arc<RwLock<Arc<VizWalker>>>,
+    /// Monotonic generation bumped every time [`Self::walker`] is replaced, so
+    /// the poll loop re-checks already-resolved topics on their next frame
+    /// without adding per-frame work while the walker is unchanged.
+    walker_gen: Arc<AtomicU64>,
     /// The growable schema universe + the poll-thread→worker walker-swap handoff
     /// (remote arm). The poll thread takes this lock BRIEFLY every
     /// iteration (to take a pending swap), so it is held only for the fast
@@ -2428,6 +2440,12 @@ impl Ctx {
         Arc::clone(&self.walker.read().unwrap())
     }
 
+    fn walker_snapshot_with_gen(&self) -> (Arc<VizWalker>, u64) {
+        let guard = self.walker.read().unwrap();
+        let gen = self.walker_gen.load(Ordering::Acquire);
+        (Arc::clone(&guard), gen)
+    }
+
     /// `schemas`: fold caller-supplied definitions into the daemon's
     /// schema universe, so a type NEITHER the built-in corpus NOR the bridge
     /// config's `msg_dirs` covers becomes decodable and renderable.
@@ -2689,7 +2707,11 @@ impl Ctx {
             seed.pending_worker_swap = Some((*arc).clone());
         }
         // Install the resolution walker for status/list/attach + the poll thread.
-        *self.walker.write().unwrap() = Arc::clone(&arc);
+        {
+            let mut guard = self.walker.write().unwrap();
+            *guard = Arc::clone(&arc);
+            self.walker_gen.fetch_add(1, Ordering::Release);
+        }
         (arc, absorbed)
     }
 
@@ -2760,7 +2782,7 @@ impl Ctx {
         let walker = if self.walker_snapshot().schema_hash_for(&name).is_some() {
             self.walker_snapshot()
         } else {
-            // NO retry hint on the schema-fetch half — the catalog already named
+            // NO retry hint on the schema-fetch half: the catalog already named
             // the producing robot, so the robot IS discovered and a schema miss is not a
             // discovery-convergence problem (the convergence wait's own decision for the second,
             // robot-scoped `query_schema` in `netd_resolve_topic_schema`). Re-asking would
@@ -2788,12 +2810,13 @@ impl Ctx {
         let Some(r4_hash) = walker.schema_hash_for(&name) else {
             return Err(AttachError::from(format!(
                 "fetched schema '{name}' from robot '{robot}' but could not resolve its wire hash \
-                 (the served `.msg` closure failed to parse, or was YAML-encoded — the viz daemon \
+                 (the served `.msg` closure failed to parse, or was YAML-encoded: the viz daemon \
                  seeds only `.msg` types)"
             )));
         };
         let r3_hash = walker.recipe3_hash_for(&name);
-        match select_remote_demand_hash(r4_hash, r3_hash, catalog_hash) {
+        let excluded_r3_hash = walker.excluded_recipe3_hash_for(&name);
+        match select_remote_demand_hash(r4_hash, r3_hash, excluded_r3_hash, catalog_hash) {
             SelectedDemandHash::Recipe4(hash) => Ok((name, hash)),
             SelectedDemandHash::Recipe3(hash) => {
                 // Recipe 3 folds only fixed-size direct/fixed-array nested types.
@@ -2803,6 +2826,12 @@ impl Ctx {
                     .map_err(AttachError::from)?;
                 Ok((name, hash))
             }
+            SelectedDemandHash::ConflictedRecipe3 => Err(AttachError::from(format!(
+                "'{name}' from robot '{robot}' can't be shown because this viewer has received two \
+                 different definitions of it, or of a type inside it, and Cerulion 2.1.0 messages \
+                 don't say which one they use. Use the same message definitions everywhere, then \
+                 restart the viewer."
+            ))),
         }
     }
 
@@ -2850,7 +2879,7 @@ impl Ctx {
     /// name.
     ///
     /// The "no type for this topic" answer is an ABSENCE CLAIM, so it rides
-    /// the same gate as `attach_resolving_remote` — one hop over, and the same
+    /// the same gate as `attach_resolving_remote`, one hop over, and the same
     /// defect class. Two things were wrong before: an unconverged gather licensed a
     /// terminal verdict, AND `catalog_resolve_error` asserts the robot "serves a
     /// catalog" even when the gather came back EMPTY (no catalog at all), which is a
@@ -2858,8 +2887,8 @@ impl Ctx {
     ///
     /// It answers in ONE round trip and, when the answer does not name a type
     /// for THIS topic, attaches a [`RetryHint`] so the client can decide whether to keep
-    /// asking. The predicate is the SEAM's question — "did this robot's catalog name a
-    /// type for this topic" — not "was the gather empty": on a two-robot LAN where A has
+    /// asking. The predicate is the SEAM's question ("did this robot's catalog name a
+    /// type for this topic"), not "was the gather empty": on a two-robot LAN where A has
     /// answered, netd reports `Settled` and a NON-empty gather while B's topics are
     /// still undiscovered, and that answer is a snapshot, not a verdict about the future.
     fn catalog_resolve_type(
@@ -2896,7 +2925,7 @@ impl Ctx {
         }
     }
 
-    /// The transient path for [`Self::catalog_resolve_type`] — GET the catalog
+    /// The transient path for [`Self::catalog_resolve_type`]: GET the catalog
     /// over vizd's OWN zenoh session (the fallback when netd is unreachable).
     fn catalog_resolve_type_transient(
         &self,
@@ -8089,20 +8118,24 @@ fn maybe_warn_local_recipe3(
 enum SelectedDemandHash {
     Recipe4(u64),
     Recipe3(u64),
+    ConflictedRecipe3,
 }
 
 /// Choose the single `schema_hash` to demand from `netd` for a remote topic.
 /// Uses the robot catalog's `schema_hash` only when it is nonzero and equals
-/// our local recipe-4 or recipe-3 hash for that type; otherwise falls back to
-/// our recipe-4 hash without ever retrying a second hash.
+/// our local recipe-4 or recipe-3 hash for that type; refuses if it matches an
+/// excluded (conflicted) recipe-3 hash; otherwise falls back to our recipe-4
+/// hash without ever retrying a second hash.
 fn select_remote_demand_hash(
     r4_hash: u64,
     r3_hash: Option<u64>,
+    excluded_r3_hash: Option<u64>,
     catalog_hash: Option<u64>,
 ) -> SelectedDemandHash {
     match catalog_hash {
         Some(h) if h != 0 && h == r4_hash => SelectedDemandHash::Recipe4(r4_hash),
         Some(h) if h != 0 && r3_hash == Some(h) => SelectedDemandHash::Recipe3(h),
+        Some(h) if h != 0 && excluded_r3_hash == Some(h) => SelectedDemandHash::ConflictedRecipe3,
         _ => SelectedDemandHash::Recipe4(r4_hash),
     }
 }
@@ -9076,7 +9109,7 @@ fn resolve_from_frame(
     };
     // Decode by HASH, not by `qname`: for recipe 4 two identities can share a
     // qualified name and only the hash picks the frame's own layout. Recipe 3
-    // is the exception — `VizWalker::walk_by_hash` tries recipe 4 by hash first
+    // is the exception: `VizWalker::walk_by_hash` tries recipe 4 by hash first
     // and falls back to `qname` only for unambiguous, non-conflicted recipe-3
     // hashes.
     let fv = walker
@@ -9252,22 +9285,51 @@ fn seed_name_resolution(
     archetype
 }
 
+fn undecodable_report_for_walker(
+    walker: &VizWalker,
+    diagnosis: &UnknownHashDiagnosis,
+) -> UndecodableReport {
+    if let Some(excluded_name) = walker.excluded_recipe3_name_for_hash(diagnosis.wire_hash()) {
+        return UndecodableReport {
+            reason: "schema_version_skew".to_string(),
+            schema_hash: format!("0x{:016X}", diagnosis.wire_hash()),
+            schema: Some(excluded_name.to_string()),
+            local_schema_hash: walker
+                .schema_hash_for(excluded_name)
+                .map(|h| format!("0x{h:016X}")),
+            detail: format!(
+                "'{excluded_name}' stopped showing because this viewer has received two different \
+                 definitions of it, or of a type inside it, and Cerulion 2.1.0 messages don't say \
+                 which one they use. Use the same message definitions everywhere, then restart \
+                 the viewer."
+            ),
+        };
+    }
+    undecodable_report(diagnosis)
+}
+
 fn resolve_from_first_frame(
     stat: &mut TopicStat,
     walker: &VizWalker,
+    walker_gen: u64,
     first: Option<&[u8]>,
     topic: &str,
 ) -> bool {
-    if stat.resolved.is_some() && !stat.archetype_from_name {
+    if stat.resolved.is_some()
+        && !stat.archetype_from_name
+        && stat.resolved_walker_gen == walker_gen
+    {
         return false;
     }
     let Some(first) = first else {
         return false;
     };
+    let was_resolved = stat.resolved.clone();
+    let was_seeded = stat.archetype_from_name;
     let candidate = stat.pinned_schema.clone();
     let outcome = resolve_from_frame(walker, first, candidate.as_deref());
-    record_resolution(stat, topic, &outcome);
-    outcome.is_ok()
+    record_resolution_with_walker(stat, walker, walker_gen, topic, &outcome);
+    was_seeded || stat.resolved != was_resolved
 }
 
 fn record_resolution(
@@ -9283,7 +9345,42 @@ fn record_resolution(
             report_schema_hash_resolved(&mut stat.unknown_hash, DiagnosisVantage::Resolver, topic);
         }
         Err(ResolveFailure::UnknownHash(diagnosis)) => {
+            stat.resolved = None;
+            stat.archetype_from_name = false;
             stat.undecodable = Some(undecodable_report(diagnosis));
+            report_unknown_schema_hash(
+                &mut stat.unknown_hash,
+                DiagnosisVantage::Resolver,
+                topic,
+                diagnosis,
+            );
+        }
+        Err(ResolveFailure::NoFrame)
+        | Err(ResolveFailure::ShortHeader)
+        | Err(ResolveFailure::Decode(_)) => {}
+    }
+}
+
+fn record_resolution_with_walker(
+    stat: &mut TopicStat,
+    walker: &VizWalker,
+    walker_gen: u64,
+    topic: &str,
+    outcome: &Result<Resolved, ResolveFailure>,
+) {
+    match outcome {
+        Ok(r) => {
+            stat.undecodable = None;
+            stat.resolved = Some(r.clone());
+            stat.archetype_from_name = false;
+            stat.resolved_walker_gen = walker_gen;
+            report_schema_hash_resolved(&mut stat.unknown_hash, DiagnosisVantage::Resolver, topic);
+        }
+        Err(ResolveFailure::UnknownHash(diagnosis)) => {
+            stat.resolved = None;
+            stat.archetype_from_name = false;
+            stat.resolved_walker_gen = walker_gen;
+            stat.undecodable = Some(undecodable_report_for_walker(walker, diagnosis));
             report_unknown_schema_hash(
                 &mut stat.unknown_hash,
                 DiagnosisVantage::Resolver,
@@ -10127,6 +10224,7 @@ pub fn start_on_socket_with_viz_walker(
         demand_plane,
         fires: Arc::new(FireFollowers::new(FollowTiming::PRODUCTION)),
         walker: Arc::new(RwLock::new(Arc::new(walker))),
+        walker_gen: Arc::new(AtomicU64::new(1)),
         seed: Arc::new(Mutex::new(SeedState::default())),
         rebuild_lock: Arc::new(Mutex::new(())),
         counters,
@@ -10787,7 +10885,7 @@ fn poll_loop(
         // Snapshot the resolution walker ONCE per poll (a read lock + Arc clone) so
         // the drain loop below sees a consistent schema set even if a seed swaps it
         // mid-poll.
-        let walker = ctx.walker_snapshot();
+        let (walker, walker_gen) = ctx.walker_snapshot_with_gen();
         // Did ANY attached topic transition resolved None→Some THIS poll?
         // A topic attached while momentarily silent resolves NO archetype, so the
         // dynamic default layout (auto_views:false) placed it in NO view. When its
@@ -10871,7 +10969,8 @@ fn poll_loop(
                 // Resolve the schema ONCE, from the first decodable frame.
                 let first_frame = p.frames.first().map(Vec::as_slice);
                 maybe_warn_local_recipe3(stat, &walker, first_frame, &p.topic);
-                newly_resolved |= resolve_from_first_frame(stat, &walker, first_frame, &p.topic);
+                newly_resolved |=
+                    resolve_from_first_frame(stat, &walker, walker_gen, first_frame, &p.topic);
                 // The vizd-drain stage: the frame's SHM residency ends
                 // here. `t_drain_ns` minus netd's `t_shm_ns` for the SAME wire
                 // sequence IS the netd→vizd gap (bounded below by this loop's poll
@@ -12333,7 +12432,7 @@ mod tests {
 
         // An empty pass leaves the seed alone (nothing to resolve from).
         assert!(!resolve_from_first_frame(
-            &mut stat, &walker, None, "/go2/map"
+            &mut stat, &walker, 1, None, "/go2/map"
         ));
         assert!(stat.archetype_from_name);
 
@@ -12342,6 +12441,7 @@ mod tests {
         assert!(resolve_from_first_frame(
             &mut stat,
             &walker,
+            1,
             Some(&frame),
             "/go2/map"
         ));
@@ -12355,10 +12455,12 @@ mod tests {
         assert!(!stat.archetype_from_name, "a frame's verdict is not a seed");
 
         // Final: a later frame (even one the build could not decode) is not
-        // consulted again, so the resolution cannot flap.
+        // consulted again while the walker generation is unchanged, so the
+        // resolution cannot flap.
         assert!(!resolve_from_first_frame(
             &mut stat,
             &walker,
+            1,
             Some(&[0u8; 4]),
             "/go2/map"
         ));
@@ -12374,6 +12476,7 @@ mod tests {
         assert!(resolve_from_first_frame(
             &mut fresh,
             &walker,
+            1,
             Some(&frame),
             "/go2/map"
         ));

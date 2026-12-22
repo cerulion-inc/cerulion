@@ -2239,14 +2239,6 @@ impl SinkState {
     ///   metering would go inert.
     ///
     /// The residual cost is now confined to the two arms that provably need it.
-    /// Drop per-input memos keyed by `schema_hash` when the active schema walker
-    /// is swapped, so a replaced or invalidated recipe-3 definition cannot be
-    /// served from a stale hash-keyed memo.
-    pub(crate) fn invalidate_schema_memos(&mut self) {
-        self.inferred_kind.clear();
-        self.plot_kind_hint.clear();
-    }
-
     fn decide_plot_frame_before_walk(
         &mut self,
         input_name: &str,
@@ -2275,6 +2267,14 @@ impl SinkState {
         let dump = plan.visual == Some(ArchetypeKind::ScalarsWithText)
             && self.admit_field_dump(input_name, series);
         Some((series, dump))
+    }
+
+    /// Drop per-input memos keyed by `schema_hash` when the active schema walker
+    /// is swapped, so a replaced or invalidated recipe-3 definition cannot be
+    /// served from a stale hash-keyed memo.
+    pub(crate) fn invalidate_schema_memos(&mut self) {
+        self.inferred_kind.clear();
+        self.plot_kind_hint.clear();
     }
 
     /// The ONE gate consult every curated-series emission passes

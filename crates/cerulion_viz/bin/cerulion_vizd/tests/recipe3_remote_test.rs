@@ -201,6 +201,10 @@ fn spawn_daemon(
 }
 
 fn imu_frame(hash: u64, accel_z: f64) -> Vec<u8> {
+    imu_frame_seq(hash, accel_z, 1)
+}
+
+fn imu_frame_seq(hash: u64, accel_z: f64, seq: u32) -> Vec<u8> {
     let cap = MaxPayloadCapacity::try_new(16 * 1024).unwrap();
     let hdr_snap = HeaderSnapshot {
         stamp: TimeSnapshot { sec: 5, nanosec: 0 },
@@ -242,7 +246,7 @@ fn imu_frame(hash: u64, accel_z: f64) -> Vec<u8> {
         total_size: (WireHeader::SIZE + payload.len()) as u32,
         offset_table_offset: (WireHeader::SIZE + Imu::WIRE_FIXED_SIZE) as u32,
         offset_table_count: Imu::VARIABLE_FIELD_COUNT as u32,
-        sequence: 1,
+        sequence: seq,
         timestamp_ns: 10_000,
         step_tag: StepTag::UNTAGGED,
     }
@@ -287,13 +291,12 @@ fn wait_for_imu_sample(client: &mut Client, local_channel: &str, expected_z: f64
             if let Some(rows) = resp["rows"].as_array() {
                 if let Some(z) = rows
                     .iter()
+                    .rev()
                     .find_map(|r| r["fields"]["linear_acceleration"]["z"].as_f64())
                 {
-                    assert!(
-                        (z - expected_z).abs() < 1e-6,
-                        "expected linear_acceleration.z={expected_z}, got {z}"
-                    );
-                    return;
+                    if (z - expected_z).abs() < 1e-6 {
+                        return;
+                    }
                 }
             }
         }
@@ -937,7 +940,7 @@ fn finding1_daemon_invalidates_recipe3_after_nested_or_builtin_conflict_and_keep
     }
     wait_for_imu_sample(&mut client, &local_channel, 9.81);
 
-    // 2. Seed Info v1 + Track, then re-offer comment-only variant: Track stays decodable.
+    // 2. Seed Info v1 + Track, then re-offer comment-only variant: Track and Imu stay decodable.
     let s1 = client.request(json!({
         "id": 3,
         "method": "schemas",
@@ -950,6 +953,14 @@ fn finding1_daemon_invalidates_recipe3_after_nested_or_builtin_conflict_and_keep
         "docs": [info_v1_comment],
     }));
     assert_eq!(s2["ok"], json!(true), "s2: {s2}");
+    // Verify a value STILL decodes after the comment-only re-offer.
+    for seq in 50u32..53 {
+        raw_pub
+            .publish_raw(&imu_frame_seq(imu_r3, 8.88, seq))
+            .expect("pub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_imu_sample(&mut client, &local_channel, 8.88);
 
     // 3. Offer conflicting Info v2 (replaces v1) and conflicting std_msgs/Header (refused as built-in shadow).
     let s3 = client.request(json!({
@@ -967,25 +978,506 @@ fn finding1_daemon_invalidates_recipe3_after_nested_or_builtin_conflict_and_keep
     }));
     assert_eq!(s3["ok"], json!(true), "s3: {s3}");
 
-    // 4. Subsequent recipe-3 Imu frames must be REFUSED (decoded rows must not contain the new value 4.44).
-    for _ in 0..5 {
-        raw_pub.publish_raw(&imu_frame(imu_r3, 4.44)).expect("pub");
+    // 4. Subsequent recipe-3 Imu frames must ARRIVE (checked by sequence number)
+    // and be REFUSED (null fields, never decoding 4.44).
+    for seq in 100u32..105 {
+        raw_pub
+            .publish_raw(&imu_frame_seq(imu_r3, 4.44, seq))
+            .expect("pub");
         std::thread::sleep(Duration::from_millis(25));
     }
-    let sample = client.request(json!({
-        "id": 6,
-        "method": "sample",
-        "topic": local_channel,
-        "n": 10,
-    }));
-    assert_eq!(sample["ok"], json!(true));
-    let rows = sample["rows"].as_array().expect("rows");
-    for row in rows {
-        let s = row.to_string();
+    let deadline = Instant::now() + BOUND;
+    let post_rows: Vec<serde_json::Value> = loop {
+        let sample = client.request(json!({
+            "id": 6,
+            "method": "sample",
+            "topic": local_channel,
+            "n": 15,
+        }));
+        assert_eq!(sample["ok"], json!(true));
+        let rows = sample["rows"].as_array().expect("rows");
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|r| r["seq"].as_u64().is_some_and(|s| s >= 100))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            break matching;
+        }
         assert!(
-            !s.contains("4.44"),
-            "recipe-3 Imu frame must be refused after conflicting std_msgs/Header, got: {s}"
+            Instant::now() < deadline,
+            "post-conflict frames (seq >= 100) never arrived in sample ring"
         );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    for row in &post_rows {
+        assert!(
+            row["fields"].is_null(),
+            "post-conflict recipe-3 Imu row must have null fields, got: {row}"
+        );
+        assert!(
+            !row.to_string().contains("4.44"),
+            "recipe-3 Imu frame must be refused after conflicting std_msgs/Header, got: {row}"
+        );
+    }
+
+    drop(client);
+    daemon.shutdown();
+}
+
+#[test]
+fn item1_conflict_sets_undecodable_on_status_and_list_while_recipe4_stays_healthy() {
+    let dir = unique_dir("item1_undecodable");
+    let builtin = VizWalker::builtin();
+    let imu_r3 = builtin.recipe3_hash_for("sensor_msgs/Imu").unwrap();
+    let imu_r4 = builtin.schema_hash_for("sensor_msgs/Imu").unwrap();
+
+    let plane = Arc::new(StrictNetdPlane::new(
+        vec![
+            catalog_reply("bot210", "/r3/imu", "sensor_msgs/Imu", Some(imu_r3)),
+            catalog_reply("bot220", "/r4/imu", "sensor_msgs/Imu", Some(imu_r4)),
+        ],
+        BTreeMap::new(),
+    ));
+    let manager = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "r3_item1_repro".into(),
+            clock: Arc::new(VirtualClock::new()),
+            network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+            ..TransportConfig::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("manager");
+    let r3_chan = plane.local_channel("bot210", "/r3/imu").unwrap();
+    let r4_chan = plane.local_channel("bot220", "/r4/imu").unwrap();
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut r3_pub = manager
+        .create_publisher(&r3_chan, slice, 8)
+        .expect("r3 pub");
+    let mut r4_pub = manager
+        .create_publisher(&r4_chan, slice, 8)
+        .expect("r4 pub");
+
+    let (sock, mut daemon) = spawn_daemon(
+        &dir.0,
+        "viz1",
+        Arc::clone(&manager),
+        VizWalker::builtin(),
+        plane.clone(),
+    );
+    let mut client = Client::connect(&sock);
+
+    assert_eq!(
+        client.request(json!({"id": 1, "method": "attach", "topic": "/r3/imu", "robot": "bot210"}))
+            ["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        client.request(json!({"id": 2, "method": "attach", "topic": "/r4/imu", "robot": "bot220"}))
+            ["ok"],
+        json!(true)
+    );
+
+    let _ = client.request(json!({"id": 3, "method": "sample", "topic": r3_chan, "n": 10}));
+    let _ = client.request(json!({"id": 4, "method": "sample", "topic": r4_chan, "n": 10}));
+    for seq in 1..=3 {
+        r3_pub
+            .publish_raw(&imu_frame_seq(imu_r3, 9.81, seq))
+            .expect("pub r3");
+        r4_pub
+            .publish_raw(&imu_frame_seq(imu_r4, 9.81, seq))
+            .expect("pub r4");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    wait_for_imu_sample(&mut client, &r3_chan, 9.81);
+    wait_for_imu_sample(&mut client, &r4_chan, 9.81);
+
+    // Cause a built-in Header conflict.
+    let conflict = client.request(json!({
+        "id": 5,
+        "method": "schemas",
+        "docs": [SchemaDoc {
+            qualified: "std_msgs/Header".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n".to_string(),
+            deps: vec!["builtin_interfaces/Time".to_string()],
+        }],
+    }));
+    assert_eq!(conflict["ok"], json!(true));
+
+    // Publish NEW frames (seq 100..=104) on both topics.
+    for seq in 100..=104 {
+        r3_pub
+            .publish_raw(&imu_frame_seq(imu_r3, 4.44, seq))
+            .expect("pub r3 post");
+        r4_pub
+            .publish_raw(&imu_frame_seq(imu_r4, 7.77, seq))
+            .expect("pub r4 post");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Verify new frames ARRIVED on r3 with null fields.
+    let r3_sample = client.request(json!({"id": 6, "method": "sample", "topic": r3_chan, "n": 20}));
+    let r3_rows = r3_sample["rows"].as_array().expect("r3 rows");
+    let post_rows: Vec<_> = r3_rows
+        .iter()
+        .filter(|r| r["seq"].as_u64().unwrap_or(0) >= 100)
+        .collect();
+    assert!(
+        !post_rows.is_empty(),
+        "post-conflict frames must have arrived on r3: {r3_rows:?}"
+    );
+    for row in &post_rows {
+        assert!(
+            row["fields"].is_null(),
+            "post-conflict r3 row must have null fields: {row}"
+        );
+    }
+
+    // Verify unaffected r4 topic still decodes 7.77.
+    wait_for_imu_sample(&mut client, &r4_chan, 7.77);
+
+    // Check status AND list for BOTH topics.
+    let expected_detail = "'sensor_msgs/Imu' stopped showing because this viewer has received two different definitions of it, or of a type inside it, and Cerulion 2.1.0 messages don't say which one they use. Use the same message definitions everywhere, then restart the viewer.";
+    for (id, method, key) in [(7, "list", "attached"), (8, "status", "topics")] {
+        let resp = client.request(json!({"id": id, "method": method}));
+        assert_eq!(resp["ok"], json!(true));
+        let arr = resp[key].as_array().expect(key);
+        let r3_row = arr
+            .iter()
+            .find(|e| e["topic"].as_str() == Some(r3_chan.as_str()))
+            .expect("r3 row");
+        assert!(
+            r3_row["schema"].is_null(),
+            "{method}: undecodable r3 topic must not carry a resolved schema: {r3_row}"
+        );
+        assert_eq!(
+            r3_row["undecodable"]["reason"],
+            json!("schema_version_skew"),
+            "{method}: expected schema_version_skew on r3 row: {r3_row}"
+        );
+        assert_eq!(
+            r3_row["undecodable"]["detail"],
+            json!(expected_detail),
+            "{method}: expected exact conflict detail on r3 row: {r3_row}"
+        );
+
+        let r4_row = arr
+            .iter()
+            .find(|e| e["topic"].as_str() == Some(r4_chan.as_str()))
+            .expect("r4 row");
+        assert_eq!(
+            r4_row["schema"],
+            json!("sensor_msgs/Imu"),
+            "{method}: r4 topic must remain resolved: {r4_row}"
+        );
+        assert!(
+            r4_row.get("undecodable").is_none() || r4_row["undecodable"].is_null(),
+            "{method}: r4 topic must not be undecodable: {r4_row}"
+        );
+    }
+
+    drop(client);
+    daemon.shutdown();
+}
+
+#[test]
+fn item2_reattach_and_first_attach_after_conflict_are_refused_with_zero_demands() {
+    let expected_err = |name: &str, robot: &str| {
+        format!(
+            "'{name}' from robot '{robot}' can't be shown because this viewer has received two different definitions of it, or of a type inside it, and Cerulion 2.1.0 messages don't say which one they use. Use the same message definitions everywhere, then restart the viewer."
+        )
+    };
+
+    // Subcase A: detach and re-attach after a conflict on a nested type.
+    {
+        let dir = unique_dir("item2_reattach");
+        let info_v1 = SchemaDoc {
+            qualified: "my_msgs/Info".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "string label\nfloat64 score\n".to_string(),
+            deps: Vec::new(),
+        };
+        let info_v2 = SchemaDoc {
+            qualified: "my_msgs/Info".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "string label\nfloat64 score\nfloat64 extra\n".to_string(),
+            deps: Vec::new(),
+        };
+        let track = SchemaDoc {
+            qualified: "my_msgs/Track".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "my_msgs/Info info\nint32 id\n".to_string(),
+            deps: vec!["my_msgs/Info".to_string()],
+        };
+        let w_v1 = VizWalker::with_store_and_docs(&[], &[info_v1.clone(), track.clone()]);
+        let track_r3 = w_v1.recipe3_hash_for("my_msgs/Track").unwrap();
+
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            "my_msgs/Track".to_string(),
+            vec![SchemaReply {
+                version: 1,
+                robot: "bot210".to_string(),
+                requested: "my_msgs/Track".to_string(),
+                docs: vec![info_v1.clone(), track.clone()],
+                error: None,
+            }],
+        );
+        let plane = Arc::new(StrictNetdPlane::new(
+            vec![catalog_reply(
+                "bot210",
+                "/a/track",
+                "my_msgs/Track",
+                Some(track_r3),
+            )],
+            schemas,
+        ));
+        let manager = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "r3_item2_reattach".into(),
+                clock: Arc::new(VirtualClock::new()),
+                network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+                ..TransportConfig::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("manager");
+        let local_chan = plane.local_channel("bot210", "/a/track").unwrap();
+        let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+        let _pub = manager
+            .create_publisher(&local_chan, slice, 8)
+            .expect("pub");
+
+        let (sock, mut daemon) =
+            spawn_daemon(&dir.0, "viz1", manager, VizWalker::builtin(), plane.clone());
+        let mut client = Client::connect(&sock);
+
+        // First attach succeeds and demands track_r3.
+        let a1 = client
+            .request(json!({"id": 1, "method": "attach", "topic": "/a/track", "robot": "bot210"}));
+        assert_eq!(a1["ok"], json!(true), "initial attach: {a1}");
+        assert_eq!(plane.demands().len(), 1);
+
+        // Conflict on nested my_msgs/Info, then detach.
+        let s = client.request(json!({"id": 2, "method": "schemas", "docs": [info_v2]}));
+        assert_eq!(s["ok"], json!(true));
+        let d = client.request(json!({"id": 3, "method": "detach", "topic": local_chan}));
+        assert_eq!(d["ok"], json!(true));
+
+        // Re-attach MUST be refused with exact Text 1 and ZERO additional demands.
+        let a2 = client
+            .request(json!({"id": 4, "method": "attach", "topic": "/a/track", "robot": "bot210"}));
+        assert_eq!(
+            a2["ok"],
+            json!(false),
+            "re-attach after conflict must fail: {a2}"
+        );
+        assert_eq!(
+            a2["error"].as_str().unwrap_or(""),
+            expected_err("my_msgs/Track", "bot210")
+        );
+        assert_eq!(
+            plane.demands().len(),
+            1,
+            "refused re-attach must make zero new demands"
+        );
+
+        drop(client);
+        daemon.shutdown();
+    }
+
+    // Subcase B: FIRST attach of an unknown custom type whose served closure carries an altered std_msgs/Header.
+    {
+        let dir = unique_dir("item2_first_attach");
+        let alt_header = SchemaDoc {
+            qualified: "std_msgs/Header".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n".to_string(),
+            deps: vec!["builtin_interfaces/Time".to_string()],
+        };
+        let custom_doc = SchemaDoc {
+            qualified: "custom_msgs/AltStamped".to_string(),
+            encoding: SchemaEncoding::Msg,
+            text: "std_msgs/Header header\nfloat64 value\n".to_string(),
+            deps: vec!["std_msgs/Header".to_string()],
+        };
+        let w_clean = VizWalker::with_store_and_docs(&[], std::slice::from_ref(&custom_doc));
+        let custom_r3 = w_clean.recipe3_hash_for("custom_msgs/AltStamped").unwrap();
+
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            "custom_msgs/AltStamped".to_string(),
+            vec![SchemaReply {
+                version: 1,
+                robot: "bot210".to_string(),
+                requested: "custom_msgs/AltStamped".to_string(),
+                docs: vec![alt_header, custom_doc],
+                error: None,
+            }],
+        );
+        let plane = Arc::new(StrictNetdPlane::new(
+            vec![catalog_reply(
+                "bot210",
+                "/alt/reading",
+                "custom_msgs/AltStamped",
+                Some(custom_r3),
+            )],
+            schemas,
+        ));
+        let manager = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: "r3_item2_first".into(),
+                clock: Arc::new(VirtualClock::new()),
+                network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+                ..TransportConfig::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("manager");
+        let (sock, mut daemon) =
+            spawn_daemon(&dir.0, "viz1", manager, VizWalker::builtin(), plane.clone());
+        let mut client = Client::connect(&sock);
+
+        let a1 = client.request(json!({
+            "id": 1,
+            "method": "attach",
+            "topic": "/alt/reading",
+            "robot": "bot210",
+        }));
+        assert_eq!(
+            a1["ok"],
+            json!(false),
+            "first attach with conflicting Header must fail: {a1}"
+        );
+        assert_eq!(
+            a1["error"].as_str().unwrap_or(""),
+            expected_err("custom_msgs/AltStamped", "bot210")
+        );
+        assert!(
+            plane.demands().is_empty(),
+            "refused first attach must make zero demands: {:?}",
+            plane.demands()
+        );
+
+        drop(client);
+        daemon.shutdown();
+    }
+}
+
+#[test]
+fn item1_recipe4_replaced_definition_marks_old_stream_undecodable_and_recovers() {
+    let dir = unique_dir("item1_r4_replaced");
+    let v1 = SchemaDoc {
+        qualified: "custom_msgs/Metric".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "float64 value\n".to_string(),
+        deps: Vec::new(),
+    };
+    let v2 = SchemaDoc {
+        qualified: "custom_msgs/Metric".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "float64 value\nfloat64 extra\n".to_string(),
+        deps: Vec::new(),
+    };
+    let w_v1 = VizWalker::with_store_and_docs(&[], std::slice::from_ref(&v1));
+    let h_v1 = w_v1.schema_hash_for("custom_msgs/Metric").unwrap();
+
+    let make_v1_frame = |val: f64, seq: u32| -> Vec<u8> {
+        let payload = val.to_le_bytes();
+        let mut frame = vec![0u8; WireHeader::SIZE + payload.len()];
+        WireHeader {
+            schema_hash: h_v1,
+            total_size: frame.len() as u32,
+            offset_table_offset: frame.len() as u32,
+            offset_table_count: 0,
+            sequence: seq,
+            timestamp_ns: 10_000,
+            step_tag: StepTag::UNTAGGED,
+        }
+        .write_to_buf(&mut frame);
+        frame[WireHeader::SIZE..].copy_from_slice(&payload);
+        frame
+    };
+
+    let plane = Arc::new(StrictNetdPlane::new(Vec::new(), BTreeMap::new()));
+    let manager = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "r4_replaced".into(),
+            clock: Arc::new(VirtualClock::new()),
+            network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+            ..TransportConfig::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("manager");
+    let topic = "/local/metric";
+    let slice = MaxSliceLen::try_new(1024).unwrap();
+    let mut pub_m = manager.create_publisher(topic, slice, 8).expect("pub");
+
+    let (sock, mut daemon) = spawn_daemon(&dir.0, "viz1", Arc::clone(&manager), w_v1, plane);
+    let mut client = Client::connect(&sock);
+
+    let att = client.request(json!({ "id": 1, "method": "attach", "topic": topic }));
+    assert_eq!(att["ok"], json!(true), "attach: {att}");
+    for seq in 1u32..4 {
+        pub_m.publish_raw(&make_v1_frame(1.25, seq)).expect("pub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let s = client.request(json!({ "id": 2, "method": "list" }));
+        if s["attached"][0]["schema"] == json!("custom_msgs/Metric") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "v1 never resolved: {s}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Replace custom_msgs/Metric with v2 (different recipe-4 hash).
+    let rep = client.request(json!({ "id": 3, "method": "schemas", "docs": [v2] }));
+    assert_eq!(rep["ok"], json!(true), "replace: {rep}");
+
+    // Publish more v1 frames: they must now be marked undecodable and clear schema.
+    for seq in 50u32..54 {
+        pub_m.publish_raw(&make_v1_frame(2.5, seq)).expect("pub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let s = client.request(json!({ "id": 4, "method": "list" }));
+        let entry = &s["attached"][0];
+        if entry["undecodable"].is_object() {
+            assert!(
+                entry["schema"].is_null(),
+                "undecodable r4 topic must clear resolved schema: {entry}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "r4 topic never marked undecodable: {s}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Re-seed v1: a later walker that resolves it again must clear `undecodable`.
+    let restore = client.request(json!({ "id": 5, "method": "schemas", "docs": [v1] }));
+    assert_eq!(restore["ok"], json!(true), "restore: {restore}");
+    for seq in 100u32..104 {
+        pub_m.publish_raw(&make_v1_frame(3.75, seq)).expect("pub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let s = client.request(json!({ "id": 6, "method": "list" }));
+        let entry = &s["attached"][0];
+        if entry["schema"] == json!("custom_msgs/Metric") && entry["undecodable"].is_null() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "r4 topic never recovered: {s}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     drop(client);

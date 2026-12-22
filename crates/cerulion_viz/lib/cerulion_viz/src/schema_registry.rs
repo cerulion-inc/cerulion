@@ -133,6 +133,11 @@ pub struct Recipe3Table {
     by_hash: BTreeMap<u64, String>,
     ambiguous: BTreeSet<u64>,
     by_name: BTreeMap<String, u64>,
+    /// Recipe-3 hashes of schemas excluded due to conflicting definitions,
+    /// retained so remote attach can refuse a conflicted recipe-3 topic
+    /// before demanding it and the poll loop can report why a topic stopped.
+    excluded_by_hash: BTreeMap<u64, String>,
+    excluded_by_name: BTreeMap<String, u64>,
 }
 
 impl Recipe3Table {
@@ -152,15 +157,23 @@ impl Recipe3Table {
             return Self::default();
         }
         let mut entries = Vec::with_capacity(resolved.len());
+        let mut excluded_entries = Vec::new();
         for (qname, schema) in resolved {
-            if excluded.contains(qname) {
+            let Ok(r3) = schema.checked_schema_hash_recipe3() else {
                 continue;
-            }
-            if let Ok(r3) = schema.checked_schema_hash_recipe3() {
+            };
+            if excluded.contains(qname) {
+                excluded_entries.push((r3, qname.clone()));
+            } else {
                 entries.push((r3, qname.clone()));
             }
         }
-        Self::from_entries(entries)
+        let mut table = Self::from_entries(entries);
+        for (r3, qname) in excluded_entries {
+            table.excluded_by_name.insert(qname.clone(), r3);
+            table.excluded_by_hash.entry(r3).or_insert(qname);
+        }
+        table
     }
 
     /// Build a recipe-3 lookup table from `(recipe3_hash, qualified_name)` pairs.
@@ -207,6 +220,17 @@ impl Recipe3Table {
     /// Whether `hash` was claimed by two or more distinct schemas.
     pub fn is_ambiguous(&self, hash: u64) -> bool {
         self.ambiguous.contains(&hash)
+    }
+
+    /// Return the recipe-3 hash of a type excluded due to conflicting definitions.
+    pub fn excluded_hash_for_name(&self, qualified_name: &str) -> Option<u64> {
+        self.excluded_by_name.get(qualified_name).copied()
+    }
+
+    /// Return the qualified name of a type whose recipe-3 `hash` was excluded
+    /// due to conflicting definitions.
+    pub fn excluded_name_for_hash(&self, hash: u64) -> Option<&str> {
+        self.excluded_by_hash.get(&hash).map(String::as_str)
     }
 }
 
@@ -355,6 +379,24 @@ impl VizWalker {
         self.recipe3.hash_for_name(qualified_name)
     }
 
+    /// Recipe-3 hash for `qualified_name` when it was excluded due to
+    /// conflicting definitions.
+    pub fn excluded_recipe3_hash_for(&self, qualified_name: &str) -> Option<u64> {
+        if !SUPPORTED_SCHEMA_HASH_RECIPES.contains(&3) {
+            return None;
+        }
+        self.recipe3.excluded_hash_for_name(qualified_name)
+    }
+
+    /// Qualified name for a recipe-3 `hash` that was excluded due to
+    /// conflicting definitions.
+    pub fn excluded_recipe3_name_for_hash(&self, hash: u64) -> Option<&str> {
+        if !SUPPORTED_SCHEMA_HASH_RECIPES.contains(&3) {
+            return None;
+        }
+        self.recipe3.excluded_name_for_hash(hash)
+    }
+
     /// Whether the walker knows `qualified_name`.
     pub fn knows(&self, qualified_name: &str) -> bool {
         self.walker.knows(qualified_name)
@@ -469,7 +511,86 @@ enum CanonicalFieldType {
     Nested(String),
 }
 
-fn canonical_field_type(ft: &FieldType, owner_pkg: Option<&str>) -> CanonicalFieldType {
+/// Mirror of `cerulion_core::codegen::nested_index::NestedIndex` binding order
+/// so bare references (such as `Header` -> `std_msgs/Header`) canonicalize
+/// identically to `resolve_fixed_nested`.
+struct BareBindIndex {
+    packaged: BTreeSet<(String, String)>,
+    loose: BTreeSet<String>,
+    by_bare: BTreeMap<String, BTreeSet<(Option<String>, String)>>,
+}
+
+impl BareBindIndex {
+    fn from_schemas<'a>(schemas: impl IntoIterator<Item = &'a MessageSchema>) -> Self {
+        let mut idx = Self {
+            packaged: BTreeSet::new(),
+            loose: BTreeSet::new(),
+            by_bare: BTreeMap::new(),
+        };
+        for schema in schemas {
+            match &schema.package {
+                Some(pkg) => {
+                    idx.packaged.insert((pkg.clone(), schema.name.clone()));
+                }
+                None => {
+                    idx.loose.insert(schema.name.clone());
+                }
+            }
+            idx.by_bare
+                .entry(schema.name.clone())
+                .or_default()
+                .insert((schema.package.clone(), schema.name.clone()));
+        }
+        idx
+    }
+
+    fn contains(&self, package: Option<&str>, name: &str) -> bool {
+        match package {
+            Some(pkg) => self.packaged.contains(&(pkg.to_string(), name.to_string())),
+            None => self.loose.contains(name),
+        }
+    }
+
+    fn bind_qualified(
+        &self,
+        reference_pkg: Option<&str>,
+        name: &str,
+        owner_pkg: Option<&str>,
+    ) -> String {
+        if let Some(pkg) = reference_pkg {
+            return format!("{pkg}/{name}");
+        }
+        if self.contains(owner_pkg, name) {
+            return match owner_pkg {
+                Some(pkg) => format!("{pkg}/{name}"),
+                None => name.to_string(),
+            };
+        }
+        if name == "Header" && self.contains(Some("std_msgs"), "Header") {
+            return "std_msgs/Header".to_string();
+        }
+        if let Some(candidates) = self.by_bare.get(name) {
+            if candidates.len() == 1 {
+                if let Some((pkg, bare)) = candidates.iter().next() {
+                    return match pkg {
+                        Some(p) => format!("{p}/{bare}"),
+                        None => bare.clone(),
+                    };
+                }
+            }
+        }
+        match owner_pkg {
+            Some(pkg) => format!("{pkg}/{name}"),
+            None => name.to_string(),
+        }
+    }
+}
+
+fn canonical_field_type(
+    ft: &FieldType,
+    owner_pkg: Option<&str>,
+    index: &BareBindIndex,
+) -> CanonicalFieldType {
     match ft {
         FieldType::Bool => CanonicalFieldType::Bool,
         FieldType::I8 => CanonicalFieldType::I8,
@@ -489,28 +610,28 @@ fn canonical_field_type(ft: &FieldType, owner_pkg: Option<&str>) -> CanonicalFie
             element_type,
             length,
         } => CanonicalFieldType::FixedArray(
-            Box::new(canonical_field_type(element_type, owner_pkg)),
+            Box::new(canonical_field_type(element_type, owner_pkg, index)),
             *length,
         ),
         FieldType::DynamicArray { element_type } => CanonicalFieldType::DynamicArray(Box::new(
-            canonical_field_type(element_type, owner_pkg),
+            canonical_field_type(element_type, owner_pkg, index),
         )),
         FieldType::Nested {
             schema_name,
             package,
             ..
-        } => {
-            let pkg = package.as_deref().or(owner_pkg);
-            let q = match pkg {
-                Some(p) => format!("{p}/{schema_name}"),
-                None => schema_name.clone(),
-            };
-            CanonicalFieldType::Nested(q)
-        }
+        } => CanonicalFieldType::Nested(index.bind_qualified(
+            package.as_deref(),
+            schema_name,
+            owner_pkg,
+        )),
     }
 }
 
-fn canonical_schema_signature(schema: &MessageSchema) -> Vec<(String, CanonicalFieldType)> {
+fn canonical_schema_signature(
+    schema: &MessageSchema,
+    index: &BareBindIndex,
+) -> Vec<(String, CanonicalFieldType)> {
     let owner_pkg = schema.package.as_deref();
     schema
         .fields
@@ -518,13 +639,13 @@ fn canonical_schema_signature(schema: &MessageSchema) -> Vec<(String, CanonicalF
         .map(|f| {
             (
                 f.name.clone(),
-                canonical_field_type(&f.field_type, owner_pkg),
+                canonical_field_type(&f.field_type, owner_pkg, index),
             )
         })
         .collect()
 }
 
-fn nested_deps_of(schema: &MessageSchema) -> Vec<String> {
+fn nested_deps_of(schema: &MessageSchema, index: &BareBindIndex) -> Vec<String> {
     let owner_pkg = schema.package.as_deref();
     let mut deps = Vec::new();
     for field in &schema.fields {
@@ -540,12 +661,7 @@ fn nested_deps_of(schema: &MessageSchema) -> Vec<String> {
             ..
         } = ft
         {
-            let pkg = package.as_deref().or(owner_pkg);
-            let q = match pkg {
-                Some(p) => format!("{p}/{schema_name}"),
-                None => schema_name.clone(),
-            };
-            deps.push(q);
+            deps.push(index.bind_qualified(package.as_deref(), schema_name, owner_pkg));
         }
     }
     deps
@@ -560,13 +676,19 @@ fn compute_conflicted_closure(
     historical_schemas: &[MessageSchema],
     resolved: &BTreeMap<String, MessageSchema>,
 ) -> BTreeSet<String> {
+    let index = BareBindIndex::from_schemas(
+        active_schemas
+            .iter()
+            .chain(historical_schemas.iter())
+            .chain(resolved.values()),
+    );
     let mut first_sig: BTreeMap<String, Vec<(String, CanonicalFieldType)>> = BTreeMap::new();
     let mut conflicted: BTreeSet<String> = BTreeSet::new();
     let mut contained_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for schema in active_schemas.iter().chain(historical_schemas.iter()) {
         let qname = schema.qualified_name();
-        let sig = canonical_schema_signature(schema);
+        let sig = canonical_schema_signature(schema, &index);
         match first_sig.get(&qname) {
             None => {
                 first_sig.insert(qname.clone(), sig);
@@ -576,12 +698,12 @@ fn compute_conflicted_closure(
             }
             Some(_) => {}
         }
-        for dep in nested_deps_of(schema) {
+        for dep in nested_deps_of(schema, &index) {
             contained_by.entry(dep).or_default().insert(qname.clone());
         }
     }
     for (qname, schema) in resolved {
-        for dep in nested_deps_of(schema) {
+        for dep in nested_deps_of(schema, &index) {
             contained_by.entry(dep).or_default().insert(qname.clone());
         }
     }

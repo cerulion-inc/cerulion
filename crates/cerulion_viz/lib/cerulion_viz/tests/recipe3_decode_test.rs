@@ -736,3 +736,29 @@ fn conflicting_builtin_header_invalidates_recipe3_imu_but_preserves_recipe4() {
         "recipe 3 Imu must be refused after Header conflict"
     );
 }
+
+#[test]
+fn bare_header_and_qualified_std_msgs_header_do_not_conflict() {
+    let bare = SchemaDoc {
+        qualified: "my_msgs/Stamped".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "Header header\nfloat64 value\n".to_string(),
+        deps: vec!["std_msgs/Header".to_string()],
+    };
+    let qualified = SchemaDoc {
+        qualified: "my_msgs/Stamped".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "std_msgs/Header header\nfloat64 value\n".to_string(),
+        deps: vec!["std_msgs/Header".to_string()],
+    };
+    let walker = VizWalker::with_store_docs_and_history(&[], &[qualified], &[bare]);
+    assert!(
+        walker.recipe3_hash_for("my_msgs/Stamped").is_some(),
+        "bare Header and std_msgs/Header must canonicalize identically and not conflict"
+    );
+    assert_eq!(
+        walker.excluded_recipe3_hash_for("my_msgs/Stamped"),
+        None,
+        "non-conflicting bare/qualified Header spellings must not be excluded"
+    );
+}
