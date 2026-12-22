@@ -495,7 +495,8 @@ impl ControlLease {
 
     /// Engage e-stop. The PERMISSION FLOOR: any session may engage it, it is
     /// never lease-gated, and it always wins. Idempotent (re-engaging keeps
-    /// the original engager). Returns the safe frame that is now in force.
+    /// the original engager). Returns a placeholder safe frame; nothing
+    /// enforces it.
     pub fn engage_estop(&mut self, session: &str) -> SafeFrame {
         if let EstopState::Clear = self.estop {
             self.estop = EstopState::Engaged {

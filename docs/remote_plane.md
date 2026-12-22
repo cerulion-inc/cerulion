@@ -158,9 +158,9 @@ topic and preserve its remote-access policy context.
 
 An act verb answers in one order. `topic-publish` and `service-call` check the
 e-stop first, so while it is engaged every call is refused with the e-stop
-reason. Each verb then checks its arguments (required keys, numbers, limits
-and that the message or service type is known on the robot), so such a
-malformed request is a usage error whatever the state of the topic. Only then
+reason, and check the control lease next. Each verb then checks its arguments
+(required keys, numbers, limits and that the message or service type is known
+on the robot), so such a malformed request is a usage error whatever the state of the topic. Only then
 does it check the topic's network mirror marker and remote-access policy; the
 message or request text itself is read when the publish or call runs, after
 that check. A marker that is still being torn down, because the producer or
@@ -274,7 +274,7 @@ jitter. On a path with round-trip time `R` and jitter `J`, renewing every `T`
 keeps the lease from lapsing only while:
 
 ```
-T + (R/2) + J  <  deadman_window
+T + (R/2) + J  <  lease TTL
 ```
 
 | Path | Typical round trip | Against a lease with a 500 ms TTL |
@@ -291,8 +291,8 @@ give the actuator node its own command timeout.
 teleop handler will not refuse a relayed connection, including relay fallback.
 A slow relayed path can lapse the lease, and a lapse sends no stop. A teleop
 client should show the operator the live
-control-path round trip and warn as it approaches the window, rather than
-quietly downgrading.
+control-path round trip and warn as `T + (R/2) + J` approaches the lease TTL,
+rather than quietly downgrading.
 
 ## E-stop does not wait behind another session
 
