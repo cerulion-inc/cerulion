@@ -495,13 +495,150 @@ def run_leftover_test(bin_path: str, out_dir: Path, main_lib: str, v220_lib: str
     (out_dir / "leftover-test.json").write_text(json.dumps(results, indent=2))
 
 
+
+
+def run_fsync_match_11k(bin_path: str, out_dir: Path, main_lib: str,
+                        fsync_trace_so: str, nofsync_so: str, iters: int, machine: str) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    for name, sp in [("libfsync_trace.so", fsync_trace_so), ("libnofsync.so", nofsync_so)]:
+        if not Path(sp).is_file():
+            raise RuntimeError(f"REQUIRED {name} missing: {sp}")
+
+    set_iox2_root("disk")
+    mnt_disk = findmnt_info(str(IOX2_ROOT))
+    set_iox2_root("tmpfs")
+    mnt_tmpfs = findmnt_info(str(IOX2_ROOT) + "/")
+    print(f"=== FSYNC-MATCH-11K machine={machine} iters={iters}x5=100/arm ===", flush=True)
+    print(f"  findmnt disk:  {mnt_disk}", flush=True)
+    print(f"  findmnt tmpfs: {mnt_tmpfs}", flush=True)
+
+    arms = ["disk_traced", "disk_nolog", "disk_nofsync", "tmpfs"]
+    meta_rows = []
+    for i in range(iters):
+        for arm in arms:
+            set_iox2_root("tmpfs" if arm == "tmpfs" else "disk")
+            if arm == "disk_nolog":
+                extra = {"CERULION_REPRO_SKIP_MADVISE": "1"}
+            else:
+                extra = {"CERULION_REPRO_TIMING": "1", "CERULION_REPRO_SKIP_MADVISE": "1"}
+            if arm == "disk_traced":
+                extra["LD_PRELOAD"] = fsync_trace_so
+            elif arm == "disk_nofsync":
+                extra["LD_PRELOAD"] = nofsync_so
+            env = make_env("rmw_cerulion", main_lib, extra)
+            load_b = cpu_load_str()
+            p = subprocess.run(
+                [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+                 "--clients", "5", "--goals", "2", "--timeout-ms", "5000"],
+                env=env, text=True, capture_output=True, timeout=180,
+            )
+            (out_dir / f"m{machine}_{arm}_t{i}.stdout.log").write_text(p.stdout)
+            (out_dir / f"m{machine}_{arm}_t{i}.stderr.log").write_text(p.stderr)
+            if p.returncode != 0:
+                raise RuntimeError(f"[fsync-match {arm} t{i}] exited {p.returncode}: {p.stderr[-500:]}")
+            if arm == "disk_traced" and "[FSYNC_TRACE_SUMMARY]" not in p.stderr:
+                raise RuntimeError(f"[fsync-match disk_traced t{i}] missing [FSYNC_TRACE_SUMMARY]!")
+            if arm == "disk_nofsync" and "[NOFSYNC_STATS]" not in p.stderr:
+                raise RuntimeError(f"[fsync-match disk_nofsync t{i}] missing [NOFSYNC_STATS]!")
+            meta_rows.append({"machine": machine, "arm": arm, "t": i, "load": load_b})
+        if (i + 1) % 5 == 0:
+            print(f"  completed {i + 1}/{iters} interleaved iterations ({cpu_load_str()})", flush=True)
+    (out_dir / f"fsync-match-m{machine}-meta.json").write_text(json.dumps({
+        "machine": machine, "iters": iters, "mnt_disk": mnt_disk, "mnt_tmpfs": mnt_tmpfs, "rows": meta_rows
+    }, indent=2))
+
+
+def run_leftover_service(bin_path: str, out_dir: Path, main_lib: str, v220_lib: str,
+                         cli_main: str, cli_v220: str) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    require_lib(v220_lib, "CERULION_V220_INST_LIB")
+    results = []
+
+    for ver_label, lib_dir, cli_bin in [("main", main_lib, cli_main), ("v2.2.0", v220_lib, cli_v220)]:
+        print(f"\n=== LEFTOVER .SERVICE TEST ({ver_label}, cli={cli_bin}) ===", flush=True)
+        set_iox2_root("disk")
+        env = make_env("rmw_cerulion", lib_dir)
+        proc = subprocess.Popen(
+            [bin_path, "--mode", "composed", "--nodes", "2", "--bg-topics", "0",
+             "--clients", "1", "--goals", "1", "--idle-ms", "15000", "--timeout-ms", "5000"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(2.5)
+        proc.kill()
+        proc.wait(timeout=5)
+
+        svc_files = sorted((IOX2_ROOT / "services").glob("*.service"))
+        if not svc_files:
+            raise RuntimeError(f"No .service files found under {IOX2_ROOT}/services!")
+        target_rel = str(svc_files[0].relative_to(IOX2_ROOT))
+        orig_sz = svc_files[0].stat().st_size
+        orig_mode = oct(svc_files[0].stat().st_mode & 0o777)
+
+        snap = Path("/tmp/iox2_leftover_svc_snap")
+        if snap.exists():
+            shutil.rmtree(snap)
+        shutil.copytree(IOX2_ROOT, snap, ignore=shutil.ignore_patterns("*.event"))
+
+        for trunc_mode in ["zero", "half"]:
+            shutil.rmtree(IOX2_ROOT, ignore_errors=True)
+            shutil.copytree(snap, IOX2_ROOT, ignore=shutil.ignore_patterns("*.event"))
+            target = IOX2_ROOT / target_rel
+            st_mode = target.stat().st_mode & 0o777
+            new_sz = 0 if trunc_mode == "zero" else orig_sz // 2
+            os.chmod(target, st_mode | 0o200)
+            with open(target, "r+b") as fh:
+                fh.truncate(new_sz)
+            os.chmod(target, st_mode)
+
+            # 1. Run 3 consecutive fresh starts WITHOUT deleting the file
+            starts = []
+            for s_idx in range(3):
+                p = subprocess.run(
+                    [bin_path, "--mode", "composed", "--nodes", "2", "--bg-topics", "0",
+                     "--clients", "1", "--goals", "2", "--timeout-ms", "5000"],
+                    env=env, text=True, capture_output=True, timeout=15,
+                )
+                goals_ok = sum(1 for l in p.stdout.splitlines() if l.startswith("GOAL ") and "ok=1" in l)
+                uncaught = "terminate called after throwing an instance of 'rclcpp::exceptions::RCLError'" in p.stderr
+                starts.append({"start": s_idx + 1, "rc": p.returncode, "goals_ok": goals_ok, "uncaught_rclcpp": uncaught, "stderr_tail": p.stderr[-600:]})
+                print(f"  [{ver_label} {trunc_mode}] start {s_idx+1}: rc={p.returncode} goals_ok={goals_ok} uncaught_rclcpp={uncaught}", flush=True)
+
+            # 2. Run cerulion clean and check if it recovers!
+            clean_res = None
+            after_clean = None
+            if cli_bin and Path(cli_bin).is_file():
+                cp = subprocess.run([cli_bin, "clean"], env=env, text=True, capture_output=True, timeout=15)
+                clean_res = {"rc": cp.returncode, "stdout": cp.stdout[-400:], "stderr": cp.stderr[-400:], "target_still_exists": target.exists()}
+                print(f"  [{ver_label} {trunc_mode}] cerulion clean: rc={cp.returncode} target_exists_after={target.exists()} out={cp.stdout.strip()[:120]}", flush=True)
+                p2 = subprocess.run(
+                    [bin_path, "--mode", "composed", "--nodes", "2", "--bg-topics", "0",
+                     "--clients", "1", "--goals", "2", "--timeout-ms", "5000"],
+                    env=env, text=True, capture_output=True, timeout=15,
+                )
+                g_ok = sum(1 for l in p2.stdout.splitlines() if l.startswith("GOAL ") and "ok=1" in l)
+                after_clean = {"rc": p2.returncode, "goals_ok": g_ok, "recovered": (p2.returncode == 0 and g_ok == 2), "stderr_tail": p2.stderr[-400:]}
+                print(f"  [{ver_label} {trunc_mode}] after cerulion clean: rc={p2.returncode} goals_ok={g_ok} recovered={after_clean['recovered']}", flush=True)
+
+            results.append({
+                "version": ver_label, "file": target_rel, "orig_size": orig_sz, "new_size": new_sz,
+                "perm": orig_mode, "trunc_mode": trunc_mode, "starts": starts,
+                "cerulion_clean": clean_res, "after_clean": after_clean,
+            })
+
+        shutil.rmtree(snap, ignore_errors=True)
+        set_iox2_root("disk")
+
+    (out_dir / "leftover-service.json").write_text(json.dumps(results, indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "leftover-service", "smoke"], default="11k")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--shard", default="0")
+    ap.add_argument("--machine", default="0")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -516,6 +653,16 @@ def main():
 
     print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
 
+    if args.suite == "fsync-match-11k":
+        run_fsync_match_11k(args.bin_path, out_dir, main_lib,
+                            os.environ.get("FSYNC_TRACE_SO", "/tmp/libfsync_trace.so"),
+                            nofsync_so, args.iters, args.machine)
+        return
+    if args.suite == "leftover-service":
+        run_leftover_service(args.bin_path, out_dir, main_lib, v220_inst_lib,
+                             os.environ.get("CERULION_CLI_MAIN", ""),
+                             os.environ.get("CERULION_CLI_V220", ""))
+        return
     if args.suite == "disk-exp":
         run_disk_exp(args.bin_path, out_dir, main_lib, nofsync_so, args.iters, args.shard)
         return

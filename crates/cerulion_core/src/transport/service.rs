@@ -421,7 +421,7 @@ impl ServiceClient {
         // only delay a poller, not lose data.
         if let Err(e) = self.request_pub.notify_sent_sample() {
             if std::env::var_os("CERULION_REPRO_TIMING").is_some() {
-                eprintln!("[REPRO_NOTIFY_ERR] kind=request svc={} err={:?}", self.service, e);
+                crate::transport::shm_guard::repro_log(format!("[REPRO_NOTIFY_ERR] kind=request svc={} err={:?}", self.service, e));
             }
             tracing::debug!(service = %self.service, error = ?e, "request notify failed");
         }
@@ -431,10 +431,10 @@ impl ServiceClient {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
             let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
-            eprintln!(
-                "[REPRO_REQ_SENT] svc={} seq={} servers={} mono_ns={}",
-                self.service, sequence, servers, mono_ns
-            );
+            crate::transport::shm_guard::repro_log(format!(
+                "[REPRO_REQ_SENT] tid={} svc={} seq={} servers={} mono_ns={}",
+                crate::transport::shm_guard::repro_tid(), self.service, sequence, servers, mono_ns
+            ));
         }
         tracing::debug!(
             service = %self.service,
@@ -681,7 +681,7 @@ impl ServiceServer {
                 )?;
                 lazy_pub_us = t_lazy0.elapsed().as_micros();
                 if repro_timing {
-                    eprintln!("[REPRO_PUB_CREATED] svc={} topic={}", self.service, topic);
+                    crate::transport::shm_guard::repro_log(format!("[REPRO_PUB_CREATED] tid={} svc={} topic={}", crate::transport::shm_guard::repro_tid(), self.service, topic));
                 }
                 tracing::debug!(
                     service = %self.service,
@@ -716,7 +716,7 @@ impl ServiceServer {
         let t_nt0 = std::time::Instant::now();
         if let Err(e) = publisher.notify_sent_sample() {
             if std::env::var_os("CERULION_REPRO_TIMING").is_some() {
-                eprintln!("[REPRO_NOTIFY_ERR] kind=response svc={} err={:?}", self.service, e);
+                crate::transport::shm_guard::repro_log(format!("[REPRO_NOTIFY_ERR] kind=response svc={} err={:?}", self.service, e));
             }
             tracing::debug!(service = %self.service, error = ?e, "response notify failed");
         }
@@ -728,8 +728,9 @@ impl ServiceServer {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
             let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
-            eprintln!(
-                "[REPRO_RESP] svc={} seq={} lazy={} lazy_pub_us={} write_us={} notify_us={} total_us={} recipients={} mono_ns={}",
+            crate::transport::shm_guard::repro_log(format!(
+                "[REPRO_RESP] tid={} svc={} seq={} lazy={} lazy_pub_us={} write_us={} notify_us={} total_us={} recipients={} mono_ns={}",
+                crate::transport::shm_guard::repro_tid(),
                 self.service,
                 envelope.sequence,
                 was_lazy as u8,
@@ -739,7 +740,7 @@ impl ServiceServer {
                 t_resp0.elapsed().as_micros(),
                 recipients,
                 mono_ns
-            );
+            ));
         }
         tracing::debug!(
             service = %self.service,
@@ -844,10 +845,10 @@ impl ServiceServer {
                             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
                             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
                             let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
-                            eprintln!(
-                                "[REPRO_REQ_TAKEN] svc={} seq={} mono_ns={}",
-                                service, envelope.sequence, mono_ns
-                            );
+                            crate::transport::shm_guard::repro_log(format!(
+                                "[REPRO_REQ_TAKEN] tid={} svc={} seq={} mono_ns={}",
+                                crate::transport::shm_guard::repro_tid(), service, envelope.sequence, mono_ns
+                            ));
                         }
                         f(envelope, payload);
                         delivered = true;

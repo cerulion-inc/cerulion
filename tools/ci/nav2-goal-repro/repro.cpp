@@ -228,6 +228,8 @@ int main(int argc, char **argv) {
               nodes, bg_topics, clients, idle_ms, count_iox2_maps(), count_open_fds());
   std::fflush(stdout);
 
+  std::vector<std::string> goal_lines;
+  goal_lines.reserve((size_t)(clients * goals));
   for (int c = 1; c <= clients; ++c) {
     auto client = rclcpp_action::create_client<Fibonacci>(cli_node, action_name);
     if (!client->wait_for_action_server(std::chrono::seconds(10))) {
@@ -250,6 +252,7 @@ int main(int argc, char **argv) {
       goal.order = 3;
       int64_t t0 = now_ns();
       auto fut = client->async_send_goal(goal);
+      int64_t t_send = now_ns();
       auto status = fut.wait_for(std::chrono::milliseconds(timeout_ms));
       int64_t t3 = now_ns();
       int64_t t1 = srv_node->last_handle_goal_ns();
@@ -258,13 +261,21 @@ int main(int argc, char **argv) {
         auto gh = fut.get();
         ok = (gh != nullptr);
       }
-      std::printf("GOAL c=%d g=%d ok=%d t0_ns=%lld t1_ns=%lld t3_ns=%lld rtt_us=%lld vmas=%zu fds=%zu\n",
-                  c, g, ok ? 1 : 0, (long long)t0, (long long)t1, (long long)t3,
-                  (long long)((t3 - t0) / 1000), count_iox2_maps(), count_open_fds());
-      std::fflush(stdout);
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "GOAL c=%d g=%d ok=%d t0_ns=%lld t_send_ns=%lld t1_ns=%lld t3_ns=%lld send_us=%lld rtt_us=%lld",
+                    c, g, ok ? 1 : 0, (long long)t0, (long long)t_send, (long long)t1, (long long)t3,
+                    (long long)((t_send - t0) / 1000), (long long)((t3 - t0) / 1000));
+      goal_lines.emplace_back(line);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
+  size_t final_vmas = count_iox2_maps();
+  size_t final_fds = count_open_fds();
+  for (const auto &l : goal_lines) {
+    std::printf("%s vmas=%zu fds=%zu\n", l.c_str(), final_vmas, final_fds);
+  }
+  std::fflush(stdout);
 
   exec_srv.cancel();
   exec_cli.cancel();

@@ -3505,11 +3505,12 @@ impl TransportManager {
         };
         let repro_track = std::env::var_os("CERULION_REPRO_TIMING").is_some()
             && ((topic.starts_with("svc/") && topic.contains("/reply/")) || topic.contains("repro_rt_pub"));
+        let open_start_ns = if repro_track { shm_guard::repro_mono_ns() } else { 0 };
         let t_open0 = std::time::Instant::now();
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
         if repro_track {
-            eprintln!("[REPRO_PUB_OPEN] topic={} open_svc_us={}", topic, t_open0.elapsed().as_micros());
+            shm_guard::repro_log(format!("[REPRO_PUB_OPEN] tid={} start_ns={} topic={} open_svc_us={}", shm_guard::repro_tid(), open_start_ns, topic, t_open0.elapsed().as_micros()));
         }
         self.finish_publisher(
             topic,
@@ -3627,6 +3628,7 @@ impl TransportManager {
         // treatment the subscriber-slot twin gets).
         let repro_track = std::env::var_os("CERULION_REPRO_TIMING").is_some()
             && ((topic.starts_with("svc/") && topic.contains("/reply/")) || topic.contains("repro_rt_pub"));
+        let pub_start_ns = if repro_track { shm_guard::repro_mono_ns() } else { 0 };
         let t_pub0 = std::time::Instant::now();
         let mut publisher_builder = data_service
             .publisher_builder()
@@ -3760,15 +3762,17 @@ impl TransportManager {
             &self.shm_segment_prefix(),
         );
         if repro_track {
-            eprintln!(
-                "[REPRO_PUB_FIN] topic={} data_pub_us={} notifier_us={} listener_us={} pub_create_us={} madvise_call_us={}",
+            shm_guard::repro_log(format!(
+                "[REPRO_PUB_FIN] tid={} start_ns={} topic={} data_pub_us={} notifier_us={} listener_us={} pub_create_us={} madvise_call_us={}",
+                shm_guard::repro_tid(),
+                pub_start_ns,
                 topic,
                 data_pub_us,
                 notifier_us,
                 listener_us,
                 pub_create_us,
                 t_adv0.elapsed().as_micros()
-            );
+            ));
         }
 
         let provisioned_history_size = retained_history(&publisher, data_service);

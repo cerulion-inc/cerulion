@@ -3109,7 +3109,7 @@ unsafe fn rmw_wait_live(
                             if !h.is_null() {
                                 let d = &*(h as *const ServiceData);
                                 if d.service_name.contains("send_goal") || d.service_name.contains("repro_rt_srv") {
-                                    eprintln!("[REPRO_WAIT_WAKE] role=svc svc={} wake={} rung_us={} mono_ns={}", d.service_name, wake_src, rung_us, mono_ns);
+                                    cerulion_core::transport::repro_log(format!("[REPRO_WAIT_WAKE] tid={} role=svc svc={} wake={} rung_us={} mono_ns={}", cerulion_core::transport::repro_tid(), d.service_name, wake_src, rung_us, mono_ns));
                                 }
                             }
                         }
@@ -3121,7 +3121,7 @@ unsafe fn rmw_wait_live(
                             if !h.is_null() {
                                 let d = &*(h as *const ClientData);
                                 if d.service_name.contains("send_goal") || d.service_name.contains("repro_rt_srv") {
-                                    eprintln!("[REPRO_WAIT_WAKE] role=cli svc={} wake={} rung_us={} mono_ns={}", d.service_name, wake_src, rung_us, mono_ns);
+                                    cerulion_core::transport::repro_log(format!("[REPRO_WAIT_WAKE] tid={} role=cli svc={} wake={} rung_us={} mono_ns={}", cerulion_core::transport::repro_tid(), d.service_name, wake_src, rung_us, mono_ns));
                                 }
                             }
                         }

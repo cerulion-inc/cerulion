@@ -486,8 +486,9 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
         }
     }
     if repro_timing && matches!(site, PoolAdviseSite::Publisher) {
-        eprintln!(
-            "[REPRO_SHM] vmas={} advised={} read_maps_us={} parse_us={} nohuge_us={} dontfork_us={} total_us={}",
+        repro_log(format!(
+            "[REPRO_SHM] tid={} vmas={} advised={} read_maps_us={} parse_us={} nohuge_us={} dontfork_us={} total_us={}",
+            repro_tid(),
             ranges.len(),
             advised,
             read_maps_us,
@@ -495,7 +496,7 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
             nohuge_ns / 1000,
             dontfork_ns / 1000,
             t_start.elapsed().as_micros()
-        );
+        ));
     }
     // Warn-once anomaly guard: at the PUBLISHER site a pool was JUST mapped by
     // this create hook, so finding ZERO shared marker-matching VMAs
@@ -865,4 +866,38 @@ zzzz-yyyy rw-s 00000000 00:1f 11111    /dev/shm/iox2_bad
             "a hardcoded default marker misses it (the custom-prefix regression)"
         );
     }
+}
+
+static REPRO_LOG_BUF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static REPRO_ATEXIT: std::sync::Once = std::sync::Once::new();
+
+extern "C" fn repro_flush_at_exit() {
+    if let Ok(mut buf) = REPRO_LOG_BUF.lock() {
+        use std::io::Write;
+        let stderr = std::io::stderr();
+        let mut h = stderr.lock();
+        for line in buf.drain(..) {
+            let _ = writeln!(h, "{line}");
+        }
+        let _ = h.flush();
+    }
+}
+
+pub fn repro_log(line: String) {
+    REPRO_ATEXIT.call_once(|| unsafe {
+        libc::atexit(repro_flush_at_exit);
+    });
+    if let Ok(mut buf) = REPRO_LOG_BUF.lock() {
+        buf.push(line);
+    }
+}
+
+pub fn repro_mono_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+    (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+}
+
+pub fn repro_tid() -> i64 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i64 }
 }
