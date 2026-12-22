@@ -376,7 +376,8 @@ unsafe fn take_request_live(
         *taken = false;
         let data = &*((*service).data as *const ServiceData);
         let tr_armed = cerulion_core::ack_trace::is_armed();
-        let tr_svc = if tr_armed {
+        let tr_goal = tr_armed && data.service_name.contains("/_action/send_goal");
+        let tr_svc = if tr_goal {
             let id = cerulion_core::ack_trace::intern_service(&data.service_name);
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
@@ -477,7 +478,7 @@ unsafe fn take_request_live(
                 Err(_) => 0,
             };
         }
-        if tr_armed {
+        if tr_goal {
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
                 cerulion_core::ack_trace::EV_SRV_TAKE_END,
@@ -534,7 +535,8 @@ unsafe fn send_response_live(
             sequence: (*request_header).sequence_number,
         };
         let tr_armed = cerulion_core::ack_trace::is_armed();
-        let tr_svc = if tr_armed {
+        let tr_goal = tr_armed && data.service_name.contains("/_action/send_goal");
+        let tr_svc = if tr_goal {
             let id = cerulion_core::ack_trace::intern_service(&data.service_name);
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
@@ -571,7 +573,7 @@ unsafe fn send_response_live(
                 RMW_RET_ERROR
             }
         };
-        if tr_armed {
+        if tr_goal {
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
                 cerulion_core::ack_trace::EV_SRV_SEND_END,
@@ -811,7 +813,8 @@ unsafe fn send_request_live(
         }
         let data = &*((*client).data as *const ClientData);
         let tr_armed = cerulion_core::ack_trace::is_armed();
-        let tr_svc = if tr_armed {
+        let tr_goal = tr_armed && data.service_name.contains("/_action/send_goal");
+        let tr_svc = if tr_goal {
             let id = cerulion_core::ack_trace::intern_service(&data.service_name);
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
@@ -842,7 +845,7 @@ unsafe fn send_request_live(
         };
         match client_guard.send_request(&payload) {
             Ok(seq) => {
-                if tr_armed {
+                if tr_goal {
                     let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
                     cerulion_core::ack_trace::record(
                         cerulion_core::ack_trace::EV_CLI_SEND_END,
@@ -940,7 +943,8 @@ unsafe fn take_response_live(
         *taken = false;
         let data = &*((*client).data as *const ClientData);
         let tr_armed = cerulion_core::ack_trace::is_armed();
-        let tr_svc = if tr_armed {
+        let tr_goal = tr_armed && data.service_name.contains("/_action/send_goal");
+        let tr_svc = if tr_goal {
             let id = cerulion_core::ack_trace::intern_service(&data.service_name);
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
@@ -1019,7 +1023,7 @@ unsafe fn take_response_live(
                 Err(_) => 0,
             };
         }
-        if tr_armed {
+        if tr_goal {
             let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
             cerulion_core::ack_trace::record(
                 cerulion_core::ack_trace::EV_CLI_TAKE_END,

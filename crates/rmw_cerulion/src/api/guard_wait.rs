@@ -2093,13 +2093,11 @@ unsafe fn trace_wait_svc_info(
             }
         }
     }
-    if !has_srv && !has_cli {
+    let _ = first;
+    let Some(name) = chosen else {
         return (false, 0, 0);
-    }
-    let id = chosen
-        .or(first)
-        .map(cerulion_core::ack_trace::intern_service)
-        .unwrap_or(0);
+    };
+    let id = cerulion_core::ack_trace::intern_service(name);
     let mask = u32::from(has_srv) | (u32::from(has_cli) << 1);
     (true, id, mask)
 }

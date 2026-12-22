@@ -360,6 +360,16 @@ run_one() {
   fi
 
   kill "$samp_pid" 2>/dev/null || true
+  if [ "${ENABLE_ACK_TRACE:-0}" = "1" ]; then
+    npid=$(pgrep -f component_container_isolated | head -n 1 || true)
+    if [ -n "$npid" ]; then
+      kill -INT "$npid" 2>/dev/null || true
+      for _w in $(seq 1 60); do
+        ls "$LOGS/${tag}_traces/trace-${npid}-"*.tsv >/dev/null 2>&1 && break
+        sleep 0.1
+      done
+    fi
+  fi
   kill -INT "$lpid" ${peer_pid:+"$peer_pid"} 2>/dev/null || true
   sleep 4
   cleanup_all

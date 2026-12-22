@@ -644,13 +644,17 @@ impl ServiceServer {
         envelope: &ServiceEnvelope,
         payload: &[u8],
     ) -> TransportResult<()> {
-        let tr_armed = crate::ack_trace::is_armed();
+        let tr_armed = crate::ack_trace::is_armed() && self.service.contains("/_action/send_goal");
         let tr_svc = if tr_armed {
             crate::ack_trace::intern_service(&self.service)
         } else {
             0
         };
-        let _io_guard = crate::ack_trace::IoTraceGuard::enter(tr_svc, envelope.sequence);
+        let _io_guard = if tr_armed {
+            Some(crate::ack_trace::IoTraceGuard::enter(tr_svc, envelope.sequence))
+        } else {
+            None
+        };
         let publisher = match self.reply_pubs.entry(envelope.client_guid) {
             std::collections::btree_map::Entry::Vacant(vacant) => {
                 let topic = reply_topic(&self.service, &envelope.client_guid);
@@ -892,7 +896,7 @@ impl ServiceServer {
             })?;
             if delivered || !got {
                 if let Some((arrived, seq)) = new_client {
-                    let tr_armed = crate::ack_trace::is_armed();
+                    let tr_armed = crate::ack_trace::is_armed() && self.service.contains("/_action/send_goal");
                     let tr_svc = if tr_armed {
                         crate::ack_trace::intern_service(&self.service)
                     } else {
