@@ -45,6 +45,7 @@ const BOUND: Duration = Duration::from_secs(15);
 struct StrictNetdPlane {
     catalogs: Vec<CatalogReply>,
     schemas: BTreeMap<String, Vec<SchemaReply>>,
+    catalog_error: Option<String>,
     active: Mutex<BTreeMap<(String, String), (u64, usize)>>,
     demand_log: Mutex<Vec<(String, String, u64)>>,
 }
@@ -54,9 +55,15 @@ impl StrictNetdPlane {
         Self {
             catalogs,
             schemas,
+            catalog_error: None,
             active: Mutex::new(BTreeMap::new()),
             demand_log: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_catalog_error(mut self, err: impl Into<String>) -> Self {
+        self.catalog_error = Some(err.into());
+        self
     }
 
     fn pre_register_local_program(&self, robot: &str, topic: &str, schema_hash: u64) {
@@ -104,6 +111,9 @@ impl DemandPlane for StrictNetdPlane {
     }
 
     fn query_catalog(&self, robot: &str) -> Result<Vec<CatalogReply>, String> {
+        if let Some(err) = &self.catalog_error {
+            return Err(err.clone());
+        }
         Ok(self
             .catalogs
             .iter()
@@ -589,9 +599,10 @@ fn remote_recipe3_with_differing_nested_definition_is_refused_before_demanding()
         "mismatched nested recipe-3 definition must be refused: {attach}"
     );
     let err = attach["error"].as_str().unwrap_or("");
-    assert!(
-        err.contains("differs"),
-        "expected nested-definition mismatch error, got: {err}"
+    assert_eq!(
+        err,
+        "'custom_msgs/Envelope' from robot 'bot210' can't be shown because the robot and this computer define it, or a type inside it, differently. Use the same message definitions on both, then attach again.",
+        "expected exact approved nested-definition mismatch error, got: {err}"
     );
     assert!(
         plane.demands().is_empty(),
@@ -656,4 +667,327 @@ fn missing_zero_or_foreign_catalog_hash_demands_recipe4_without_retrying() {
         drop(client);
         daemon.shutdown();
     }
+}
+
+#[test]
+fn finding2_named_type_attach_matrix_recipe3_and_recipe4() {
+    let custom_doc = SchemaDoc {
+        qualified: "custom_msgs/StampedReading".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "std_msgs/Header header\nfloat64 value\n".to_string(),
+        deps: vec!["std_msgs/Header".to_string()],
+    };
+    let custom_walker = VizWalker::with_store_and_docs(&[], std::slice::from_ref(&custom_doc));
+    let imu_r3 = custom_walker.recipe3_hash_for("sensor_msgs/Imu").unwrap();
+    let imu_r4 = custom_walker.schema_hash_for("sensor_msgs/Imu").unwrap();
+    let custom_r3 = custom_walker
+        .recipe3_hash_for("custom_msgs/StampedReading")
+        .unwrap();
+    let custom_r4 = custom_walker
+        .schema_hash_for("custom_msgs/StampedReading")
+        .unwrap();
+    assert_ne!(imu_r3, imu_r4);
+    assert_ne!(custom_r3, custom_r4);
+
+    // 8 cases: {known, unknown_custom, catalog_unavailable, catalog_other_type} x {recipe3, recipe4}
+    struct Case {
+        tag: &'static str,
+        robot: &'static str,
+        topic: &'static str,
+        pinned_schema: &'static str,
+        catalog_schema: &'static str,
+        catalog_hash: Option<u64>,
+        catalog_unavailable: bool,
+        expected_hash: u64,
+    }
+
+    let cases = [
+        // Known built-in type pinned
+        Case {
+            tag: "known_r3",
+            robot: "bot210",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "sensor_msgs/Imu",
+            catalog_hash: Some(imu_r3),
+            catalog_unavailable: false,
+            expected_hash: imu_r3,
+        },
+        Case {
+            tag: "known_r4",
+            robot: "bot220",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "sensor_msgs/Imu",
+            catalog_hash: Some(imu_r4),
+            catalog_unavailable: false,
+            expected_hash: imu_r4,
+        },
+        // Unknown custom type pinned
+        Case {
+            tag: "custom_r3",
+            robot: "bot210",
+            topic: "/reading",
+            pinned_schema: "custom_msgs/StampedReading",
+            catalog_schema: "custom_msgs/StampedReading",
+            catalog_hash: Some(custom_r3),
+            catalog_unavailable: false,
+            expected_hash: custom_r3,
+        },
+        Case {
+            tag: "custom_r4",
+            robot: "bot220",
+            topic: "/reading",
+            pinned_schema: "custom_msgs/StampedReading",
+            catalog_schema: "custom_msgs/StampedReading",
+            catalog_hash: Some(custom_r4),
+            catalog_unavailable: false,
+            expected_hash: custom_r4,
+        },
+        // Catalog unavailable -> falls back to recipe 4 (main behavior)
+        Case {
+            tag: "cat_unavail_r3",
+            robot: "bot210",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "sensor_msgs/Imu",
+            catalog_hash: Some(imu_r3),
+            catalog_unavailable: true,
+            expected_hash: imu_r4,
+        },
+        Case {
+            tag: "cat_unavail_r4",
+            robot: "bot220",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "sensor_msgs/Imu",
+            catalog_hash: Some(imu_r4),
+            catalog_unavailable: true,
+            expected_hash: imu_r4,
+        },
+        // Catalog names another type -> ignores catalog hash, falls back to recipe 4
+        Case {
+            tag: "cat_other_r3",
+            robot: "bot210",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "std_msgs/String",
+            catalog_hash: Some(imu_r3),
+            catalog_unavailable: false,
+            expected_hash: imu_r4,
+        },
+        Case {
+            tag: "cat_other_r4",
+            robot: "bot220",
+            topic: "/imu",
+            pinned_schema: "sensor_msgs/Imu",
+            catalog_schema: "std_msgs/String",
+            catalog_hash: Some(imu_r4),
+            catalog_unavailable: false,
+            expected_hash: imu_r4,
+        },
+    ];
+
+    for case in cases {
+        let dir = unique_dir(case.tag);
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            "custom_msgs/StampedReading".to_string(),
+            vec![SchemaReply {
+                version: 1,
+                robot: case.robot.to_string(),
+                requested: "custom_msgs/StampedReading".to_string(),
+                docs: vec![custom_doc.clone()],
+                error: None,
+            }],
+        );
+        let mut plane = StrictNetdPlane::new(
+            vec![catalog_reply(
+                case.robot,
+                case.topic,
+                case.catalog_schema,
+                case.catalog_hash,
+            )],
+            schemas,
+        );
+        if case.catalog_unavailable {
+            plane = plane.with_catalog_error("netd catalog unavailable");
+        }
+        let plane = Arc::new(plane);
+
+        let manager = TransportManager::init_for_test(
+            TransportConfig {
+                node_name: format!("r3_f2_{}", case.tag),
+                clock: Arc::new(VirtualClock::new()),
+                network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+                ..TransportConfig::default()
+            },
+            cerulion_core::testing::iceoryx_test_config(),
+        )
+        .expect("manager");
+        let local_channel = plane.local_channel(case.robot, case.topic).unwrap();
+        let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+        let _raw_pub = manager
+            .create_publisher(&local_channel, slice, 8)
+            .expect("raw pub");
+
+        let (sock, mut daemon) =
+            spawn_daemon(&dir.0, "viz1", manager, VizWalker::builtin(), plane.clone());
+        let mut client = Client::connect(&sock);
+        let attach = client.request(json!({
+            "id": 1,
+            "method": "attach",
+            "topic": case.topic,
+            "robot": case.robot,
+            "schema": case.pinned_schema,
+        }));
+        assert_eq!(attach["ok"], json!(true), "case {}: {attach}", case.tag);
+        assert_eq!(
+            plane.demands(),
+            vec![(
+                case.robot.to_string(),
+                case.topic.to_string(),
+                case.expected_hash
+            )],
+            "case {} demanded wrong hash",
+            case.tag
+        );
+        drop(client);
+        daemon.shutdown();
+    }
+}
+
+#[test]
+fn finding1_daemon_invalidates_recipe3_after_nested_or_builtin_conflict_and_keeps_comment_reoffer()
+{
+    let dir = unique_dir("finding1_e2e");
+    let info_v1 = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "string label\nfloat64 score\n".to_string(),
+        deps: Vec::new(),
+    };
+    let info_v1_comment = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "# comment\nstring label\n\nfloat64 score\n".to_string(),
+        deps: Vec::new(),
+    };
+    let info_v2 = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "string label\nfloat64 score\nfloat64 extra\n".to_string(),
+        deps: Vec::new(),
+    };
+    let track = SchemaDoc {
+        qualified: "my_msgs/Track".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "my_msgs/Info info\nint32 id\n".to_string(),
+        deps: vec!["my_msgs/Info".to_string()],
+    };
+    let w_v1 = VizWalker::with_store_and_docs(&[], &[info_v1.clone(), track.clone()]);
+    let imu_r3 = w_v1.recipe3_hash_for("sensor_msgs/Imu").unwrap();
+
+    let plane = Arc::new(StrictNetdPlane::new(
+        vec![catalog_reply(
+            "bot210",
+            "/robot/imu",
+            "sensor_msgs/Imu",
+            Some(imu_r3),
+        )],
+        BTreeMap::new(),
+    ));
+    let manager = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: "r3_f1_e2e".into(),
+            clock: Arc::new(VirtualClock::new()),
+            network: Some(cerulion_core::transport::network::NetworkConfig::default()),
+            ..TransportConfig::default()
+        },
+        cerulion_core::testing::iceoryx_test_config(),
+    )
+    .expect("manager");
+    let local_channel = plane.local_channel("bot210", "/robot/imu").unwrap();
+    let slice = MaxSliceLen::try_new(16 * 1024).unwrap();
+    let mut raw_pub = manager
+        .create_publisher(&local_channel, slice, 8)
+        .expect("raw pub");
+
+    let (sock, mut daemon) = spawn_daemon(
+        &dir.0,
+        "viz1",
+        Arc::clone(&manager),
+        VizWalker::builtin(),
+        plane.clone(),
+    );
+    let mut client = Client::connect(&sock);
+
+    // 1. Attach recipe-3 Imu and verify values decode.
+    let attach = client.request(json!({
+        "id": 1,
+        "method": "attach",
+        "topic": "/robot/imu",
+        "robot": "bot210",
+    }));
+    assert_eq!(attach["ok"], json!(true), "attach failed: {attach}");
+    let _ = client.request(json!({ "id": 2, "method": "sample", "topic": local_channel, "n": 5 }));
+    for _ in 0..3 {
+        raw_pub.publish_raw(&imu_frame(imu_r3, 9.81)).expect("pub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_imu_sample(&mut client, &local_channel, 9.81);
+
+    // 2. Seed Info v1 + Track, then re-offer comment-only variant: Track stays decodable.
+    let s1 = client.request(json!({
+        "id": 3,
+        "method": "schemas",
+        "docs": [info_v1, track],
+    }));
+    assert_eq!(s1["ok"], json!(true), "s1: {s1}");
+    let s2 = client.request(json!({
+        "id": 4,
+        "method": "schemas",
+        "docs": [info_v1_comment],
+    }));
+    assert_eq!(s2["ok"], json!(true), "s2: {s2}");
+
+    // 3. Offer conflicting Info v2 (replaces v1) and conflicting std_msgs/Header (refused as built-in shadow).
+    let s3 = client.request(json!({
+        "id": 5,
+        "method": "schemas",
+        "docs": [
+            info_v2,
+            SchemaDoc {
+                qualified: "std_msgs/Header".to_string(),
+                encoding: SchemaEncoding::Msg,
+                text: "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n".to_string(),
+                deps: vec!["builtin_interfaces/Time".to_string()],
+            },
+        ],
+    }));
+    assert_eq!(s3["ok"], json!(true), "s3: {s3}");
+
+    // 4. Subsequent recipe-3 Imu frames must be REFUSED (decoded rows must not contain the new value 4.44).
+    for _ in 0..5 {
+        raw_pub.publish_raw(&imu_frame(imu_r3, 4.44)).expect("pub");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let sample = client.request(json!({
+        "id": 6,
+        "method": "sample",
+        "topic": local_channel,
+        "n": 10,
+    }));
+    assert_eq!(sample["ok"], json!(true));
+    let rows = sample["rows"].as_array().expect("rows");
+    for row in rows {
+        let s = row.to_string();
+        assert!(
+            !s.contains("4.44"),
+            "recipe-3 Imu frame must be refused after conflicting std_msgs/Header, got: {s}"
+        );
+    }
+
+    drop(client);
+    daemon.shutdown();
 }

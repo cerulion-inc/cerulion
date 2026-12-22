@@ -316,6 +316,9 @@ struct TopicStat {
     /// lifetime. Cleared by the frame resolution; `false` for every resolution
     /// that came from a frame.
     archetype_from_name: bool,
+    /// Whether the once-per-topic local recipe-3 custom-type warning has been
+    /// emitted for this tap.
+    local_recipe3_warned: bool,
     /// The ORIGIN ROBOT whose data THIS tap carries.
     ///
     /// Written only through [`DaemonState::set_origin_robot`], which releases the
@@ -1386,6 +1389,11 @@ struct SeedState {
     /// and is absorbed normally. The doc is MOVED here out of `docs` rather than
     /// cloned, so the memory costs one allocation the daemon already held.
     refused: Vec<SchemaDoc>,
+    /// Definitions displaced by a replacement or refused for shadowing a built-in,
+    /// retained so [`VizWalker`] can detect when the viewer has seen two differing
+    /// parsed definitions of a type and refuse recipe-3 hashes for it and any type
+    /// containing it.
+    historical_docs: Vec<SchemaDoc>,
     /// A freshly-rebuilt walker the poll thread must hand to the render worker
     /// (via `swap_walker`, on the worker's own thread — the FIFO-with-data seam).
     /// `take`n by the poll thread each iteration; `None` = nothing to swap.
@@ -1398,10 +1406,11 @@ struct Absorbed {
     /// Names the daemon had never held.
     added: usize,
     /// Names it HELD under a different definition, now replaced. Reported apart
-    /// from `added` because a replacement is destructive: the walker keys layouts
-    /// by qualified name, so the previous definition — and therefore its wire
-    /// hash — stops resolving the instant this lands. Whatever was decoding the
-    /// old version goes dark, and an operator is owed that fact.
+    /// from `added` because a replacement is destructive: for recipe 4 the old
+    /// wire hash stops resolving immediately; for recipe 3 the old hash does NOT
+    /// change with nested definitions, so the viewer invalidates recipe-3 hashes
+    /// for the replaced type and any type containing it rather than decoding old
+    /// frames with the new layout. An operator is owed that fact.
     replaced: Vec<String>,
     /// The definition each REPLACED name held BEFORE this absorb, so
     /// [`SeedState::rollback`] can put it back when the rebuilt walker refuses the
@@ -1452,6 +1461,17 @@ impl SeedState {
     /// A merge is REVERSIBLE: every replacement records the incumbent in
     /// [`Absorbed::previous`] so [`rollback`](Self::rollback) can restore it when
     /// the rebuilt walker refuses the replacement.
+    fn record_historical(&mut self, incoming: Vec<SchemaDoc>) -> bool {
+        let mut changed = false;
+        for doc in incoming {
+            if !self.historical_docs.contains(&doc) {
+                self.historical_docs.push(doc);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn absorb(&mut self, incoming: Vec<SchemaDoc>) -> Absorbed {
         let mut out = Absorbed::default();
         for doc in incoming {
@@ -1493,6 +1513,9 @@ impl SeedState {
                     // served. `rollback` must land on the incumbent the offer
                     // found.
                     let displaced = std::mem::replace(held, doc);
+                    if !self.historical_docs.contains(&displaced) {
+                        self.historical_docs.push(displaced.clone());
+                    }
                     if first_time {
                         out.previous.push(displaced);
                     }
@@ -2463,7 +2486,7 @@ impl Ctx {
         // `accepted: 2` beside `known: 1` for ONE type — a count the response's
         // own fields contradict.
         let wanted: BTreeSet<String> = docs.iter().map(|d| d.qualified.clone()).collect();
-        let (walker, absorbed) = self.seed_walker_with_docs(docs);
+        let (walker, absorbed) = self.seed_walker_with_docs_and_history(docs, shadowing);
 
         // Which docs did NOT install? `seed_walker_with_docs` is authoritative
         // here: it VALIDATES each offered name against the rebuilt walker
@@ -2593,6 +2616,14 @@ impl Ctx {
     /// the daemon has decided to reject. It is also the rare path — an identical
     /// re-offer of a refused doc short-circuits in `absorb` and never gets here.
     fn seed_walker_with_docs(&self, docs: Vec<SchemaDoc>) -> (Arc<VizWalker>, Absorbed) {
+        self.seed_walker_with_docs_and_history(docs, Vec::new())
+    }
+
+    fn seed_walker_with_docs_and_history(
+        &self,
+        docs: Vec<SchemaDoc>,
+        extra_historical: Vec<SchemaDoc>,
+    ) -> (Arc<VizWalker>, Absorbed) {
         // Serialize seeds (the poll thread never takes this) so the append→rebuild→
         // install sequence is atomic w.r.t. another concurrent seed.
         let _rebuild = self.rebuild_lock.lock().unwrap();
@@ -2610,19 +2641,21 @@ impl Ctx {
         // neither is deduped upstream), and every downstream use here is
         // set-shaped. See `SeedState::rollback` for what a duplicate did.
         let offered: BTreeSet<String> = docs.iter().map(|d| d.qualified.clone()).collect();
-        let (all_docs, mut absorbed) = {
+        let (all_docs, historical_docs, mut absorbed) = {
             let mut seed = self.seed.lock().unwrap();
+            let hist_changed = seed.record_historical(extra_historical);
             let absorbed = seed.absorb(docs);
-            if !absorbed.changed() {
+            if !absorbed.changed() && !hist_changed {
                 // Nothing to rebuild — but `absorbed` may still name docs the
                 // refusal memory short-circuited, and the caller must hear about
                 // those rather than be told the offer was a clean no-op.
                 return (self.walker_snapshot(), absorbed);
             }
-            (seed.docs.clone(), absorbed)
+            (seed.docs.clone(), seed.historical_docs.clone(), absorbed)
         };
         // Heavy CANDIDATE rebuild OFF the poll-contended seed lock.
-        let candidate = VizWalker::from_bridge_config_env_with_docs(&all_docs);
+        let candidate =
+            VizWalker::from_bridge_config_env_with_docs_and_history(&all_docs, &historical_docs);
         // VALIDATE: of the names this offer installed, which can the candidate
         // walker not use? Names the refusal memory already short-circuited are
         // excluded — `absorb` installed nothing for them, so there is nothing to
@@ -2638,13 +2671,16 @@ impl Ctx {
             // ROLL BACK under the FAST seed lock, then rebuild from what was
             // actually COMMITTED — the candidate holds docs the daemon refused,
             // so installing it is exactly the bug this guards.
-            let committed = {
+            let (committed, historical) = {
                 let mut seed = self.seed.lock().unwrap();
                 seed.rollback(&refused, &absorbed.previous);
-                seed.docs.clone()
+                (seed.docs.clone(), seed.historical_docs.clone())
             };
             absorbed.refused.extend(refused);
-            Arc::new(VizWalker::from_bridge_config_env_with_docs(&committed))
+            Arc::new(VizWalker::from_bridge_config_env_with_docs_and_history(
+                &committed,
+                &historical,
+            ))
         };
         // Queue a clone for the render worker (poll thread applies it, FIFO with
         // data batches) under the FAST seed lock.
@@ -2678,13 +2714,17 @@ impl Ctx {
     /// Resolve a remote `topic`'s ROS type to `(qualified_name, schema_hash)` for
     /// `register_ingress_topic` (remote arm). Three paths, in order:
     ///
-    /// 1. `schema` PINNED + already known to the walker → resolve locally (no
-    ///    network) — the fast path for a built-in / workspace / already-seeded type.
-    /// 2. `schema` PINNED but a custom type the walker lacks → fetch its `.msg`
-    ///    closure from the robot + seed the walker.
-    /// 3. `schema` OMITTED → resolve the type NAME from the robot's served CATALOG
-    ///    (the "no schema pin!" product bar), then resolve locally if the desk
-    ///    already has that type, else fetch + seed as in (2).
+    /// 1. `schema` PINNED + already known to the walker → consult the robot's
+    ///    catalog for `topic`'s wire hash (used only if the catalog is readable
+    ///    and names the same type, so recipe-3 robots work; otherwise falls back
+    ///    to recipe 4, matching main).
+    /// 2. `schema` PINNED but a custom type the walker lacks → consult the robot's
+    ///    catalog hash if available and matching, fetch its `.msg` closure from
+    ///    the robot + seed the walker.
+    /// 3. `schema` OMITTED → resolve the type NAME (and optional wire hash) from
+    ///    the robot's served CATALOG (the "no schema pin!" product bar), then
+    ///    resolve locally if the desk already has that type, else fetch + seed as
+    ///    in (2).
     ///
     /// Resolution errors include account authorization refusals, unavailable
     /// metadata, and a daemon that is not network-configured.
@@ -2695,19 +2735,36 @@ impl Ctx {
         schema: Option<&str>,
     ) -> Result<(String, u64), AttachError> {
         let (name, catalog_hash) = match schema {
-            // (1)+(2): a pinned schema. Resolve locally, or fetch if unknown.
-            Some(name) => match resolve_pinned_schema(&self.walker_snapshot(), name)? {
-                Some(resolved) => return Ok(resolved),
-                None => (name.to_string(), None),
-            },
+            // (1)+(2): a pinned schema. Validate the route and qualified name
+            // before touching the network, then check the robot's catalog for a
+            // matching entry so a recipe-3 robot still gets its recipe-3 hash.
+            // If the catalog is unavailable or names another type, fall back to
+            // None (recipe 4), preserving main's behavior.
+            Some(name) => {
+                let _ = cerulion_netd::account_access::parse_robot_route(robot)?;
+                let _ = resolve_pinned_schema(&self.walker_snapshot(), name)?;
+                let cat_hash = self
+                    .gather_catalog(Some(robot))
+                    .ok()
+                    .and_then(|gather| resolve_topic_from_catalogs(&gather.catalogs, topic))
+                    .and_then(|(cat_name, hash)| (cat_name == name).then_some(hash).flatten());
+                (name.to_string(), cat_hash)
+            }
             // (3): schema-less — learn the type (and optional wire hash) from the robot's catalog.
             None => self.catalog_resolve_type(robot, topic)?,
         };
-        // Ensure the local walker knows `name`. If unknown, fetch + seed from the robot.
+        // The type name is known (pinned-but-unknown, or catalog-resolved) but the
+        // walker may not have it yet. If a CONCURRENT attach already seeded it since
+        // the snapshot above, resolve locally; else fetch + seed.
         let mut fetched_docs: Option<Vec<SchemaDoc>> = None;
         let walker = if self.walker_snapshot().schema_hash_for(&name).is_some() {
             self.walker_snapshot()
         } else {
+            // NO retry hint on the schema-fetch half — the catalog already named
+            // the producing robot, so the robot IS discovered and a schema miss is not a
+            // discovery-convergence problem (the convergence wait's own decision for the second,
+            // robot-scoped `query_schema` in `netd_resolve_topic_schema`). Re-asking would
+            // burn a client's budget on an answer that cannot change.
             let outcome = self
                 .fetch_schema_outcome(robot, &name)
                 .map_err(AttachError::from)?;
@@ -2749,6 +2806,12 @@ impl Ctx {
         }
     }
 
+    /// Compare a recipe-3 robot's served `.msg` definition closure against ours
+    /// before demanding or decoding the topic.
+    ///
+    /// When the robot does not serve definitions: built-in-only types are still
+    /// shown (a robot that altered a built-in without serving it cannot be
+    /// verified), while custom types are refused.
     fn verify_remote_recipe3_definition(
         &self,
         walker: &VizWalker,
@@ -2765,25 +2828,40 @@ impl Ctx {
                 if walker.verify_remote_recipe3_docs(name, &docs) {
                     Ok(())
                 } else {
-                    Err(format!(
-                        "schema '{name}' on robot '{robot}' uses recipe 3 and its definition \
-                         differs from this viewer's definition (including nested types)"
-                    ))
+                    Err(recipe3_remote_definition_mismatch_error(name, robot))
                 }
             }
             SchemaFetchOutcome::NotServed(_) | SchemaFetchOutcome::NoAnswer => {
                 if walker.has_builtin_only_closure(name) {
                     Ok(())
                 } else {
-                    Err(format!(
-                        "schema '{name}' on robot '{robot}' uses recipe 3, but the robot did not \
-                         serve its definition to verify nested types"
-                    ))
+                    Err(recipe3_remote_definition_missing_error(name, robot))
                 }
             }
         }
     }
 
+    /// Learn a remote `topic`'s qualified ROS type (and optional wire hash) from
+    /// `robot`'s served CATALOG (the catalog verb). The query runs over the shared
+    /// `cerulion-netd` query plane (ONE zenoh session per computer). An ordinary
+    /// LAN name may fall back to vizd's OWN transient session on a
+    /// netd-unreachable error; an account route preserves the netd refusal instead.
+    /// A precise error when the robot does not answer, or answers without a type
+    /// name.
+    ///
+    /// The "no type for this topic" answer is an ABSENCE CLAIM, so it rides
+    /// the same gate as `attach_resolving_remote` — one hop over, and the same
+    /// defect class. Two things were wrong before: an unconverged gather licensed a
+    /// terminal verdict, AND `catalog_resolve_error` asserts the robot "serves a
+    /// catalog" even when the gather came back EMPTY (no catalog at all), which is a
+    /// claim the caller never had evidence for.
+    ///
+    /// It answers in ONE round trip and, when the answer does not name a type
+    /// for THIS topic, attaches a [`RetryHint`] so the client can decide whether to keep
+    /// asking. The predicate is the SEAM's question — "did this robot's catalog name a
+    /// type for this topic" — not "was the gather empty": on a two-robot LAN where A has
+    /// answered, netd reports `Settled` and a NON-empty gather while B's topics are
+    /// still undiscovered, and that answer is a snapshot, not a verdict about the future.
     fn catalog_resolve_type(
         &self,
         robot: &str,
@@ -2798,6 +2876,10 @@ impl Ctx {
                         Some(msg) => msg,
                         None => catalog_resolve_error(robot, topic),
                     };
+                    // EVERY arm here is "no type for this topic, right now" — including
+                    // the settled one, which is a snapshot of a LAN a robot can join at
+                    // any moment. The hint says re-asking may change it; the LABEL says
+                    // how much was actually known.
                     AttachError::not_found_yet(message, &gather)
                 })
             }
@@ -2814,6 +2896,8 @@ impl Ctx {
         }
     }
 
+    /// The transient path for [`Self::catalog_resolve_type`] — GET the catalog
+    /// over vizd's OWN zenoh session (the fallback when netd is unreachable).
     fn catalog_resolve_type_transient(
         &self,
         robot: &str,
@@ -2829,9 +2913,17 @@ impl Ctx {
             .ok_or_else(|| catalog_resolve_error(robot, topic))
     }
 
+    /// Fetch `name`'s `.msg` closure from `robot` (the `schema` verb). The
+    /// fetch runs over the shared `cerulion-netd` query plane. An ordinary LAN
+    /// name may fall back to vizd's OWN transient session; an account route
+    /// preserves the refusal instead.
     fn fetch_schema_outcome(&self, robot: &str, name: &str) -> Result<SchemaFetchOutcome, String> {
         let account_route = cerulion_netd::account_access::parse_robot_route(robot)?.is_some();
         match self.demand_plane.query_schema(robot, name) {
+            // netd answered authoritatively — classify: the first reply carrying docs
+            // wins; an all-empty answer surfaces the robot's OWN refusal/not-found
+            // reason (MESSAGE parity with the transient path); no reply at all is
+            // reported as "did not answer".
             Ok(replies) => Ok(classify_schema_replies(replies)),
             Err(e) if account_route => Err(e),
             Err(e) => {
@@ -2844,6 +2936,12 @@ impl Ctx {
                 let session = net
                     .session()
                     .map_err(|e| format!("could not open the daemon's zenoh session: {e}"))?;
+                // `query_robot_schema` yields the FIRST decodable reply (which MAY be a
+                // docs-empty not-found/refused answer carrying a reason) or `None` (no
+                // answer). Classify it the SAME way as the netd path so the error MESSAGE is
+                // accurate: a not-found reply surfaces its reason, `None` stays the distinct
+                // "did not answer" arm — never the misleading "served closure failed to
+                // parse" over an empty reply.
                 let replies: Vec<SchemaReply> =
                     query_robot_schema(session, robot, name, CATALOG_GATHER_WINDOW)
                         .into_iter()
@@ -2853,13 +2951,30 @@ impl Ctx {
         }
     }
 
+    /// SHARED (netd + transient): seed the walker with the served `.msg`/YAML
+    /// closure and resolve `name` to its recipe-4 wire hash, OR surface a
+    /// PRECISE error.
     fn seed_and_resolve_schema_docs(
         &self,
         robot: &str,
         name: &str,
         docs: Vec<SchemaDoc>,
     ) -> Result<(Arc<VizWalker>, u64), String> {
+        // What changed is mostly the `schemas` verb's business — but a REFUSAL is
+        // this caller's business too, see below.
         let (seeded, absorbed) = self.seed_walker_with_docs(docs);
+        // The robot served a definition for a name this daemon ALREADY held, and
+        // the rebuilt walker refused the new one — so the incumbent survived and
+        // the resolve below succeeds on ITS hash rather than the served type's.
+        //
+        // Attaching on a possibly-STALE definition is the right trade (the
+        // alternative, letting one bad served doc take a working type dark
+        // daemon-wide, is what the rollback exists to prevent) but it must be
+        // LOUD: without the rollback this attach would fail loudly, because
+        // the poisoned walker would not know the name. A silent success would make
+        // the robot's redeployed message look like it landed. The mismatch, if
+        // real, surfaces downstream as frames that do not decode — so say it here,
+        // where the robot and the doc are still in hand.
         report_incumbent_fallback(robot, name, &absorbed.refused);
         let hash = seeded.schema_hash_for(name).ok_or_else(|| {
             format!(
@@ -7899,6 +8014,77 @@ fn should_drop_client_on_error(e: &ClientError) -> bool {
     matches!(e, ClientError::Io(_) | ClientError::Protocol(_))
 }
 
+/// Error returned when a recipe-3 robot's served definition closure differs from
+/// this viewer's definition (directly or in a nested type).
+fn recipe3_remote_definition_mismatch_error(name: &str, robot: &str) -> String {
+    format!(
+        "'{name}' from robot '{robot}' can't be shown because the robot and this computer define \
+         it, or a type inside it, differently. Use the same message definitions on both, then \
+         attach again."
+    )
+}
+
+/// Error returned when a recipe-3 robot did not serve its definition for a
+/// custom (non-built-in-only) type so nested definitions cannot be verified.
+fn recipe3_remote_definition_missing_error(name: &str, robot: &str) -> String {
+    format!(
+        "'{name}' from robot '{robot}' can't be shown. The robot runs Cerulion 2.1.0 or earlier \
+         and didn't send its message definition, so the values can't be checked. Check that the \
+         robot is reachable and attach again, or update it to Cerulion 2.2.0 or later."
+    )
+}
+
+/// Warning logged once per local topic when a same-computer recipe-3 publisher
+/// sends a type whose closure contains any non-built-in definition.
+///
+/// Same-computer SHM frames carry a wire hash with no per-publisher schema
+/// definition service; custom types are still shown with this warning unless
+/// the viewer has seen two differing parsed definitions for a type in the
+/// closure (in which case recipe 3 is refused for that closure).
+fn recipe3_local_custom_type_warning(topic: &str, name: &str) -> String {
+    format!(
+        "topic '{topic}' comes from Cerulion 2.1.0 or earlier. If the publisher and this computer \
+         define a type inside '{name}' differently, the values shown can be wrong. Update the \
+         publisher to Cerulion 2.2.0 or later."
+    )
+}
+
+/// Emit [`recipe3_local_custom_type_warning`] at most once per local topic when
+/// a drained frame resolves only via recipe 3 and its type contains any
+/// non-built-in definition.
+fn maybe_warn_local_recipe3(
+    stat: &mut TopicStat,
+    walker: &VizWalker,
+    first: Option<&[u8]>,
+    topic: &str,
+) {
+    if stat.local_recipe3_warned || stat.origin_robot.is_some() {
+        return;
+    }
+    let Some(frame) = first else {
+        return;
+    };
+    let Some(header) = WireHeader::read_from_buf(frame) else {
+        return;
+    };
+    if walker
+        .frame_walker()
+        .schema_name_for_hash(header.schema_hash)
+        .is_some()
+    {
+        return;
+    }
+    let Some(name) = walker.recipe3_table().name_for_hash(header.schema_hash) else {
+        return;
+    };
+    if walker.has_builtin_only_closure(name) {
+        return;
+    }
+    stat.local_recipe3_warned = true;
+    let warning = recipe3_local_custom_type_warning(topic, name);
+    tracing::warn!(topic = %topic, schema = %name, "{warning}");
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedDemandHash {
     Recipe4(u64),
@@ -8888,6 +9074,11 @@ fn resolve_from_frame(
             ))
         }
     };
+    // Decode by HASH, not by `qname`: for recipe 4 two identities can share a
+    // qualified name and only the hash picks the frame's own layout. Recipe 3
+    // is the exception — `VizWalker::walk_by_hash` tries recipe 4 by hash first
+    // and falls back to `qname` only for unambiguous, non-conflicted recipe-3
+    // hashes.
     let fv = walker
         .walk_by_hash(frame)
         .map_err(|_| ResolveFailure::Decode(qname.clone()))?;
@@ -10678,12 +10869,9 @@ fn poll_loop(
                     stat.observe_seq(header.sequence, p.frames.len() as u64, now, &p.topic);
                 }
                 // Resolve the schema ONCE, from the first decodable frame.
-                newly_resolved |= resolve_from_first_frame(
-                    stat,
-                    &walker,
-                    p.frames.first().map(Vec::as_slice),
-                    &p.topic,
-                );
+                let first_frame = p.frames.first().map(Vec::as_slice);
+                maybe_warn_local_recipe3(stat, &walker, first_frame, &p.topic);
+                newly_resolved |= resolve_from_first_frame(stat, &walker, first_frame, &p.topic);
                 // The vizd-drain stage: the frame's SHM residency ends
                 // here. `t_drain_ns` minus netd's `t_shm_ns` for the SAME wire
                 // sequence IS the netd→vizd gap (bounded below by this loop's poll
@@ -16715,6 +16903,80 @@ mod unknown_hash {
     use cerulion_core::wire::WireHeader;
     use native_ros2_messages::geometry_msgs::Vector3;
     use tracing_test::traced_test;
+
+    #[traced_test]
+    #[test]
+    fn local_recipe3_warning_fires_once_for_custom_type_and_never_for_builtin_or_remote() {
+        let custom_doc = SchemaDoc {
+            qualified: "custom_msgs/StampedReading".to_string(),
+            encoding: cerulion_core::SchemaEncoding::Msg,
+            text: "std_msgs/Header header\nfloat64 value\n".to_string(),
+            deps: vec!["std_msgs/Header".to_string()],
+        };
+        let walker = VizWalker::with_store_and_docs(&[], &[custom_doc]);
+        let custom_r3 = walker
+            .recipe3_hash_for("custom_msgs/StampedReading")
+            .expect("custom r3 hash");
+        let custom_r4 = walker
+            .schema_hash_for("custom_msgs/StampedReading")
+            .expect("custom r4 hash");
+        assert_ne!(custom_r3, custom_r4);
+
+        let imu_r3 = walker
+            .recipe3_hash_for("sensor_msgs/Imu")
+            .expect("imu r3 hash");
+
+        // 1. Local built-in-only recipe-3 topic must NOT log the warning.
+        let mut builtin_stat = TopicStat::default();
+        let imu_frame = vector3_frame(imu_r3);
+        maybe_warn_local_recipe3(&mut builtin_stat, &walker, Some(&imu_frame), "/imu");
+        assert!(!builtin_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 2. Remote custom recipe-3 topic must NOT log the same-computer warning.
+        let mut remote_stat = TopicStat {
+            origin_robot: Some("bot210".to_string()),
+            ..Default::default()
+        };
+        let custom_r3_frame = vector3_frame(custom_r3);
+        maybe_warn_local_recipe3(
+            &mut remote_stat,
+            &walker,
+            Some(&custom_r3_frame),
+            "/remote_c",
+        );
+        assert!(!remote_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 3. Local recipe-4 custom topic must NOT log the warning.
+        let mut r4_stat = TopicStat::default();
+        let custom_r4_frame = vector3_frame(custom_r4);
+        maybe_warn_local_recipe3(&mut r4_stat, &walker, Some(&custom_r4_frame), "/local_r4");
+        assert!(!r4_stat.local_recipe3_warned);
+        assert!(!logs_contain("comes from Cerulion 2.1.0 or earlier"));
+
+        // 4. Local recipe-3 custom topic logs the exact warning ONCE across multiple frames.
+        let mut local_stat = TopicStat::default();
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        assert!(local_stat.local_recipe3_warned);
+        let expected = recipe3_local_custom_type_warning("/custom", "custom_msgs/StampedReading");
+        assert!(logs_contain(&expected));
+        // Second and third frames must not emit a duplicate warning.
+        logs_assert(|lines: &[&str]| {
+            let before = lines.iter().filter(|l| l.contains(&expected)).count();
+            assert_eq!(before, 1, "expected exactly 1 warning after first frame");
+            Ok(())
+        });
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
+        logs_assert(|lines: &[&str]| {
+            let after = lines.iter().filter(|l| l.contains(&expected)).count();
+            if after != 1 {
+                return Err(format!("expected warning once per topic, got {after}"));
+            }
+            Ok(())
+        });
+    }
 
     /// A real `geometry_msgs/Vector3` wire frame stamped with a caller-chosen
     /// `schema_hash`. A FOREIGN hash over real Vector3 bytes is exactly the

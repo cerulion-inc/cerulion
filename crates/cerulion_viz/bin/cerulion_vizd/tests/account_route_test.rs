@@ -192,7 +192,10 @@ fn account_catalog_and_schema_refusals_survive_the_real_control_socket() {
                 SCHEMA_REFUSAL,
             );
         }
-        plane.assert_calls(2, 2);
+        // Both schema-less and pinned attaches consult the catalog (pinned
+        // attaches read the optional wire hash for recipe-3 robots, falling
+        // back to recipe 4 when the catalog refuses or is unavailable).
+        plane.assert_calls(4, 2);
         let listed = client.request(json!({ "id": 18, "method": "list" }));
         assert_eq!(listed["ok"], true);
         assert_eq!(listed["attached"], json!([]));
@@ -235,6 +238,6 @@ fn ordinary_lan_names_keep_the_existing_transient_fallback() {
                 .unwrap()
                 .contains("not network-configured"));
         }
-        plane.assert_calls(1, 1);
+        plane.assert_calls(2, 1);
     });
 }
