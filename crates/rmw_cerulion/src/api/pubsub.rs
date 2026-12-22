@@ -163,6 +163,48 @@ pub(crate) fn ros_topic_history_depth(slice_len: MaxSliceLen) -> usize {
     }
 }
 
+/// Types this change moved out of the 128 MiB catch-all into the per-type
+/// slice ceiling table. Before the move, 2.2.0 and main created their topics
+/// with the large-slice history of 12 and a buffer ceiling of 16, so these
+/// types keep history 12 whatever their new slice ceiling: a publisher or
+/// subscription of this build can then open a service a 2.2.0 process
+/// created (a TRANSIENT_LOCAL publisher asks for a buffer ceiling of
+/// `(history * 4).div_ceil(3)`, which is 16 at history 12 and 22 at
+/// history 16).
+const NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES: &[&str] = &[
+    "bond/Status",
+    "geometry_msgs/VelocityWithCovarianceStamped",
+    "lifecycle_msgs/State",
+    "lifecycle_msgs/Transition",
+    "lifecycle_msgs/TransitionDescription",
+    "lifecycle_msgs/TransitionEvent",
+    "nav_msgs/Goals",
+    "nav_msgs/Trajectory",
+    "rcl_interfaces/ListParametersResult",
+    "rcl_interfaces/Log",
+    "rcl_interfaces/LoggerLevel",
+    "rcl_interfaces/Parameter",
+    "rcl_interfaces/ParameterDescriptor",
+    "rcl_interfaces/ParameterEvent",
+    "rcl_interfaces/ParameterEventDescriptors",
+    "rcl_interfaces/ParameterValue",
+    "rcl_interfaces/SetLoggerLevelsResult",
+    "rcl_interfaces/SetParametersResult",
+];
+
+/// The history limit of a ROS topic of type `qualified_name` whose slices
+/// are `slice_len` bytes: [`ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH`] for a type
+/// in [`NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES`], otherwise
+/// [`ros_topic_history_depth`]. The publisher and the subscription both call
+/// this, so they create and open with the same per-type value.
+fn ros_topic_history_depth_for_type(qualified_name: &str, slice_len: MaxSliceLen) -> usize {
+    if NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&qualified_name) {
+        ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH
+    } else {
+        ros_topic_history_depth(slice_len)
+    }
+}
+
 /// How many retained messages a TRANSIENT_LOCAL endpoint asks for: a
 /// publisher's history, or what a subscription takes when it connects.
 /// KEEP_ALL does not bound history by depth, so it asks for the topic's
@@ -884,7 +926,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // The per-type slice ceiling also sets the topic's history limit
         // (`ros_topic_history_depth`), the clamp below and the create floor.
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth(slice_len);
+        let history_limit = ros_topic_history_depth_for_type(bridge.qualified_name(), slice_len);
         let durability = resolve_publisher_durability((*qos).durability);
         let (history, depth_governs_retention) =
             if durability == ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
@@ -913,7 +955,8 @@ pub unsafe extern "C" fn rmw_create_publisher(
         //   history_size > subscriber_max_buffer_size * 3 / 4
         // (transport/mod.rs — CORRECT and left untouched), so a latched
         // /rosout-class topic (rclpy asks TRANSIENT_LOCAL depth 1000, clamped
-        // to the type's limit: 12 for `rcl_interfaces/Log`, which takes the
+        // to the type's limit: 12 for `rcl_interfaces/Log`, which this
+        // change lists at 1 MiB but keeps at history 12, as when it took the
         // 128 MiB catch-all tier) would trip it on EVERY rclpy process. Raise the ceiling to the
         // smallest `c` with `history <= c*3/4` in that integer expression:
         // `c*3/4 >= history` ⇔ `c >= 4*history/3` ⇔ `c = ceil(4*history/3) =
@@ -2984,7 +3027,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
         // floor from the same per-type slice ceiling the publisher uses.
         topic_config.create_publisher_floor = Some(ROS_TOPIC_CREATE_PUBLISHERS);
         let slice_len = slice_len_for(&bridge);
-        let history_limit = ros_topic_history_depth(slice_len);
+        let history_limit = ros_topic_history_depth_for_type(bridge.qualified_name(), slice_len);
         topic_config.create_subscriber_floor = Some(ros_topic_create_subscribers(slice_len));
         // The same history floor the publisher carries, so a subscription
         // that creates the topic first creates the service any TRANSIENT_LOCAL
