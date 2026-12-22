@@ -40,6 +40,14 @@ On 100 LIBERO-PRO start states, Gemini 3.8 Flash solved 73 with Cerulion and 25 
 
 In a real run on Cerulion 2.1.0, a recording replays byte for byte, then one changed constant fails it with `differs at x: recorded 0.3, replayed 0.25` ([how this GIF was made](docs/media/README.md#assets-the-readme-and-docs-use)).
 
+<p align="center">
+  <a href="https://cerulion.com/guides/replay-mcap-in-ci">
+    <img src="docs/media/mcap-replay-ci-walkthrough.png" alt="Walkthrough poster: a replay of the obstacle avoidance recording diverges at frame 99, byte 32, on /obstacle_avoidance/safety_controller/linear_velocity, and ends with Diverged, exit 1." width="720">
+  </a>
+</p>
+
+[Guide: replay an MCAP recording in CI and fail the build on divergence](https://cerulion.com/guides/replay-mcap-in-ci). The poster is from the 60 second walkthrough of the same obstacle avoidance replay: one changed constant in the safety controller, and the replay exits 1 naming the diverging topic, frame and byte.
+
 <a id="quickstart"></a>
 
 ## Quickstart with your coding agent
@@ -415,7 +423,7 @@ This trial shows delivery, not latency. [Latency](#latency) has the benchmark, i
 <summary>Before you move your own stack: topic tools, loans, SROS2 and process replay</summary>
 
 - `cerulion topic list` shows local topics without sign-in, and remote topics after you sign in. `ros2 topic list` and rqt do not.
-- Zero-copy needs the publisher to loan each message and the subscriber to take loaned ones. Jazzy lets a subscriber take loans only with `ROS_DISABLE_LOANED_MESSAGES=0`. Without loans, `rmw_cerulion` copies, and a loaned variable-size message can still copy some members, such as strings ([ROS 2 guide](https://docs.cerulion.com/cerulion/guides/bridge-ros2)).
+- Zero-copy needs the publisher to loan each message and the subscriber to take loaned ones. `rmw_cerulion` offers subscription loans only when `ROS_DISABLE_LOANED_MESSAGES=0` is set, on every distro. Keeping a received loaned message past its callback requires `rclcpp` 28.1.23+ on Jazzy, 29.5.12+ on Kilted, 32.0.4+ on Lyrical, or 33.2.0+ on Rolling (earlier releases and Foxy, Galactic, Humble and Iron return the loan right after the callback). Without loans, `rmw_cerulion` copies, and a loaned variable-size message can still copy some members, such as strings ([ROS 2 guide](https://docs.cerulion.com/cerulion/guides/bridge-ros2)).
 - SROS2 is not supported. `ROS_SECURITY_ENABLE=true` does not secure a Cerulion transport, so keep a stack that needs SROS2 on its current middleware.
 - `cerulion ros2 run` can also replay one recorded ROS 2 process against the deliveries it recorded. It is runtime-tested on Humble only; the Foxy, Jazzy and Lyrical builds compile the same code. It reproduces a run of the same binaries, parameters and distro, and only for a process that meets its conditions. A replayed process really sends on its recorded topics and services and still drives the devices it writes to, so read the limits and safety rules in [ROS 2 replay](docs/ros2_replay.md) first.
 
@@ -664,7 +672,7 @@ Use GitHub's **Cite this repository** button or [CITATION.cff](CITATION.cff).
   author  = {Sharma, Lakshay and Kariyawasam, Raveen and {Cerulion Inc. and contributors}},
   title   = {Cerulion},
   year    = {2026},
-  version = {2.1.0},
+  version = {2.2.0},
   url     = {https://github.com/cerulion-inc/cerulion}
 }
 ```

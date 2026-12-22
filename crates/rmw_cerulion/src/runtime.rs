@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use cerulion_core::transport::rmw_graph_registry::RmwGraphWriter;
+use cerulion_core::transport::failure_regime_latch::{
+    lock_regime_latch, FailureRegimeLatch, RegimeDecision,
+};
+use cerulion_core::transport::rmw_graph_registry::{RmwGraphChangeWatcher, RmwGraphWriter};
 use cerulion_core::transport::{TransportConfig, TransportManager};
 
 pub use cerulion_core::transport::rmw_graph_registry::{EndpointRecord, QosSnapshot};
@@ -128,6 +131,12 @@ pub struct Runtime {
     /// `None` in a replayed process, which answers from its own endpoints
     /// only. No port opens until the first `add` or `remove`.
     pub graph_registry: Option<RmwGraphWriter>,
+    /// Process-wide watcher on `/__cerulion/rmw_graph/change`: triggers every
+    /// local node's graph guard condition when a remote process adds or removes
+    /// an rmw endpoint. Started lazily on the first `rmw_create_node` when
+    /// cross-process graph access is allowed (`graph_registry.is_some()`);
+    /// remains `None` in replay mode.
+    pub graph_watcher: Mutex<Option<RmwGraphChangeWatcher>>,
 }
 
 /// Raw pointer to a live `PublisherData`.
@@ -276,6 +285,19 @@ pub fn notify_graph_change() {
     }
 }
 
+/// Retire this process's cross-process graph registry writer on final context
+/// shutdown: drops the writer's publisher port and notifies remote watchers so
+/// already-blocked listeners wake immediately even if endpoints were not
+/// individually destroyed before `rmw_shutdown`. Safe across subsequent
+/// `rmw_init` calls (the writer lazily re-opens on the next endpoint create).
+pub fn retire_graph_registry() {
+    if let Some(rt) = RUNTIME.get() {
+        if let Some(writer) = &rt.graph_registry {
+            writer.retire();
+        }
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Install the crate's stderr tracing subscriber (idempotent).
@@ -334,6 +356,58 @@ impl Runtime {
 
     pub fn claim_input_scope(&self, topic: &str) -> cerulion_core::TransportResult<()> {
         self.claim_scope(topic, self.topic_scope.excludes_input(topic))
+    }
+
+    /// Start the cross-process graph-change watcher if this process allows
+    /// cross-process graph discovery and no watcher is running yet.
+    ///
+    /// Best-effort: a shared-memory open failure is flood-latched and retried
+    /// on the next node creation rather than failing `rmw_create_node`.
+    pub fn ensure_graph_watcher(&self) {
+        if self.graph_registry.is_none() {
+            return;
+        }
+        let mut slot = self.graph_watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        static WATCHER_FAILURES: Mutex<FailureRegimeLatch> = Mutex::new(FailureRegimeLatch::new());
+        match self.transport.watch_rmw_graph_changes(notify_graph_change) {
+            Ok(watcher) => {
+                *slot = Some(watcher);
+                if let Some(suppressed) = lock_regime_latch(&WATCHER_FAILURES).on_success() {
+                    tracing::info!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        suppressed,
+                        "rmw graph change watcher recovered"
+                    );
+                }
+            }
+            Err(error) => {
+                let mut latch = lock_regime_latch(&WATCHER_FAILURES);
+                match latch.on_failure() {
+                    RegimeDecision::Loud => tracing::warn!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        "rmw graph change watcher failed to start; remote graph changes will \
+                         not wake blocked graph guard conditions until it recovers"
+                    ),
+                    RegimeDecision::StillFailing { total, suppressed } => tracing::warn!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        total_failures = total,
+                        suppressed,
+                        "rmw graph change watcher still failing to start"
+                    ),
+                    RegimeDecision::Suppressed { suppressed } => tracing::debug!(
+                        service = cerulion_core::transport::rmw_graph_registry::RMW_GRAPH_CHANGE_SERVICE_NAME,
+                        error = %error,
+                        suppressed,
+                        "rmw graph change watcher failed to start (suppressed repeat)"
+                    ),
+                }
+            }
+        }
     }
 
     // hot-path-alloc-ok-fn: cold endpoint creation, never publish or take.
@@ -405,6 +479,7 @@ pub fn runtime() -> Result<&'static Runtime, String> {
         last_pump_ms: AtomicU64::new(0),
         started: std::time::Instant::now(),
         graph_registry,
+        graph_watcher: Mutex::new(None),
     };
     // Two threads racing rmw_init: first one wins; both get the same
     // singleton (TransportManager::init is itself OnceLock-backed).
@@ -713,6 +788,9 @@ pub struct PublisherData {
     /// sends carries as its origin ([`crate::gid::publisher_gid`]).
     pub gid: [u8; 16],
     pub sequence: AtomicU64,
+    /// Writer retirement epoch in which this publisher was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness + an unconditional counter for
     /// serialized frames REJECTED by `rmw_publish_serialized_message`
     /// because their buffer cannot hold a wire header.
@@ -900,6 +978,16 @@ pub struct SubscriptionInner {
     /// adopted take — the all-or-nothing rollback ledger (see
     /// `adopt_ranges`).
     pub adopt_registered: Vec<(usize, usize)>,
+    /// Total loaned takes handed out on this subscription (zero-copy and
+    /// copied takes alike), used to detect a node built against an older
+    /// `rclcpp` whose deleter never returns loans.
+    pub loans_handed_out: usize,
+    /// Total loaned takes returned via
+    /// `rmw_return_loaned_message_from_subscription` on this subscription.
+    pub loans_returned: usize,
+    /// True once the unreturned-loan detector has disabled subscription loans
+    /// (`can_loan_messages = false`) and emitted its one warning.
+    pub loans_disabled_unreturned: bool,
 }
 
 /// One outstanding loaned take.
@@ -988,6 +1076,14 @@ pub struct TakeShadow {
     /// recycled — the next forge would otherwise overwrite the header and
     /// leak the buffer.
     tainted: bool,
+    /// `(start_addr, tagged_cookie)` pairs currently registered with the heap
+    /// hook for this shadow's forged sequences. Pre-reserved to the type's
+    /// forgeable-member count at shadow build so steady-state loaned takes do
+    /// zero heap allocations, and withdrawn unconditionally in `unforge` and
+    /// `Drop` before the SHM sample is released.
+    registered_ranges: Vec<(usize, usize)>,
+    /// The heap-hook API used to register `registered_ranges`, if any.
+    hook_api: Option<crate::heaphook::HookApi>,
 }
 
 // SAFETY: the shadow's bytes are reached only under the subscription's
@@ -1010,6 +1106,8 @@ impl TakeShadow {
             bridge: Arc::clone(bridge),
             forged: 0,
             tainted: false,
+            registered_ranges: Vec::with_capacity(bridge.forged_sequence_count()),
+            hook_api: None,
         })
     }
 
@@ -1026,9 +1124,42 @@ impl TakeShadow {
         self.tainted |= outcome.below_floor > 0;
     }
 
+    /// Record one heap-hook segment registration owned by this shadow.
+    pub(crate) fn record_registered_range(
+        &mut self,
+        api: crate::heaphook::HookApi,
+        start: usize,
+        cookie: usize,
+    ) {
+        self.hook_api = Some(api);
+        self.registered_ranges.push((start, cookie));
+    }
+
+    /// Withdraw every heap-hook segment registration owned by this shadow
+    /// (idempotent). Reclaims the tagged `Arc<LoanedRangeTag>` cookie for each
+    /// registration that `unregister_segment` successfully removed.
+    pub(crate) fn withdraw_registered_ranges(&mut self) {
+        let Some(api) = self.hook_api.take() else {
+            self.registered_ranges.clear();
+            return;
+        };
+        for (start, cookie) in self.registered_ranges.drain(..) {
+            // SAFETY: `start` was registered with `api.register_segment` for
+            // this shadow and has not yet been withdrawn.
+            let rc = unsafe { (api.unregister_segment)(start as *mut std::os::raw::c_void) };
+            if rc == crate::heaphook::RC_OK {
+                // SAFETY: `unregister_segment` removed the range without firing
+                // the callback, so this side still owns the cookie's Arc clone.
+                unsafe { crate::adopt_take::reclaim_loaned_range_cookie(cookie) };
+            }
+        }
+    }
+
     /// Re-point every currently-forged member at nothing (idempotent; the
-    /// mask is cleared so a second call is a no-op).
+    /// mask is cleared so a second call is a no-op). Withdraws any heap-hook
+    /// range registrations first.
     pub(crate) fn unforge(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow`.
         unsafe { self.bridge.unforge(self.ptr.as_ptr(), self.forged) }
         self.forged = 0;
@@ -1043,6 +1174,7 @@ impl TakeShadow {
 
 impl Drop for TakeShadow {
     fn drop(&mut self) {
+        self.withdraw_registered_ranges();
         // SAFETY: `ptr` came from this bridge's `new_shadow` and is not used
         // after this. `destroy_shadow` un-forges the mask before `fini`, so
         // the destructor frees copies only, never a shared-memory address.
@@ -1135,6 +1267,9 @@ pub struct SubscriptionData {
     /// `rmw_get_subscriptions_info_by_topic` and the key the graph
     /// registry deregisters by on destroy.
     pub gid: [u8; 16],
+    /// Writer retirement epoch in which this subscription was registered on the
+    /// cross-process graph registry (`0` when not registered or in replay).
+    pub graph_registry_epoch: AtomicU64,
     /// Flood-suppressed loudness for a frame that passes the
     /// schema-hash gate but that the bridge cannot DECODE. Without the latch
     /// such a frame would drop silently (no log, no counter),
@@ -1172,12 +1307,26 @@ pub struct SubscriptionData {
     /// refusal regime, and it recovers on the first take served zero-copy
     /// with no copy outstanding.
     pub loan_copies: Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
+    /// Forged loaned take: flood-suppressed loudness + an unconditional counter
+    /// for forged loaned takes that fell back to a private copy because heap
+    /// hook registration failed or the release callback could not be installed
+    /// (`loan_refusal_latch::report_loan_hook_fallback`).
+    pub loan_hook_fallbacks:
+        Mutex<cerulion_core::transport::failure_regime_latch::FailureRegimeLatch>,
     /// Adopt-take (`--adopt-take`): `Some` iff the env gate
     /// was armed at CREATE, the heap-hook grant was constructible, AND the
     /// type carries at least one forgeable sequence — the witness plus the
     /// `Arc`-shared counters and the adopt borrow budget. `None` keeps the
     /// plain copying take in place (see `crate::adopt_take`).
     pub adopt: Option<crate::adopt_take::AdoptTakeState>,
+    /// Pre-formatted topic tag carried by loaned-take forged range cookies so
+    /// a `free()` inside a loaned range can report the topic and abort with
+    /// zero allocations.
+    pub loaned_topic_tag: Arc<crate::adopt_take::LoanedRangeTag>,
+    /// Whether `rmw_create_subscription` initially offered subscription loans
+    /// (`can_loan_messages = true`). Used when restoring `can_loan_messages`
+    /// after a large-cache consumer returns its first loan past the threshold.
+    pub loans_offered_at_create: bool,
 }
 
 impl SubscriptionData {
@@ -1195,6 +1344,14 @@ impl SubscriptionData {
     /// [`PublisherData::malformed_header_reject_count`]).
     pub fn loan_refusal_count(&self) -> u64 {
         cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_refusals)
+            .total_failures()
+    }
+
+    /// Unconditional running total of forged loaned takes that fell back to a
+    /// private copy due to heap-hook registration or callback-install failure
+    /// (independent of log level, never reset by recovery).
+    pub fn loan_hook_fallback_count(&self) -> u64 {
+        cerulion_core::transport::failure_regime_latch::lock_regime_latch(&self.loan_hook_fallbacks)
             .total_failures()
     }
 

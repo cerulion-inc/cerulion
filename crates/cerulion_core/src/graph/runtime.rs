@@ -312,6 +312,15 @@ pub struct CrossProcessWiring<'a> {
     /// cannot resolve trigger producers in other process groups.
     pub(crate) sync_window_period_warnings:
         Option<&'a [super::validation::SyncWindowPeriodWarning]>,
+    /// Per-topic byte budget for window-only Flashback tap provisioning.
+    ///
+    /// When `Some(budget_bytes)` (and `recorded_topics` is `None`), graph-owned
+    /// `SingleWriter` topics raise their `subscriber_max_buffer_size` to
+    /// `flashback_service_buffer_ceiling(budget_bytes, max_slice_len)` and
+    /// `External` topics arm `create_buffer_floor` so discovered/dynamic
+    /// topics are not clamped to the stock 16-slot default. `None` leaves
+    /// non-Flashback graphs untouched.
+    pub(crate) flashback_tap_budget_bytes: Option<u64>,
 }
 
 impl<'a> CrossProcessWiring<'a> {
@@ -325,6 +334,7 @@ impl<'a> CrossProcessWiring<'a> {
             input_depth_floors: None,
             paced_topic_warnings: None,
             sync_window_period_warnings: None,
+            flashback_tap_budget_bytes: None,
         }
     }
 
@@ -344,6 +354,7 @@ impl<'a> CrossProcessWiring<'a> {
             input_depth_floors: None,
             paced_topic_warnings: None,
             sync_window_period_warnings: None,
+            flashback_tap_budget_bytes: None,
         }
     }
 
@@ -363,7 +374,16 @@ impl<'a> CrossProcessWiring<'a> {
             input_depth_floors: None,
             paced_topic_warnings: None,
             sync_window_period_warnings: None,
+            flashback_tap_budget_bytes: None,
         }
+    }
+
+    /// Enable window-only Flashback tap buffer ceiling provisioning with
+    /// `budget_bytes` (resolved from `CERULION_FLASHBACK_TAP_BUDGET_MB`).
+    /// `None` leaves non-Flashback graphs unaffected.
+    pub fn with_flashback_tap_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.flashback_tap_budget_bytes = budget_bytes;
+        self
     }
 
     /// Name the topics THIS worker produces that a sibling group CONSUMES, the
@@ -5130,6 +5150,33 @@ impl GraphRuntime {
         recorded_topics: Option<&std::collections::HashSet<String>>,
         purpose: BuildPurpose,
     ) -> TransportResult<Self> {
+        Self::build_with_schema_hashes_wiring_and_recorded(
+            config,
+            node_factories,
+            transport,
+            clock,
+            schema_hashes,
+            CrossProcessWiring::requirements_only(provisioning_overrides),
+            recorded_topics,
+            purpose,
+        )
+    }
+
+    /// [`Self::build_with_schema_hashes_provisioning_and_recorded`] with an
+    /// explicit [`CrossProcessWiring`] (for example, to carry window-only
+    /// Flashback tap buffer provisioning into a planning build).
+    #[allow(clippy::too_many_arguments)]
+    // hot-path-alloc-ok-fn: cold: graph BUILD - runs once per process, before the first step
+    pub fn build_with_schema_hashes_wiring_and_recorded(
+        config: GraphConfig,
+        node_factories: IndexMap<String, Box<dyn NodeEntry>>,
+        transport: &TransportManager,
+        clock: Arc<VirtualClock>,
+        schema_hashes: Option<&HashMap<String, u64>>,
+        cross_process: CrossProcessWiring<'_>,
+        recorded_topics: Option<&std::collections::HashSet<String>>,
+        purpose: BuildPurpose,
+    ) -> TransportResult<Self> {
         Self::build_virtual(
             config,
             node_factories,
@@ -5137,11 +5184,7 @@ impl GraphRuntime {
             clock,
             schema_hashes,
             recorded_topics,
-            // Provisioning-override seam (burst-aware replay provisioning): empty for
-            // every plain build; the replay engine threads recording-derived
-            // per-topic buffer floors. This is a SINGLE-PROCESS path, so it
-            // never carries a cross-process credit binding.
-            CrossProcessWiring::requirements_only(provisioning_overrides),
+            cross_process,
             purpose,
             &crate::replay_feed::ReplayWiring::default(),
         )
@@ -7244,20 +7287,10 @@ impl GraphRuntime {
         // from (only in-graph-producer topics are recorded), so a miss is not an
         // invariant violation the way the snapshot-source loop's is — it just
         // means the recorder taps a topic this graph does not own (best-effort).
-        if let Some(recorded) = recorded_topics {
-            // The scaling rule scales the tap-queue depth by each
-            // topic's resolved `max_slice_len` (bound the SHM cost of a deep
-            // queue on huge-slice topics). Resolve a per-topic max_slice_len
-            // HINT once, mirroring `resolve_max_slice_len`'s FULL tier ladder
-            // — tier-1 (YAML, and tier-1-INVALID falls to the tier-3 universal
-            // default exactly as the resolver does, NEVER to tier-2), tier-2
-            // (schema default), tier-3 (`DEFAULT_MAX_SLICE_LEN`) — WITHOUT its
-            // logging (the real resolution + its warns run in the
-            // publisher-wiring loop below — this is a provisioning heuristic,
-            // not the authoritative loan size, so re-emitting the tier-3 warn
-            // here would just double-log). Built only under `--record`, so a
-            // normal build pays nothing.
-            let mut max_slice_len_hint: HashMap<String, usize> = HashMap::new();
+        // Helper to resolve per-topic output max_slice_len hints (tier-1 YAML,
+        // tier-2 schema default, tier-3 DEFAULT_MAX_SLICE_LEN) without logging.
+        let build_max_slice_len_hints = || -> HashMap<String, usize> {
+            let mut hints: HashMap<String, usize> = HashMap::new();
             for node_def in &config.nodes {
                 let output_meta_lookup = entry_infos
                     .get(&node_def.id)
@@ -7265,21 +7298,12 @@ impl GraphRuntime {
                 for output in &node_def.outputs {
                     let topic = resolve_output_topic(&config.prefix, &node_def.id, output);
                     let hint = match output.max_slice_len {
-                        // Tier-1 present: a VALID value wins; an INVALID one
-                        // (out of [WireHeader::SIZE, u32::MAX] — reachable only
-                        // from validation-bypassing programmatic builds) falls
-                        // to the tier-3 universal default, mirroring the
-                        // resolver's deliberate tier-2 SKIP (a
-                        // divergent tier-2 hint would over-provision depth
-                        // against the resolver's actual 128 MiB loan slots,
-                        // defeating the apparent-SHM budget guard).
                         Some(n) => u32::try_from(n)
                             .ok()
                             .and_then(MaxSliceLen::try_new)
                             .map_or(crate::graph::config::DEFAULT_MAX_SLICE_LEN, |m| {
                                 m.get() as usize
                             }),
-                        // Tier-2: schema default; tier-3 fallback.
                         None => output_meta_lookup
                             .as_ref()
                             .and_then(|l| l.get(&output.name))
@@ -7288,9 +7312,13 @@ impl GraphRuntime {
                                 m.get() as usize
                             }),
                     };
-                    max_slice_len_hint.insert(topic, hint);
+                    hints.insert(topic, hint);
                 }
             }
+            hints
+        };
+        if let Some(recorded) = recorded_topics {
+            let max_slice_len_hint = build_max_slice_len_hints();
             for topic in recorded {
                 if let Some(cfg) = topic_configs.get_mut(topic) {
                     let raised = crate::transport::RECORDING_SUBSCRIBER_MAX_BORROWED;
@@ -7360,6 +7388,52 @@ impl GraphRuntime {
                             );
                         }
                     }
+                }
+            }
+        } else if let Some(budget_bytes) = cross_process.flashback_tap_budget_bytes {
+            // Window-only Flashback tap ceiling provisioning: set a create-leg-only
+            // buffer floor on graph-owned SingleWriter topics (slice-aware, bounded
+            // by both budget_bytes / slot and FLASHBACK_TAP_BUFFER_CEILING_CAP) and
+            // on External topics (FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR) so a
+            // newly-created topic gets a deep Flashback queue while neither path
+            // raises the mandatory OPEN minimum above the non-Flashback requirement.
+            // That preserves consumer-first startup (a producer graph still attaches
+            // cleanly when a separate consumer graph or CLI tool created the topic
+            // first at a shallower buffer). Multi topics keep the shared cross-graph
+            // MULTI_TOPIC_BUFFER_CEILING. Non-Flashback graphs leave
+            // flashback_tap_budget_bytes None and are unaffected.
+            let max_slice_len_hint = build_max_slice_len_hints();
+            for (topic, cfg) in topic_configs.iter_mut() {
+                match cfg.publisher_provisioning {
+                    PublisherProvisioning::SingleWriter => {
+                        let msl = max_slice_len_hint
+                            .get(topic)
+                            .copied()
+                            .unwrap_or(crate::graph::config::DEFAULT_MAX_SLICE_LEN);
+                        let tap_ceiling =
+                            crate::transport::flashback_service_buffer_ceiling(budget_bytes, msl);
+                        let before = cfg.create_subscriber_max_buffer_size();
+                        cfg.create_buffer_floor =
+                            Some(cfg.create_buffer_floor.unwrap_or(0).max(tap_ceiling));
+                        let after = cfg.create_subscriber_max_buffer_size();
+                        if after != before {
+                            tracing::debug!(
+                                graph = %config.identity(),
+                                topic = %topic,
+                                from = before,
+                                to = after,
+                                budget_bytes,
+                                max_slice_len = msl,
+                                "raised window-only Flashback topic create buffer ceiling"
+                            );
+                        }
+                    }
+                    PublisherProvisioning::External => {
+                        let floor = crate::transport::FLASHBACK_EXTERNAL_CREATE_BUFFER_FLOOR;
+                        cfg.create_buffer_floor =
+                            Some(cfg.create_buffer_floor.unwrap_or(0).max(floor));
+                    }
+                    PublisherProvisioning::Multi => {}
                 }
             }
         }
@@ -12154,46 +12228,44 @@ impl GraphRuntime {
             self.reap_finished_children(producer, skip_report);
         }
 
-        // ---- One child at a time, GRAPH-WIDE. ----------------------------------
+        // ---- One child at a time per rank, and no overlapping earlier step. -----
         //
-        // An anchor is all-or-nothing across workers, so starting one while any
-        // peer is still draining produces parts a reader will reject as
-        // `PartialAnchor` — and making the skip per-process was pure waste: in a
-        // 20-worker graph whose giant is still encoding, the giant skipped and the
-        // other 19 forked anyway, each paying its boundary cost, its CoW smear and its
-        // barrier propagation, for parts the reader then discarded.
+        // Skip this boundary as `StillEncoding` if:
+        // 1. This rank's own capture child is still in flight (the child owns
+        //    this rank's SPSC ring producer until reaped, so we memoize the
+        //    skipped step and write it once the child exits).
+        // 2. A peer worker is still draining an EARLIER anchor step (`< step`).
+        //    A peer encoding the SAME anchor step `step` (for example, rank 0
+        //    and rank 1 both arriving at step 0 milliseconds apart) is NOT a
+        //    reason to skip: each rank encodes step `step` concurrently under
+        //    the shared memory-reservation gate.
         //
-        // Checked BEFORE the walk for the same reason: a boundary that is provably
-        // going to be discarded must not pay the inline encoding either.
-        if !direct
-            && self
-                .state_arm
-                .as_ref()
-                .is_some_and(|arm| arm.busy_workers() != 0)
-        {
-            // WHOSE child decides how the skip is recorded, not whether. If it is
-            // OURS, the ring's producer role is the child's for its lifetime
-            // and pushing here would corrupt its stream — so the step is REMEMBERED
-            // and recorded once the ring is ours again. A peer's child touches our
-            // ring not at all (rings are per rank), so that one is recorded now.
+        // Checked BEFORE the walk so a boundary that is provably going to be
+        // skipped does not pay the inline encoding either.
+        if !direct {
             let ours = self
                 .fork_carrier
                 .as_ref()
                 .is_some_and(|c| c.reaper.child_in_flight());
             if ours {
                 self.memo_still_encoding(step);
-            } else {
+                return;
+            }
+            if self
+                .state_arm
+                .as_ref()
+                .is_some_and(|arm| arm.has_active_claim_before_step(step))
+            {
                 Self::push_anchor_skip_all(
                     producer,
                     step,
                     &self.state_ring_node_idx,
                     SkipCause::StillEncoding,
-                    "a peer worker's capture child was still encoding, and a graph-wide \
-                     anchor is all-or-nothing across workers",
+                    "a peer worker's capture child was still encoding an earlier anchor step",
                     skip_report,
                 );
+                return;
             }
-            return;
         }
 
         // ---- LAYER 1 of the contention probe: this process's own node mutexes. --
@@ -12763,7 +12835,7 @@ impl GraphRuntime {
             .as_ref()
             .map(|c| c.reaper.projected_bytes())
             .unwrap_or(0);
-        let Some(slot) = arm.claim(self_pid, projected) else {
+        let Some(slot) = arm.claim_for_step(self_pid, projected, step) else {
             // Every claim slot is held. That is peers anchoring, not a fault: the
             // cause is one child at a time, graph-wide.
             push_all(
@@ -18983,6 +19055,13 @@ impl GraphRuntime {
     #[must_use]
     pub fn has_trigger_refill(&self, node_id: &str) -> bool {
         self.scheduler.has_trigger_refill(node_id)
+    }
+
+    /// Does `node_id` carry per-set `Sync` head ops?
+    /// See [`crate::scheduler::Scheduler::has_sync_ops`].
+    #[must_use]
+    pub fn has_sync_ops(&self, node_id: &str) -> bool {
+        self.scheduler.has_sync_ops(node_id)
     }
 
     /// Drop the trace-driven fire plan (triggers decide again).
