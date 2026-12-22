@@ -3503,13 +3503,12 @@ impl TransportManager {
             topic: topic_owned.clone(),
             reason,
         };
-        let repro_reply = std::env::var_os("CERULION_REPRO_TIMING").is_some()
-            && topic.starts_with("svc/")
-            && topic.contains("/reply/");
+        let repro_track = std::env::var_os("CERULION_REPRO_TIMING").is_some()
+            && ((topic.starts_with("svc/") && topic.contains("/reply/")) || topic.contains("repro_rt_pub"));
         let t_open0 = std::time::Instant::now();
         let (data_service, event_service) =
             self.open_topic_services(topic, &map_err, topic_config)?;
-        if repro_reply {
+        if repro_track {
             eprintln!("[REPRO_PUB_OPEN] topic={} open_svc_us={}", topic, t_open0.elapsed().as_micros());
         }
         self.finish_publisher(
@@ -3626,9 +3625,8 @@ impl TransportManager {
         // HERE (port creation) — name the cause and the contract instead
         // of the bare variant + the generic Display trailer (the same
         // treatment the subscriber-slot twin gets).
-        let repro_reply = std::env::var_os("CERULION_REPRO_TIMING").is_some()
-            && topic.starts_with("svc/")
-            && topic.contains("/reply/");
+        let repro_track = std::env::var_os("CERULION_REPRO_TIMING").is_some()
+            && ((topic.starts_with("svc/") && topic.contains("/reply/")) || topic.contains("repro_rt_pub"));
         let t_pub0 = std::time::Instant::now();
         let mut publisher_builder = data_service
             .publisher_builder()
@@ -3697,6 +3695,8 @@ impl TransportManager {
             map_err(format!("{e}{hint}"))
         })?;
 
+        let data_pub_us = t_pub0.elapsed().as_micros();
+        let t_not0 = std::time::Instant::now();
         let notifier = event_service.notifier_builder().create().map_err(|e| {
             use iceoryx2::port::notifier::NotifierCreateError;
             let hint = if matches!(e, NotifierCreateError::ExceedsMaxSupportedNotifiers) {
@@ -3711,6 +3711,8 @@ impl TransportManager {
         })?;
 
         // Publisher also listens for subscriber events (SubscriberConnected, etc.)
+        let notifier_us = t_not0.elapsed().as_micros();
+        let t_lis0 = std::time::Instant::now();
         let listener = event_service.listener_builder().create().map_err(|e| {
             use iceoryx2::port::listener::ListenerCreateError;
             let hint = if matches!(e, ListenerCreateError::ExceedsMaxSupportedListeners) {
@@ -3750,16 +3752,20 @@ impl TransportManager {
         // genuine anomaly (broken scan) and DOES warn-once. The scan matches on
         // the ACTIVE config's segment prefix (custom multi-process
         // prefixes would lose the mitigation under a hardcoded default).
+        let listener_us = t_lis0.elapsed().as_micros();
         let pub_create_us = t_pub0.elapsed().as_micros();
         let t_adv0 = std::time::Instant::now();
         shm_guard::advise_shm_pools_no_hugepage(
             shm_guard::PoolAdviseSite::Publisher,
             &self.shm_segment_prefix(),
         );
-        if repro_reply {
+        if repro_track {
             eprintln!(
-                "[REPRO_PUB_FIN] topic={} pub_create_us={} madvise_call_us={}",
+                "[REPRO_PUB_FIN] topic={} data_pub_us={} notifier_us={} listener_us={} pub_create_us={} madvise_call_us={}",
                 topic,
+                data_pub_us,
+                notifier_us,
+                listener_us,
                 pub_create_us,
                 t_adv0.elapsed().as_micros()
             );

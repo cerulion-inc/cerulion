@@ -451,8 +451,10 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
         return;
     };
     let read_maps_us = t_start.elapsed().as_micros();
+    let t_parse0 = std::time::Instant::now();
     let marker = scan_marker(shm_prefix);
     let ranges = shm_vma_ranges(&maps, marker);
+    let parse_us = t_parse0.elapsed().as_micros();
     let mut advised = 0usize;
     let mut nohuge_ns = 0u128;
     let mut dontfork_ns = 0u128;
@@ -485,10 +487,11 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
     }
     if repro_timing && matches!(site, PoolAdviseSite::Publisher) {
         eprintln!(
-            "[REPRO_SHM] vmas={} advised={} read_maps_us={} nohuge_us={} dontfork_us={} total_us={}",
+            "[REPRO_SHM] vmas={} advised={} read_maps_us={} parse_us={} nohuge_us={} dontfork_us={} total_us={}",
             ranges.len(),
             advised,
             read_maps_us,
+            parse_us,
             nohuge_ns / 1000,
             dontfork_ns / 1000,
             t_start.elapsed().as_micros()

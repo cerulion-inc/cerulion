@@ -3086,14 +3086,49 @@ unsafe fn rmw_wait_live(
                 }
             };
             if ready {
-                // A ready-return is activity: the ladder goes back to its
-                // first rung so the next block stays shallow. Gated on the
-                // event path — the kill-switch loop is the legacy one
-                // VERBATIM and must leave ladder state untouched (pinned:
-                // `block_rung_us == 0` in the kill-switch test).
+                if std::env::var_os("CERULION_REPRO_TIMING").is_some() {
+                    let wake_src = if strategy == BlockStrategy::Sleep {
+                        "sleep"
+                    } else if phase == Phase::Entry {
+                        "entry"
+                    } else if phase == Phase::Woke {
+                        if bell_subs.is_empty() { "fd" } else { "bell" }
+                    } else if pumped {
+                        "timer_pump"
+                    } else {
+                        "timeout_other"
+                    };
+                    let rung_us = ws.block_rung_us.load(Ordering::Relaxed);
+                    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+                    let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
+                    if !services.is_null() {
+                        let svcs = &*services;
+                        for i in 0..svcs.service_count {
+                            let h = *svcs.services.add(i);
+                            if !h.is_null() {
+                                let d = &*(h as *const ServiceData);
+                                if d.service_name.contains("send_goal") || d.service_name.contains("repro_rt_srv") {
+                                    eprintln!("[REPRO_WAIT_WAKE] role=svc svc={} wake={} rung_us={} mono_ns={}", d.service_name, wake_src, rung_us, mono_ns);
+                                }
+                            }
+                        }
+                    }
+                    if !clients.is_null() {
+                        let cls = &*clients;
+                        for i in 0..cls.client_count {
+                            let h = *cls.clients.add(i);
+                            if !h.is_null() {
+                                let d = &*(h as *const ClientData);
+                                if d.service_name.contains("send_goal") || d.service_name.contains("repro_rt_srv") {
+                                    eprintln!("[REPRO_WAIT_WAKE] role=cli svc={} wake={} rung_us={} mono_ns={}", d.service_name, wake_src, rung_us, mono_ns);
+                                }
+                            }
+                        }
+                    }
+                }
                 if event_wait {
                     ws.ladder_reset(&ladder, &mut ladder_resets_owed, 1);
-                    // A delivered call re-arms the next call's entry spin.
                     ws.spin_disarmed.store(false, Ordering::Relaxed);
                 }
                 return RMW_RET_OK;

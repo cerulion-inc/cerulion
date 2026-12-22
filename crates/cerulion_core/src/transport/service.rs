@@ -420,10 +420,13 @@ impl ServiceClient {
         // Best-effort: the data is already in SHM; a notify failure can
         // only delay a poller, not lose data.
         if let Err(e) = self.request_pub.notify_sent_sample() {
+            if std::env::var_os("CERULION_REPRO_TIMING").is_some() {
+                eprintln!("[REPRO_NOTIFY_ERR] kind=request svc={} err={:?}", self.service, e);
+            }
             tracing::debug!(service = %self.service, error = ?e, "request notify failed");
         }
         if std::env::var_os("CERULION_REPRO_TIMING").is_some()
-            && self.service.contains("send_goal")
+            && (self.service.contains("send_goal") || self.service.contains("repro_rt_srv"))
         {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
@@ -656,7 +659,7 @@ impl ServiceServer {
         payload: &[u8],
     ) -> TransportResult<()> {
         let repro_timing = std::env::var_os("CERULION_REPRO_TIMING").is_some()
-            && self.service.contains("send_goal");
+            && (self.service.contains("send_goal") || self.service.contains("repro_rt_srv"));
         let t_resp0 = std::time::Instant::now();
         let mut was_lazy = false;
         let mut lazy_pub_us = 0u128;
@@ -670,8 +673,6 @@ impl ServiceServer {
                     .and_then(|v| v.parse::<u32>().ok())
                     .and_then(MaxSliceLen::try_new)
                     .unwrap_or(self.reply_max_slice_len);
-                // Explicit single-writer reply-topic
-                // provisioning (the role is known here, never sniffed from the name).
                 let publisher = self.transport.create_publisher_with_topic_config(
                     &topic,
                     slice_len,
@@ -679,6 +680,9 @@ impl ServiceServer {
                     TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
                 )?;
                 lazy_pub_us = t_lazy0.elapsed().as_micros();
+                if repro_timing {
+                    eprintln!("[REPRO_PUB_CREATED] svc={} topic={}", self.service, topic);
+                }
                 tracing::debug!(
                     service = %self.service,
                     topic = %topic,
@@ -698,29 +702,26 @@ impl ServiceServer {
             self.responses_sent as u32,
             self.clock.now_ns(),
         )?;
-        // Drain our own listener before notifying — see send_request.
         publisher.check_subscriber_events();
+        let t_wr0 = std::time::Instant::now();
         let recipients = publisher.publish_raw(&frame)?;
+        let write_us = t_wr0.elapsed().as_micros();
         if recipients == 0 {
-            // Responding into the void: the client's reply subscriber is
-            // gone (or never existed — fabricated envelope). The request
-            // was already consumed, so this client will never see an
-            // answer — say so loudly.
             tracing::warn!(
                 service = %self.service,
                 sequence = envelope.sequence,
                 "service response delivered to ZERO subscribers — client gone?"
             );
         }
-        // Wake a client blocked in a wait — see send_request for why
-        // publish_raw itself does not notify.
+        let t_nt0 = std::time::Instant::now();
         if let Err(e) = publisher.notify_sent_sample() {
+            if std::env::var_os("CERULION_REPRO_TIMING").is_some() {
+                eprintln!("[REPRO_NOTIFY_ERR] kind=response svc={} err={:?}", self.service, e);
+            }
             tracing::debug!(service = %self.service, error = ?e, "response notify failed");
         }
+        let notify_us = t_nt0.elapsed().as_micros();
         if recipients == 0 {
-            // No subscriber on the reply topic: the client is gone, so its
-            // publisher and sequence entry go too. A later response to the
-            // same GUID creates the publisher again.
             self.forget_client(&envelope.client_guid);
         }
         if repro_timing {
@@ -728,11 +729,13 @@ impl ServiceServer {
             unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
             let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
             eprintln!(
-                "[REPRO_RESP] svc={} seq={} lazy={} lazy_pub_us={} total_us={} recipients={} mono_ns={}",
+                "[REPRO_RESP] svc={} seq={} lazy={} lazy_pub_us={} write_us={} notify_us={} total_us={} recipients={} mono_ns={}",
                 self.service,
                 envelope.sequence,
                 was_lazy as u8,
                 lazy_pub_us,
+                write_us,
+                notify_us,
                 t_resp0.elapsed().as_micros(),
                 recipients,
                 mono_ns
@@ -833,6 +836,17 @@ impl ServiceServer {
                                 actual_sequence = envelope.sequence,
                                 "request sequence went backwards — client restarted \
                                  with a reused GUID"
+                            );
+                        }
+                        if std::env::var_os("CERULION_REPRO_TIMING").is_some()
+                            && (service.contains("send_goal") || service.contains("repro_rt_srv"))
+                        {
+                            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+                            let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
+                            eprintln!(
+                                "[REPRO_REQ_TAKEN] svc={} seq={} mono_ns={}",
+                                service, envelope.sequence, mono_ns
                             );
                         }
                         f(envelope, payload);

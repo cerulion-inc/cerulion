@@ -6,13 +6,12 @@
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
-#include <time.h>
 #include <vector>
 
 #include "example_interfaces/action/fibonacci.hpp"
@@ -22,20 +21,19 @@
 #include "std_msgs/msg/string.hpp"
 
 using Fibonacci = example_interfaces::action::Fibonacci;
-using AddTwoInts = example_interfaces::srv::AddTwoInts;
 using GoalHandleFib = rclcpp_action::ServerGoalHandle<Fibonacci>;
-using ClientGoalHandleFib = rclcpp_action::ClientGoalHandle<Fibonacci>;
+using AddTwoInts = example_interfaces::srv::AddTwoInts;
 
-static uint64_t mono_ns() {
+static int64_t now_ns() {
   struct timespec ts {};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
-static int count_iox2_vmas() {
+static size_t count_iox2_maps() {
   std::ifstream f("/proc/self/maps");
   std::string line;
-  int count = 0;
+  size_t count = 0;
   while (std::getline(f, line)) {
     if (line.find("iox2") != std::string::npos) {
       ++count;
@@ -44,278 +42,233 @@ static int count_iox2_vmas() {
   return count;
 }
 
-static int count_open_fds() {
-  DIR * d = opendir("/proc/self/fd");
-  if (!d) return -1;
-  int count = 0;
-  while (struct dirent * e = readdir(d)) {
-    if (e->d_name[0] != '.') ++count;
+static size_t count_open_fds() {
+  DIR *d = opendir("/proc/self/fd");
+  if (!d) return 0;
+  size_t count = 0;
+  while (readdir(d) != nullptr) {
+    ++count;
   }
   closedir(d);
-  return count;
+  return count >= 2 ? count - 2 : 0;
 }
 
-struct GoalStats {
-  int idx;
-  uint64_t t0_ns;
-  uint64_t t1_ns;
-  uint64_t t3_ns;
-  int within_20ms;
-  int accepted;
+class FibActionServerNode : public rclcpp::Node {
+public:
+  explicit FibActionServerNode(const std::string &name, const std::string &action_name)
+      : Node(name) {
+    server_ = rclcpp_action::create_server<Fibonacci>(
+        this, action_name,
+        [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Fibonacci::Goal>) {
+          last_handle_goal_ns_.store(now_ns(), std::memory_order_relaxed);
+          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+        },
+        [](const std::shared_ptr<GoalHandleFib>) {
+          return rclcpp_action::CancelResponse::ACCEPT;
+        },
+        [](const std::shared_ptr<GoalHandleFib> gh) {
+          auto result = std::make_shared<Fibonacci::Result>();
+          result->sequence = {0, 1, 1};
+          gh->succeed(result);
+        });
+  }
+  int64_t last_handle_goal_ns() const {
+    return last_handle_goal_ns_.load(std::memory_order_relaxed);
+  }
+private:
+  rclcpp_action::Server<Fibonacci>::SharedPtr server_;
+  std::atomic<int64_t> last_handle_goal_ns_{0};
 };
 
-static int run_server() {
-  auto node = std::make_shared<rclcpp::Node>("repro_action_server");
-  auto server = rclcpp_action::create_server<Fibonacci>(
-    node,
-    "/compute_path_to_pose",
-    [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Fibonacci::Goal> goal) {
-      uint64_t t1 = mono_ns();
-      std::printf("GOAL_T1 idx=%d t1_ns=%llu\n", goal->order, static_cast<unsigned long long>(t1));
-      std::fflush(stdout);
-      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-    },
-    [](const std::shared_ptr<GoalHandleFib>) {
-      return rclcpp_action::CancelResponse::ACCEPT;
-    },
-    [](const std::shared_ptr<GoalHandleFib> gh) {
-      auto res = std::make_shared<Fibonacci::Result>();
-      res->sequence = {0, 1};
-      gh->succeed(res);
-    });
-
-  std::printf("SERVER_READY vmas=%d fds=%d\n", count_iox2_vmas(), count_open_fds());
-  std::fflush(stdout);
-
-  rclcpp::executors::SingleThreadedExecutor exec;
-  exec.add_node(node);
-  exec.spin();
-  return 0;
-}
-
-static int run_client_loop(
-  rclcpp::Node::SharedPtr node,
-  int goals,
-  const std::string & tag,
-  int node_count,
-  std::mutex * t1_mu,
-  std::vector<uint64_t> * t1_vec)
-{
-  auto cb_group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
-  rclcpp::executors::SingleThreadedExecutor cb_exec;
-  cb_exec.add_callback_group(cb_group, node->get_node_base_interface());
-
-  auto client = rclcpp_action::create_client<Fibonacci>(node, "/compute_path_to_pose", cb_group);
-  uint64_t tw0 = mono_ns();
-  if (!client->wait_for_action_server(std::chrono::seconds(10))) {
-    std::fprintf(stderr, "ERROR: action server not available after 10s\n");
-    return 2;
-  }
-  uint64_t wait_us = (mono_ns() - tw0) / 1000ULL;
-  std::printf(
-    "CLIENT_READY tag=%s nodes=%d wait_server_us=%llu vmas=%d fds=%d\n",
-    tag.c_str(), node_count, static_cast<unsigned long long>(wait_us),
-    count_iox2_vmas(), count_open_fds());
-  std::fflush(stdout);
-
-  for (int g = 1; g <= goals; ++g) {
-    Fibonacci::Goal goal_msg;
-    goal_msg.order = g;
-    std::atomic<bool> result_done{false};
-    rclcpp_action::Client<Fibonacci>::SendGoalOptions opts;
-    opts.result_callback = [&result_done](const ClientGoalHandleFib::WrappedResult &) {
-      result_done.store(true, std::memory_order_release);
-    };
-
-    uint64_t t0 = mono_ns();
-    auto fut = client->async_send_goal(goal_msg, opts);
-
-    // Exact Nav2 BtActionNode spin pattern: 10 ms slices against 20 ms server_timeout
-    bool accepted = false;
-    bool within_20ms = false;
-    uint64_t t3 = 0;
-
-    auto start = std::chrono::steady_clock::now();
-    constexpr auto server_timeout = std::chrono::milliseconds(20);
-    constexpr auto max_timeout = std::chrono::milliseconds(10);
-    constexpr auto hard_timeout = std::chrono::milliseconds(2000);
-
-    while (true) {
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - start);
-      auto budget = (elapsed < server_timeout) ? (server_timeout - elapsed) : (hard_timeout - elapsed);
-      if (budget <= std::chrono::milliseconds(0)) {
-        break;
-      }
-      auto slice = (budget > max_timeout) ? max_timeout : budget;
-      auto rc = cb_exec.spin_until_future_complete(fut, slice);
-      if (rc == rclcpp::FutureReturnCode::SUCCESS) {
-        t3 = mono_ns();
-        auto gh = fut.get();
-        accepted = (gh != nullptr);
-        within_20ms = ((t3 - t0) <= 20000000ULL) && accepted;
-        break;
-      }
-      if (rc == rclcpp::FutureReturnCode::INTERRUPTED) {
-        break;
-      }
-    }
-
-    if (accepted) {
-      auto rstart = std::chrono::steady_clock::now();
-      while (!result_done.load(std::memory_order_acquire) &&
-        (std::chrono::steady_clock::now() - rstart) < std::chrono::milliseconds(1000))
-      {
-        cb_exec.spin_some(std::chrono::milliseconds(2));
-      }
-    }
-
-    uint64_t t1 = 0;
-    if (t1_mu && t1_vec) {
-      std::lock_guard<std::mutex> lk(*t1_mu);
-      if (g <= static_cast<int>(t1_vec->size())) {
-        t1 = (*t1_vec)[g - 1];
-      }
-    }
-    uint64_t accept_us = accepted ? ((t3 - t0) / 1000ULL) : 0ULL;
-    std::printf(
-      "GOAL_RESULT idx=%d t0_ns=%llu t1_ns=%llu t3_ns=%llu accept_us=%llu within_20ms=%d accepted=%d vmas=%d fds=%d\n",
-      g,
-      static_cast<unsigned long long>(t0),
-      static_cast<unsigned long long>(t1),
-      static_cast<unsigned long long>(t3),
-      static_cast<unsigned long long>(accept_us),
-      within_20ms ? 1 : 0,
-      accepted ? 1 : 0,
-      count_iox2_vmas(),
-      count_open_fds());
-    std::fflush(stdout);
-  }
-  return 0;
-}
-
-static int run_container(int total_nodes, int goals, int bg_topics) {
-  if (total_nodes < 2) total_nodes = 2;
-
-  std::mutex t1_mu;
-  std::vector<uint64_t> t1_vec(goals, 0);
-
-  auto server_node = std::make_shared<rclcpp::Node>("planner_server");
-  auto server = rclcpp_action::create_server<Fibonacci>(
-    server_node,
-    "/compute_path_to_pose",
-    [&t1_mu, &t1_vec](const rclcpp_action::GoalUUID &, std::shared_ptr<const Fibonacci::Goal> goal) {
-      uint64_t t1 = mono_ns();
-      {
-        std::lock_guard<std::mutex> lk(t1_mu);
-        if (goal->order >= 1 && goal->order <= static_cast<int>(t1_vec.size())) {
-          t1_vec[goal->order - 1] = t1;
-        }
-      }
-      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-    },
-    [](const std::shared_ptr<GoalHandleFib>) {
-      return rclcpp_action::CancelResponse::ACCEPT;
-    },
-    [](const std::shared_ptr<GoalHandleFib> gh) {
-      auto res = std::make_shared<Fibonacci::Result>();
-      res->sequence = {0, 1};
-      gh->succeed(res);
-    });
-
-  // Hold all background entities alive for the duration of the run
-  std::vector<rclcpp::Node::SharedPtr> bg_nodes;
-  std::vector<rclcpp::Publisher<std_msgs::msg::String>::SharedPtr> bg_pubs;
-  std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> bg_subs;
-  std::vector<rclcpp::Service<AddTwoInts>::SharedPtr> bg_srvs;
-  std::vector<std::shared_ptr<rclcpp::executors::SingleThreadedExecutor>> execs;
-  std::vector<std::thread> threads;
-
-  // One shared /bond_sim publisher so every background node subscribes to it like Nav2 /bond
-  auto bond_pub = server_node->create_publisher<std_msgs::msg::String>("/bond_sim", 10);
-  bg_pubs.push_back(bond_pub);
-
-  auto srv_exec = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
-  srv_exec->add_node(server_node);
-  execs.push_back(srv_exec);
-
-  int bg_count = total_nodes - 2;
-  for (int i = 0; i < bg_count; ++i) {
-    auto n = std::make_shared<rclcpp::Node>("nav2_bg_" + std::to_string(i));
-    bg_nodes.push_back(n);
+class BgNavNode : public rclcpp::Node {
+public:
+  BgNavNode(const std::string &name, int idx, int bg_topics) : Node(name) {
     for (int t = 0; t < bg_topics; ++t) {
-      std::string topic = "/nav2_sim/node_" + std::to_string(i) + "/ch_" + std::to_string(t);
-      bg_pubs.push_back(n->create_publisher<std_msgs::msg::String>(topic, 10));
-      bg_subs.push_back(n->create_subscription<std_msgs::msg::String>(
-        topic, 10, [](const std_msgs::msg::String::SharedPtr) {}));
+      std::string topic = "/bg_nav/n" + std::to_string(idx) + "/t" + std::to_string(t);
+      pubs_.push_back(this->create_publisher<std_msgs::msg::String>(topic, 10));
+      subs_.push_back(this->create_subscription<std_msgs::msg::String>(
+          topic, 10, [](std_msgs::msg::String::UniquePtr) {}));
     }
-    bg_subs.push_back(n->create_subscription<std_msgs::msg::String>(
-      "/bond_sim", 10, [](const std_msgs::msg::String::SharedPtr) {}));
-    for (int s = 0; s < 2; ++s) {
-      std::string sname = "/nav2_sim/node_" + std::to_string(i) + "/srv_" + std::to_string(s);
-      bg_srvs.push_back(n->create_service<AddTwoInts>(
-        sname,
+    std::string srv_name = "/bg_nav/n" + std::to_string(idx) + "/ping";
+    srv_ = this->create_service<AddTwoInts>(
+        srv_name,
         [](const std::shared_ptr<AddTwoInts::Request> req,
-           std::shared_ptr<AddTwoInts::Response> resp) {
-          resp->sum = req->a + req->b;
-        }));
-    }
-    auto ex = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
-    ex->add_node(n);
-    execs.push_back(ex);
+           std::shared_ptr<AddTwoInts::Response> res) { res->sum = req->a + req->b; });
   }
+private:
+  std::vector<rclcpp::Publisher<std_msgs::msg::String>::SharedPtr> pubs_;
+  std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> subs_;
+  rclcpp::Service<AddTwoInts>::SharedPtr srv_;
+};
 
-  std::atomic<int> started{0};
-  for (auto & ex : execs) {
-    threads.emplace_back([ex, &started]() {
-      started.fetch_add(1, std::memory_order_release);
-      ex->spin();
-    });
-  }
-  while (started.load(std::memory_order_acquire) < static_cast<int>(execs.size())) {
-    std::this_thread::yield();
-  }
-
-  auto client_node = std::make_shared<rclcpp::Node>("bt_navigator");
-  int rc = run_client_loop(client_node, goals, "container", total_nodes, &t1_mu, &t1_vec);
-
-  for (auto & ex : execs) {
-    ex->cancel();
-  }
-  for (auto & th : threads) {
-    if (th.joinable()) th.join();
-  }
-  return rc;
-}
-
-int main(int argc, char ** argv) {
-  rclcpp::init(argc, argv);
-  std::string mode = "container";
+int main(int argc, char **argv) {
+  std::string mode = "composed";
   int nodes = 13;
-  int goals = 21;
   int bg_topics = 6;
+  int clients = 1;
+  int goals = 3;
+  int timeout_ms = 5000;
+  int idle_ms = 0;
+  std::string action_name = "/compute_path_to_pose";
 
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
-      mode = argv[++i];
-    } else if (std::strcmp(argv[i], "--nodes") == 0 && i + 1 < argc) {
-      nodes = std::atoi(argv[++i]);
-    } else if (std::strcmp(argv[i], "--goals") == 0 && i + 1 < argc) {
-      goals = std::atoi(argv[++i]);
-    } else if (std::strcmp(argv[i], "--bg-topics") == 0 && i + 1 < argc) {
-      bg_topics = std::atoi(argv[++i]);
+    std::string a = argv[i];
+    if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+    else if (a == "--nodes" && i + 1 < argc) nodes = std::atoi(argv[++i]);
+    else if (a == "--bg-topics" && i + 1 < argc) bg_topics = std::atoi(argv[++i]);
+    else if (a == "--clients" && i + 1 < argc) clients = std::atoi(argv[++i]);
+    else if (a == "--goals" && i + 1 < argc) goals = std::atoi(argv[++i]);
+    else if (a == "--timeout-ms" && i + 1 < argc) timeout_ms = std::atoi(argv[++i]);
+    else if (a == "--idle-ms" && i + 1 < argc) idle_ms = std::atoi(argv[++i]);
+    else if (a == "--action" && i + 1 < argc) action_name = argv[++i];
+  }
+
+  rclcpp::init(argc, argv);
+
+  if (mode == "first-calls") {
+    std::vector<std::shared_ptr<BgNavNode>> bg_nodes;
+    for (int i = 0; i < std::max(0, nodes - 2); ++i) {
+      bg_nodes.push_back(std::make_shared<BgNavNode>("bg_nav_" + std::to_string(i), i, bg_topics));
+    }
+    auto srv_node = std::make_shared<rclcpp::Node>("repro_rt_srv_node");
+    auto cli_node = std::make_shared<rclcpp::Node>("repro_rt_cli_node");
+    auto sub_node = std::make_shared<rclcpp::Node>("repro_rt_sub_node");
+
+    auto rt_srv = srv_node->create_service<AddTwoInts>(
+        "/repro_rt_srv",
+        [](const std::shared_ptr<AddTwoInts::Request> req,
+           std::shared_ptr<AddTwoInts::Response> res) { res->sum = req->a + req->b; });
+    std::atomic<int64_t> sub_recv_ns{0};
+    auto rt_sub = sub_node->create_subscription<std_msgs::msg::String>(
+        "/repro_rt_pub", 10,
+        [&sub_recv_ns](std_msgs::msg::String::UniquePtr) {
+          int64_t expected = 0;
+          sub_recv_ns.compare_exchange_strong(expected, now_ns());
+        });
+    auto rt_cli = cli_node->create_client<AddTwoInts>("/repro_rt_srv");
+
+    rclcpp::executors::SingleThreadedExecutor exec_srv, exec_cli, exec_sub;
+    exec_srv.add_node(srv_node);
+    exec_cli.add_node(cli_node);
+    exec_sub.add_node(sub_node);
+    std::thread th_srv([&]() { exec_srv.spin(); });
+    std::thread th_cli([&]() { exec_cli.spin(); });
+    std::thread th_sub([&]() { exec_sub.spin(); });
+
+    rt_cli->wait_for_service(std::chrono::seconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    size_t vmas = count_iox2_maps();
+    size_t fds = count_open_fds();
+    std::printf("META mode=first-calls nodes=%d bg_topics=%d vmas=%zu fds=%zu\n",
+                nodes, bg_topics, vmas, fds);
+
+    int64_t tp0 = now_ns();
+    auto rt_pub = cli_node->create_publisher<std_msgs::msg::String>("/repro_rt_pub", 10);
+    int64_t tp1 = now_ns();
+    std::printf("FIRST_CALL kind=create_publisher dur_us=%lld\n", (long long)((tp1 - tp0) / 1000));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std_msgs::msg::String msg;
+    msg.data = "hello";
+    int64_t tpub0 = now_ns();
+    rt_pub->publish(msg);
+    int64_t tpub1 = now_ns();
+    for (int w = 0; w < 200 && sub_recv_ns.load() == 0; ++w) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    int64_t trecv = sub_recv_ns.load();
+    std::printf("FIRST_CALL kind=first_publish call_us=%lld deliver_us=%lld\n",
+                (long long)((tpub1 - tpub0) / 1000),
+                trecv > 0 ? (long long)((trecv - tpub0) / 1000) : -1LL);
+
+    auto req = std::make_shared<AddTwoInts::Request>();
+    req->a = 2;
+    req->b = 3;
+    int64_t treq0 = now_ns();
+    auto fut = rt_cli->async_send_request(req);
+    int64_t treq1 = now_ns();
+    auto st = fut.wait_for(std::chrono::milliseconds(timeout_ms));
+    int64_t treq2 = now_ns();
+    bool rok = (st == std::future_status::ready && fut.get()->sum == 5);
+    std::printf("FIRST_CALL kind=first_request send_us=%lld rtt_us=%lld ok=%d\n",
+                (long long)((treq1 - treq0) / 1000),
+                (long long)((treq2 - treq0) / 1000),
+                rok ? 1 : 0);
+    std::fflush(stdout);
+
+    exec_srv.cancel();
+    exec_cli.cancel();
+    exec_sub.cancel();
+    th_srv.join();
+    th_cli.join();
+    th_sub.join();
+    rclcpp::shutdown();
+    return 0;
+  }
+
+  auto srv_node = std::make_shared<FibActionServerNode>("planner_server", action_name);
+  auto cli_node = std::make_shared<rclcpp::Node>("bt_navigator");
+
+  std::vector<std::shared_ptr<BgNavNode>> bg_nodes;
+  for (int i = 0; i < std::max(0, nodes - 2); ++i) {
+    bg_nodes.push_back(std::make_shared<BgNavNode>("bg_nav_" + std::to_string(i), i, bg_topics));
+  }
+
+  rclcpp::executors::SingleThreadedExecutor exec_srv;
+  rclcpp::executors::SingleThreadedExecutor exec_cli;
+  exec_srv.add_node(srv_node);
+  exec_cli.add_node(cli_node);
+
+  std::thread th_srv([&exec_srv]() { exec_srv.spin(); });
+  std::thread th_cli([&exec_cli]() { exec_cli.spin(); });
+
+  std::printf("META mode=composed nodes=%d bg_topics=%d clients=%d idle_ms=%d vmas=%zu fds=%zu\n",
+              nodes, bg_topics, clients, idle_ms, count_iox2_maps(), count_open_fds());
+  std::fflush(stdout);
+
+  for (int c = 1; c <= clients; ++c) {
+    auto client = rclcpp_action::create_client<Fibonacci>(cli_node, action_name);
+    if (!client->wait_for_action_server(std::chrono::seconds(10))) {
+      std::fprintf(stderr, "ERROR wait_for_action_server failed on client %d\n", c);
+      exec_srv.cancel();
+      exec_cli.cancel();
+      th_srv.join();
+      th_cli.join();
+      rclcpp::shutdown();
+      return 2;
+    }
+    if (c == 1 && idle_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(idle_ms));
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    for (int g = 1; g <= goals; ++g) {
+      Fibonacci::Goal goal;
+      goal.order = 3;
+      int64_t t0 = now_ns();
+      auto fut = client->async_send_goal(goal);
+      auto status = fut.wait_for(std::chrono::milliseconds(timeout_ms));
+      int64_t t3 = now_ns();
+      int64_t t1 = srv_node->last_handle_goal_ns();
+      bool ok = false;
+      if (status == std::future_status::ready) {
+        auto gh = fut.get();
+        ok = (gh != nullptr);
+      }
+      std::printf("GOAL c=%d g=%d ok=%d t0_ns=%lld t1_ns=%lld t3_ns=%lld rtt_us=%lld vmas=%zu fds=%zu\n",
+                  c, g, ok ? 1 : 0, (long long)t0, (long long)t1, (long long)t3,
+                  (long long)((t3 - t0) / 1000), count_iox2_maps(), count_open_fds());
+      std::fflush(stdout);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
 
-  int rc = 0;
-  if (mode == "server") {
-    rc = run_server();
-  } else if (mode == "client") {
-    auto node = std::make_shared<rclcpp::Node>("repro_action_client");
-    rc = run_client_loop(node, goals, "separate", 2, nullptr, nullptr);
-  } else {
-    rc = run_container(nodes, goals, bg_topics);
-  }
+  exec_srv.cancel();
+  exec_cli.cancel();
+  th_srv.join();
+  th_cli.join();
   rclcpp::shutdown();
-  return rc;
+  return 0;
 }
