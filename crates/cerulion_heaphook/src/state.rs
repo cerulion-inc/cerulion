@@ -2416,9 +2416,10 @@ mod tests {
         crate::tls_ie::set_test_cleanup_failure(crate::tls_ie::TEST_FAIL_NONE);
         let rearmed = arm_window(base, tail);
         let _ = disarm_window();
-        if covered {
-            with_quarantine(|q| q.unregister(base));
-        }
+        // The retry arm quarantines the slot, so always drop that entry,
+        // whether or not the refused arm left one behind.
+        with_quarantine(|q| q.unregister(base));
+        let covered_after_cleanup = with_quarantine(|q| q.classify(base + 8).is_some());
         drop(slot_buf);
 
         assert_eq!(outcome, ArmOutcome::Unavailable, "arm must be refused");
@@ -2432,6 +2433,10 @@ mod tests {
             rearmed,
             ArmOutcome::Armed,
             "arming works again once registration succeeds"
+        );
+        assert!(
+            !covered_after_cleanup,
+            "cleanup must leave no quarantine entry for the slot"
         );
     }
 
