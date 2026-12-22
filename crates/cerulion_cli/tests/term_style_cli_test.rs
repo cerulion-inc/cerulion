@@ -12,7 +12,7 @@
 
 use std::process::Command;
 
-use cerulion_cli::term_style::{render_lockup, StyleConfig, Theme, INTERNAL_WELCOME_ARG};
+use cerulion_cli::term_style::INTERNAL_WELCOME_ARG;
 
 fn cerulion_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_cerulion"))
@@ -198,23 +198,62 @@ mod pty_tests {
         (status, buf)
     }
 
+    /// Canonical truecolor lockup artwork, copied byte-for-byte from the
+    /// approved design assets. Fixed bytes, independent of the renderer under
+    /// test, so a consistently wrong renderer cannot satisfy the comparison.
+    const DARK_LOCKUP_ARTWORK: &[u8] = include_bytes!("golden/term_style/cerulion-lockup-dark.ans");
+    const LIGHT_LOCKUP_ARTWORK: &[u8] =
+        include_bytes!("golden/term_style/cerulion-lockup-light.ans");
+    /// The version placeholder baked into the artwork assets.
+    const ARTWORK_VERSION_PLACEHOLDER: &[u8] = b"v2.2.0";
+
+    /// The fixed artwork with its version placeholder replaced by the package
+    /// version the binary prints, checked separately by the caller.
+    fn expected_artwork(artwork: &[u8]) -> Vec<u8> {
+        let placeholder = ARTWORK_VERSION_PLACEHOLDER;
+        let at = artwork
+            .windows(placeholder.len())
+            .position(|w| w == placeholder)
+            .expect("artwork carries the version placeholder");
+        assert!(
+            !artwork[at + placeholder.len()..]
+                .windows(placeholder.len())
+                .any(|w| w == placeholder),
+            "artwork carries the version placeholder exactly once"
+        );
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        [
+            &artwork[..at],
+            version.as_bytes(),
+            &artwork[at + placeholder.len()..],
+        ]
+        .concat()
+    }
+
+    fn assert_lockup_matches_artwork(out: &[u8], artwork: &[u8], theme: &str) {
+        assert_eq!(
+            out,
+            expected_artwork(artwork).as_slice(),
+            "{theme} PTY lockup must equal the fixed canonical artwork bytes"
+        );
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            out.windows(version.len()).any(|w| w == version.as_bytes()),
+            "{theme} PTY lockup must print the package version {version}"
+        );
+    }
+
     #[test]
     fn real_pty_renders_exact_dark_and_light_truecolor_lockups() {
         let (status_dark, out_dark) =
             run_on_pty(&[INTERNAL_WELCOME_ARG], &[("CERULION_THEME", "dark")]);
         assert!(status_dark.success());
-        assert_eq!(
-            out_dark,
-            render_lockup(&StyleConfig::truecolor(Theme::Dark)).as_bytes()
-        );
+        assert_lockup_matches_artwork(&out_dark, DARK_LOCKUP_ARTWORK, "dark");
 
         let (status_light, out_light) =
             run_on_pty(&[INTERNAL_WELCOME_ARG], &[("CERULION_THEME", "light")]);
         assert!(status_light.success());
-        assert_eq!(
-            out_light,
-            render_lockup(&StyleConfig::truecolor(Theme::Light)).as_bytes()
-        );
+        assert_lockup_matches_artwork(&out_light, LIGHT_LOCKUP_ARTWORK, "light");
     }
 
     #[test]

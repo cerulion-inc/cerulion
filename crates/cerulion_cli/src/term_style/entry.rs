@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Minimal hidden entry point (`cerulion __welcome`) for previewing the welcome
-//! card lockup and opt-in TTY motion engine without modifying `cli.rs`.
+//! card lockup and opt-in TTY motion engine. The verb itself is the hidden
+//! `__welcome` family in the binary's command tree.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -18,34 +19,31 @@ use super::lockup::render_lockup;
 use super::motion::run_motion_demo;
 use super::tokens::Theme;
 
-/// Hidden subcommand token recognized by [`maybe_handle_internal_welcome`].
+/// Hidden subcommand token of the `__welcome` preview family.
 pub const INTERNAL_WELCOME_ARG: &str = "__welcome";
 
-/// Inspect process argv and, if invoked as `cerulion __welcome [options]`,
-/// render the welcome card (and optional `--demo` showcase) and return its
-/// exit code. Returns `None` for all normal CLI invocations.
+/// Render the hidden `cerulion __welcome [options]` preview: the welcome card,
+/// plus the optional `--demo` showcase. `args` are the tokens AFTER the
+/// `__welcome` verb, which the hidden verb family in the binary's command tree
+/// (`families::welcome`) has already parsed out.
 ///
 /// Supported internal flags:
 /// - `--theme dark|light` (also `--dark` / `--light`): override theme polarity
 /// - `--ascii`: force 7-bit ASCII fallback glyphs
 /// - `--demo`: showcase the shared primitives and opt-in TTY motion engine
 ///
-/// Safety gates (`NO_COLOR`, `CI`, `TERM=dumb`, non-TTY stdout) are ALWAYS
-/// enforced and can never be bypassed by these flags.
-#[must_use]
-pub fn maybe_handle_internal_welcome() -> Option<ExitCode> {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).and_then(|s| s.to_str()) != Some(INTERNAL_WELCOME_ARG) {
-        return None;
-    }
-
+/// Any other token, a missing or unknown `--theme` value, or a non-UTF-8
+/// token exits 2 silently. Safety gates (`NO_COLOR`, `CI`, `TERM=dumb`,
+/// non-TTY stdout) are ALWAYS enforced and can never be bypassed by these
+/// flags.
+pub fn run_internal_welcome(args: &[OsString]) -> ExitCode {
     let mut config = StyleConfig::detect_stdout();
     let mut demo = false;
-    let mut idx = 2;
+    let mut idx = 0;
 
     while idx < args.len() {
         let Some(flag) = args[idx].to_str() else {
-            return Some(ExitCode::from(2));
+            return ExitCode::from(2);
         };
         match flag {
             "--dark" => config = config.with_theme(Theme::Dark),
@@ -53,19 +51,19 @@ pub fn maybe_handle_internal_welcome() -> Option<ExitCode> {
             "--theme" => {
                 idx += 1;
                 let Some(val) = args.get(idx).and_then(|s| s.to_str()) else {
-                    return Some(ExitCode::from(2));
+                    return ExitCode::from(2);
                 };
                 if val.eq_ignore_ascii_case("dark") {
                     config = config.with_theme(Theme::Dark);
                 } else if val.eq_ignore_ascii_case("light") {
                     config = config.with_theme(Theme::Light);
                 } else {
-                    return Some(ExitCode::from(2));
+                    return ExitCode::from(2);
                 }
             }
             "--ascii" => config = config.with_ascii(),
             "--demo" => demo = true,
-            _ => return Some(ExitCode::from(2)),
+            _ => return ExitCode::from(2),
         }
         idx += 1;
     }
@@ -88,8 +86,8 @@ pub fn maybe_handle_internal_welcome() -> Option<ExitCode> {
     };
 
     match result {
-        Ok(()) => Some(ExitCode::SUCCESS),
-        Err(_) => Some(ExitCode::FAILURE),
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
     }
 }
 

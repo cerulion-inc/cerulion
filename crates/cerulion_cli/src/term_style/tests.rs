@@ -336,7 +336,7 @@ fn theme_detection_honors_override_colorfgbg_and_dark_default() {
 fn no_color_empty_value_does_not_disable_color_but_non_empty_always_does() {
     let empty = StyleConfig::detect_from(
         &EnvSnapshot {
-            no_color: Some(String::new()),
+            no_color: Some(std::ffi::OsString::new()),
             term: Some("xterm-256color".into()),
             ..EnvSnapshot::default()
         },
@@ -598,5 +598,39 @@ fn motion_guard_retries_cursor_restore_on_drop_after_writer_failure() {
     assert!(
         out.ends_with("\x1b[0m\x1b[?25h"),
         "Drop must restore cursor after failed finish, got: {out:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_no_color_and_ci_values_still_force_plain_output() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+    let tty = |env: &EnvSnapshot| StyleConfig::detect_from(env, true);
+
+    let no_color = tty(&EnvSnapshot {
+        no_color: Some(non_utf8.clone()),
+        term: Some("xterm-256color".into()),
+        ..EnvSnapshot::default()
+    });
+    assert!(
+        !no_color.allows_color(),
+        "non-UTF-8 NO_COLOR must disable color"
+    );
+    assert!(
+        !no_color.allows_animation(),
+        "non-UTF-8 NO_COLOR must disable animation"
+    );
+
+    let ci = tty(&EnvSnapshot {
+        ci: Some(non_utf8),
+        term: Some("xterm-256color".into()),
+        ..EnvSnapshot::default()
+    });
+    assert!(!ci.allows_color(), "non-UTF-8 CI must disable color");
+    assert!(
+        !ci.allows_animation(),
+        "non-UTF-8 CI must disable animation"
     );
 }

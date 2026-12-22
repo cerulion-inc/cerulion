@@ -5,6 +5,7 @@
 //! whenever stdout is not a TTY, `CI` is set, `NO_COLOR` is set to any
 //! non-empty value, or `TERM=dumb`.
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 
 use super::tokens::{GlyphSet, Palette, Theme, ASCII_GLYPHS, UNICODE_GLYPHS};
@@ -20,14 +21,16 @@ pub enum ColorCapability {
 
 /// Pure snapshot of the environment variables relevant to terminal styling.
 ///
-/// Constructed from [`std::env::var`] in production or populated directly in
+/// Constructed from [`std::env::var_os`] in production or populated directly in
 /// unit tests without mutating process-global state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvSnapshot {
-    /// Value of `NO_COLOR`.
-    pub no_color: Option<String>,
-    /// Value of `CI`.
-    pub ci: Option<String>,
+    /// Value of `NO_COLOR`, kept as raw OS bytes: presence and emptiness are
+    /// what matter, so a non-UTF-8 value must still count as set.
+    pub no_color: Option<OsString>,
+    /// Value of `CI`, kept as raw OS bytes for the same reason: any existing
+    /// value, UTF-8 or not, means CI.
+    pub ci: Option<OsString>,
     /// Value of `TERM`.
     pub term: Option<String>,
     /// Value of `COLORTERM`.
@@ -50,8 +53,10 @@ impl EnvSnapshot {
     pub fn from_process() -> Self {
         let get = |k: &str| std::env::var(k).ok();
         Self {
-            no_color: get("NO_COLOR"),
-            ci: get("CI"),
+            // `var_os`, not `var`: `var` reports a non-UTF-8 value as an
+            // error, which would make a set `NO_COLOR` or `CI` look absent.
+            no_color: std::env::var_os("NO_COLOR"),
+            ci: std::env::var_os("CI"),
             term: get("TERM"),
             colorterm: get("COLORTERM"),
             cerulion_theme: get("CERULION_THEME"),

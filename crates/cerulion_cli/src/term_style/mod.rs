@@ -26,7 +26,7 @@ pub use components::{
     RecBadge, Shortcut, ShortcutStrip, Sparkline, StepBlock, StepStatus,
 };
 pub use detect::{detect_theme, parse_colorfgbg, ColorCapability, EnvSnapshot, StyleConfig};
-pub use entry::{maybe_handle_internal_welcome, INTERNAL_WELCOME_ARG};
+pub use entry::{run_internal_welcome, INTERNAL_WELCOME_ARG};
 pub use lockup::{
     decode_lockup_spec, map_char_to_ascii, render_lockup, render_lockup_with_version,
     DARK_LOCKUP_SPEC, LIGHT_LOCKUP_SPEC, LOCKUP_HEIGHT, LOCKUP_WIDTH,
