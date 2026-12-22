@@ -391,12 +391,9 @@ impl SegmentRegistry {
     /// removed, `false` if none started there (a double-unregister or an
     /// unknown address — the caller reports it; never a silent success).
     pub fn unregister(&mut self, start: usize) -> bool {
-        if let Some(idx) = self.segments.iter().position(|s| s.start == start) {
-            self.segments.remove(idx);
-            true
-        } else {
-            false
-        }
+        let before = self.segments.len();
+        self.segments.retain(|s| s.start != start);
+        self.segments.len() < before
     }
 
     /// The segment containing `addr`, if any (the exact-range classification).
