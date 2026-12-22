@@ -578,6 +578,7 @@ impl PrefixGate {
         let units = schedule.units.partition_point(|u| u.key < k);
         let mut suffix = super::gate::Schedule {
             units: schedule.units.split_off(units),
+            mutex_entities: schedule.mutex_entities.clone(),
             ..Default::default()
         };
         let prefix = Self {

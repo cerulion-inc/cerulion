@@ -2168,10 +2168,12 @@ impl Player {
         let mut original_windows = HashMap::new();
         let mut names = EntityNames::default();
         // Track which recorded WaitRec.k values had at least one output before
-        // that thread's next Wait or Take (so Schedule::build_with_lanes never
-        // elides or reorders a wait whose timer callback emitted outputs).
+        // that thread's next Wait or Take, along with the latest output order
+        // key `o.k` on that wait (so Schedule::build_with_lanes never elides or
+        // reorders a wait whose timer callback emitted outputs, and knows which
+        // sibling omissions occurred strictly during the timer callback).
         let mut current_wait_k: HashMap<u32, Option<u64>> = HashMap::new();
-        let mut wait_outputs: HashSet<u64> = HashSet::new();
+        let mut wait_outputs: HashMap<u64, u64> = HashMap::new();
         for r in &log.records {
             match r {
                 Record::Wait(w) => {
@@ -2193,7 +2195,10 @@ impl Player {
                 }
                 Record::Output(o) => {
                     if let Some(Some(wk)) = current_wait_k.get(&o.thread) {
-                        wait_outputs.insert(*wk);
+                        wait_outputs
+                            .entry(*wk)
+                            .and_modify(|max_k| *max_k = (*max_k).max(o.k))
+                            .or_insert(o.k);
                     }
                 }
                 Record::Graph(g) if resume.as_ref().is_none_or(|p| g.k >= p.open_k) => {
@@ -2241,12 +2246,17 @@ impl Player {
             .filter(|e| e.kind == EntityKind::Subscription && e.topic == "/clock")
             .map(|e| e.id)
             .collect();
+        let guards: HashSet<EntityId> = rec_by_name
+            .values()
+            .filter(|e| e.kind == EntityKind::Guard)
+            .map(|e| e.id)
+            .collect();
         if let Some(plan) = &mut resume {
             waits = std::mem::take(&mut plan.waits);
             takes = std::mem::take(&mut plan.takes);
         }
         let mut schedule =
-            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &lanes, &wait_outputs);
+            Schedule::build_with_lanes(&waits, &takes, &clock_subs, &guards, &lanes, &wait_outputs);
         let (prefix, gate) = if let Some(anchor) = resume.as_ref().and_then(|p| p.anchor.as_ref()) {
             let (prefix, suffix) = flashback::PrefixGate::split(&mut schedule, anchor.k);
             (Some(prefix), suffix)
@@ -2480,7 +2490,13 @@ impl Player {
     /// that reports `/clock` ready came after a collection that held it.
     /// Answered `true` for at most [`CREATION_FENCE`] per unit; after that
     /// the unit is served and the missing entity is an input mismatch.
-    unsafe fn stale_wait(&self, arrays: WaitArrays, unit: &gate::Unit, i: usize) -> bool {
+    unsafe fn stale_wait(
+        &self,
+        arrays: WaitArrays,
+        unit: &gate::Unit,
+        i: usize,
+        retired: Option<EntityId>,
+    ) -> bool {
         let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut attached: HashSet<EntityId> = HashSet::new();
         arrays.for_each_slot(|_, slot| {
@@ -2495,7 +2511,7 @@ impl Player {
         let stale = unit
             .ready
             .iter()
-            .any(|r| !attached.contains(r) && reg.bound.contains(r));
+            .any(|r| retired != Some(*r) && !attached.contains(r) && reg.bound.contains(r));
         drop(reg);
         let mut since = self.stale_since.lock().unwrap_or_else(|e| e.into_inner());
         if !stale {
@@ -2591,6 +2607,11 @@ impl Player {
             let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             arrays.entities(&reg)
         };
+        let attached_non_guards: Vec<EntityId> = ents
+            .iter()
+            .filter(|e| e.kind != EntityKind::Guard)
+            .filter_map(|e| e.rec)
+            .collect();
         let rec_thread = {
             let mut st = self.lock();
             if st.refused.is_some() {
@@ -2629,22 +2650,24 @@ impl Player {
             std::thread::sleep(IDLE_AFTER_LOG);
             return RMW_RET_TIMEOUT;
         };
-        let (gate, offset, turn) = match self.next_wait(live, rec_thread, zero_timeout) {
-            Ok(v) => v,
-            Err(ret) => {
-                arrays.null_all();
-                return ret;
-            }
-        };
+        let (gate, offset, turn) =
+            match self.next_wait(live, rec_thread, &attached_non_guards, zero_timeout) {
+                Ok(v) => v,
+                Err(ret) => {
+                    arrays.null_all();
+                    return ret;
+                }
+            };
         match turn {
             Turn::Serve(local) => {
                 let i = offset + local;
                 let unit = &self.schedule.units[i];
+                let retired = gate.retired_entity(local);
                 let window = &self.schedule.windows[unit.window];
                 if unit.first {
                     self.creation_fence(window.k, rec_thread);
                 }
-                if self.stale_wait(arrays, unit, i) {
+                if self.stale_wait(arrays, unit, i, retired) {
                     // This wait's arrays were collected before an entity the
                     // unit reports ready was created (the creation fence ran
                     // inside it): give the unit back and return nothing
@@ -2682,7 +2705,7 @@ impl Player {
                         return;
                     }
                     let rec = reg.by_key.get(&(h as usize)).and_then(|e| e.rec);
-                    let keep = rec.is_some_and(|r| unit.ready.contains(&r));
+                    let keep = rec.is_some_and(|r| retired != Some(r) && unit.ready.contains(&r));
                     if let Some(r) = rec {
                         attached_rec.insert(r);
                     }
@@ -2700,7 +2723,11 @@ impl Player {
                 });
                 drop(reg);
                 st.guards_not_triggered += not_triggered;
-                if let Some(missing) = unit.ready.iter().find(|r| !attached_rec.contains(r)) {
+                if let Some(missing) = unit
+                    .ready
+                    .iter()
+                    .find(|&&r| retired != Some(r) && !attached_rec.contains(&r))
+                {
                     let (name, _) = st.oracle.describe(*missing);
                     st.oracle.input_mismatch(
                         format!(
@@ -2774,13 +2801,16 @@ impl Player {
         &self,
         live: u32,
         thread: u32,
+        attached: &[EntityId],
         zero: bool,
     ) -> Result<(&Gate, usize, Turn), rmw_ret_t> {
         let mut offset = 0;
         if let (Some(p), Some(plan)) = (&self.prefix, &self.resume) {
             offset = p.units;
             if !self.lock().restored {
-                let turn = p.gate.wait_turn_for(live, thread, |s| self.on_stall(s, 0));
+                let turn = p
+                    .gate
+                    .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, 0));
                 if turn != Turn::Exhausted {
                     return Ok((&p.gate, 0, turn));
                 }
@@ -2789,7 +2819,7 @@ impl Player {
         }
         let turn = self
             .gate
-            .wait_turn_for(live, thread, |s| self.on_stall(s, offset));
+            .wait_turn_for_attached(live, thread, attached, |s| self.on_stall(s, offset));
         Ok((&self.gate, offset, turn))
     }
 
@@ -3035,7 +3065,7 @@ impl Player {
                 (Some(p), _) => (&self.gate, p.units),
                 _ => (&self.gate, 0),
             };
-            gate.take_turn_for(live, t, r.k, |stall| self.on_stall(stall, offset));
+            gate.take_turn_for(live, t, r.k, entity, |stall| self.on_stall(stall, offset));
             st = self.lock();
         }
         self.finish_take(st, live, rec_thread, entity, served.rec)
