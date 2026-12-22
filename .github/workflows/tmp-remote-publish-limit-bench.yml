@@ -36,70 +36,23 @@ jobs:
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: 1.95.0
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Prepare logs
-        run: mkdir -p bench-logs
+        run: mkdir -p bench-logs bench-logs/lost-link
 
-      - name: Format, added lines, public surface, AGENTS.md
-        id: checks
-        continue-on-error: true
+      - name: Early compile, format, and clippy gate (fail fast)
+        id: gate
         run: |
-          set -uo pipefail
-          rc=0
-          cargo fmt --all -- --check > bench-logs/checks.log 2>&1 || rc=1
-          python3 tools/scripts/check_added_lines.py --base origin/main >> bench-logs/checks.log 2>&1 || rc=1
-          bash tools/scripts/check_public_surface.sh >> bench-logs/checks.log 2>&1 || rc=1
-          bash tools/scripts/check_agents_md.sh >> bench-logs/checks.log 2>&1 || rc=1
-          cat bench-logs/checks.log
-          exit $rc
-
-      - name: Clippy -D warnings (cerud, cerulion_remoted, cerulion_msgio, cerulion_cli)
-        id: clippy
-        continue-on-error: true
-        run: |
-          cargo clippy -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli --all-targets -- -D warnings 2>&1 | tee bench-logs/clippy.log
-          exit "${PIPESTATUS[0]}"
-
-      - name: Failing-first tests on the commits that add them
-        id: failing_first
-        continue-on-error: true
-        run: |
-          set -uo pipefail
-          rc=0
-          : > bench-logs/failing-first.log
-          tests_only=$(git log --format='%H %s' HEAD | grep -F 'add failing tests for remote publish 500 ms limit' | awk '{print $1}')
-          pacing_test=$(git log --format='%H %s' HEAD | grep -F 'add failing test for frame pacing after a slow client probe' | awk '{print $1}')
-          if [ -z "$tests_only" ] || [ -z "$pacing_test" ]; then
-            echo "could not find the tests-only commits" | tee -a bench-logs/failing-first.log
-            exit 1
-          fi
-          git worktree add --detach ../tests-only "$tests_only"
-          git worktree add --detach ../pacing-test "$pacing_test"
-
-          # The named test must run and FAIL on the commit that adds it.
-          expect_fail() {
-            local dir=$1 log=$2 name=$3; shift 3
-            (cd "$dir" && cargo test "$@" "$name" -- --nocapture) > "$log" 2>&1
-            local status=$?
-            if ! grep -q "^test .*$name \.\.\." "$log"; then
-              echo "DID NOT RUN (build or filter problem): $name" | tee -a bench-logs/failing-first.log
-              rc=1
-            elif [ $status -eq 0 ]; then
-              echo "UNEXPECTED PASS: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
-              rc=1
-            else
-              echo "failed as expected: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
-            fi
-            grep -E "panicked at|assertion|gaps_ms" "$log" | head -6 >> bench-logs/failing-first.log || true
-          }
-
-          expect_fail ../tests-only bench-logs/ff-refuse.log remote_publish_refuses_spans_over_500ms_with_actionable_text -p cerulion_remoted --lib
-          expect_fail ../tests-only bench-logs/ff-close-wait.log remote_publish_connection_close_during_wait_publishes_zero_frames -p cerulion_remoted --test remote_publish_limit_test
-          expect_fail ../tests-only bench-logs/ff-close-mid.log remote_publish_connection_close_mid_publish_stops_before_completion -p cerulion_remoted --test remote_publish_limit_test
-          expect_fail ../pacing-test bench-logs/ff-pacing.log frames_after_a_slow_client_probe_keep_their_rate_on_both_transports -p cerulion_remoted --lib
-          cat bench-logs/failing-first.log
-          exit $rc
+          set -euo pipefail
+          {
+            cargo fmt --all -- --check
+            python3 tools/scripts/check_added_lines.py --base origin/main
+            bash tools/scripts/check_public_surface.sh
+            bash tools/scripts/check_agents_md.sh
+            cargo clippy -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli --all-targets --no-deps -- -D warnings
+            cargo test --no-run -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli
+          } 2>&1 | tee bench-logs/gate.log
 
       - name: Unit and integration tests
         id: tests
@@ -109,8 +62,10 @@ jobs:
           rc=0
           expect_ok() {
             local log=$1; shift
+            set +e
             cargo test "$@" > "$log" 2>&1
             local status=$?
+            set -e
             cat "$log"
             if [ $status -ne 0 ]; then rc=1; fi
             if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"; then
@@ -125,6 +80,7 @@ jobs:
           expect_ok bench-logs/remoted-lib.log -p cerulion_remoted --lib
           expect_ok bench-logs/remoted-act.log -p cerulion_remoted --test act_verbs_test
           expect_ok bench-logs/remoted-limit.log -p cerulion_remoted --test remote_publish_limit_test
+          expect_ok bench-logs/remoted-lost-link-unit.log -p cerulion_remoted --test lost_link_repro_bench_test
           exit $rc
 
       - name: Overshoot measurement (idle and loaded)
@@ -132,10 +88,12 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
+          set +e
           cargo test -p cerulion_remoted --lib measure_exact_500ms_overshoot_idle_and_loaded -- --ignored --nocapture > bench-logs/overshoot.log 2>&1
           status=$?
+          set -e
           cat bench-logs/overshoot.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/overshoot.log || status=1
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' bench-logs/overshoot.log || status=1
           exit $status
 
       - name: Link bench (cuts, e-stop, delay and loss, ops client)
@@ -143,8 +101,10 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
+          set +e
           cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture --test-threads=1 > bench-logs/link-bench.log 2>&1
           status=$?
+          set -e
           cat bench-logs/link-bench.log
           grep -Eq '^test result: ok\. 4 passed; 0 failed' bench-logs/link-bench.log || status=1
           runs=$(grep -c '^\[bench\] case=' bench-logs/link-bench.log || true)
@@ -179,27 +139,93 @@ jobs:
           export BENCH_CLI_NEW="$PWD/target/debug/cerulion"
           export BENCH_CONNECTD_NEW="$PWD/target/debug/cerulion-connectd"
           export BENCH_RELEASED_DIR="$PWD/../released/cerulion-2.2.0-x86_64-unknown-linux-gnu"
+          set +e
           cargo test -p cerulion_remoted --test remote_publish_process_bench_test -- --ignored --nocapture --test-threads=1 > bench-logs/process-bench.log 2>&1
           status=$?
+          set -e
           cat bench-logs/process-bench.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/process-bench.log || status=1
           runs=$(grep -c '^\[bench\] case=' bench-logs/process-bench.log || true)
           echo "process bench case runs: $runs"
-          # 4 clients x 4 cases x 3 runs, plus 2 CLIs x 4 interrupts x 3 runs.
-          [ "$runs" -eq 72 ] || status=1
+          # 4 clients x 5 cases x 3 runs, plus 2 CLIs x 4 interrupts x 3 runs.
+          [ "$runs" -eq 84 ] || status=1
           exit $status
+
+      - name: Lost-link bench (#1635 Case A netns + Case A-Relay)
+        id: lost_link
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          export CERULION_REPRO_LOG_DIR="$PWD/bench-logs/lost-link"
+          set +e
+          cargo test -p cerulion_remoted --test lost_link_repro_bench_test -- --ignored --nocapture --test-threads=1 > bench-logs/lost-link-bench.log 2>&1
+          status=$?
+          set -e
+          cat bench-logs/lost-link-bench.log
+          grep -Eq '^test result: ok\. 6 passed; 0 failed' bench-logs/lost-link-bench.log || status=1
+          exit $status
+
+      - name: Failing-first tests on prior commits (isolated CARGO_TARGET_DIR)
+        id: failing_first
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          rc=0
+          : > bench-logs/failing-first.log
+          tests_only=$(git log --format='%H %s' HEAD | grep -F 'add failing tests for remote publish 500 ms limit' | awk '{print $1}' | head -n 1)
+          pacing_test=$(git log --format='%H %s' HEAD | grep -F 'add failing test for frame pacing after a slow client probe' | awk '{print $1}' | head -n 1)
+          main_base=$(git merge-base origin/main HEAD)
+          if [ -z "$tests_only" ] || [ -z "$pacing_test" ] || [ -z "$main_base" ]; then
+            echo "could not find the tests-only or main commits" | tee -a bench-logs/failing-first.log
+            exit 1
+          fi
+          git worktree add --detach ../tests-only "$tests_only"
+          git worktree add --detach ../pacing-test "$pacing_test"
+          git worktree add --detach ../main-lost-link "$main_base"
+          cp crates/cerulion_remoted/tests/lost_link_repro_bench_test.rs ../main-lost-link/crates/cerulion_remoted/tests/lost_link_repro_bench_test.rs
+
+          # Isolated target dir so older worktrees never contaminate HEAD's build artifacts.
+          FF_TARGET="$PWD/../target-ff"
+
+          # The named test must run and FAIL on the commit that adds it.
+          expect_fail() {
+            local dir=$1 log=$2 name=$3 extra=$4; shift 4
+            set +e
+            (cd "$dir" && CARGO_TARGET_DIR="$FF_TARGET" cargo test "$@" "$name" -- --nocapture $extra) > "$log" 2>&1
+            local status=$?
+            set -e
+            if ! grep -q "^test .*$name \.\.\." "$log"; then
+              echo "DID NOT RUN (build or filter problem): $name" | tee -a bench-logs/failing-first.log
+              tail -n 30 "$log" >> bench-logs/failing-first.log || true
+              rc=1
+            elif [ $status -eq 0 ]; then
+              echo "UNEXPECTED PASS: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
+              rc=1
+            else
+              echo "failed as expected: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
+            fi
+            grep -E "panicked at|assertion|gaps_ms|messages still delivered" "$log" | head -6 >> bench-logs/failing-first.log || true
+          }
+
+          expect_fail ../tests-only bench-logs/ff-refuse.log remote_publish_refuses_spans_over_500ms_with_actionable_text "" -p cerulion_remoted --lib
+          expect_fail ../tests-only bench-logs/ff-close-wait.log remote_publish_connection_close_during_wait_publishes_zero_frames "" -p cerulion_remoted --test remote_publish_limit_test
+          expect_fail ../tests-only bench-logs/ff-close-mid.log remote_publish_connection_close_mid_publish_stops_before_completion "" -p cerulion_remoted --test remote_publish_limit_test
+          expect_fail ../pacing-test bench-logs/ff-pacing.log frames_after_a_slow_client_probe_keep_their_rate_on_both_transports "" -p cerulion_remoted --lib
+          expect_fail ../main-lost-link bench-logs/ff-lost-link-relay.log repro_case_a_relayed_link_client_cut "--ignored" -p cerulion_remoted --test lost_link_repro_bench_test
+          cat bench-logs/failing-first.log
+          exit $rc
 
       - name: Write job summary
         if: always()
         env:
-          O_CHECKS: ${{ steps.checks.outcome }}
-          O_CLIPPY: ${{ steps.clippy.outcome }}
-          O_FAILING: ${{ steps.failing_first.outcome }}
+          O_GATE: ${{ steps.gate.outcome }}
           O_TESTS: ${{ steps.tests.outcome }}
           O_OVERSHOOT: ${{ steps.overshoot.outcome }}
           O_LINK: ${{ steps.link.outcome }}
           O_BUILD: ${{ steps.build.outcome }}
           O_PROCESS: ${{ steps.process.outcome }}
+          O_LOST_LINK: ${{ steps.lost_link.outcome }}
+          O_FAILING: ${{ steps.failing_first.outcome }}
         run: |
           s=bench-logs/summary.md
           {
@@ -207,14 +233,14 @@ jobs:
             echo
             echo "| step | result |"
             echo "|---|---|"
-            echo "| checks | $O_CHECKS |"
-            echo "| clippy -D warnings | $O_CLIPPY |"
-            echo "| failing-first tests | $O_FAILING |"
+            echo "| early compile/fmt/clippy gate | $O_GATE |"
             echo "| unit and integration tests | $O_TESTS |"
             echo "| overshoot | $O_OVERSHOOT |"
             echo "| link bench | $O_LINK |"
             echo "| build and 2.2.0 download | $O_BUILD |"
             echo "| process-lifecycle bench | $O_PROCESS |"
+            echo "| lost-link bench (#1635 Case A + A-Relay) | $O_LOST_LINK |"
+            echo "| failing-first tests (isolated target dir) | $O_FAILING |"
             echo
             echo "### test results"
             echo '```'
@@ -241,9 +267,13 @@ jobs:
             grep -E '^\[bench\]' bench-logs/process-bench.log 2>/dev/null || echo "not run"
             echo '```'
             echo
+            echo "### lost-link bench (#1635 Case A + A-Relay)"
+            echo '```'
+            for f in bench-logs/lost-link/*.json; do [ -f "$f" ] && echo "--- $(basename "$f") ---" && cat "$f"; done
+            echo '```'
+            echo
             echo "### not run"
-            echo "- real MCP client (cerulion-mcp): not wired into this workflow. The ops-client bench calls the way an MCP client does, but it is not the MCP client."
-            echo "- relayed link in the in-process link bench: it dials loopback directly. The process bench CLI cases go over the default relays."
+            echo "- real MCP client (cerulion-inc/cerulion-mcp): private repository, unreachable from a public workflow with contents: read. Needs a PAT/App token with read access to cerulion-inc/cerulion-mcp (and cerulion-inc/cerulion-hindsight for optional hindsight deps)."
           } > "$s"
           cat "$s" >> "$GITHUB_STEP_SUMMARY"
 
@@ -257,7 +287,7 @@ jobs:
       - name: Fail if any step failed
         if: always()
         env:
-          OUTCOMES: ${{ steps.checks.outcome }} ${{ steps.clippy.outcome }} ${{ steps.failing_first.outcome }} ${{ steps.tests.outcome }} ${{ steps.overshoot.outcome }} ${{ steps.link.outcome }} ${{ steps.build.outcome }} ${{ steps.process.outcome }}
+          OUTCOMES: ${{ steps.gate.outcome }} ${{ steps.tests.outcome }} ${{ steps.overshoot.outcome }} ${{ steps.link.outcome }} ${{ steps.build.outcome }} ${{ steps.process.outcome }} ${{ steps.lost_link.outcome }} ${{ steps.failing_first.outcome }}
         run: |
           rc=0
           for o in $OUTCOMES; do
