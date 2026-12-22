@@ -1,0 +1,203 @@
+name: Homebrew formula route on macOS
+
+on:
+  push:
+    branches:
+      - ci/homebrew-formula-macos-check
+
+permissions:
+  contents: read
+
+jobs:
+  formula-macos:
+    name: Homebrew formula route (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Build release archives from this commit and from main
+        run: |
+          set -euxo pipefail
+          git rev-parse HEAD
+          TARGET=aarch64-apple-darwin
+          rustup toolchain install 1.95.0 --profile minimal
+          read -r -a packages <<< "$(tools/scripts/check_no_dev_issuer.sh --print-packages)"
+          printf 'packages: %s\n' "\${packages[*]}"
+          package() {
+            label=$1
+            version=$(tools/scripts/workspace_version.sh)
+            stem="cerulion-\${version}-\${TARGET}"
+            out="$RUNNER_TEMP/archives/$label"
+            stage="$out/$stem"
+            mkdir -p "$stage"
+            cargo +1.95.0 build --release --locked "\${packages[@]}" --target "$TARGET"
+            for b in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
+              cp "target/$TARGET/release/$b" "$stage/$b"
+            done
+            cp tools/scripts/install_rust.sh "$stage/install_rust.sh"
+            cp LICENSE README.md "$stage/"
+            cp docs/legal/NOTICE docs/legal/LICENSE-BSD-3-CLAUSE "$stage/"
+            cargo install --locked cargo-about --version 0.9.2 --features cli
+            cargo about generate -c tools/release/about.toml --locked --fail -o "$stage/THIRD-PARTY-LICENSES.md" tools/release/about.hbs
+            tools/scripts/stage_harness.sh harness "$stage/harness"
+            COPYFILE_DISABLE=1 tar czf "$out/$stem.tar.gz" -C "$out" "$stem"
+            (cd "$out" && shasum -a 256 "$stem.tar.gz" > "$stem.tar.gz.sha256")
+            git rev-parse HEAD > "$out/commit.txt"
+            ls -la "$out"
+          }
+          package fixed
+          git checkout -q origin/main
+          package main
+          git checkout -q -
+          git status --short
+
+      - name: Write the temporary local tap from the real formula
+        run: |
+          set -euo pipefail
+          PROOF="$RUNNER_TEMP/proof"
+          mkdir -p "$PROOF"
+          cp tools/ci-proof/cerulion-real.rb "$PROOF/cerulion-real.rb"
+          for label in fixed main; do
+            out="$RUNNER_TEMP/archives/$label"
+            archive=$(ls "$out"/*.tar.gz)
+            sha=$(awk '{print $1}' "$archive.sha256")
+            tap="$RUNNER_TEMP/taps/$label/homebrew-cerulion-local/Formula"
+            mkdir -p "$tap"
+            sed -e "s|url \"https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-aarch64-apple-darwin.tar.gz\"|url \"file://$archive\"|" \
+                "$PROOF/cerulion-real.rb" > "$tap/cerulion.rb"
+            python3 - "$tap/cerulion.rb" "$sha" <<'PY'
+          import sys, re
+          path, sha = sys.argv[1], sys.argv[2]
+          s = open(path).read()
+          marker = 'aarch64-apple-darwin.tar.gz"'
+          i = s.index(marker)
+          j = s.index('sha256 "', i) + len('sha256 "')
+          s = s[:j] + sha + s[j+64:]
+          open(path, "w").write(s)
+          PY
+            diff -u "$PROOF/cerulion-real.rb" "$tap/cerulion.rb" > "$PROOF/formula-$label.diff" || true
+            echo "=== formula diff ($label) ==="
+            cat "$PROOF/formula-$label.diff"
+          done
+
+      - name: Record the Homebrew route in a real terminal
+        run: |
+          set -uo pipefail
+          PROOF="$RUNNER_TEMP/proof"
+          brew install asciinema
+          cat > "$PROOF/session.sh" <<'SESSION'
+          #!/bin/bash
+          # Runs inside the recorded terminal. Prints each command and its exit code.
+          set -u
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
+          PS1x='$ '
+          run() {
+            printf '\n%s%s\n' "$PS1x" "$*"
+            "$@"
+            rc=$?
+            printf '[exit %d] %s\n' "$rc" "$*"
+            printf '%d\t%s\n' "$rc" "$*" >> "$PROOF/exit-codes.tsv"
+            return $rc
+          }
+          echo "=== starting state ==="
+          run sw_vers
+          run uname -m
+          run brew --version
+          echo "PATH=$PATH"
+          echo "HOME=$HOME CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
+          run command -v rustc; rc_rustc=$?
+          run command -v cargo; rc_cargo=$?
+          run command -v rustup
+          run rustup --version
+          if [ "$rc_rustc" -eq 0 ] || [ "$rc_cargo" -eq 0 ]; then
+            echo "STARTING STATE WRONG: rustc or cargo is on PATH"; exit 90
+          fi
+          echo "starting state OK: no rustc, no cargo on PATH"
+          ls -la /opt/homebrew/bin/rustup; cat /opt/homebrew/bin/rustup
+
+          echo; echo "=== brew install from the temporary local tap (fixed archive) ==="
+          run brew tap-new --no-git local/placeholder >/dev/null 2>&1 || true
+          TAPDIR="$(brew --repository)/Library/Taps/local/homebrew-cerulion-check"
+          mkdir -p "$TAPDIR/Formula"
+          cp "$RUNNER_TEMP/taps/fixed/homebrew-cerulion-local/Formula/cerulion.rb" "$TAPDIR/Formula/cerulion.rb"
+          run brew install local/cerulion-check/cerulion
+          brew_rc=$?
+          run brew list --versions cerulion
+          run brew info local/cerulion-check/cerulion
+          ls -la "$(brew --prefix)/bin" | grep cerulion
+
+          echo; echo "=== the step the formula caveats give users ==="
+          run cerulion-install-rust
+          rust_rc=$?
+          ls -la "$CARGO_HOME/bin" || true
+
+          echo; echo "=== put Cargo's programs on PATH, as the caveats say ==="
+          export PATH="$CARGO_HOME/bin:$PATH"
+          echo "PATH=$PATH"
+          run rustc --version
+          run cargo --version
+
+          echo; echo "=== cerulion --version ==="
+          run cerulion --version
+
+          echo; echo "=== cerulion doctor ==="
+          run cerulion doctor
+
+          echo; echo "=== one real node build ==="
+          cd "$HOME"
+          run cerulion workspace create demo --starter obstacle_avoidance
+          cd demo || exit 91
+          run cerulion node build laser_scanner --release
+          ls -la nodes/laser_scanner/target/release 2>/dev/null | grep -i laser || find . -name '*laser_scanner*' -path '*release*' | head
+          echo "=== session end ==="
+          SESSION
+          chmod +x "$PROOF/session.sh"
+
+          USERHOME="$RUNNER_TEMP/hb-home"
+          mkdir -p "$USERHOME"
+          : > "$PROOF/exit-codes.tsv"
+          env -i \
+            HOME="$USERHOME" CARGO_HOME="$USERHOME/.cargo" RUSTUP_HOME="$USERHOME/.rustup" \
+            PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            USER="$USER" LOGNAME="$USER" TERM=xterm-256color SHELL=/bin/bash \
+            RUNNER_TEMP="$RUNNER_TEMP" PROOF="$PROOF" \
+            asciinema rec --overwrite --cols 140 --rows 40 --command "bash $PROOF/session.sh" "$PROOF/homebrew-route.cast"
+          echo "asciinema exit: $?"
+          echo "=== exit codes ==="
+          cat "$PROOF/exit-codes.tsv"
+          ls -la "$PROOF"
+
+      - name: Compare with main's helper through the same route
+        run: |
+          set -uo pipefail
+          PROOF="$RUNNER_TEMP/proof"
+          MAINHOME="$RUNNER_TEMP/hb-home-main"
+          mkdir -p "$MAINHOME"
+          TAPDIR="$(brew --repository)/Library/Taps/local/homebrew-cerulion-check"
+          cp "$RUNNER_TEMP/taps/main/homebrew-cerulion-local/Formula/cerulion.rb" "$TAPDIR/Formula/cerulion.rb"
+          clean_env=(env -i HOME="$MAINHOME" CARGO_HOME="$MAINHOME/.cargo" RUSTUP_HOME="$MAINHOME/.rustup"
+            PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" USER="$USER" LOGNAME="$USER" TERM=xterm-256color
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1)
+          {
+            echo "=== main comparison: brew install (archive built from origin/main) ==="
+            "\${clean_env[@]}" brew reinstall local/cerulion-check/cerulion
+            echo "brew reinstall exit: $?"
+            "\${clean_env[@]}" brew list --versions cerulion
+            echo "=== main comparison: cerulion-install-rust ==="
+            "\${clean_env[@]}" cerulion-install-rust
+            echo "cerulion-install-rust exit: $?"
+            ls -la "$MAINHOME/.cargo/bin" || true
+          } > "$PROOF/main-comparison.log" 2>&1
+          cat "$PROOF/main-comparison.log"
+
+      - name: Upload recording and proof
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula-macos-proof
+          path: |
+            \${{ runner.temp }}/proof
+          if-no-files-found: warn
