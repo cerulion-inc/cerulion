@@ -1,0 +1,129 @@
+name: Tmp flag-fix-v4 checks (288ccf67)
+
+on:
+  push:
+    branches: [tmp/guard-wake-flag-fix-v4]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  lint-clippy-and-red-proof:
+    name: fmt, clippy, tracing_field_discipline, check_added_lines, red-test proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Run fmt, clippy, tracing_field_discipline, check_added_lines, and B.3 red-test proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOGS="${RUNNER_TEMP}/v4-lint-logs"
+          mkdir -p "$LOGS"
+
+          echo "=== 1. cargo fmt --all -- --check ===" | tee "$LOGS/summary.txt"
+          cargo fmt --all -- --check 2>&1 | tee "$LOGS/fmt.log"
+          echo "fmt: PASS" | tee -a "$LOGS/summary.txt"
+
+          echo "=== 2. cargo clippy (CI rmw_cerulion matrix) ===" | tee -a "$LOGS/summary.txt"
+          cargo clippy -p rmw_cerulion --features period-park --all-targets -- -D warnings 2>&1 | tee "$LOGS/clippy-1.log"
+          cargo clippy -p rmw_cerulion --all-targets -- -D warnings 2>&1 | tee "$LOGS/clippy-2.log"
+          cargo clippy -p rmw_cerulion -- -D warnings 2>&1 | tee "$LOGS/clippy-3.log"
+          cargo clippy -p rmw_cerulion --features period-park -- -D warnings 2>&1 | tee "$LOGS/clippy-4.log"
+          echo "clippy (all 4 CI legs): PASS" | tee -a "$LOGS/summary.txt"
+
+          echo "=== 3. tracing_field_discipline_test ===" | tee -a "$LOGS/summary.txt"
+          cargo test -p cerulion_core --test tracing_field_discipline_test 2>&1 | tee "$LOGS/tracing-discipline.log"
+          echo "tracing_field_discipline_test: PASS" | tee -a "$LOGS/summary.txt"
+
+          echo "=== 4. check_added_lines.py --base eec3d661ebb1b68486ca82e9718cf71fd378cba4 ===" | tee -a "$LOGS/summary.txt"
+          set +e
+          python3 -B tools/scripts/check_added_lines.py --base eec3d661ebb1b68486ca82e9718cf71fd378cba4 > "$LOGS/check-added-lines.log" 2>&1
+          cal_rc=$?
+          set -e
+          cat "$LOGS/check-added-lines.log"
+          echo "check_added_lines exit_code=$cal_rc" | tee -a "$LOGS/summary.txt"
+
+          echo "=== 5. B.3 uncommitted red-test proof on drain_if_rung ===" | tee -a "$LOGS/summary.txt"
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("crates/rmw_cerulion/src/runtime.rs")
+          s = p.read_text()
+          old = """    pub(crate) fn drain_if_rung(&self) {
+        if self.rung.swap(false, Ordering::AcqRel) {
+            self.doorbell.drain();
+        }
+    }"""
+          new = """    pub(crate) fn drain_if_rung(&self) {
+        let _ = self.rung.swap(false, Ordering::AcqRel);
+    }"""
+          assert old in s, "drain_if_rung not found"
+          p.write_text(s.replace(old, new, 1))
+          PY
+
+          set +e
+          cargo test -p rmw_cerulion --lib -- a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture > "$LOGS/b3-red.log" 2>&1
+          red_rc=$?
+          set -e
+          cat "$LOGS/b3-red.log"
+
+          # Restore file and verify git diff is clean BEFORE asserting red_rc
+          git checkout -- crates/rmw_cerulion/src/runtime.rs
+          git diff --exit-code
+
+          if [ "$red_rc" -eq 0 ]; then
+            echo "FATAL: B.3 red proof unexpectedly PASSED!" | tee -a "$LOGS/summary.txt"
+            exit 1
+          fi
+          if ! grep -q "test api::guard_wait::tests::a_ring_just_before_release_is_drained_and_the_next_wait_blocks ... FAILED" "$LOGS/b3-red.log"; then
+            echo "FATAL: B.3 red proof did not fail on the test assertion itself!" | tee -a "$LOGS/summary.txt"
+            exit 1
+          fi
+          if ! grep -q "panicked at" "$LOGS/b3-red.log"; then
+            echo "FATAL: B.3 red proof had no assertion panic!" | tee -a "$LOGS/summary.txt"
+            exit 1
+          fi
+          echo "B.3 red proof: CONFIRMED RED on its own assertion (rc=$red_rc)" | tee -a "$LOGS/summary.txt"
+
+          echo "=== 6. B.3 green rerun after git checkout -- runtime.rs ===" | tee -a "$LOGS/summary.txt"
+          cargo test -p rmw_cerulion --lib -- a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture 2>&1 | tee "$LOGS/b3-green.log"
+          echo "B.3 green rerun: PASS" | tee -a "$LOGS/summary.txt"
+      - name: Upload lint/clippy/red-proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flag-fix-v4-lint
+          path: ${{ runner.temp }}/v4-lint-logs
+
+  rmw-checks:
+    name: Full rmw_cerulion suites (288ccf67)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build heaphook artifacts and rmw_cerulion, then run full rmw_cerulion suites (--no-fail-fast)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOGS="${RUNNER_TEMP}/v4-rmw-logs"
+          mkdir -p "$LOGS"
+          git rev-parse HEAD > "$LOGS/commit.txt"
+          cargo build -p cerulion_heaphook -p heaphook_probe -p heaphook_shim -p rmw_cerulion 2>&1 | tee "$LOGS/build-deps.log"
+          cargo test -p rmw_cerulion --features test-seams --no-fail-fast -- --test-threads=1 2>&1 | tee "$LOGS/rmw-all.log"
+      - name: Upload rmw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flag-fix-v4-rmw
+          path: ${{ runner.temp }}/v4-rmw-logs
