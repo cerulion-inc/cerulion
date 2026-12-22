@@ -1353,6 +1353,11 @@ fn publish_on_manager(
     let mut subscribers = 0usize;
     let mut skipped = 0u64;
     let mut next = Instant::now();
+    // When the first frame's send is entered, after the send gate has run its
+    // checks (slot retries included). A gate that takes long (a client
+    // liveness probe) must not make the later frames overdue, so pacing is
+    // re-based on it once the first frame is out.
+    let mut first_send_entered: Option<Instant> = None;
     while frames < times && running.load(std::sync::atomic::Ordering::Relaxed) {
         if frames > 0 {
             next += period;
@@ -1389,6 +1394,9 @@ fn publish_on_manager(
 
             let mut outcome = None;
             send_gate(&mut || {
+                if frames == 0 {
+                    first_send_entered = Some(Instant::now());
+                }
                 // Lock order is strictly `self.lease` (held by `send_gate`) -> `slot_lock`.
                 // Use non-blocking `try_lock` ONLY and never create/open services
                 // here so `engage-estop` is never delayed by injector contention
@@ -1470,6 +1478,11 @@ fn publish_on_manager(
             None => break,
             Some((ReinjectOutcome::Injected { recipients }, attached)) => {
                 frames += 1;
+                if frames == 1 {
+                    if let Some(at) = first_send_entered {
+                        next = at;
+                    }
+                }
                 subscribers = recipients;
                 skipped += attached.saturating_sub(recipients) as u64;
             }
