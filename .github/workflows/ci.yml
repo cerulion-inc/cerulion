@@ -9876,8 +9876,10 @@ jobs:
           python3 tools/ci/check_heaphook_dynamic_tls.py "$old"
           rc=$?
           set -e
-          if [ "$rc" -eq 0 ]; then
-            echo "published 2.2.0 library unexpectedly passed the dynamic TLS check"
+          # The checker exits 0 when clean, 1 only when a hooked function
+          # reaches dynamic TLS, and 2 when it could not analyze the library.
+          if [ "$rc" -ne 1 ]; then
+            echo "published 2.2.0 library did not fail with the dynamic-TLS exit code 1 (exit $rc)"
             exit 1
           fi
           echo "published 2.2.0 library failed the check as expected (exit $rc)"
@@ -9955,44 +9957,106 @@ jobs:
                 echo "empty world not found"
                 exit 1
               fi
-              run_n() {
-                label="$1"; hook="$2"; n="$3"; shift 3
-                ok=0; crash=0; other=0
-                for i in $(seq 1 "$n"); do
-                  set +e
-                  if [ -n "$hook" ]; then
-                    LD_PRELOAD="$hook" timeout 8 "$@" >/tmp/gz.out 2>/tmp/gz.err
+              # Runs one attempt and records its own result line. The hook is
+              # preloaded only into the target, through env, so timeout itself
+              # never loads it. Output goes to files; nothing is piped.
+              run_one() {
+                label="$1"; lib="$2"; hook="$3"; kind="$4"; attempt="$5"; shift 5
+                rm -f /tmp/gz.out /tmp/gz.err
+                # The kernel ring buffer drops old lines, so a line count
+                # can shift. Compare kernel timestamps instead.
+                kbefore=0
+                if [ "$klog" = yes ]; then kbefore=$(dmesg 2>/dev/null | tail -n 1 | cut -d']' -f1 | tr -d '[ '); fi
+                set +e
+                if [ -n "$hook" ]; then
+                  timeout --signal=TERM --kill-after=5 8 env LD_PRELOAD="$hook" "$@" >/tmp/gz.out 2>/tmp/gz.err </dev/null
+                else
+                  timeout --signal=TERM --kill-after=5 8 "$@" >/tmp/gz.out 2>/tmp/gz.err </dev/null
+                fi
+                rc=$?
+                set -e
+                timed_out=no; signal=none; started=n/a
+                if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                  timed_out=yes
+                elif [ "$rc" -gt 128 ] && [ "$rc" -lt 192 ]; then
+                  signal=$((rc - 128))
+                fi
+                if [ "$kind" = server ]; then
+                  started=no
+                  if grep -qs "Gazebo Sim Server" /tmp/gz.out /tmp/gz.err; then started=yes; fi
+                fi
+                verdict=fail
+                if [ "$lib" = old ] && [ "$HOST_ARCH" != x86_64 ]; then
+                  verdict=recorded
+                elif [ "$lib" = old ]; then
+                  # Published 2.2.0 on x86_64 must die of SIGSEGV specifically.
+                  if [ "$rc" -eq 139 ] && [ "$timed_out" = no ]; then verdict=pass; fi
+                elif [ "$kind" = version ]; then
+                  if [ "$rc" -eq 0 ] && [ "$timed_out" = no ]; then verdict=pass; fi
+                else
+                  # The server keeps running, so it must still be up at the
+                  # timeout and must show that it started.
+                  if [ "$rc" -eq 124 ] && [ "$started" = yes ]; then verdict=pass; fi
+                fi
+                echo "RUN arch=$HOST_ARCH library=$lib command=$kind attempt=$attempt exit=$rc signal=$signal timed_out=$timed_out server_started=$started verdict=$verdict"
+                # Name the process that took the signal, from the kernel
+                # log. GNU timeout re-raises a child's signal on itself, so
+                # the shell's "Segmentation fault" line names timeout even
+                # when the target crashed. The kernel's "segfault at" line
+                # names the process that faulted; timeout can add a
+                # "potentially unexpected fatal signal" line of its own.
+                if [ "$signal" != none ]; then
+                  if [ "$klog" = yes ]; then
+                    crashes=$(dmesg 2>/dev/null | awk -v b="$kbefore" '{ t = $1; gsub(/[\[\]]/, "", t); if (t + 0 > b + 0) print }' | grep -E 'segfault at|fatal signal' || true)
+                    if [ -n "$crashes" ]; then
+                      echo "$crashes" | sed 's/^/  kernel: /'
+                    else
+                      echo "  kernel: no crash line recorded"
+                    fi
                   else
-                    timeout 8 "$@" >/tmp/gz.out 2>/tmp/gz.err
+                    echo "  kernel: log not readable here, crashing process not named"
                   fi
-                  rc=$?
-                  set -e
-                  if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then ok=$((ok+1))
-                  elif [ "$rc" -eq 139 ] || [ "$rc" -eq 134 ]; then crash=$((crash+1))
-                  else other=$((other+1)); echo "$label run $i rc=$rc"; tail -n 20 /tmp/gz.err || true
-                  fi
+                fi
+                if [ "$verdict" = fail ]; then
+                  fail=1
+                  echo "  stdout tail:"; tail -n 15 /tmp/gz.out || true
+                  echo "  stderr tail:"; tail -n 15 /tmp/gz.err || true
+                fi
+              }
+              run_5() {
+                label="$1"; lib="$2"; hook="$3"; kind="$4"; shift 4
+                i=1
+                while [ "$i" -le 5 ]; do
+                  run_one "$label" "$lib" "$hook" "$kind" "$i" "$@"
+                  i=$((i + 1))
                 done
-                echo "$label ok=$ok crash=$crash other=$other"
-                LAST_OK=$ok; LAST_CRASH=$crash; LAST_OTHER=$other
               }
               fail=0
-              run_n version-nohook "" 5 gz sim --version
-              [ "$LAST_OK" -eq 5 ] || { echo "version-nohook expected ok=5"; fail=1; }
-              run_n version-old /hooks/old.so 5 gz sim --version
-              if [ "$HOST_ARCH" = "x86_64" ] && [ "$LAST_CRASH" -ne 5 ]; then
-                echo "version-old control did not crash 5/5 on x86_64"
-                fail=1
-              fi
-              run_n version-new /hooks/new.so 5 gz sim --version
-              [ "$LAST_OK" -eq 5 ] && [ "$LAST_CRASH" -eq 0 ] && [ "$LAST_OTHER" -eq 0 ] || { echo "version-new failed"; fail=1; }
-              run_n empty-nohook "" 5 gz sim -s -r "$world"
-              [ "$LAST_OK" -eq 5 ] || { echo "empty-nohook expected ok=5"; fail=1; }
-              run_n empty-old /hooks/old.so 5 gz sim -s -r "$world"
-              if [ "$HOST_ARCH" = "x86_64" ] && [ "$LAST_CRASH" -ne 5 ]; then
-                echo "empty-old control did not crash 5/5 on x86_64"
-                fail=1
-              fi
-              run_n empty-new /hooks/new.so 5 gz sim -s -r "$world"
-              [ "$LAST_OK" -eq 5 ] && [ "$LAST_CRASH" -eq 0 ] && [ "$LAST_OTHER" -eq 0 ] || { echo "empty-new failed"; fail=1; }
+              klog=no
+              if dmesg >/dev/null 2>&1; then klog=yes; fi
+              echo "kernel log readable=$klog"
+              # Controls: timeout, env and a trivial target must run fine with
+              # each hook preloaded into the target only.
+              for lib in old new; do
+                hook="/hooks/$lib.so"
+                set +e
+                timeout 8 env LD_PRELOAD="$hook" true; rc_true=$?
+                timeout 8 env LD_PRELOAD="$hook" env true; rc_env=$?
+                env LD_PRELOAD="$hook" true; rc_envtrue=$?
+                set -e
+                echo "CONTROL arch=$HOST_ARCH library=$lib command=[timeout 8 env LD_PRELOAD=<hook> true] exit=$rc_true"
+                echo "CONTROL arch=$HOST_ARCH library=$lib command=[timeout 8 env LD_PRELOAD=<hook> env true] exit=$rc_env"
+                echo "CONTROL arch=$HOST_ARCH library=$lib command=[env LD_PRELOAD=<hook> true] exit=$rc_envtrue"
+                if [ "$rc_true" -ne 0 ] || [ "$rc_env" -ne 0 ] || [ "$rc_envtrue" -ne 0 ]; then
+                  echo "control failed: timeout/env/true do not run cleanly with the $lib hook"
+                  fail=1
+                fi
+              done
+              run_5 version-nohook none "" version gz sim --version
+              run_5 version-old old /hooks/old.so version gz sim --version
+              run_5 version-new new /hooks/new.so version gz sim --version
+              run_5 empty-nohook none "" server gz sim -s -r -v 3 "$world"
+              run_5 empty-old old /hooks/old.so server gz sim -s -r -v 3 "$world"
+              run_5 empty-new new /hooks/new.so server gz sim -s -r -v 3 "$world"
               exit "$fail"
             '

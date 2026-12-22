@@ -402,6 +402,13 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
         Ok(Ok(false)) => ArmOutcome::AlreadyArmed,
         Ok(Err(_)) | Err(_) => ArmOutcome::Unavailable,
         Ok(Ok(true)) => {
+            // Register this thread's exit cleanup BEFORE any coverage or
+            // window is published. Without it, a thread that exits with the
+            // window still armed leaks its ledger, so refuse the arm through
+            // the existing unavailable result instead.
+            if !with_control_guard(crate::tls_ie::arm_destructor_for_this_thread) {
+                return ArmOutcome::Unavailable;
+            }
             // COVERAGE BEFORE EXPOSURE: put the slot into the GLOBAL quarantine
             // BEFORE the thread-local window becomes visible, so there is no gap
             // in which another thread could free an in-slot pointer and miss both
@@ -448,9 +455,6 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
             };
             if armed == ArmOutcome::Armed {
                 crate::tls_ie::set_window_armed(true);
-                // Under the control guard so a pthread_setspecific calloc
-                // cannot bump the window that was just published.
-                with_control_guard(crate::tls_ie::arm_destructor_for_this_thread);
             }
             armed
         }
@@ -2375,5 +2379,69 @@ mod tests {
 
         // Cleanup: fully purge the (now-revived-then-disarmed) entry.
         assert!(with_quarantine(|q| q.unregister(base)));
+    }
+
+    /// Forces one cleanup-registration failure, then checks `arm_window` refuses
+    /// with `Unavailable`, leaves no window and no quarantine coverage behind,
+    /// and that the allocator entry points still serve the real heap. Clears
+    /// the seam and checks a later arm on the same thread succeeds.
+    fn assert_refused_arm_when_cleanup_registration_fails(mode: u8) {
+        // Exclusive: the seam is process-global, so no other arm may run while
+        // a failure is forced.
+        let _t = GLOBAL_TABLES_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        // A real heap buffer from the global allocator, kept alive to the end.
+        let mut slot_buf = vec![0u8; 4096];
+        let (base, tail) = (
+            slot_buf.as_mut_ptr() as usize,
+            slot_buf.as_mut_ptr() as usize + 4096,
+        );
+
+        crate::tls_ie::set_test_cleanup_failure(mode);
+        let outcome = arm_window(base, tail);
+        let armed_after = disarm_window();
+        let covered = with_quarantine(|q| q.classify(base + 8).is_some());
+
+        // With no window these land on the heap, outside the slot.
+        let m = vec![1u8; 64];
+        let c = vec![0u8; 128];
+        let mut grown = vec![2u8; 32];
+        grown.reserve_exact(512);
+        let served_outside_slot = [&m[..], &c[..], &grown[..]]
+            .iter()
+            .all(|v| !v.is_empty() && !(base..tail).contains(&(v.as_ptr() as usize)));
+        drop((m, c, grown));
+
+        crate::tls_ie::set_test_cleanup_failure(crate::tls_ie::TEST_FAIL_NONE);
+        let rearmed = arm_window(base, tail);
+        let _ = disarm_window();
+        if covered {
+            with_quarantine(|q| q.unregister(base));
+        }
+        drop(slot_buf);
+
+        assert_eq!(outcome, ArmOutcome::Unavailable, "arm must be refused");
+        assert!(armed_after.is_none(), "no window may be left armed");
+        assert!(!covered, "a refused arm must not quarantine the slot");
+        assert!(
+            served_outside_slot,
+            "heap allocation, growth and free still work"
+        );
+        assert_eq!(
+            rearmed,
+            ArmOutcome::Armed,
+            "arming works again once registration succeeds"
+        );
+    }
+
+    #[test]
+    fn arm_window_is_refused_when_the_destructor_key_was_not_created() {
+        assert_refused_arm_when_cleanup_registration_fails(crate::tls_ie::TEST_FAIL_KEY_MISSING);
+    }
+
+    #[test]
+    fn arm_window_is_refused_when_thread_cleanup_cannot_be_set() {
+        assert_refused_arm_when_cleanup_registration_fails(crate::tls_ie::TEST_FAIL_SETSPECIFIC);
     }
 }

@@ -32,6 +32,10 @@ HOOKS = [
 ]
 
 
+EXIT_DYNAMIC_TLS_FOUND = 1
+EXIT_ANALYSIS_ERROR = 2
+
+
 def run(args):
     return subprocess.check_output(args, text=True, errors="replace")
 
@@ -48,6 +52,9 @@ def is_unwind_abort_boundary(sym):
 
 
 def main():
+    if len(sys.argv) != 2:
+        print("ERROR: usage: check_heaphook_dynamic_tls.py <shared library>")
+        return EXIT_ANALYSIS_ERROR
     path = sys.argv[1]
     dis = run(["objdump", "-d", path]).splitlines()
     rel = run(["readelf", "-rW", path])
@@ -276,14 +283,23 @@ def main():
             print(f"  [indirect] {fn}: {cnt}")
 
     if missing:
-        print("FAIL: hooked function(s) not checked: " + ", ".join(missing))
+        print("ERROR: hooked function(s) not checked: " + ", ".join(missing))
+        return EXIT_ANALYSIS_ERROR
     if failed:
-        if not missing:
-            print("FAIL: a hooked function reaches dynamic TLS")
-        return 1
+        print("FAIL: a hooked function reaches dynamic TLS")
+        return EXIT_DYNAMIC_TLS_FOUND
     print("PASS: no hooked function reaches __tls_get_addr or a TLSDESC slot")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Exit codes: 0 clean, 1 dynamic TLS found, 2 the check could not analyze
+    # the image (bad usage, unreadable file, missing tool, missing export, or
+    # an internal error). An uncaught exception would exit 1, so every error
+    # is turned into 2 here and callers can require exactly 1 for a detection.
+    try:
+        code = main()
+    except Exception as err:  # noqa: BLE001
+        print(f"ERROR: dynamic TLS check could not analyze the input: {err!r}")
+        code = EXIT_ANALYSIS_ERROR
+    sys.exit(code)

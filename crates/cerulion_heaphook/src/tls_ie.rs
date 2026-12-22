@@ -244,18 +244,32 @@ pub fn install_destructor_key() {
 /// control guard, never from `malloc`: `pthread_setspecific` may `calloc` a
 /// second-level key block when the key index is >= 32, and that allocation
 /// must not land in an armed window.
-pub fn arm_destructor_for_this_thread() {
+///
+/// Returns whether this thread's exit cleanup is registered: `true` if the
+/// destructor was already armed for this thread or `pthread_setspecific` succeeded,
+/// `false` if the key was not created, this thread's block is gone, or
+/// `pthread_setspecific` failed. `arm_window` refuses to arm on `false`, because a
+/// thread that exits with an armed window would then leak its ledger.
+pub fn arm_destructor_for_this_thread() -> bool {
+    #[cfg(test)]
+    if TEST_CLEANUP_FAILURE.load(Ordering::Acquire) == TEST_FAIL_KEY_MISSING {
+        return false;
+    }
     let key = DTOR_KEY.load(Ordering::Acquire);
     if key == u32::MAX {
-        return;
+        return false;
     }
     let Some(blk) = current_block() else {
-        return;
+        return false;
     };
     let ptr = blk.0;
     // SAFETY: `dtor_armed` is a Cell in this thread's live block.
     if unsafe { (*ptr::addr_of!((*ptr).dtor_armed)).get() } {
-        return;
+        return true;
+    }
+    #[cfg(test)]
+    if TEST_CLEANUP_FAILURE.load(Ordering::Acquire) == TEST_FAIL_SETSPECIFIC {
+        return false;
     }
     // SAFETY: `key` was returned by `pthread_key_create`. The non-null value
     // is a sentinel; the destructor does not dereference it.
@@ -264,7 +278,28 @@ pub fn arm_destructor_for_this_thread() {
     if rc == 0 {
         // SAFETY: same Cell.
         unsafe { (*ptr::addr_of!((*ptr).dtor_armed)).set(true) };
+        true
+    } else {
+        false
     }
+}
+
+/// Test-only seam: no cleanup registration failure is forced.
+#[cfg(test)]
+pub(crate) const TEST_FAIL_NONE: u8 = 0;
+/// Test-only seam: behave as if `pthread_key_create` had failed at load.
+#[cfg(test)]
+pub(crate) const TEST_FAIL_KEY_MISSING: u8 = 1;
+/// Test-only seam: behave as if `pthread_setspecific` failed for this thread.
+#[cfg(test)]
+pub(crate) const TEST_FAIL_SETSPECIFIC: u8 = 2;
+#[cfg(test)]
+static TEST_CLEANUP_FAILURE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Test-only: force cleanup registration to fail in the chosen way.
+#[cfg(test)]
+pub(crate) fn set_test_cleanup_failure(mode: u8) {
+    TEST_CLEANUP_FAILURE.store(mode, Ordering::Release);
 }
 
 extern "C" fn thread_exit(_sentinel: *mut c_void) {
