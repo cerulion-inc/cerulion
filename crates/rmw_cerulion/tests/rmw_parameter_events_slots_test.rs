@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Behavioural tests for ROS 2 system topic subscriber slots
+//! (/parameter_events, /rosout, /bond, lifecycle transition events) and
+//! rmw error-state reporting on publisher and subscription creation failures.
+
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::io::{BufRead, BufReader, Write};
+use std::os::raw::{c_char, c_void};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use cerulion_core::testing::{IsolatedRoot, CHILD_IOX2_PREFIX_ENV, CHILD_IOX2_ROOT_ENV};
+use rmw_cerulion::ffi::{self, RMW_RET_OK};
+use rmw_cerulion::type_bridge::ros_type;
+use rmw_cerulion::*;
+use serial_test::serial;
+
+const ENV_CHILD: &str = "CER_RMW_PARAM_EVENTS_CHILD";
+const ENV_TOPIC: &str = "CER_RMW_PARAM_EVENTS_TOPIC";
+const ENV_START_IDX: &str = "CER_RMW_PARAM_EVENTS_START_IDX";
+const ENV_NODE_COUNT: &str = "CER_RMW_PARAM_EVENTS_NODE_COUNT";
+const ENV_ORDER: &str = "CER_RMW_PARAM_EVENTS_ORDER";
+const ENV_TOTAL_NODES: &str = "CER_RMW_PARAM_EVENTS_TOTAL_NODES";
+const CHILD_TEST: &str = "parameter_events_xproc_child";
+const REPLY_PREFIX: &str = "PE_CHILD_REPLY:";
+
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+
+#[repr(C)]
+struct CRosString {
+    data: *mut u8,
+    size: usize,
+    capacity: usize,
+}
+
+impl CRosString {
+    unsafe fn empty() -> Self {
+        let ptr = malloc(1) as *mut u8;
+        assert!(!ptr.is_null(), "malloc failed");
+        *ptr = 0;
+        Self {
+            data: ptr,
+            size: 0,
+            capacity: 1,
+        }
+    }
+
+    unsafe fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        let ptr = malloc(bytes.len() + 1) as *mut u8;
+        assert!(!ptr.is_null(), "malloc failed");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        *ptr.add(bytes.len()) = 0;
+        Self {
+            data: ptr,
+            size: bytes.len(),
+            capacity: bytes.len() + 1,
+        }
+    }
+
+    unsafe fn as_str(&self) -> String {
+        if self.data.is_null() || self.size == 0 {
+            return String::new();
+        }
+        let slice = std::slice::from_raw_parts(self.data, self.size);
+        String::from_utf8_lossy(slice).into_owned()
+    }
+}
+
+impl Drop for CRosString {
+    fn drop(&mut self) {
+        if !self.data.is_null() {
+            unsafe { free(self.data as *mut c_void) };
+            self.data = std::ptr::null_mut();
+        }
+    }
+}
+
+#[repr(C)]
+struct CParameterEvent {
+    sec: i32,
+    nanosec: u32,
+    node: CRosString,
+}
+
+#[repr(C)]
+struct CLog {
+    level: u8,
+    name: CRosString,
+}
+
+#[repr(C)]
+struct CBondStatus {
+    active: u8,
+    id: CRosString,
+}
+
+#[repr(C)]
+struct CTransitionEvent {
+    timestamp: u64,
+    label: CRosString,
+}
+
+fn cstr(s: &str) -> *const c_char {
+    CString::new(s).expect("cstr").into_raw()
+}
+
+fn member(
+    name: &str,
+    type_id: u8,
+    offset: usize,
+) -> ffi::rosidl_typesupport_introspection_c__MessageMember {
+    ffi::rosidl_typesupport_introspection_c__MessageMember {
+        name_: cstr(name),
+        type_id_: type_id,
+        offset_: offset as u32,
+        ..Default::default()
+    }
+}
+
+fn make_message_ts(
+    namespace: &str,
+    name: &str,
+    size_of: usize,
+    members: Vec<ffi::rosidl_typesupport_introspection_c__MessageMember>,
+) -> *const ffi::rosidl_message_type_support_t {
+    let members = Box::leak(members.into_boxed_slice());
+    let mm = Box::leak(Box::new(
+        ffi::rosidl_typesupport_introspection_c__MessageMembers {
+            message_namespace_: cstr(namespace),
+            message_name_: cstr(name),
+            member_count_: members.len() as u32,
+            size_of_: size_of,
+            members_: members.as_ptr(),
+            ..Default::default()
+        },
+    ));
+    let ts = ffi::rosidl_message_type_support_t {
+        typesupport_identifier: cstr("rosidl_typesupport_introspection_c"),
+        data: mm as *const _ as *const c_void,
+        ..Default::default()
+    };
+    Box::leak(Box::new(ts))
+}
+
+fn parameter_event_ts() -> *const ffi::rosidl_message_type_support_t {
+    make_message_ts(
+        "rcl_interfaces__msg",
+        "ParameterEvent",
+        std::mem::size_of::<CParameterEvent>(),
+        vec![
+            member(
+                "sec",
+                ros_type::INT32,
+                std::mem::offset_of!(CParameterEvent, sec),
+            ),
+            member(
+                "nanosec",
+                ros_type::UINT32,
+                std::mem::offset_of!(CParameterEvent, nanosec),
+            ),
+            member(
+                "node",
+                ros_type::STRING,
+                std::mem::offset_of!(CParameterEvent, node),
+            ),
+        ],
+    )
+}
+
+fn log_ts() -> *const ffi::rosidl_message_type_support_t {
+    make_message_ts(
+        "rcl_interfaces__msg",
+        "Log",
+        std::mem::size_of::<CLog>(),
+        vec![
+            member("level", ros_type::UINT8, std::mem::offset_of!(CLog, level)),
+            member("name", ros_type::STRING, std::mem::offset_of!(CLog, name)),
+        ],
+    )
+}
+
+fn bond_status_ts() -> *const ffi::rosidl_message_type_support_t {
+    make_message_ts(
+        "bond__msg",
+        "Status",
+        std::mem::size_of::<CBondStatus>(),
+        vec![
+            member(
+                "active",
+                ros_type::BOOLEAN,
+                std::mem::offset_of!(CBondStatus, active),
+            ),
+            member(
+                "id",
+                ros_type::STRING,
+                std::mem::offset_of!(CBondStatus, id),
+            ),
+        ],
+    )
+}
+
+fn transition_event_ts() -> *const ffi::rosidl_message_type_support_t {
+    make_message_ts(
+        "lifecycle_msgs__msg",
+        "TransitionEvent",
+        std::mem::size_of::<CTransitionEvent>(),
+        vec![
+            member(
+                "timestamp",
+                ros_type::UINT64,
+                std::mem::offset_of!(CTransitionEvent, timestamp),
+            ),
+            member(
+                "label",
+                ros_type::STRING,
+                std::mem::offset_of!(CTransitionEvent, label),
+            ),
+        ],
+    )
+}
+
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_suffix() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    nanos ^ UNIQUE.fetch_add(1, Ordering::Relaxed)
+}
+
+unsafe fn default_qos() -> ffi::rmw_qos_profile_t {
+    let mut qos: ffi::rmw_qos_profile_t = std::mem::zeroed();
+    qos.history = ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+    qos.depth = 16;
+    qos.reliability = ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+    qos.durability = ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE;
+    qos
+}
+
+unsafe fn init_context() -> *mut ffi::rmw_context_t {
+    let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+    let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+    assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+    let context: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+    assert_eq!(rmw_init(&*options, context), RMW_RET_OK);
+    Box::leak(options);
+    context
+}
+
+unsafe fn setup_node(name: &str) -> (*mut ffi::rmw_context_t, *mut ffi::rmw_node_t) {
+    let context = init_context();
+    let node = rmw_create_node(context, cstr(name), cstr("/"));
+    assert!(!node.is_null(), "node creation failed");
+    (context, node)
+}
+
+struct ChildWorker {
+    name: String,
+    process: Child,
+    stdin: Option<ChildStdin>,
+    replies: Receiver<String>,
+}
+
+impl ChildWorker {
+    fn spawn(
+        root: &IsolatedRoot,
+        name: String,
+        topic: &str,
+        start_idx: usize,
+        node_count: usize,
+        total_nodes: usize,
+        order: &str,
+    ) -> Self {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--exact",
+                CHILD_TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV_CHILD, "1")
+            .env(CHILD_IOX2_ROOT_ENV, &root.root)
+            .env(CHILD_IOX2_PREFIX_ENV, &root.prefix)
+            .env(ENV_TOPIC, topic)
+            .env(ENV_START_IDX, start_idx.to_string())
+            .env(ENV_NODE_COUNT, node_count.to_string())
+            .env(ENV_TOTAL_NODES, total_nodes.to_string())
+            .env(ENV_ORDER, order)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut process = command.spawn().expect("spawn child");
+        let stdin = process.stdin.take();
+        let stdout = process.stdout.take().expect("child stdout");
+        let stderr = process.stderr.take().expect("child stderr");
+        let (tx, replies) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(at) = line.find(REPLY_PREFIX) {
+                    let _ = tx.send(line[at + REPLY_PREFIX.len()..].to_string());
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                eprintln!("[child stderr] {line}");
+            }
+        });
+        Self {
+            name,
+            process,
+            stdin,
+            replies,
+        }
+    }
+
+    fn send(&mut self, cmd: &str) {
+        let stdin = self.stdin.as_mut().expect("child stdin open");
+        writeln!(stdin, "{cmd}").expect("write child command");
+        stdin.flush().expect("flush child command");
+    }
+
+    fn recv(&self, timeout: Duration) -> String {
+        match self.replies.recv_timeout(timeout) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("child {} timed out after {:?}", self.name, timeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("child {} exited before replying", self.name)
+            }
+        }
+    }
+
+    fn finish(mut self, timeout: Duration) {
+        self.stdin.take();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.process.try_wait().expect("try_wait child") {
+                assert!(status.success(), "child {} exited with {status}", self.name);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child {} did not exit within {:?}",
+                self.name,
+                timeout
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildWorker {
+    fn drop(&mut self) {
+        if self.process.try_wait().ok().flatten().is_none() {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by twenty_nodes_across_four_processes_exchange_parameter_events_in_both_start_orders"]
+fn parameter_events_xproc_child() {
+    if std::env::var(ENV_CHILD).as_deref() != Ok("1") {
+        return;
+    }
+    let topic_str = std::env::var(ENV_TOPIC).expect("topic env");
+    let start_idx: usize = std::env::var(ENV_START_IDX)
+        .expect("start_idx env")
+        .parse()
+        .expect("start_idx usize");
+    let node_count: usize = std::env::var(ENV_NODE_COUNT)
+        .expect("node_count env")
+        .parse()
+        .expect("node_count usize");
+    let total_nodes: usize = std::env::var(ENV_TOTAL_NODES)
+        .expect("total_nodes env")
+        .parse()
+        .expect("total_nodes usize");
+    let order = std::env::var(ENV_ORDER).expect("order env");
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut wait_cmd = |expected: &str| {
+        let got = lines
+            .next()
+            .expect("parent closed stdin early")
+            .expect("read stdin line");
+        assert_eq!(got.trim(), expected, "unexpected parent command");
+    };
+
+    unsafe {
+        let context = init_context();
+        let ts = parameter_event_ts();
+        let topic = CString::new(topic_str.clone()).expect("topic cstr");
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+
+        let mut nodes = Vec::with_capacity(node_count);
+        for offset in 0..node_count {
+            let name = format!("pe_node_{:02}", start_idx + offset);
+            let node = rmw_create_node(context, cstr(&name), cstr("/"));
+            assert!(!node.is_null(), "failed to create node {name}");
+            nodes.push(node);
+        }
+
+        let mut pubs = Vec::with_capacity(node_count);
+        let mut subs = Vec::with_capacity(node_count);
+
+        if order == "pub_first_leader" {
+            for (offset, &node) in nodes.iter().enumerate() {
+                let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+                assert!(
+                    !p.is_null(),
+                    "leader publisher {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                pubs.push(p);
+            }
+            println!("{REPLY_PREFIX}LEADER_CREATED");
+            wait_cmd("ATTACH_REST");
+            for (offset, &node) in nodes.iter().enumerate() {
+                let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+                assert!(
+                    !s.is_null(),
+                    "leader subscription {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                subs.push(s);
+            }
+        } else if order == "sub_first_leader" {
+            for (offset, &node) in nodes.iter().enumerate() {
+                let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+                assert!(
+                    !s.is_null(),
+                    "leader subscription {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                subs.push(s);
+            }
+            println!("{REPLY_PREFIX}LEADER_CREATED");
+            wait_cmd("ATTACH_REST");
+            for (offset, &node) in nodes.iter().enumerate() {
+                let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+                assert!(
+                    !p.is_null(),
+                    "leader publisher {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                pubs.push(p);
+            }
+        } else {
+            for (offset, &node) in nodes.iter().enumerate() {
+                let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+                assert!(
+                    !s.is_null(),
+                    "follower subscription {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                subs.push(s);
+                let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+                assert!(
+                    !p.is_null(),
+                    "follower publisher {} failed: {:?}",
+                    start_idx + offset,
+                    ffi::last_rcl_error_text()
+                );
+                pubs.push(p);
+            }
+        }
+
+        println!("{REPLY_PREFIX}READY");
+        wait_cmd("PUBLISH");
+
+        let mut seen: Vec<BTreeSet<String>> = vec![BTreeSet::new(); node_count];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut next_pub = Instant::now();
+
+        while Instant::now() < deadline {
+            if Instant::now() >= next_pub {
+                for (offset, &p) in pubs.iter().enumerate() {
+                    let label = format!("node-{:02}", start_idx + offset);
+                    let msg = CParameterEvent {
+                        sec: (start_idx + offset) as i32,
+                        nanosec: 1,
+                        node: CRosString::from_str(&label),
+                    };
+                    let ret = rmw_publish(
+                        p,
+                        &msg as *const CParameterEvent as *const c_void,
+                        std::ptr::null_mut(),
+                    );
+                    assert_eq!(ret, RMW_RET_OK, "publish failed for {label}");
+                }
+                next_pub = Instant::now() + Duration::from_millis(150);
+            }
+
+            let mut progressed = false;
+            for (offset, &s) in subs.iter().enumerate() {
+                loop {
+                    let mut msg = CParameterEvent {
+                        sec: 0,
+                        nanosec: 0,
+                        node: CRosString::empty(),
+                    };
+                    let mut taken = false;
+                    let ret = rmw_take(
+                        s,
+                        &mut msg as *mut CParameterEvent as *mut c_void,
+                        &mut taken,
+                        std::ptr::null_mut(),
+                    );
+                    assert_eq!(ret, RMW_RET_OK, "rmw_take failed");
+                    if !taken {
+                        break;
+                    }
+                    progressed = true;
+                    seen[offset].insert(msg.node.as_str());
+                }
+            }
+
+            if seen.iter().all(|set| set.len() == total_nodes) {
+                break;
+            }
+            if !progressed {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        for (offset, set) in seen.iter().enumerate() {
+            assert_eq!(
+                set.len(),
+                total_nodes,
+                "node {:02} saw {} of {} publishers: {:?}",
+                start_idx + offset,
+                set.len(),
+                total_nodes,
+                set
+            );
+        }
+
+        println!("{REPLY_PREFIX}DONE:{total_nodes}");
+        wait_cmd("SHUTDOWN");
+
+        for (node, (p, s)) in nodes
+            .into_iter()
+            .zip(pubs.into_iter().zip(subs.into_iter()))
+        {
+            assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
+            assert_eq!(rmw_destroy_publisher(node, p), RMW_RET_OK);
+            assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+        }
+    }
+}
+
+fn run_twenty_node_xproc(leader_order: &str) {
+    const PROCESS_COUNT: usize = 4;
+    const NODES_PER_PROCESS: usize = 5;
+    const TOTAL_NODES: usize = PROCESS_COUNT * NODES_PER_PROCESS;
+
+    let root = IsolatedRoot::mint("rpe20");
+    let topic = format!("/rmw_pe/{}/parameter_events", unique_suffix());
+
+    let mut children = Vec::with_capacity(PROCESS_COUNT);
+    let leader = ChildWorker::spawn(
+        &root,
+        format!("{leader_order}_proc_0"),
+        &topic,
+        0,
+        NODES_PER_PROCESS,
+        TOTAL_NODES,
+        leader_order,
+    );
+    assert_eq!(
+        leader.recv(Duration::from_secs(10)),
+        "LEADER_CREATED",
+        "leader did not create the topic"
+    );
+    children.push(leader);
+
+    for proc_idx in 1..PROCESS_COUNT {
+        children.push(ChildWorker::spawn(
+            &root,
+            format!("{leader_order}_proc_{proc_idx}"),
+            &topic,
+            proc_idx * NODES_PER_PROCESS,
+            NODES_PER_PROCESS,
+            TOTAL_NODES,
+            "follower",
+        ));
+    }
+
+    children[0].send("ATTACH_REST");
+    for child in &children {
+        assert_eq!(
+            child.recv(Duration::from_secs(10)),
+            "READY",
+            "child {} did not reach READY",
+            child.name
+        );
+    }
+
+    for child in &mut children {
+        child.send("PUBLISH");
+    }
+    let expected = format!("DONE:{TOTAL_NODES}");
+    for child in &children {
+        assert_eq!(
+            child.recv(Duration::from_secs(15)),
+            expected,
+            "child {} did not receive events from all {TOTAL_NODES} nodes",
+            child.name
+        );
+    }
+
+    for child in &mut children {
+        child.send("SHUTDOWN");
+    }
+    for child in children {
+        child.finish(Duration::from_secs(10));
+    }
+}
+
+#[test]
+#[serial]
+fn twenty_nodes_across_four_processes_exchange_parameter_events_in_both_start_orders() {
+    run_twenty_node_xproc("pub_first_leader");
+    run_twenty_node_xproc("sub_first_leader");
+}
+
+#[test]
+#[serial]
+fn thirty_third_parameter_event_subscriber_fails_with_topic_and_limit_in_rmw_error() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_sub33_{suffix}"));
+        let ts = parameter_event_ts();
+        let topic_str = format!("/rmw_pe/sub33_{suffix}/parameter_events");
+        let topic = CString::new(topic_str.clone()).expect("topic");
+        let qos = default_qos();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+
+        let mut subs = Vec::with_capacity(32);
+        for idx in 0..32 {
+            let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+            assert!(
+                !s.is_null(),
+                "subscriber {idx} of 32 must succeed, got error: {:?}",
+                ffi::last_rcl_error_text()
+            );
+            subs.push(s);
+        }
+
+        let asks_before = ffi::rcl_error_asks();
+        let extra = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        assert!(extra.is_null(), "33rd subscriber must be refused");
+        assert_eq!(
+            ffi::rcl_error_asks(),
+            asks_before + 1,
+            "failed rmw_create_subscription must set rmw error state exactly once"
+        );
+        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+        assert!(
+            err.contains(&topic_str),
+            "error must name the topic {topic_str}, got: {err}"
+        );
+        assert!(
+            err.contains("32"),
+            "error must name the 32-slot limit, got: {err}"
+        );
+
+        for s in subs {
+            assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
+        }
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn thirty_third_parameter_event_publisher_fails_with_topic_and_limit_in_rmw_error() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_pub33_{suffix}"));
+        let ts = parameter_event_ts();
+        let topic_str = format!("/rmw_pe/pub33_{suffix}/parameter_events");
+        let topic = CString::new(topic_str.clone()).expect("topic");
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+
+        let mut pubs = Vec::with_capacity(32);
+        for idx in 0..32 {
+            let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+            assert!(
+                !p.is_null(),
+                "publisher {idx} of 32 must succeed, got error: {:?}",
+                ffi::last_rcl_error_text()
+            );
+            pubs.push(p);
+        }
+
+        let asks_before = ffi::rcl_error_asks();
+        let extra = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(extra.is_null(), "33rd publisher must be refused");
+        assert_eq!(
+            ffi::rcl_error_asks(),
+            asks_before + 1,
+            "failed rmw_create_publisher must set rmw error state exactly once"
+        );
+        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+        assert!(
+            err.contains(&topic_str),
+            "error must name the topic {topic_str}, got: {err}"
+        );
+        assert!(
+            err.contains("32"),
+            "error must name the 32-slot limit, got: {err}"
+        );
+
+        for p in pubs {
+            assert_eq!(rmw_destroy_publisher(node, p), RMW_RET_OK);
+        }
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn rosout_bond_and_lifecycle_topics_accept_more_than_eight_subscribers() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_sys_{suffix}"));
+        let qos = default_qos();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+
+        let cases = [
+            ("rosout", format!("/rmw_pe/rosout_{suffix}"), log_ts()),
+            ("bond", format!("/rmw_pe/bond_{suffix}"), bond_status_ts()),
+            (
+                "lifecycle",
+                format!("/rmw_pe/lifecycle_{suffix}"),
+                transition_event_ts(),
+            ),
+        ];
+
+        for (label, topic_str, ts) in cases {
+            let topic = CString::new(topic_str.clone()).expect("topic");
+            let mut subs = Vec::with_capacity(12);
+            for idx in 0..12 {
+                let s = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+                assert!(
+                    !s.is_null(),
+                    "{label}: subscriber {idx} of 12 must succeed, got error: {:?}",
+                    ffi::last_rcl_error_text()
+                );
+                subs.push(s);
+            }
+            for s in subs {
+                assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
+            }
+        }
+
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn create_publisher_and_subscription_set_rmw_error_once_on_every_validation_failure() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_err_{suffix}"));
+        let ts = parameter_event_ts();
+        let valid_topic = CString::new(format!("/rmw_pe/err_{suffix}")).expect("valid topic");
+        let relative_topic = CString::new("relative/topic").expect("relative topic");
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let mut foreign_node: ffi::rmw_node_t = std::mem::zeroed();
+        foreign_node.implementation_identifier = cstr("rmw_other_impl");
+
+        let assert_one_error = |label: &str, before: u64, must_contain: &str| {
+            assert_eq!(
+                ffi::rcl_error_asks(),
+                before + 1,
+                "{label}: expected exactly one rmw error-state write"
+            );
+            let err = ffi::last_rcl_error_text().expect("error text set");
+            assert!(
+                err.contains(must_contain),
+                "{label}: expected error containing {must_contain:?}, got: {err}"
+            );
+        };
+
+        // Publisher validation failures
+        let before = ffi::rcl_error_asks();
+        assert!(
+            rmw_create_publisher(std::ptr::null(), ts, valid_topic.as_ptr(), &qos, &pub_opts)
+                .is_null()
+        );
+        assert_one_error("pub null node", before, "null");
+
+        let before = ffi::rcl_error_asks();
+        assert!(
+            rmw_create_publisher(&foreign_node, ts, valid_topic.as_ptr(), &qos, &pub_opts)
+                .is_null()
+        );
+        assert_one_error("pub wrong impl", before, "implementation");
+
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_publisher(node, ts, std::ptr::null(), &qos, &pub_opts).is_null());
+        assert_one_error("pub null topic", before, "topic");
+
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_publisher(
+            node,
+            std::ptr::null(),
+            valid_topic.as_ptr(),
+            &qos,
+            &pub_opts
+        )
+        .is_null());
+        assert_one_error("pub null typesupport", before, "type support");
+
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_publisher(node, ts, relative_topic.as_ptr(), &qos, &pub_opts).is_null());
+        assert_one_error("pub relative topic", before, "relative/topic");
+
+        // Subscription validation failures
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_subscription(
+            std::ptr::null(),
+            ts,
+            valid_topic.as_ptr(),
+            &qos,
+            &sub_opts
+        )
+        .is_null());
+        assert_one_error("sub null node", before, "null");
+
+        let before = ffi::rcl_error_asks();
+        assert!(
+            rmw_create_subscription(&foreign_node, ts, valid_topic.as_ptr(), &qos, &sub_opts)
+                .is_null()
+        );
+        assert_one_error("sub wrong impl", before, "implementation");
+
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_subscription(node, ts, std::ptr::null(), &qos, &sub_opts).is_null());
+        assert_one_error("sub null topic", before, "topic");
+
+        let before = ffi::rcl_error_asks();
+        assert!(rmw_create_subscription(
+            node,
+            std::ptr::null(),
+            valid_topic.as_ptr(),
+            &qos,
+            &sub_opts
+        )
+        .is_null());
+        assert_one_error("sub null typesupport", before, "type support");
+
+        let before = ffi::rcl_error_asks();
+        assert!(
+            rmw_create_subscription(node, ts, relative_topic.as_ptr(), &qos, &sub_opts).is_null()
+        );
+        assert_one_error("sub relative topic", before, "relative/topic");
+
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
