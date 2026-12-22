@@ -16,6 +16,7 @@ except ModuleNotFoundError:  # Python 3.10
 import pytest
 
 import cerulion
+from cerulion._version import _normalize_cargo_version
 
 CRATE_DIR = Path(__file__).resolve().parents[1]
 ROOT_DIR = CRATE_DIR.parents[1]
@@ -46,7 +47,8 @@ def test_version_single_source():
         cargo_version = match.group(1)
         assert 'dynamic = ["version"]' in pyproject_text
         assert not re.search(r'^version\s*=', pyproject_text, re.MULTILINE)
-    assert cerulion.__version__ == cerulion.rcp.CLIENT_VERSION == version("cerulion") == cargo_version
+    expected_version = _normalize_cargo_version(cargo_version)
+    assert cerulion.__version__ == cerulion.rcp.CLIENT_VERSION == version("cerulion") == expected_version
 
 
 def test_source_checkout_uses_cargo_version_before_installed_metadata(tmp_path):
