@@ -648,14 +648,17 @@ stopped before its request goes out sends none, and a publish sends each
 frame, and a call its request, only while it holds the lease's lock and reads
 the latch clear. The rcp plane shares this latch: an rcp `estop` engages it,
 and while it is engaged rcp tool calls other than `estop` are refused (the rcp
-plane below). A remote `topic-publish` request is refused before publishing when its
-first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
+plane below). A remote `topic-publish` request is refused before publishing
+when its first-to-last frame span `(times - 1) / rate_hz` exceeds 500 ms (exact
 500 ms is allowed; default `rate_hz` is 1.0, so `times: 2` without `rate_hz`
 is refused; `times: 1` has span 0). A running remote publish is stopped if
 it runs more than 500 ms plus a 50 ms margin past its first send, or when the
 client's QUIC connection closes or the session deadline fires (the session's
 `ExecutionContext` carries a per-session `cancel` flag; closing only the
-client's write half of the bidi stream does not cancel a healthy call). If
+client's write half of the bidi stream does not cancel a healthy call). A
+client that stops waiting (Ctrl+C) or a lost link does not stop frames the
+robot has already accepted at once: up to 500 ms of them can still go out,
+and a send already in progress cannot be interrupted. If
 the first frame of a non-single-shot publish would go out more than 100 ms
 after the robot read the request (whether the subscriber wait matched or
 timed out), the robot runs one transport reachability probe on a separate
