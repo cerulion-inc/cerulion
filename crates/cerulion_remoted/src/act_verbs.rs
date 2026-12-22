@@ -2896,4 +2896,126 @@ mod tests {
             "a repeatable publish must stamp its send time, after the subscriber began to attach"
         );
     }
+
+    #[test]
+    fn remote_publish_refuses_spans_over_500ms_with_actionable_text() {
+        let verb = TopicPublishVerb::new(lease());
+
+        // Exact draft text for 200 messages at 10 Hz (19.9 s).
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 200,
+                "rate_hz": 10.0,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains(
+                "this robot accepts at most 500 ms of publishing per remote request;                  200 messages at 10 Hz would take 19.9 s. Nothing was published.                  Send fewer messages, or use a higher rate that fits in 500 ms."
+            ),
+            "unexpected refusal text: {text}"
+        );
+
+        // Just over 500 ms at 10 Hz: 7 messages = 600 ms.
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 7,
+                "rate_hz": 10.0,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains("7 messages at 10 Hz would take 600 ms"),
+            "unexpected refusal text: {text}"
+        );
+
+        // Default rate (rate_hz omitted): 2 messages at default 1 Hz = 1 s.
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 2,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            text.contains("2 messages at the default 1 Hz would take 1 s"),
+            "unexpected refusal text: {text}"
+        );
+
+        // Just over 500 ms (fractional rate): must never print "0.5 s" or "500 ms.".
+        let err = verb
+            .execute(&json!({
+                "topic": "/x",
+                "type": "std_msgs/String",
+                "times": 2,
+                "rate_hz": 1.9999,
+            }))
+            .unwrap_err();
+        let text = err.to_string();
+        assert_eq!(class_of(err), "usage");
+        assert!(
+            !text.contains("would take 0.5 s") && !text.contains("would take 500 ms"),
+            "refusal rounded over-limit span down to 500 ms: {text}"
+        );
+
+        // Other over-limit inputs including rounding-adjacent ones.
+        for args in [
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 17, "rate_hz": 30.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 5, "rate_hz": 6.0}),
+            json!({"topic": "/x", "type": "std_msgs/String", "times": 2, "rate_hz": 1.5}),
+        ] {
+            let err = verb.execute(&args).unwrap_err();
+            assert_eq!(class_of(err), "usage", "{args}");
+        }
+    }
+
+    #[test]
+    fn remote_publish_allows_exact_500ms_including_rounding_edges_and_single_message() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+
+        // Exact 500 ms cases including rates where 1/rate rounds up in nanoseconds
+        // (6 Hz, 18 Hz, 24 Hz, 60 Hz) or down (30 Hz), plus single-message with and
+        // without a subscriber wait.
+        for (idx, (times, rate_hz, wait_s)) in [
+            (6u64, Some(10.0f64), 0.0f64),
+            (16, Some(30.0), 0.0),
+            (4, Some(6.0), 0.0),
+            (10, Some(18.0), 0.0),
+            (13, Some(24.0), 0.0),
+            (31, Some(60.0), 0.0),
+            (2, Some(2.0), 0.0),
+            (1, None, 0.0),
+            (1, None, 0.15),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let topic = format!("/remote_limit_exact_{}_{idx}", std::process::id());
+            let mut args = json!({
+                "topic": topic,
+                "type": "std_msgs/String",
+                "message": {"data": "ok"},
+                "times": times,
+                "wait_subscribers_s": wait_s,
+            });
+            if let Some(rate) = rate_hz {
+                args["rate_hz"] = json!(rate);
+            }
+            let out = verb
+                .execute(&args)
+                .unwrap_or_else(|e| panic!("case {idx} ({args}) must be allowed: {e}"));
+            assert_eq!(out["frames"], times, "case {idx}");
+        }
+    }
 }

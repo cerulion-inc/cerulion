@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Loopback ops-plane integration tests for the 500 ms remote publish limit,
+//! connection-close cancellation, and half-closed stream safety.
+
+use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cerud::client::OpsClient;
+use cerud::lease::ControlLease;
+use cerulion_core::TransportManager;
+use cerulion_link::{
+    alpn, build_endpoint, dial, direct_addr, open_frame_stream, Endpoint, EndpointAddr,
+    EndpointConfig, EndpointId, QuicOpsStream, RelayConfig,
+};
+use cerulion_pairing::format::{AccountId, PrincipalKind, PublicKey, RobotId, RootSet};
+use cerulion_pairing::verify::TrustStore;
+use cerulion_remoted::pairing_verbs::SharedCodePairSessions;
+use cerulion_remoted::{
+    handle_accepted_planes, OpsServing, PairingAuthorizer, RemotedClock, SharedTrust,
+};
+use ed25519_dalek::SigningKey;
+use serde_json::json;
+use serial_test::serial;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const T_NOW: u64 = 1_000_000_000_000;
+const ROBOT_ID: RobotId = RobotId([0x41; 16]);
+const OWNER: AccountId = AccountId([0x42; 16]);
+const CHASSIS: [u8; 32] = [0x43; 32];
+const MAC_KEY: &[u8] = b"remote-publish-limit-test-mac-key";
+
+async fn bounded<F: Future>(what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(STEP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {STEP_TIMEOUT:?}: {what}"))
+}
+
+async fn disabled_endpoint(secret: [u8; 32]) -> Endpoint {
+    bounded(
+        "bind endpoint",
+        build_endpoint(EndpointConfig::new(secret).with_relay(RelayConfig::Disabled)),
+    )
+    .await
+    .expect("endpoint binds")
+}
+
+fn loopback_addr(id: EndpointId, bound: &[SocketAddr]) -> EndpointAddr {
+    let addrs = bound.iter().map(|a| {
+        if a.ip().is_unspecified() {
+            match a {
+                SocketAddr::V4(v4) => SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port())),
+                SocketAddr::V6(v6) => SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port())),
+            }
+        } else {
+            *a
+        }
+    });
+    direct_addr(id, addrs)
+}
+
+fn sk(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn pk(k: &SigningKey) -> PublicKey {
+    PublicKey(k.verifying_key().to_bytes())
+}
+
+fn build_ops_robot(
+    dir: &Path,
+    robot_key: [u8; 32],
+    desk_key: [u8; 32],
+) -> (Arc<PairingAuthorizer>, Arc<OpsServing>) {
+    let store_path = dir.join("trust_store");
+    let index_path = dir.join("device_index.json");
+    let receipt_path = dir.join("receipts.log");
+    let root_set = RootSet::new(vec![pk(&sk(1))], 1).unwrap();
+    let mut store = TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, CHASSIS, T_NOW)
+        .unwrap()
+        .with_path(&store_path);
+    store
+        .claim(OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    store.save(MAC_KEY).unwrap();
+
+    let mut index = cerulion_remoted::DeviceAccountIndex::new().with_path(&index_path);
+    index.bind(PublicKey(desk_key), OWNER);
+    index.save(MAC_KEY).unwrap();
+
+    let shared = SharedTrust::new(store, index, MAC_KEY.to_vec());
+    let lease = Arc::new(Mutex::new(ControlLease::with_default_window()));
+    let sessions = SharedCodePairSessions::new();
+    let clock = RemotedClock::fixed(T_NOW);
+    let classify = Arc::new(PairingAuthorizer::from_shared(shared.clone()));
+    let ops = Arc::new(
+        OpsServing::new(
+            shared,
+            lease,
+            sessions,
+            clock,
+            &receipt_path,
+            dir.to_path_buf(),
+            "cerulion-remoted-test",
+        )
+        .expect("ops serving builds"),
+    );
+    (classify, ops)
+}
+
+async fn serve_ops_until(
+    endpoint: &Endpoint,
+    classify: Arc<PairingAuthorizer>,
+    ops: Arc<OpsServing>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            res = cerulion_link::accept_one(endpoint) => match res {
+                Ok(Some(accepted)) => {
+                    let classify = Arc::clone(&classify);
+                    let ops = Arc::clone(&ops);
+                    tasks.spawn(async move {
+                        handle_accepted_planes(accepted, classify, Some(ops), None, None).await;
+                    });
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn remote_publish_connection_close_during_wait_publishes_zero_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x51; 32]).await;
+    let desk_ep = disabled_endpoint([0x52; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    let topic = format!("/remote_limit/close_in_wait_{}", std::process::id());
+    let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
+        .await
+        .expect("dial ok");
+    let (send, recv) = bounded("open bi", open_frame_stream(&conn))
+        .await
+        .expect("open bi ok");
+
+    let req_topic = topic.clone();
+    let client_task = tokio::task::spawn_blocking(move || {
+        let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
+        let _ = client.call(
+            "topic-publish",
+            json!({
+                "topic": req_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "should-not-publish"},
+                "times": 1,
+                "wait_subscribers_s": 5.0,
+            }),
+        );
+    });
+
+    // Give the request time to enter the subscriber wait, then close the client connection.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn.close(0u32.into(), b"client closed during wait");
+    drop(conn);
+    desk_ep.close().await;
+
+    // Wait briefly for the robot to observe connection close, then attach a subscriber
+    // and ensure zero frames arrive.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let transport = TransportManager::get_or_init().expect("process transport");
+    let sub = transport.create_subscriber(&topic).expect("create sub");
+    let count = Arc::new(AtomicUsize::new(0));
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        let _ = sub.try_receive(|_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    let _ = bounded("client stop", client_task).await;
+    robot_ep.close().await;
+
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        0,
+        "closing the client connection during subscriber wait must publish zero frames"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x53; 32]).await;
+    let desk_ep = disabled_endpoint([0x54; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    let topic = format!("/remote_limit/close_mid_pub_{}", std::process::id());
+    let transport = TransportManager::get_or_init().expect("process transport");
+    let sub = transport.create_subscriber(&topic).expect("create sub");
+
+    let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
+        .await
+        .expect("dial ok");
+    let (send, recv) = bounded("open bi", open_frame_stream(&conn))
+        .await
+        .expect("open bi ok");
+
+    let req_topic = topic.clone();
+    let client_task = tokio::task::spawn_blocking(move || {
+        let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
+        let _ = client.call(
+            "topic-publish",
+            json!({
+                "topic": req_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "tick"},
+                "times": 6,
+                "rate_hz": 10.0,
+                "wait_subscribers_s": 5.0,
+            }),
+        );
+    });
+
+    // Wait for the first frame to arrive, then immediately close the connection.
+    let mut received = 0usize;
+    let wait_first = Instant::now() + Duration::from_secs(5);
+    while received == 0 && Instant::now() < wait_first {
+        let _ = sub.try_receive(|_| received += 1);
+        if received == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert!(received >= 1, "expected at least one initial frame");
+
+    conn.close(0u32.into(), b"client closed mid-publish");
+    drop(conn);
+    desk_ep.close().await;
+
+    // Drain through the rest of the 500 ms window + margin.
+    let drain_until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < drain_until {
+        let _ = sub.try_receive(|_| received += 1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    let _ = bounded("client stop", client_task).await;
+    robot_ep.close().await;
+
+    assert!(
+        received < 6,
+        "closing the connection after frame 1 should stop before all 6 frames (got {received})"
+    );
+}
