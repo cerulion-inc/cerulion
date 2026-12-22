@@ -43,12 +43,19 @@
 
 use std::time::Instant;
 
+use futures::{Stream, StreamExt};
+#[cfg(test)]
 use ros2_client::entities_info::ParticipantEntitiesInfo;
-use ros2_client::ros2::{policy, QosPolicies};
-use ros2_client::rustdds::{DomainParticipantStatusEvent, GUID};
+use ros2_client::ros2::{policy, QosPolicies, QosPolicyBuilder};
+use ros2_client::rustdds::{
+    DomainParticipant, DomainParticipantStatusEvent, StatusEvented as _, TopicKind, GUID,
+};
+#[cfg(test)]
 use ros2_client::NodeEvent;
 
-use crate::participant::DiscoveryParticipant;
+use crate::participant::RawDiscoveryParticipant;
+use crate::pei_cdr::adapter::PeiCdrAdapter;
+use crate::pei_cdr::DecodedPei;
 use crate::{
     DdsDiscovery, DdsError, DiscoveredEndpoint, DiscoveredNode, DiscoveredParticipant,
     DiscoveredQos, DiscoveryParams, DiscoveryResult, EndpointKind, QosDurability, QosReliability,
@@ -61,62 +68,72 @@ pub struct LiveDiscovery;
 
 impl DdsDiscovery for LiveDiscovery {
     fn discover(&self, params: &DiscoveryParams) -> Result<DiscoveryResult, DdsError> {
-        let participant = DiscoveryParticipant::new(params.domain_id, &params.only_networks)?;
-        // Our own GUID — the STRUCTURAL identity for
-        // filtering the attach participant's own endpoints (parameter services
-        // etc.) out of the SNAPSHOT below. GUID-prefix match, never a name
-        // heuristic.
+        let participant = RawDiscoveryParticipant::new(params.domain_id, &params.only_networks)?;
         let own_guid = participant.guid();
-        // `create_node` returns an owned Node kept alive for the whole window
-        // (its discovery readers back the status stream).
-        let mut node = participant.create_node("discovery")?;
-        // `spinner()` marks `have_spinner()` (so `status_receiver()` will not
-        // panic) BEFORE the spinner is driven.
-        let spinner = node.spinner().map_err(|e| DdsError::Spinner {
-            cause: format!("{e:?}"),
-        })?;
-        let status = node.status_receiver();
+        let dp = participant.domain_participant();
+
+        // Subscribe directly to ros_discovery_info with our dual-width (16-byte
+        // and 24-byte GID) CDR adapter. Because RawDiscoveryParticipant does
+        // not build a ros2_client::Context/Node, we publish nothing on
+        // ros_discovery_info (avoiding malformed 16-byte PEIs on Humble
+        // networks) and avoid ros2_client's compile-time ROS_DISTRO mismatch
+        // error.
+        let pei_qos = QosPolicyBuilder::new()
+            .durability(policy::Durability::TransientLocal)
+            .reliable(ros2_client::ros2::Duration::ZERO)
+            .history(policy::History::KeepAll)
+            .ownership(policy::Ownership::Shared)
+            .build();
+        let pei_topic = dp
+            .create_topic(
+                ros2_client::builtin_topics::ros_discovery::TOPIC_NAME.to_string(),
+                ros2_client::builtin_topics::ros_discovery::TYPE_NAME.to_string(),
+                &pei_qos,
+                TopicKind::NoKey,
+            )
+            .map_err(|e| DdsError::ContextBuild {
+                domain_id: params.domain_id,
+                cause: format!("create ros_discovery_info topic: {e:?}"),
+            })?;
+        let pei_subscriber =
+            dp.create_subscriber(&pei_qos)
+                .map_err(|e| DdsError::ContextBuild {
+                    domain_id: params.domain_id,
+                    cause: format!("create ros_discovery_info subscriber: {e:?}"),
+                })?;
+        let pei_reader = pei_subscriber
+            .create_simple_datareader_no_key::<DecodedPei, PeiCdrAdapter>(&pei_topic, Some(pei_qos))
+            .map_err(|e| DdsError::ContextBuild {
+                domain_id: params.domain_id,
+                cause: format!("create ros_discovery_info datareader: {e:?}"),
+            })?;
+
+        let dds_status_listener = dp.status_listener();
         let deadline = Instant::now() + params.window;
 
-        // `async move` so `spinner`/`status` are OWNED by this future (the inner
-        // spawn moves `spinner`); `node` (and `participant`) stay on the stack,
-        // alive for the whole window. The event loop harvests the node table +
-        // participant vendors and PACES the window; endpoints come from the DB
-        // snapshot AFTER the window (the loss-proof, USER_DATA-bearing
-        // harvest).
-        let (nodes, participants, closed_early) = smol::block_on(async move {
-            let ex = smol::LocalExecutor::new();
-            // Spin runs concurrently while we collect: `ex.run(fut)` drives all
-            // spawned tasks until `fut` resolves.
-            let spin_task = ex.spawn(async move {
-                if let Err(e) = spinner.spin().await {
-                    tracing::warn!(error = ?e, "cerulion_dds: node spinner exited with error");
-                }
+        let (nodes, participants, decode_failures, closed_early) = smol::block_on(async {
+            let dds_stream = dds_status_listener.as_async_status_stream();
+            let pei_stream = pei_reader.as_async_stream().map(|res| match res {
+                Ok(sample) => Ok(sample.into_value()),
+                Err(e) => Err(format!("{e:?}")),
             });
-
-            let out = ex.run(collect_endpoints(status, deadline)).await;
-            drop(spin_task); // cancel the spinner task
-            out
+            collect_live_streams(dds_stream, pei_stream, deadline).await
         });
         if closed_early {
-            // A spinner death must not read as "no graph". The
-            // endpoint snapshot below is independent of the channel, so only the
-            // event-fed node/participant harvest can be partial.
             tracing::warn!(
                 "cerulion_dds: the discovery status channel closed BEFORE the collection \
                  window elapsed (the node spinner exited early) — the node/participant harvest \
                  may be PARTIAL"
             );
         }
+        if decode_failures > 1 {
+            tracing::warn!(
+                total_failures = decode_failures,
+                suppressed = decode_failures - 1,
+                "cerulion_dds: suppressed repeated ros_discovery_info decode failures during window"
+            );
+        }
 
-        // OUR OWN discovery node's
-        // ParticipantEntitiesInfo loops back on `ros_discovery_info`
-        // (TRANSIENT_LOCAL; ros2-client republishes it at node creation and
-        // rustdds delivers same-participant samples to local readers), so the
-        // raw table contains `/cerulion_attach/discovery` every window —
-        // masking node-table-loss diagnostics and offering a join target no
-        // foreign endpoint can match. Filter it STRUCTURALLY by participant
-        // prefix — the node-side twin of the endpoint own-filter.
         let own_prefix: [u8; 12] = own_guid.to_bytes()[..12].try_into().expect("16 >= 12");
         let (nodes, own_nodes_hidden) = split_off_own_nodes(nodes, own_prefix);
         if own_nodes_hidden > 0 {
@@ -127,28 +144,133 @@ impl DdsDiscovery for LiveDiscovery {
             );
         }
 
-        // WINDOW END: snapshot the loss-proof, USER_DATA-bearing DiscoveryDB for
-        // the endpoints + own_hidden (not the lossy event
-        // stream). `participant` is still alive here (drops at fn end).
-        let (endpoints, own_endpoints_hidden) = snapshot_endpoints(&participant, own_guid);
+        let (endpoints, own_endpoints_hidden) = snapshot_endpoints(dp, own_guid);
 
         tracing::info!(
             count = endpoints.len(),
             nodes = nodes.len(),
             participants = participants.len(),
             own_hidden = own_endpoints_hidden,
+            pei_decode_failures = decode_failures,
             "cerulion_dds: discovery window elapsed"
         );
-        // `node` (and `participant`) drop here → the one-per-process slot frees.
         Ok(DiscoveryResult {
             endpoints,
             own_endpoints_hidden,
-            // The ROS graph node table + vendor map harvested
-            // from the event stream during the window — the wire rung's
-            // endpoint→node→service + vendor→correlation-mapping inputs.
             nodes,
             participants,
+            ros_discovery_info_decode_failures: decode_failures,
         })
+    }
+}
+
+/// Drive the DDS participant-status stream and the dual-width
+/// ros_discovery_info stream concurrently until deadline.
+///
+/// Pure over any two async streams so unit tests can exercise both 16-byte and
+/// 24-byte PEIs, decode-failure counting, rate-limited logging, and early
+/// stream closure with no live DDS peer.
+pub(crate) async fn collect_live_streams<D, P>(
+    dds_stream: D,
+    pei_stream: P,
+    deadline: Instant,
+) -> (Vec<DiscoveredNode>, Vec<DiscoveredParticipant>, usize, bool)
+where
+    D: Stream<Item = DomainParticipantStatusEvent>,
+    P: Stream<Item = Result<DecodedPei, String>>,
+{
+    let mut nodes: Vec<DiscoveredNode> = Vec::new();
+    let mut participants: Vec<DiscoveredParticipant> = Vec::new();
+    let mut decode_failures: usize = 0;
+    let mut closed_early = false;
+    let mut pei_open = true;
+
+    let timer = smol::Timer::at(deadline);
+    futures::pin_mut!(dds_stream, pei_stream, timer);
+
+    loop {
+        if collect_deadline_reached(Instant::now(), deadline) {
+            break;
+        }
+        let dds_next = dds_stream.next();
+        if pei_open {
+            let pei_next = pei_stream.next();
+            let event_fut = futures::future::select(pei_next, dds_next);
+            match futures::future::select(event_fut, timer.as_mut()).await {
+                futures::future::Either::Left((
+                    futures::future::Either::Left((Some(Ok(pei)), _)),
+                    _,
+                )) => {
+                    merge_decoded_pei(&mut nodes, &pei);
+                }
+                futures::future::Either::Left((
+                    futures::future::Either::Left((Some(Err(err)), _)),
+                    _,
+                )) => {
+                    record_pei_decode_failure(&mut decode_failures, &err);
+                }
+                futures::future::Either::Left((futures::future::Either::Left((None, _)), _)) => {
+                    pei_open = false;
+                }
+                futures::future::Either::Left((
+                    futures::future::Either::Right((Some(event), _)),
+                    _,
+                )) => {
+                    if let Some(p) = event_participant(&event) {
+                        upsert_participant(&mut participants, p);
+                    }
+                }
+                futures::future::Either::Left((futures::future::Either::Right((None, _)), _)) => {
+                    closed_early = true;
+                    break;
+                }
+                futures::future::Either::Right((_, _)) => break,
+            }
+        } else {
+            match futures::future::select(dds_next, timer.as_mut()).await {
+                futures::future::Either::Left((Some(event), _)) => {
+                    if let Some(p) = event_participant(&event) {
+                        upsert_participant(&mut participants, p);
+                    }
+                }
+                futures::future::Either::Left((None, _)) => {
+                    closed_early = true;
+                    break;
+                }
+                futures::future::Either::Right((_, _)) => break,
+            }
+        }
+    }
+
+    (nodes, participants, decode_failures, closed_early)
+}
+
+/// Record one rejected ros_discovery_info sample with rate-limited logging:
+/// log the first failure in the window loudly, and suppress repeats so a
+/// misbehaving peer cannot flood logs (caller emits one summary line at window
+/// end if failures > 1).
+fn record_pei_decode_failure(failures: &mut usize, detail: &str) {
+    *failures += 1;
+    if *failures == 1 {
+        tracing::warn!(
+            error = %detail,
+            "cerulion_dds: rejected ros_discovery_info sample (further decode failures in this window will be summarized)"
+        );
+    }
+}
+
+/// Fold one width-agnostic DecodedPei into the node table with snapshot
+/// semantics (replaces this participant's prior nodes while leaving other
+/// participants untouched).
+fn merge_decoded_pei(nodes: &mut Vec<DiscoveredNode>, pei: &DecodedPei) {
+    let prefix = pei.participant_prefix;
+    nodes.retain(|n| n.participant_prefix != prefix);
+    for n in &pei.nodes {
+        nodes.push(DiscoveredNode {
+            namespace: n.namespace.clone(),
+            name: n.name.clone(),
+            participant_prefix: prefix,
+        });
     }
 }
 
@@ -174,6 +296,7 @@ impl DdsDiscovery for LiveDiscovery {
 /// indefinitely — the top-of-loop `Instant` check bounds the window regardless
 /// of recv readiness. The timer stays as the WAKE source for the quiet case
 /// (no busy loop); the `Instant` check is the guarantee.
+#[cfg(test)]
 pub(crate) async fn collect_endpoints(
     status: async_channel::Receiver<NodeEvent>,
     deadline: Instant,
@@ -277,6 +400,7 @@ fn upsert_participant(list: &mut Vec<DiscoveredParticipant>, p: DiscoveredPartic
 /// REPLACES that participant's entire node set: this participant's prior nodes
 /// are pruned first (so a node that dropped out is removed), then the announced
 /// set is inserted. Other participants' nodes are untouched.
+#[cfg(test)]
 fn merge_ros_nodes(nodes: &mut Vec<DiscoveredNode>, pei: &ParticipantEntitiesInfo) {
     // `pei.gid()` returns a private `Gid`; convert via the public
     // `From<Gid> for GUID` impl (Gid stays unnamed) and take its 16-byte GUID.
@@ -399,7 +523,7 @@ fn map_snapshot_endpoints(
 /// own-prefix filter to the pure `map_snapshot_endpoints`. The rustdds field
 /// access is exercised against a live peer; the mapping logic is unit-tested.
 fn snapshot_endpoints(
-    participant: &DiscoveryParticipant,
+    participant: &DomainParticipant,
     own_guid: GUID,
 ) -> (Vec<DiscoveredEndpoint>, usize) {
     let mut snapshot: Vec<SnapshotEndpointFields> = Vec::new();
@@ -1044,5 +1168,54 @@ mod tests {
             .find(|p| p.guid_prefix == prefix_of(a))
             .expect("A present");
         assert_eq!(a_entry.vendor_id, [0x01, 0x0F], "latest vendor id wins");
+    }
+
+    /// Dual-width live stream test: a single discovery window decodes both a
+    /// 24-byte (Humble) PEI and a 16-byte (Jazzy) PEI from different
+    /// participants into the same node table, and counts + rate-limits rejected
+    /// samples without dropping valid peers.
+    #[test]
+    fn collect_live_streams_merges_16_and_24_byte_peis_and_counts_failures() {
+        use crate::pei_cdr::{DecodedNodeInfo, GidWidth, PeiDecodeError};
+
+        let humble_pei = DecodedPei {
+            participant_prefix: [0x11; 12],
+            nodes: vec![DecodedNodeInfo {
+                namespace: "/".to_string(),
+                name: "humble_talker".to_string(),
+            }],
+            gid_width: GidWidth::Bytes24,
+        };
+        let jazzy_pei = DecodedPei {
+            participant_prefix: [0x22; 12],
+            nodes: vec![DecodedNodeInfo {
+                namespace: "/robot".to_string(),
+                name: "jazzy_listener".to_string(),
+            }],
+            gid_width: GidWidth::Bytes16,
+        };
+
+        let (dds_tx, dds_rx) = async_channel::unbounded::<DomainParticipantStatusEvent>();
+        let (pei_tx, pei_rx) = async_channel::unbounded::<Result<DecodedPei, String>>();
+
+        pei_tx.send_blocking(Ok(humble_pei)).expect("send humble");
+        pei_tx
+            .send_blocking(Err(PeiDecodeError::Ambiguous.to_string()))
+            .expect("send ambiguous");
+        pei_tx
+            .send_blocking(Err("truncated payload".to_string()))
+            .expect("send truncated");
+        pei_tx.send_blocking(Ok(jazzy_pei)).expect("send jazzy");
+        drop(pei_tx);
+        drop(dds_tx);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (nodes, _participants, decode_failures, closed_early) =
+            smol::block_on(collect_live_streams(dds_rx, pei_rx, deadline));
+
+        assert!(closed_early, "dds_rx closed before deadline");
+        assert_eq!(decode_failures, 2, "both rejected PEI samples counted");
+        let fqns: Vec<String> = nodes.iter().map(|n| n.fully_qualified_name()).collect();
+        assert_eq!(fqns, vec!["/humble_talker", "/robot/jazzy_listener"]);
     }
 }

@@ -57,6 +57,11 @@ pub mod discovery;
 #[cfg(feature = "live")]
 pub mod participant;
 
+/// Dual-width CDR decoder for `ros_discovery_info` (`ParticipantEntitiesInfo`),
+/// supporting both 16-byte (Iron/Jazzy+) and 24-byte (Humble/Galactic) GIDs at
+/// runtime. Always compiled so unit fixtures run even with `live` off.
+pub mod pei_cdr;
+
 // The wire rung's PURE half (USER_DATA parse, endpoint→node
 // join, vendor→mapping decision, service-response → `.msg` closure mapping).
 // ALWAYS compiled — no `ros2-client`/`rustdds` types — so the humble/no-live
@@ -261,6 +266,11 @@ pub struct DiscoveryResult {
     /// CONSUMED by the wire rung via the threaded `DiscoveryResult` (see
     /// [`SchemaAcquirer::acquire`]).
     pub participants: Vec<DiscoveredParticipant>,
+    /// Number of `ros_discovery_info` samples that arrived during the discovery
+    /// window but failed dual-width (16-byte / 24-byte) CDR decoding (truncated,
+    /// malformed, or ambiguous). Lets callers distinguish "nothing published
+    /// ros_discovery_info" from "data arrived but could not be decoded".
+    pub ros_discovery_info_decode_failures: usize,
 }
 
 impl DiscoveryResult {
@@ -273,6 +283,7 @@ impl DiscoveryResult {
             own_endpoints_hidden: 0,
             nodes: Vec::new(),
             participants: Vec::new(),
+            ros_discovery_info_decode_failures: 0,
         }
     }
 }
