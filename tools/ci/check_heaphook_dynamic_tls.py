@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Fail if a hooked allocator can reach __tls_get_addr or a TLSDESC slot.
 
-Traversal stops at `rust_begin_unwind` (the cold abort landing pad rustc emits
-on `extern "C"` functions in a `panic = "unwind"` workspace; it never returns
-to the caller). Indirect register calls are counted but not followed. That is a
-limit of this check, not a proof that those targets are safe.
+Normal-path reachability stops at `rust_begin_unwind` (the cold abort landing
+pad rustc emits on `extern "C"` functions in a `panic = "unwind"` workspace;
+it never returns to the caller). Any dynamic-TLS users reachable past
+`rust_begin_unwind` are printed in a separate list instead of being hidden.
+Indirect register calls are counted and listed by source function, but not
+followed; that is a limit of this check, not a proof that those targets are
+safe.
 """
 import re
 import subprocess
@@ -86,9 +89,6 @@ def main():
     indirect = defaultdict(int)
 
     for _a, n, i, e in funcs:
-        # Track aarch64 adrp page bases per register within each function so
-        # `adrp xN, page` followed by `ldr xM, [xN, #off]` or
-        # `add xM, xN, #off` resolves to the exact GOT/TLSDESC slot address.
         reg_page = {}
         for line in dis[i:e]:
             if "__tls_get_addr" in line and ("call" in line or "jmp" in line):
@@ -102,7 +102,10 @@ def main():
                 reg_page[m_adrp.group(1)] = int(m_adrp.group(2), 16)
                 continue
 
-            m_ldr = re.search(r"\bldr\s+(x\d+),\s+\[(x\d+)(?:,\s*#((?:0x)?[0-9a-fA-F]+))?\]", line)
+            m_ldr = re.search(
+                r"\bldr\s+(x\d+),\s+\[(x\d+)(?:,\s*#((?:0x)?[0-9a-fA-F]+))?\]",
+                line,
+            )
             if m_ldr:
                 rd, rn, imm_s = m_ldr.group(1), m_ldr.group(2), m_ldr.group(3)
                 if rn in reg_page:
@@ -113,7 +116,10 @@ def main():
                         calls[n].add(got_target[slot])
                 reg_page.pop(rd, None)
 
-            m_add = re.search(r"\badd\s+(x\d+),\s+(x\d+),\s+#((?:0x)?[0-9a-fA-F]+)", line)
+            m_add = re.search(
+                r"\badd\s+(x\d+),\s+(x\d+),\s+#((?:0x)?[0-9a-fA-F]+)",
+                line,
+            )
             if m_add:
                 rd, rn, imm_s = m_add.group(1), m_add.group(2), m_add.group(3)
                 if rn in reg_page:
@@ -145,6 +151,9 @@ def main():
 
     byname = {n for _a, n, _i, _e in funcs}
     failed = False
+    all_unwind_boundaries = set()
+    all_indirect_funcs = {}
+
     for root in HOOKS:
         if root not in byname:
             print(f"{root}: not exported in this image")
@@ -158,6 +167,7 @@ def main():
                 continue
             seen.add(u)
             if is_unwind_abort_boundary(u):
+                all_unwind_boundaries.add(u)
                 continue
             for v in calls[u]:
                 v = v.split("@")[0]
@@ -167,17 +177,47 @@ def main():
                     q.append(v)
         hits = sorted(u for u in seen if u in tls_users)
         ind = sum(indirect[u] for u in seen)
+        for u in seen:
+            if indirect[u] > 0:
+                all_indirect_funcs[u] = indirect[u]
         print(f"{root}: reachable={len(seen)} tls_users={len(hits)} unresolved_indirect={ind}")
         for h in hits:
-            path = [h]
+            path_syms = [h]
             cur = h
             for _ in range(12):
                 if cur not in parent:
                     break
                 cur = parent[cur]
-                path.append(cur)
-            print("  " + " <- ".join(path))
+                path_syms.append(cur)
+            print("  " + " <- ".join(path_syms))
             failed = True
+
+    # Report dynamic-TLS users reachable past rust_begin_unwind separately.
+    if all_unwind_boundaries:
+        seen_u = set()
+        parent_u = {}
+        qu = deque(sorted(all_unwind_boundaries))
+        while qu:
+            u = qu.popleft()
+            if u in seen_u:
+                continue
+            seen_u.add(u)
+            for v in calls[u]:
+                v = v.split("@")[0]
+                if v not in parent_u and v not in all_unwind_boundaries:
+                    parent_u[v] = u
+                if v in byname and v not in seen_u:
+                    qu.append(v)
+        hits_u = sorted(u for u in seen_u if u in tls_users)
+        print(f"past_rust_begin_unwind: reachable={len(seen_u)} tls_users={len(hits_u)}")
+        for h in hits_u:
+            print(f"  [past_unwind] {h}")
+
+    if all_indirect_funcs:
+        print(f"unresolved_indirect_by_func: funcs={len(all_indirect_funcs)} total={sum(all_indirect_funcs.values())}")
+        for fn, cnt in sorted(all_indirect_funcs.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  [indirect] {fn}: {cnt}")
+
     if failed:
         print("FAIL: a hooked function reaches dynamic TLS")
         return 1

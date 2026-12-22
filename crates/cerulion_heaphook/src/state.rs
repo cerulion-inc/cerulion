@@ -357,6 +357,30 @@ pub fn with_guard<R>(f: impl FnOnce() -> R, reentrant: impl FnOnce() -> R) -> R 
     }
 }
 
+/// Fast-path guard for hooked allocator entries: fetches this thread's
+/// initial-exec TLS block once and hands it to `f` so downstream window/poison
+/// checks read directly from the block with zero extra FFI calls.
+#[inline(always)]
+pub fn with_guard_tls<R>(
+    f: impl FnOnce(Option<crate::tls_ie::TlsBlock>) -> R,
+    reentrant: impl FnOnce() -> R,
+) -> R {
+    match crate::tls_ie::current_block() {
+        Some(blk) => {
+            if blk.guard_try_set() {
+                let out = f(Some(blk));
+                blk.guard_clear();
+                out
+            } else {
+                reentrant()
+            }
+        }
+        // TLS destroyed (late thread teardown): still run `f` unguarded so
+        // global registry/quarantine classification stays active.
+        None => f(None),
+    }
+}
+
 /// Run a control-API body with the guard held — acquiring it if clear, or
 /// running under the already-held guard if re-entrant. Either way `f` runs with
 /// the guard active (so a bookkeeping allocation bypasses an armed window). A
@@ -454,6 +478,7 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
                 _ => ArmOutcome::Unavailable,
             };
             if armed == ArmOutcome::Armed {
+                crate::tls_ie::set_window_armed(true);
                 // Under the control guard so a pthread_setspecific calloc
                 // cannot bump the window that was just published.
                 with_control_guard(crate::tls_ie::arm_destructor_for_this_thread);
@@ -477,6 +502,9 @@ pub fn disarm_window() -> Option<Option<crate::window::EscapeKind>> {
         .try_with(|w| w.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()
         .flatten();
+    if taken.is_some() {
+        crate::tls_ie::set_window_armed(false);
+    }
     taken.map(|w| w.escape())
 }
 
@@ -547,6 +575,7 @@ fn clear_window_forget_ledger() {
     let _ = WINDOW.try_with(|w| match w.try_borrow_mut() {
         Ok(mut slot) => {
             if let Some(win) = slot.take() {
+                crate::tls_ie::set_window_armed(false);
                 core::mem::forget(win);
             }
         }
@@ -745,10 +774,21 @@ pub enum FreeClass {
 /// Classify `addr` for `free`, removing a matched segment atomically. `addr`
 /// must already be known non-bootstrap (the interposer checks that first).
 pub fn classify_and_remove_for_free(addr: usize) -> FreeClass {
-    with_window(
-        |w| classify_free_locked(addr, Some(w)),
-        || classify_free_locked(addr, None),
-    )
+    classify_and_remove_for_free_tls(crate::tls_ie::current_block(), addr)
+}
+
+#[inline(always)]
+pub fn classify_and_remove_for_free_tls(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    addr: usize,
+) -> FreeClass {
+    match tls {
+        Some(blk) => blk.with_window(
+            |w| classify_free_locked(addr, Some(w)),
+            || classify_free_locked(addr, None),
+        ),
+        None => classify_free_locked(addr, None),
+    }
 }
 
 fn classify_free_locked(addr: usize, window: Option<&BorrowWindow>) -> FreeClass {
@@ -826,7 +866,16 @@ pub fn end_release_handoff(start: usize) {
 /// return the pointer's ledger size (the exact bytes to move to the real heap);
 /// otherwise `None`. Thread-local, so no cross-thread race.
 pub fn window_realloc_escape(addr: usize) -> Option<usize> {
-    with_window_mut(
+    window_realloc_escape_tls(crate::tls_ie::current_block(), addr)
+}
+
+#[inline(always)]
+pub fn window_realloc_escape_tls(
+    tls: Option<crate::tls_ie::TlsBlock>,
+    addr: usize,
+) -> Option<usize> {
+    let blk = tls?;
+    blk.with_window_mut(
         |w| {
             if w.owns(addr) {
                 w.note_window_realloc();
@@ -972,17 +1021,24 @@ pub enum UsableOutcome {
 /// non-null and non-bootstrap (the interposer reports 0 for a bootstrap
 /// pointer).
 pub fn classify_usable(addr: usize) -> UsableOutcome {
-    if let Some(sz) = with_window(
-        |w| {
-            if w.owns(addr) {
-                Some(w.ledger_size(addr).unwrap_or(0))
-            } else {
-                None
-            }
-        },
-        || None,
-    ) {
-        return UsableOutcome::Exact(sz);
+    classify_usable_tls(crate::tls_ie::current_block(), addr)
+}
+
+#[inline(always)]
+pub fn classify_usable_tls(tls: Option<crate::tls_ie::TlsBlock>, addr: usize) -> UsableOutcome {
+    if let Some(blk) = tls {
+        if let Some(sz) = blk.with_window(
+            |w| {
+                if w.owns(addr) {
+                    Some(w.ledger_size(addr).unwrap_or(0))
+                } else {
+                    None
+                }
+            },
+            || None,
+        ) {
+            return UsableOutcome::Exact(sz);
+        }
     }
     with_both(|reg, quar| {
         // A registered segment is a whole SHM sample (or a per-field sub-range);
@@ -2177,6 +2233,7 @@ mod tests {
     fn the_child_window_disarm_tolerates_an_inherited_mid_borrow_cell() {
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(BorrowWindow::new(0x7100_0000_0000, 0x7100_0000_1000));
+            crate::tls_ie::set_window_armed(true);
             let held = w.borrow(); // the inherited mid-borrow state
             clear_window_forget_ledger(); // must NOT panic
             assert!(held.is_some(), "the interrupted frame's view stays valid");
@@ -2216,6 +2273,7 @@ mod tests {
         let tail = base + 0x1000;
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(BorrowWindow::new(base, tail));
+            crate::tls_ie::set_window_armed(true);
             let held = w.borrow(); // the inherited mid-borrow state
             clear_window_forget_ledger(); // Err arm → poisons this thread
                                           // The child's next malloc WHILE the interrupted frame is live:

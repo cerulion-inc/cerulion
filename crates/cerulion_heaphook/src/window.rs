@@ -193,11 +193,17 @@ impl BorrowWindow {
             self.set_escape(EscapeKind::GrowthPastTail);
             return BumpOutcome::Overflow;
         }
+        if !push_ledger_fallible(
+            &mut self.ledger,
+            LedgerEntry {
+                addr: aligned,
+                size,
+            },
+        ) {
+            self.set_escape(EscapeKind::GrowthPastTail);
+            return BumpOutcome::Overflow;
+        }
         self.cursor = end;
-        self.ledger.push(LedgerEntry {
-            addr: aligned,
-            size,
-        });
         BumpOutcome::InSlot(aligned)
     }
 
@@ -240,7 +246,21 @@ impl BorrowWindow {
 /// power of two, but the checked ceil form is sound regardless). `align == 0`
 /// is treated as `1`.
 #[inline]
-pub fn align_up(addr: usize, align: usize) -> Option<usize> {
+pub fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -> bool {
+    if ledger.len() == ledger.capacity() && ledger.try_reserve(1).is_err() {
+        return false;
+    }
+    if let Some(slot) = ledger.spare_capacity_mut().first_mut() {
+        slot.write(entry);
+        // SAFETY: `spare_capacity_mut()` has length >= 1 and element 0 was just initialized.
+        unsafe { ledger.set_len(ledger.len() + 1) };
+        true
+    } else {
+        false
+    }
+}
+
+fn align_up(addr: usize, align: usize) -> Option<usize> {
     let align = align.max(1);
     let rem = addr % align;
     if rem == 0 {

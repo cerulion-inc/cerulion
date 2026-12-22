@@ -13,6 +13,8 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::mem::offset_of;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,13 +26,6 @@ const HOOK_TLS_ALIGN: usize = 16;
 
 #[repr(C)]
 pub struct HookTls {
-    window: RefCell<Option<BorrowWindow>>,
-    guard: ReentryFlag,
-    window_suspended: Cell<u32>,
-    window_poisoned: Cell<bool>,
-    atfork_guard_held: Cell<bool>,
-    atfork_locks_held: Cell<bool>,
-    atfork_interval_armed: Cell<bool>,
     /// 0 until this thread's block has been written with `HookTls::new`.
     /// The C block is `.tbss`, so it starts zero, and a zeroed `Vec` is not
     /// a valid empty vector.
@@ -38,22 +33,33 @@ pub struct HookTls {
     /// Set by the thread-exit destructor. Later accesses report destroyed,
     /// matching `LocalKey::try_with` after Rust TLS teardown.
     destroyed: Cell<bool>,
+    /// Mirrors `window.is_some()` so the no-window hot path avoids touching
+    /// the `RefCell` borrow flag at all.
+    window_armed: Cell<bool>,
+    window_poisoned: Cell<bool>,
+    guard: ReentryFlag,
+    atfork_guard_held: Cell<bool>,
+    atfork_locks_held: Cell<bool>,
+    atfork_interval_armed: Cell<bool>,
     dtor_armed: Cell<bool>,
+    window_suspended: Cell<u32>,
+    window: RefCell<Option<BorrowWindow>>,
 }
 
 impl HookTls {
     const fn new() -> Self {
         Self {
-            window: RefCell::new(None),
-            guard: ReentryFlag::new(),
-            window_suspended: Cell::new(0),
+            live: Cell::new(1),
+            destroyed: Cell::new(false),
+            window_armed: Cell::new(false),
             window_poisoned: Cell::new(false),
+            guard: ReentryFlag::new(),
             atfork_guard_held: Cell::new(false),
             atfork_locks_held: Cell::new(false),
             atfork_interval_armed: Cell::new(false),
-            live: Cell::new(1),
-            destroyed: Cell::new(false),
             dtor_armed: Cell::new(false),
+            window_suspended: Cell::new(0),
+            window: RefCell::new(None),
         }
     }
 }
@@ -69,21 +75,136 @@ extern "C" {
 #[derive(Debug, Clone, Copy)]
 pub struct Destroyed;
 
+#[cold]
+#[inline(never)]
+unsafe fn init_block(ptr: *mut HookTls) {
+    // SAFETY: caller verified `ptr` is this thread's uninitialized block.
+    unsafe { ptr.write(HookTls::new()) };
+}
+
+/// Non-Send/non-Sync handle to this thread's live initial-exec TLS block.
+/// Fetched once per hooked allocator call so the hot path makes a single C
+/// accessor call and zero indirect function-pointer calls.
+#[derive(Clone, Copy)]
+pub struct TlsBlock(*mut HookTls);
+
+impl TlsBlock {
+    #[inline(always)]
+    pub fn guard_try_set(self) -> bool {
+        // SAFETY: `self.0` is this thread's live block; `guard` is interior-mutable.
+        unsafe { (*ptr::addr_of!((*self.0).guard)).try_set() }
+    }
+
+    #[inline(always)]
+    pub fn guard_clear(self) {
+        // SAFETY: `self.0` is this thread's live block; `guard` is interior-mutable.
+        unsafe { (*ptr::addr_of!((*self.0).guard)).clear() }
+    }
+
+    #[inline(always)]
+    pub fn window_active(self) -> bool {
+        // SAFETY: `self.0` is this thread's live block; all three fields are `Cell`.
+        unsafe {
+            (*ptr::addr_of!((*self.0).window_armed)).get()
+                && !(*ptr::addr_of!((*self.0).window_poisoned)).get()
+                && (*ptr::addr_of!((*self.0).window_suspended)).get() == 0
+        }
+    }
+
+    #[inline(always)]
+    pub fn window_poisoned(self) -> bool {
+        // SAFETY: `self.0` is this thread's live block.
+        unsafe { (*ptr::addr_of!((*self.0).window_poisoned)).get() }
+    }
+
+    #[inline(always)]
+    pub fn with_window_mut<R>(
+        self,
+        f: impl FnOnce(&mut BorrowWindow) -> R,
+        absent: impl FnOnce() -> R,
+    ) -> R {
+        if !self.window_active() {
+            return absent();
+        }
+        // SAFETY: `window` is a RefCell in this thread's live block.
+        let w = unsafe { &*ptr::addr_of!((*self.0).window) };
+        match w
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().map(f))
+        {
+            Some(r) => r,
+            None => absent(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn with_window<R>(
+        self,
+        f: impl FnOnce(&BorrowWindow) -> R,
+        absent: impl FnOnce() -> R,
+    ) -> R {
+        if !self.window_active() {
+            return absent();
+        }
+        // SAFETY: `window` is a RefCell in this thread's live block.
+        let w = unsafe { &*ptr::addr_of!((*self.0).window) };
+        match w.try_borrow().ok().and_then(|slot| slot.as_ref().map(f)) {
+            Some(r) => r,
+            None => absent(),
+        }
+    }
+}
+
+#[inline(always)]
+pub fn current_block() -> Option<TlsBlock> {
+    // SAFETY: the C accessor returns this thread's initial-exec block, aligned
+    // to 16 and at least 256 bytes, which covers `HookTls`. It stays mapped
+    // until the thread's TLS is unmapped, after every destructor.
+    let ptr = unsafe { cerulion_heaphook_tls_ptr() as *mut HookTls };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `live` is a `Cell<u8>` inside the block.
+    if unsafe { (*ptr::addr_of!((*ptr).live)).get() } == 0 {
+        // SAFETY: exclusive to this thread and not yet live.
+        unsafe { init_block(ptr) };
+    }
+    // SAFETY: initialized above or on an earlier access.
+    if unsafe { (*ptr::addr_of!((*ptr).destroyed)).get() } {
+        return None;
+    }
+    Some(TlsBlock(ptr))
+}
+
+#[inline(always)]
+pub fn set_window_armed(armed: bool) {
+    if let Some(blk) = current_block() {
+        // SAFETY: `window_armed` is a `Cell<bool>` in this thread's live block.
+        unsafe { (*ptr::addr_of!((*blk.0).window_armed)).set(armed) };
+    }
+}
+
 pub struct Slot<T: 'static> {
-    proj: unsafe fn(*mut HookTls) -> *const T,
+    offset: usize,
+    _marker: PhantomData<fn() -> &'static T>,
 }
 
 impl<T: 'static> Slot<T> {
-    pub const fn new(proj: unsafe fn(*mut HookTls) -> *const T) -> Self {
-        Self { proj }
+    pub const fn new(offset: usize) -> Self {
+        Self {
+            offset,
+            _marker: PhantomData,
+        }
     }
 
+    #[inline(always)]
     pub fn try_with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Destroyed> {
-        let ptr = current()?;
-        // SAFETY: `proj` returns a field inside this thread's live block.
-        // The field is interior-mutable, and this shared reference lasts only
-        // for `f`. No `&mut HookTls` is created anywhere in this module.
-        let field = unsafe { &*(self.proj)(ptr) };
+        let blk = current_block().ok_or(Destroyed)?;
+        // SAFETY: `self.offset` is the compile-time `offset_of!` of a `T`
+        // field inside `HookTls`, which is live on this thread. The field is
+        // interior-mutable, and no `&mut HookTls` is created anywhere here.
+        let field = unsafe { &*(blk.0.cast::<u8>().add(self.offset).cast::<T>()) };
         Ok(f(field))
     }
 
@@ -96,42 +217,14 @@ impl<T: 'static> Slot<T> {
     }
 }
 
-fn current() -> Result<*mut HookTls, Destroyed> {
-    // SAFETY: the C accessor returns this thread's initial-exec block, aligned
-    // to 16 and at least 256 bytes, which covers `HookTls`. It stays mapped
-    // until the thread's TLS is unmapped, after every destructor.
-    let ptr = unsafe { cerulion_heaphook_tls_ptr() as *mut HookTls };
-    if ptr.is_null() {
-        return Err(Destroyed);
-    }
-    // SAFETY: `live` is a `Cell<u8>` inside the block. Reading it through a
-    // raw pointer does not create a reference that overlaps a write.
-    let live = unsafe { (*ptr::addr_of!((*ptr).live)).get() };
-    if live == 0 {
-        // SAFETY: the block is exclusive to this thread and not yet live.
-        unsafe { ptr.write(HookTls::new()) };
-    }
-    // SAFETY: initialized above or on an earlier access.
-    let destroyed = unsafe { (*ptr::addr_of!((*ptr).destroyed)).get() };
-    if destroyed {
-        return Err(Destroyed);
-    }
-    Ok(ptr)
-}
-
-pub static GUARD: Slot<ReentryFlag> = Slot::new(|t| unsafe { ptr::addr_of!((*t).guard) });
-pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).window) });
-pub static WINDOW_POISONED: Slot<Cell<bool>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).window_poisoned) });
-pub static ATFORK_GUARD_HELD: Slot<Cell<bool>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_guard_held) });
+pub static GUARD: Slot<ReentryFlag> = Slot::new(offset_of!(HookTls, guard));
+pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> = Slot::new(offset_of!(HookTls, window));
+pub static WINDOW_POISONED: Slot<Cell<bool>> = Slot::new(offset_of!(HookTls, window_poisoned));
+pub static ATFORK_GUARD_HELD: Slot<Cell<bool>> = Slot::new(offset_of!(HookTls, atfork_guard_held));
 pub static ATFORK_INTERVAL_ARMED: Slot<Cell<bool>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_interval_armed) });
-pub static ATFORK_LOCKS_HELD: Slot<Cell<bool>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).atfork_locks_held) });
-pub static WINDOW_SUSPENDED: Slot<Cell<u32>> =
-    Slot::new(|t| unsafe { ptr::addr_of!((*t).window_suspended) });
+    Slot::new(offset_of!(HookTls, atfork_interval_armed));
+pub static ATFORK_LOCKS_HELD: Slot<Cell<bool>> = Slot::new(offset_of!(HookTls, atfork_locks_held));
+pub static WINDOW_SUSPENDED: Slot<Cell<u32>> = Slot::new(offset_of!(HookTls, window_suspended));
 
 static DTOR_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -156,10 +249,10 @@ pub fn arm_destructor_for_this_thread() {
     if key == u32::MAX {
         return;
     }
-    let ptr = match current() {
-        Ok(t) => t,
-        Err(_) => return,
+    let Some(blk) = current_block() else {
+        return;
     };
+    let ptr = blk.0;
     // SAFETY: `dtor_armed` is a Cell in this thread's live block.
     if unsafe { (*ptr::addr_of!((*ptr).dtor_armed)).get() } {
         return;
@@ -175,7 +268,7 @@ pub fn arm_destructor_for_this_thread() {
 }
 
 extern "C" fn thread_exit(_sentinel: *mut c_void) {
-    // SAFETY: same block as `current`, still mapped during pthread key
+    // SAFETY: same block as `current_block`, still mapped during pthread key
     // destructors. Only raw pointers and interior mutability are used.
     let ptr = unsafe { cerulion_heaphook_tls_ptr() as *mut HookTls };
     if ptr.is_null() {
@@ -186,10 +279,11 @@ extern "C" fn thread_exit(_sentinel: *mut c_void) {
         return;
     }
     let poisoned = unsafe { (*ptr::addr_of!((*ptr).window_poisoned)).get() };
-    // SAFETY: mark destroyed BEFORE dropping the window so any re-entrant
-    // `free`/`malloc` while the ledger drops — and any later library
-    // destructor on this thread — sees `Destroyed`, takes the plain allocator /
-    // global-classification path, and cannot re-arm a window.
+    // SAFETY: mark destroyed and clear window_armed BEFORE dropping the window
+    // so any re-entrant `free`/`malloc` while the ledger drops, and any later
+    // library destructor on this thread, sees `Destroyed`, takes the plain
+    // allocator / global-classification path, and cannot re-arm a window.
+    unsafe { (*ptr::addr_of!((*ptr).window_armed)).set(false) };
     unsafe { (*ptr::addr_of!((*ptr).destroyed)).set(true) };
     // Take the window out and release the `RefCell` borrow BEFORE dropping
     // the `BorrowWindow` (same order as `disarm_window`). Dropping the

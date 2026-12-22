@@ -151,6 +151,20 @@ pub struct SegmentRegistry {
     segments: Vec<Segment>,
 }
 
+fn push_segment_fallible(segments: &mut Vec<Segment>, seg: Segment) -> bool {
+    if segments.len() == segments.capacity() && segments.try_reserve(1).is_err() {
+        return false;
+    }
+    if let Some(slot) = segments.spare_capacity_mut().first_mut() {
+        slot.write(seg);
+        // SAFETY: `spare_capacity_mut()` has length >= 1 and element 0 was just initialized.
+        unsafe { segments.set_len(segments.len() + 1) };
+        true
+    } else {
+        false
+    }
+}
+
 impl SegmentRegistry {
     /// An empty registry.
     pub const fn new() -> Self {
@@ -337,15 +351,17 @@ impl SegmentRegistry {
             seg.handoff_refs = seg.handoff_refs.saturating_add(1);
             true
         } else {
-            self.segments.push(Segment {
-                start,
-                len,
-                cookie: 0,
-                tombstoned: false,
-                handoff_refs: 1,
-                persistent: false,
-            });
-            true
+            push_segment_fallible(
+                &mut self.segments,
+                Segment {
+                    start,
+                    len,
+                    cookie: 0,
+                    tombstoned: false,
+                    handoff_refs: 1,
+                    persistent: false,
+                },
+            )
         }
     }
 

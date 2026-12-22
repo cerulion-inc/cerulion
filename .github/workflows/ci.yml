@@ -9883,11 +9883,25 @@ jobs:
           echo "published 2.2.0 library failed the check as expected (exit $rc)"
       - name: Allocation cost before and after
         if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          pub220=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          base_ref="${BASE_SHA:-}"
+          if [ -z "$base_ref" ] || [ "$base_ref" = "0000000000000000000000000000000000000000" ]; then
+            git fetch --depth=1 origin main
+            base_ref="origin/main"
+          else
+            git fetch --depth=1 origin "$base_ref"
+          fi
+          rm -rf /tmp/base-heaphook
+          git worktree add --detach /tmp/base-heaphook "$base_ref"
+          (cd /tmp/base-heaphook && cargo build --release --locked -p cerulion_heaphook)
+          base_so=/tmp/base-heaphook/target/release/libcerulion_heaphook.so
           gcc -O2 -pthread tools/ci/heaphook_alloc_cost.c -o /tmp/heaphook_alloc_cost
-          python3 tools/ci/heaphook_alloc_cost.py /tmp/heaphook_alloc_cost "$old" target/release/libcerulion_heaphook.so
+          python3 tools/ci/heaphook_alloc_cost.py /tmp/heaphook_alloc_cost "$base_so" target/release/libcerulion_heaphook.so "$pub220"
+          git worktree remove --force /tmp/base-heaphook || rm -rf /tmp/base-heaphook
   heaphook-gz-sim:
     name: Heaphook gz sim (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
