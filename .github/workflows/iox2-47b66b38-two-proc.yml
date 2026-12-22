@@ -1,0 +1,41 @@
+name: iceoryx2 two-proc static storage (47b66b38 vs f8af8ffb)
+
+on:
+  push:
+    branches: [tmp/iox2-47b66b38-two-proc]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  two-proc-static-storage:
+    name: two-proc-static-storage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run 2-process file-backed static config test (5 normal + 5 SIGKILL) on 47b66b38 and f8af8ffb
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2 && git fetch --all --tags -q || true
+          for rev in 47b66b3883a33a20eacd30a5d6c9fd70469925a5 f8af8ffb; do
+            echo "=== rev=$rev ==="
+            cd /tmp/iox2 && git checkout -f "$rev"
+            rm -rf /tmp/two-proc-work && cp -r "$GITHUB_WORKSPACE/.github/iox2-two-proc" /tmp/two-proc-work
+            cd /tmp/two-proc-work
+            cargo build --release > "$LOGS/build_${rev:0:8}.log" 2>&1 || { tail -40 "$LOGS/build_${rev:0:8}.log"; exit 1; }
+            ./target/release/iox2-two-proc-check run "${rev:0:8}" | tee "$LOGS/run_${rev:0:8}.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-47b66b38-two-proc-v2
+          path: logs/
