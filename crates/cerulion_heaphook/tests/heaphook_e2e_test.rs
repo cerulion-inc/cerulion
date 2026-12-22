@@ -90,13 +90,6 @@ fn locate(file: &str, build_hint: &str) -> PathBuf {
 /// so the staleness check must FAIL loudly rather than pass
 /// vacuously (the stale-binary phantom-pass class this whole helper exists to
 /// close).
-fn is_source_ext(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("rs" | "c" | "h")
-    )
-}
-
 fn newest_src_mtime(dir: &Path) -> Result<SystemTime, String> {
     newest_src_mtime_walk(dir)?.ok_or_else(|| {
         format!(
@@ -104,6 +97,13 @@ fn newest_src_mtime(dir: &Path) -> Result<SystemTime, String> {
             dir.display()
         )
     })
+}
+
+fn is_source_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("rs" | "c" | "h")
+    )
 }
 
 /// The recursive walk half: `Ok(None)` = readable but no source files (fine for

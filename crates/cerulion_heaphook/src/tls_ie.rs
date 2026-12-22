@@ -339,8 +339,9 @@ extern "C" fn thread_exit(_sentinel: *mut c_void) {
     let poisoned = unsafe { (*ptr::addr_of!((*ptr).window_poisoned)).get() };
     // SAFETY: mark destroyed and clear window_armed BEFORE dropping the window
     // so any re-entrant `free`/`malloc` while the ledger drops, and any later
-    // library destructor on this thread, sees `Destroyed`, takes the plain
-    // allocator / global-classification path, and cannot re-arm a window.
+    // library destructor on this thread, finds no window, takes the plain
+    // allocator / global-classification path, and cannot re-arm one. The
+    // guard stays usable, so those calls still hold it around the locks.
     unsafe { (*ptr::addr_of!((*ptr).window_armed)).set(false) };
     unsafe { (*ptr::addr_of!((*ptr).destroyed)).set(true) };
     // Take the window out and release the `RefCell` borrow BEFORE dropping
