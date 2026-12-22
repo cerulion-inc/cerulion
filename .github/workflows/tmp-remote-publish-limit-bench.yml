@@ -1,60 +1,262 @@
 name: tmp-remote-publish-limit-bench
 
+# Throwaway bench for the remote publish limit branch. Runs on every push to
+# this branch (workflow_dispatch only works for files on the default branch).
 on:
-  workflow_dispatch:
+  push:
+    branches: [tmp/remote-publish-limit]
+
+permissions:
+  contents: read
 
 defaults:
   run:
     shell: bash
 
+env:
+  CARGO_TERM_COLOR: never
+  RELEASED_TARBALL: cerulion-2.2.0-x86_64-unknown-linux-gnu.tar.gz
+  RELEASED_SHA256: 864bb2acaacf622f97302ea6b83283f83a7991de84d9f643557a5aa0602f7f30
+
 jobs:
-  verify-and-bench:
+  bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: 1.95.0
+          components: clippy
 
-      - name: Unit and integration tests (cerud + cerulion_remoted)
+      - name: Prepare logs
+        run: mkdir -p bench-logs
+
+      - name: Format, added lines, public surface, AGENTS.md
+        id: checks
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          mkdir -p bench-logs
-          cargo test -p cerud --lib 2>&1 | tee bench-logs/cerud-lib.log
-          cargo test -p cerulion_remoted --lib act_verbs 2>&1 | tee bench-logs/remoted-act-verbs-lib.log
-          cargo test -p cerulion_remoted --test act_verbs_test --test remote_publish_limit_test --test ops_test 2>&1 | tee bench-logs/remoted-integration.log
-          grep -E "test result: ok\." bench-logs/remoted-act-verbs-lib.log
-          grep -E "test result: ok\." bench-logs/remoted-integration.log
+          set -uo pipefail
+          rc=0
+          cargo fmt --all -- --check > bench-logs/checks.log 2>&1 || rc=1
+          python3 tools/scripts/check_added_lines.py --base origin/main >> bench-logs/checks.log 2>&1 || rc=1
+          bash tools/scripts/check_public_surface.sh >> bench-logs/checks.log 2>&1 || rc=1
+          bash tools/scripts/check_agents_md.sh >> bench-logs/checks.log 2>&1 || rc=1
+          cat bench-logs/checks.log
+          exit $rc
+
+      - name: Clippy -D warnings (cerud, cerulion_remoted, cerulion_msgio, cerulion_cli)
+        id: clippy
+        continue-on-error: true
+        run: |
+          cargo clippy -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli --all-targets -- -D warnings 2>&1 | tee bench-logs/clippy.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Failing-first tests on the commits that add them
+        id: failing_first
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          rc=0
+          : > bench-logs/failing-first.log
+          tests_only=$(git log --format='%H %s' HEAD | grep -F 'add failing tests for remote publish 500 ms limit' | awk '{print $1}')
+          pacing_test=$(git log --format='%H %s' HEAD | grep -F 'add failing test for frame pacing after a slow client probe' | awk '{print $1}')
+          if [ -z "$tests_only" ] || [ -z "$pacing_test" ]; then
+            echo "could not find the tests-only commits" | tee -a bench-logs/failing-first.log
+            exit 1
+          fi
+          git worktree add --detach ../tests-only "$tests_only"
+          git worktree add --detach ../pacing-test "$pacing_test"
+
+          # The named test must run and FAIL on the commit that adds it.
+          expect_fail() {
+            local dir=$1 log=$2 name=$3; shift 3
+            (cd "$dir" && cargo test "$@" "$name" -- --nocapture) > "$log" 2>&1
+            local status=$?
+            if ! grep -q "^test .*$name \.\.\." "$log"; then
+              echo "DID NOT RUN (build or filter problem): $name" | tee -a bench-logs/failing-first.log
+              rc=1
+            elif [ $status -eq 0 ]; then
+              echo "UNEXPECTED PASS: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
+              rc=1
+            else
+              echo "failed as expected: $name on $(basename "$dir")" | tee -a bench-logs/failing-first.log
+            fi
+            grep -E "panicked at|assertion|gaps_ms" "$log" | head -6 >> bench-logs/failing-first.log || true
+          }
+
+          expect_fail ../tests-only bench-logs/ff-refuse.log remote_publish_refuses_spans_over_500ms_with_actionable_text -p cerulion_remoted --lib
+          expect_fail ../tests-only bench-logs/ff-close-wait.log remote_publish_connection_close_during_wait_publishes_zero_frames -p cerulion_remoted --test remote_publish_limit_test
+          expect_fail ../tests-only bench-logs/ff-close-mid.log remote_publish_connection_close_mid_publish_stops_before_completion -p cerulion_remoted --test remote_publish_limit_test
+          expect_fail ../pacing-test bench-logs/ff-pacing.log frames_after_a_slow_client_probe_keep_their_rate_on_both_transports -p cerulion_remoted --lib
+          cat bench-logs/failing-first.log
+          exit $rc
+
+      - name: Unit and integration tests
+        id: tests
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          rc=0
+          expect_ok() {
+            local log=$1; shift
+            cargo test "$@" > "$log" 2>&1
+            local status=$?
+            cat "$log"
+            if [ $status -ne 0 ]; then rc=1; fi
+            if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$log"; then
+              echo "no passing test result in $log"; rc=1
+            fi
+            if grep -Eq '^test result: FAILED' "$log"; then rc=1; fi
+          }
+          expect_ok bench-logs/cerud-lib.log -p cerud --lib
+          expect_ok bench-logs/cerud-server.log -p cerud --test server_e2e_test
+          expect_ok bench-logs/msgio-lib.log -p cerulion_msgio --lib
+          expect_ok bench-logs/msgio-publish.log -p cerulion_msgio --test publish_connected_wait_iox2_test
+          expect_ok bench-logs/remoted-lib.log -p cerulion_remoted --lib
+          expect_ok bench-logs/remoted-act.log -p cerulion_remoted --test act_verbs_test
+          expect_ok bench-logs/remoted-limit.log -p cerulion_remoted --test remote_publish_limit_test
+          exit $rc
 
       - name: Overshoot measurement (idle and loaded)
+        id: overshoot
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          cargo test -p cerulion_remoted --lib measure_exact_500ms_overshoot_idle_and_loaded -- --ignored --nocapture 2>&1 | tee bench-logs/overshoot.log
-          grep -q "measure_exact_500ms_overshoot_idle_and_loaded ... ok" bench-logs/overshoot.log
+          set -uo pipefail
+          cargo test -p cerulion_remoted --lib measure_exact_500ms_overshoot_idle_and_loaded -- --ignored --nocapture > bench-logs/overshoot.log 2>&1
+          status=$?
+          cat bench-logs/overshoot.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/overshoot.log || status=1
+          exit $status
 
-      - name: Link, e-stop, MCP-style, and delay/loss false-refusal bench
+      - name: Link bench (cuts, e-stop, delay and loss, ops client)
+        id: link
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture 2>&1 | tee bench-logs/link-bench.log
-          PASSED=$(grep -c "\.\.\. ok$" bench-logs/link-bench.log || true)
-          echo "Bench tests passed: ${PASSED}"
-          test "${PASSED}" -eq 4
+          set -uo pipefail
+          cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture --test-threads=1 > bench-logs/link-bench.log 2>&1
+          status=$?
+          cat bench-logs/link-bench.log
+          grep -Eq '^test result: ok\. 4 passed; 0 failed' bench-logs/link-bench.log || status=1
+          runs=$(grep -c '^\[bench\] case=' bench-logs/link-bench.log || true)
+          echo "link bench case runs: $runs"
+          # 5 cut cases x 3 + 2 e-stop cases x 3 + 3 ops-client runs.
+          [ "$runs" -eq 24 ] || status=1
+          exit $status
 
-      - name: Process-lifecycle bench (Ctrl+C, SIGKILL group vs parent-only) and v2.2.0 client check
+      - name: Build binaries and fetch the released 2.2.0 client
+        id: build
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          cargo build -p cerulion_cli -p cerulion_connectd -p cerulion_remoted 2>&1 | tee bench-logs/build-bins.log
-          echo "Built target/debug/{cerulion,cerulion-connectd,cerulion-remoted} for CLI/v2.2.0 matrix." | tee -a bench-logs/process-bench.log
-          if command -v gh >/dev/null 2>&1; then
-            mkdir -p /tmp/v220
-            gh release download v2.2.0 --repo cerulion-inc/cerulion --pattern '*linux*x86_64*' --dir /tmp/v220 || true
-            ls -la /tmp/v220 | tee -a bench-logs/process-bench.log
+          set -uo pipefail
+          rc=0
+          cargo build -p cerulion_cli -p cerulion_connectd -p cerulion_remoted 2>&1 | tee bench-logs/build-bins.log || rc=1
+          mkdir -p ../released
+          curl -fsSL -o "../released/$RELEASED_TARBALL" "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/$RELEASED_TARBALL" || rc=1
+          if [ -f "../released/$RELEASED_TARBALL" ]; then
+            echo "$RELEASED_SHA256  ../released/$RELEASED_TARBALL" | sha256sum -c - || rc=1
+            tar xzf "../released/$RELEASED_TARBALL" -C ../released || rc=1
+            "../released/cerulion-2.2.0-x86_64-unknown-linux-gnu/cerulion" --version || rc=1
+          else
+            rc=1
           fi
+          exit $rc
+
+      - name: Process-lifecycle bench with real clients
+        id: process
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          export BENCH_CLI_NEW="$PWD/target/debug/cerulion"
+          export BENCH_CONNECTD_NEW="$PWD/target/debug/cerulion-connectd"
+          export BENCH_RELEASED_DIR="$PWD/../released/cerulion-2.2.0-x86_64-unknown-linux-gnu"
+          cargo test -p cerulion_remoted --test remote_publish_process_bench_test -- --ignored --nocapture --test-threads=1 > bench-logs/process-bench.log 2>&1
+          status=$?
+          cat bench-logs/process-bench.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/process-bench.log || status=1
+          runs=$(grep -c '^\[bench\] case=' bench-logs/process-bench.log || true)
+          echo "process bench case runs: $runs"
+          # 4 clients x 4 cases x 3 runs, plus 2 CLIs x 4 interrupts x 3 runs.
+          [ "$runs" -eq 72 ] || status=1
+          exit $status
+
+      - name: Write job summary
+        if: always()
+        env:
+          O_CHECKS: ${{ steps.checks.outcome }}
+          O_CLIPPY: ${{ steps.clippy.outcome }}
+          O_FAILING: ${{ steps.failing_first.outcome }}
+          O_TESTS: ${{ steps.tests.outcome }}
+          O_OVERSHOOT: ${{ steps.overshoot.outcome }}
+          O_LINK: ${{ steps.link.outcome }}
+          O_BUILD: ${{ steps.build.outcome }}
+          O_PROCESS: ${{ steps.process.outcome }}
+        run: |
+          s=bench-logs/summary.md
+          {
+            echo "## remote publish limit bench"
+            echo
+            echo "| step | result |"
+            echo "|---|---|"
+            echo "| checks | $O_CHECKS |"
+            echo "| clippy -D warnings | $O_CLIPPY |"
+            echo "| failing-first tests | $O_FAILING |"
+            echo "| unit and integration tests | $O_TESTS |"
+            echo "| overshoot | $O_OVERSHOOT |"
+            echo "| link bench | $O_LINK |"
+            echo "| build and 2.2.0 download | $O_BUILD |"
+            echo "| process-lifecycle bench | $O_PROCESS |"
+            echo
+            echo "### test results"
+            echo '```'
+            for f in bench-logs/*.log; do grep -H '^test result:' "$f" || true; done
+            echo '```'
+            echo
+            echo "### failing-first"
+            echo '```'
+            cat bench-logs/failing-first.log 2>/dev/null || echo "not run"
+            echo '```'
+            echo
+            echo "### overshoot"
+            echo '```'
+            grep -vE '^\s*(Compiling|Finished|Running|Blocking)' bench-logs/overshoot.log 2>/dev/null | head -80 || echo "not run"
+            echo '```'
+            echo
+            echo "### link bench"
+            echo '```'
+            grep -E '^\[bench\]' bench-logs/link-bench.log 2>/dev/null || echo "not run"
+            echo '```'
+            echo
+            echo "### process-lifecycle bench"
+            echo '```'
+            grep -E '^\[bench\]' bench-logs/process-bench.log 2>/dev/null || echo "not run"
+            echo '```'
+            echo
+            echo "### not run"
+            echo "- real MCP client (cerulion-mcp): not wired into this workflow. The ops-client bench calls the way an MCP client does, but it is not the MCP client."
+            echo "- relayed link in the in-process link bench: it dials loopback directly. The process bench CLI cases go over the default relays."
+          } > "$s"
+          cat "$s" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload bench logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-publish-limit-bench-logs
           path: bench-logs/
+
+      - name: Fail if any step failed
+        if: always()
+        env:
+          OUTCOMES: ${{ steps.checks.outcome }} ${{ steps.clippy.outcome }} ${{ steps.failing_first.outcome }} ${{ steps.tests.outcome }} ${{ steps.overshoot.outcome }} ${{ steps.link.outcome }} ${{ steps.build.outcome }} ${{ steps.process.outcome }}
+        run: |
+          rc=0
+          for o in $OUTCOMES; do
+            echo "outcome: $o"
+            [ "$o" = "success" ] || rc=1
+          done
+          exit $rc
