@@ -90,14 +90,25 @@ fn locate(file: &str, build_hint: &str) -> PathBuf {
 /// so the staleness check must FAIL loudly rather than pass
 /// vacuously (the stale-binary phantom-pass class this whole helper exists to
 /// close).
-fn newest_rs_mtime(dir: &Path) -> Result<SystemTime, String> {
-    newest_rs_mtime_walk(dir)?
-        .ok_or_else(|| format!("no `.rs` sources found under {}", dir.display()))
+fn newest_src_mtime(dir: &Path) -> Result<SystemTime, String> {
+    newest_src_mtime_walk(dir)?.ok_or_else(|| {
+        format!(
+            "no `.rs`, `.c`, or `.h` sources found under {}",
+            dir.display()
+        )
+    })
 }
 
-/// The recursive walk half: `Ok(None)` = readable but no `.rs` files (fine for
+fn is_source_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("rs" | "c" | "h")
+    )
+}
+
+/// The recursive walk half: `Ok(None)` = readable but no source files (fine for
 /// a subdir; the TOP level turns it into the loud no-sources error above).
-fn newest_rs_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
+fn newest_src_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
     let read =
         std::fs::read_dir(dir).map_err(|e| format!("read_dir({}) failed: {e}", dir.display()))?;
     let mut newest: Option<SystemTime> = None;
@@ -108,11 +119,11 @@ fn newest_rs_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
             .metadata()
             .map_err(|e| format!("metadata of {} unreadable: {e}", path.display()))?;
         let m = if meta.is_dir() {
-            match newest_rs_mtime_walk(&path)? {
+            match newest_src_mtime_walk(&path)? {
                 Some(m) => m,
                 None => continue,
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if is_source_ext(&path) {
             meta.modified()
                 .map_err(|e| format!("mtime of {} unreadable: {e}", path.display()))?
         } else {
@@ -147,13 +158,31 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
         .parent()
         .expect("workspace root")
         .join(crate_dir);
+    assert_fresh_inputs(
+        bin,
+        &root.join("src"),
+        &root.join("Cargo.toml"),
+        &root.join("build.rs"),
+        build_hint,
+    );
+}
+
+/// The freshness comparison over one crate's inputs: its `src/` directory, its
+/// `Cargo.toml`, and its `build.rs` (checked only when present).
+fn assert_fresh_inputs(
+    bin: &Path,
+    src_dir: &Path,
+    manifest: &Path,
+    build_rs: &Path,
+    build_hint: &str,
+) {
     let bin_m = bin
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or_else(|e| panic!("cannot read mtime of built artifact {}: {e}", bin.display()));
 
-    // Newest of: every `.rs` under `src/`, `Cargo.toml`, and `build.rs` if present.
-    let mut newest = newest_rs_mtime(&root.join("src")).unwrap_or_else(|e| {
+    // Newest of: every `.rs`, `.c`, and `.h` under `src/`, `Cargo.toml`, and `build.rs` if present.
+    let mut newest = newest_src_mtime(src_dir).unwrap_or_else(|e| {
         panic!(
             "cannot establish artifact `{}` freshness: {e}",
             bin.display()
@@ -161,7 +190,6 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
     });
     // Cargo.toml is REQUIRED — a crate without a manifest is a harness bug, not a
     // silent skip.
-    let manifest = root.join("Cargo.toml");
     let manifest_m = manifest
         .metadata()
         .and_then(|m| m.modified())
@@ -171,7 +199,6 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
     // maps metadata ERRORS to false (the same fail-open class the directory
     // check already closes — an unreadable build.rs would silently skip), so stat it directly
     // and fail loudly on anything but a genuine NotFound.
-    let build_rs = root.join("build.rs");
     match build_rs.metadata() {
         Ok(m) => {
             let build_m = m
@@ -185,10 +212,12 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
 
     assert!(
         newest <= bin_m,
-        "artifact `{}` is STALE — a source or manifest input under {} was edited after it \
-         was built. Rebuild: {build_hint}",
+        "artifact `{}` is STALE: `{}`, `{}` or `{}` was edited after it was built. \
+         Rebuild: {build_hint}",
         bin.display(),
-        root.display()
+        src_dir.display(),
+        manifest.display(),
+        build_rs.display()
     );
 }
 
@@ -470,8 +499,8 @@ fn assert_completed(run: &Run, probe: &str) {
     );
     assert!(
         run.ok,
-        "probe `{probe}` exited nonzero\nstderr:\n{}",
-        run.stderr
+        "probe `{probe}` exited nonzero\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        run.stdout, run.stderr
     );
 }
 
@@ -799,5 +828,413 @@ fn the_load_breadcrumb_names_the_abi_version_on_stderr() {
         run.stderr.contains(&want),
         "breadcrumb {want:?} not on stderr:\n{}",
         run.stderr
+    );
+}
+
+const TLS_RESIZE_DSO_COUNT: usize = 20;
+const INTERPOSED_ENTRY_POINTS: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "memalign",
+    "aligned_alloc",
+    "posix_memalign",
+    "reallocarray",
+    "malloc_usable_size",
+];
+
+struct TlsResizeFixture {
+    bin: PathBuf,
+    dso_dir: PathBuf,
+}
+
+fn tls_resize_fixture() -> &'static TlsResizeFixture {
+    static FIXTURE: std::sync::OnceLock<TlsResizeFixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_tls_repro_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tls_resize fixture dir");
+
+        for i in 1..=TLS_RESIZE_DSO_COUNT {
+            let src = dir.join(format!("tls_repro_{i}.c"));
+            let so = dir.join(format!("tls_repro_{i}.so"));
+            std::fs::write(
+                &src,
+                format!(
+                    "__thread int tls_v_{i} = {i};\nint get_{i}(void) {{ return tls_v_{i}; }}\n"
+                ),
+            )
+            .expect("write tls DSO source");
+            let out = Command::new("cc")
+                .args(["-shared", "-fPIC", "-O2"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&so)
+                .output()
+                .expect("compile tls DSO with cc");
+            assert!(
+                out.status.success(),
+                "tls DSO {i} did not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls_resize_repro.c");
+        let bin = dir.join("tls_resize_repro");
+        let out = Command::new("cc")
+            .args(["-O0", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-ldl")
+            .output()
+            .expect("compile tls_resize_repro fixture with cc");
+        assert!(
+            out.status.success(),
+            "tls_resize_repro fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        TlsResizeFixture { bin, dso_dir: dir }
+    })
+}
+
+fn run_tls_fixture(args: &[&str], ld_preload: Option<&Path>) -> Run {
+    let fixture = tls_resize_fixture();
+    let mut cmd = Command::new(&fixture.bin);
+    cmd.args(args)
+        .env_remove("LD_PRELOAD")
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(so) = ld_preload {
+        cmd.env("LD_PRELOAD", so);
+    }
+    let mut child = cmd.spawn().expect("spawn tls_resize_repro");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait tls_resize_repro")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tls_resize_repro {args:?} did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("drain tls_resize_repro");
+    Run {
+        stdout: String::from_utf8(output.stdout).expect("tls_resize_repro stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("tls_resize_repro stderr UTF-8"),
+        ok: output.status.success(),
+    }
+}
+
+fn assert_tls_resize_all_entries(mode: &str) {
+    let fixture = tls_resize_fixture();
+    let hook = hook_so();
+    let count = TLS_RESIZE_DSO_COUNT.to_string();
+    let dso_dir = fixture.dso_dir.to_str().expect("dso_dir UTF-8");
+
+    for &entry in INTERPOSED_ENTRY_POINTS {
+        let args = ["resize", mode, entry, count.as_str(), dso_dir];
+        let control = run_tls_fixture(&args, None);
+        assert_completed(&control, &format!("tls_resize/{mode}/{entry}/no-hook"));
+        control.assert_fact("tls_resize_ok", "1");
+
+        let preloaded = run_tls_fixture(&args, Some(&hook));
+        assert_completed(&preloaded, &format!("tls_resize/{mode}/{entry}/with-hook"));
+        preloaded.assert_fact("tls_resize_ok", "1");
+    }
+}
+
+/// Regression: dlopening enough TLS-bearing shared libraries to force glibc's
+/// DTV resize must not recurse through __tls_get_addr / TLSDESC into our
+/// interposed allocator on the main thread for any hooked entry point.
+#[test]
+fn dlopen_tls_resize_survives_all_interposed_entry_points_on_main_thread() {
+    assert_tls_resize_all_entries("main");
+}
+
+/// Same regression on a worker thread that already existed before the dlopens
+/// (its DTV is still at the pre-dlopen generation when it invokes the hook).
+#[test]
+fn dlopen_tls_resize_survives_all_interposed_entry_points_on_preexisting_worker_thread() {
+    assert_tls_resize_all_entries("worker");
+}
+
+/// Late dlopen of libcerulion_heaphook.so (instead of LD_PRELOAD) must either
+/// succeed or fail with the dynamic loader's own dlerror, never crash.
+#[test]
+fn late_dlopen_of_heaphook_succeeds_or_fails_cleanly_without_crashing() {
+    let hook = hook_so();
+    let hook_str = hook.to_str().expect("hook_so UTF-8");
+    let run = run_tls_fixture(&["late_dlopen", hook_str], None);
+    assert_completed(&run, "late_dlopen");
+    match run.fact("dlopen_ok") {
+        Some("1") => {}
+        Some("0") => {
+            let err = run.fact("dlopen_err").unwrap_or("");
+            assert!(
+                !err.is_empty(),
+                "late dlopen returned NULL without a loader error string:\n{}",
+                run.stdout
+            );
+        }
+        other => panic!("unexpected dlopen_ok fact {other:?}:\n{}", run.stdout),
+    }
+}
+
+fn window_lifecycle_bin() -> &'static PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_window_lifecycle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create window lifecycle dir");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/window_lifecycle.c");
+        let bin = dir.join("window_lifecycle");
+        let out = Command::new("cc")
+            .args(["-O0", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-ldl")
+            .output()
+            .expect("compile window_lifecycle fixture with cc");
+        assert!(
+            out.status.success(),
+            "window_lifecycle fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        bin
+    })
+}
+
+fn run_window_lifecycle(mode: &str) -> Run {
+    let hook = hook_so();
+    let mut child = Command::new(window_lifecycle_bin())
+        .arg(mode)
+        .env("LD_PRELOAD", &hook)
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn window_lifecycle");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait window_lifecycle")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("window_lifecycle {mode} did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("drain window_lifecycle");
+    Run {
+        stdout: String::from_utf8(output.stdout).expect("window_lifecycle stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("window_lifecycle stderr UTF-8"),
+        ok: output.status.success(),
+    }
+}
+
+/// A thread that never armed a window exits without a registered destructor
+/// and without crashing a later allocation.
+#[test]
+fn thread_that_never_armed_a_window_exits_cleanly() {
+    let run = run_window_lifecycle("never_armed");
+    assert_completed(&run, "never_armed");
+    run.assert_fact("never_armed_ok", "1");
+}
+
+/// A thread that exits with its window still armed drops the ledger in the
+/// pthread destructor and the process keeps allocating.
+#[test]
+fn thread_exit_with_an_armed_window_drops_the_ledger_without_crashing() {
+    let run = run_window_lifecycle("thread_exit");
+    assert_completed(&run, "thread_exit");
+    run.assert_fact("thread_exit_armed_ok", "1");
+}
+
+/// Disarm runs on the calling thread only. A worker disarm must not take the
+/// main thread's armed window.
+#[test]
+fn disarm_on_another_thread_leaves_this_threads_window_armed() {
+    let run = run_window_lifecycle("cross_thread");
+    assert_completed(&run, "cross_thread");
+    run.assert_fact("cross_main_in", "1");
+    run.assert_fact("cross_worker_disarm_rc", "-2");
+    run.assert_fact("cross_main_still_armed", "1");
+    run.assert_fact("cross_main_disarm_rc", "0");
+}
+
+/// Fork while armed, then a thread exit in the child, must not crash and must
+/// not keep the inherited window.
+#[test]
+fn fork_child_clears_an_armed_window_and_survives_thread_exit() {
+    let run = run_window_lifecycle("fork");
+    assert_completed(&run, "fork");
+    run.assert_fact("fork_child_ok", "1");
+}
+
+fn dtor_order_helper_so() -> &'static PathBuf {
+    static LIB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_dtor_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dtor order dir");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dtor_order_lib.c");
+        let lib = dir.join("dtor_order_helper.so");
+        let out = Command::new("cc")
+            .args([
+                "-shared", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror", "-pthread",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&lib)
+            .arg("-ldl")
+            .output()
+            .expect("compile dtor_order_lib fixture with cc");
+        assert!(
+            out.status.success(),
+            "dtor_order_lib fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        lib
+    })
+}
+
+/// Other libraries' pthread destructors running both before and after
+/// heaphook's own destructor can allocate and free safely, and nothing can
+/// re-arm a window after heaphook's destructor has run.
+#[test]
+fn other_library_destructors_running_before_and_after_heaphook_can_allocate_and_free() {
+    // glibc runs preloaded .init_array constructors in reverse LD_PRELOAD order,
+    // so placing the helper after the hook creates early_key before DTOR_KEY.
+    let preload = format!(
+        "{}:{}",
+        hook_so().display(),
+        dtor_order_helper_so().display()
+    );
+    let mut child = Command::new(window_lifecycle_bin())
+        .arg("dtor_order")
+        .env("LD_PRELOAD", &preload)
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn window_lifecycle dtor_order");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait window_lifecycle dtor_order")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("window_lifecycle dtor_order did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("drain window_lifecycle dtor_order");
+    let run = Run {
+        stdout: String::from_utf8(output.stdout).expect("dtor_order stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("dtor_order stderr UTF-8"),
+        ok: output.status.success(),
+    };
+    assert_completed(&run, "dtor_order");
+    run.assert_fact("early_ran", "1");
+    run.assert_fact("late_ran", "1");
+    run.assert_fact("before_count", "1");
+    run.assert_fact("after_count", "1");
+    run.assert_fact("after_rearm_blocked", "1");
+}
+
+/// A thread that armed (and disarmed) a window, then registers enough segments
+/// from a later pthread key destructor to force registry/quarantine table
+/// growth, must not deadlock when freeing the old backing buffers.
+#[test]
+fn late_destructor_registering_segments_does_not_deadlock() {
+    let run = run_window_lifecycle("late_register");
+    assert_completed(&run, "late_register");
+    run.assert_fact("late_reg_ran", "1");
+    run.assert_fact("late_reg_rearm_blocked", "1");
+    run.assert_fact("late_reg_ok", "1");
+}
+
+/// Editing a C source under `src/` (such as `src/tls_ie.c`) must make
+/// the freshness check reject a binary built before that edit.
+#[test]
+fn assert_fresh_rejects_newer_c_source() {
+    let dir = std::env::temp_dir().join(format!(
+        "heaphook_assert_fresh_c_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("create temp src dir");
+    let manifest = dir.join("Cargo.toml");
+    let build_rs = dir.join("build.rs");
+    let lib_rs = src.join("lib.rs");
+    let tls_c = src.join("tls_ie.c");
+    let bin = dir.join("libfake.so");
+    std::fs::write(&manifest, "[package]\nname = \"t\"\n").expect("write Cargo.toml");
+    std::fs::write(&build_rs, "").expect("write build.rs");
+    std::fs::write(&lib_rs, "").expect("write lib.rs");
+    std::fs::write(&tls_c, "int x = 0;\n").expect("write tls_ie.c");
+    std::fs::write(&bin, b"old").expect("write fake bin");
+
+    // Explicit mtimes, no sleep: every input except the C source is older than
+    // the binary, so only the C source can make the check fail.
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_mtime = |path: &Path, t: SystemTime| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(t))
+            .unwrap_or_else(|e| panic!("set mtime of {}: {e}", path.display()));
+    };
+    for path in [&manifest, &build_rs, &lib_rs, &tls_c] {
+        set_mtime(path, base);
+    }
+    set_mtime(&bin, base + Duration::from_secs(100));
+    let check = || {
+        std::panic::catch_unwind(|| {
+            assert_fresh_inputs(
+                &bin,
+                &src,
+                &manifest,
+                &build_rs,
+                "cargo build -p cerulion_heaphook",
+            );
+        })
+    };
+
+    // Control: with the C source older than the binary too, the tree is fresh.
+    if let Err(e) = check() {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::panic::resume_unwind(e);
+    }
+
+    set_mtime(&tls_c, base + Duration::from_secs(200));
+    let res = check();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = res.expect_err("the freshness check must reject a binary older than src/tls_ie.c");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("is STALE"),
+        "expected STALE panic message, got: {msg}"
     );
 }

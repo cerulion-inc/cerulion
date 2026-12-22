@@ -934,6 +934,18 @@ impl BagReader {
         &self.data
     }
 
+    /// The writer library named in the MCAP header, if readable.
+    pub fn header_library(&self) -> Option<String> {
+        match mcap::read::LinearReader::new(self.bytes())
+            .ok()?
+            .next()?
+            .ok()?
+        {
+            mcap::records::Record::Header(header) => Some(header.library),
+            _ => None,
+        }
+    }
+
     /// Resolve one [`FrameSpan`] (from [`user_message_index`](Self::user_message_index))
     /// to its borrowed frame bytes: a slice into the memory map with no copy for
     /// uncompressed bags, a slice of the lazily decompressed Zstd chunk arena
