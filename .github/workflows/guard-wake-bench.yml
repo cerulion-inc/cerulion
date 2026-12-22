@@ -31,6 +31,8 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - name: bench
         run: |
           set -euo pipefail
