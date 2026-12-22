@@ -1,0 +1,107 @@
+name: Nav2 combined 1024 ulimit check (5 Humble + 5 Jazzy)
+
+on:
+  push:
+    branches: [tmp/nav2-combined-1024]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  nav2-1024:
+    name: Nav2 5 runs at ulimit -n 1024 on ${{ matrix.distro }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    container:
+      image: ros:${{ matrix.distro }}-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build toolchain, Nav2 sim, RViz2, Xvfb
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ "${{ matrix.distro }}" = "humble" ]; then
+            NAV2_PKGS="ros-humble-nav2-bringup ros-humble-turtlebot3-gazebo ros-humble-turtlebot3-simulations ros-humble-rviz2"
+          else
+            NAV2_PKGS="ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-rviz2"
+          fi
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential cmake curl ca-certificates git clang libclang-dev \
+            pkg-config procps python3 xvfb libgl1-mesa-dri $NAV2_PKGS
+          mkdir -p logs
+          cp .github/nav2-1024/nav2_goal_runner.py /tmp/nav2_goal_runner.py
+          cp .github/nav2-1024/v220_peer.py /tmp/v220_peer.py
+          cp .github/nav2-1024/run_nav2_1024.sh /tmp/run_nav2_1024.sh
+          chmod +x /tmp/nav2_goal_runner.py /tmp/v220_peer.py /tmp/run_nav2_1024.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Build combined rmw_cerulion, cerulion_heaphook, cerulion_cli and v2.2.0 peer
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
+          export PATH="$HOME/.cargo/bin:$PATH"
+          IOX_WANT=0a3c19bc498205e4668a10ac2f8471bf82ce6720
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "tree: $(git rev-parse 'HEAD^{tree}')"
+            grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | sort | uniq -c
+            bad=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | grep -vc "rev=$IOX_WANT" || true)
+            n=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | wc -l)
+            if [ "$n" -eq 0 ] || [ "$bad" -ne 0 ]; then
+              echo "FATAL: Cargo.lock has $n iceoryx2 git sources, $bad not at $IOX_WANT"
+              exit 1
+            fi
+            export CERULION_RMW_EXPECT_BINDINGS=system
+            cargo build --locked --release -p rmw_cerulion -p cerulion_heaphook -p cerulion_cli -v > logs/build-combined.log 2>&1 || { tail -40 logs/build-combined.log; exit 1; }
+            if grep -q 'VENDORED bindings' logs/build-combined.log; then echo "FATAL: vendored bindings"; exit 1; fi
+            mkdir -p /tmp/prefix_fix/bin /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport
+            cp target/release/cerulion /tmp/prefix_fix/bin/cerulion
+            cp target/release/librmw_cerulion.so /tmp/prefix_fix/bin/librmw_cerulion.so
+            cp target/release/libcerulion_heaphook.so /tmp/prefix_fix/bin/libcerulion_heaphook.so
+            touch /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
+            sha256sum /tmp/prefix_fix/bin/* | tee logs/bins-sha256.txt
+
+            # Build v2.2.0 librmw_cerulion.so for the 2.2.0 peer process
+            git worktree add -f --detach /tmp/wt_220 v2.2.0
+            (
+              cd /tmp/wt_220
+              export CERULION_RMW_EXPECT_BINDINGS=system
+              cargo build --locked --release -p rmw_cerulion > "$GITHUB_WORKSPACE/logs/build-v220.log" 2>&1
+            )
+            mkdir -p /tmp/prefix_220/lib /tmp/prefix_220/share/ament_index/resource_index/rmw_typesupport
+            cp /tmp/wt_220/target/release/librmw_cerulion.so /tmp/prefix_220/lib/librmw_cerulion.so
+            touch /tmp/prefix_220/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
+            git worktree remove --force /tmp/wt_220
+          } 2>&1 | tee logs/build-summary.txt
+
+      - name: Run 5 Nav2 runs at hard+soft ulimit -n 1024 (preload ON)
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
+          MAX_REPLACEMENTS=3 bash /tmp/run_nav2_1024.sh "${{ matrix.distro }}" logs 5
+
+      - name: Upload Nav2 1024 logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav2-1024-${{ matrix.distro }}-logs
+          path: logs/
