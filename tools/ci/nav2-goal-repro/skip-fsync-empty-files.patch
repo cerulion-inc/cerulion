@@ -1,0 +1,42 @@
+From 0a331aef59845636f896d439afaa78c8dfad5d2a Mon Sep 17 00:00:00 2001
+From: Raveen Kariyawasam <53233673+raveenk9696@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:03:58 -0800
+Subject: [PATCH] perf(static_storage): skip fsync for empty files
+
+---
+ iceoryx2-cal/src/static_storage/file.rs | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/iceoryx2-cal/src/static_storage/file.rs b/iceoryx2-cal/src/static_storage/file.rs
+index 01edb933c..443e3711e 100644
+--- a/iceoryx2-cal/src/static_storage/file.rs
++++ b/iceoryx2-cal/src/static_storage/file.rs
+@@ -176,15 +176,18 @@ impl StaticStorageLocked<Storage> for Locked {
+                 msg, contents.len(), bytes_written);
+         }
+ 
+-        match self.static_storage.view.file.sync_all() {
+-            Ok(()) => (),
+-            Err(FileSyncError::Interrupt) => {
+-                fail!(from self, with StaticStorageUnlockError::Interrupt,
++        // bytes_written equals contents.len() here; 0 means an empty file (the tag files).
++        if bytes_written != 0 {
++            match self.static_storage.view.file.sync_all() {
++                Ok(()) => (),
++                Err(FileSyncError::Interrupt) => {
++                    fail!(from self, with StaticStorageUnlockError::Interrupt,
+                     "{} since an interrupt signal was raised while syncing the underlying file.", msg);
+-            }
+-            Err(e) => {
+-                fail!(from self, with StaticStorageUnlockError::InternalError,
++                }
++                Err(e) => {
++                    fail!(from self, with StaticStorageUnlockError::InternalError,
+                     "{} due to an unknown failure while syncing the underlying file. [{e:?}]", msg);
++                }
+             }
+         }
+ 
+-- 
+2.47.3
+

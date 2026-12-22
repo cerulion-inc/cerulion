@@ -944,14 +944,86 @@ def run_trace_11k(bin_path: str, out_dir: Path, fix_lib: str, nofsync_so: str,
         Path("/tmp/bg_fsync_stress.dat").unlink(missing_ok=True)
 
 
+
+
+def run_skip_empty(bin_path: str, out_dir: Path, fix_lib: str, skip_lib: str,
+                   nofsync_so: str, pairs: int, nofsync_procs: int, machine: str) -> None:
+    """Untraced: fix alternating with fix_skip_empty (pairs x 5 first replies each),
+    then fix_nofsync (nofsync_procs x 5). Same program/disk as fix-11k in run 51026717261."""
+    require_lib(fix_lib, "CERULION_EXTRA_LIB")
+    require_lib(skip_lib, "CERULION_SKIP_EMPTY_LIB")
+    if not Path(nofsync_so).is_file():
+        raise RuntimeError(f"REQUIRED libnofsync.so missing: {nofsync_so}")
+
+    def safe_cmd(cmd):
+        try:
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=5).stdout.strip()
+        except Exception as e:
+            return f"err:{e}"
+
+    cpu_model = ""
+    for l in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+        if l.startswith("model name"):
+            cpu_model = l.split(":", 1)[1].strip()
+            break
+    host = {
+        "machine": machine, "cpu_model": cpu_model, "nproc": os.cpu_count(),
+        "findmnt_tmp": findmnt_info("/tmp"),
+        "lsblk": safe_cmd(["lsblk", "-o", "NAME,TYPE,SIZE,ROTA,MODEL,MOUNTPOINT"]),
+        "runner_name": os.environ.get("RUNNER_NAME", ""),
+        "pairs": pairs, "nofsync_procs": nofsync_procs,
+    }
+    (out_dir / f"host_info_m{machine}.json").write_text(json.dumps(host, indent=2))
+    print(f"=== SKIP-EMPTY m{machine}: pairs={pairs} nofsync_procs={nofsync_procs} cpu={cpu_model} ===", flush=True)
+
+    manifest = []
+
+    def one(label: str, lib: str, extra: dict, t: int) -> None:
+        set_iox2_root("disk")
+        env = make_env("rmw_cerulion", lib, extra)
+        t_start = time.time()
+        rc = None
+        timed_out = False
+        try:
+            p = subprocess.run(
+                [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+                 "--clients", "5", "--goals", "2", "--timeout-ms", "5000"],
+                env=env, text=True, capture_output=True, timeout=180,
+            )
+            out_s, err_s, rc = p.stdout, p.stderr, p.returncode
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            out_s = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            err_s = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        tag = f"m{machine}_{label}_t{t}"
+        (out_dir / f"{tag}.stdout.log").write_text(out_s)
+        (out_dir / f"{tag}.stderr.log").write_text(err_s)
+        g1 = sum(1 for l in out_s.splitlines() if l.startswith("GOAL ") and " g=1 " in l)
+        manifest.append({"machine": machine, "label": label, "t": t, "rc": rc, "timed_out": timed_out,
+                         "g1_lines": g1, "wall_s": round(time.time() - t_start, 2),
+                         "nofsync_stats": "[NOFSYNC_STATS]" in err_s, "started": t_start})
+        (out_dir / f"manifest_m{machine}.json").write_text(json.dumps(manifest, indent=1))
+
+    for i in range(pairs):
+        one("fix", fix_lib, {}, i)
+        one("fix_skip_empty", skip_lib, {}, i)
+        if (i + 1) % 10 == 0:
+            print(f"  pairs {i + 1}/{pairs} ({cpu_load_str()})", flush=True)
+    for j in range(nofsync_procs):
+        one("fix_nofsync", fix_lib, {"LD_PRELOAD": nofsync_so}, j)
+    print(f"  done m{machine}: {len(manifest)} processes", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "fix-schedstat", "trace-11k", "leftover-service", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "fix-schedstat", "trace-11k", "skip-empty", "leftover-service", "smoke"], default="11k")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--shard", default="0")
     ap.add_argument("--machine", default="0")
+    ap.add_argument("--pairs", type=int, default=25)
+    ap.add_argument("--nofsync-procs", type=int, default=5)
     ap.add_argument("--bg-iters", type=int, default=5)
     ap.add_argument("--ctrl-iters", type=int, default=4)
     args = ap.parse_args()
@@ -968,6 +1040,11 @@ def main():
 
     print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
 
+    if args.suite == "skip-empty":
+        run_skip_empty(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""),
+                       os.environ.get("CERULION_SKIP_EMPTY_LIB", ""), nofsync_so,
+                       args.pairs, args.nofsync_procs, args.machine)
+        return
     if args.suite == "trace-11k":
         run_trace_11k(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""), nofsync_so,
                       args.iters, args.bg_iters, args.ctrl_iters, args.machine)

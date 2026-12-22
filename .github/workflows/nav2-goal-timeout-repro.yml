@@ -13,18 +13,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  trace-11k:
-    name: ${{ matrix.distro }} 11k strace slow-reply trace (machine ${{ matrix.machine }})
+  skip-empty:
+    name: ${{ matrix.distro }} 11k skip-empty untraced (machine ${{ matrix.machine }})
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
         distro: [jazzy, humble]
-        machine: [0, 1]
+        machine: [0]
     container:
       image: ros:${{ matrix.distro }}-ros-base
-      options: --shm-size=4g --cap-add=SYS_PTRACE
+      options: --shm-size=4g
     env:
       ROS_DISTRO: ${{ matrix.distro }}
       CARGO_TERM_COLOR: never
@@ -34,69 +34,73 @@ jobs:
         with:
           fetch-depth: 0
       - name: Configure git safe.directory
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Install toolchain and ROS action packages
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace util-linux \
+            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 util-linux \
             ros-${ROS_DISTRO}-rclcpp-action ros-${ROS_DISTRO}-example-interfaces ros-${ROS_DISTRO}-std-msgs ros-${ROS_DISTRO}-rmw-fastrtps-cpp
       - name: Install Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
           toolchain: stable
-          components: rustfmt
-      - name: Fingerprint distro headers
-        id: headers
+      - name: Build fix 44c3f126 and fix_skip_empty (fork tree check), repro_bin, libnofsync.so
         shell: bash
         run: |
           set -euo pipefail
           set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
-          files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
-          hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
-          echo "hash=$hh" >> "$GITHUB_OUTPUT"
-      - name: Restore cargo cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-
-            cargo-rmw-distros-${{ matrix.distro }}-
-      - name: Build fix/shm-advice-at-mapping (44c3f126), repro_bin, libnofsync.so
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
-          sysctl -w kernel.sched_schedstats=1 2>/dev/null || true
+          mkdir -p /tmp/skip-empty-results /tmp/cer_fix/lib /tmp/cer_skip/lib
           git fetch origin fix/shm-advice-at-mapping
-          FIX_SHA=$(git rev-parse origin/fix/shm-advice-at-mapping)
-          echo "Building fix/shm-advice-at-mapping at $FIX_SHA"
+          FIX_SHA=44c3f126ce0853c40b6651e473e7ceba036405c8
+          git cat-file -e "$FIX_SHA^{commit}"
           git worktree add --detach /tmp/wt-fix "$FIX_SHA"
           git config --global --add safe.directory /tmp/wt-fix
-          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
-          mkdir -p /tmp/cer_fix/lib /tmp/trace-11k-results
+          echo "fix_sha=$(git -C /tmp/wt-fix rev-parse HEAD)" | tee /tmp/skip-empty-results/versions.txt
+          grep -n 'rev=296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8' /tmp/wt-fix/Cargo.lock | tee -a /tmp/skip-empty-results/versions.txt
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
           cp -f target/release/librmw_cerulion.so /tmp/cer_fix/lib/librmw_cerulion.so
-          echo "$FIX_SHA" > /tmp/trace-11k-results/fix_sha.txt
+          SRC=""
+          for d in "$HOME"/.cargo/git/checkouts/iceoryx2-*/296b0dc3*; do
+            [ -d "$d" ] && SRC="$d"
+          done
+          if [ -z "$SRC" ]; then echo "iceoryx2 296b0dc3 checkout not found"; ls -la "$HOME"/.cargo/git/checkouts/; exit 1; fi
+          echo "fork_checkout=$SRC head=$(git -C "$SRC" rev-parse HEAD) tree_before=$(git -C "$SRC" rev-parse 'HEAD^{tree}')" | tee -a /tmp/skip-empty-results/versions.txt
+          test "$(git -C "$SRC" rev-parse HEAD)" = "296b0dc30c2582bdfd11aaaa0cd8f55661ec08d8"
+          git -C "$SRC" status --porcelain | tee -a /tmp/skip-empty-results/versions.txt
+          git -C "$SRC" apply --verbose "$GITHUB_WORKSPACE/tools/ci/nav2-goal-repro/skip-fsync-empty-files.patch"
+          TREE=$(git -C "$SRC" write-tree 2>/dev/null || true)
+          git -C "$SRC" add -A
+          TREE=$(git -C "$SRC" write-tree)
+          echo "fork_tree_after_patch=$TREE" | tee -a /tmp/skip-empty-results/versions.txt
+          if [ "$TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
+            echo "FORK TREE MISMATCH: $TREE"; exit 1
+          fi
+          cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
+          cp -f target/release/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so
+          if cmp -s /tmp/cer_fix/lib/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so; then
+            echo "WARNING: fix and fix_skip_empty libraries are byte-identical" | tee -a /tmp/skip-empty-results/versions.txt
+          else
+            echo "fix and fix_skip_empty libraries differ (patch built in)" | tee -a /tmp/skip-empty-results/versions.txt
+          fi
+          sha256sum /tmp/cer_fix/lib/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so | tee -a /tmp/skip-empty-results/versions.txt
           gcc -shared -fPIC -O2 -o /tmp/libnofsync.so tools/ci/nav2-goal-repro/nofsync.c
           cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/repro-build -j
-      - name: Run 20x5 noload + 4x5 untraced control + 5x5 bgload strace-11k
+      - name: Smoke skip-empty (2 pairs + 1 nofsync process)
         shell: bash
         run: |
           set -euo pipefail
           set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
           ulimit -n 65536 || ulimit -n
-          CERULION_EXTRA_LIB=/tmp/cer_fix/lib NOFSYNC_SO=/tmp/libnofsync.so \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/trace-11k-results \
-              --suite trace-11k --iters 20 --ctrl-iters 4 --bg-iters 5 --machine "${{ matrix.machine }}"
-      - name: Upload results (even on timeout)
+          CERULION_EXTRA_LIB=/tmp/cer_fix/lib CERULION_SKIP_EMPTY_LIB=/tmp/cer_skip/lib NOFSYNC_SO=/tmp/libnofsync.so \
+            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/skip-empty-results \
+              --suite skip-empty --pairs 2 --nofsync-procs 1 --machine "${{ matrix.machine }}"
+          cat /tmp/skip-empty-results/manifest_m${{ matrix.machine }}.json
+      - name: Upload results (even on timeout or failure)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-trace-11k-${{ matrix.distro }}-m${{ matrix.machine }}
-          path: /tmp/trace-11k-results
+          name: nav2-skip-empty-smoke-${{ matrix.distro }}-m${{ matrix.machine }}
+          path: /tmp/skip-empty-results
           retention-days: 3
