@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Run Nav2 action-goal first-reply repro matrix at ~1,000 and ~11,000 iox2 VMAs."""
+"""Run Nav2 action-goal first-reply repro, disk/fsync experiment, strace proof, and leftover-file tests."""
 import argparse
 import json
 import os
 import re
 import resource
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -16,10 +19,33 @@ if target_nofile > soft:
     resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard))
 ULIMIT_N = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
+IOX2_ROOT = Path("/tmp/iceoryx2")
+IOX2_TMPFS_BACKING = Path("/dev/shm/iox2_root_tmpfs")
+
 
 def cpu_load_str() -> str:
     l1, l5, l15 = os.getloadavg()
     return f"loadavg={l1:.2f}/{l5:.2f}/{l15:.2f} cpus={os.cpu_count()}"
+
+
+def read_diskstats_summary() -> str:
+    try:
+        lines = Path("/proc/diskstats").read_text().splitlines()
+        out = []
+        for l in lines:
+            parts = l.split()
+            if len(parts) >= 14 and re.match(r"^(sd[a-z]|vd[a-z]|nvme\d+n\d+)$", parts[2]):
+                # dev: writes_completed, write_ms, io_in_progress, io_ms
+                out.append(f"{parts[2]}:w={parts[7]},wms={parts[10]},ioms={parts[12]}")
+        return " ".join(out)
+    except Exception:
+        return ""
+
+
+def findmnt_info(path: str) -> str:
+    p = subprocess.run(["findmnt", "-T", path, "-o", "TARGET,SOURCE,FSTYPE,OPTIONS", "--noheadings"],
+                       text=True, capture_output=True)
+    return p.stdout.strip() or p.stderr.strip()
 
 
 def make_env(rmw: str, lib_dir: str | None = None, extra: dict | None = None) -> dict:
@@ -47,6 +73,7 @@ def parse_stderr_records(stderr: str) -> dict:
         "wait_wake": [],
         "pub_created": 0,
         "notify_errs": [],
+        "nofsync": None,
     }
     for line in stderr.splitlines():
         if "[REPRO_REQ_SENT]" in line:
@@ -67,7 +94,23 @@ def parse_stderr_records(stderr: str) -> dict:
             recs["pub_created"] += 1
         elif "[REPRO_NOTIFY_ERR]" in line:
             recs["notify_errs"].append(line)
+        elif "[NOFSYNC_STATS]" in line:
+            recs["nofsync"] = parse_kv(line)
     return recs
+
+
+def set_iox2_root(mode: str) -> None:
+    if IOX2_ROOT.is_symlink():
+        IOX2_ROOT.unlink()
+    elif IOX2_ROOT.exists():
+        shutil.rmtree(IOX2_ROOT, ignore_errors=True)
+    if IOX2_TMPFS_BACKING.exists():
+        shutil.rmtree(IOX2_TMPFS_BACKING, ignore_errors=True)
+    if mode == "tmpfs":
+        IOX2_TMPFS_BACKING.mkdir(parents=True, exist_ok=True)
+        IOX2_ROOT.symlink_to(IOX2_TMPFS_BACKING)
+    else:
+        IOX2_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 def run_composed(bin_path: str, out_dir: Path, label: str, env: dict,
@@ -110,100 +153,17 @@ def run_composed(bin_path: str, out_dir: Path, label: str, env: dict,
     }
 
 
-def run_first_calls(bin_path: str, out_dir: Path, label: str, env: dict,
-                    nodes: int, bg_topics: int, repeats: int) -> dict:
-    load_before = cpu_load_str()
-    trials = []
-    for r in range(repeats):
-        p = subprocess.run(
-            [bin_path, "--mode", "first-calls", "--nodes", str(nodes),
-             "--bg-topics", str(bg_topics), "--timeout-ms", "5000"],
-            env=env, text=True, capture_output=True, timeout=240,
-        )
-        (out_dir / f"{label}_t{r}.stderr.log").write_text(p.stderr)
-        (out_dir / f"{label}_t{r}.stdout.log").write_text(p.stdout)
-        if p.returncode != 0:
-            raise RuntimeError(f"[{label} t{r}] exited {p.returncode}: {p.stderr[-500:]}")
-        meta = {}
-        calls = {}
-        for line in p.stdout.splitlines():
-            if line.startswith("META "):
-                meta = parse_kv(line)
-            elif line.startswith("FIRST_CALL "):
-                kv = parse_kv(line)
-                calls[kv["kind"]] = kv
-        recs = parse_stderr_records(p.stderr)
-        if recs["notify_errs"]:
-            raise RuntimeError(f"[{label} t{r}] notify error detected: {recs['notify_errs']}")
-        trials.append({"meta": meta, "calls": calls, "recs": recs, "rc": p.returncode})
-    return {
-        "label": label,
-        "kind": "first-calls",
-        "load_before": load_before,
-        "load_after": cpu_load_str(),
-        "trials": trials,
-    }
-
-
 def med_max(vals: list[int]) -> tuple[int, int]:
-    if not vals:
-        return (0, 0)
-    return (int(statistics.median(vals)), max(vals))
+    return (int(statistics.median(vals)), max(vals)) if vals else (0, 0)
 
 
 def summarize_composed(res: dict) -> dict:
-    g1_all, g1_proc_first, later_rtts = [], [], []
+    g1_all, g1_c1, g1_c25, later_rtts = [], [], [], []
+    over_5ms = 0
     over_20ms = 0
     never_ok = 0
     vmas_l, fds_l = [], []
-    split_keys = [
-        "open_svc_us", "data_pub_us", "notifier_us", "listener_us",
-        "pub_create_us", "read_maps_us", "parse_us", "nohuge_us",
-        "dontfork_us", "madvise_call_us", "write_us", "notify_us",
-        "total_resp_us", "cli_wake_us", "srv_wake_us",
-    ]
-    split = {k: [] for k in split_keys}
-    wake_counts = {"svc": {}, "cli": {}}
-    slow_goals = []
-
-    for ti, t in enumerate(res["trials"]):
-        recs = t["recs"]
-        for w in recs["wait_wake"]:
-            role = w.get("role", "")
-            src = w.get("wake", "unk")
-            if role in wake_counts:
-                wake_counts[role][src] = wake_counts[role].get(src, 0) + 1
-
-        # Collect all lazy first replies in this trial
-        for lr in [x for x in recs["resp"] if x.get("lazy") == "1"]:
-            split["write_us"].append(int(lr["write_us"]))
-            split["notify_us"].append(int(lr["notify_us"]))
-            split["total_resp_us"].append(int(lr["total_us"]))
-            resp_ns = int(lr["mono_ns"])
-            cli_wakes = [int(w["mono_ns"]) for w in recs["wait_wake"]
-                         if w.get("role") == "cli" and int(w["mono_ns"]) >= resp_ns]
-            if cli_wakes:
-                split["cli_wake_us"].append((cli_wakes[0] - resp_ns) // 1000)
-
-        for po in recs["pub_open"]:
-            if "send_goal/reply/" in po.get("topic", ""):
-                split["open_svc_us"].append(int(po["open_svc_us"]))
-        for pf in recs["pub_fin"]:
-            if "send_goal/reply/" in pf.get("topic", ""):
-                for k in ["data_pub_us", "notifier_us", "listener_us", "pub_create_us", "madvise_call_us"]:
-                    if k in pf:
-                        split[k].append(int(pf[k]))
-        for sh in recs["shm"]:
-            for k in ["read_maps_us", "parse_us", "nohuge_us", "dontfork_us"]:
-                if k in sh:
-                    split[k].append(int(sh[k]))
-        if recs["req_sent"]:
-            req_ns = int(recs["req_sent"][0]["mono_ns"])
-            srv_wakes = [int(w["mono_ns"]) for w in recs["wait_wake"]
-                         if w.get("role") == "svc" and int(w["mono_ns"]) >= req_ns]
-            if srv_wakes:
-                split["srv_wake_us"].append((srv_wakes[0] - req_ns) // 1000)
-
+    for t in res["trials"]:
         for g in t["goals"]:
             if g.get("vmas"):
                 vmas_l.append(g["vmas"])
@@ -214,13 +174,15 @@ def summarize_composed(res: dict) -> dict:
             if g["g"] == 1:
                 g1_all.append(g["rtt_us"])
                 if g.get("c", 1) == 1:
-                    g1_proc_first.append(g["rtt_us"])
+                    g1_c1.append(g["rtt_us"])
+                else:
+                    g1_c25.append(g["rtt_us"])
+                if g["rtt_us"] > 5000:
+                    over_5ms += 1
                 if g["rtt_us"] > 20000:
                     over_20ms += 1
-                    slow_goals.append({"trial": ti, "c": g.get("c", 1), "rtt_us": g["rtt_us"]})
             else:
                 later_rtts.append(g["rtt_us"])
-
     return {
         "label": res["label"],
         "n_first": len(g1_all),
@@ -228,46 +190,13 @@ def summarize_composed(res: dict) -> dict:
         "fds": int(statistics.median(fds_l)) if fds_l else 0,
         "g1_med_us": med_max(g1_all)[0],
         "g1_max_us": med_max(g1_all)[1],
-        "g1_proc_med_max": med_max(g1_proc_first),
+        "c1_med_max": med_max(g1_c1),
+        "c25_med_max": med_max(g1_c25),
         "later_med_us": med_max(later_rtts)[0],
         "later_max_us": med_max(later_rtts)[1],
+        "over_5ms": over_5ms,
         "over_20ms": over_20ms,
         "never_ok": never_ok,
-        "split_med_max": {k: med_max(v) for k, v in split.items() if v},
-        "wake_counts": wake_counts,
-        "slow_goals_count": len(slow_goals),
-        "load_before": res["load_before"],
-        "load_after": res["load_after"],
-    }
-
-
-def summarize_first_calls(res: dict) -> dict:
-    vmas_l, fds_l = [], []
-    create_pub, first_pub_call, first_pub_deliv, first_req_send, first_req_rtt = [], [], [], [], []
-    for t in res["trials"]:
-        if "vmas" in t["meta"]:
-            vmas_l.append(int(t["meta"]["vmas"]))
-        if "fds" in t["meta"]:
-            fds_l.append(int(t["meta"]["fds"]))
-        c = t["calls"]
-        if "create_publisher" in c:
-            create_pub.append(int(c["create_publisher"]["dur_us"]))
-        if "first_publish" in c:
-            first_pub_call.append(int(c["first_publish"]["call_us"]))
-            first_pub_deliv.append(int(c["first_publish"]["deliver_us"]))
-        if "first_request" in c:
-            first_req_send.append(int(c["first_request"]["send_us"]))
-            first_req_rtt.append(int(c["first_request"]["rtt_us"]))
-    return {
-        "label": res["label"],
-        "n": len(res["trials"]),
-        "vmas": int(statistics.median(vmas_l)) if vmas_l else 0,
-        "fds": int(statistics.median(fds_l)) if fds_l else 0,
-        "create_publisher_us": med_max(create_pub),
-        "first_publish_call_us": med_max(first_pub_call),
-        "first_publish_deliver_us": med_max(first_pub_deliv),
-        "first_request_send_us": med_max(first_req_send),
-        "first_request_rtt_us": med_max(first_req_rtt),
         "load_before": res["load_before"],
         "load_after": res["load_after"],
     }
@@ -280,11 +209,299 @@ def require_lib(path_str: str, name: str) -> str:
     return path_str
 
 
+def run_disk_exp(bin_path: str, out_dir: Path, main_lib: str, nofsync_so: str, iters: int, shard: str) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    if not Path(nofsync_so).is_file():
+        raise RuntimeError(f"REQUIRED libnofsync.so missing: {nofsync_so}")
+
+    # Record findmnt for both real dir and tmpfs symlink
+    set_iox2_root("disk")
+    mnt_disk = findmnt_info(str(IOX2_ROOT))
+    set_iox2_root("tmpfs")
+    mnt_tmpfs = findmnt_info(str(IOX2_ROOT) + "/")
+    df_out = subprocess.run(["df", "-h", "/tmp", "/dev/shm"], text=True, capture_output=True).stdout.strip()
+    print(f"=== DISK EXPERIMENT shard={shard} iters={iters}/arm ===")
+    print(f"  findmnt disk:  {mnt_disk}")
+    print(f"  findmnt tmpfs: {mnt_tmpfs}")
+    print(f"  df:\n{df_out}", flush=True)
+
+    arms = ["disk", "tmpfs", "disk_nofsync"]
+    records = {a: [] for a in arms}
+
+    for i in range(iters):
+        # Rotate order slightly or keep strict interleaving on same machine
+        for arm in arms:
+            set_iox2_root("tmpfs" if arm == "tmpfs" else "disk")
+            extra = {"CERULION_REPRO_TIMING": "1"}
+            if arm == "disk_nofsync":
+                extra["LD_PRELOAD"] = nofsync_so
+            env = make_env("rmw_cerulion", main_lib, extra)
+            load_b = cpu_load_str()
+            ds_b = read_diskstats_summary()
+            p = subprocess.run(
+                [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "6",
+                 "--clients", "1", "--goals", "2", "--timeout-ms", "5000"],
+                env=env, text=True, capture_output=True, timeout=60,
+            )
+            if p.returncode != 0:
+                raise RuntimeError(f"[disk-exp {arm} i={i}] exited {p.returncode}: {p.stderr[-400:]}")
+            recs = parse_stderr_records(p.stderr)
+            if arm == "disk_nofsync":
+                if not recs["nofsync"] or int(recs["nofsync"].get("fsync", "0")) <= 0:
+                    raise RuntimeError(f"[disk-exp disk_nofsync i={i}] preload did NOT intercept fsync! stats={recs['nofsync']}")
+            g1_rtt = None
+            ok_all = True
+            for l in p.stdout.splitlines():
+                if l.startswith("GOAL "):
+                    kv = {k: int(v) for k, v in parse_kv(l).items()}
+                    if kv["ok"] == 0:
+                        ok_all = False
+                    if kv["g"] == 1:
+                        g1_rtt = kv["rtt_us"]
+            # Extract send_goal reply split
+            open_us = data_us = not_us = lis_us = madv_us = total_resp_us = 0
+            for po in recs["pub_open"]:
+                if "send_goal/reply/" in po.get("topic", ""):
+                    open_us = int(po["open_svc_us"])
+            for pf in recs["pub_fin"]:
+                if "send_goal/reply/" in pf.get("topic", ""):
+                    data_us = int(pf["data_pub_us"])
+                    not_us = int(pf["notifier_us"])
+                    lis_us = int(pf["listener_us"])
+                    madv_us = int(pf["madvise_call_us"])
+            for lr in recs["resp"]:
+                if lr.get("lazy") == "1":
+                    total_resp_us = int(lr["total_us"])
+
+            row = {
+                "i": i,
+                "g1_rtt_us": g1_rtt,
+                "ok": ok_all,
+                "open_svc_us": open_us,
+                "data_pub_us": data_us,
+                "notifier_us": not_us,
+                "listener_us": lis_us,
+                "madvise_call_us": madv_us,
+                "total_resp_us": total_resp_us,
+                "nofsync": recs["nofsync"],
+                "load": load_b,
+                "diskstats": ds_b,
+            }
+            records[arm].append(row)
+            # Save full raw stderr for any trial > 10 ms (and first 3 trials per arm) to keep artifact compact
+            if i < 3 or (g1_rtt is not None and g1_rtt > 10000) or max(data_us, not_us, lis_us) > 5000:
+                (out_dir / f"diskexp_s{shard}_{arm}_i{i}.stderr.log").write_text(p.stderr)
+                (out_dir / f"diskexp_s{shard}_{arm}_i{i}.stdout.log").write_text(p.stdout)
+
+    summary = {"shard": shard, "iters": iters, "mnt_disk": mnt_disk, "mnt_tmpfs": mnt_tmpfs, "arms": {}}
+    print("\n=== DISK EXP SUMMARY (us) ===")
+    for arm in arms:
+        rows = records[arm]
+        g1s = [r["g1_rtt_us"] for r in rows if r["g1_rtt_us"] is not None]
+        port_max = [max(r["open_svc_us"], r["data_pub_us"], r["notifier_us"], r["listener_us"]) for r in rows]
+        s = {
+            "n": len(g1s),
+            "g1_med_max": med_max(g1s),
+            "g1_gt5ms": sum(1 for x in g1s if x > 5000),
+            "g1_gt10ms": sum(1 for x in g1s if x > 10000),
+            "g1_gt20ms": sum(1 for x in g1s if x > 20000),
+            "port_step_gt5ms": sum(1 for x in port_max if x > 5000),
+            "port_step_gt20ms": sum(1 for x in port_max if x > 20000),
+            "data_pub_med_max": med_max([r["data_pub_us"] for r in rows]),
+            "notifier_med_max": med_max([r["notifier_us"] for r in rows]),
+            "listener_med_max": med_max([r["listener_us"] for r in rows]),
+            "open_svc_med_max": med_max([r["open_svc_us"] for r in rows]),
+            "nofsync_sample": rows[0]["nofsync"] if rows else None,
+        }
+        summary["arms"][arm] = s
+        print(f"  {arm:<14} n={s['n']:>3} g1={s['g1_med_max']} >5ms={s['g1_gt5ms']:>3} >10ms={s['g1_gt10ms']:>3} >20ms={s['g1_gt20ms']:>3} "
+              f"port>5ms={s['port_step_gt5ms']:>3} port>20ms={s['port_step_gt20ms']:>3} "
+              f"data={s['data_pub_med_max']} not={s['notifier_med_max']} lis={s['listener_med_max']}")
+    (out_dir / f"diskexp-shard-{shard}.json").write_text(json.dumps({"summary": summary, "records": records}, indent=2))
+
+
+def run_strace_proof(bin_path: str, out_dir: Path, main_lib: str, max_trials: int = 80, target_stalls: int = 3) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    set_iox2_root("disk")
+    print(f"=== STRACE PROOF (target={target_stalls} stalls >5ms on port steps, max_trials={max_trials}) ===")
+    print("  findmnt:", findmnt_info(str(IOX2_ROOT)), flush=True)
+    caught = []
+    trace_expr = "openat,creat,unlink,unlinkat,chmod,fchmod,fsync,fdatasync,ftruncate,truncate,mmap,madvise,socket,bind"
+
+    for i in range(max_trials):
+        set_iox2_root("disk")
+        strace_file = out_dir / f"strace_t{i}.log"
+        env = make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"})
+        p = subprocess.run(
+            ["strace", "-f", "-T", "-tt", "-y", "-e", f"trace={trace_expr}", "-o", str(strace_file),
+             bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "6",
+             "--clients", "1", "--goals", "2", "--timeout-ms", "5000"],
+            env=env, text=True, capture_output=True, timeout=120,
+        )
+        recs = parse_stderr_records(p.stderr)
+        open_us = data_us = not_us = lis_us = 0
+        for po in recs["pub_open"]:
+            if "send_goal/reply/" in po.get("topic", ""):
+                open_us = int(po["open_svc_us"])
+        for pf in recs["pub_fin"]:
+            if "send_goal/reply/" in pf.get("topic", ""):
+                data_us = int(pf["data_pub_us"])
+                not_us = int(pf["notifier_us"])
+                lis_us = int(pf["listener_us"])
+        stalled = max(open_us, data_us, not_us, lis_us) > 5000
+
+        # Parse slow syscalls (>5 ms) and fsync counts from strace
+        slow_sys = []
+        fsync_total = 0
+        fsync_gt5ms = 0
+        for line in strace_file.read_text(errors="replace").splitlines():
+            if "fsync(" in line or "fdatasync(" in line:
+                fsync_total += 1
+            m = re.search(r"<(\d+\.\d+)>$", line)
+            if m and float(m.group(1)) >= 0.005:
+                slow_sys.append((float(m.group(1)), line))
+                if "fsync(" in line or "fdatasync(" in line:
+                    fsync_gt5ms += 1
+
+        if stalled or slow_sys:
+            (out_dir / f"strace_t{i}.stderr.log").write_text(p.stderr)
+            (out_dir / f"strace_t{i}.stdout.log").write_text(p.stdout)
+            slow_sys.sort(reverse=True)
+            info = {
+                "trial": i,
+                "open_svc_us": open_us,
+                "data_pub_us": data_us,
+                "notifier_us": not_us,
+                "listener_us": lis_us,
+                "fsync_total": fsync_total,
+                "fsync_gt5ms": fsync_gt5ms,
+                "top_slow_syscalls": [l for _, l in slow_sys[:15]],
+            }
+            caught.append(info)
+            print(f"  [CAUGHT t{i}] open={open_us} data={data_us} not={not_us} lis={lis_us} fsync_total={fsync_total} fsync>5ms={fsync_gt5ms}", flush=True)
+            for l in info["top_slow_syscalls"][:6]:
+                print("    ", l[:220], flush=True)
+        else:
+            # Remove unremarkable strace logs to save artifact space
+            strace_file.unlink(missing_ok=True)
+
+        if sum(1 for c in caught if max(c["open_svc_us"], c["data_pub_us"], c["notifier_us"], c["listener_us"]) > 5000) >= target_stalls:
+            break
+
+    (out_dir / "strace-proof.json").write_text(json.dumps(caught, indent=2))
+    print(f"=== STRACE PROOF DONE: caught {len(caught)} interesting trials ===", flush=True)
+
+
+def run_leftover_test(bin_path: str, out_dir: Path, main_lib: str, v220_lib: str) -> None:
+    require_lib(main_lib, "CERULION_MAIN_LIB")
+    require_lib(v220_lib, "CERULION_V220_INST_LIB")
+    results = []
+
+    for ver_label, lib_dir in [("main", main_lib), ("v2.2.0", v220_lib)]:
+        print(f"\n=== LEFTOVER-FILE TEST ({ver_label}) ===", flush=True)
+        set_iox2_root("disk")
+        env = make_env("rmw_cerulion", lib_dir)
+        # Start a short-lived process with 10s idle so all static storage files exist, then SIGKILL it to simulate power loss!
+        proc = subprocess.Popen(
+            [bin_path, "--mode", "composed", "--nodes", "2", "--bg-topics", "0",
+             "--clients", "1", "--goals", "1", "--idle-ms", "15000", "--timeout-ms", "5000"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(2.5)
+        proc.kill()
+        proc.wait(timeout=5)
+
+        # Snapshot all regular files under /tmp/iceoryx2
+        all_files = sorted(p for p in IOX2_ROOT.rglob("*") if p.is_file())
+        print(f"  Leftover files after SIGKILL ({len(all_files)}):")
+        by_kind = {}
+        for f in all_files:
+            rel = str(f.relative_to(IOX2_ROOT))
+            sz = f.stat().st_size
+            mode = oct(f.stat().st_mode & 0o777)
+            kind = "other"
+            if "/port_tags/" in rel or rel.endswith(".port_tag") or "ports" in rel:
+                kind = "port_tag"
+            elif rel.endswith(".service") or "/services/" in rel:
+                kind = "service_static_config"
+            elif rel.endswith(".node") or "/nodes/" in rel:
+                kind = "node_details"
+            elif "service_tag" in rel:
+                kind = "service_tag"
+            # Distinguish non-empty vs empty files per kind
+            key = f"{kind}({'nonempty' if sz > 0 else 'empty'})"
+            if key not in by_kind:
+                by_kind[key] = (f, rel, sz, mode)
+                print(f"    sample [{key}]: {rel} size={sz} mode={mode}")
+
+        # Save clean snapshot of entire /tmp/iceoryx2
+        snap = Path("/tmp/iox2_leftover_snap")
+        if snap.exists():
+            shutil.rmtree(snap)
+        shutil.copytree(IOX2_ROOT, snap)
+
+        for key, (orig_path, rel, orig_sz, orig_mode) in by_kind.items():
+            for trunc_mode in ["zero", "half"]:
+                if trunc_mode == "half" and orig_sz < 2:
+                    continue
+                # Restore snapshot
+                shutil.rmtree(IOX2_ROOT, ignore_errors=True)
+                shutil.copytree(snap, IOX2_ROOT)
+                target = IOX2_ROOT / rel
+                st_mode = target.stat().st_mode & 0o777
+                new_sz = 0 if trunc_mode == "zero" else orig_sz // 2
+                # Temporarily add write perm if read-only, truncate, then restore exact final permissions!
+                os.chmod(target, st_mode | 0o200)
+                with open(target, "r+b") as fh:
+                    fh.truncate(new_sz)
+                os.chmod(target, st_mode)
+
+                t0 = time.monotonic()
+                try:
+                    p = subprocess.run(
+                        [bin_path, "--mode", "composed", "--nodes", "2", "--bg-topics", "0",
+                         "--clients", "1", "--goals", "2", "--timeout-ms", "5000"],
+                        env=env, text=True, capture_output=True, timeout=15,
+                    )
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    goals_ok = sum(1 for l in p.stdout.splitlines() if l.startswith("GOAL ") and "ok=1" in l)
+                    status = "RECOVERED" if (p.returncode == 0 and goals_ok == 2) else f"ERROR(rc={p.returncode},goals_ok={goals_ok})"
+                    err_excerpt = "\n".join(p.stderr.splitlines()[-10:])
+                except subprocess.TimeoutExpired as e:
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    status = "HUNG(>15s)"
+                    err_excerpt = (e.stderr or "")[-400:] if isinstance(e.stderr, str) else ""
+
+                rec = {
+                    "version": ver_label,
+                    "kind": key,
+                    "file": rel,
+                    "orig_size": orig_sz,
+                    "trunc_mode": trunc_mode,
+                    "new_size": new_sz,
+                    "perm": orig_mode,
+                    "status": status,
+                    "dur_ms": dur_ms,
+                    "err_excerpt": err_excerpt,
+                }
+                results.append(rec)
+                print(f"  [{ver_label}] {key} trunc={trunc_mode}({orig_sz}->{new_sz}B perm={orig_mode}): {status} ({dur_ms}ms)", flush=True)
+                if status != "RECOVERED":
+                    print("    err:", err_excerpt.replace("\n", " | ")[:260], flush=True)
+
+        shutil.rmtree(snap, ignore_errors=True)
+        set_iox2_root("disk")
+
+    (out_dir / "leftover-test.json").write_text(json.dumps(results, indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k", "1k-first", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "smoke"], default="11k")
+    ap.add_argument("--iters", type=int, default=100)
+    ap.add_argument("--shard", default="0")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -293,134 +510,86 @@ def main():
     main_lib = os.environ.get("CERULION_MAIN_LIB", "")
     v220_inst_lib = os.environ.get("CERULION_V220_INST_LIB", "")
     v220_pub_lib = os.environ.get("CERULION_V220_PUB_LIB", "")
+    extra_lib = os.environ.get("CERULION_EXTRA_LIB", "")
+    extra_label = os.environ.get("CERULION_EXTRA_LABEL", "cer_extra_11k")
+    nofsync_so = os.environ.get("NOFSYNC_SO", "/tmp/libnofsync.so")
 
-    print(f"=== Nav2 Goal-Timeout Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
+    print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
+
+    if args.suite == "disk-exp":
+        run_disk_exp(args.bin_path, out_dir, main_lib, nofsync_so, args.iters, args.shard)
+        return
+    if args.suite == "strace-proof":
+        run_strace_proof(args.bin_path, out_dir, main_lib)
+        return
+    if args.suite == "leftover-test":
+        run_leftover_test(args.bin_path, out_dir, main_lib, v220_inst_lib)
+        return
+
+    if args.suite == "11k-check":
+        require_lib(main_lib, "CERULION_MAIN_LIB")
+        r = run_composed(args.bin_path, out_dir, "check_11k",
+                         make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
+                         nodes=6, bg_topics=225, clients=1, goals=2, idle_ms=0, repeats=1, expect_timing=True)
+        s = summarize_composed(r)
+        print(f"11k-check: vmas={s['vmas']} fds={s['fds']} g1={s['g1_med_us']}us never_ok={s['never_ok']}", flush=True)
+        if not (10500 <= s["vmas"] <= 11700):
+            raise RuntimeError(f"11k-check FAILED: vmas={s['vmas']} outside [10500, 11700]!")
+        if s["never_ok"] > 0:
+            raise RuntimeError(f"11k-check FAILED: never_ok={s['never_ok']}!")
+        return
 
     results_composed = []
-    results_first = []
     not_run = []
 
     if args.suite == "smoke":
         r = run_composed(args.bin_path, out_dir, "fastdds_smoke", make_env("rmw_fastrtps_cpp"),
                          nodes=3, bg_topics=2, clients=2, goals=2, idle_ms=0, repeats=2, expect_timing=False)
         results_composed.append(summarize_composed(r))
-        rf = run_first_calls(args.bin_path, out_dir, "first_calls_fastdds_smoke", make_env("rmw_fastrtps_cpp"),
-                             nodes=3, bg_topics=2, repeats=2)
-        results_first.append(summarize_first_calls(rf))
     elif args.suite == "11k":
         require_lib(main_lib, "CERULION_MAIN_LIB")
         require_lib(v220_inst_lib, "CERULION_V220_INST_LIB")
 
-        # 20 fresh processes x 5 fresh clients = 100 fresh first replies at ~11,000 iox2 VMAs
-        r = run_composed(args.bin_path, out_dir, "cer_main_11k",
-                         make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
-        results_composed.append(summarize_composed(r))
+        # 6 nodes x 225 bg topics reaches Nav2's ~11,000 mapping count (not Nav2's node layout)
+        for label, lib, extra_env, reps, expect_t in [
+            ("cer_main_11k", main_lib, {"CERULION_REPRO_TIMING": "1"}, 20, True),
+            ("cer_main_11k_skip_madvise", main_lib, {"CERULION_REPRO_TIMING": "1", "CERULION_REPRO_SKIP_MADVISE": "1"}, 20, True),
+            ("cer_main_11k_notiming", main_lib, None, 5, False),
+            ("cer_220_inst_11k", v220_inst_lib, {"CERULION_REPRO_TIMING": "1"}, 20, True),
+        ]:
+            r = run_composed(args.bin_path, out_dir, label,
+                             make_env("rmw_cerulion", lib, extra_env),
+                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=reps, expect_timing=expect_t)
+            results_composed.append(summarize_composed(r))
 
-        # skip_madvise at ~11,000 VMAs with SAME 100 fresh first replies (20x5)
-        r = run_composed(args.bin_path, out_dir, "cer_main_11k_skip_madvise",
-                         make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1", "CERULION_REPRO_SKIP_MADVISE": "1"}),
-                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
-        results_composed.append(summarize_composed(r))
+        if extra_lib and (Path(extra_lib) / "librmw_cerulion.so").is_file():
+            r = run_composed(args.bin_path, out_dir, extra_label,
+                             make_env("rmw_cerulion", extra_lib, {"CERULION_REPRO_TIMING": "1"}),
+                             nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
+            results_composed.append(summarize_composed(r))
 
-        # Timing-overhead check without CERULION_REPRO_TIMING (5x5 = 25 fresh first replies)
-        r = run_composed(args.bin_path, out_dir, "cer_main_11k_notiming",
-                         make_env("rmw_cerulion", main_lib),
-                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
-        results_composed.append(summarize_composed(r))
-
-        # Patched v2.2.0 at ~11,000 VMAs (20x5 = 100 fresh first replies)
-        r = run_composed(args.bin_path, out_dir, "cer_220_inst_11k",
-                         make_env("rmw_cerulion", v220_inst_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=20, expect_timing=True)
-        results_composed.append(summarize_composed(r))
-
-        # Public uninstrumented v2.2.0 (if staged for this distro; otherwise explicit NOT RUN)
         if v220_pub_lib and (Path(v220_pub_lib) / "librmw_cerulion.so").is_file():
             r = run_composed(args.bin_path, out_dir, "cer_220_pub_11k",
                              make_env("rmw_cerulion", v220_pub_lib),
                              nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
             results_composed.append(summarize_composed(r))
         else:
-            not_run.append(f"cer_220_pub_11k: NOT RUN (public 2.2.0 librmw_cerulion.so not available for {ros_distro})")
+            not_run.append(f"cer_220_pub_11k: NOT RUN (public 2.2.0 not staged for {ros_distro})")
 
-        # Fast DDS control at ~11k equivalent topology
         r = run_composed(args.bin_path, out_dir, "fastdds_11k",
                          make_env("rmw_fastrtps_cpp"),
                          nodes=6, bg_topics=225, clients=5, goals=2, idle_ms=0, repeats=5, expect_timing=False)
         results_composed.append(summarize_composed(r))
 
-    elif args.suite == "1k-first":
-        require_lib(main_lib, "CERULION_MAIN_LIB")
-        require_lib(v220_inst_lib, "CERULION_V220_INST_LIB")
-
-        # ~1,000 VMAs: 20 fresh runs each
-        r = run_composed(args.bin_path, out_dir, "cer_main_1k",
-                         make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=6, clients=1, goals=3, idle_ms=0, repeats=20, expect_timing=True)
-        results_composed.append(summarize_composed(r))
-
-        r = run_composed(args.bin_path, out_dir, "cer_220_inst_1k",
-                         make_env("rmw_cerulion", v220_inst_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=6, clients=1, goals=3, idle_ms=0, repeats=20, expect_timing=True)
-        results_composed.append(summarize_composed(r))
-
-        r = run_composed(args.bin_path, out_dir, "fastdds_1k",
-                         make_env("rmw_fastrtps_cpp"),
-                         nodes=6, bg_topics=6, clients=1, goals=3, idle_ms=0, repeats=5, expect_timing=False)
-        results_composed.append(summarize_composed(r))
-
-        # 9 s idle check at ~1,000 VMAs (checks guard_wait 20 ms ladder cap)
-        r = run_composed(args.bin_path, out_dir, "cer_main_1k_idle9s",
-                         make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                         nodes=6, bg_topics=6, clients=1, goals=3, idle_ms=9000, repeats=5, expect_timing=True)
-        results_composed.append(summarize_composed(r))
-
-        # Other first-time calls at ~1k and ~11k VMAs (main + patched v2.2.0)
-        for tag, n, bg, reps in [("1k", 6, 6, 20), ("11k", 6, 225, 10)]:
-            rf = run_first_calls(args.bin_path, out_dir, f"first_calls_main_{tag}",
-                                 make_env("rmw_cerulion", main_lib, {"CERULION_REPRO_TIMING": "1"}),
-                                 nodes=n, bg_topics=bg, repeats=reps)
-            results_first.append(summarize_first_calls(rf))
-            rf2 = run_first_calls(args.bin_path, out_dir, f"first_calls_220_{tag}",
-                                  make_env("rmw_cerulion", v220_inst_lib, {"CERULION_REPRO_TIMING": "1"}),
-                                  nodes=n, bg_topics=bg, repeats=reps)
-            results_first.append(summarize_first_calls(rf2))
-
-    print("\n=== COMPOSED ACTION GOAL SUMMARY (us) ===")
-    print(f"{'label':<28} {'n':>4} {'vmas':>6} {'fds':>6} {'g1_med':>8} {'g1_max':>8} {'>20m':>4} {'nev':>3} {'lat_med':>7} {'lat_max':>7}")
+    print("\n=== COMPOSED SUMMARY (us) ===")
+    print(f"{'label':<28} {'n':>4} {'vmas':>6} {'fds':>6} {'g1_med':>8} {'g1_max':>8} {'>20m':>4} {'nev':>3} {'c1':>14} {'c2-5':>14}")
     for s in results_composed:
-        print(f"{s['label']:<28} {s['n_first']:>4} {s['vmas']:>6} {s['fds']:>6} {s['g1_med_us']:>8} {s['g1_max_us']:>8} {s['over_20ms']:>4} {s['never_ok']:>3} {s['later_med_us']:>7} {s['later_max_us']:>7}")
-        print(f"  cpu: before=({s['load_before']}) after=({s['load_after']})")
-
+        print(f"{s['label']:<28} {s['n_first']:>4} {s['vmas']:>6} {s['fds']:>6} {s['g1_med_us']:>8} {s['g1_max_us']:>8} {s['over_20ms']:>4} {s['never_ok']:>3} {str(s['c1_med_max']):>14} {str(s['c25_med_max']):>14}")
     if not_run:
         print("\n=== NOT RUN ===")
         for nr in not_run:
             print(" ", nr)
-
-    print("\n=== FIRST-REPLY SPLIT (med / max us) ===")
-    for s in results_composed:
-        if s["split_med_max"]:
-            parts = " ".join(f"{k}={v[0]}/{v[1]}" for k, v in s["split_med_max"].items())
-            print(f"{s['label']:<28} {parts}")
-            print(f"  wakes={s['wake_counts']}")
-
-    if results_first:
-        print("\n=== OTHER FIRST-TIME CALLS (med / max us) ===")
-        for s in results_first:
-            print(f"{s['label']:<26} n={s['n']:>2} vmas={s['vmas']:>6} fds={s['fds']:>6} "
-                  f"create_pub={s['create_publisher_us']} "
-                  f"pub_call={s['first_publish_call_us']} pub_deliv={s['first_publish_deliver_us']} "
-                  f"req_send={s['first_request_send_us']} req_rtt={s['first_request_rtt_us']}")
-
-    (out_dir / f"summary-{args.suite}.json").write_text(json.dumps({
-        "suite": args.suite,
-        "ros_distro": ros_distro,
-        "ulimit_n": ULIMIT_N,
-        "not_run": not_run,
-        "composed": results_composed,
-        "first_calls": results_first,
-    }, indent=2))
+    (out_dir / f"summary-{args.suite}.json").write_text(json.dumps({"composed": results_composed, "not_run": not_run}, indent=2))
 
 
 if __name__ == "__main__":
