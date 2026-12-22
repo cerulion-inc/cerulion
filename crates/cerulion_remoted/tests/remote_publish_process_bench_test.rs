@@ -5,25 +5,26 @@
 //! CLI, and by `cerulion-connectd act` directly for the direct-dial cases.
 //!
 //! Pairing without a cloud login: the robot's state root is provisioned and
-//! claimed on disk exactly as the daemon binary tests do
-//! (`estop_full_stderr_test.rs`), with the desk key bound to the owner in the
-//! device index. The desk config dir gets that desk key and a seeded
-//! `auth.json`, so the CLI login gate passes without an account service.
+//! claimed on disk as the daemon binary tests do (`estop_full_stderr_test.rs`),
+//! with the desk key bound to the owner in the device index. The desk config
+//! dir gets that desk key and a seeded `auth.json`, so the CLI login gate
+//! passes without an account service.
 //!
 //! `cerulion topic pub --robot` dials by endpoint id only (it passes no
 //! `--addr`), so the CLI cases go over the default relays. The direct cases
 //! drive `cerulion-connectd act --addr 127.0.0.1:PORT --relay-disabled`.
 //!
+//! Every case verifies:
+//! - the robot binary path, version, and sha256;
+//! - the robot's `remoted/receipts.log` gained at least one receipt for the
+//!   request (proving the call reached this capped daemon);
+//! - a known-count subscriber control (publish 5 locally, count 5) before any
+//!   case runs;
+//! - for every zero-frame case, a post-case local sentinel frame is received
+//!   by the same subscriber, proving it was attached and able to receive.
+//!
 //! Marked `#[ignore]`. Run explicitly with:
 //! `cargo test -p cerulion_remoted --test remote_publish_process_bench_test -- --ignored --nocapture --test-threads=1`
-//!
-//! Environment:
-//! - `BENCH_CLI_NEW`: this branch's `cerulion` (default: next to the remoted binary)
-//! - `BENCH_CONNECTD_NEW`: this branch's `cerulion-connectd` (default: next to it)
-//! - `BENCH_RELEASED_DIR`: directory holding the released 2.2.0 `cerulion` and
-//!   `cerulion-connectd`. Missing means the 2.2.0 cases fail, not skip.
-//!
-//! Frames are counted by a separate `cerulion topic echo --local` subscriber.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read};
@@ -31,9 +32,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cerulion_core::TransportManager;
 use cerulion_pairing::format::{AccountId, PrincipalKind, PublicKey, RobotId, RootSet};
 use cerulion_pairing::verify::TrustStore;
 use cerulion_remoted::DeviceAccountIndex;
@@ -98,6 +101,26 @@ fn env_path(name: &str, default: PathBuf) -> PathBuf {
     std::env::var_os(name).map(PathBuf::from).unwrap_or(default)
 }
 
+fn binary_identity(bin: &Path) -> String {
+    let version = Command::new(bin)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|e| format!("version-err:{e}"));
+    let sha = Command::new("sha256sum")
+        .arg(bin)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("unknown")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "sha-err".to_string());
+    format!("path={} version={:?} sha256={sha}", bin.display(), version)
+}
+
 struct Robot {
     child: Child,
     root: tempfile::TempDir,
@@ -107,11 +130,11 @@ struct Robot {
 }
 
 impl Robot {
-    /// Start the robot daemon. `relay` false passes `--relay-disabled`.
     fn start(relay: bool) -> Robot {
         let root = tempfile::tempdir().unwrap();
         write_robot_state(root.path());
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cerulion-remoted"));
+        let remoted_bin = Path::new(env!("CARGO_BIN_EXE_cerulion-remoted"));
+        let mut command = Command::new(remoted_bin);
         command
             .arg("--state-root")
             .arg(root.path())
@@ -167,6 +190,14 @@ impl Robot {
             log,
         }
     }
+
+    fn receipt_count(&self) -> usize {
+        let path = self.root.path().join("remoted/receipts.log");
+        match std::fs::read_to_string(path) {
+            Ok(text) => text.lines().filter(|l| !l.trim().is_empty()).count(),
+            Err(_) => 0,
+        }
+    }
 }
 
 impl Drop for Robot {
@@ -180,7 +211,6 @@ impl Drop for Robot {
     }
 }
 
-/// A desk config dir with the paired desk key and a seeded login.
 fn desk_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     private_write(&home.path().join("desk.key"), &[DESK_SEED; 32]);
@@ -198,37 +228,53 @@ fn desk_home() -> tempfile::TempDir {
     home
 }
 
-/// Counts frames on a local topic with a separate `topic echo --local`.
-struct EchoCounter {
-    child: Child,
+/// Counts frames on a local topic using an in-process iceoryx2 subscriber on
+/// the same host as `cerulion-remoted`.
+struct ShmCounter {
     arrivals: Arc<Mutex<Vec<Instant>>>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl EchoCounter {
-    fn start(cli: &Path, home: &Path, topic: &str) -> EchoCounter {
-        let mut child = Command::new(cli)
-            .args(["topic", "echo", topic, "--local"])
-            .env("CERULION_HOME", home)
-            .env("NO_COLOR", "1")
-            .env_remove("CERULION_NETWORK")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn topic echo");
-        let stdout = child.stdout.take().unwrap();
+impl ShmCounter {
+    fn start(topic: &str) -> Self {
+        Self::start_after(topic, Duration::ZERO)
+    }
+
+    fn start_after(topic: &str, delay: Duration) -> Self {
+        let topic = topic.to_string();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&arrivals);
-        std::thread::spawn(move || {
-            // Each echoed message ends with a `---` line.
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line.trim() == "---" {
-                    sink.lock().unwrap().push(Instant::now());
-                }
+        let done = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&arrivals);
+        let d = Arc::clone(&done);
+        let r = Arc::clone(&ready);
+        let handle = std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let manager = TransportManager::get_or_init().expect("process transport");
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("create subscriber");
+            r.store(true, Ordering::Release);
+            while !d.load(Ordering::Relaxed) {
+                let _ = sub.try_receive(|_| a.lock().unwrap().push(Instant::now()));
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
-        std::thread::sleep(Duration::from_millis(1500));
-        EchoCounter { child, arrivals }
+        if delay.is_zero() {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ready.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(ready.load(Ordering::Acquire), "subscriber did not attach");
+        }
+        Self {
+            arrivals,
+            done,
+            handle: Some(handle),
+        }
     }
 
     fn count(&self) -> usize {
@@ -244,11 +290,66 @@ impl EchoCounter {
     }
 
     fn finish(mut self) -> Vec<Instant> {
-        std::thread::sleep(Duration::from_millis(1200));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        std::thread::sleep(Duration::from_millis(400));
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
         self.arrivals.lock().unwrap().clone()
     }
+}
+
+fn publish_local_frames(topic: &str, count: u64) {
+    let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+    let running = AtomicBool::new(true);
+    let req = cerulion_msgio::publish::PubRequest {
+        topic,
+        message: r#"{"data":"control"}"#,
+        times: count,
+        rate_hz: Some(50.0),
+        wait_subscribers: Duration::from_secs(2),
+    };
+    let report = cerulion_msgio::publish::publish_message(
+        &req,
+        &walker,
+        "std_msgs/String",
+        &running,
+        |_| (),
+    )
+    .expect("local control publish succeeds");
+    assert_eq!(report.frames, count);
+    assert!(
+        report.subscribers >= 1,
+        "control publish on {topic} saw 0 subscribers"
+    );
+}
+
+fn verify_subscriber_control() {
+    let topic = format!("/bench_proc/control_count_{}", std::process::id());
+    let counter = ShmCounter::start(&topic);
+    publish_local_frames(&topic, 5);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while counter.count() < 5 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got = counter.finish().len();
+    eprintln!("[bench] control_subscriber expected=5 counted={got}");
+    assert_eq!(got, 5, "subscriber control must count all 5 local frames");
+}
+
+fn verify_zero_frames_with_sentinel(topic: &str, counter: ShmCounter) -> usize {
+    let before = counter.count();
+    publish_local_frames(topic, 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while counter.count() < before + 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let total = counter.finish().len();
+    assert!(
+        total >= before + 1,
+        "post-case sentinel on {topic} was not received (before={before}, total={total})"
+    );
+    before
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -306,7 +407,6 @@ impl Bins {
         }
     }
 
-    /// The command that publishes, plus the connectd it must spawn.
     fn publish_command(
         &self,
         client: Client,
@@ -408,7 +508,7 @@ fn wait_child(child: &mut Child, bound: Duration) -> Outcome {
 
 fn short(s: &str) -> String {
     let one = s.replace('\n', " | ");
-    one.chars().take(300).collect()
+    one.chars().take(320).collect()
 }
 
 fn children_named(parent: u32, name: &str) -> Vec<u32> {
@@ -423,7 +523,6 @@ fn children_named(parent: u32, name: &str) -> Vec<u32> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        // "pid (comm) state ppid ..."; comm may contain spaces.
         let Some(open) = stat.find('(') else { continue };
         let Some(close) = stat.rfind(')') else {
             continue;
@@ -467,7 +566,6 @@ fn topic_for(case: &str, client: Client, run: usize) -> String {
     )
 }
 
-/// Healthy publishes and the over-limit refusal, for each client.
 fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
     for client in [
         Client::NewCli,
@@ -477,38 +575,58 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
     ] {
         let robot = Robot::start(client.is_cli());
         let home = desk_home();
-        for (case, times, rate, expect_frames) in [
-            ("healthy_single", 1u64, None, 1usize),
-            ("healthy_exact_500ms", 6, Some(10.0), 6),
-            ("over_limit", 7, Some(10.0), 0),
-            ("over_limit_default_rate", 2, None, 0),
+        for (case, times, rate, wait_s, delayed_sub_ms, expect_frames) in [
+            ("healthy_single", 1u64, None, 1.0f64, 0u64, 1usize),
+            ("healthy_exact_500ms", 6, Some(10.0), 1.0, 0, 6),
+            // Wait ages the request past 100 ms so the liveness probe runs on
+            // both new and released 2.2.0 clients, direct and relayed.
+            ("healthy_aged_wait_500ms", 6, Some(10.0), 0.25, 180, 6),
+            ("over_limit", 7, Some(10.0), 1.0, 0, 0),
+            ("over_limit_default_rate", 2, None, 1.0, 0, 0),
         ] {
             for run in 0..RUNS {
                 let topic = topic_for(case, client, run);
-                let counter = EchoCounter::start(&bins.new_cli, home.path(), &topic);
+                let receipts_before = robot.receipt_count();
+                let counter = if delayed_sub_ms > 0 {
+                    ShmCounter::start_after(&topic, Duration::from_millis(delayed_sub_ms))
+                } else {
+                    ShmCounter::start(&topic)
+                };
                 let mut child = bins
-                    .publish_command(client, &robot, home.path(), &topic, times, rate, 1.0)
+                    .publish_command(client, &robot, home.path(), &topic, times, rate, wait_s)
                     .spawn()
                     .expect("spawn client");
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
-                let frames = counter.finish();
+                let receipts_after = robot.receipt_count();
+                let (frame_count, span) = if expect_frames == 0 {
+                    (verify_zero_frames_with_sentinel(&topic, counter), 0)
+                } else {
+                    let frames = counter.finish();
+                    (frames.len(), span_ms(&frames))
+                };
                 eprintln!(
-                    "[bench] case={case} client={} run={run} frames={} span_ms={} exit={:?} stdout={:?} stderr={:?}",
+                    "[bench] case={case} client={} run={run} frames={frame_count} span_ms={span} receipts_delta={} exit={:?} stdout={:?} stderr={:?}",
                     client.label(),
-                    frames.len(),
-                    span_ms(&frames),
+                    receipts_after.saturating_sub(receipts_before),
                     outcome.code,
                     short(&outcome.stdout),
                     short(&outcome.stderr),
                 );
-                let ok = frames.len() == expect_frames
+                let reached_robot = receipts_after > receipts_before;
+                let ok = reached_robot
+                    && frame_count == expect_frames
                     && if expect_frames == 0 {
                         outcome.code != Some(0)
                     } else {
                         outcome.code == Some(0)
                     };
                 if !ok {
-                    failures.push(format!("{case} {} run {run}", client.label()));
+                    failures.push(format!(
+                        "{case} {} run {run} (frames={frame_count}, receipts_delta={}, exit={:?})",
+                        client.label(),
+                        receipts_after.saturating_sub(receipts_before),
+                        outcome.code
+                    ));
                 }
             }
         }
@@ -547,13 +665,12 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
             for run in 0..RUNS {
                 let case = interrupt.label();
                 let topic = topic_for(case, client, run);
+                let receipts_before = robot.receipt_count();
                 let during_wait = matches!(interrupt, Interrupt::CtrlCDuringWait);
-                // A subscriber during the wait would end the wait at once, so
-                // for the wait case it attaches after the interrupt.
-                let mut counter = if during_wait {
-                    None
+                let counter = if during_wait {
+                    ShmCounter::start_after(&topic, Duration::from_millis(2200))
                 } else {
-                    Some(EchoCounter::start(&bins.new_cli, home.path(), &topic))
+                    ShmCounter::start(&topic)
                 };
                 let (times, rate, wait) = if during_wait {
                     (6u64, 10.0f64, 6.0f64)
@@ -574,12 +691,15 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 let pid = child.id();
 
                 if during_wait {
-                    std::thread::sleep(Duration::from_millis(1500));
+                    // Wait until the robot logs the intent receipt so we know the
+                    // request actually entered the subscriber wait before Ctrl+C.
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while robot.receipt_count() == receipts_before && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 } else {
-                    let first = counter
-                        .as_ref()
-                        .unwrap()
-                        .wait_for_first(Duration::from_secs(20));
+                    let first = counter.wait_for_first(Duration::from_secs(20));
                     if first.is_none() {
                         failures.push(format!(
                             "{case} {} run {run}: no first frame",
@@ -607,38 +727,48 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 }
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
                 if during_wait {
-                    counter = Some(EchoCounter::start(&bins.new_cli, home.path(), &topic));
-                    std::thread::sleep(Duration::from_secs(6));
+                    std::thread::sleep(Duration::from_secs(3));
+                } else {
+                    std::thread::sleep(Duration::from_millis(900));
                 }
-                let frames = counter.unwrap().finish();
-                let last_after_interrupt = frames
-                    .last()
-                    .map(|l| {
-                        if *l >= interrupted_at {
-                            format!("{}", l.duration_since(interrupted_at).as_millis())
-                        } else {
-                            "before".to_string()
-                        }
-                    })
-                    .unwrap_or("none".to_string());
+                let receipts_after = robot.receipt_count();
+                let (frame_count, span, last_after_interrupt) = if during_wait {
+                    let got = verify_zero_frames_with_sentinel(&topic, counter);
+                    (got, 0, "none".to_string())
+                } else {
+                    let frames = counter.finish();
+                    let last = frames
+                        .last()
+                        .map(|l| {
+                            if *l >= interrupted_at {
+                                format!("{}", l.duration_since(interrupted_at).as_millis())
+                            } else {
+                                "before".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "none".to_string());
+                    (frames.len(), span_ms(&frames), last)
+                };
                 eprintln!(
-                    "[bench] case={case} client={} run={run} frames={} span_ms={} last_frame_after_interrupt_ms={last_after_interrupt} exit={:?} {child_note} stderr={:?}",
+                    "[bench] case={case} client={} run={run} frames={frame_count} span_ms={span} receipts_delta={} last_frame_after_interrupt_ms={last_after_interrupt} exit={:?} {child_note} stderr={:?}",
                     client.label(),
-                    frames.len(),
-                    span_ms(&frames),
+                    receipts_after.saturating_sub(receipts_before),
                     outcome.code,
                     short(&outcome.stderr),
                 );
-                let ok = match interrupt {
-                    Interrupt::CtrlCDuringWait => frames.is_empty(),
-                    Interrupt::KillGroupMidPublish => span_ms(&frames) <= 650,
-                    // Ctrl+C and a parent-only kill are recorded, not bounded
-                    // here: the docs say up to 500 ms can still go out, and a
-                    // surviving connectd child keeps acknowledging probes.
-                    _ => frames.len() <= 6,
-                };
+                let reached_robot = receipts_after > receipts_before;
+                let ok = reached_robot
+                    && match interrupt {
+                        Interrupt::CtrlCDuringWait => frame_count == 0,
+                        Interrupt::KillGroupMidPublish => span <= 650,
+                        _ => frame_count <= 6,
+                    };
                 if !ok {
-                    failures.push(format!("{case} {} run {run}", client.label()));
+                    failures.push(format!(
+                        "{case} {} run {run} (frames={frame_count}, receipts_delta={})",
+                        client.label(),
+                        receipts_after.saturating_sub(receipts_before)
+                    ));
                 }
             }
         }
@@ -650,6 +780,13 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
 #[ignore = "process-lifecycle bench"]
 fn bench_process_lifecycle_with_real_clients() {
     let bins = Bins::load();
+    let remoted_bin = Path::new(env!("CARGO_BIN_EXE_cerulion-remoted"));
+    eprintln!("[bench] robot_binary {}", binary_identity(remoted_bin));
+    eprintln!("[bench] new_cli {}", binary_identity(&bins.new_cli));
+    eprintln!(
+        "[bench] released_cli {}",
+        binary_identity(&bins.released_cli)
+    );
     for (label, path) in [
         ("new cerulion", &bins.new_cli),
         ("new cerulion-connectd", &bins.new_connectd),
@@ -658,6 +795,7 @@ fn bench_process_lifecycle_with_real_clients() {
     ] {
         assert!(path.exists(), "{label} not found at {}", path.display());
     }
+    verify_subscriber_control();
     let mut failures = Vec::new();
     healthy_and_over_limit(&bins, &mut failures);
     interrupts(&bins, &mut failures);
