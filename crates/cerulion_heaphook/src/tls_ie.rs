@@ -30,8 +30,10 @@ pub struct HookTls {
     /// The C block is `.tbss`, so it starts zero, and a zeroed `Vec` is not
     /// a valid empty vector.
     live: Cell<u8>,
-    /// Set by the thread-exit destructor. Later accesses report destroyed,
-    /// matching `LocalKey::try_with` after Rust TLS teardown.
+    /// Set by the thread-exit destructor. Later window accesses and re-arming
+    /// report destroyed, while the guard and fork state stay live for the
+    /// thread's whole life (matching const-initialized `thread_local!`s without
+    /// destructors on main).
     destroyed: Cell<bool>,
     /// Mirrors `window.is_some()` so the no-window hot path avoids touching
     /// the `RefCell` borrow flag at all.
@@ -118,6 +120,12 @@ impl TlsBlock {
     }
 
     #[inline(always)]
+    pub fn window_destroyed(self) -> bool {
+        // SAFETY: `self.0` is this thread's live block; `destroyed` is a `Cell<bool>`.
+        unsafe { (*ptr::addr_of!((*self.0).destroyed)).get() }
+    }
+
+    #[inline(always)]
     pub fn with_window_mut<R>(
         self,
         f: impl FnOnce(&mut BorrowWindow) -> R,
@@ -170,23 +178,22 @@ pub fn current_block() -> Option<TlsBlock> {
         // SAFETY: exclusive to this thread and not yet live.
         unsafe { init_block(ptr) };
     }
-    // SAFETY: initialized above or on an earlier access.
-    if unsafe { (*ptr::addr_of!((*ptr).destroyed)).get() } {
-        return None;
-    }
     Some(TlsBlock(ptr))
 }
 
 #[inline(always)]
 pub fn set_window_armed(armed: bool) {
     if let Some(blk) = current_block() {
-        // SAFETY: `window_armed` is a `Cell<bool>` in this thread's live block.
-        unsafe { (*ptr::addr_of!((*blk.0).window_armed)).set(armed) };
+        if !blk.window_destroyed() {
+            // SAFETY: `window_armed` is a `Cell<bool>` in this thread's live block.
+            unsafe { (*ptr::addr_of!((*blk.0).window_armed)).set(armed) };
+        }
     }
 }
 
 pub struct Slot<T: 'static> {
     offset: usize,
+    hide_after_teardown: bool,
     _marker: PhantomData<fn() -> &'static T>,
 }
 
@@ -194,6 +201,15 @@ impl<T: 'static> Slot<T> {
     pub const fn new(offset: usize) -> Self {
         Self {
             offset,
+            hide_after_teardown: false,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const fn new_window(offset: usize) -> Self {
+        Self {
+            offset,
+            hide_after_teardown: true,
             _marker: PhantomData,
         }
     }
@@ -201,6 +217,9 @@ impl<T: 'static> Slot<T> {
     #[inline(always)]
     pub fn try_with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Destroyed> {
         let blk = current_block().ok_or(Destroyed)?;
+        if self.hide_after_teardown && blk.window_destroyed() {
+            return Err(Destroyed);
+        }
         // SAFETY: `self.offset` is the compile-time `offset_of!` of a `T`
         // field inside `HookTls`, which is live on this thread. The field is
         // interior-mutable, and no `&mut HookTls` is created anywhere here.
@@ -218,7 +237,8 @@ impl<T: 'static> Slot<T> {
 }
 
 pub static GUARD: Slot<ReentryFlag> = Slot::new(offset_of!(HookTls, guard));
-pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> = Slot::new(offset_of!(HookTls, window));
+pub static WINDOW: Slot<RefCell<Option<BorrowWindow>>> =
+    Slot::new_window(offset_of!(HookTls, window));
 pub static WINDOW_POISONED: Slot<Cell<bool>> = Slot::new(offset_of!(HookTls, window_poisoned));
 pub static ATFORK_GUARD_HELD: Slot<Cell<bool>> = Slot::new(offset_of!(HookTls, atfork_guard_held));
 pub static ATFORK_INTERVAL_ARMED: Slot<Cell<bool>> =
@@ -262,6 +282,9 @@ pub fn arm_destructor_for_this_thread() -> bool {
     let Some(blk) = current_block() else {
         return false;
     };
+    if blk.window_destroyed() {
+        return false;
+    }
     let ptr = blk.0;
     // SAFETY: `dtor_armed` is a Cell in this thread's live block.
     if unsafe { (*ptr::addr_of!((*ptr).dtor_armed)).get() } {

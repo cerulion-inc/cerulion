@@ -90,14 +90,25 @@ fn locate(file: &str, build_hint: &str) -> PathBuf {
 /// so the staleness check must FAIL loudly rather than pass
 /// vacuously (the stale-binary phantom-pass class this whole helper exists to
 /// close).
-fn newest_rs_mtime(dir: &Path) -> Result<SystemTime, String> {
-    newest_rs_mtime_walk(dir)?
-        .ok_or_else(|| format!("no `.rs` sources found under {}", dir.display()))
+fn is_source_ext(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("rs" | "c" | "h")
+    )
 }
 
-/// The recursive walk half: `Ok(None)` = readable but no `.rs` files (fine for
+fn newest_src_mtime(dir: &Path) -> Result<SystemTime, String> {
+    newest_src_mtime_walk(dir)?.ok_or_else(|| {
+        format!(
+            "no `.rs`, `.c`, or `.h` sources found under {}",
+            dir.display()
+        )
+    })
+}
+
+/// The recursive walk half: `Ok(None)` = readable but no source files (fine for
 /// a subdir; the TOP level turns it into the loud no-sources error above).
-fn newest_rs_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
+fn newest_src_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
     let read =
         std::fs::read_dir(dir).map_err(|e| format!("read_dir({}) failed: {e}", dir.display()))?;
     let mut newest: Option<SystemTime> = None;
@@ -108,11 +119,11 @@ fn newest_rs_mtime_walk(dir: &Path) -> Result<Option<SystemTime>, String> {
             .metadata()
             .map_err(|e| format!("metadata of {} unreadable: {e}", path.display()))?;
         let m = if meta.is_dir() {
-            match newest_rs_mtime_walk(&path)? {
+            match newest_src_mtime_walk(&path)? {
                 Some(m) => m,
                 None => continue,
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if is_source_ext(&path) {
             meta.modified()
                 .map_err(|e| format!("mtime of {} unreadable: {e}", path.display()))?
         } else {
@@ -147,13 +158,17 @@ fn assert_fresh(bin: &Path, crate_dir: &str, build_hint: &str) {
         .parent()
         .expect("workspace root")
         .join(crate_dir);
+    assert_fresh_in_root(bin, &root, build_hint);
+}
+
+fn assert_fresh_in_root(bin: &Path, root: &Path, build_hint: &str) {
     let bin_m = bin
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or_else(|e| panic!("cannot read mtime of built artifact {}: {e}", bin.display()));
 
-    // Newest of: every `.rs` under `src/`, `Cargo.toml`, and `build.rs` if present.
-    let mut newest = newest_rs_mtime(&root.join("src")).unwrap_or_else(|e| {
+    // Newest of: every `.rs`, `.c`, and `.h` under `src/`, `Cargo.toml`, and `build.rs` if present.
+    let mut newest = newest_src_mtime(&root.join("src")).unwrap_or_else(|e| {
         panic!(
             "cannot establish artifact `{}` freshness: {e}",
             bin.display()
@@ -1127,4 +1142,53 @@ fn other_library_destructors_running_before_and_after_heaphook_can_allocate_and_
     run.assert_fact("before_count", "1");
     run.assert_fact("after_count", "1");
     run.assert_fact("after_rearm_blocked", "1");
+}
+
+/// A thread that armed (and disarmed) a window, then registers enough segments
+/// from a later pthread key destructor to force registry/quarantine table
+/// growth, must not deadlock when freeing the old backing buffers.
+#[test]
+fn late_destructor_registering_segments_does_not_deadlock() {
+    let run = run_window_lifecycle("late_register");
+    assert_completed(&run, "late_register");
+    run.assert_fact("late_reg_ran", "1");
+    run.assert_fact("late_reg_rearm_blocked", "1");
+    run.assert_fact("late_reg_ok", "1");
+}
+
+/// Editing a C source under `src/` (such as `src/tls_ie.c`) must make
+/// `assert_fresh` reject a binary built before that edit.
+#[test]
+fn assert_fresh_rejects_newer_c_source() {
+    let dir = std::env::temp_dir().join(format!(
+        "heaphook_assert_fresh_c_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).expect("create temp src dir");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"t\"\n").expect("write Cargo.toml");
+    std::fs::write(src.join("lib.rs"), "").expect("write lib.rs");
+    std::fs::write(src.join("tls_ie.c"), "int x = 0;\n").expect("write tls_ie.c");
+    let bin = dir.join("libfake.so");
+    std::fs::write(&bin, b"old").expect("write fake bin");
+
+    // Sleep past coarse filesystem mtime granularity, then update only the C file.
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(src.join("tls_ie.c"), "int x = 1;\n").expect("rewrite tls_ie.c");
+
+    let res = std::panic::catch_unwind(|| {
+        assert_fresh_in_root(&bin, &dir, "cargo build -p cerulion_heaphook");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = res.expect_err("assert_fresh must reject a binary older than src/tls_ie.c");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("is STALE"),
+        "expected STALE panic message, got: {msg}"
+    );
 }

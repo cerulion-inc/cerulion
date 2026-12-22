@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,16 +11,22 @@
 typedef int (*arm_fn)(void *, void *);
 typedef int (*disarm_fn)(void);
 typedef int (*range_fn)(const void *, size_t);
+typedef int (*register_fn)(void *, size_t, size_t);
+typedef int (*unregister_fn)(void *);
 
 static arm_fn arm_window;
 static disarm_fn disarm_window;
 static range_fn range_test;
+static register_fn register_segment;
+static unregister_fn unregister_segment;
 
 static int load_api(void) {
     arm_window = (arm_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_arm_window");
     disarm_window = (disarm_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_disarm_window");
     range_test = (range_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_window_range_test");
-    return arm_window && disarm_window && range_test;
+    register_segment = (register_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_register_segment");
+    unregister_segment = (unregister_fn)dlsym(RTLD_DEFAULT, "cerulion_heaphook_unregister_segment");
+    return arm_window && disarm_window && range_test && register_segment && unregister_segment;
 }
 
 static void *never_armed(void *arg) {
@@ -201,6 +208,60 @@ static int mode_dtor_order(void) {
     return (er && lr && before_count == 1 && after_count == 1 && after_rearm_blocked) ? 0 : 4;
 }
 
+static pthread_key_t late_reg_key;
+static int g_late_reg_ran = 0;
+static int g_late_reg_rearm_blocked = 0;
+static int g_late_reg_ok = 0;
+static char g_late_reg_scratch[4096];
+
+static void late_register_dtor(void *val) {
+    (void)val;
+    g_late_reg_rearm_blocked =
+        (arm_window(g_late_reg_scratch, g_late_reg_scratch + sizeof(g_late_reg_scratch)) != 0);
+    const size_t count = 256;
+    size_t ok = 0;
+    for (size_t i = 0; i < count; i++) {
+        void *addr = (void *)((uintptr_t)0x500000000000ULL + (uintptr_t)i * 0x2000U);
+        if (register_segment(addr, 4096, i + 1) == 0) {
+            ok++;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        void *addr = (void *)((uintptr_t)0x500000000000ULL + (uintptr_t)i * 0x2000U);
+        (void)unregister_segment(addr);
+    }
+    g_late_reg_ok = (ok == count);
+    g_late_reg_ran = 1;
+}
+
+static void *late_register_worker(void *arg) {
+    void *slot = arg;
+    /* Arm and disarm a window so heaphook's exit destructor runs on this thread. */
+    if (arm_window(slot, (char *)slot + 4096) != 0) return (void *)1;
+    if (disarm_window() != 0) return (void *)2;
+    if (pthread_setspecific(late_reg_key, (void *)1) != 0) return (void *)3;
+    return NULL;
+}
+
+static int mode_late_register(void) {
+    if (pthread_key_create(&late_reg_key, late_register_dtor) != 0) return 3;
+    void *slot = malloc(4096);
+    if (!slot) return 3;
+    pthread_t th;
+    void *ret = NULL;
+    if (pthread_create(&th, NULL, late_register_worker, slot) != 0) return 3;
+    pthread_join(th, &ret);
+    free(slot);
+    if (ret != NULL) {
+        fprintf(stderr, "late_register_worker failed step=%ld\n", (long)ret);
+        return 4;
+    }
+    printf("late_reg_ran=%d\n", g_late_reg_ran);
+    printf("late_reg_rearm_blocked=%d\n", g_late_reg_rearm_blocked);
+    printf("late_reg_ok=%d\nPROBE_DONE\n", g_late_reg_ok);
+    return (g_late_reg_ran && g_late_reg_rearm_blocked && g_late_reg_ok) ? 0 : 4;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!load_api()) {
@@ -212,5 +273,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "cross_thread") == 0) return mode_cross_thread();
     if (strcmp(argv[1], "fork") == 0) return mode_fork();
     if (strcmp(argv[1], "dtor_order") == 0) return mode_dtor_order();
+    if (strcmp(argv[1], "late_register") == 0) return mode_late_register();
     return 2;
 }
