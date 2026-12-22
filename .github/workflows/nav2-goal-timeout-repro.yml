@@ -1,0 +1,89 @@
+name: Nav2 goal timeout repro (throwaway Linux-only)
+
+on:
+  push:
+    branches: [ci/nav2-goal-timeout-repro]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jazzy-repro:
+    name: Jazzy action goal timing repro
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:jazzy-ros-base
+      options: --shm-size=4g
+    env:
+      CARGO_TERM_COLOR: never
+      __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install toolchain and Jazzy action packages
+        run: |
+          bash tools/ci/rmw-distros/apt_install.sh setup             build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3             ros-jazzy-rclcpp-action ros-jazzy-example-interfaces ros-jazzy-std-msgs ros-jazzy-rmw-fastrtps-cpp
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: stable
+      - name: Fingerprint distro headers
+        id: headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
+          hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
+          echo "hash=$hh" >> "$GITHUB_OUTPUT"
+      - name: Restore cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-
+            cargo-rmw-distros-jazzy-
+      - name: Build rmw_cerulion release
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          cargo build --locked -p rmw_cerulion --release
+          mkdir -p /tmp/cer_main/lib
+          cp -f target/release/librmw_cerulion.so /tmp/cer_main/lib/librmw_cerulion.so
+      - name: Stage public 2.2.0 librmw_cerulion.so (best-effort)
+        shell: bash
+        run: |
+          set +e
+          mkdir -p /tmp/cer220/lib
+          curl -fsSL https://raw.githubusercontent.com/cerulion-inc/cerulion/v2.2.0/tools/scripts/install.sh | CERULION_VERSION=2.2.0 sh || true
+          if [ -f "$HOME/.cerulion/bin/librmw_cerulion.so" ]; then
+            cp -f "$HOME/.cerulion/bin/librmw_cerulion.so" /tmp/cer220/lib/librmw_cerulion.so
+            sha256sum /tmp/cer220/lib/librmw_cerulion.so
+          fi
+      - name: Build C++ repro binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build
+          cmake --build /tmp/repro-build -j
+      - name: Run timing matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          ulimit -n 65536 || ulimit -n
+          CER_PREFIX=/tmp/cer_main CER220_PREFIX=/tmp/cer220             python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/nav2-repro-results
+      - name: Upload repro results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nav2-goal-timeout-repro-results
+          path: /tmp/nav2-repro-results
+          retention-days: 3

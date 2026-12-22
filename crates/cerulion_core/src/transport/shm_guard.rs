@@ -439,19 +439,25 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
         let _ = (site, shm_prefix);
         return;
     }
+    if site == PoolAdviseSite::Publisher
+        && std::env::var_os("CERULION_REPRO_SKIP_MADVISE").is_some()
+    {
+        return;
+    }
+    let repro_timing = std::env::var_os("CERULION_REPRO_TIMING").is_some();
+    let t_start = std::time::Instant::now();
     SHM_POOL_ADVICE_SCANS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
         return;
     };
+    let read_maps_us = t_start.elapsed().as_micros();
     let marker = scan_marker(shm_prefix);
     let ranges = shm_vma_ranges(&maps, marker);
     let mut advised = 0usize;
+    let mut nohuge_ns = 0u128;
+    let mut dontfork_ns = 0u128;
     for (start, end) in &ranges {
-        // SAFETY: the ranges come from our OWN current `/proc/self/maps`, so
-        // each is a live mapping this process owns. `MADV_NOHUGEPAGE` is
-        // non-destructive advice — it neither unmaps nor mutates any byte, it
-        // only sets the per-VMA `VM_NOHUGEPAGE` flag. A stale/invalid range
-        // (raced unmap) yields `EINVAL`, which we ignore.
+        let t0 = std::time::Instant::now();
         let ret = unsafe {
             libc::madvise(
                 *start as *mut libc::c_void,
@@ -459,20 +465,13 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
                 libc::MADV_NOHUGEPAGE,
             )
         };
+        if repro_timing {
+            nohuge_ns += t0.elapsed().as_nanos();
+        }
         if ret == 0 {
             advised += 1;
         }
-        // The SAME VMA is also excluded from `fork` inheritance.
-        // This runs at the BIRTH hook rather than in an arm-time sweep because
-        // iceoryx2 mappings appear continuously AFTER arm — bagd's own taps, its
-        // 250 ms discovery rescan, vizd / `topic echo` demands — so a one-shot sweep
-        // would leave unmarked exactly the segments the recorder's own activity
-        // creates. A capture child's stray read of a live pool would otherwise be torn,
-        // concurrently-mutated bytes written into the bag as a point-in-time image;
-        // excluded, it is a SIGSEGV in a disposable child.
-        //
-        // SAFETY: the range comes from our OWN current `/proc/self/maps`, so it is a
-        // live mapping this process owns.
+        let t1 = std::time::Instant::now();
         unsafe {
             crate::state_carrier::exclude_at_birth(
                 *start as *mut libc::c_void,
@@ -480,6 +479,20 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
                 crate::state_carrier::ForkExcludedMapping::IceoryxPool,
             );
         }
+        if repro_timing {
+            dontfork_ns += t1.elapsed().as_nanos();
+        }
+    }
+    if repro_timing && site == PoolAdviseSite::Publisher {
+        eprintln!(
+            "[REPRO_SHM] vmas={} advised={} read_maps_us={} nohuge_us={} dontfork_us={} total_us={}",
+            ranges.len(),
+            advised,
+            read_maps_us,
+            nohuge_ns / 1000,
+            dontfork_ns / 1000,
+            t_start.elapsed().as_micros()
+        );
     }
     // Warn-once anomaly guard: at the PUBLISHER site a pool was JUST mapped by
     // this create hook, so finding ZERO shared marker-matching VMAs

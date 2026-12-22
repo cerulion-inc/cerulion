@@ -422,6 +422,17 @@ impl ServiceClient {
         if let Err(e) = self.request_pub.notify_sent_sample() {
             tracing::debug!(service = %self.service, error = ?e, "request notify failed");
         }
+        if std::env::var_os("CERULION_REPRO_TIMING").is_some()
+            && self.service.contains("send_goal")
+        {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+            let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
+            eprintln!(
+                "[REPRO_REQ_SENT] svc={} seq={} servers={} mono_ns={}",
+                self.service, sequence, servers, mono_ns
+            );
+        }
         tracing::debug!(
             service = %self.service,
             sequence,
@@ -644,17 +655,30 @@ impl ServiceServer {
         envelope: &ServiceEnvelope,
         payload: &[u8],
     ) -> TransportResult<()> {
+        let repro_timing = std::env::var_os("CERULION_REPRO_TIMING").is_some()
+            && self.service.contains("send_goal");
+        let t_resp0 = std::time::Instant::now();
+        let mut was_lazy = false;
+        let mut lazy_pub_us = 0u128;
         let publisher = match self.reply_pubs.entry(envelope.client_guid) {
             std::collections::btree_map::Entry::Vacant(vacant) => {
+                was_lazy = true;
+                let t_lazy0 = std::time::Instant::now();
                 let topic = reply_topic(&self.service, &envelope.client_guid);
+                let slice_len = std::env::var("CERULION_REPRO_SVC_SLICE_LEN")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .and_then(MaxSliceLen::new)
+                    .unwrap_or(self.reply_max_slice_len);
                 // Explicit single-writer reply-topic
                 // provisioning (the role is known here, never sniffed from the name).
                 let publisher = self.transport.create_publisher_with_topic_config(
                     &topic,
-                    self.reply_max_slice_len,
+                    slice_len,
                     0,
                     TopicServiceConfig::for_service_reply(self.transport.subscriber_buffer_size()),
                 )?;
+                lazy_pub_us = t_lazy0.elapsed().as_micros();
                 tracing::debug!(
                     service = %self.service,
                     topic = %topic,
@@ -698,6 +722,21 @@ impl ServiceServer {
             // publisher and sequence entry go too. A later response to the
             // same GUID creates the publisher again.
             self.forget_client(&envelope.client_guid);
+        }
+        if repro_timing {
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+            let mono_ns = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
+            eprintln!(
+                "[REPRO_RESP] svc={} seq={} lazy={} lazy_pub_us={} total_us={} recipients={} mono_ns={}",
+                self.service,
+                envelope.sequence,
+                was_lazy as u8,
+                lazy_pub_us,
+                t_resp0.elapsed().as_micros(),
+                recipients,
+                mono_ns
+            );
         }
         tracing::debug!(
             service = %self.service,
