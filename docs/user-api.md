@@ -507,8 +507,8 @@ named rather than hunting for a missing definition.
 
 ### `cerulion ros2`
 
-The ROS 2 interop family. `run` and `launch` run stock ROS 2 entry points on
-Cerulion transport: swap the command, not the stack. Put Cerulion delivery
+The ROS 2 interop family. `run` and `launch` run compatible ROS 2 entry points on
+Cerulion transport: the command changes, the node code does not. Put Cerulion delivery
 flags before the ROS arguments, which pass through unchanged. Edit replay
 supervises its child process group; the other modes replace the launcher with
 `ros2` (`exec()`, Unix only). See `ros2 run --help` and `ros2 launch --help`

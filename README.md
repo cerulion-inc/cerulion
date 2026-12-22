@@ -19,7 +19,7 @@
 
 **Cerulion (YC S24) is the harness for physical AI: the tools and the facts about a robot's body that an AI model needs to control it, on an open-source robot runtime.**
 
-The harness (experimental) gives your model MCP tools to see and move a simulated arm, plus the arm's calibration record. The runtime gives native nodes zero-copy shared memory, runs stock ROS 2 nodes unchanged (they copy unless they loan messages), records runs, replays native nodes against new code and reaches your robots from another network.
+The harness (experimental) gives your model MCP tools to see and move a simulated arm, plus the arm's calibration record. The runtime gives native nodes zero-copy shared memory, runs compatible ROS 2 Jazzy nodes without code changes (they copy unless they loan messages), records runs, replays native nodes against new code and reaches your robots from another network.
 
 - **Agent builders:** [try the harness](#try-the-harness). About 4 GB install; no account from a source build (the published `v2.1.0` release still asks for a free account).
 - **Robot developers:** [replay a recorded run against new code](#try-the-runtime). No robot; no account from a source build.
@@ -437,7 +437,7 @@ Next: [the `cerulion ros2` commands](docs/ros2_compatibility.md#start-inspect-br
 |---|---|
 | The three-tool interface (`move_to`, `done`, `give_up`) of a published zero-shot study, arXiv:2610.30051 | [Harness](#try-the-harness) tools to look, move, touch, grasp and set down, the robot's calibration record and a verdict on each scored episode. |
 | rosbag2, which records and plays back topics | A [replay check](#try-the-runtime) that re-executes your native nodes and fails when an output changes. |
-| A ROS 2 middleware, such as `rmw_fastrtps_cpp` | `rmw_cerulion` runs stock nodes unchanged. Native nodes add loaned shared memory, always-on recording and replay. |
+| A ROS 2 middleware, such as `rmw_fastrtps_cpp` | `rmw_cerulion` runs compatible ROS 2 Jazzy nodes without code changes. Native nodes add loaned shared memory, always-on recording and replay. |
 | iceoryx2 or zenoh directly | Nodes, scheduling and recording on iceoryx2, and [account access to your robots](docs/networking.md) over iroh. |
 
 ## What works today
