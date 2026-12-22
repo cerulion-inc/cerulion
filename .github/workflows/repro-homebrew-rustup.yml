@@ -20,39 +20,26 @@ jobs:
         run: |
           set -eu
           brew install rustup
-          echo "=== brew --prefix rustup ==="
-          brew --prefix rustup
-          echo "=== ls -la /opt/homebrew/bin/rustup* ==="
-          ls -la /opt/homebrew/bin/rustup* || true
-          echo "=== file /opt/homebrew/bin/rustup ==="
-          file /opt/homebrew/bin/rustup || true
-          echo "=== readlink /opt/homebrew/bin/rustup ==="
-          readlink /opt/homebrew/bin/rustup || true
-          echo "=== cat /opt/homebrew/bin/rustup (if text) ==="
-          head -n 60 /opt/homebrew/bin/rustup | cat -v || true
-          echo "=== ls -la /opt/homebrew/opt/rustup/bin ==="
-          ls -la /opt/homebrew/opt/rustup/bin || true
-          echo "=== file /opt/homebrew/opt/rustup/bin/rustup-init ==="
-          file /opt/homebrew/opt/rustup/bin/rustup-init || true
-          echo "=== ls -la /opt/homebrew/bin/rustc /opt/homebrew/bin/cargo ==="
-          ls -la /opt/homebrew/bin/rustc /opt/homebrew/bin/cargo 2>&1 || true
+          echo "=== ls -la /opt/homebrew/bin/rustup ==="
+          ls -la /opt/homebrew/bin/rustup
+          echo "=== cat /opt/homebrew/bin/rustup ==="
+          cat /opt/homebrew/bin/rustup
+          echo "=== cat /opt/homebrew/opt/rustup/bin/rustc ==="
+          cat /opt/homebrew/opt/rustup/bin/rustc
+          echo "=== cat /opt/homebrew/opt/rustup/bin/cargo ==="
+          cat /opt/homebrew/opt/rustup/bin/cargo
+          echo "=== ls -la /opt/homebrew/opt/rustup/libexec/bin ==="
+          ls -la /opt/homebrew/opt/rustup/libexec/bin || true
 
       - name: Reproduce cerulion-install-rust and install.sh with isolated homes and stripped PATH
         run: |
+          set +e
           set -u
           CLEAN_PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           echo "=== Verify stripped PATH has rustup but no rustc/cargo ==="
           PATH="$CLEAN_PATH" command -v rustup
-          if PATH="$CLEAN_PATH" command -v rustc; then
-            echo "UNEXPECTED: rustc is on CLEAN_PATH"
-            exit 1
-          fi
-          if PATH="$CLEAN_PATH" command -v cargo; then
-            echo "UNEXPECTED: cargo is on CLEAN_PATH"
-            exit 1
-          fi
-          echo "rustup --version:"
-          PATH="$CLEAN_PATH" rustup --version
+          PATH="$CLEAN_PATH" command -v rustc && { echo "UNEXPECTED: rustc on PATH"; exit 1; }
+          PATH="$CLEAN_PATH" command -v cargo && { echo "UNEXPECTED: cargo on PATH"; exit 1; }
 
           echo ""
           echo "=== ROUTE 1: tools/scripts/install_rust.sh (cerulion-install-rust) ==="
@@ -70,7 +57,8 @@ jobs:
           if [ -e "$T1/home/.cargo/bin/rustc" ] || [ -L "$T1/home/.cargo/bin/rustc" ]; then
             echo "--- Running CARGO_HOME/bin/rustc -vV ---"
             HOME="$T1/home" CARGO_HOME="$T1/home/.cargo" RUSTUP_HOME="$T1/home/.rustup" PATH="$CLEAN_PATH" \
-              "$T1/home/.cargo/bin/rustc" -vV 2>&1 || echo "rustc proxy exit: $?"
+              "$T1/home/.cargo/bin/rustc" -vV 2>&1
+            echo "rustc proxy exit: $?"
           fi
 
           echo ""
