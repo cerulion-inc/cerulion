@@ -174,19 +174,6 @@ fn match_shared_lane_takes<'a>(
     lane_waits: &[&WaitRec],
     lane_takes: &[&'a TakeRec],
 ) -> Vec<Vec<&'a TakeRec>> {
-    // Pre-pass (O(W + T)): detect repeated drain takes by the same thread on
-    // the same entity between two consecutive waits of that thread.
-    //
-    // Suppose worker 0 waits for A and takes A, worker 5 waits with [A, B]
-    // ready, and worker 0 then drains a second A message and an empty A take
-    // before waiting again. Assigning worker 0's second A take to worker 5's
-    // wait would emit a new A unit at that take's key, blocking worker 0's
-    // immediately following empty take in `take_turn_for` until that unserved
-    // unit runs (deadlocking worker 0). Keeping drain takes on worker 0's
-    // already-matched wait avoids creating a unit mid-drain while preserving
-    // single-take sibling leftover matching.
-    let is_drain_take = detect_shared_lane_drains(lane_waits, lane_takes);
-
     let mut matched_takes: Vec<Vec<&'a TakeRec>> = vec![Vec::new(); lane_waits.len()];
     let mut unmatched_ready: Vec<HashSet<EntityId>> = lane_waits
         .iter()
@@ -194,11 +181,12 @@ fn match_shared_lane_takes<'a>(
         .collect();
     let ready_sets: Vec<HashSet<EntityId>> = unmatched_ready.clone();
     let mut last_matched_by_thread_entity: HashMap<(u32, EntityId), usize> = HashMap::new();
+    let mut last_take_wait_epoch: HashMap<(u32, EntityId), Option<usize>> = HashMap::new();
     let mut ready_waits_by_entity: HashMap<EntityId, VecDeque<usize>> = HashMap::new();
     let mut last_wait_of_thread: HashMap<u32, usize> = HashMap::new();
     let mut wp = 0usize;
 
-    for (idx, &t) in lane_takes.iter().enumerate() {
+    for &t in lane_takes {
         while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
             last_wait_of_thread.insert(lane_waits[wp].thread, wp);
             for &entity in &ready_sets[wp] {
@@ -212,23 +200,27 @@ fn match_shared_lane_takes<'a>(
         // Priority:
         // 1. This thread's most recent wait if it still has an unmatched ready
         //    entry for `t.entity`.
-        // 2. If this take is part of a repeated drain on `(t.thread, t.entity)`
-        //    without an intervening wait on `t.thread`, keep it on the wait
-        //    `t.thread` already matched for `t.entity` so it never creates a
-        //    sibling unit that must run before the drain finishes.
+        // 2. If this is an empty (`!t.taken`) subsequent take on
+        //    `(t.thread, t.entity)` without an intervening wait on `t.thread`,
+        //    keep it on the wait `t.thread` already matched for `t.entity` so a
+        //    drain-terminating empty take never consumes a sibling's unmatched
+        //    ready entry. Non-empty takes stay eligible for step 3: if callback
+        //    1 actually drains that take without returning to `rmw_wait`,
+        //    `Gate::take_turn_for` retires the unserved single-entity unit at
+        //    runtime.
         // 3. Otherwise, any earlier wait on the shared lane that still has an
         //    unmatched ready entry for `t.entity` (a sibling worker's leftover
         //    ready entity taken without this thread calling `rmw_wait` again).
         // 4. A subsequent take on the same entity from the wait this thread
-        //    most recently matched for it.
+        //    most recently matched for it (uncredited finite drain).
         // 5. Fallback to this thread's most recent wait.
-        let own_unmatched = last_wait_of_thread
-            .get(&t.thread)
-            .copied()
-            .filter(|&p| unmatched_ready[p].contains(&t.entity));
+        let cur_thread_wait = last_wait_of_thread.get(&t.thread).copied();
+        let own_unmatched = cur_thread_wait.filter(|&p| unmatched_ready[p].contains(&t.entity));
+        let empty_drain =
+            !t.taken && last_take_wait_epoch.get(&(t.thread, t.entity)) == Some(&cur_thread_wait);
         let chosen = own_unmatched
             .or_else(|| {
-                if is_drain_take[idx] {
+                if empty_drain {
                     last_matched_by_thread_entity
                         .get(&(t.thread, t.entity))
                         .copied()
@@ -251,80 +243,15 @@ fn match_shared_lane_takes<'a>(
                     .get(&(t.thread, t.entity))
                     .copied()
             })
-            .or_else(|| last_wait_of_thread.get(&t.thread).copied());
+            .or(cur_thread_wait);
         if let Some(p) = chosen {
             unmatched_ready[p].remove(&t.entity);
             last_matched_by_thread_entity.insert((t.thread, t.entity), p);
+            last_take_wait_epoch.insert((t.thread, t.entity), cur_thread_wait);
             matched_takes[p].push(t);
         }
     }
     matched_takes
-}
-
-/// Identify repeated drain takes in `lane_takes` in O(W + T) time.
-///
-/// Groups each thread's takes on an entity between consecutive waits of that
-/// thread and tracks how many intervening waits on the lane reported that
-/// entity ready (`available_waits`). After the first take in a between-wait
-/// group, a take is classified as a drain take if it is empty (`!taken`) or
-/// has no remaining `available_waits` credit from intervening ready waits.
-/// Non-empty takes that consume an `available_waits` credit stay bound to
-/// their sibling wait so an executor that exited callback 1 can start callback
-/// 2 from that ready unit (even if callback 2 drains through an empty take);
-/// if callback 1 instead drains that take without returning to `rmw_wait`,
-/// [`Gate::take_turn_for`] retires the unserved single-entity unit at runtime.
-fn detect_shared_lane_drains(lane_waits: &[&WaitRec], lane_takes: &[&TakeRec]) -> Vec<bool> {
-    #[derive(Clone, Copy)]
-    struct DrainEntry {
-        idx: usize,
-        taken: bool,
-        entity_epoch: u64,
-    }
-
-    let mut is_drain = vec![false; lane_takes.len()];
-    let mut thread_wait_epoch: HashMap<u32, u64> = HashMap::new();
-    let mut entity_wait_epoch: HashMap<EntityId, u64> = HashMap::new();
-    let mut groups: HashMap<(u32, EntityId, u64), Vec<DrainEntry>> = HashMap::new();
-    let mut wp = 0usize;
-
-    for (idx, &t) in lane_takes.iter().enumerate() {
-        while wp < lane_waits.len() && lane_waits[wp].k <= t.k {
-            *thread_wait_epoch.entry(lane_waits[wp].thread).or_default() += 1;
-            for &entity in &lane_waits[wp].ready {
-                *entity_wait_epoch.entry(entity).or_default() += 1;
-            }
-            wp += 1;
-        }
-        let tw = thread_wait_epoch.get(&t.thread).copied().unwrap_or(0);
-        let ew = entity_wait_epoch.get(&t.entity).copied().unwrap_or(0);
-        groups
-            .entry((t.thread, t.entity, tw))
-            .or_default()
-            .push(DrainEntry {
-                idx,
-                taken: t.taken,
-                entity_epoch: ew,
-            });
-    }
-
-    for group in groups.values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let mut prev_epoch = group[0].entity_epoch;
-        let mut available_waits = 0u64;
-        for &entry in &group[1..] {
-            available_waits =
-                available_waits.saturating_add(entry.entity_epoch.saturating_sub(prev_epoch));
-            prev_epoch = entry.entity_epoch;
-            if !entry.taken || available_waits == 0 {
-                is_drain[entry.idx] = true;
-            } else {
-                available_waits -= 1;
-            }
-        }
-    }
-    is_drain
 }
 
 struct SharedKeyCtx<'a> {
@@ -2625,6 +2552,103 @@ mod tests {
         assert_eq!(
             taken_log,
             vec![(A, 11, true), (A, 13, true), (A, 14, false), (B, 15, true)]
+        );
+        assert_eq!(gate.served(), s.units.len());
+        assert_eq!(tq.unserved(), 0);
+    }
+
+    #[test]
+    fn shared_lane_back_to_back_sibling_waits_before_first_take_preserve_all_units() {
+        // Two back-to-back waits on worker 0 (k=8 and k=10) both report [A, B]
+        // ready before worker 5 issues its first B take (k=12) since worker 5's
+        // last wait (k=5), followed by a second B take (k=13) from the sibling
+        // ready queue without worker 5 waiting again. Both B takes are
+        // non-empty and must consume the two unmatched B entries on waits 8
+        // and 10 instead of collapsing k=13 onto wait 8 and dropping wait 10's
+        // B unit.
+        let lanes = LaneMap::from_pairs(&[(0, 5)]);
+        let waits = [
+            wait(1, 0, RMW_RET_OK, &[A]),
+            wait(3, 5, RMW_RET_OK, &[B]),
+            wait(5, 5, RMW_RET_OK, &[A, B]),
+            wait(8, 0, RMW_RET_OK, &[A, B]),
+            wait(10, 0, RMW_RET_OK, &[A, B]),
+        ];
+        let takes = [
+            take(2, 0, A),
+            take(4, 5, B),
+            take(6, 5, A),
+            take(7, 0, B),
+            take(9, 0, A),
+            take(11, 0, A),
+            take(12, 5, B),
+            take(13, 5, B),
+        ];
+
+        let matched = match_takes_to_waits(&waits, &takes, &lanes);
+        assert_eq!(matched.get(&12), Some(&8));
+        assert_eq!(
+            matched.get(&13),
+            Some(&10),
+            "second B take must consume wait(10)'s unmatched B entry"
+        );
+
+        let guards: HashSet<EntityId> = [GUARD].into_iter().collect();
+        let s = Schedule::build_with_lanes(
+            &waits,
+            &takes,
+            &clock_set(),
+            &guards,
+            &lanes,
+            &HashMap::new(),
+        );
+        let summary: Vec<(u64, Vec<EntityId>)> =
+            s.units.iter().map(|u| (u.key, u.ready.clone())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (2, vec![A]),
+                (4, vec![B]),
+                (6, vec![A]),
+                (7, vec![B]),
+                (9, vec![A]),
+                (11, vec![A]),
+                (12, vec![B]),
+                (13, vec![B]),
+            ]
+        );
+
+        let gate = Gate::new(&s);
+        let mut tq = TakeQueues::new_with_lanes(&takes, false, &lanes);
+        let mut delivered = Vec::new();
+        loop {
+            match gate.wait_turn_for(0, 0, |_| panic!("no stall")) {
+                Turn::Serve(idx) => {
+                    for &ent in &s.units[idx].ready {
+                        let name = if ent == A { "sub:/a#0" } else { "sub:/b#0" };
+                        let served = tq.serve(Some(0), ent, TakeKind::Message, name);
+                        assert!(served.mismatch.is_none(), "{served:?}");
+                        let rec = served.rec.expect("take");
+                        gate.take_turn_for(0, 0, rec.k, rec.entity, |_| panic!("no stall"));
+                        delivered.push((ent, rec.k));
+                    }
+                }
+                Turn::Exhausted => break,
+                other => panic!("unexpected turn {other:?}"),
+            }
+        }
+        assert_eq!(
+            delivered,
+            vec![
+                (A, 2),
+                (B, 4),
+                (A, 6),
+                (B, 7),
+                (A, 9),
+                (A, 11),
+                (B, 12),
+                (B, 13),
+            ]
         );
         assert_eq!(gate.served(), s.units.len());
         assert_eq!(tq.unserved(), 0);
