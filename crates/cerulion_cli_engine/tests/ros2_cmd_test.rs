@@ -4266,9 +4266,11 @@ fn staging_lease_child_helper() {
     lock_file.try_lock().expect("lock child lease");
     std::fs::create_dir_all(entry_path.join("lib")).expect("create child staging dir");
 
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "READY").expect("write ready");
-    stdout.flush().expect("flush ready");
+    // Signal readiness on stderr so libtest's stdout banner (e.g. under
+    // RUST_TEST_THREADS=1) can never merge with the marker line.
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "CER_STAGING_LEASE_READY").expect("write ready");
+    stderr.flush().expect("flush ready");
 
     // Block until parent closes stdin (or SIGKILLs us); hold `lock_file` alive.
     let mut buf = [0u8; 1];
@@ -4285,6 +4287,8 @@ fn staging_lease_child_helper() {
 fn staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     let root = tempfile::tempdir().expect("tempdir");
     let state = root.path().join("state");
@@ -4306,27 +4310,35 @@ fn staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process() {
             .env("CER_TEST_LEASE_DIR", &state)
             .env("CER_TEST_LEASE_BASE", base)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn lease helper");
-        let stdout = child.stdout.take().expect("child stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).expect("read child stdout");
-            assert!(n > 0, "child exited before signalling READY");
-            if line.trim() == "READY" {
-                break;
+        let stderr = child.stderr.take().expect("child stderr");
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.trim() == "CER_STAGING_LEASE_READY" {
+                    let _ = tx.send(());
+                    break;
+                }
+                line.clear();
             }
+        });
+        if rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child `{base}` did not signal CER_STAGING_LEASE_READY within 10s");
         }
-        (child, reader)
+        child
     };
 
     let live_base = ".staging-live-proc-0000000000000001";
     let dead_base = ".staging-dead-proc-0000000000000002";
-    let (mut live_child, _live_stdout) = spawn_builder(live_base);
-    let (mut dead_child, _dead_stdout) = spawn_builder(dead_base);
+    let mut live_child = spawn_builder(live_base);
+    let mut dead_child = spawn_builder(dead_base);
 
     // SIGKILL the dead builder and reap it so the kernel releases its flock.
     dead_child.kill().expect("sigkill dead builder");
