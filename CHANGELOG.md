@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Live viewer (`cerulion-vizd`) now decodes messages from publishers using either schema hash recipe 3 (Cerulion 2.1.0 and earlier) or recipe 4 (2.2.0+), with remote definition verification and conflict invalidation.
+- Studio's live viewer shows messages from programs built with Cerulion 2.1.0 as well as 2.2.0. Before, topics from 2.1.0 programs such as sensor_msgs/Imu stayed empty.
 
 ## [2.2.0] - 2026-12-21
 

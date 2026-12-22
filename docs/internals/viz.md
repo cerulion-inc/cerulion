@@ -257,6 +257,15 @@ own sender mutex before the loader mutex, never in reverse. Daemon handlers expo
 this through the model control protocol described above; the CLI has no
 model-import verb yet.
 
+### Schema hash recipes (2.1.0 and 2.2.0)
+
+`cerulion-vizd` decodes messages from publishers using either schema hash recipe 4 (Cerulion 2.2.0 and later) or recipe 3 (Cerulion 2.1.0 and earlier), trying recipe 4 first and falling back to recipe 3 only on `UnknownSchemaHash`. The rest of Cerulion (pub/sub, netd, CLI, replay) stays strict on recipe 4. Because recipe 3 does not fold variable-size nested types into the outer wire hash, the viewer applies these rules and carries these known gaps:
+
+- Same computer: custom types from 2.1.0 publishers are shown (with a once-per-topic warning), and can show wrong values if the publisher was built with a different nested definition, because local shared memory carries no per-publisher definition service.
+- Remote robot that does not serve definitions: built-in types are shown and custom types are refused. A robot that changed a built-in type and does not serve its definition can still show wrong values.
+- Remote robot that serves definitions: the viewer compares the robot's full definition closure (including nested types) against its own before demanding or decoding a recipe-3 topic, and refuses the attach before any netd demand if any definition differs.
+- Two different definitions seen: once the viewer has seen two different definitions for a type (or a type nested inside it), 2.1.0 topics using them stop showing until the viewer restarts. After any walker replacement, already-resolved topics are re-checked on their next frame (with no extra per-frame work while the walker is unchanged). If a topic's frame no longer resolves, its resolved schema and archetype are cleared, `status` and `list` report `undecodable` (`reason: "schema_version_skew"`), and the default layout (`LayoutMode::Auto`) re-derives without that topic's pane while an explicit layout is left untouched. Re-attaching or first-attaching a remote topic whose catalog hash matches a conflicted recipe-3 hash is refused before any netd demand.
+
 ### Hosting: instant-only and never-block
 
 - vizd hosts the rerun gRPC message proxy. Live viz is INSTANT-ONLY: a
