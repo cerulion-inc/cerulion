@@ -1,0 +1,54 @@
+name: guard wake bench
+
+on:
+  push:
+    branches: [tmp/guard-wake-main-bench, tmp/guard-wake-branch-bench]
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: 1
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ros:jazzy-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain deps
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: bench
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          export CERULION_RMW_EXPECT_BINDINGS=system
+          mkdir -p logs
+          uname -m; nproc; git rev-parse HEAD
+          cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench --no-run > logs/build.log 2>&1
+          for mode in park spin; do
+            for pass in 1 2; do
+              if [ "$mode" = spin ]; then export CERULION_LIVE_SPIN_US=200; else unset CERULION_LIVE_SPIN_US || true; fi
+              echo "=== mode=$mode pass=$pass spin=${CERULION_LIVE_SPIN_US:-unset} ==="
+              cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench -- --ignored --nocapture --test-threads=1 > "logs/bench-$mode-$pass.log" 2>&1
+              grep -E "^BENCH|test result" "logs/bench-$mode-$pass.log"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guard-wake-bench
+          path: logs/
