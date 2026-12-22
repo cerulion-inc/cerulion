@@ -4050,6 +4050,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "real-time pacing depends on sleep wakeups, which GitHub macOS runner delays by tens of ms; runs on Linux"
+    )]
     fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
         let pid = std::process::id();
         for injected in [true, false] {
