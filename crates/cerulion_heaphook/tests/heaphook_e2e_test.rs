@@ -801,3 +801,158 @@ fn the_load_breadcrumb_names_the_abi_version_on_stderr() {
         run.stderr
     );
 }
+
+const TLS_RESIZE_DSO_COUNT: usize = 20;
+const INTERPOSED_ENTRY_POINTS: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "memalign",
+    "aligned_alloc",
+    "posix_memalign",
+    "reallocarray",
+    "malloc_usable_size",
+];
+
+struct TlsResizeFixture {
+    bin: PathBuf,
+    dso_dir: PathBuf,
+}
+
+fn tls_resize_fixture() -> &'static TlsResizeFixture {
+    static FIXTURE: std::sync::OnceLock<TlsResizeFixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_tls_repro_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tls_resize fixture dir");
+
+        for i in 1..=TLS_RESIZE_DSO_COUNT {
+            let src = dir.join(format!("libtls_repro_{i}.c"));
+            let so = dir.join(format!("libtls_repro_{i}.so"));
+            std::fs::write(
+                &src,
+                format!("__thread int tls_v_{i} = {i};\nint get_{i}(void) {{ return tls_v_{i}; }}\n"),
+            )
+            .expect("write tls DSO source");
+            let out = Command::new("cc")
+                .args(["-shared", "-fPIC", "-O2"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&so)
+                .output()
+                .expect("compile tls DSO with cc");
+            assert!(
+                out.status.success(),
+                "tls DSO {i} did not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls_resize_repro.c");
+        let bin = dir.join("tls_resize_repro");
+        let out = Command::new("cc")
+            .args(["-O0", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-ldl")
+            .output()
+            .expect("compile tls_resize_repro fixture with cc");
+        assert!(
+            out.status.success(),
+            "tls_resize_repro fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        TlsResizeFixture { bin, dso_dir: dir }
+    })
+}
+
+fn run_tls_fixture(args: &[&str], ld_preload: Option<&Path>) -> Run {
+    let fixture = tls_resize_fixture();
+    let mut cmd = Command::new(&fixture.bin);
+    cmd.args(args)
+        .env_remove("LD_PRELOAD")
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(so) = ld_preload {
+        cmd.env("LD_PRELOAD", so);
+    }
+    let mut child = cmd.spawn().expect("spawn tls_resize_repro");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait tls_resize_repro")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tls_resize_repro {args:?} did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("drain tls_resize_repro");
+    Run {
+        stdout: String::from_utf8(output.stdout).expect("tls_resize_repro stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("tls_resize_repro stderr UTF-8"),
+        ok: output.status.success(),
+    }
+}
+
+fn assert_tls_resize_all_entries(mode: &str) {
+    let fixture = tls_resize_fixture();
+    let hook = hook_so();
+    let count = TLS_RESIZE_DSO_COUNT.to_string();
+    let dso_dir = fixture.dso_dir.to_str().expect("dso_dir UTF-8");
+
+    for &entry in INTERPOSED_ENTRY_POINTS {
+        let args = ["resize", mode, entry, count.as_str(), dso_dir];
+        let control = run_tls_fixture(&args, None);
+        assert_completed(&control, &format!("tls_resize/{mode}/{entry}/no-hook"));
+        control.assert_fact("tls_resize_ok", "1");
+
+        let preloaded = run_tls_fixture(&args, Some(&hook));
+        assert_completed(&preloaded, &format!("tls_resize/{mode}/{entry}/with-hook"));
+        preloaded.assert_fact("tls_resize_ok", "1");
+    }
+}
+
+/// Regression: dlopening enough TLS-bearing shared libraries to force glibc's
+/// DTV resize must not recurse through __tls_get_addr / TLSDESC into our
+/// interposed allocator on the main thread for any hooked entry point.
+#[test]
+fn dlopen_tls_resize_survives_all_interposed_entry_points_on_main_thread() {
+    assert_tls_resize_all_entries("main");
+}
+
+/// Same regression on a worker thread that already existed before the dlopens
+/// (its DTV is still at the pre-dlopen generation when it invokes the hook).
+#[test]
+fn dlopen_tls_resize_survives_all_interposed_entry_points_on_preexisting_worker_thread() {
+    assert_tls_resize_all_entries("worker");
+}
+
+/// Late dlopen of libcerulion_heaphook.so (instead of LD_PRELOAD) must either
+/// succeed or fail with the dynamic loader's own dlerror, never crash.
+#[test]
+fn late_dlopen_of_heaphook_succeeds_or_fails_cleanly_without_crashing() {
+    let hook = hook_so();
+    let hook_str = hook.to_str().expect("hook_so UTF-8");
+    let run = run_tls_fixture(&["late_dlopen", hook_str], None);
+    assert_completed(&run, "late_dlopen");
+    match run.fact("dlopen_ok") {
+        Some("1") => {}
+        Some("0") => {
+            let err = run.fact("dlopen_err").unwrap_or("");
+            assert!(
+                !err.is_empty(),
+                "late dlopen returned NULL without a loader error string:\n{}",
+                run.stdout
+            );
+        }
+        other => panic!("unexpected dlopen_ok fact {other:?}:\n{}", run.stdout),
+    }
+}

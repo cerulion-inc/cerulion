@@ -9828,3 +9828,26 @@ jobs:
       # The Python client's own workspace and lockfile, under the same policy.
       - name: Run cargo-deny (crates/cerulion_py)
         run: cargo deny --manifest-path crates/cerulion_py/Cargo.toml --config tools/release/deny.toml check advisories licenses bans sources
+
+  heaphook-tls-matrix:
+    name: Heaphook TLS matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build heaphook shared library and probes
+        run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
+      - name: cerulion_heaphook e2e tests
+        run: cargo test --locked -p cerulion_heaphook --test heaphook_e2e_test
