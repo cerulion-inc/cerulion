@@ -431,6 +431,11 @@ fn should_warn_scan_anomaly(site: PoolAdviseSite, found: usize) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &str) {
+    // The iceoryx2 fork advises each shared memory block as it is mapped,
+    // so this scan has nothing left to do.
+    if cfg!(iceoryx2_shm_advice_at_mapping) {
+        return;
+    }
     // The local (in-process) transport maps no shared-memory pools at all, so
     // an empty scan is the NORMAL state, not an anomaly. At the publisher
     // site it would trip the "broken scan" warn-once for nothing (and burn the

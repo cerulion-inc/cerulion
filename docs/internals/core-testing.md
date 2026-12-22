@@ -213,6 +213,7 @@ CI runs all three in the `fuzz` job (Linux, `continue-on-error`, non-blocking).
 | `iceoryx2_version_lockstep_test.rs` | iceoryx2 family exact-pinned + single lockfile version (pure file-parse). | parallel | none |
 | `shm_footprint_probe.rs` | SHM pools are lazy/demand-paged; oversizing is latency-free (floor/p50/p99). | hardware-only `#[serial]` | none |
 | `shm_guard_madvise_iox2_test.rs` | The MADV_NOHUGEPAGE mitigation applies to every pool mapping (Linux smaps proof). | hardware-only tt1 | none |
+| `shm_advice_at_mapping_iox2_test.rs` | Every iceoryx2 block carries `nh` and `dc`, including a custom prefix, and a block a subscriber maps on its first receive (a range new since just before that receive); a real fork child cannot read any of them, while a shared anonymous mapping stays readable; the fork's DONTFORK outcomes reach the arm-time sweep. Linux only. | serial | none |
 
 ### Latches and flood suppression
 
