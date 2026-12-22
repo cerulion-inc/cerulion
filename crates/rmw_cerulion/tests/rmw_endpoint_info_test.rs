@@ -935,7 +935,7 @@ fn publisher_reliability_reconciled_across_actual_qos_endpoint_info_and_ack_wait
         let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
         let timeout = ffi::rmw_time_t { sec: 0, nsec: 0 };
 
-        let mut cases: Vec<(&str, u32, u32, ffi::rmw_ret_t)> = vec![
+        let cases: Vec<(&str, u32, u32, ffi::rmw_ret_t)> = vec![
             (
                 "best_effort",
                 ffi::RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT,
@@ -960,14 +960,14 @@ fn publisher_reliability_reconciled_across_actual_qos_endpoint_info_and_ack_wait
                 ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
                 ffi::RMW_RET_UNSUPPORTED,
             ),
+            #[cfg(cerulion_has_durability_best_available)]
+            (
+                "best_available",
+                ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE,
+                ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+                ffi::RMW_RET_UNSUPPORTED,
+            ),
         ];
-        #[cfg(cerulion_has_durability_best_available)]
-        cases.push((
-            "best_available",
-            ffi::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE,
-            ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
-            ffi::RMW_RET_UNSUPPORTED,
-        ));
 
         for (label, requested_rel, expected_rel, expected_ack_ret) in cases {
             let topic = CString::new(format!("/rmw_ep/rel/{label}/{suffix}")).expect("topic");
