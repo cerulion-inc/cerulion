@@ -5899,9 +5899,11 @@ struct TapState {
     headerless: u64,
     /// The headerless warn fired for this tap (warn once per topic, count all).
     headerless_warned: bool,
-    /// The "spoke AFTER bag creation" warn fired for this tap (a
-    /// placeholder channel is immutable once registered — say so once).
-    placeholder_stuck_warned: bool,
+    /// Whether this tap's MCAP channel has been registered (or queued into
+    /// `Recorder::pending_channels` for registration). An attach-mode tap that
+    /// is still silent when `ensure_writer(true)` fires stays `false` until its
+    /// first frame arrives (or finalize registers it as empty).
+    registered: bool,
     /// Recorded message count.
     count: u64,
     /// Number of times this tap's held batch was DEFERRED
@@ -7098,6 +7100,12 @@ fn write_producer_record(
 /// after the write lands.
 struct WriteBatch {
     per_tap: Vec<StagedFrames>,
+    /// Channels to register on the writer BEFORE writing any frame in
+    /// `per_tap`. Preserved across deferred (`TrySendError::Full`) retries.
+    registrations: Vec<(usize, TopicSchema)>,
+    /// Updated schema catalog for write-at-close / rotation when
+    /// `registrations` added or updated catalog provenance.
+    catalog: Option<Arc<cerulion_bag::BagSchemaCatalog>>,
     /// Per tap, a `CatchUpPrefix` OWED — `Some(prefix_origin)` when
     /// this tap armed labeling by observing a second publisher and the run of
     /// frames before the arming frame has not been attributed yet.
@@ -7231,7 +7239,10 @@ struct WriterInit {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
+    /// When true, hold the schema catalog attachment until file close / rotation
+    /// so deferred channel registrations can contribute their definitions first.
+    catalog_at_close: bool,
     ring_manifest_attachments: Vec<(String, Vec<u8>)>,
     attachments: Vec<(String, Vec<u8>)>,
     topic_names: Vec<String>,
@@ -7301,7 +7312,9 @@ struct WriterCore {
     created_topics: Vec<TopicSchema>,
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
-    schema_catalog: cerulion_bag::BagSchemaCatalog,
+    schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
+    catalog_at_close: bool,
+    deferred_catalog_bytes: u64,
     /// Pre-serialized `(name, json)` trace-ring manifest attachments, written
     /// into EVERY file (including rotation siblings). Serialized once at spawn
     /// so this thread never touches drain-side state.
@@ -7498,6 +7511,26 @@ struct WriterCore {
 }
 
 impl WriterCore {
+    /// Count the deferred schema-catalog attachment bytes once per catalog
+    /// change so size-capped rotation reserves room before closing a file.
+    fn catalog_reservation(
+        catalog: &cerulion_bag::BagSchemaCatalog,
+        cap: Option<u64>,
+    ) -> Result<u64, BagdError> {
+        if cap.is_none() || catalog.is_empty() {
+            return Ok(0);
+        }
+        let framing = cerulion_bag::record::encode_attachment(
+            &mut Vec::new(),
+            0,
+            0,
+            cerulion_bag::SCHEMA_DOCS_ATTACHMENT,
+            cerulion_bag::SCHEMA_DOCS_MEDIA_TYPE,
+            &[],
+        );
+        Ok(framing as u64 + catalog.encode()?.len() as u64)
+    }
+
     /// Create the first bag file (ON the writer thread — the `BagWriter` never
     /// crosses the thread boundary), writing the ring-manifest + metadata
     /// attachments.
@@ -7524,7 +7557,12 @@ impl WriterCore {
         for (name, bytes) in &init.attachments {
             writer.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        writer.write_schema_catalog(&init.schema_catalog)?;
+        let deferred_catalog_bytes = if init.catalog_at_close {
+            Self::catalog_reservation(&init.schema_catalog, init.size_cap_bytes)?
+        } else {
+            writer.write_schema_catalog(&init.schema_catalog)?;
+            0
+        };
         tracing::info!(path = %display_bag_path(Some(&init.path), init.display_dir.as_deref()), file_index = 0u32, "bagd opened bag file");
         let ring_rank_bytes = init
             .rings
@@ -7549,6 +7587,8 @@ impl WriterCore {
             compression: init.compression,
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
+            catalog_at_close: init.catalog_at_close,
+            deferred_catalog_bytes,
             ring_manifest_attachments: init.ring_manifest_attachments,
             attachments: init.attachments,
             topic_names: init.topic_names,
@@ -7639,6 +7679,25 @@ impl WriterCore {
     /// slow drain today.
     fn write_batch(&mut self, batch: &WriteBatch) -> Result<(), BagdError> {
         self.maybe_stall();
+        if !batch.registrations.is_empty() {
+            let n = batch.per_tap.len();
+            if n > self.topic_names.len() {
+                self.topic_names.resize_with(n, String::new);
+                self.frozen_burst.resize(n, FrozenBurstTracker::default());
+                self.frame_ordinals.resize(n, 0);
+                self.label_channel_unresolved_reported.resize(n, false);
+            }
+            for (idx, topic) in &batch.registrations {
+                self.writer.register_topic(topic)?;
+                self.topic_names[*idx].clone_from(&topic.topic);
+                self.created_topics.push(topic.clone());
+            }
+            if let Some(catalog) = &batch.catalog {
+                self.deferred_catalog_bytes =
+                    Self::catalog_reservation(catalog, self.size_cap_bytes)?;
+                self.schema_catalog.clone_from(catalog);
+            }
+        }
         // TEST SEAM: panic the writer thread mid-run — on the
         // second batch, once at least one has written — so the drain-side
         // dead-writer accounting (a `Disconnected` hand-off folds as
@@ -8001,6 +8060,9 @@ impl WriterCore {
             // Position of the next message in this batch's write ORDER.
             let mut pos = 0u64;
             for (idx, samples) in batch.per_tap.iter().enumerate() {
+                if samples.is_empty() {
+                    continue;
+                }
                 let topic = topic_names[idx].as_str();
                 // This tap's DATA channel — the id a producer record
                 // ANNOTATES. Resolved per tap per batch rather than cached in a
@@ -8636,7 +8698,11 @@ impl WriterCore {
         // `chunk_max_bytes` (4 MiB), so testing durable bytes alone let a
         // size-capped recording run past its cap and never roll: MEASURED, a
         // 64 KiB cap produced ONE file instead of the expected several.
-        if self.writer.bytes_written() + self.writer.open_chunk_bytes() < cap {
+        if self.writer.bytes_written()
+            + self.writer.open_chunk_bytes()
+            + self.deferred_catalog_bytes
+            < cap
+        {
             return Ok(());
         }
         // Close the open chunk BEFORE rolling so the file that reaches the cap
@@ -8677,7 +8743,15 @@ impl WriterCore {
         for (name, bytes) in &self.attachments {
             next.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        next.write_schema_catalog(&self.schema_catalog)?;
+        if self.catalog_at_close {
+            self.writer.write_schema_catalog(&self.schema_catalog)?;
+        } else {
+            next.write_schema_catalog(&self.schema_catalog)?;
+        }
+        // Reserved channel IDs follow initial user channels, which can grow
+        // across rotations as deferred topics register.
+        self.state_channel_id = next.state_channel_id();
+        self.frame_producers_channel_id = next.frame_producers_channel_id();
         let prev = std::mem::replace(&mut self.writer, next);
         // An outgoing file carries no
         // marker saying it is an earlier file of a rotated recording. That
@@ -8698,6 +8772,9 @@ impl WriterCore {
         coverage_bytes: &[u8],
         state_coverage_bytes: Option<&[u8]>,
     ) -> Result<(), BagdError> {
+        if self.catalog_at_close {
+            self.writer.write_schema_catalog(&self.schema_catalog)?;
+        }
         self.writer.write_attachment(
             RECORD_HEALTH_ATTACHMENT,
             "application/json",
@@ -8849,6 +8926,8 @@ fn writer_thread_main(
     };
     let empty_batch = WriteBatch {
         per_tap: Vec::new(),
+        registrations: Vec::new(),
+        catalog: None,
         // No taps, so no producer catch-up can be owed.
         catch_up: Vec::new(),
     };
@@ -10766,12 +10845,18 @@ struct Recorder {
     /// discards every batch, so every later successful hand-off is nonetheless a
     /// drop — counted `dropped_unwritten`, warned once.
     writer_errored_warned: bool,
-    /// The pruned schema provenance for THIS recording, resolved once
-    /// at bag creation from `cfg.schema_catalog` and the hashes the taps learned.
+    /// Deferred channel registrations waiting to enter the writer queue on
+    /// the next batch (preserved across `TrySendError::Full` retries).
+    pending_channels: Vec<(usize, TopicSchema)>,
+    /// Count of taps in `self.taps` with `registered == false`. Zero in steady
+    /// state so `prepare_deferred_channels` is an O(1) zero-alloc branch.
+    unregistered_taps: usize,
+    /// The pruned schema provenance for THIS recording, resolved from
+    /// `cfg.schema_catalog` and the hashes the taps learned (initial + deferred).
     /// Written into every bag file (rotation included, so each file is
     /// self-describing). Empty when the CLI handed no catalog, or when nothing
     /// resolved — and an empty one writes nothing at all.
-    resolved_catalog: cerulion_bag::BagSchemaCatalog,
+    resolved_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
     /// Topics the discovery walk must not re-consider — every tapped
     /// topic plus every topic already given a TERMINAL untapped verdict. Keeps
     /// an incumbent tap undisturbed and a settled verdict from being re-logged
@@ -11472,7 +11557,7 @@ fn open_tap(
         dropped_unwritten: 0,
         headerless: 0,
         headerless_warned: false,
-        placeholder_stuck_warned: false,
+        registered: false,
         count: 0,
         defer_count: 0,
         // Multi-publisher taps start with detection OFF (their
@@ -12246,7 +12331,9 @@ impl Recorder {
             status_pub,
             status_unavailable,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            unregistered_taps: 0,
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             rings_unavailable,
             state_rings,
             state_rings_unavailable,
@@ -13899,7 +13986,6 @@ impl Recorder {
                 return Ok(false);
             }
         }
-        let writer_exists = self.bag_exists();
         // Every tap starts the pass NOT REACHED; each exit below overwrites it,
         // so after an error-aborted pass the taps past the error still read so
         // (what a capture close consults: `taps_left_undrained_after_pass`).
@@ -14291,38 +14377,24 @@ impl Recorder {
                 v.note_drain(&tap.topic, obs);
             }
             // Learn the attach-mode schema from the first frame ever staged —
-            // but ONLY before the bag exists. Registered channels are
-            // immutable and rotation reuses the created set verbatim, so a
-            // topic that first speaks AFTER bag creation keeps its hash-0
-            // placeholder forever; say so LOUDLY once instead of logging a
-            // misleading "learned".
+            // even after the bag already exists: a tap that was still silent
+            // when `ensure_writer(true)` fired was left unregistered so its
+            // channel can be registered with this real schema_hash on the very
+            // same batch that flushes its first frame.
             if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
-                if writer_exists {
-                    if !tap.placeholder_stuck_warned {
-                        tap.placeholder_stuck_warned = true;
-                        tracing::warn!(
-                            topic = %tap.topic,
-                            "bagd: topic sent its FIRST message AFTER the bag was created — its \
-                             channel remains the hash-0 \"unknown\" placeholder in this bag AND in \
-                             every rotation file (registered channels are immutable; the frames \
-                             themselves are recorded in full)"
-                        );
-                    }
-                } else {
-                    // The sample is already released, so the header is re-read
-                    // from the staged COPY — `bytes_before` is exactly where
-                    // this pass's first frame landed.
-                    let first_len = tap.held.frames[before].len;
-                    let first = &tap.held.bytes[bytes_before..bytes_before + first_len];
-                    if let Some(header) = WireHeader::read_from_buf(first) {
-                        let schema = attach_schema_from_header(&tap.topic, &header);
-                        tracing::info!(
-                            topic = %tap.topic,
-                            schema_hash = format!("0x{:016X}", schema.schema_hash),
-                            "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
-                        );
-                        tap.learned = Some(schema);
-                    }
+                // The sample is already released, so the header is re-read
+                // from the staged COPY — `bytes_before` is exactly where
+                // this pass's first frame landed.
+                let first_len = tap.held.frames[before].len;
+                let first = &tap.held.bytes[bytes_before..bytes_before + first_len];
+                if let Some(header) = WireHeader::read_from_buf(first) {
+                    let schema = attach_schema_from_header(&tap.topic, &header);
+                    tracing::info!(
+                        topic = %tap.topic,
+                        schema_hash = format!("0x{:016X}", schema.schema_hash),
+                        "bagd learned attach-mode schema (name \"unknown\", observability-grade)"
+                    );
+                    tap.learned = Some(schema);
                 }
             }
         }
@@ -14525,24 +14597,25 @@ impl Recorder {
         // between drain and write, so the writer thread costs a topic nothing
         // and there is one write path for every producer whatever budget it
         // was created with.
-        for tap in &self.taps {
-            if tap.learned.is_none() {
-                tracing::warn!(
-                    topic = %tap.topic,
-                    "bagd creating bag with a PLACEHOLDER schema for a topic that never sent a \
-                     message (schema_hash 0, name \"unknown\")"
-                );
+        // Only register taps whose schema is already known (exact or learned).
+        // Still-silent attach-mode taps stay unregistered until their first
+        // frame arrives (or finalize registers them as empty), so a quiet
+        // publisher is never locked into a hash-0 placeholder channel.
+        let mut topics: Vec<TopicSchema> = Vec::with_capacity(self.taps.len());
+        let mut deferred_count = 0usize;
+        for tap in &mut self.taps {
+            if let Some(schema) = tap.learned.clone() {
+                tap.registered = true;
+                topics.push(schema);
+            } else {
+                deferred_count += 1;
             }
         }
-        let mut topics: Vec<TopicSchema> = self
-            .taps
-            .iter()
-            .map(TapState::registration_schema)
-            .collect();
+        self.unregistered_taps = deferred_count;
+        let catalog_at_close = deferred_count > 0;
         // Resolve what this machine knows about the hashes it just
         // learned — name the "unknown" channels and prune the catalog down to the
-        // closure these topics actually need. MCAP channels are immutable once
-        // written, so this is the ONE moment either can happen.
+        // closure these topics actually need.
         // Read whatever the background resolver has published SO FAR.
         // This is an `Arc` clone under the lock, so the drive loop can never be
         // delayed by anything the resolver is doing — the budget bounds the
@@ -14554,27 +14627,20 @@ impl Recorder {
             .unwrap_or_default();
         let mut sources = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
-        self.resolved_catalog = resolve_recording_schemas(
+        let catalog = resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
             &mut sources,
             &mut descriptors,
         );
+        self.resolved_catalog = Arc::new(catalog);
         self.schema_sources = sources;
         self.schema_descriptors = descriptors;
-        // AFTER the ladder, deliberately. This line is a verdict about the
-        // durable artifact ("this bag is not replay-grade"), and it used to run
-        // BEFORE the ladder over tap MODE — so it fired identically whether the
-        // ladder had named every channel or none, which is exactly the
-        // distinction `replay_grade` exists to draw, and it pointed the reader at
-        // `all_channels_exact`, whose own doc then contradicted the
-        // `replay_grade` in the same manifest.
-        self.announce_bag_grade();
         // The writer thread creates + owns the bag (the `!Send`
         // `BagWriter` never crosses the boundary). This is now the only
         // path.
-        self.spawn_writer_thread(topics)?;
+        self.spawn_writer_thread(topics, catalog_at_close)?;
         Ok(())
     }
 
@@ -14727,7 +14793,11 @@ impl Recorder {
     /// and owns it for the run's life. Opens the bounded drain→writer channel.
     /// Called ONCE, from [`Recorder::ensure_writer`] on the threaded path. From
     /// here `self.writer` stays `None` but the bag exists (`bag_exists()`).
-    fn spawn_writer_thread(&mut self, topics: Vec<TopicSchema>) -> Result<(), BagdError> {
+    fn spawn_writer_thread(
+        &mut self,
+        topics: Vec<TopicSchema>,
+        catalog_at_close: bool,
+    ) -> Result<(), BagdError> {
         // Pre-serialize the ring manifests so the writer thread never touches
         // the drain-owned `TraceRingConsumer`s (needed on every rotation file).
         // The bytes `RingIdentity::render` produced at setup,
@@ -14766,6 +14836,7 @@ impl Recorder {
             compression: self.cfg.compression,
             created_topics: topics,
             schema_catalog: self.resolved_catalog.clone(),
+            catalog_at_close,
             ring_manifest_attachments,
             attachments: self.cfg.attachments.clone(),
             topic_names: self.taps.iter().map(|t| t.topic.clone()).collect(),
@@ -14876,6 +14947,70 @@ impl Recorder {
         Ok(())
     }
 
+    /// Resolve deferred taps on their first batch, or register still-silent
+    /// taps with a placeholder at finalize so `bag info` shows them as empty.
+    /// Zero allocations on steady-state passes once all taps are registered.
+    fn prepare_deferred_channels(&mut self, finalizing: bool) {
+        if self.unregistered_taps == 0 {
+            return;
+        }
+        let mut indices: Vec<usize> = Vec::new();
+        let mut topics: Vec<TopicSchema> = Vec::new();
+        for (i, tap) in self.taps.iter_mut().enumerate() {
+            if tap.registered {
+                continue;
+            }
+            if !finalizing && tap.learned.is_none() && tap.held.is_empty() {
+                continue;
+            }
+            tap.registered = true;
+            self.unregistered_taps -= 1;
+            let schema = match tap.learned.clone() {
+                Some(s) => s,
+                None => {
+                    tracing::warn!(
+                        topic = %tap.topic,
+                        "bagd registering PLACEHOLDER schema for a topic that never sent a \
+                         message (schema_hash 0, name \"unknown\")"
+                    );
+                    tap.placeholder_schema()
+                }
+            };
+            indices.push(i);
+            topics.push(schema);
+        }
+        if topics.is_empty() {
+            return;
+        }
+        let answers = self
+            .schema_resolver
+            .as_ref()
+            .map(|r| r.answers())
+            .unwrap_or_default();
+        let mut extra = resolve_recording_schemas(
+            self.cfg.schema_catalog.as_ref(),
+            &answers,
+            &mut topics,
+            &mut self.schema_sources,
+            &mut self.schema_descriptors,
+        );
+        if !extra.is_empty() {
+            // The writer may still hold the preceding catalog Arc for an earlier file.
+            extra
+                .docs
+                .extend(self.resolved_catalog.docs.iter().cloned());
+            extra
+                .hashes
+                .extend(self.resolved_catalog.hashes.iter().cloned());
+            self.resolved_catalog = Arc::new(cerulion_bag::BagSchemaCatalog::new(
+                extra.docs,
+                extra.hashes,
+            ));
+        }
+        self.pending_channels
+            .extend(indices.into_iter().zip(topics));
+    }
+
     /// Hand one flush's held samples to the writer thread (gap detection
     /// and counters commit on THIS drain thread). The drain thread NEVER blocks
     /// on the live path.
@@ -14899,9 +15034,10 @@ impl Recorder {
     /// quiet (no-stall) run produces byte-identical bag content to the original
     /// inline path.
     fn flush_threaded(&mut self, blocking: bool) -> Result<(), BagdError> {
-        if !self.has_pending() {
+        if !self.has_pending() && self.pending_channels.is_empty() {
             return Ok(());
         }
+        self.prepare_deferred_channels(false);
         // Pass 1: take each tap's held batch and gather (n, bytes, headerless)
         // plus the committed wire-sequences. Gap detection is NOT committed here:
         // it commits below ONLY when the frames actually leave the drain side, so
@@ -14953,7 +15089,13 @@ impl Recorder {
         // already been sent, and that fact rides `meta`'s last field — folded into
         // the tuple the same loop already builds rather than kept as a second,
         // per-flush clone of the vector.
-        let batch = WriteBatch { per_tap, catch_up };
+        let batch = WriteBatch {
+            per_tap,
+            catalog: (!self.pending_channels.is_empty() && !self.resolved_catalog.is_empty())
+                .then(|| self.resolved_catalog.clone()),
+            registrations: std::mem::take(&mut self.pending_channels),
+            catch_up,
+        };
 
         // Defer-not-drop A/B control (test seam): force the drop-newest
         // behavior so a regression pin can compare the two.
@@ -14991,6 +15133,7 @@ impl Recorder {
                     let WriterMsg::Batch(returned) = msg else {
                         unreachable!("non-blocking flush only sends WriterMsg::Batch");
                     };
+                    self.pending_channels = returned.registrations;
                     for (i, samples) in returned.per_tap.into_iter().enumerate() {
                         // Every restored frame was HARVESTED
                         // before the flush attempted it (the window harvests each
@@ -15061,7 +15204,13 @@ impl Recorder {
                 }
                 // `_` drops the returned batch, releasing its SHM borrows (the
                 // force-drop A/B control OR a disconnected/dead writer).
-                Err(TrySendError::Full(_)) => (false, false),
+                Err(TrySendError::Full(msg)) => {
+                    // Forced frame drop drops frames, never channel registrations.
+                    if let WriterMsg::Batch(returned) = msg {
+                        self.pending_channels = returned.registrations;
+                    }
+                    (false, false)
+                }
                 Err(TrySendError::Disconnected(_)) => (false, true),
             }
         };
@@ -15214,7 +15363,9 @@ impl Recorder {
         // Placed ahead of the final flush so an adopted ring's records still ride the
         // last write pass, and so the whole stream stays FIFO.
         let undelivered = self.flush_pending_state_ring_handoffs_at_finalize();
+        self.prepare_deferred_channels(true);
         self.flush_threaded(true)?;
+        self.announce_bag_grade();
         // FREEZE the drive span before anything reads it. The health
         // stamp and the summary are built microseconds apart, and a span read
         // live at each would differ between the two — a cross-surface equality
@@ -20089,7 +20240,9 @@ impl Recorder {
             status_pub: None,
             status_unavailable: false,
             writer_handle: None,
-            resolved_catalog: cerulion_bag::BagSchemaCatalog::empty(),
+            pending_channels: Vec::new(),
+            unregistered_taps: 0,
+            resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             state_rings: Vec::new(),
             state_rings_unavailable: Vec::new(),
             state_ring_names: BTreeSet::new(),
@@ -23819,6 +23972,192 @@ mod tap_listener_drain_tests {
             iceoryx_test_config(),
         )
         .expect("isolated transport manager")
+    }
+
+    #[test]
+    #[serial]
+    fn deferred_quiet_registrations_survive_a_full_writer_queue() {
+        use cerulion_core::message::ShmMessage;
+        use native_ros2_messages::std_msgs::UInt32;
+
+        let mgr = isolated_manager();
+        let make_pub = |name| {
+            mgr.create_publisher(name, MaxSliceLen::const_new(64), 0)
+                .expect("create publisher")
+        };
+        let mut initial = make_pub("/initial");
+        let mut quiet_a = make_pub("/quiet_a");
+        let mut quiet_b = make_pub("/quiet_b");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("deferred_full_queue.mcap");
+        let mut cfg = BagdConfig::new(
+            out.clone(),
+            vec![
+                TapSpec::attach("/initial"),
+                TapSpec::attach("/quiet_a"),
+                TapSpec::attach("/quiet_b"),
+            ],
+        );
+        cfg.status_period = None;
+        let gate = Arc::new(WriterStallGate::default());
+        cfg.fault_inject_writer_stall_gate = Some(gate.clone());
+
+        let text_a = "uint32 value\n";
+        let hash_a = cerulion_core::codegen::parse_rosmsg(text_a, "ReadingA", Some("probe"))
+            .expect("parse ReadingA")
+            .schema_hash();
+        let text_b = "float64 reading\n";
+        let hash_b = cerulion_core::codegen::parse_rosmsg(text_b, "ReadingB", Some("probe"))
+            .expect("parse ReadingB")
+            .schema_hash();
+        cfg.schema_catalog = Some(cerulion_bag::BagSchemaCatalog::new(
+            vec![
+                cerulion_core::SchemaDoc {
+                    qualified: "probe/ReadingA".into(),
+                    encoding: cerulion_core::SchemaEncoding::Msg,
+                    text: text_a.into(),
+                    deps: vec![],
+                },
+                cerulion_core::SchemaDoc {
+                    qualified: "probe/ReadingB".into(),
+                    encoding: cerulion_core::SchemaEncoding::Msg,
+                    text: text_b.into(),
+                    deps: vec![],
+                },
+            ],
+            vec![
+                cerulion_core::SchemaHashName {
+                    qualified: "probe/ReadingA".into(),
+                    schema_hash: hash_a,
+                },
+                cerulion_core::SchemaHashName {
+                    qualified: "probe/ReadingB".into(),
+                    schema_hash: hash_b,
+                },
+            ],
+        ));
+
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).expect("setup");
+
+        let send = |rec: &mut Recorder,
+                    p: &mut CerulionPublisher,
+                    hash: u64,
+                    seq: u32,
+                    payload: &[u8],
+                    force_create: bool| {
+            let mut frame = vec![0u8; WireHeader::SIZE + payload.len()];
+            let mut header = WireHeader::new(hash, seq, 1000 + u64::from(seq));
+            header.total_size = frame.len() as u32;
+            header.write_to_buf(&mut frame[..WireHeader::SIZE]);
+            frame[WireHeader::SIZE..].copy_from_slice(payload);
+            assert_eq!(p.publish_raw(&frame).expect("publish"), 1);
+            rec.drain_taps().expect("drain_taps");
+            rec.ensure_writer(force_create).expect("ensure_writer");
+            rec.flush_threaded(false).expect("flush_threaded");
+            frame
+        };
+
+        // Force-create while /quiet_a and /quiet_b are still silent.
+        gate.engaged.store(true, Ordering::Relaxed);
+        send(
+            &mut rec,
+            &mut initial,
+            UInt32::SCHEMA_HASH,
+            0,
+            &0u32.to_le_bytes(),
+            true,
+        );
+        assert_eq!(rec.unregistered_taps, 2);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.entered.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "writer never entered stall gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Fill the bounded drain->writer channel so subsequent non-blocking
+        // flushes hit TrySendError::Full.
+        for i in 1..=RECORDING_WRITER_CHANNEL_BOUND {
+            send(
+                &mut rec,
+                &mut initial,
+                UInt32::SCHEMA_HASH,
+                i as u32,
+                &1u32.to_le_bytes(),
+                false,
+            );
+        }
+
+        // Now both quiet taps speak while the writer queue is full.
+        let frame_a = send(
+            &mut rec,
+            &mut quiet_a,
+            hash_a,
+            0,
+            &42u32.to_le_bytes(),
+            false,
+        );
+        let frame_b = send(
+            &mut rec,
+            &mut quiet_b,
+            hash_b,
+            0,
+            &3.5f64.to_le_bytes(),
+            false,
+        );
+        assert_eq!(
+            rec.pending_channels.len(),
+            2,
+            "both deferred registrations must survive TrySendError::Full"
+        );
+        assert_eq!(rec.unregistered_taps, 0);
+
+        gate.engaged.store(false, Ordering::Relaxed);
+        let summary = rec.finalize().expect("finalize");
+        assert_eq!(summary.dropped_unwritten, 0);
+
+        let bytes = std::fs::read(&out).expect("read mcap");
+        let messages: Vec<_> = mcap::MessageStream::new(&bytes)
+            .expect("mcap stream")
+            .map(|m| m.expect("each deferred channel must precede its messages"))
+            .collect();
+        let reader = cerulion_bag::BagReader::open(&out).expect("open bag");
+        let catalog = reader.schema_catalog().expect("schema catalog");
+        assert_eq!(catalog.name_for_hash(hash_a), Some("probe/ReadingA"));
+        assert_eq!(catalog.name_for_hash(hash_b), Some("probe/ReadingB"));
+
+        for (topic, expected_name, expected_hash, expected_frame) in [
+            ("/quiet_a", "probe/ReadingA", hash_a, frame_a),
+            ("/quiet_b", "probe/ReadingB", hash_b, frame_b),
+        ] {
+            let chan = reader
+                .channels()
+                .expect("channels")
+                .into_iter()
+                .find(|c| c.topic == topic)
+                .expect("channel present");
+            assert_eq!(chan.schema_name, expected_name);
+            assert_eq!(
+                chan.descriptor.expect("descriptor").schema_hash,
+                expected_hash
+            );
+
+            let upstream: Vec<_> = messages
+                .iter()
+                .filter(|m| m.channel.topic == topic)
+                .map(|m| (m.sequence, m.data.as_ref()))
+                .collect();
+            assert_eq!(upstream, [(0, expected_frame.as_slice())], "{topic}");
+
+            let frames: Vec<_> = reader
+                .messages()
+                .expect("messages")
+                .map(Result::unwrap)
+                .filter(|m| m.topic == topic)
+                .map(|m| m.data)
+                .collect();
+            assert_eq!(frames, [expected_frame]);
+        }
     }
 
     /// Call-site pin: the recorder's taps are DATA-ONLY subscribers
