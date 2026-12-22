@@ -1,0 +1,40 @@
+# Unitree Go2 MuJoCo simulation DDS ingress bridge graph.
+#
+# Runs the generic `dds_bridge` node against the local headless MuJoCo +
+# CycloneDDS simulator (`examples/go2/sim/mujoco_dds_sim.py --robot go2`)
+# using `graphs/go2.mujoco.bridge.yaml` as `DDS_BRIDGE_CONFIG`.
+#
+# Unlike `graphs/bridge.yaml` (the hardware sensor graph), this graph omits
+# `camera_jpeg`: the headless MuJoCo simulator publishes `/sportmodestate`
+# and `/lowstate`, not `/frontvideostream`, so keeping `camera_jpeg` would
+# subscribe to an unpopulated `/go2/camera/h264` topic and emit repeated
+# "no publisher" warnings plus an empty unknown-schema channel in recorded
+# `.mcap` bags.
+#
+# All four fixed `dds_bridge` output ports stay declared (macro ports are
+# compile-time and resolved before the node body runs; unmapped ports stay
+# silent).
+#
+# RUN (from `examples/go2`):
+#   export DDS_BRIDGE_CONFIG=graphs/go2.mujoco.bridge.yaml
+#   cerulion graph run go2.mujoco --release --single-process
+
+prefix: orin
+
+nodes:
+  - id: bridge
+    type: dds_bridge
+    outputs:
+      - name: cloud
+        schema: sensor_msgs/PointCloud2
+        topic: /go2/utlidar/cloud
+        max_slice_len: 1048576
+      - name: odom
+        schema: nav_msgs/Odometry
+        topic: /go2/odom
+      - name: twist
+        schema: geometry_msgs/TwistStamped
+        topic: /go2/twist_in
+      - name: request_json
+        schema: std_msgs/String
+        topic: /go2/request_json

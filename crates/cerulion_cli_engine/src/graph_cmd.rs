@@ -7309,10 +7309,12 @@ pub fn graph_run(
             // time-based triggers (period/deadline) will not fire. Warn loudly.
             // This run's pause page, when the clock below is the pausable one.
             // Declared before the clock so it outlives the runtime that reads it.
+            // Wrapped in `PausePageNameGuard` so graceful teardown unlinks the
+            // `/cer_pau_<hex>` name even though `TransportManager::init` retains
+            // `PausableClock` (and its cloned `Arc<MappedPausePage>`) inside a
+            // process-global `OnceLock` that never drops.
             #[cfg(unix)]
-            let mut pause_page: Option<
-                Arc<cerulion_core::pause_page::MappedPausePage>,
-            > = None;
+            let mut pause_page = PausePageNameGuard::empty();
             let clock: Arc<dyn cerulion_core::clock::Clock> = match time_source {
                 TimeSource::External => {
                     tracing::warn!(
@@ -7334,7 +7336,7 @@ pub fn graph_run(
                 ) {
                     Some(page) => {
                         let clock = Arc::new(cerulion_core::PausableClock::new(Arc::clone(&page)));
-                        pause_page = Some(page);
+                        pause_page.set(page);
                         clock
                     }
                     None => Arc::new(cerulion_core::RealClock),
@@ -22462,6 +22464,41 @@ fn stamp_run_dir(plan: &mut crate::multiprocess::DeploymentPlan, run_dir: Option
 fn stamp_pause_tag(plan: &mut crate::multiprocess::DeploymentPlan, tag: Option<&str>) {
     for w in &mut plan.workers {
         w.pause_tag = tag.map(str::to_string);
+    }
+}
+
+/// Unlinks the owned `/cer_pau_<hex>` SHM name when dropped.
+///
+/// `graph_run`'s single-process live arm hands a `PausableClock` holding a
+/// cloned `Arc<MappedPausePage>` to `TransportManager::init`, which stores it
+/// in a process-global `OnceLock` that never drops on exit. Relying on
+/// `MappedPausePage::drop` alone would leak `/cer_pau_<hex>` on every graceful
+/// exit; this guard unlinks the name deterministically when the run scope ends
+/// while leaving any retained mapping valid.
+#[cfg(unix)]
+struct PausePageNameGuard(Option<Arc<cerulion_core::pause_page::MappedPausePage>>);
+
+#[cfg(unix)]
+impl PausePageNameGuard {
+    fn empty() -> Self {
+        Self(None)
+    }
+
+    fn set(&mut self, page: Arc<cerulion_core::pause_page::MappedPausePage>) {
+        self.0 = Some(page);
+    }
+
+    fn as_ref(&self) -> Option<&Arc<cerulion_core::pause_page::MappedPausePage>> {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PausePageNameGuard {
+    fn drop(&mut self) {
+        if let Some(page) = &self.0 {
+            page.unlink_name();
+        }
     }
 }
 
@@ -48279,6 +48316,34 @@ mod supervisor_tests {
         assert!(
             MappedPausePage::open_unowned(&tag).is_err(),
             "the owner removes the page"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_page_name_guard_unlinks_name_even_when_pausable_clock_retains_arc() {
+        use cerulion_core::clock::Clock;
+        use cerulion_core::pause_page::{pause_tag_for_run, MappedPausePage};
+        let run_id: u128 =
+            0x5ef3_0000_0000_0000_0000_0000_0000_0000 | u128::from(std::process::id());
+        let tag = pause_tag_for_run(run_id);
+
+        let page = create_run_pause_page(run_id, "g", false, true).expect("page");
+        // Simulates `TransportManager::init`'s `OnceLock` retaining a
+        // `PausableClock` (and thus an `Arc<MappedPausePage>`) past run exit.
+        let retained_clock = cerulion_core::PausableClock::new(Arc::clone(&page));
+        let mut guard = PausePageNameGuard::empty();
+        guard.set(page);
+        assert!(MappedPausePage::open_unowned(&tag).is_ok());
+
+        drop(guard);
+
+        let err = MappedPausePage::open_unowned(&tag)
+            .expect_err("guard drop must unlink /cer_pau_ even with a retained PausableClock");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(
+            retained_clock.now_ns() > 0,
+            "retained PausableClock mapping remains valid after name unlink"
         );
     }
 
