@@ -893,3 +893,314 @@ fn create_publisher_and_subscription_set_rmw_error_once_on_every_validation_fail
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
 }
+
+const MIB: usize = 1024 * 1024;
+
+impl CRosString {
+    /// A string of len bytes, byte i equal to (i % 251), so a delivered copy
+    /// can be checked byte for byte.
+    unsafe fn pattern(len: usize) -> Self {
+        let ptr = malloc(len + 1) as *mut u8;
+        assert!(!ptr.is_null(), "malloc failed");
+        for i in 0..len {
+            *ptr.add(i) = (i % 251) as u8;
+        }
+        *ptr.add(len) = 0;
+        Self {
+            data: ptr,
+            size: len,
+            capacity: len + 1,
+        }
+    }
+
+    unsafe fn matches_pattern(&self) -> bool {
+        if self.data.is_null() {
+            return false;
+        }
+        (0..self.size).all(|i| *self.data.add(i) == (i % 251) as u8)
+    }
+}
+
+unsafe fn transient_local_qos() -> ffi::rmw_qos_profile_t {
+    let mut qos = default_qos();
+    qos.durability = ffi::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL;
+    qos
+}
+
+/// Publish msg, then wait up to 5 s for one message on sub.
+unsafe fn publish_and_take<M>(
+    publisher: *const ffi::rmw_publisher_t,
+    msg: &M,
+    sub: *const ffi::rmw_subscription_t,
+    out: &mut M,
+) -> (ffi::rmw_ret_t, bool) {
+    let ret = rmw_publish(
+        publisher,
+        msg as *const M as *const c_void,
+        std::ptr::null_mut(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut taken = false;
+        let take_ret = rmw_take(
+            sub,
+            out as *mut M as *mut c_void,
+            &mut taken,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(take_ret, RMW_RET_OK, "rmw_take failed");
+        if taken || Instant::now() >= deadline {
+            return (ret, taken);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Drain whatever sub holds, so a refused message cannot be mistaken for a
+/// later one.
+unsafe fn drain<M>(sub: *const ffi::rmw_subscription_t, empty: impl Fn() -> M) -> usize {
+    let mut n = 0;
+    loop {
+        let mut msg = empty();
+        let mut taken = false;
+        let ret = rmw_take(
+            sub,
+            &mut msg as *mut M as *mut c_void,
+            &mut taken,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(ret, RMW_RET_OK, "rmw_take failed");
+        if !taken {
+            return n;
+        }
+        n += 1;
+    }
+}
+
+fn oversized_log_is_refused_and_later_logs_arrive(transient_local: bool) {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_log_{suffix}"));
+        let ts = log_ts();
+        let topic_str = format!("/rmw_pe/log_{suffix}/rosout");
+        let topic = CString::new(topic_str.clone()).expect("topic");
+        let qos = if transient_local {
+            transient_local_qos()
+        } else {
+            default_qos()
+        };
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!publisher.is_null(), "rosout publisher");
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        assert!(!sub.is_null(), "rosout subscription");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let empty_log = || CLog {
+            level: 0,
+            name: CRosString::empty(),
+        };
+
+        // A log line whose frame is over the 1 MiB ceiling.
+        let big = CLog {
+            level: 20,
+            name: CRosString::pattern(MIB + 4096),
+        };
+        let asks_before = ffi::rcl_error_asks();
+        let ret = rmw_publish(
+            publisher,
+            &big as *const CLog as *const c_void,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(
+            ret, RMW_RET_OK,
+            "a /rosout message over 1 MiB must be refused"
+        );
+        assert_eq!(
+            ffi::rcl_error_asks(),
+            asks_before + 1,
+            "the refusal must set the rmw error state exactly once"
+        );
+        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+        eprintln!("OVERSIZED_ROSOUT_ERROR transient_local={transient_local}: {err}");
+        assert!(err.contains(&topic_str), "error must name the topic: {err}");
+        assert!(
+            err.contains("rcl_interfaces/Log"),
+            "error must name the type: {err}"
+        );
+        assert!(
+            err.contains(&format!("slice ceiling of {} bytes", MIB)),
+            "error must name the 1 MiB limit: {err}"
+        );
+        assert_eq!(drain(sub, empty_log), 0, "the refused log must not arrive");
+
+        // The publisher still works: a normal log line arrives intact.
+        let small = CLog {
+            level: 20,
+            name: CRosString::pattern(64),
+        };
+        let mut got = empty_log();
+        let (ret, taken) = publish_and_take(publisher, &small, sub, &mut got);
+        assert_eq!(ret, RMW_RET_OK, "a normal /rosout message must publish");
+        assert!(
+            taken,
+            "a normal /rosout message must arrive after the refusal"
+        );
+        assert_eq!(got.name.size, 64);
+        assert!(got.name.matches_pattern(), "normal log arrived damaged");
+
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn oversized_rosout_message_is_refused_with_topic_and_limit_and_later_logs_arrive() {
+    oversized_log_is_refused_and_later_logs_arrive(false);
+    oversized_log_is_refused_and_later_logs_arrive(true);
+}
+
+#[test]
+#[serial]
+fn parameter_event_just_under_four_mib_arrives_intact_and_just_over_is_refused() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_size_{suffix}"));
+        let ts = parameter_event_ts();
+        let topic_str = format!("/rmw_pe/size_{suffix}/parameter_events");
+        let topic = CString::new(topic_str.clone()).expect("topic");
+        let qos = default_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
+        let publisher = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(!publisher.is_null(), "parameter_events publisher");
+        let sub = rmw_create_subscription(node, ts, topic.as_ptr(), &qos, &sub_opts);
+        assert!(!sub.is_null(), "parameter_events subscription");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let empty_event = || CParameterEvent {
+            sec: 0,
+            nanosec: 0,
+            node: CRosString::empty(),
+        };
+
+        // Frame overhead is well under 1 KiB, so 4 MiB - 1 KiB of payload is
+        // just under the ceiling and 4 MiB + 1 KiB is just over it.
+        let under_len = 4 * MIB - 1024;
+        let under = CParameterEvent {
+            sec: 1,
+            nanosec: 0,
+            node: CRosString::pattern(under_len),
+        };
+        let mut got = empty_event();
+        let (ret, taken) = publish_and_take(publisher, &under, sub, &mut got);
+        assert_eq!(ret, RMW_RET_OK, "an event just under 4 MiB must publish");
+        assert!(taken, "an event just under 4 MiB must arrive");
+        assert_eq!(
+            got.node.size, under_len,
+            "event just under 4 MiB changed size"
+        );
+        assert!(
+            got.node.matches_pattern(),
+            "event just under 4 MiB arrived damaged"
+        );
+
+        let over_len = 4 * MIB + 1024;
+        let over = CParameterEvent {
+            sec: 2,
+            nanosec: 0,
+            node: CRosString::pattern(over_len),
+        };
+        let asks_before = ffi::rcl_error_asks();
+        let ret = rmw_publish(
+            publisher,
+            &over as *const CParameterEvent as *const c_void,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(ret, RMW_RET_OK, "an event just over 4 MiB must be refused");
+        assert_eq!(
+            ffi::rcl_error_asks(),
+            asks_before + 1,
+            "one error state write"
+        );
+        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+        eprintln!("OVERSIZED_PARAMETER_EVENT_ERROR: {err}");
+        assert!(err.contains(&topic_str), "error must name the topic: {err}");
+        assert!(
+            err.contains(&format!("slice ceiling of {} bytes", 4 * MIB)),
+            "error must name the 4 MiB limit: {err}"
+        );
+        assert_eq!(
+            drain(sub, empty_event),
+            0,
+            "the refused event must not arrive"
+        );
+
+        let small = CParameterEvent {
+            sec: 3,
+            nanosec: 0,
+            node: CRosString::pattern(32),
+        };
+        let mut got = empty_event();
+        let (ret, taken) = publish_and_take(publisher, &small, sub, &mut got);
+        assert_eq!(ret, RMW_RET_OK);
+        assert!(taken, "a normal event must arrive after the refusal");
+        assert_eq!(got.node.size, 32);
+
+        assert_eq!(rmw_destroy_subscription(node, sub), RMW_RET_OK);
+        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+#[test]
+#[serial]
+fn thirty_third_rosout_publisher_fails_with_topic_and_limit_in_rmw_error() {
+    unsafe {
+        let suffix = unique_suffix();
+        let (_, node) = setup_node(&format!("pe_rosout33_{suffix}"));
+        let ts = log_ts();
+        let topic_str = format!("/rmw_pe/rosout33_{suffix}/rosout");
+        let topic = CString::new(topic_str.clone()).expect("topic");
+        let qos = transient_local_qos();
+        let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+
+        let mut pubs = Vec::with_capacity(32);
+        for idx in 0..32 {
+            let p = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+            assert!(
+                !p.is_null(),
+                "/rosout publisher {idx} of 32 must succeed, got error: {:?}",
+                ffi::last_rcl_error_text()
+            );
+            pubs.push(p);
+        }
+
+        let asks_before = ffi::rcl_error_asks();
+        let extra = rmw_create_publisher(node, ts, topic.as_ptr(), &qos, &pub_opts);
+        assert!(extra.is_null(), "33rd /rosout publisher must be refused");
+        assert_eq!(
+            ffi::rcl_error_asks(),
+            asks_before + 1,
+            "failed rmw_create_publisher must set rmw error state exactly once"
+        );
+        let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
+        eprintln!("THIRTY_THIRD_ROSOUT_PUBLISHER_ERROR: {err}");
+        assert!(
+            err.contains(&topic_str),
+            "error must name the topic {topic_str}, got: {err}"
+        );
+        assert!(
+            err.contains("all 32 of the topic's publisher slots are attached"),
+            "error must name the 32-slot limit, got: {err}"
+        );
+
+        for p in pubs {
+            assert_eq!(rmw_destroy_publisher(node, p), RMW_RET_OK);
+        }
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
