@@ -2289,6 +2289,7 @@ impl WaitSetData {
 /// # Safety
 /// Same contract as [`check_ready`]: arrays valid for their counts;
 /// handles are this implementation's entity data pointers.
+#[allow(clippy::too_many_arguments)]
 unsafe fn collect_wake_fds(
     set: &mut FdWakeSet,
     entities: &mut Vec<EntityRef>,
@@ -2542,7 +2543,7 @@ unsafe fn probe_entity(e: EntityRef, ents: Entities, probes: &AtomicU64) -> bool
             // probe reports (a swapped-true guard is always returned
             // ready), and a trigger landing AFTER it stays set for the
             // next call's entry probe — never consumed-and-lost.
-            (*(handle as *const GuardConditionState))
+            (&*(handle as *const GuardConditionState))
                 .triggered
                 .swap(false, Ordering::AcqRel)
         }
