@@ -1,0 +1,13 @@
+diff --git a/crates/cerulion_remoted/src/act_verbs.rs b/crates/cerulion_remoted/src/act_verbs.rs
+index e1ed62d4..a2c1d748 100644
+--- a/crates/cerulion_remoted/src/act_verbs.rs
++++ b/crates/cerulion_remoted/src/act_verbs.rs
+@@ -129,7 +129,7 @@ pub const MAX_REMOTE_PUBLISH_SPAN: Duration = Duration::from_millis(500);
+ /// Grace margin above [`MAX_REMOTE_PUBLISH_SPAN`] before a slow publish is
+ /// stopped, so normal scheduler jitter does not drop the last message of an
+ /// exact-500 ms request.
+-pub const REMOTE_PUBLISH_OVERRUN_MARGIN: Duration = Duration::from_millis(50);
++pub const REMOTE_PUBLISH_OVERRUN_MARGIN: Duration = Duration::from_millis(250);
+ 
+ /// If the first frame of a non-single-shot remote publish would go out more
+ /// than this long after the robot read the request, the robot probes whether

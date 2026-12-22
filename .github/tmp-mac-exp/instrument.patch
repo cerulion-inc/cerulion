@@ -1,0 +1,71 @@
+diff --git a/crates/cerulion_remoted/src/act_verbs.rs b/crates/cerulion_remoted/src/act_verbs.rs
+index e1ed62d4..4156e53b 100644
+--- a/crates/cerulion_remoted/src/act_verbs.rs
++++ b/crates/cerulion_remoted/src/act_verbs.rs
+@@ -474,6 +474,14 @@ fn watched_with_controls<R>(
+                             .get()
+                             .is_some_and(|at| Instant::now() >= *at + watch.limit)
+                 }) {
++                    if let Some(watch) = slow_run.as_ref() {
++                        if let Some(at) = watch.first_send_at.get() {
++                            eprintln!(
++                                "[slowrun] watcher_stop since_first_send_done_ms={:.2}",
++                                at.elapsed().as_secs_f64() * 1000.0
++                            );
++                        }
++                    }
+                     Some(Stop::SlowRun)
+                 } else if estop_reads_engaged(&lease) {
+                     Some(Stop::Estop)
+@@ -966,6 +974,11 @@ impl TopicPublishVerb {
+                                     .get()
+                                     .is_some_and(|at| at.elapsed() > slow_run_limit)
+                             {
++                                eprintln!(
++                                    "[slowrun] gate_stop sent_so_far={} since_first_send_done_ms={:.2}",
++                                    sent_count,
++                                    first_send_at.get().unwrap().elapsed().as_secs_f64() * 1000.0
++                                );
+                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                 send_stop = Some(Stop::SlowRun);
+                                 return;
+@@ -975,6 +988,13 @@ impl TopicPublishVerb {
+                                 SendGateOutcome::Sent => {
+                                     let _ = first_send_at.set(Instant::now());
+                                     sent_count += 1;
++                                    eprintln!(
++                                        "[slowrun] sent n={} of {} since_first_send_done_ms={:.2}",
++                                        sent_count,
++                                        times,
++                                        first_send_at.get().unwrap().elapsed().as_secs_f64()
++                                            * 1000.0
++                                    );
+                                     if sent_count >= times {
+                                         frames_done
+                                             .store(true, std::sync::atomic::Ordering::Release);
+@@ -1080,6 +1100,11 @@ impl TopicPublishVerb {
+                                 .get()
+                                 .is_some_and(|at| at.elapsed() > slow_run_limit)
+                             {
++                                eprintln!(
++                                    "[slowrun] gate_stop sent_so_far={} since_first_send_done_ms={:.2}",
++                                    sent_count,
++                                    first_send_at.get().unwrap().elapsed().as_secs_f64() * 1000.0
++                                );
+                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                 send_stop = Some(Stop::SlowRun);
+                                 return;
+@@ -1089,6 +1114,13 @@ impl TopicPublishVerb {
+                                 SendGateOutcome::Sent => {
+                                     let _ = first_send_at.set(Instant::now());
+                                     sent_count += 1;
++                                    eprintln!(
++                                        "[slowrun] sent n={} of {} since_first_send_done_ms={:.2}",
++                                        sent_count,
++                                        times,
++                                        first_send_at.get().unwrap().elapsed().as_secs_f64()
++                                            * 1000.0
++                                    );
+                                     if sent_count >= times {
+                                         frames_done
+                                             .store(true, std::sync::atomic::Ordering::Release);

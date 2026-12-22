@@ -1,0 +1,33 @@
+diff --git a/crates/cerulion_remoted/src/act_verbs.rs b/crates/cerulion_remoted/src/act_verbs.rs
+index e1ed62d4..3ec643cb 100644
+--- a/crates/cerulion_remoted/src/act_verbs.rs
++++ b/crates/cerulion_remoted/src/act_verbs.rs
+@@ -467,7 +467,7 @@ fn watched_with_controls<R>(
+                     Some(Stop::ConnectionClosed)
+                 } else if deadline.is_some_and(|at| Instant::now() >= at) {
+                     Some(Stop::Deadline)
+-                } else if slow_run.as_ref().is_some_and(|watch| {
++                } else if false && slow_run.as_ref().is_some_and(|watch| {
+                     !watch.frames_done.load(std::sync::atomic::Ordering::Acquire)
+                         && watch
+                             .first_send_at
+@@ -961,7 +961,8 @@ impl TopicPublishVerb {
+                                     }
+                                 }
+                             }
+-                            if !self.single_shot_only
++                            if false
++                                && !self.single_shot_only
+                                 && first_send_at
+                                     .get()
+                                     .is_some_and(|at| at.elapsed() > slow_run_limit)
+@@ -1076,7 +1077,8 @@ impl TopicPublishVerb {
+                                     }
+                                 }
+                             }
+-                            if first_send_at
++                            if false
++                                && first_send_at
+                                 .get()
+                                 .is_some_and(|at| at.elapsed() > slow_run_limit)
+                             {

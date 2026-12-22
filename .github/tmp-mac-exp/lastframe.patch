@@ -1,0 +1,28 @@
+--- a/b/crates/cerulion_remoted/src/act_verbs.rs	2026-12-22 06:46:31.220726301 -0800
++++ b/crates/cerulion_remoted/src/act_verbs.rs	2026-12-22 06:46:31.252726230 -0800
+@@ -473,6 +473,7 @@
+                             .first_send_at
+                             .get()
+                             .is_some_and(|at| Instant::now() >= *at + watch.limit)
++                        && false
+                 }) {
+                     if let Some(watch) = slow_run.as_ref() {
+                         if let Some(at) = watch.first_send_at.get() {
+@@ -970,6 +971,7 @@
+                                 }
+                             }
+                             if !self.single_shot_only
++                                && sent_count + 1 < times
+                                 && first_send_at
+                                     .get()
+                                     .is_some_and(|at| at.elapsed() > slow_run_limit)
+@@ -1096,7 +1098,8 @@
+                                     }
+                                 }
+                             }
+-                            if first_send_at
++                            if sent_count + 1 < times
++                                && first_send_at
+                                 .get()
+                                 .is_some_and(|at| at.elapsed() > slow_run_limit)
+                             {
