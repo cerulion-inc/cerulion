@@ -198,6 +198,7 @@ jobs:
           # The named test must run and FAIL on the commit that adds it.
           expect_fail() {
             local dir=$1 log=$2 name=$3 extra=$4; shift 4
+            touch "$dir/crates/cerulion_remoted/src/act_verbs.rs"
             set +e
             (cd "$dir" && CARGO_TARGET_DIR="$FF_TARGET" cargo test "$@" "$name" -- --nocapture $extra) > "$log" 2>&1
             local status=$?
