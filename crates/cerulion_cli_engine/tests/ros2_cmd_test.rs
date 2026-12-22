@@ -4379,6 +4379,101 @@ fn staging_cleanup_removes_sigkilled_leftover_while_preserving_live_process() {
     assert!(!state.join(format!("{live_base}.lock")).exists());
 }
 
+/// Cleanup never touches the published `prefix-*` that running `ros2 run`
+/// or `ros2 launch` processes use, and leaves alone any hidden staging entry
+/// whose lock file is missing or cannot be opened, since such an entry cannot
+/// be told apart from a live builder.
+#[cfg(unix)]
+#[test]
+fn staging_cleanup_leaves_published_prefix_and_unlockable_entries_alone() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = root.path().join("state");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+
+    let prefix = stage_ament_prefix_under(&state, &lib).expect("initial stage");
+    let link = prefix.join("lib").join(RMW_LIB_FILENAME);
+    let prefix_ino = std::fs::metadata(&prefix).expect("prefix meta").ino();
+    let link_ino = std::fs::symlink_metadata(&link).expect("link meta").ino();
+
+    // A hidden staging dir with no lock file at all.
+    let no_lock = state.join(".staging-nolock-0-0000000000000001");
+    std::fs::create_dir_all(no_lock.join("lib")).expect("mkdir no-lock entry");
+
+    // A hidden staging dir whose lock file exists but cannot be opened.
+    let locked_out = state.join(".staging-noperm-0-0000000000000002");
+    let locked_out_lock = state.join(".staging-noperm-0-0000000000000002.lock");
+    std::fs::create_dir_all(locked_out.join("lib")).expect("mkdir noperm entry");
+    std::fs::write(&locked_out_lock, b"").expect("write noperm lock");
+    std::fs::set_permissions(&locked_out_lock, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod noperm lock");
+    let cannot_open = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&locked_out_lock)
+        .is_err();
+
+    // A repair symlink with no lock file inside the published prefix's lib/.
+    let no_lock_link = prefix
+        .join("lib")
+        .join(".rmw-link-nolock-0-0000000000000003");
+    std::os::unix::fs::symlink(lib.join(RMW_LIB_FILENAME), &no_lock_link)
+        .expect("plant no-lock repair symlink");
+
+    // A dead leftover that cleanup is expected to remove, so the sweep is
+    // known to have run.
+    let dead = state.join(".staging-dead-0-0000000000000004");
+    let dead_lock = state.join(".staging-dead-0-0000000000000004.lock");
+    std::fs::write(&dead_lock, b"").expect("write dead lock");
+    std::fs::create_dir_all(dead.join("lib")).expect("mkdir dead entry");
+
+    assert_eq!(
+        stage_ament_prefix_under(&state, &lib).expect("cleanup run"),
+        prefix
+    );
+
+    assert!(
+        !dead.exists(),
+        "dead leftover with an unlocked lock is removed"
+    );
+    assert!(!dead_lock.exists(), "dead leftover lock is removed");
+    assert!(no_lock.is_dir(), "entry without a lock file is left alone");
+    if cannot_open {
+        assert!(
+            locked_out.is_dir(),
+            "entry whose lock file cannot be opened is left alone"
+        );
+        assert!(
+            locked_out_lock.exists(),
+            "unopenable lock file is left alone"
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(&no_lock_link).is_ok(),
+        "repair symlink without a lock file is left alone"
+    );
+
+    assert_eq!(
+        std::fs::metadata(&prefix).expect("prefix meta").ino(),
+        prefix_ino,
+        "published prefix directory is never replaced or removed"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&link).expect("link meta").ino(),
+        link_ino,
+        "published library symlink is never replaced or removed"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).expect("read link"),
+        lib.join(RMW_LIB_FILENAME)
+    );
+
+    let _ = std::fs::set_permissions(&locked_out_lock, std::fs::Permissions::from_mode(0o600));
+}
+
 // ── Classification ──────────────────────────────────────────────────────────
 
 /// The exec-failure classification: `NotFound` = ros2 not on PATH (127);

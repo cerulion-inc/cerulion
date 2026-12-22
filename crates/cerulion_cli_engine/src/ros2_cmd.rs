@@ -1827,12 +1827,14 @@ struct StagingLease {
     entry_path: PathBuf,
     lock_path: PathBuf,
     committed: bool,
-    _lock_file: std::fs::File,
+    _lock_file: Option<std::fs::File>,
 }
 
 #[cfg(unix)]
 impl StagingLease {
     fn acquire(dir: &Path, entry_prefix: &str) -> std::io::Result<Self> {
+        let (pid, seq, token) = next_staging_id();
+        let fallback_name = format!("{entry_prefix}{pid}-{seq}-{token:016x}");
         for _ in 0..8 {
             let (pid, seq, token) = next_staging_id();
             let entry_name = format!("{entry_prefix}{pid}-{seq}-{token:016x}");
@@ -1846,14 +1848,24 @@ impl StagingLease {
             {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+                // The lock file cannot be created (for example a read-only or
+                // quota-limited state dir that still allows the entry itself).
+                // Stage without a lease, exactly as before leases existed; the
+                // sweep never removes an entry that has no lock file.
+                Err(_) => return Ok(Self::unleased(dir, &fallback_name)),
             };
             match file.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(e)) => {
-                    let _ = std::fs::remove_file(&lock_path);
-                    return Err(e);
+                // Locking is not supported here. Keep the lock file: a sweeper
+                // that cannot lock it leaves the entry alone.
+                Err(std::fs::TryLockError::Error(_)) => {
+                    return Ok(Self {
+                        entry_path,
+                        lock_path,
+                        committed: false,
+                        _lock_file: Some(file),
+                    });
                 }
             }
             if !same_inode(&file, &lock_path) {
@@ -1863,13 +1875,22 @@ impl StagingLease {
                 entry_path,
                 lock_path,
                 committed: false,
-                _lock_file: file,
+                _lock_file: Some(file),
             });
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not acquire a unique staging lease",
-        ))
+        Ok(Self::unleased(dir, &fallback_name))
+    }
+
+    /// A lease with no lock file. Its entry is never swept by other runs
+    /// (the sweep leaves entries without a lock file alone), and its own
+    /// `Drop` still removes it if it is not committed.
+    fn unleased(dir: &Path, entry_name: &str) -> Self {
+        Self {
+            entry_path: dir.join(entry_name),
+            lock_path: dir.join(format!("{entry_name}{STAGING_LOCK_SUFFIX}")),
+            committed: false,
+            _lock_file: None,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -1887,7 +1908,10 @@ impl Drop for StagingLease {
         if !self.committed {
             remove_staging_path(&self.entry_path);
         }
-        let _ = std::fs::remove_file(&self.lock_path);
+        // An unleased builder created no lock file, so it removes none.
+        if self._lock_file.is_some() {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
     }
 }
 
@@ -1929,9 +1953,10 @@ fn sweep_stale_entries(dir: &Path, entry_prefix: &str) {
                 remove_staging_path(&entry_path);
                 let _ = std::fs::remove_file(&lock_path);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                remove_staging_path(&entry_path);
-            }
+            // No lock file: either a builder that could not create one, or a
+            // leftover from a build that predates lock files. Neither can be
+            // told apart from a live builder, so leave it alone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {}
         }
     }
