@@ -732,8 +732,33 @@ impl BoundPlane {
         tokio::task::spawn_blocking(move || drop(outbound))
             .await
             .map_err(|_| RemotedError::Config("outbound control shutdown failed".into()))?;
-        endpoint.close().await;
+        close_endpoint_bounded(endpoint, crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE).await;
         result
+    }
+}
+
+/// Close `endpoint` with an upper bound on waiting for peer drain timers.
+///
+/// `Endpoint::close` sends `CONNECTION_CLOSE` frames synchronously before
+/// awaiting `wait_all_draining()`, whose `3 * PTO` timer has no upper bound
+/// when a peer vanishes after RTT/jitter inflation. In iroh 1.0.2, cancelling
+/// `Endpoint::close()` mid-drain leaves `is_closing() == true`, which causes
+/// `EndpointInner::abort()` on drop to return early and leak the UDP socket
+/// and actor task until the runtime exits. Running `close()` in a spawned task
+/// and bounding only the caller's wait lets shutdown return within `budget`
+/// while still allowing iroh to finish teardown and release the socket once
+/// draining completes.
+async fn close_endpoint_bounded(endpoint: cerulion_link::Endpoint, budget: std::time::Duration) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        endpoint.close().await;
+        let _ = done_tx.send(());
+    });
+    if tokio::time::timeout(budget, done_rx).await.is_err() {
+        tracing::warn!(
+            timeout_ms = budget.as_millis() as u64,
+            "cerulion_remoted: endpoint close timed out waiting for peers to drain; continuing shutdown while close finishes in background"
+        );
     }
 }
 
@@ -835,5 +860,128 @@ mod tests {
         let history = observed.lock().unwrap().clone();
         assert_eq!(history, vec![true, true, true]);
         assert!(lease.holds());
+    }
+
+    fn loopback_addr(
+        id: cerulion_link::EndpointId,
+        sockets: &[SocketAddr],
+    ) -> cerulion_link::EndpointAddr {
+        let dialable = sockets.iter().map(|s| match s {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port()))
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port()))
+            }
+            other => *other,
+        });
+        cerulion_link::direct_addr(id, dialable)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn close_endpoint_bounded_returns_after_budget_and_releases_udp_port_after_drain() {
+        let server =
+            build_endpoint(EndpointConfig::new([211; 32]).with_relay(RelayConfig::Disabled))
+                .await
+                .expect("server binds");
+        let server_sockets = server.bound_sockets();
+        assert!(!server_sockets.is_empty());
+        let server_addr = loopback_addr(server.id(), &server_sockets);
+
+        let peer = build_endpoint(EndpointConfig::new([212; 32]).with_relay(RelayConfig::Disabled))
+            .await
+            .expect("peer binds");
+
+        let accept_task = tokio::spawn({
+            let server = server.clone();
+            async move { cerulion_link::accept_one(&server).await.unwrap().unwrap() }
+        });
+        let peer_conn = cerulion_link::dial(&peer, server_addr, cerulion_link::alpn::OPS)
+            .await
+            .expect("peer dials server");
+        let (peer_send, peer_recv) = cerulion_link::open_frame_stream(&peer_conn)
+            .await
+            .expect("peer opens stream");
+        let accepted = accept_task.await.unwrap();
+
+        // Peer vanishes without sending CONNECTION_CLOSE so server.close()
+        // waits on QUIC's 3 * PTO draining timer.
+        drop((peer_send, peer_recv, peer_conn, peer));
+        drop(accepted);
+
+        let budget = std::time::Duration::from_millis(20);
+        let started = std::time::Instant::now();
+        close_endpoint_bounded(server, budget).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "bounded close should return near {budget:?}, took {elapsed:?}"
+        );
+        assert!(logs_contain(
+            "endpoint close timed out waiting for peers to drain"
+        ));
+
+        // The spawned close task finishes once the loopback 3 * PTO drain timer
+        // expires and releases every bound UDP port (no permanent socket leak).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for addr in &server_sockets {
+            loop {
+                match std::net::UdpSocket::bind(addr) {
+                    Ok(_) => break,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!(
+                        "UDP socket {addr} was not released within 5s after bounded close: {err}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[tracing_test::traced_test]
+    async fn close_endpoint_bounded_with_healthy_peer_closes_cleanly_without_warning() {
+        let server =
+            build_endpoint(EndpointConfig::new([213; 32]).with_relay(RelayConfig::Disabled))
+                .await
+                .expect("server binds");
+        let server_sockets = server.bound_sockets();
+        assert!(!server_sockets.is_empty());
+        let server_addr = loopback_addr(server.id(), &server_sockets);
+
+        let peer = build_endpoint(EndpointConfig::new([214; 32]).with_relay(RelayConfig::Disabled))
+            .await
+            .expect("peer binds");
+
+        let accept_task = tokio::spawn({
+            let server = server.clone();
+            async move { cerulion_link::accept_one(&server).await.unwrap().unwrap() }
+        });
+        let peer_conn = cerulion_link::dial(&peer, server_addr, cerulion_link::alpn::OPS)
+            .await
+            .expect("peer dials server");
+        let accepted = accept_task.await.unwrap();
+        drop(accepted);
+
+        // Healthy peer closes cleanly before/as server stops -> no drain timeout, no warning.
+        peer_conn.close(0u32.into(), b"done");
+        peer.close().await;
+
+        close_endpoint_bounded(server, crate::shutdown::ENDPOINT_CLOSE_ALLOWANCE).await;
+        assert!(
+            !logs_contain("endpoint close timed out"),
+            "healthy stop must not emit an endpoint close timeout warning"
+        );
+
+        for addr in &server_sockets {
+            let rebound = std::net::UdpSocket::bind(addr);
+            assert!(
+                rebound.is_ok(),
+                "expected UDP socket {addr} to be rebindable after healthy close, got: {rebound:?}"
+            );
+        }
     }
 }

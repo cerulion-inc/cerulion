@@ -180,10 +180,14 @@ pub const HARD_EXIT_ENV: &str = "CERULION_REMOTED_HARD_EXIT_MS";
 /// participant.
 const STAGE_ALLOWANCE: Duration = Duration::from_secs(18);
 
-/// The nominal share for the endpoint close: iroh's bound on waiting for its
-/// close notifications to be acknowledged, about 3 s with the default
-/// transport parameters.
-const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
+/// The bound on waiting for [`cerulion_link::Endpoint::close`] to drain
+/// active connections during [`BoundPlane::serve`](crate::BoundPlane::serve)
+/// shutdown. `close()` sends `CONNECTION_CLOSE` frames immediately before
+/// awaiting `wait_all_draining()`; if a dead or high-jitter peer's `3 * PTO`
+/// drain timer exceeds this allowance, `serve()` stops waiting and lets the
+/// close task finish tearing down the endpoint in the background so robot
+/// shutdown cannot hang.
+pub(crate) const ENDPOINT_CLOSE_ALLOWANCE: Duration = Duration::from_secs(3);
 
 /// The nominal share for thread scheduling and the runtime teardown of the
 /// tasks left when serving stops.

@@ -425,14 +425,27 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
         })
         .collect();
     let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(OUTBOUND_CLIENTS);
+    let (staller_stop_tx, mut staller_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let staller = tokio::spawn(async move {
         let mut connections = Vec::new();
-        while let Some(accepted) = cerulion_link::accept_one(&stalled).await.unwrap() {
-            connections.push(accepted.connection);
-            if accepted_tx.send(()).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                _ = &mut staller_stop_rx => break,
+                accepted = cerulion_link::accept_one(&stalled) => {
+                    let Some(accepted) = accepted.unwrap() else {
+                        break;
+                    };
+                    connections.push(accepted.connection);
+                    if accepted_tx.send(()).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
+        // Close the stalling peer cleanly so it sends CONNECTION_CLOSE to every
+        // held connection instead of dropping its UDP socket mid-session and
+        // forcing robot.close() to wait for 3 * PTO draining against a dead peer.
+        stalled.close().await;
     });
     let mut workers = Vec::new();
     for _ in 0..OUTBOUND_CLIENTS {
@@ -486,8 +499,10 @@ async fn shared_endpoint_outbound_saturation_does_not_delay_estop_delivery() {
     assert_eq!(receipts[0].verb, "engage-estop");
     assert_eq!(receipts[0].outcome, ReceiptOutcome::Ok);
     verify_chain(&receipts).unwrap();
-    staller.abort();
-    let _ = staller.await;
+    let _ = staller_stop_tx.send(());
+    common::bounded("stalling peer close", staller)
+        .await
+        .unwrap();
     tokio::task::spawn_blocking(move || {
         drop(service);
         for worker in workers {
