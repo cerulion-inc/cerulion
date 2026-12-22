@@ -956,9 +956,11 @@ Consequences, stated plainly:
   graph, its env and the scheduler trace. Use `cerulion graph run --record` for
   a replay-grade bag.
 
-A topic that is silent through the whole `--schema-wait-ms` window gets a
-hash-0 placeholder, permanently for that bag: MCAP channels are immutable once
-written.
+A topic that is silent through the whole `--schema-wait-ms` window has its
+channel registration deferred until its first frame arrives, at which point it
+is registered with its real wire schema hash and resolved name. Only a topic
+that never sends a message before shutdown is registered at finalize as an
+empty hash-0 placeholder channel.
 
 ### What sequence gaps tell you
 

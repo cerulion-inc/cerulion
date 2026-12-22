@@ -2303,7 +2303,7 @@ fn late_speaker_defers_and_registers_real_schema_on_first_frame() {
         settle();
         let fa = build_frame(0xA11CE, 0, 10, &[0x21; 8]);
         pub_a.publish_raw(&fa).expect("publish A");
-        // Wait out the schema grace so the writer exists (B still deferred) —
+        // Wait out the schema grace so the writer exists (B still deferred),
         // waited for on the bag FILE, which appears when the writer force-creates.
         assert!(
             wait_for_file(&out_c, LIVENESS_CEILING),

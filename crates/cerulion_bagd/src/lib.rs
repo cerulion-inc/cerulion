@@ -14376,14 +14376,14 @@ impl Recorder {
                 };
                 v.note_drain(&tap.topic, obs);
             }
-            // Learn the attach-mode schema from the first frame ever staged —
+            // Learn the attach-mode schema from the first frame ever staged,
             // even after the bag already exists: a tap that was still silent
             // when `ensure_writer(true)` fired was left unregistered so its
             // channel can be registered with this real schema_hash on the very
             // same batch that flushes its first frame.
             if tap.attach_mode && tap.learned.is_none() && tap.held.len() > before {
                 // The sample is already released, so the header is re-read
-                // from the staged COPY — `bytes_before` is exactly where
+                // from the staged COPY; `bytes_before` is exactly where
                 // this pass's first frame landed.
                 let first_len = tap.held.frames[before].len;
                 let first = &tap.held.bytes[bytes_before..bytes_before + first_len];
@@ -14597,6 +14597,17 @@ impl Recorder {
         // between drain and write, so the writer thread costs a topic nothing
         // and there is one write path for every producer whatever budget it
         // was created with.
+        // Validate topic uniqueness across ALL taps (including still-silent
+        // deferred ones) before opening or truncating the destination file.
+        let mut seen_topics: BTreeSet<&str> = BTreeSet::new();
+        for tap in &self.taps {
+            if !seen_topics.insert(tap.topic.as_str()) {
+                return Err(cerulion_bag::BagError::DuplicateTopic {
+                    topic: tap.topic.clone(),
+                }
+                .into());
+            }
+        }
         // Only register taps whose schema is already known (exact or learned).
         // Still-silent attach-mode taps stay unregistered until their first
         // frame arrives (or finalize registers them as empty), so a quiet

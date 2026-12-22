@@ -55,6 +55,35 @@ fn data_msgs_for(reader: &BagReader, topic: &str) -> Vec<cerulion_bag::BagMessag
     msgs.into_iter().filter(|m| m.topic == topic).collect()
 }
 
+/// Wait (bounded by `timeout`) until at least `expected` durable frames for
+/// `topic` appear in `out`. Requires `chunk_max_bytes = 1` so each flushed
+/// frame closes a durable chunk immediately.
+fn wait_for_topic_frames(
+    out: &std::path::Path,
+    topic: &str,
+    expected: usize,
+    timeout: Duration,
+) -> bool {
+    let snapshot = unique_out("wait_snap");
+    let deadline = std::time::Instant::now() + timeout;
+    let mut found = false;
+    while std::time::Instant::now() < deadline {
+        if std::fs::copy(out, &snapshot).is_ok() {
+            if let Ok(reader) = BagReader::open(&snapshot) {
+                if let Ok((msgs, _)) = reader.recover_messages() {
+                    if msgs.iter().filter(|m| m.topic == topic).count() >= expected {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cleanup(&snapshot);
+    found
+}
+
 // ============================================================================
 // 1. 3-second quiet start on an initial attach-mode tap (schema_wait < 3s):
 //    real schema name, non-zero schema_hash, all frames recorded, matching
@@ -80,6 +109,7 @@ fn quiet_initial_tap_after_3s_registers_real_schema_and_name() {
     );
     // Fires well before the 3-second quiet window ends.
     cfg.schema_wait = Duration::from_millis(400);
+    cfg.chunk_max_bytes = 1;
 
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     let _stop = ShutdownOnDrop(shutdown.clone());
@@ -115,7 +145,10 @@ fn quiet_initial_tap_after_3s_registers_real_schema_and_name() {
         quiet_frames.push(frame);
     }
 
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_for_topic_frames(&out, &topic_quiet, quiet_frames.len(), LIVENESS_CEILING),
+        "quiet frames did not flush to disk before timeout"
+    );
     shutdown.store(true, Ordering::Relaxed);
     let summary = handle
         .join()
@@ -250,6 +283,7 @@ fn multiple_quiet_topics_resolve_distinct_schemas_and_hashes() {
         ready.clone(),
     );
     cfg.schema_wait = Duration::from_millis(250);
+    cfg.chunk_max_bytes = 1;
     cfg.schema_catalog = Some(BagSchemaCatalog::new(
         vec![cerulion_core::SchemaDoc {
             qualified: "probe/Reading".into(),
@@ -284,7 +318,10 @@ fn multiple_quiet_topics_resolve_distinct_schemas_and_hashes() {
     for f in &f_u32 {
         pub_u32.publish_raw(f).expect("publish u32");
     }
-    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        wait_for_topic_frames(&out, &topic_u32, f_u32.len(), LIVENESS_CEILING),
+        "u32 frames did not flush before timeout"
+    );
 
     let f_custom = [
         build_frame(custom_hash, 0, 300, &[0xAB; 12]),
@@ -293,7 +330,10 @@ fn multiple_quiet_topics_resolve_distinct_schemas_and_hashes() {
     for f in &f_custom {
         pub_custom.publish_raw(f).expect("publish custom");
     }
-    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        wait_for_topic_frames(&out, &topic_custom, f_custom.len(), LIVENESS_CEILING),
+        "custom frames did not flush before timeout"
+    );
 
     let f_twist = [
         build_frame(Twist::SCHEMA_HASH, 0, 500, &[0x33; 48]),
@@ -303,7 +343,10 @@ fn multiple_quiet_topics_resolve_distinct_schemas_and_hashes() {
         pub_twist.publish_raw(f).expect("publish twist");
     }
 
-    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_for_topic_frames(&out, &topic_twist, f_twist.len(), LIVENESS_CEILING),
+        "twist frames did not flush before timeout"
+    );
     shutdown.store(true, Ordering::Relaxed);
     let summary = handle
         .join()
@@ -375,6 +418,9 @@ fn quiet_topic_first_message_is_not_lost_delayed_or_reordered_against_busy_topic
         ready.clone(),
     );
     cfg.schema_wait = Duration::from_millis(250);
+    // Close a durable chunk per message so we can deterministically wait for
+    // quiet_frame_0 to hit disk before publishing trailing busy frames.
+    cfg.chunk_max_bytes = 1;
 
     let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
     let _stop = ShutdownOnDrop(shutdown.clone());
@@ -407,8 +453,12 @@ fn quiet_topic_first_message_is_not_lost_delayed_or_reordered_against_busy_topic
         .publish_raw(&quiet_frame_0)
         .expect("publish quiet 0");
 
-    // Allow a flush cycle so quiet_0 lands before the trailing busy burst.
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for proof that quiet_0 flushed to disk before publishing trailing
+    // busy frames (no scheduling-dependent fixed sleep).
+    assert!(
+        wait_for_topic_frames(&out, &topic_quiet, 1, LIVENESS_CEILING),
+        "quiet_frame_0 never flushed to disk before timeout"
+    );
 
     for seq in 5..10u32 {
         let ts = 3_000 + u64::from(seq - 5) * 100;
@@ -423,7 +473,14 @@ fn quiet_topic_first_message_is_not_lost_delayed_or_reordered_against_busy_topic
         .publish_raw(&quiet_frame_1)
         .expect("publish quiet 1");
 
-    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, busy_expected.len(), LIVENESS_CEILING),
+        "trailing busy frames did not flush before timeout"
+    );
+    assert!(
+        wait_for_topic_frames(&out, &topic_quiet, 2, LIVENESS_CEILING),
+        "quiet_frame_1 did not flush before timeout"
+    );
     shutdown.store(true, Ordering::Relaxed);
     let summary = handle
         .join()
@@ -632,6 +689,52 @@ fn unfinalized_bag_has_no_premature_placeholder_for_quiet_topic() {
     );
 
     cleanup(&snapshot);
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}
+
+// ============================================================================
+// 6. Duplicate silent topic is rejected before opening or truncating the
+//    destination bag file.
+// ============================================================================
+
+#[test]
+fn duplicate_quiet_topic_rejected_without_overwriting_existing_file() {
+    let mgr = make_manager(16);
+    let topic_dup = unique_topic("dup_quiet");
+    let out = unique_out("dup_quiet");
+    let ready = unique_out("dup_quiet_ready");
+
+    let _pub_dup = publisher(&mgr, &topic_dup, 256);
+
+    // Pre-populate the destination with sentinel bytes to prove it is never
+    // opened or truncated when duplicate quiet topics are configured.
+    let sentinel = b"existing-bag-sentinel-bytes";
+    std::fs::write(&out, sentinel).expect("write sentinel");
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_dup), TapSpec::attach(&topic_dup)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(150);
+
+    let err = run_bagd(mgr.clone(), cfg, shutdown).expect_err("duplicate quiet topic must fail");
+    assert!(
+        matches!(
+            err,
+            BagdError::Bag(cerulion_bag::BagError::DuplicateTopic { ref topic })
+                if topic == &topic_dup
+        ),
+        "expected DuplicateTopic({topic_dup}), got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&out).expect("read sentinel"),
+        sentinel,
+        "destination file must not be overwritten or truncated on duplicate quiet topic"
+    );
+
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
