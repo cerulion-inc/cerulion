@@ -2504,3 +2504,1048 @@ fn executing_doctests(src: &str) -> Vec<(usize, String)> {
     }
     out
 }
+
+#[test]
+fn the_doctest_reader_finds_only_the_blocks_that_execute() {
+    // A bare fence executes.
+    let bare = "/// ```\n/// let x = 1;\n/// ```\npub fn f() {}\n";
+    assert_eq!(executing_doctests(bare).len(), 1);
+    assert!(executing_doctests(bare)[0].1.contains("let x = 1;"));
+
+    // `no_run` / `ignore` / `compile_fail` do not.
+    for tag in ["no_run", "ignore", "compile_fail", "rust,no_run", "text"] {
+        let s = format!("/// ```{tag}\n/// CALL_ME();\n/// ```\npub fn f() {{}}\n");
+        assert!(
+            executing_doctests(&s).is_empty(),
+            "```{tag} must not be read as executing"
+        );
+    }
+    // …but `rust` and `should_panic` DO.
+    for tag in ["rust", "should_panic", "edition2021"] {
+        let s = format!("/// ```{tag}\n/// CALL_ME();\n/// ```\npub fn f() {{}}\n");
+        assert_eq!(
+            executing_doctests(&s).len(),
+            1,
+            "```{tag} executes and must be read"
+        );
+    }
+
+    // A HIDDEN line executes and must be part of the body — the exact place a
+    // setup call hides.
+    let hidden = "/// ```\n/// # CALL_ME();\n/// let x = 1;\n/// ```\npub fn f() {}\n";
+    assert!(executing_doctests(hidden)[0].1.contains("CALL_ME()"));
+
+    // Inner doc comments (`//!`) are read too.
+    let inner = "//! ```\n//! CALL_ME();\n//! ```\n";
+    assert_eq!(executing_doctests(inner).len(), 1);
+
+    // Ordinary code between two doctests does not merge them, and a `#[test]`
+    // fn body is NOT a doctest.
+    let two =
+        "/// ```\n/// A();\n/// ```\npub fn f() {}\n/// ```\n/// B();\n/// ```\npub fn g() {}\n";
+    let got = executing_doctests(two);
+    assert_eq!(got.len(), 2);
+    assert!(got[0].1.contains("A()") && !got[0].1.contains("B()"));
+
+    // A plain (non-doc) comment holding a fence is not a doctest.
+    assert!(executing_doctests("// ```\n// CALL_ME();\n// ```\n").is_empty());
+
+    // THE BUG THIS READER SHIPPED WITH, caught by cross-checking against
+    // rustdoc rather than by review: the CLOSING fence of a skipped block is
+    // bare, so a two-state reader saw "a fence, with no block open" and OPENED
+    // one — turning the prose AFTER every `compile_fail` / `text` block into a
+    // phantom executing doctest. `cerulion_core/src/state.rs` has three
+    // `compile_fail` blocks in a row and produced three phantoms.
+    let after_skipped = concat!(
+        "//! ```compile_fail\n",
+        "//! needs_state::<Instant>();\n",
+        "//! ```\n",
+        "//!\n",
+        "//! Ordinary prose that mentions CALL_ME but is not code.\n",
+    );
+    assert!(
+        executing_doctests(after_skipped).is_empty(),
+        "the closing fence of a skipped block must not open a new one; got {:?}",
+        executing_doctests(after_skipped)
+    );
+
+    // …and a REAL doctest following a skipped one is still found, so the fix
+    // is not "stop reading after the first skip".
+    let skipped_then_real = concat!(
+        "//! ```text\n",
+        "//! a diagram\n",
+        "//! ```\n",
+        "//! ```\n",
+        "//! REAL_CALL();\n",
+        "//! ```\n",
+    );
+    let got = executing_doctests(skipped_then_real);
+    assert_eq!(got.len(), 1, "got {got:?}");
+    assert!(got[0].1.contains("REAL_CALL()"));
+
+    // Three skipped blocks in a row (the state.rs shape) still yield nothing.
+    let three = "//! ```compile_fail\n//! a\n//! ```\n//! ```compile_fail\n//! b\n//! ```\n//! ```compile_fail\n//! c\n//! ```\n";
+    assert!(executing_doctests(three).is_empty());
+}
+
+// ===========================================================================
+// THE SECOND NAME PLANE — POSIX SHM.
+//
+// Everything above this point is about ONE machine-global namespace: the
+// DEFAULT iceoryx2 SHM root. There is a SECOND, and it bit before this gate
+// existed. A doorbell's backing object is named from `(ns, topic)` alone and a
+// barrier's is `/cer_bar_{fnv(ns/topic)}` — pure functions of the namespace
+// string, carrying no pid and no randomness — so two PROCESSES that pass the
+// same `ns` map the same `/dev/shm` page no matter how carefully isolated
+// their iceoryx2 roots are.
+//
+// Under `cargo test -- --test-threads=1` that was unreachable: one binary is
+// one process running its tests in sequence. Under nextest each test is its
+// own process and they run CONCURRENTLY, which is how
+// `monitor_wait_park_iox2_test`'s doorbell RINGER (ringing every
+// 200 us) came to share a page with the sibling test that asserts the doorbell
+// counter is ZERO: 2 CI failures out of 2, byte-identical. It was Linux-only
+// when it was found, because the ringer was compiled out elsewhere; the ringer
+// now runs wherever a real page is mapped, so the collision is reachable on
+// macOS too.
+//
+// The repo already knew the rule and wrote it down TWICE — `doorbell.rs`'s own
+// `test_ns` and `barrier_park_wake_iox2_test.rs`'s `barrier_ns`, both
+// pid-scoped, both explaining why in a comment. What it did not have was
+// anything that NOTICED a third site not following it. This gate found four
+// more the day it was written.
+//
+// SCOPE: a package's own `tests/` tree, matching the `#[serial]` rule's scope
+// above. `#[cfg(test)] mod tests` inside `src/` is NOT walked — `doorbell.rs`'s
+// `test_ns` lives there and is already correct, but a new `src/` unit test
+// could hardcode a namespace unseen. Closing that needs the same
+// production-vs-test region split the module header defers, and the risk is
+// lower: a unit test beside the implementation is written by someone looking at
+// `test_ns` on the screen.
+// ===========================================================================
+
+/// The constructors that take a POSIX-SHM NAMESPACE, with the ZERO-BASED index
+/// of the argument that carries it.
+///
+/// `MonitorWaitPolicy::new(park, doorbell, ns)` is the odd one: its namespace is
+/// the THIRD argument, and it reaches the doorbell only indirectly (the runtime
+/// passes `policy.ns()` to `enable_doorbell` / `DoorbellRegistry::open`). It is
+/// watched anyway, and that is the point — the collision that motivated this
+/// gate was between a `MonitorWaitPolicy` ns and a `Doorbell::open_owned` ns,
+/// the same string reaching the same page by two different roads.
+/// Kept complete by [`the_shm_constructor_inventory_covers_every_ns_taking_door`],
+/// which DERIVES the set from `doorbell.rs`, `barrier.rs` and `credit.rs`
+/// rather than trusting this list — `Doorbell::open_unowned` was missing from
+/// the first version of this gate, and the credit word's `MappedCredit` pair was
+/// missing from the second: a hand list develops exactly this hole, once per
+/// new SHM family, and the derivation is what closes it without anyone
+/// remembering to.
+const SHM_NS_CONSTRUCTORS: &[(&str, usize)] = &[
+    ("MonitorWaitPolicy::new(", 2),
+    ("Doorbell::open_owned(", 0),
+    ("Doorbell::open_unowned(", 0),
+    ("DoorbellRegistry::open(", 0),
+    ("MappedBarrier::create_owned(", 0),
+    ("MappedBarrier::open_unowned(", 0),
+    ("MappedCredit::create_owned(", 0),
+    ("MappedCredit::open_unowned(", 0),
+];
+
+/// Namespace-taking `pub fn`s that CANNOT name a page into existence, excluded
+/// from the constructor inventory above, each with the reason.
+///
+/// The distinction the gate cares about is whether a call can NAME A PAGE INTO
+/// EXISTENCE. Two shapes cannot. A DERIVER returns a `String`: the doors it
+/// names are the ones already watched, and a test that derives a name and then
+/// opens the object by hand does so through `shm_open`, which this gate cannot
+/// see by construction (and which `credit_test.rs`'s `RawSegment` fixture does
+/// deliberately, to craft the hostile shapes `open_unowned` must refuse). A
+/// PROBE calls `shm_open` with `O_RDONLY` and NO `O_CREAT`, which fails with
+/// `ENOENT` on a name that is not already there, so it answers about a page and
+/// never mints one.
+///
+/// Gated in BOTH directions: a namespace-taking fn of neither shape fails
+/// above, and an entry here that the derivation no longer finds fails too.
+///
+/// The key is `<nearest impl above>::<fn name>`: the derivation attributes a
+/// free `pub fn` to the last `impl` header preceding it, so spelling an entry
+/// the way the function is DECLARED would leave it silently unmatched, and the
+/// two-way gate would then fail on a stale entry rather than on the thing it
+/// watches. `<free>::` is the key for a fn that precedes EVERY `impl` in its
+/// file, and an `impl` inserted above such a fn makes its entry stale, which
+/// the staleness assertion catches.
+const SHM_NS_NON_DOORS: &[(&str, &str)] = &[
+    (
+        "ParkedEdgeGuard::credit_shm_name",
+        "pure name derivation: takes (ns, id), returns the POSIX object name as a String, maps \
+         nothing. `pub` so an out-of-crate test can craft the hostile segment shapes \
+         `MappedCredit::open_unowned` refuses without a second copy of the recipe.",
+    ),
+    (
+        "<free>::shm_object_exists_for_test",
+        "read-only probe: takes (ns, topic), calls `shm_open` with `O_RDONLY` and no `O_CREAT` \
+         and returns a bool, so a caller cannot mint the page it asks about. Keyed `<free>::` \
+         because it precedes every `impl` in `doorbell.rs`.",
+    ),
+];
+
+/// Byte offset just PAST the last `impl` keyword in `code`, as a whole word.
+///
+/// A plain `rfind("impl ")` misses `impl<'a> T {` and then attributes that
+/// block's functions to whatever type the PREVIOUS `impl` named.
+fn last_impl_header(code: &str) -> Option<usize> {
+    let mut from = code.len();
+    while let Some(i) = code[..from].rfind("impl") {
+        let before_ok = i == 0
+            || !code[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after = &code[i + "impl".len()..];
+        let after_ok = after.starts_with(' ') || after.starts_with('<');
+        if before_ok && after_ok {
+            return Some(i + "impl".len());
+        }
+        from = i;
+    }
+    None
+}
+
+/// The type an `impl` header names, as the CALLER spells it.
+///
+/// `impl Doorbell {` and `impl Drop for Doorbell {` both answer `Doorbell`;
+/// generics on the `impl` itself are skipped. Text-level, which is all this
+/// walk needs — the two modules it reads carry plain inherent impls.
+fn impl_header_type(after_impl: &str) -> Option<String> {
+    /// Consume a balanced `<..>` group at the head of `s`, if present.
+    fn skip_generics(s: &str) -> &str {
+        if !s.starts_with('<') {
+            return s;
+        }
+        let mut depth = 0usize;
+        for (i, c) in s.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return s[i + 1..].trim_start();
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+    /// Consume one path (`std::ops::Deref`), returning `(whole, last segment)`.
+    fn path(s: &str) -> (usize, String) {
+        let taken: String = s
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        let last = taken.rsplit("::").next().unwrap_or("").to_string();
+        (taken.len(), last)
+    }
+
+    // `impl<'a, T>` — the impl's own generics come before the type.
+    let rest = skip_generics(after_impl.trim_start());
+    let (len, first) = path(rest);
+    if first.is_empty() {
+        return None;
+    }
+    // `impl Trait for Type` — the TYPE is what a caller names, and the trait
+    // may be a PATH and may carry its own generic arguments.
+    let tail = skip_generics(rest[len..].trim_start());
+    if let Some(after_for) = tail.strip_prefix("for ") {
+        let (_, ty) = path(after_for.trim_start());
+        return (!ty.is_empty()).then_some(ty);
+    }
+    Some(first)
+}
+
+/// Every `pub fn` in `src` whose FIRST parameter is a namespace (`ns: &str`),
+/// reported TYPE-QUALIFIED as a caller would spell it (`Doorbell::open_unowned`).
+///
+/// Text-derived so a new door cannot arrive unwatched. **Qualification is what
+/// makes that true**: the first version of this helper returned bare names, so
+/// `MappedBarrier::open_unowned` covered `Doorbell::open_unowned` and dropping
+/// the latter from the inventory left the guard GREEN — the exact hole this
+/// derivation exists to close.
+///
+/// `MonitorWaitPolicy::new` is deliberately outside the derivation — its
+/// namespace is the THIRD argument and it reaches a doorbell only indirectly,
+/// so it is inventoried by hand and the assertion below says so.
+fn ns_taking_fns(src: &str) -> BTreeSet<String> {
+    let code = code_only(src);
+    let mut out = BTreeSet::new();
+    let mut from = 0usize;
+    while let Some(at) = code[from..].find("pub fn ") {
+        let start = from + at + "pub fn ".len();
+        let name: String = code[start..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let rest = &code[start + name.len()..];
+        if let Some(open) = rest.find('(') {
+            let args = &rest[open + 1..];
+            let first = args.split(',').next().unwrap_or("");
+            if first.replace(' ', "").starts_with("ns:&str") {
+                // The nearest `impl` header ABOVE this fn owns it. Matched as a
+                // WHOLE WORD followed by a space or `<`, because `impl<'a> Y {`
+                // carries no space and a `"impl "` search silently walks past it
+                // onto the previous block's type (measured: `Y::open_unowned`
+                // was reported as `X::open_unowned`).
+                let ty = last_impl_header(&code[..start])
+                    .and_then(|i| impl_header_type(&code[i..]))
+                    .unwrap_or_else(|| "<free>".to_string());
+                out.insert(format!("{ty}::{name}"));
+            }
+        }
+        from = start;
+    }
+    out
+}
+
+/// The inventory must cover every namespace-taking door the code actually has.
+#[test]
+fn the_shm_constructor_inventory_covers_every_ns_taking_door() {
+    let root = repo_root();
+    let watched: String = SHM_NS_CONSTRUCTORS
+        .iter()
+        .map(|(c, _)| *c)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut derived: BTreeSet<String> = BTreeSet::new();
+    for rel in [
+        "crates/cerulion_core/src/doorbell.rs",
+        "crates/cerulion_core/src/barrier.rs",
+        // The credit word is the THIRD family to take a namespace,
+        // and `/cer_crd_{ns}_{fnv(id)}` has no pid in it either.
+        "crates/cerulion_core/src/credit.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        derived.extend(ns_taking_fns(&src));
+    }
+
+    // Vacuity guard: the derivation must find the doors everybody knows about,
+    // QUALIFIED — two types share the name `open_unowned`, and a bare-name
+    // derivation lets either one cover the other (measured).
+    for known in [
+        "Doorbell::open_owned",
+        "Doorbell::open_unowned",
+        "MappedBarrier::create_owned",
+        "MappedBarrier::open_unowned",
+        "MappedCredit::create_owned",
+        "MappedCredit::open_unowned",
+    ] {
+        assert!(
+            derived.contains(known),
+            "the ns-taking derivation found {derived:?} and not even `{known}` — it has gone \
+             stale and every claim below is vacuous"
+        );
+    }
+
+    // A DERIVER is not a door: it takes a namespace and returns a String,
+    // mapping nothing. Excluding it is what keeps this gate about the calls
+    // that can actually name a page into existence — and the exclusion is
+    // itself gated below, so it cannot quietly grow.
+    let non_doors: BTreeSet<&str> = SHM_NS_NON_DOORS.iter().map(|(n, _)| *n).collect();
+    let unwatched: Vec<&String> = derived
+        .iter()
+        .filter(|n| !watched.contains(&format!("{n}(")) && !non_doors.contains(n.as_str()))
+        .collect();
+    assert!(
+        unwatched.is_empty(),
+        "`doorbell.rs`/`barrier.rs`/`credit.rs` expose namespace-taking constructor(s) this \
+         gate does not watch: {unwatched:?}. A test calling one names a `/dev/shm` page under a \
+         namespace nothing checks.\n\nFIX: add `<Type>::<name>(` to `SHM_NS_CONSTRUCTORS` with \
+         the zero-based index of its namespace argument — or, if it only DERIVES a name and \
+         opens nothing, declare it in `SHM_NS_NON_DOORS` with that reason."
+    );
+
+    // The exclusion list must stay live: an entry naming a fn the derivation no
+    // longer finds is a pre-authorised hole, exactly like a stale exemption.
+    let stale_non_doors: Vec<&str> = SHM_NS_NON_DOORS
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| !derived.contains(*n))
+        .collect();
+    assert!(
+        stale_non_doors.is_empty(),
+        "`SHM_NS_NON_DOORS` names fn(s) the derivation no longer finds: {stale_non_doors:?}. \
+         Delete them — an exclusion for something that does not exist pre-authorises the next \
+         thing that takes the name."
+    );
+}
+
+#[test]
+fn the_ns_taking_derivation_reads_the_first_parameter_only() {
+    let src = "\
+impl X {
+    pub fn open_owned(ns: &str, topic: &str) -> R { }
+    pub fn ring(&self) { }
+    pub fn seq(&self) -> u64 { }
+    pub fn open_unowned(ns : &str, t: &str) -> R { }
+    pub fn not_first(topic: &str, ns: &str) -> R { }
+    fn private_door(ns: &str) -> R { }
+}
+impl Drop for X {
+    fn drop(&mut self) { }
+}
+impl<'a> Y {
+    pub fn open_unowned(ns: &str, id: &str) -> R { }
+}
+";
+    // EXACT set, not a bag of `contains` probes — the property under test is
+    // what the derivation reports and what it must NOT, and a set equality says
+    // both at once. In order of what each element pins:
+    //
+    //  * `X::open_owned`   — the plain shape.
+    //  * `X::open_unowned` — whitespace in the parameter must not hide it.
+    //  * `Y::open_unowned` — THE QUALIFICATION PIN. Two types share one fn NAME
+    //    and both must be reported. A bare-name derivation answers
+    //    `{open_unowned}` once, which is exactly what let
+    //    `Doorbell::open_unowned` be dropped from the inventory with the
+    //    coverage guard still GREEN (measured), and `Y` additionally sits behind
+    //    an `impl<'a>` header with no space, which a `"impl "` search walks past
+    //    and mis-attributes to `X`.
+    //  * `not_first` ABSENT — `ns` in a LATER position is a different shape,
+    //    inventoried by hand (that is `MonitorWaitPolicy::new`).
+    //  * `private_door` ABSENT — only PUBLIC doors are callable from a test.
+    //  * `ring`/`seq`/`drop` ABSENT — they take no namespace.
+    let got = ns_taking_fns(src);
+    let want: BTreeSet<String> = ["X::open_owned", "X::open_unowned", "Y::open_unowned"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn the_impl_header_reader_names_the_type_a_caller_would_write() {
+    // Hand vectors: the header shapes the two walked modules actually carry,
+    // plus the two that would mis-attribute a fn if parsed naively.
+    assert_eq!(impl_header_type("Doorbell {").as_deref(), Some("Doorbell"));
+    assert_eq!(
+        impl_header_type("Drop for Doorbell {").as_deref(),
+        Some("Doorbell")
+    );
+    assert_eq!(
+        impl_header_type("std::ops::Deref for MappedBarrier {").as_deref(),
+        Some("MappedBarrier")
+    );
+    assert_eq!(
+        impl_header_type("<'a> ParkedRankGuard<'a> {").as_deref(),
+        Some("ParkedRankGuard")
+    );
+    assert_eq!(impl_header_type("{").as_deref(), None);
+}
+
+/// A namespace EXPRESSION that is not pid-scoped, and why that is safe.
+///
+/// Keyed by the expression as it appears, optionally FILE-SCOPED as
+/// `<file stem>:<expr>`. Two shapes need declaring: a bare LITERAL, and an
+/// expression this walk resolves to nothing (a function PARAMETER, or a value
+/// handed to a SUBPROCESS through the environment). File scoping matters for
+/// the second — a bare identifier like `ns` is far too common to clear globally.
+///
+/// The exemption is granted on EVIDENCE, not on a promise, and the gate CHECKS
+/// what it can: a declared entry that no call site uses is STALE and fails (a
+/// dead exemption pre-authorises a future collision), and a declared LITERAL
+/// must appear at exactly ONE call site across the whole walked corpus. A
+/// collision needs two live users of one name, so a genuinely unique literal
+/// cannot collide — and the moment somebody adds a second use, the count
+/// changes and the exemption stops applying.
+///
+/// Deliberately weaker than pid-scoping, and it should not grow: a unique
+/// literal is still not safe against the same test running twice at once (a
+/// retry, two shards sharing one machine). Prefer a pid-scoped helper.
+///
+/// NOTE what is NOT here: a `MonitorWaitPolicy::new(.., doorbell = false, ..)`
+/// namespace needs no entry at all. That is decided automatically from the
+/// call's own second argument — see [`shm_ns_sites`] — because a policy with the
+/// doorbell off never opens a doorbell, so its namespace names no page. An
+/// automatic rule cannot rot the way a list of five files would.
+const SHM_NS_EXEMPTIONS: &[(&str, &str)] = &[
+    (
+        "\"pvl\"",
+        "polled_vs_live_iox2_test: doorbell ON, but ONE call site inside ONE test, so no sibling \
+         opens this page",
+    ),
+    (
+        "\"ext_bar\"",
+        "non_trigger_hold_iox2_test: one barrier, one call site, distinct from its sibling",
+    ),
+    (
+        "\"sib_bar\"",
+        "non_trigger_hold_iox2_test: one barrier, one call site, distinct from its sibling",
+    ),
+    (
+        "non_trigger_hold_iox2_test:barrier_ns",
+        "a function PARAMETER, so the namespace is chosen by each caller and judged at those \
+         call sites, not here",
+    ),
+    (
+        "credit_death_e2e_test:ns",
+        "the namespace is READ, never composed: the arms parse `ns=` off the supervisor's own \
+         `credit words created` log line and map a page the PRODUCTION run minted (the \
+         supervisor pid-scopes it as `cerdep_{graph}_{pid}_{nonce}`). A test-side \
+         `process::id()` would name a page nobody created — the peer-mapping case the \
+         `barrier_level_gate_subprocess_iox2_test:ns` entry below exempts for the same reason",
+    ),
+    (
+        "barrier_level_gate_subprocess_iox2_test:ns",
+        "the value IS pid-scoped — `barrier_ns(tag)` = `barrier_subproc_{pid}_{tag}` — but it \
+         reaches these sites through an environment variable into a SUBPROCESS, which no \
+         single-file resolver can follow",
+    ),
+    (
+        "rmw_wait_event_test:shared_publisher_ns",
+        "DELIBERATELY the shared production namespace: the site unlinks THE doorbell page the \
+         rmw publisher armed under `default_namespace()` (modelling an owned creator's \
+         lifecycle for the stale-bell re-map pin) — a pid-scoped namespace would unlink a \
+         page nobody armed and the pin would never fire. Cross-process page uniqueness rides \
+         the TOPIC instead: the file's `unique_suffix()` embeds `process::id()`, so the \
+         `cer_db_*` name is pid-scoped through its topic term",
+    ),
+];
+
+/// Split a call's argument list at TOP-LEVEL commas.
+///
+/// `text` starts just past the opening paren. Nested calls, generics, closures
+/// and string literals all carry commas that are not argument separators, so a
+/// plain `split(',')` picks the wrong argument — and picking the wrong argument
+/// means reading a topic name where a namespace belongs, which fails OPEN.
+fn split_call_args(text: &str) -> Option<Vec<String>> {
+    let ch: Vec<char> = text.chars().collect();
+    let (mut depth, mut i) = (0i32, 0usize);
+    let (mut in_str, mut esc) = (false, false);
+    let mut args: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    while i < ch.len() {
+        let c = ch[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                cur.push(c);
+            }
+            '(' | '[' | '<' | '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' if depth == 0 => {
+                args.push(cur.trim().to_string());
+                return Some(args);
+            }
+            ')' | ']' | '>' | '}' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                args.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    // Unterminated: fail CLOSED (the caller reports rather than guessing).
+    None
+}
+
+/// Every POSIX-SHM namespace ARGUMENT in `src`, as `(line, expression)`.
+///
+/// TWO VIEWS, and needing both is not incidental. Call sites are LOCATED in the
+/// literal-BLANKED view, because a constructor named inside a string is not a
+/// call — this very file holds all five of them in its oracle vectors and in
+/// `SHM_NS_CONSTRUCTORS`, so a single-view walk reports the gate itself and the
+/// only way out is a self-exclusion that then blinds it to its own tree. The
+/// namespace is then READ from the literal-PRESERVING view, because a bare
+/// literal namespace is exactly what the exemption table identifies by value.
+///
+/// The two views agree CHARACTER FOR CHARACTER (`code_only_blank_literals`
+/// blanks content in place, and its own oracle asserts the equal char count), so
+/// an index found in one addresses the same token in the other. They do NOT
+/// agree on BYTE offsets — a multi-byte character inside a literal blanks to a
+/// one-byte space — so every index here is a CHAR index.
+fn shm_ns_sites(src: &str) -> Vec<(usize, String)> {
+    let code: Vec<char> = code_only(src).chars().collect();
+    let mask: Vec<char> = code_only_blank_literals(src).chars().collect();
+    debug_assert_eq!(code.len(), mask.len(), "the two views must align");
+    let mut out = Vec::new();
+    for (ctor, idx) in SHM_NS_CONSTRUCTORS {
+        let pat: Vec<char> = ctor.chars().collect();
+        let mut i = 0usize;
+        while i + pat.len() <= mask.len() {
+            if mask[i..i + pat.len()] != pat[..] {
+                i += 1;
+                continue;
+            }
+            let open = i + pat.len();
+            let line = mask[..open].iter().filter(|c| **c == '\n').count() + 1;
+            let rest: String = code[open..].iter().collect();
+            match split_call_args(&rest) {
+                Some(args) => {
+                    // A `MonitorWaitPolicy` with the DOORBELL OFF opens no
+                    // doorbell, so its namespace names no `/dev/shm` object and
+                    // cannot collide with anything. Decided from the call's own
+                    // argument rather than from a list of files, because the
+                    // list is what goes stale.
+                    let doorbell_off = *ctor == "MonitorWaitPolicy::new("
+                        && args.get(1).map(|a| a.trim()) == Some("false");
+                    if !doorbell_off {
+                        if let Some(a) = args.get(*idx) {
+                            out.push((line, a.clone()));
+                        }
+                    }
+                }
+                // An unparseable call list is REPORTED, not skipped — a silent
+                // skip is how a namespace slips past a gate that looks green.
+                None => out.push((line, format!("<unparseable {ctor} argument list>"))),
+            }
+            i = open;
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A namespace expression reduced to the part that IDENTIFIES the namespace.
+///
+/// Strips a leading borrow and the conversion tails these constructors are
+/// called through, so one literal has ONE key however the call site spells it.
+/// The `MonitorWaitPolicy` sites say `"pvl".into()` while a barrier takes a bare
+/// `"ext_bar"`; keying on raw text makes an exemption read STALE while
+/// its call site sits right there, which points the reader at the wrong problem.
+fn normalise_ns_expr(expr: &str) -> String {
+    let mut s = expr.trim().trim_start_matches('&').trim();
+    loop {
+        let before = s;
+        for tail in [".into()", ".to_string()", ".as_str()", ".to_owned()"] {
+            s = s.strip_suffix(tail).unwrap_or(s).trim();
+        }
+        if s == before {
+            return s.to_string();
+        }
+    }
+}
+
+/// Does `expr` resolve to something PID-SCOPED, in this file?
+///
+/// Resolved ONE level, deliberately: an inline `process::id()`, a call to a
+/// local `fn` whose body has one, or a `let` binding whose right-hand side does
+/// (directly or through such a call). Deeper chains are REPORTED rather than
+/// followed — an unresolvable namespace is exactly what needs a closer look,
+/// and a walk that guesses is worse than one that asks.
+fn ns_is_pid_scoped(src: &str, expr: &str) -> bool {
+    // LITERAL-BLANKED, not `code_only`. This gate's whole job is to not be
+    // fooled, and searching raw text for `process::id()` is fooled by the two
+    // cheapest things in the world: a comment mentioning it, and a string
+    // CONTAINING it. `fn mk() -> String { "process::id()".to_string() }` is
+    // pid-scoped by textual inspection and fixed in fact — the exact shape that
+    // would sail through while naming one shared page for every process.
+    let code = code_only_blank_literals(src);
+    if code_only_blank_literals(expr).contains("process::id()") {
+        return true;
+    }
+    let head: String = expr
+        .trim_start_matches('&')
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if head.is_empty() {
+        return false;
+    }
+    // A local `fn head(..) { .. }` whose body is pid-scoped.
+    if let Some(at) = code.find(&format!("fn {head}(")) {
+        if let Some(open) = code[at..].find('{') {
+            let body = &code[at + open..];
+            let mut depth = 0i32;
+            for (i, c) in body.char_indices() {
+                if c == '{' {
+                    depth += 1;
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return body[..i].contains("process::id()");
+                    }
+                }
+            }
+        }
+    }
+    // A `let head = <expr>;` whose right-hand side is pid-scoped, following one
+    // further hop through a local fn.
+    if let Some(at) = code.find(&format!("let {head} =")) {
+        let rest = &code[at..];
+        let end = rest.find(';').unwrap_or(rest.len());
+        let rhs = &rest[..end];
+        if rhs.contains("process::id()") {
+            return true;
+        }
+        for cand in rhs.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if cand.is_empty() || cand == head {
+                continue;
+            }
+            if code.contains(&format!("fn {cand}(")) && ns_is_pid_scoped(src, cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn the_shm_ns_reader_finds_the_namespace_argument_and_judges_its_scoping() {
+    // The namespace is the THIRD argument of `MonitorWaitPolicy::new` and the
+    // FIRST of the others. (Doorbell ON, or the automatic rule below skips it.)
+    let policy = "MonitorWaitPolicy::new(true, true, mwp_ns(\"tag\"))";
+    assert_eq!(shm_ns_sites(policy)[0].1, "mwp_ns(\"tag\")");
+    let db = "Doorbell::open_owned(&ns_for(\"t\"), TOPIC)";
+    assert_eq!(shm_ns_sites(db)[0].1, "&ns_for(\"t\")");
+
+    // A nested call's commas are NOT argument separators — picking the wrong
+    // argument reads a topic where a namespace belongs.
+    let nested = "MonitorWaitPolicy::new(f(a, b), g(c, d), h(e, f))";
+    assert_eq!(shm_ns_sites(nested)[0].1, "h(e, f)");
+    // Nor are commas inside a string literal.
+    let strlit = "MappedBarrier::create_owned(\"a,b\", \"g\", 1)";
+    assert_eq!(shm_ns_sites(strlit)[0].1, "\"a,b\"");
+
+    // DOORBELL OFF opens no doorbell, so the namespace names no page and is not
+    // a site at all — decided from the call's own second argument.
+    assert!(shm_ns_sites("MonitorWaitPolicy::new(true, false, \"fixed\")").is_empty());
+    // …and the SAME namespace with the doorbell ON is very much a site.
+    assert_eq!(
+        shm_ns_sites("MonitorWaitPolicy::new(true, true, \"fixed\")")[0].1,
+        "\"fixed\""
+    );
+    // The rule is `MonitorWaitPolicy`-specific: a barrier has no doorbell flag,
+    // and its second argument must never be read as one.
+    assert_eq!(
+        shm_ns_sites("MappedBarrier::create_owned(\"n\", false, 1)")[0].1,
+        "\"n\""
+    );
+
+    // A comment naming a constructor is not a call site.
+    assert!(shm_ns_sites("// MonitorWaitPolicy::new(a, b, \"x\")\n").is_empty());
+    // Nor is a constructor named inside a STRING — which is what this very file
+    // does in its oracle vectors and its constant table, so a single-view walk
+    // reports the gate itself.
+    assert!(shm_ns_sites("let s = \"MappedBarrier::create_owned(\\\"x\\\", 1)\";").is_empty());
+    // An unterminated argument list is REPORTED, never skipped.
+    assert_eq!(shm_ns_sites("Doorbell::open_owned(\"x\"").len(), 1);
+
+    // Scoping: inline, via a local fn, via a `let`, and the negative.
+    let inline = "fn f() { let n = format!(\"a{}\", std::process::id()); }";
+    assert!(ns_is_pid_scoped(inline, "n"));
+    let helper = "fn mk(t: &str) -> String { format!(\"a_{}_{t}\", std::process::id()) }";
+    assert!(ns_is_pid_scoped(helper, "mk(\"x\")"));
+    assert!(ns_is_pid_scoped(helper, "&mk(\"x\")"));
+    let via_let = "fn mk() -> String { format!(\"{}\", std::process::id()) }\nlet tag = mk();";
+    assert!(ns_is_pid_scoped(via_let, "&tag"));
+    assert!(!ns_is_pid_scoped(
+        "let tag = \"fixed\".to_string();",
+        "&tag"
+    ));
+    assert!(!ns_is_pid_scoped("", "\"literal\""));
+
+    // NOT FOOLED by the two cheapest fakes. A guard that reads raw text accepts
+    // both, and both name ONE shared page for every process.
+    let in_string = "fn mk() -> String { \"process::id()\".to_string() }";
+    assert!(
+        !ns_is_pid_scoped(in_string, "mk()"),
+        "a `process::id()` inside a STRING is not a call"
+    );
+    let in_comment = "fn mk() -> String { /* process::id() */ \"fixed\".to_string() }";
+    assert!(
+        !ns_is_pid_scoped(in_comment, "mk()"),
+        "a `process::id()` in a COMMENT is not a call"
+    );
+    // …and the namespace ARGUMENT itself cannot be a string saying it.
+    assert!(!ns_is_pid_scoped("", "\"process::id()\""));
+    // The positive control still holds, so the tightening did not blind it.
+    let real = "fn mk() -> String { format!(\"a{}\", std::process::id()) }";
+    assert!(ns_is_pid_scoped(real, "mk()"));
+
+    // One literal, ONE key, however the call site spells it.
+    for spelling in [
+        "\"pvl\"",
+        "\"pvl\".into()",
+        "&\"pvl\".to_string()",
+        "  \"pvl\".into()  ",
+    ] {
+        assert_eq!(
+            normalise_ns_expr(spelling),
+            "\"pvl\"",
+            "spelling {spelling:?}"
+        );
+    }
+    // A helper CALL is not a conversion tail and must survive intact.
+    assert_eq!(normalise_ns_expr("mwp_ns(\"t\")"), "mwp_ns(\"t\")");
+}
+
+/// A POSIX-SHM namespace in a `tests/` file must be PID-SCOPED, or declared.
+#[test]
+fn a_posix_shm_namespace_is_pid_scoped_or_declared_unique() {
+    let root = repo_root();
+    let mut all_rs: Vec<PathBuf> = Vec::new();
+    collect_rs(&root, &root, &mut all_rs);
+    all_rs.sort();
+
+    let exempt: BTreeMap<&str, &str> = SHM_NS_EXEMPTIONS.iter().copied().collect();
+    let mut exempt_uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut violations: Vec<String> = Vec::new();
+    let mut scoped_seen = 0usize;
+    let mut sites_seen = 0usize;
+
+    for path in &all_rs {
+        let rel = path.to_string_lossy().to_string();
+        if !rel.contains("/tests/") {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for (line, expr) in shm_ns_sites(&src) {
+            sites_seen += 1;
+            if ns_is_pid_scoped(&src, &expr) {
+                scoped_seen += 1;
+                continue;
+            }
+            let key = normalise_ns_expr(&expr);
+            let key = key.as_str();
+            // A declared entry may be FILE-SCOPED (`<file stem>:<expr>`); a bare
+            // identifier like `ns` is far too common to clear globally.
+            let scoped = format!("{stem}:{key}");
+            let matched = if exempt.contains_key(scoped.as_str()) {
+                Some(scoped)
+            } else if exempt.contains_key(key) {
+                Some(key.to_string())
+            } else {
+                None
+            };
+            match matched {
+                Some(k) => exempt_uses
+                    .entry(k)
+                    .or_default()
+                    .push(format!("{rel}:{line}")),
+                None if key.starts_with('"') => violations.push(format!(
+                    "  {rel}:{line} — namespace {key} is a bare literal, not pid-scoped"
+                )),
+                None => violations.push(format!(
+                    "  {rel}:{line} — namespace `{key}` is not pid-scoped and this walk could \
+                     not resolve it"
+                )),
+            }
+        }
+    }
+
+    // Vacuity guards: the walk must have found the real corpus AND at least one
+    // correctly-scoped site, or every judgement below means nothing.
+    assert!(
+        sites_seen >= 10,
+        "the POSIX-SHM walk found only {sites_seen} namespace site(s) — it has broken, and a \
+         clean sheet would mean nothing"
+    );
+    assert!(
+        scoped_seen >= 5,
+        "the walk judged only {scoped_seen} site(s) PID-SCOPED, but `monitor_wait_park_iox2_test` \
+         and `barrier_park_wake_iox2_test` carry more than that between them — the scoping \
+         resolver has broken and is about to report correct code as violations"
+    );
+
+    // Every declared exemption must be USED, and every declared LITERAL must
+    // still be the only user of its name.
+    let mut stale: Vec<&str> = Vec::new();
+    for (key, _) in SHM_NS_EXEMPTIONS {
+        match exempt_uses.get(*key) {
+            None => stale.push(key),
+            Some(uses) if key.starts_with('"') && uses.len() > 1 => violations.push(format!(
+                "  namespace {key} is exempt ONLY because it is unique, and it now has {} call \
+                 sites: {}",
+                uses.len(),
+                uses.join(", ")
+            )),
+            Some(_) => {}
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "`SHM_NS_EXEMPTIONS` declares namespace(s) no call site uses: {stale:?}.\n\nAn exemption \
+         for a namespace nobody names pre-authorises a future collision. Delete it."
+    );
+
+    assert!(
+        violations.is_empty(),
+        "a POSIX-SHM namespace in a `tests/` file is not pid-scoped:\n{}\n\nA doorbell object is \
+         named from `(ns, topic)` and a barrier's is `/cer_bar_{{fnv(ns/topic)}}`: pure \
+         functions of the namespace, with no pid in them. Under nextest each test is its own \
+         PROCESS running CONCURRENTLY with its siblings, so two tests passing the same namespace \
+         map the SAME `/dev/shm` page however isolated their iceoryx2 roots are. That is not \
+         hypothetical: it is what made `monitor_wait_park_iox2_test`'s doorbell ringer collide \
+         with the sibling asserting the doorbell counter is ZERO, 2 of 2 CI runs, on Linux, \
+         and reachable wherever a real page is mapped.\
+         \n\nFIX: derive the namespace from `std::process::id()`, as `doorbell.rs`'s `test_ns` \
+         and `barrier_park_wake_iox2_test.rs`'s `barrier_ns` already do:\n\n    fn my_ns(tag: \
+         &str) -> String {{ format!(\"mine_{{}}_{{tag}}\", std::process::id()) }}\n\nA per-test \
+         `tag` is not redundant with the pid: under a plain `cargo test` every test in a binary \
+         shares ONE process.",
+        violations.join("\n")
+    );
+}
+
+/// A doctest that runs must not touch the process-global manager.
+#[test]
+fn no_executing_doctest_calls_the_singleton() {
+    let root = repo_root();
+    let mut all_rs: Vec<PathBuf> = Vec::new();
+    collect_rs(&root, &root, &mut all_rs);
+    all_rs.sort();
+
+    let mut offenders: Vec<String> = Vec::new();
+    let mut executing_seen = 0usize;
+    let mut core_executing = 0usize;
+    let mut files_seen = 0usize;
+
+    for path in &all_rs {
+        let rel = path.to_string_lossy().to_string();
+        // `src/` only: a doctest is a `src` artefact, and this file's own
+        // fixtures live under `tests/`.
+        if !rel.contains("/src/") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        files_seen += 1;
+        for (line, body) in executing_doctests(&raw) {
+            executing_seen += 1;
+            if rel.starts_with("crates/cerulion_core/") {
+                core_executing += 1;
+            }
+            // The body is Rust source; a call inside a STRING there is still
+            // not a call, so the same blanking view applies.
+            let code = code_only_blank_literals(&body);
+            if let Some(found) = SINGLETON_CALLS.iter().find(|c| code.contains(**c)) {
+                offenders.push(format!(
+                    "  {rel}:{line} — an executing doctest calls `{found}`"
+                ));
+            }
+        }
+    }
+
+    // Vacuity guards. Zero offenders is the expected state, so the walk has to
+    // prove it LOOKED — at real files, and at real EXECUTING doctests.
+    //
+    // The floors are MEASURED, not guessed. Cross-checked against rustdoc's own
+    // classification (`cargo test -p cerulion_core --doc`, which labels each
+    // doctest `ignored` / `- compile` (i.e. `no_run`) / `- compile fail` /
+    // nothing-at-all-for-executing): `cerulion_core` has 15 doctests of which
+    // exactly TWO execute, and this reader names those two. Repo-wide the
+    // count is 4. That cross-check is how the reader's original three-vs-two
+    // state bug was found, and it is worth repeating after any change here.
+    assert!(
+        files_seen >= 100,
+        "the doctest walk read only {files_seen} `src/` file(s) — it has broken, and a clean \
+         sheet here would mean nothing"
+    );
+    assert!(
+        core_executing >= 1,
+        "the doctest walk found NO executing doctest in `cerulion_core`, which had two when \
+         this guard was written (`state.rs` and `state/shape.rs`). Either the reader has \
+         broken or both became `no_run`; check against `cargo test -p cerulion_core --doc` \
+         before relaxing this."
+    );
+    assert!(
+        executing_seen >= 2,
+        "the doctest walk found only {executing_seen} EXECUTING doctest(s) repo-wide, against \
+         4 when this guard was written. The floor is deliberately below that count so a \
+         deliberate `no_run` conversion is not a gate failure — but a reader that has \
+         collapsed reports 0 or 1, and that is what this catches."
+    );
+
+    assert!(
+        offenders.is_empty(),
+        "a doctest that RUNS calls the process-global iceoryx2 manager:\n{}\n\n\
+         `cargo test --doc` compiles AND RUNS doctests, in parallel, so this is a \
+         default-namespace caller — and it is one neither of this file's other mechanisms can \
+         reach: a doctest takes no `#[serial]` and is not a test BINARY, so it cannot join the \
+         `{FENCE_GROUP}` fence either.\n\nFIX: mark the fence ```` ```no_run ```` . The example \
+         still COMPILES, so it cannot rot; it just does not execute.",
+        offenders.join("\n")
+    );
+}
+
+/// Every binary named in either inventory must EXIST as a test file.
+///
+/// A renamed or deleted test file leaves a fence entry that matches nothing:
+/// the membership check above still passes (config and inventory agree), and
+/// the fence quietly protects a binary that is not there while the RENAMED one
+/// runs unfenced. The `unfenced` arm of the main gate catches the rename only
+/// if the new file still calls a singleton accessor directly, so this is the
+/// independent half.
+#[test]
+fn every_fenced_binary_names_a_test_file_that_exists() {
+    let root = repo_root();
+    let mut all_rs: Vec<PathBuf> = Vec::new();
+    collect_rs(&root, &root, &mut all_rs);
+    // DEPTH-1 `tests/*.rs` only — the same rule cargo uses to decide what is a
+    // test target. Collecting every `/tests/` stem would put "mod" (from
+    // `tests/common/mod.rs`) and every trybuild fixture name into the set, so a
+    // fence entry naming one of those would pass this check while matching no
+    // binary nextest can run.
+    let stems: BTreeSet<String> = all_rs
+        .iter()
+        .filter(|p| is_test_binary(&p.to_string_lossy()))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .collect();
+    assert!(
+        !stems.contains("mod"),
+        "the test-binary walk admitted `mod`, which means it is collecting nested \
+         `tests/**` files again — a fence entry naming a module would then read as \
+         protected while matching no binary"
+    );
+    assert!(
+        stems.contains("transport_test"),
+        "the test-file walk found no `transport_test` — it has broken, and every check below \
+         would be vacuous"
+    );
+
+    for (label, inv) in [("fence", FENCE_INVENTORY), ("timing", TIMING_INVENTORY)] {
+        let ghosts: Vec<&str> = inv
+            .iter()
+            .map(|(b, _)| *b)
+            .filter(|b| !stems.contains(*b))
+            .collect();
+        assert!(
+            ghosts.is_empty(),
+            "the {label} inventory names binaries with no test file: {ghosts:?}.\n\nA fence \
+             entry that matches nothing protects nothing. If the file was RENAMED, rename the \
+             entry (in {FENCE_FILE} and in this file); if it was deleted, delete the entry."
+        );
+        // Every declared reason must actually say something.
+        for (b, why) in inv {
+            assert!(
+                why.len() > 20,
+                "the {label} inventory's reason for `{b}` is too thin to review: {why:?}"
+            );
+        }
+    }
+}
