@@ -1084,10 +1084,18 @@ fn oversized_log_is_refused_and_later_logs_arrive(transient_local: bool) {
             );
             let frame_len = big_frame.buffer_length;
             assert!(frame_len > MIB, "serialized log frame must be over 1 MiB");
+            // Count error-state sets, so the text left by the plain refusal
+            // above cannot satisfy the check below.
+            let asks_before = ffi::rcl_error_asks();
             let ret = rmw_publish_serialized_message(publisher, &big_frame, std::ptr::null_mut());
             assert_ne!(
                 ret, RMW_RET_OK,
                 "a serialized /rosout frame over 1 MiB must be refused"
+            );
+            assert_eq!(
+                ffi::rcl_error_asks(),
+                asks_before + 1,
+                "the serialized refusal must set the rmw error state exactly once"
             );
             let err = ffi::last_rcl_error_text().expect("rmw error text must be set");
             let want = format!(
