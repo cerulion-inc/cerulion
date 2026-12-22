@@ -452,7 +452,7 @@ fn slice_len_with_overrides(bridge: &AnyBridge, overrides: &SliceCeilingOverride
 /// never heal in-process — and a ROS graph can create many publishers of one
 /// type, so a bare per-creation `warn!` floods stderr despite parse-once. One
 /// [`FailureRegimeLatch`] per TYPE NAME (a keyed registry, not a
-/// `PublisherData` field — `slice_resolution_for` runs before any handle exists), so
+/// `PublisherData` field, `slice_resolution_for` runs before any handle exists), so
 /// a second fixed type still gets its own loud head. There is deliberately no
 /// `on_success` call: no in-process event can end the regime, and the decade
 /// re-announcements bound the total at `log10(creations)` lines.

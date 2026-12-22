@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An `rmw_cerulion` publisher created with `BEST_EFFORT` reliability now reports `BEST_EFFORT` from `rmw_publisher_get_actual_qos`, where it previously reported the constant `RELIABLE`. A publisher created with `RELIABLE`, `SYSTEM_DEFAULT`, `UNKNOWN` or `BEST_AVAILABLE` reports `RELIABLE`, matching how its acknowledgment wait treats it.
+
 ## [2.2.0] - 2026-12-21
 
 ### Migration
