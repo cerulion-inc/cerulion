@@ -38,7 +38,6 @@ jobs:
           set -euo pipefail
           rc=0
           set +u; source /opt/ros/jazzy/setup.bash; set -u
-          export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
           if cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; then
             echo "fmt rc=0"
@@ -63,11 +62,13 @@ jobs:
           grep -E "^test result|FAILED|panicked|failures:|NOT TESTED" logs/test.log | head -120
           exit $rc
       - name: period-park tests on x86
+        if: always()
         run: |
           set -euo pipefail
           set +u; source /opt/ros/jazzy/setup.bash; set -u
-          export CERULION_RMW_EXPECT_BINDINGS=system
           uname -m
+          grep -o -w -E 'waitpkg|monitorx|mwaitx' /proc/cpuinfo | sort | uniq -c || echo "no waitpkg/monitorx flag"
+          grep -m1 'model name' /proc/cpuinfo || true
           cargo clippy -p rmw_cerulion --features period-park --all-targets -- -D warnings > logs/clippy-period.log 2>&1
           cargo test -p rmw_cerulion --features period-park --test rmw_wait_event_test -- --test-threads=1 --nocapture > logs/test-period.log 2>&1
           grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/test-period.log | head -200
@@ -104,7 +105,6 @@ jobs:
         run: |
           set -euo pipefail
           set +u; source /opt/ros/jazzy/setup.bash; set -u
-          export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
           rc=0
           T=rmw_wait_event_test
@@ -136,6 +136,9 @@ jobs:
 
           echo "=== creation failure on 2cd5e4f4 src ==="
           git checkout 2cd5e4f4 -- crates/rmw_cerulion/src
+          # 2cd5e4f4 predates the explicit-reference compile fix; apply only that line.
+          sed -i 's/^            (\*(\(handle as \*const GuardConditionState\)))$/            (\&*(\1))/' crates/rmw_cerulion/src/api/guard_wait.rs
+          git diff -- crates/rmw_cerulion/src/api/guard_wait.rs
           cargo test -p rmw_cerulion --test $T --no-run > logs/creation-2cd5e4f4-build.log 2>&1
           if cargo test -p rmw_cerulion --test $T -- --test-threads=1 --nocapture guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning > logs/creation-2cd5e4f4.log 2>&1; then
             echo "2cd5e4f4 test rc=0"
