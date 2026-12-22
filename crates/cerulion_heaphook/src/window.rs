@@ -260,7 +260,7 @@ pub fn push_ledger_fallible(ledger: &mut Vec<LedgerEntry>, entry: LedgerEntry) -
     }
 }
 
-fn align_up(addr: usize, align: usize) -> Option<usize> {
+pub(crate) fn align_up(addr: usize, align: usize) -> Option<usize> {
     let align = align.max(1);
     let rem = addr % align;
     if rem == 0 {
