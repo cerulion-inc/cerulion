@@ -1640,7 +1640,7 @@ fn over_ceiling_message(
 /// same text so the caller can read it, and return RMW_RET_ERROR. Any other
 /// failure logs the fallback text exactly as before and returns
 /// RMW_RET_ERROR, with no size advice. Error path only: a publish that fits never calls it.
-fn report_publish_failure(
+pub(crate) fn report_publish_failure(
     data: &PublisherData,
     ceiling: u32,
     error: &TransportError,

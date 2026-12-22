@@ -399,6 +399,8 @@ unsafe fn publish_serialized_live(
             );
             crate::replay::capture_output_frame(bytes);
         }
+        let ceiling = inner.publisher.max_slice_len().get();
+        let frame_len = bytes.len();
         match inner.publisher.publish_raw(bytes) {
             Ok(_) => {
                 // Native history: publish_raw retained this
@@ -408,10 +410,13 @@ unsafe fn publish_serialized_live(
                 super::pubsub::wake_after_send(&mut inner.publisher, &data.topic);
                 RMW_RET_OK
             }
-            Err(e) => {
-                tracing::error!(topic = %data.topic, error = %e, "serialized publish failed");
-                RMW_RET_ERROR
-            }
+            Err(e) => super::pubsub::report_publish_failure(
+                data,
+                ceiling,
+                &e,
+                frame_len,
+                "serialized publish failed",
+            ),
         }
     })
 }
