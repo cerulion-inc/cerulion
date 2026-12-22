@@ -5,6 +5,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends ros-jazzy-ros-gz-sim
 set +u
+# shellcheck disable=SC1091
 source /opt/ros/jazzy/setup.bash
 set -u
 which gz
@@ -115,7 +116,7 @@ run_one() {
     rc=$?
     ld_file=$(grep -l "gz-sim" "${ld_prefix}".* 2>/dev/null | head -n 1 || true)
     if [ -z "$ld_file" ]; then
-      ld_file=$(ls -1 "${ld_prefix}".* 2>/dev/null | head -n 1 || true)
+      for f in "${ld_prefix}".*; do if [ -r "$f" ]; then ld_file="$f"; break; fi; done
     fi
     if [ -n "$ld_file" ] && [ -r "$ld_file" ]; then
       target_pid="${ld_file##*.}"
@@ -169,7 +170,7 @@ run_one() {
     if [ "$klog" = yes ]; then
       crashes=$(dmesg 2>/dev/null | awk -v b="$kbefore" "{ t = \$1; gsub(/[\[\]]/, \"\", t); if (t + 0 > b + 0) print }" | grep -E "segfault at|fatal signal" || true)
       if [ -n "$crashes" ]; then
-        echo "$crashes" | sed "s/^/  kernel: /"
+        while IFS= read -r line; do echo "  kernel: $line"; done <<< "$crashes"
       else
         echo "  kernel: no crash line recorded"
       fi
