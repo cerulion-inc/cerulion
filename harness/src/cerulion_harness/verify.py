@@ -85,6 +85,20 @@ def _manifest(arm, text, problems):
     return measured
 
 
+def _check_declared_entries(arm, rel, field, entries, problems):
+    """Validate a list of declared-text objects (strings_changed or code_changed.edits); returns True when valid."""
+    if not isinstance(entries, list):
+        problems.append(f"{arm}: {rel}: {field} must be a list")
+        return False
+    if any(not isinstance(item, dict) for item in entries):
+        problems.append(f"{arm}: {rel}: {field} entries must be objects")
+        return False
+    if any("public" in item and not isinstance(item["public"], str) for item in entries):
+        problems.append(f"{arm}: {rel}: {field} entry public must be a string")
+        return False
+    return True
+
+
 def _rows(arm, entry, measured, problems):
     """{path: row} of the arm's ledger rows, each row checked against the manifest and its own status."""
     rows = {}
@@ -100,13 +114,28 @@ def _rows(arm, entry, measured, problems):
             problems.append(f"{arm}: {rel} is in the ledger but not in the measured manifest")
         elif measured[rel] != row.get("measured_sha256"):
             problems.append(f"{arm}: {rel}: the ledger's measured hash is not the manifest's")
-        if status not in STATUSES:
+        strings_changed = row.get("strings_changed")
+        strings_ok = strings_changed is None or _check_declared_entries(
+            arm, rel, "strings_changed", strings_changed, problems
+        )
+        code_changed = row.get("code_changed")
+        code_ok = True
+        edits = None
+        if code_changed is not None:
+            if not isinstance(code_changed, dict):
+                problems.append(f"{arm}: {rel}: code_changed must be an object")
+                code_ok = False
+            else:
+                edits = code_changed.get("edits")
+                if edits is not None:
+                    code_ok = _check_declared_entries(arm, rel, "code_changed.edits", edits, problems)
+        if not isinstance(status, str) or status not in STATUSES:
             problems.append(f"{arm}: {rel}: unknown status {status!r}")
         elif status == "identical" and row.get("public_sha256") != row.get("measured_sha256"):
             problems.append(f"{arm}: {rel} is marked identical but its two hashes differ")
-        elif status == "strings_edited" and not row.get("strings_changed"):
+        elif status == "strings_edited" and strings_ok and not strings_changed:
             problems.append(f"{arm}: {rel} is marked strings_edited but lists no string")
-        elif status == "code_edited" and not (row.get("code_changed") or {}).get("edits"):
+        elif status == "code_edited" and code_ok and not edits:
             problems.append(f"{arm}: {rel} is marked code_edited but lists no edit")
     dropped = entry.get("dropped_files", [])
     for rel in dropped:
@@ -121,8 +150,23 @@ def _rows(arm, entry, measured, problems):
 
 def _declared_texts(arm, row, path, problems):
     """Every shipped text a strings_edited or code_edited row declares is in the shipped file."""
-    texts = [s.get("public", "") for s in row.get("strings_changed", [])]
-    texts += [e.get("public", "") for e in (row.get("code_changed") or {}).get("edits", [])]
+    texts = []
+    strings_changed = row.get("strings_changed")
+    if isinstance(strings_changed, list):
+        for s in strings_changed:
+            if isinstance(s, dict):
+                text = s.get("public", "")
+                if isinstance(text, str):
+                    texts.append(text)
+    code_changed = row.get("code_changed")
+    if isinstance(code_changed, dict):
+        edits = code_changed.get("edits")
+        if isinstance(edits, list):
+            for e in edits:
+                if isinstance(e, dict):
+                    text = e.get("public", "")
+                    if isinstance(text, str):
+                        texts.append(text)
     if not texts:
         return
     with open(path, encoding="utf-8") as f:
@@ -191,7 +235,9 @@ def verify(home):
             _tree(arm, tree, files, rows, problems)
             by_status = {}
             for row in rows.values():
-                by_status[row.get("status")] = by_status.get(row.get("status"), 0) + 1
+                status = row.get("status")
+                if isinstance(status, str):
+                    by_status[status] = by_status.get(status, 0) + 1
             facts[arm] = {"snapshot": want, "measured_files": len(measured), "shipped_files": len(files),
                           "shipped_by_status": dict(sorted(by_status.items(), key=lambda kv: str(kv[0]))),
                           "left_out": len(entry.get("dropped_files", []))}

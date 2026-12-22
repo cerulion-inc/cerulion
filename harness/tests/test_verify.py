@@ -321,6 +321,69 @@ class Tampering(unittest.TestCase):
             self.row(data, "plain", "rcpx/server.py")["status"] = "licence_line_only"
         self.check(self.ledger(edit), "plain: rcpx/server.py: unknown status 'licence_line_only'")
 
+    def test_a_malformed_status_value(self):
+        def edit(data):
+            self.row(data, "rcp", "rcpx/server.py")["status"] = []
+        problems = self.check(self.ledger(edit), "rcp: rcpx/server.py: unknown status []")
+        self.assertEqual(len(problems), 1)
+
+        def edit_with_sibling(data):
+            self.row(data, "rcp", "rcpx/server.py")["status"] = []
+            self.row(data, "rcp", "rcpx/surfaces.py")["measured_sha256"] = "0" * 64
+        problems = self.check(
+            self.ledger(edit_with_sibling),
+            "rcp: rcpx/server.py: unknown status []",
+            "rcp: rcpx/surfaces.py: the ledger's measured hash is not the manifest's",
+        )
+        self.assertEqual(len(problems), 2)
+
+    def test_a_malformed_strings_changed_entry(self):
+        cases = [
+            ([None], "rcp: rcpx/r2/core.py: strings_changed entries must be objects"),
+            (True, "rcp: rcpx/r2/core.py: strings_changed must be a list"),
+            ([{"public": 123}], "rcp: rcpx/r2/core.py: strings_changed entry public must be a string"),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                def edit(data, value=value):
+                    self.row(data, "rcp", "rcpx/r2/core.py")["strings_changed"] = value
+                problems = self.check(self.ledger(edit), expected)
+                self.assertEqual(len(problems), 1)
+
+        def edit_with_sibling(data):
+            self.row(data, "rcp", "rcpx/r2/core.py")["strings_changed"] = [None]
+            self.row(data, "rcp", "rcpx/surfaces.py")["measured_sha256"] = "0" * 64
+        problems = self.check(
+            self.ledger(edit_with_sibling),
+            "rcp: rcpx/r2/core.py: strings_changed entries must be objects",
+            "rcp: rcpx/surfaces.py: the ledger's measured hash is not the manifest's",
+        )
+        self.assertEqual(len(problems), 2)
+
+    def test_a_malformed_code_changed_value(self):
+        cases = [
+            (True, "rcp: rcpx/mcp_stdio.py: code_changed must be an object"),
+            ({"edits": True}, "rcp: rcpx/mcp_stdio.py: code_changed.edits must be a list"),
+            ({"edits": [None]}, "rcp: rcpx/mcp_stdio.py: code_changed.edits entries must be objects"),
+            ({"edits": [{"public": 123}]}, "rcp: rcpx/mcp_stdio.py: code_changed.edits entry public must be a string"),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                def edit(data, value=value):
+                    self.row(data, "rcp", "rcpx/mcp_stdio.py")["code_changed"] = value
+                problems = self.check(self.ledger(edit), expected)
+                self.assertEqual(len(problems), 1)
+
+        def edit_with_sibling(data):
+            self.row(data, "rcp", "rcpx/mcp_stdio.py")["code_changed"] = True
+            self.row(data, "rcp", "rcpx/surfaces.py")["measured_sha256"] = "0" * 64
+        problems = self.check(
+            self.ledger(edit_with_sibling),
+            "rcp: rcpx/mcp_stdio.py: code_changed must be an object",
+            "rcp: rcpx/surfaces.py: the ledger's measured hash is not the manifest's",
+        )
+        self.assertEqual(len(problems), 2)
+
     def test_a_declared_text_that_is_not_in_the_shipped_file(self):
         def edit(data):
             self.row(data, "rcp", "rcpx/r2/core.py")["strings_changed"][0]["public"] = "a string nobody wrote"
@@ -427,6 +490,34 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err.getvalue(), "PROBLEM: plain: no shipped file was checked\n")
         self.assertEqual(out.getvalue().splitlines()[-1], "verify: 1 problem(s); this folder is not the measured code")
+
+    def test_rcp_verify_exits_1_without_traceback_for_malformed_row_fields(self):
+        cases = [
+            ("rcpx/server.py", "status", [], "PROBLEM: rcp: rcpx/server.py: unknown status []"),
+            ("rcpx/r2/core.py", "strings_changed", [None],
+             "PROBLEM: rcp: rcpx/r2/core.py: strings_changed entries must be objects"),
+            ("rcpx/mcp_stdio.py", "code_changed", True,
+             "PROBLEM: rcp: rcpx/mcp_stdio.py: code_changed must be an object"),
+        ]
+        for rel, field, value, expected in cases:
+            with self.subTest(field=field), Copy() as home:
+                shutil.copy2(HARNESS / "rcp.sh", home / "rcp.sh")
+                shutil.copytree(HARNESS / "src", home / "src", ignore=shutil.ignore_patterns("__pycache__"))
+                ledger_path = home / "provenance" / "ledger.json"
+                data = json.loads(ledger_path.read_text())
+                row = next(r for r in data["arms"]["rcp"]["files"] if r["path"] == rel)
+                row[field] = value
+                ledger_path.write_text(json.dumps(data))
+                run = subprocess.run(
+                    ["bash", str(home / "rcp.sh"), "verify"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+                )
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertNotIn("Traceback", run.stdout)
+                self.assertEqual(run.stderr.splitlines(), [expected])
+                self.assertEqual(run.stdout.splitlines()[-1],
+                                 "verify: 1 problem(s); this folder is not the measured code")
 
     def test_usage(self):
         for args in (("one", "two"), ("--fast",)):
