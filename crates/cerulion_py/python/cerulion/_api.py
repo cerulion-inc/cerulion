@@ -489,10 +489,7 @@ async def _wait_event(asyncio_mod, event, remaining):
     finally:
         if not wait_task.done():
             wait_task.cancel()
-            try:
-                await wait_task
-            except asyncio_mod.CancelledError:
-                pass
+            await asyncio_mod.gather(wait_task, return_exceptions=True)
 
 
 def _advance(subscriber, prev_ref):
