@@ -344,6 +344,7 @@ pub fn borrow_destroy_leak_count() -> u64 {
     BORROW_DESTROY_LEAKS.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
 pub(crate) unsafe fn bridge_for(
     type_support: *const ffi::rosidl_message_type_support_t,
 ) -> Result<Arc<AnyBridge>, rmw_ret_t> {
