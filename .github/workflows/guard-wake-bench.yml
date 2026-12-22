@@ -1,8 +1,8 @@
-name: guard wake bench
+name: guard wake interleaved bench
 
 on:
   push:
-    branches: [tmp/guard-wake-main-bench, tmp/guard-wake-branch-bench]
+    branches: [tmp/guard-wake-branch-bench]
 
 defaults:
   run:
@@ -15,7 +15,7 @@ env:
   __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: 1
 
 jobs:
-  bench:
+  interleaved-bench:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container:
@@ -29,28 +29,51 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
+          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - name: bench
+      - name: Build main and branch bench binaries, run 5 alternating passes on the same runner
         run: |
           set -euo pipefail
           set +u; source /opt/ros/jazzy/setup.bash; set -u
-          export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
-          uname -m; nproc; git rev-parse HEAD
-          cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench --no-run > logs/build.log 2>&1
-          for mode in park spin; do
-            for pass in 1 2; do
-              if [ "$mode" = spin ]; then export CERULION_LIVE_SPIN_US=200; else unset CERULION_LIVE_SPIN_US || true; fi
-              echo "=== mode=$mode pass=$pass spin=${CERULION_LIVE_SPIN_US:-unset} ==="
-              cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench -- --ignored --nocapture --test-threads=1 > "logs/bench-$mode-$pass.log" 2>&1
-              grep -E "^BENCH|test result" "logs/bench-$mode-$pass.log"
-            done
+          uname -m; nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+
+          # Build branch (bad6e6d6 / current tree)
+          BRANCH_SHA=$(git rev-parse HEAD)
+          echo "branch_sha=$BRANCH_SHA"
+          CARGO_TARGET_DIR=/tmp/target-branch cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench --no-run > logs/build-branch.log 2>&1
+          BRANCH_BIN=$(find /tmp/target-branch/release/deps -maxdepth 1 -type f -executable -name 'rmw_guard_wait_bench-*' ! -name '*.d' | head -n1)
+          echo "branch_bin=$BRANCH_BIN"
+
+          # Worktree for main (6945a414) + identical bench file
+          git worktree add -q /tmp/wt-main 6945a4142216ea9ad45fcf7864173f2835814fd8
+          cp crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs /tmp/wt-main/crates/rmw_cerulion/tests/rmw_guard_wait_bench.rs
+          (cd /tmp/wt-main && CARGO_TARGET_DIR=/tmp/target-main cargo test --release -p rmw_cerulion --test rmw_guard_wait_bench --no-run) > logs/build-main.log 2>&1
+          MAIN_BIN=$(find /tmp/target-main/release/deps -maxdepth 1 -type f -executable -name 'rmw_guard_wait_bench-*' ! -name '*.d' | head -n1)
+          echo "main_bin=$MAIN_BIN"
+
+          unset CERULION_LIVE_SPIN_US || true
+          for pass in 1 2 3 4 5; do
+            echo "=== pass=$pass side=main mode=park ==="
+            "$MAIN_BIN" --ignored --nocapture --test-threads=1 > "logs/park-main-$pass.log" 2>&1
+            grep -E "BENCH |test result" "logs/park-main-$pass.log"
+            echo "=== pass=$pass side=branch mode=park ==="
+            "$BRANCH_BIN" --ignored --nocapture --test-threads=1 > "logs/park-branch-$pass.log" 2>&1
+            grep -E "BENCH |test result" "logs/park-branch-$pass.log"
           done
+
+          echo "=== strace -f -c on subs_and_guards_bench (main vs branch) ==="
+          strace -f -c -o logs/strace-main-subs.txt "$MAIN_BIN" subs_and_guards_bench --ignored --test-threads=1 > logs/strace-main-subs.out 2>&1 || true
+          echo "--- main strace ---"
+          cat logs/strace-main-subs.txt
+          strace -f -c -o logs/strace-branch-subs.txt "$BRANCH_BIN" subs_and_guards_bench --ignored --test-threads=1 > logs/strace-branch-subs.out 2>&1 || true
+          echo "--- branch strace ---"
+          cat logs/strace-branch-subs.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guard-wake-bench
+          name: guard-wake-interleaved-bench
           path: logs/
