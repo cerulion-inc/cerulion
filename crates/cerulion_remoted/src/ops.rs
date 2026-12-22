@@ -101,7 +101,8 @@ use cerud::server::OpsServer;
 use cerud::transport::{CallerIdentity, OpsConnection};
 use cerud::verbs::restart::{RestartGate, RestartStep};
 use cerud::verbs::{
-    ExecutionContext, InventoryVerb, LogTailVerb, RestartVerb, VerbHandler, VerbRegistry,
+    ClientLivenessProbe, ExecutionContext, InventoryVerb, LivenessProbeOutcome, LogTailVerb,
+    RestartVerb, VerbHandler, VerbRegistry,
 };
 use cerulion_msgio::text::VerbError;
 
@@ -589,8 +590,51 @@ impl OpsServing {
             let _ = closed_conn.closed().await;
             cancel_on_close.store(true, Ordering::Release);
         }));
+        let runtime_handle = tokio::runtime::Handle::current();
+        let probe_conn = connection.clone();
+        let liveness_probe: ClientLivenessProbe =
+            Arc::new(move |running: &AtomicBool, timeout: Duration| {
+                if !running.load(Ordering::Relaxed) {
+                    return LivenessProbeOutcome::Interrupted;
+                }
+                let conn = probe_conn.clone();
+                runtime_handle.block_on(async move {
+                    let probe_fut = async {
+                        let mut send = conn.open_uni().await.map_err(|_| ())?;
+                        send.write_all(&[0u8]).await.map_err(|_| ())?;
+                        send.finish().map_err(|_| ())?;
+                        // Both Ok(None) (peer ACKed data + FIN) and Ok(Some(_))
+                        // (peer sent STOP_SENDING) prove the peer's QUIC stack is reachable.
+                        send.stopped().await.map_err(|_| ())?;
+                        Ok::<(), ()>(())
+                    };
+                    let watch_running = async {
+                        loop {
+                            if !running.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = watch_running => LivenessProbeOutcome::Interrupted,
+                        res = tokio::time::timeout(timeout, probe_fut) => match res {
+                            Ok(Ok(())) => LivenessProbeOutcome::Alive,
+                            Ok(Err(())) | Err(_) => {
+                                if !running.load(Ordering::Relaxed) {
+                                    LivenessProbeOutcome::Interrupted
+                                } else {
+                                    LivenessProbeOutcome::Unconfirmed
+                                }
+                            }
+                        },
+                    }
+                })
+            });
         let session_ctx = ExecutionContext {
             cancel: Some(Arc::clone(&cancel)),
+            liveness_probe: Some(liveness_probe),
         };
 
         let server = self.server.clone();

@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 
 use cerud::lease::EstopState;
 use cerud::transport::CallerIdentity;
-use cerud::verbs::{ExecutionContext, VerbHandler};
+use cerud::verbs::{ExecutionContext, LivenessProbeOutcome, VerbHandler};
 use cerud::{CerudError, CerudResult};
 use cerulion_core::wire::{MaxSliceLen, WireHeader};
 use cerulion_core::{Clock, FullQueueSend, RealClock, ReinjectOutcome, TransportManager};
@@ -130,6 +130,15 @@ pub const MAX_REMOTE_PUBLISH_SPAN: Duration = Duration::from_millis(500);
 /// stopped, so normal scheduler jitter does not drop the last message of an
 /// exact-500 ms request.
 pub const REMOTE_PUBLISH_OVERRUN_MARGIN: Duration = Duration::from_millis(50);
+
+/// If the first frame of a non-single-shot remote publish would go out more
+/// than this long after the robot read the request, the robot probes whether
+/// the client's transport is still reachable before publishing.
+pub const CLIENT_LIVENESS_AGE_THRESHOLD: Duration = Duration::from_millis(100);
+
+/// Total time budget for the client reachability probe, including opening the
+/// one-way QUIC stream and waiting for acknowledgement.
+pub const CLIENT_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// When the watcher stops a `topic-publish` that is still running: the 90 s
 /// span the request was checked against plus room for the encode and the
@@ -309,6 +318,8 @@ enum Stop {
     Shutdown,
     /// The client connection closed or the ops session deadline fired.
     ConnectionClosed,
+    /// The client reachability probe did not receive acknowledgement in time.
+    ClientUnconfirmed,
     /// Publishing ran longer than [`MAX_REMOTE_PUBLISH_SPAN`] plus
     /// [`REMOTE_PUBLISH_OVERRUN_MARGIN`] after the first frame was sent.
     SlowRun,
@@ -747,6 +758,7 @@ impl TopicPublishVerb {
         args: &Value,
         ctx: Option<&ExecutionContext>,
     ) -> CerudResult<Value> {
+        let request_received_at = Instant::now();
         // A single-shot request's admission, read on the clock that stamps its
         // frame before anything else runs: its age counts from here.
         let admission = self.single_shot_only.then(|| Admission {
@@ -855,6 +867,11 @@ impl TopicPublishVerb {
         } else {
             ctx.and_then(|c| c.cancel.as_ref())
         };
+        let liveness_probe = if self.single_shot_only {
+            None
+        } else {
+            ctx.and_then(|c| c.liveness_probe.as_ref())
+        };
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(verb_error(VerbError::Unavailable(
                 "Nothing was published because the client connection closed.".to_string(),
@@ -870,6 +887,7 @@ impl TopicPublishVerb {
             limit: slow_run_limit,
         });
         let mut sent_count: u64 = 0;
+        let mut liveness_checked = false;
         let mut send_stop: Option<Stop> = None;
         let (report, stop) = if let Some(manager) = manager {
             crate::wire::wire_servable(
@@ -918,6 +936,32 @@ impl TopicPublishVerb {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                                 send_stop = Some(Stop::ConnectionClosed);
                                 return;
+                            }
+                            if !liveness_checked {
+                                liveness_checked = true;
+                                if let Some(probe) = liveness_probe {
+                                    if request_received_at.elapsed() > CLIENT_LIVENESS_AGE_THRESHOLD
+                                    {
+                                        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
+                                            LivenessProbeOutcome::Alive => {}
+                                            LivenessProbeOutcome::Interrupted => {
+                                                running.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                return;
+                                            }
+                                            LivenessProbeOutcome::Unconfirmed => {
+                                                running.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                send_stop = Some(Stop::ClientUnconfirmed);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if !self.single_shot_only
                                 && first_send_at
@@ -1007,6 +1051,32 @@ impl TopicPublishVerb {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                                 send_stop = Some(Stop::ConnectionClosed);
                                 return;
+                            }
+                            if !liveness_checked {
+                                liveness_checked = true;
+                                if let Some(probe) = liveness_probe {
+                                    if request_received_at.elapsed() > CLIENT_LIVENESS_AGE_THRESHOLD
+                                    {
+                                        match probe(running, CLIENT_LIVENESS_PROBE_TIMEOUT) {
+                                            LivenessProbeOutcome::Alive => {}
+                                            LivenessProbeOutcome::Interrupted => {
+                                                running.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                return;
+                                            }
+                                            LivenessProbeOutcome::Unconfirmed => {
+                                                running.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                send_stop = Some(Stop::ClientUnconfirmed);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if first_send_at
                                 .get()
@@ -1101,6 +1171,12 @@ impl TopicPublishVerb {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the embedded host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
+            }
+            Some(Stop::ClientUnconfirmed) => {
+                return Err(verb_error(VerbError::Unavailable(
+                    "Nothing was published: the robot could not confirm that the client was still                      connected. If you were trying to stop the robot, use its hardware stop."
+                        .to_string(),
+                )));
             }
             Some(Stop::ConnectionClosed) => {
                 if sent == 0 {
@@ -3342,6 +3418,7 @@ mod tests {
         let caller = CallerIdentity::verified("desk-cancel");
         let ctx = ExecutionContext {
             cancel: Some(cancel),
+            liveness_probe: None,
         };
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
@@ -3390,6 +3467,7 @@ mod tests {
         let caller = CallerIdentity::verified("phone-teleop");
         let ctx = ExecutionContext {
             cancel: Some(Arc::new(AtomicBool::new(true))),
+            liveness_probe: None,
         };
         let out = verb
             .execute_with_context(
@@ -3498,5 +3576,163 @@ mod tests {
                 let _ = b.join();
             }
         }
+    }
+
+    #[test]
+    fn client_liveness_probe_behavior_across_fresh_aged_unconfirmed_estop_and_single_shot() {
+        let manager =
+            cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
+                .expect("init transport manager");
+        let caller = CallerIdentity::verified("desk-probe");
+
+        // 1. Fresh request (<= 100 ms): probe is skipped.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            })),
+        };
+        let verb = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_fresh_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "fresh"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.0,
+                }),
+                &ctx,
+            )
+            .expect("fresh request publishes without probing");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // 2. Aged request (> 100 ms, wait timed out) + Alive: probes once and publishes.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, timeout| {
+                assert_eq!(timeout, CLIENT_LIVENESS_PROBE_TIMEOUT);
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Alive
+            })),
+        };
+        let out = verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_aged_ok_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "aged"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect("acked probe allows publish");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // 3. Aged request + Unconfirmed: zero frames published, clear error.
+        let unconfirmed_topic = format!("/probe_unconfirmed_wait_{}", std::process::id());
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(|_, _| LivenessProbeOutcome::Unconfirmed)),
+        };
+        let verb_delay = TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager));
+        let err = verb_delay
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": unconfirmed_topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect_err("unconfirmed probe must refuse publish");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains(
+                "Nothing was published: the robot could not confirm that the client was still                  connected. If you were trying to stop the robot, use its hardware stop."
+            ),
+            "unexpected unconfirmed error: {text}"
+        );
+
+        // 4. E-stop engaged during the probe: zero frames published and reports e-stop.
+        let estop_lease = lease();
+        let estop_trigger = estop_lease.clone();
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |running, _| {
+                estop_trigger.lock().unwrap().engage_estop("during probe");
+                let until = Instant::now() + Duration::from_secs(1);
+                while running.load(Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                LivenessProbeOutcome::Interrupted
+            })),
+        };
+        let verb_estop = TopicPublishVerb::new(estop_lease).with_transport(Arc::clone(&manager));
+        let err = verb_estop
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": format!("/probe_estop_{}", std::process::id()),
+                    "type": "std_msgs/String",
+                    "message": {"data": "never"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect_err("e-stop during probe must fail with e-stop");
+        let text = err.to_string();
+        assert_eq!(class_of(err), "unavailable");
+        assert!(
+            text.contains("e-stop engaged after 0 of 1 frames"),
+            "expected e-stop error, got: {text}"
+        );
+
+        // 5. Embedded single-shot never probes even when aged > 100 ms.
+        let ss_topic = format!("/probe_single_shot_{}", std::process::id());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let ctx = ExecutionContext {
+            cancel: None,
+            liveness_probe: Some(Arc::new(move |_, _| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                LivenessProbeOutcome::Unconfirmed
+            })),
+        };
+        let ss_verb = TopicPublishVerb::new(lease())
+            .with_allowed_topics(BTreeSet::from([ss_topic.clone()]))
+            .with_single_shot_only()
+            .with_single_shot_max_age(UNHURRIED_WINDOW)
+            .with_transport(manager);
+        let out = ss_verb
+            .execute_with_context(
+                &caller,
+                &json!({
+                    "topic": ss_topic,
+                    "type": "std_msgs/String",
+                    "message": {"data": "ss"},
+                    "times": 1,
+                    "wait_subscribers_s": 0.15,
+                }),
+                &ctx,
+            )
+            .expect("embedded single-shot must never run liveness probe");
+        assert_eq!(out["frames"], 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

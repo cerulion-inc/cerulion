@@ -371,3 +371,62 @@ async fn remote_publish_half_closed_stream_does_not_cancel_healthy_publish() {
         other => panic!("expected Response::Ok on half-closed stream, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn remote_publish_liveness_probe_succeeds_over_loopback_quic_after_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x57; 32]).await;
+    let desk_ep = disabled_endpoint([0x58; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    let topic = format!("/remote_limit/liveness_after_wait_{}", std::process::id());
+    let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
+        .await
+        .expect("dial ok");
+    let (send, recv) = bounded("open bi", open_frame_stream(&conn))
+        .await
+        .expect("open bi ok");
+
+    // Client never calls accept_uni(): tests that the peer's QUIC stack still
+    // acknowledges the robot's 1-byte uni liveness probe after the 200 ms wait.
+    let req_topic = topic.clone();
+    let client_task = tokio::task::spawn_blocking(move || {
+        let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
+        client.call(
+            "topic-publish",
+            json!({
+                "topic": req_topic,
+                "type": "std_msgs/String",
+                "message": {"data": "after-wait"},
+                "times": 1,
+                "wait_subscribers_s": 0.2,
+            }),
+        )
+    });
+
+    let reply = bounded("client call", client_task)
+        .await
+        .expect("client task joined")
+        .expect("healthy client must pass liveness probe after 200 ms wait");
+
+    conn.close(0u32.into(), b"done");
+    drop(conn);
+    desk_ep.close().await;
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    robot_ep.close().await;
+
+    assert_eq!(reply["frames"], 1);
+}

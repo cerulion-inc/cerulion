@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::CerudResult;
 use crate::transport::CallerIdentity;
@@ -22,6 +23,25 @@ pub use inventory::InventoryVerb;
 pub use log_tail::LogTailVerb;
 pub use restart::RestartVerb;
 
+/// Outcome of checking whether the remote client's transport still acknowledges
+/// a separate one-way probe stream before publishing starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivenessProbeOutcome {
+    /// The peer acknowledged the probe stream (or sent `STOP_SENDING`, which
+    /// also proves its transport stack is reachable).
+    Alive,
+    /// The probe timed out or failed before any acknowledgement arrived.
+    Unconfirmed,
+    /// The running flag cleared while probing (e-stop, shutdown, or connection
+    /// close).
+    Interrupted,
+}
+
+/// Callback that probes client transport reachability within a total timeout
+/// budget while watching `running` for e-stop, shutdown, or connection close.
+pub type ClientLivenessProbe =
+    Arc<dyn Fn(&AtomicBool, Duration) -> LivenessProbeOutcome + Send + Sync>;
+
 /// Per-session execution context supplied by [`crate::server::OpsServer`] to
 /// [`VerbHandler::execute_with_context`].
 #[derive(Clone, Default)]
@@ -29,6 +49,9 @@ pub struct ExecutionContext {
     /// Set to `true` when the client connection closes or the session deadline
     /// expires. Long-running verbs poll this to stop promptly.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional transport-level client reachability probe run before the first
+    /// frame goes out when a request has aged past the freshness threshold.
+    pub liveness_probe: Option<ClientLivenessProbe>,
 }
 
 /// A mechanical ops verb.
