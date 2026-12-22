@@ -23,6 +23,7 @@ jobs:
           cargo build --locked -p cerulion_cli --bin cerulion
           cargo build --locked -p cerulion_dds --example publish_bad_pei
       - name: Capture Case 1 (real Humble talker) and Case 2 (real undecodable ros_discovery_info)
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p /tmp/capture
