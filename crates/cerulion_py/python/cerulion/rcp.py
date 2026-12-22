@@ -1,6 +1,6 @@
 """Pure-Python MCP Streamable HTTP client for ``cerulion-rcpd`` and RCP gateways.
 
-Uses only the Python 3.11+ standard library so ``from cerulion.rcp import RcpClient``
+Uses only the Python 3.10+ standard library so ``from cerulion.rcp import RcpClient``
 works with or without the compiled ``cerulion._native`` extension.
 """
 
@@ -15,7 +15,7 @@ import time
 import types
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, NotRequired, Self, TypedDict
+from typing import Any, TypedDict
 from urllib.parse import urlsplit
 
 from cerulion._version import __version__ as CLIENT_VERSION
@@ -114,12 +114,15 @@ class RcpTransportError(RcpError):
     """HTTP, socket, timeout, SSE framing, or JSON protocol error."""
 
 
-class RcpNotification(TypedDict):
-    """A decoded MCP JSON-RPC notification."""
-
+class _RcpNotificationRequired(TypedDict):
     jsonrpc: str
     method: str
-    params: NotRequired[dict[str, Any]]
+
+
+class RcpNotification(_RcpNotificationRequired, total=False):
+    """A decoded MCP JSON-RPC notification."""
+
+    params: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -602,7 +605,7 @@ class RcpClient:
         finally:
             conn.close()
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> RcpClient:
         self.connect()
         return self
 

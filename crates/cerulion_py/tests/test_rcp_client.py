@@ -13,7 +13,7 @@ import types
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import cerulion
 import pytest
@@ -122,7 +122,7 @@ class MockRcpServer:
     def mcp_url(self, path: str = "/mcp") -> str:
         return f"http://{self.host}:{self.port}{path}"
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> MockRcpServer:
         self._thread.start()
         return self
 

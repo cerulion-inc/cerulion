@@ -1,12 +1,17 @@
 import ast
+import re
 import subprocess
 import sys
-import tomllib
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 from shutil import copyfile
 from textwrap import dedent
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None  # type: ignore[assignment]
 
 import pytest
 
@@ -28,11 +33,20 @@ def _run_python(code, cwd):
 
 
 def test_version_single_source():
-    cargo = tomllib.loads((CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8"))
-    project = tomllib.loads((CRATE_DIR / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert cerulion.__version__ == cerulion.rcp.CLIENT_VERSION == version("cerulion") == cargo["package"]["version"]
-    assert project["dynamic"] == ["version"]
-    assert "version" not in project
+    cargo_text = (CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8")
+    pyproject_text = (CRATE_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    if tomllib is not None:
+        cargo_version = tomllib.loads(cargo_text)["package"]["version"]
+        project = tomllib.loads(pyproject_text)["project"]
+        assert project["dynamic"] == ["version"]
+        assert "version" not in project
+    else:
+        match = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
+        assert match is not None
+        cargo_version = match.group(1)
+        assert 'dynamic = ["version"]' in pyproject_text
+        assert not re.search(r'^version\s*=', pyproject_text, re.MULTILINE)
+    assert cerulion.__version__ == cerulion.rcp.CLIENT_VERSION == version("cerulion") == cargo_version
 
 
 def test_source_checkout_uses_cargo_version_before_installed_metadata(tmp_path):
