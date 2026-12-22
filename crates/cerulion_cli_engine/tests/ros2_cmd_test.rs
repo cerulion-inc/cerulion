@@ -3878,6 +3878,215 @@ fn installed_lib_layout_uses_parent_prefix_without_staging() {
     );
 }
 
+/// Concurrent callers racing on a cold state dir must all succeed with the
+/// same prefix, leave no temp entries behind, and never expose a half-built
+/// `prefix-*` directory before `lib/librmw_cerulion.so` is in place.
+#[cfg(unix)]
+#[test]
+fn staging_is_safe_under_concurrent_callers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+    let expected_target = lib.join(RMW_LIB_FILENAME);
+
+    for round in 0..32 {
+        let state = root.path().join(format!("state-{round}"));
+        let barrier = Arc::new(Barrier::new(9));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let obs_state = state.clone();
+        let obs_target = expected_target.clone();
+        let obs_barrier = Arc::clone(&barrier);
+        let obs_done = Arc::clone(&done);
+        let observer = std::thread::spawn(move || {
+            obs_barrier.wait();
+            let mut half_built = 0usize;
+            while !obs_done.load(Ordering::Relaxed) {
+                let Ok(entries) = std::fs::read_dir(&obs_state) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if !entry.file_name().to_string_lossy().starts_with("prefix-") {
+                        continue;
+                    }
+                    let link = entry.path().join("lib").join(RMW_LIB_FILENAME);
+                    if std::fs::read_link(&link).ok().as_deref() != Some(obs_target.as_path()) {
+                        half_built += 1;
+                    }
+                }
+            }
+            half_built
+        });
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let s = state.clone();
+                let l = lib.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    stage_ament_prefix_under(&s, &l)
+                })
+            })
+            .collect();
+
+        let prefixes: Vec<_> = handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .expect("join")
+                    .expect("concurrent stage must succeed")
+            })
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        let half_built = observer.join().expect("observer join");
+        assert_eq!(
+            half_built, 0,
+            "observer must never see a half-built prefix directory (round {round})"
+        );
+
+        let first = &prefixes[0];
+        assert!(prefixes.iter().all(|p| p == first));
+        assert_eq!(
+            std::fs::read_link(first.join("lib").join(RMW_LIB_FILENAME)).expect("link"),
+            expected_target
+        );
+
+        let state_entries: Vec<_> = std::fs::read_dir(&state)
+            .expect("read state dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            state_entries.len(),
+            1,
+            "no leftover temp dirs under state dir: {state_entries:?}"
+        );
+        let lib_entries: Vec<_> = std::fs::read_dir(first.join("lib"))
+            .expect("read staged lib")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            lib_entries.len(),
+            1,
+            "no leftover temp links under staged lib: {lib_entries:?}"
+        );
+    }
+}
+
+/// Crashed or stale prefix states (empty prefix dir, partial `prefix/lib`
+/// without the symlink, stale symlink target, stray regular file) recover
+/// cleanly, including under concurrent callers, without unlinking a live link.
+#[cfg(unix)]
+#[test]
+fn staging_recovers_partial_and_stale_prefixes_under_concurrency() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let lib = root.path().join("target-release");
+    std::fs::create_dir_all(&lib).expect("mkdir");
+    std::fs::write(lib.join(RMW_LIB_FILENAME), b"so").expect("write");
+    let expected_target = lib.join(RMW_LIB_FILENAME);
+
+    // 1. Empty prefix dir from a crashed run.
+    let s1 = root.path().join("empty-prefix");
+    let p1 = stage_ament_prefix_under(&s1, &lib).expect("seed p1");
+    std::fs::remove_dir_all(&p1).expect("clear p1");
+    std::fs::create_dir_all(&p1).expect("plant empty prefix dir");
+    assert_eq!(
+        stage_ament_prefix_under(&s1, &lib).expect("recover empty"),
+        p1
+    );
+    assert_eq!(
+        std::fs::read_link(p1.join("lib").join(RMW_LIB_FILENAME)).expect("link"),
+        expected_target
+    );
+
+    // 2. Partial `prefix/lib` without symlink, recovered concurrently.
+    let s2 = root.path().join("partial-lib");
+    let p2 = stage_ament_prefix_under(&s2, &lib).expect("seed p2");
+    std::fs::remove_file(p2.join("lib").join(RMW_LIB_FILENAME)).expect("remove link");
+    let b2 = Arc::new(Barrier::new(8));
+    let hs2: Vec<_> = (0..8)
+        .map(|_| {
+            let s = s2.clone();
+            let l = lib.clone();
+            let b = Arc::clone(&b2);
+            std::thread::spawn(move || {
+                b.wait();
+                stage_ament_prefix_under(&s, &l).expect("concurrent partial recovery")
+            })
+        })
+        .collect();
+    for h in hs2 {
+        assert_eq!(h.join().expect("join"), p2);
+    }
+    assert_eq!(
+        std::fs::read_link(p2.join("lib").join(RMW_LIB_FILENAME)).expect("link"),
+        expected_target
+    );
+
+    // 3. Stale symlink refreshed concurrently while an observer verifies the
+    // link path never disappears mid-refresh.
+    let s3 = root.path().join("stale-link");
+    let p3 = stage_ament_prefix_under(&s3, &lib).expect("seed p3");
+    let link3 = p3.join("lib").join(RMW_LIB_FILENAME);
+    std::fs::remove_file(&link3).expect("remove link");
+    std::os::unix::fs::symlink("/wrong/target.so", &link3).expect("plant stale link");
+    let b3 = Arc::new(Barrier::new(9));
+    let done3 = Arc::new(AtomicBool::new(false));
+    let obs_link = link3.clone();
+    let obs_b = Arc::clone(&b3);
+    let obs_done = Arc::clone(&done3);
+    let obs = std::thread::spawn(move || {
+        obs_b.wait();
+        let mut missing = 0usize;
+        while !obs_done.load(Ordering::Relaxed) {
+            if std::fs::read_link(&obs_link).is_err() {
+                missing += 1;
+            }
+        }
+        missing
+    });
+    let hs3: Vec<_> = (0..8)
+        .map(|_| {
+            let s = s3.clone();
+            let l = lib.clone();
+            let b = Arc::clone(&b3);
+            std::thread::spawn(move || {
+                b.wait();
+                stage_ament_prefix_under(&s, &l).expect("concurrent stale refresh")
+            })
+        })
+        .collect();
+    for h in hs3 {
+        assert_eq!(h.join().expect("join"), p3);
+    }
+    done3.store(true, Ordering::Relaxed);
+    assert_eq!(
+        obs.join().expect("observer join"),
+        0,
+        "symlink must never disappear during atomic refresh"
+    );
+    assert_eq!(std::fs::read_link(&link3).expect("link"), expected_target);
+
+    // 4. Stray regular file at the symlink path.
+    let s4 = root.path().join("stray-file");
+    let p4 = stage_ament_prefix_under(&s4, &lib).expect("seed p4");
+    let link4 = p4.join("lib").join(RMW_LIB_FILENAME);
+    std::fs::remove_file(&link4).expect("remove link");
+    std::fs::write(&link4, b"stray").expect("plant stray file");
+    assert_eq!(
+        stage_ament_prefix_under(&s4, &lib).expect("recover stray"),
+        p4
+    );
+    assert_eq!(std::fs::read_link(&link4).expect("link"), expected_target);
+}
+
 // ── Classification ──────────────────────────────────────────────────────────
 
 /// The exec-failure classification: `NotFound` = ros2 not on PATH (127);

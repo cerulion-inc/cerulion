@@ -1772,40 +1772,39 @@ pub fn ament_prefix_path(lib_dir: &Path) -> Option<PathBuf> {
     Some(ament_prefix_path_under(&state_dir, lib_dir))
 }
 
+#[cfg(unix)]
+fn next_staging_id() -> (u32, u64, u64) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    (pid, seq, hasher.finish())
+}
+
+#[cfg(unix)]
+fn replace_link_atomically(staged_lib: &Path, target: &Path, link: &Path) -> std::io::Result<()> {
+    let (pid, seq, token) = next_staging_id();
+    let tmp_link = staged_lib.join(format!(".{RMW_LIB_FILENAME}.{pid}.{seq}.{token:016x}"));
+    std::os::unix::fs::symlink(target, &tmp_link)?;
+    if let Err(e) = std::fs::rename(&tmp_link, link) {
+        let _ = std::fs::remove_file(&tmp_link);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<PathBuf> {
     if is_installed_layout(lib_dir) {
-        // Installed layout: `<prefix>/lib/librmw_cerulion.so` — the prefix
+        // Installed layout: `<prefix>/lib/librmw_cerulion.so` - the prefix
         // already has the ament shape, so no staging is needed.
         return Ok(ament_prefix_path_under(state_dir, lib_dir));
     }
-    let prefix = ament_prefix_path_under(state_dir, lib_dir);
-    let staged_lib = prefix.join("lib");
-    let link = staged_lib.join(RMW_LIB_FILENAME);
-    let target = lib_dir.join(RMW_LIB_FILENAME);
-    let stage_err = |e: std::io::Error| {
-        CliError::Validation(format!(
-            "failed to stage the minimal ament prefix at `{}`: {e}",
-            prefix.display()
-        ))
-    };
-    std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
-    match std::fs::read_link(&link) {
-        Ok(existing) if existing == target => return Ok(prefix),
-        Ok(_) => {
-            // Stale link from a different lib dir landing on the same key
-            // (practically unreachable given the hash, but never serve a
-            // wrong target silently) — refresh it.
-            std::fs::remove_file(&link).map_err(stage_err)?;
-        }
-        Err(_) => {
-            // Not a symlink: either absent (the common first run) or some
-            // stray regular file — clear the way. A failed remove of an
-            // absent path is fine; symlink creation below reports loudly.
-            let _ = std::fs::remove_file(&link);
-        }
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).map_err(stage_err)?;
     #[cfg(not(unix))]
     return Err(CliError::Validation(
         "`cerulion ros2` is only supported on Unix platforms (LD_PRELOAD + rmw_cerulion \
@@ -1813,7 +1812,66 @@ pub fn stage_ament_prefix_under(state_dir: &Path, lib_dir: &Path) -> CliResult<P
             .to_string(),
     ));
     #[cfg(unix)]
-    Ok(prefix)
+    {
+        let prefix = ament_prefix_path_under(state_dir, lib_dir);
+        let staged_lib = prefix.join("lib");
+        let link = staged_lib.join(RMW_LIB_FILENAME);
+        let target = lib_dir.join(RMW_LIB_FILENAME);
+        let stage_err = |e: std::io::Error| {
+            CliError::Validation(format!(
+                "failed to stage the minimal ament prefix at `{}`: {e}",
+                prefix.display()
+            ))
+        };
+
+        // Fast path: prefix is already staged with the expected symlink.
+        if std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            return Ok(prefix);
+        }
+
+        std::fs::create_dir_all(state_dir).map_err(stage_err)?;
+
+        // Stage a complete prefix in a hidden sibling directory and publish it
+        // in one rename so concurrent callers never observe a half-built prefix
+        // and dot-prefixed temp dirs never match `prefix-*` globs after a crash.
+        let (pid, seq, token) = next_staging_id();
+        let tmp_prefix = state_dir.join(format!(".staging-{pid}-{seq}-{token:016x}"));
+        let tmp_lib = tmp_prefix.join("lib");
+        let tmp_link = tmp_lib.join(RMW_LIB_FILENAME);
+        let build_result = std::fs::create_dir_all(&tmp_lib)
+            .and_then(|()| std::os::unix::fs::symlink(&target, &tmp_link));
+        if let Err(e) = build_result {
+            let _ = std::fs::remove_dir_all(&tmp_prefix);
+            return Err(stage_err(e));
+        }
+
+        match std::fs::rename(&tmp_prefix, &prefix) {
+            Ok(()) => return Ok(prefix),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                let _ = std::fs::remove_dir_all(&tmp_prefix);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_prefix);
+                return Err(stage_err(e));
+            }
+        }
+
+        // Another caller published `prefix`, or an older/crashed run left a
+        // partial or stale prefix behind. Re-check first; if still missing or
+        // stale, repair `lib/<rmw>` via temp symlink + rename so a live symlink
+        // is never unlinked out from under another process.
+        if std::fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            return Ok(prefix);
+        }
+        std::fs::create_dir_all(&staged_lib).map_err(stage_err)?;
+        replace_link_atomically(&staged_lib, &target, &link).map_err(stage_err)?;
+        Ok(prefix)
+    }
 }
 
 /// THE production entry for `cerulion ros2 run|launch` — resolve the lib
