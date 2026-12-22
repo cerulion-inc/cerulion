@@ -38,7 +38,8 @@
 //! contract: first drop of a regime `warn!`, repeats `debug!` with a running
 //! count, recovery `info!` when the queue drains again). The worker owns the
 //! `RecordingStream`, the [`FrameWalker`], and the [`SinkState`] and runs the
-//! EXACT existing dispatch ([`dispatch_or_stage`] / [`dispatch_frame`] +
+//! EXACT existing dispatch ([`dispatch_or_stage_with_viz_walker`] /
+//! [`dispatch_frame_with_viz_walker`] +
 //! statics + blueprint) — the schema→archetype code is unchanged, only
 //! RELOCATED off the tick thread.
 //!

@@ -543,7 +543,7 @@ fn remote_recipe3_with_differing_nested_definition_is_refused_before_demanding()
     let walker = VizWalker::with_store_and_docs(&[], &local_docs);
     let r3 = walker.recipe3_hash_for("custom_msgs/Envelope").unwrap();
 
-    // Robot serves a DIFFERENT nested `custom_msgs/Inner` (extra field) — same recipe-3 hash!
+    // Robot serves a DIFFERENT nested `custom_msgs/Inner` (extra field), same recipe-3 hash!
     let robot_reply = SchemaReply {
         version: 1,
         robot: "bot210".to_string(),

@@ -2771,7 +2771,7 @@ impl Ctx {
                     .and_then(|(cat_name, hash)| (cat_name == name).then_some(hash).flatten());
                 (name.to_string(), cat_hash)
             }
-            // (3): schema-less — learn the type (and optional wire hash) from the robot's catalog.
+            // (3): schema-less, so learn the type (and optional wire hash) from the robot's catalog.
             None => self.catalog_resolve_type(robot, topic)?,
         };
         // The type name is known (pinned-but-unknown, or catalog-resolved) but the
@@ -2968,7 +2968,7 @@ impl Ctx {
                 // docs-empty not-found/refused answer carrying a reason) or `None` (no
                 // answer). Classify it the SAME way as the netd path so the error MESSAGE is
                 // accurate: a not-found reply surfaces its reason, `None` stays the distinct
-                // "did not answer" arm — never the misleading "served closure failed to
+                // "did not answer" arm, never the misleading "served closure failed to
                 // parse" over an empty reply.
                 let replies: Vec<SchemaReply> =
                     query_robot_schema(session, robot, name, CATALOG_GATHER_WINDOW)
@@ -8063,24 +8063,14 @@ fn recipe3_remote_definition_missing_error(name: &str, robot: &str) -> String {
     )
 }
 
-/// Warning logged once per local topic when a same-computer recipe-3 publisher
-/// sends a type whose closure contains any non-built-in definition.
+/// Warn at most once per local topic when a drained frame from a same-computer
+/// publisher resolves only via recipe 3 and its type closure contains any
+/// non-built-in definition.
 ///
 /// Same-computer SHM frames carry a wire hash with no per-publisher schema
 /// definition service; custom types are still shown with this warning unless
 /// the viewer has seen two differing parsed definitions for a type in the
 /// closure (in which case recipe 3 is refused for that closure).
-fn recipe3_local_custom_type_warning(topic: &str, name: &str) -> String {
-    format!(
-        "topic '{topic}' comes from Cerulion 2.1.0 or earlier. If the publisher and this computer \
-         define a type inside '{name}' differently, the values shown can be wrong. Update the \
-         publisher to Cerulion 2.2.0 or later."
-    )
-}
-
-/// Emit [`recipe3_local_custom_type_warning`] at most once per local topic when
-/// a drained frame resolves only via recipe 3 and its type contains any
-/// non-built-in definition.
 fn maybe_warn_local_recipe3(
     stat: &mut TopicStat,
     walker: &VizWalker,
@@ -8110,8 +8100,13 @@ fn maybe_warn_local_recipe3(
         return;
     }
     stat.local_recipe3_warned = true;
-    let warning = recipe3_local_custom_type_warning(topic, name);
-    tracing::warn!(topic = %topic, schema = %name, "{warning}");
+    tracing::warn!(
+        topic = %topic,
+        schema = %name,
+        "this topic comes from Cerulion 2.1.0 or earlier. If the publisher and this computer define \
+         a type inside its message type differently, the values shown can be wrong. Update the \
+         publisher to Cerulion 2.2.0 or later."
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8157,7 +8152,7 @@ fn resolve_topic_from_catalogs(
 }
 
 /// PURE extraction of `topic`'s qualified ROS type from gathered
-/// catalogs — the FIRST catalog entry matching `topic` that carries a schema name
+/// catalogs: the FIRST catalog entry matching `topic` that carries a schema name
 /// (shared by the netd + transient resolve paths). `None` when no catalog names a
 /// type for `topic`. Oracle-tested.
 #[cfg(test)]
@@ -17062,18 +17057,33 @@ mod unknown_hash {
         let mut local_stat = TopicStat::default();
         maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
         assert!(local_stat.local_recipe3_warned);
-        let expected = recipe3_local_custom_type_warning("/custom", "custom_msgs/StampedReading");
-        assert!(logs_contain(&expected));
+        let expected = "this topic comes from Cerulion 2.1.0 or earlier. If the publisher and \
+                        this computer define a type inside its message type differently, the \
+                        values shown can be wrong. Update the publisher to Cerulion 2.2.0 or later.";
+        assert!(logs_contain(expected));
+        // The line must still say which topic and which type it is about.
+        logs_assert(|lines: &[&str]| {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(expected))
+                .ok_or("the warning was not logged")?;
+            for field in ["topic=/custom", "schema=custom_msgs/StampedReading"] {
+                if !line.contains(field) {
+                    return Err(format!("expected `{field}` in: {line}"));
+                }
+            }
+            Ok(())
+        });
         // Second and third frames must not emit a duplicate warning.
         logs_assert(|lines: &[&str]| {
-            let before = lines.iter().filter(|l| l.contains(&expected)).count();
+            let before = lines.iter().filter(|l| l.contains(expected)).count();
             assert_eq!(before, 1, "expected exactly 1 warning after first frame");
             Ok(())
         });
         maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
         maybe_warn_local_recipe3(&mut local_stat, &walker, Some(&custom_r3_frame), "/custom");
         logs_assert(|lines: &[&str]| {
-            let after = lines.iter().filter(|l| l.contains(&expected)).count();
+            let after = lines.iter().filter(|l| l.contains(expected)).count();
             if after != 1 {
                 return Err(format!("expected warning once per topic, got {after}"));
             }

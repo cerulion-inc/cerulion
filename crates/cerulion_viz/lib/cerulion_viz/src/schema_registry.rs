@@ -870,7 +870,7 @@ fn collect_schemas_with_store_and_docs(
 }
 
 /// [`walker_with_store`] PLUS robot-served schema-closure docs (the remote
-/// arm) — builtins ∪ store(`msg_dirs`) ∪ `docs`, so a CUSTOM type a robot serves
+/// arm): builtins ∪ store(`msg_dirs`) ∪ `docs`, so a CUSTOM type a robot serves
 /// over the network (fetched via the `schema` verb) becomes decodable and
 /// renderable by the daemon's walker. Docs are appended LAST, so a robot-served
 /// definition wins a rare qualified-name collision with a store/built-in entry
@@ -878,10 +878,10 @@ fn collect_schemas_with_store_and_docs(
 /// codec's shadow ladder). `docs.is_empty()` is byte-identical to [`walker_with_store`].
 ///
 /// Each `msg`-encoded doc is parsed via `parse_rosmsg`; a `yaml`-encoded doc is
-/// warn-SKIPPED — the daemon carries no workspace-YAML schema parser (that lives
+/// warn-SKIPPED: the daemon carries no workspace-YAML schema parser (that lives
 /// in the CLI engine, which the daemon must not depend on), and robot-served ROS
 /// types are `.msg`. A doc that fails to parse is skipped with a `warn!` (the rest
-/// still seed) — one bad doc never takes down the walker.
+/// still seed), so one bad doc never takes down the walker.
 pub fn walker_with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> FrameWalker {
     let (schemas, _) = collect_schemas_with_store_and_docs(msg_dirs, docs);
     finish_walker(schemas)

@@ -300,7 +300,7 @@ fn decodes_all_nine_builtin_types_from_both_recipe3_and_recipe4_with_exact_field
         }
     }
 
-    // 6. tf2_msgs/TFMessage (recipe 3 != recipe 4) — both walker and TF extractor
+    // 6. tf2_msgs/TFMessage (recipe 3 != recipe 4): both walker and TF extractor
     {
         let r4 = walker.schema_hash_for("tf2_msgs/TFMessage").unwrap();
         let r3 = walker.recipe3_hash_for("tf2_msgs/TFMessage").unwrap();
@@ -559,7 +559,7 @@ fn supported_schema_hash_recipes_contains_core_hash_recipe() {
 #[test]
 fn supported_schema_hash_recipes_decodes_recorded_210_and_220_hashes_and_refuses_unlisted() {
     // Recorded directly from real Cerulion 2.1.0 (recipe 3) and 2.2.0 (recipe 4)
-    // publishers for `sensor_msgs/Imu` — written as numeric literals, not computed
+    // publishers for `sensor_msgs/Imu`, written as numeric literals, not computed
     // by the code under test.
     const IMU_HASH_2_1_0_RECIPE_3: u64 = 0xA993_49E4_F040_BA93;
     const IMU_HASH_2_2_0_RECIPE_4: u64 = 0x9601_8018_53CD_9E4A;
