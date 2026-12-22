@@ -594,6 +594,10 @@ fn child_mt_rmw_process() {
             "produce_mt_sibling_timer" => produce_mt_sibling_timer(),
             "mt_mixer" => run_mt_mixer(),
             "produce_mt_mixer" => produce_mt_mixer(),
+            "mt_handoff_race" => run_mt_handoff_race(),
+            "produce_mt_handoff_race" => produce_mt_handoff_race(),
+            "mt_timer_sub_wipe" => run_mt_timer_sub_wipe(),
+            "produce_mt_timer_sub_wipe" => produce_mt_timer_sub_wipe(),
             "mt_independent_timer" => run_mt_independent_timer(),
             "produce_mt_independent_timer" => produce_mt_independent_timer(),
             "mt_unwaited_taker" => run_mt_unwaited_taker(),
@@ -1628,6 +1632,727 @@ unsafe fn run_mt_mixer() {
     assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
 }
 
+unsafe fn produce_mt_handoff_race() {
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "handoff_stimulus", "/");
+    let pub_clock = make_pub(node, "/clock", ts);
+    let pub_a = make_pub(node, "/a", ts);
+    wait_matched(pub_clock, 1);
+    wait_matched(pub_a, 1);
+    wait_marker("workers_started");
+
+    // 1. t=50 ms (timer not due), then /a(1): Worker 0 wakes with sub_a ready
+    //    and pauses BEFORE calling rmw_take so /clock=100 ms lands between
+    //    Wait(/a) and Take(/a).
+    publish_i64(pub_clock, 50_000_000);
+    wait_marker("clock_50");
+    publish_i64(pub_a, 1);
+    wait_marker("wait_a_1_returned");
+    publish_i64(pub_clock, 100_000_000);
+    wait_marker("clock_100");
+    touch_marker("allow_take_a_1");
+    wait_marker("cb_a_1_entered");
+    // 2. While Worker 0 is inside cb_a (can_be_taken_from == false), /clock
+    //    advances to 130 ms and Worker 1 completes an omitted sibling wait.
+    publish_i64(pub_clock, 130_000_000);
+    wait_marker("sibling_omitted_at_130");
+    touch_marker("release_cb_a_1");
+    wait_marker("timer_1_done");
+
+    // 3. Second cycle: /a(2) then /clock=200 ms -> Timer #2 at 200 ms.
+    publish_i64(pub_a, 2);
+    wait_marker("cb_a_2_done");
+    publish_i64(pub_clock, 200_000_000);
+    wait_marker("timer_2_done");
+
+    wait_marker("done");
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+/// Regression for sibling timer theft (`outputs_before_first_event`):
+/// `/clock` crosses the 100 ms timer period between `Wait(/a)` and `Take(/a)`,
+/// then advances to 130 ms before Timer #1 fires. On replay, right after
+/// Worker 0 finishes `/a(1)` and sets `can_be_taken_from = true` (BEFORE
+/// Worker 0 re-enters `rmw_wait`), Worker 1 deterministically enters
+/// `rmw_wait` with `[sub_a, timer_]` attached and `timeout = 0`.
+/// Without token handoff on `MutuallyExclusive` re-attachment, Worker 1 gets
+/// `Turn::YieldSibling` (`RMW_RET_TIMEOUT`), steals Timer #1 at 100 ms
+/// (`1100` instead of `1130`) with `anchor == 0` (`outputs_before_first_event`),
+/// and diverges.
+unsafe fn run_mt_handoff_race() {
+    const TIMER_PERIOD_NS: i64 = 100_000_000;
+    const TARGET_TIMERS: usize = 2;
+
+    let recording = std::env::var_os(RECORD_ENV).is_some();
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "mixer", "/");
+    let sub_clock = make_sub(node, "/clock", ts);
+    let sub_a = make_sub(node, "/a", ts);
+    let pub_out = make_pub(node, "/out", ts);
+    let interrupt_gc = rmw_create_guard_condition(&mut ctx);
+    assert!(!interrupt_gc.is_null());
+    let ws_clock = rmw_create_wait_set(&mut ctx, 4);
+    let ws_exec = rmw_create_wait_set(&mut ctx, 8);
+    assert!(!ws_clock.is_null() && !ws_exec.is_null());
+
+    let ros_clock_ns = Arc::new(AtomicI64::new(0));
+    let timers_done = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let can_be_taken_from = Arc::new(AtomicBool::new(true));
+    let timer_last_call_ns = Arc::new(AtomicI64::new(0));
+    let mixer_state = Arc::new(Mutex::new(0i64));
+    let trace = TraceLog::new();
+    let verdict_path: Arc<Option<PathBuf>> = Arc::new(
+        (!recording)
+            .then(|| std::env::var(REPLAY_ENV).ok())
+            .flatten()
+            .map(|p| append_suffix(Path::new(&p), ".verdict.json")),
+    );
+
+    // Deterministic replay rendezvous:
+    // phase 0: Worker 0 runs /a(1), unlocks can_be_taken_from = true, sets phase = 1,
+    //          and waits for phase >= 2 (AFTER Worker 1 enters rmw_wait with sub_a
+    //          re-attached and handles Timer #1) before Worker 0 re-enters rmw_wait!
+    let handoff_sync = Arc::new((Mutex::new(0u8), Condvar::new()));
+
+    let clock_thread = {
+        let ws = SendPtr(ws_clock);
+        let sub = SendPtr(sub_clock);
+        let gc = SendPtr(interrupt_gc);
+        let ros_clock_ns = Arc::clone(&ros_clock_ns);
+        let stop = Arc::clone(&stop);
+        let verdict_path = Arc::clone(&verdict_path);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if verdict_path.as_deref().is_some_and(verdict_ready) {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                let (ret, ready) = wait_subs(ws.get(), &[sub.get()], 20);
+                if ret == RMW_RET_OK && !ready.is_empty() {
+                    if let Some(ns) = take_i64(sub.get()) {
+                        ros_clock_ns.store(ns, Ordering::Release);
+                        let _ = rmw_trigger_guard_condition(gc.get());
+                        if recording {
+                            if ns == 50_000_000 {
+                                touch_marker("clock_50");
+                            } else if ns == 100_000_000 {
+                                touch_marker("clock_100");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    #[derive(Default)]
+    struct SharedWaitSet {
+        timer_ready: bool,
+        sub_a_ready: bool,
+    }
+    #[derive(Clone, Copy)]
+    enum Exec {
+        Timer,
+        SubA,
+    }
+    let wait_mutex = Arc::new(Mutex::new(SharedWaitSet::default()));
+    let started_marked = Arc::new(AtomicBool::new(false));
+
+    let mut workers = Vec::new();
+    for worker_id in 0..2usize {
+        let ws = SendPtr(ws_exec);
+        let sa = SendPtr(sub_a);
+        let po = SendPtr(pub_out);
+        let gc = SendPtr(interrupt_gc);
+        let ros_clock_ns = Arc::clone(&ros_clock_ns);
+        let timers_done = Arc::clone(&timers_done);
+        let stop = Arc::clone(&stop);
+        let can_be_taken_from = Arc::clone(&can_be_taken_from);
+        let timer_last_call_ns = Arc::clone(&timer_last_call_ns);
+        let mixer_state = Arc::clone(&mixer_state);
+        let trace = Arc::clone(&trace);
+        let started_marked = Arc::clone(&started_marked);
+        let wait_mutex = Arc::clone(&wait_mutex);
+        let verdict_path = Arc::clone(&verdict_path);
+        let handoff_sync = Arc::clone(&handoff_sync);
+        workers.push(std::thread::spawn(move || {
+            let timer_is_due =
+                |now: i64, last: i64| now > 0 && now.saturating_sub(last) >= TIMER_PERIOD_NS;
+            let pick_ready = |ws_state: &mut SharedWaitSet| -> Option<Exec> {
+                if ws_state.timer_ready
+                    && can_be_taken_from
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    ws_state.timer_ready = false;
+                    return Some(Exec::Timer);
+                }
+                if ws_state.sub_a_ready
+                    && can_be_taken_from
+                        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    ws_state.sub_a_ready = false;
+                    return Some(Exec::SubA);
+                }
+                None
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if recording && timers_done.load(Ordering::Acquire) >= TARGET_TIMERS {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                if stop.load(Ordering::Acquire)
+                    || verdict_path.as_deref().is_some_and(verdict_ready)
+                {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                // In replay, hold Worker 1 back until Worker 0 has finished /a(1)
+                // and unlocked can_be_taken_from = true, so Worker 1 enters its
+                // VERY FIRST rmw_wait (anchor == 0!) with sub_a re-attached and
+                // timer_ already due (100 ms) while Worker 0 still holds st.holder!
+                if !recording && worker_id == 1 {
+                    let (lock, cv) = &*handoff_sync;
+                    let mut phase = lock.lock().unwrap();
+                    while *phase < 1 && !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                        phase = cv.wait_timeout(phase, Duration::from_millis(10)).unwrap().0;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let exec = {
+                    let mut ws_state = wait_mutex.lock().unwrap();
+                    if stop.load(Ordering::Acquire)
+                        || verdict_path.as_deref().is_some_and(verdict_ready)
+                    {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    if let Some(e) = pick_ready(&mut ws_state) {
+                        Some(e)
+                    } else {
+                        // Exact rcl_wait_set_clear before collect_entities + rmw_wait.
+                        ws_state.timer_ready = false;
+                        ws_state.sub_a_ready = false;
+                        if recording && !started_marked.swap(true, Ordering::AcqRel) {
+                            touch_marker("workers_started");
+                        }
+                        let group_free = can_be_taken_from.load(Ordering::Acquire);
+                        let subs: &[*mut ffi::rmw_subscription_t] =
+                            if group_free { &[sa.get()] } else { &[] };
+                        let gcs = [gc.get()];
+                        let now_before = ros_clock_ns.load(Ordering::Acquire);
+                        let last_before = timer_last_call_ns.load(Ordering::Acquire);
+                        let timeout_ms = if group_free && timer_is_due(now_before, last_before) {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        let (ret, ready_subs, _) =
+                            wait_subs_and_guards(ws.get(), subs, &gcs, timeout_ms);
+                        if verdict_path.as_deref().is_some_and(verdict_ready) {
+                            stop.store(true, Ordering::Release);
+                            let _ = rmw_trigger_guard_condition(gc.get());
+                            break;
+                        }
+                        let now_after = ros_clock_ns.load(Ordering::Acquire);
+                        if recording && !group_free && now_after >= 130_000_000 {
+                            touch_marker("sibling_omitted_at_130");
+                        }
+                        ws_state.sub_a_ready =
+                            group_free && ret == RMW_RET_OK && !ready_subs.is_empty();
+                        let last_after = timer_last_call_ns.load(Ordering::Acquire);
+                        ws_state.timer_ready = group_free && timer_is_due(now_after, last_after);
+                        pick_ready(&mut ws_state)
+                    }
+                };
+                match exec {
+                    Some(Exec::SubA) => {
+                        if recording {
+                            let s = *mixer_state.lock().unwrap();
+                            if s == 0 {
+                                touch_marker("wait_a_1_returned");
+                                wait_marker("allow_take_a_1");
+                            }
+                        }
+                        let taken_val = take_i64(sa.get());
+                        if let Some(val) = taken_val {
+                            trace.push("take", "/a", val);
+                            {
+                                let mut s = mixer_state.lock().unwrap();
+                                *s += val;
+                            }
+                            if recording && val == 1 {
+                                touch_marker("cb_a_1_entered");
+                                wait_marker("release_cb_a_1");
+                            } else if recording && val == 2 {
+                                touch_marker("cb_a_2_done");
+                            }
+                        }
+                        can_be_taken_from.store(true, Ordering::Release);
+                        let _ = rmw_trigger_guard_condition(gc.get());
+                        // In replay, after Worker 0 finishes /a(1) and unlocks
+                        // can_be_taken_from = true, hold Worker 0 BEFORE its next
+                        // rmw_wait until Worker 1 has taken over and fired Timer #1!
+                        if !recording && taken_val == Some(1) {
+                            let (lock, cv) = &*handoff_sync;
+                            let mut phase = lock.lock().unwrap();
+                            *phase = 1;
+                            cv.notify_all();
+                            while *phase < 2
+                                && !stop.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                phase =
+                                    cv.wait_timeout(phase, Duration::from_millis(10)).unwrap().0;
+                            }
+                        }
+                    }
+                    Some(Exec::Timer) => {
+                        let now = ros_clock_ns.load(Ordering::Acquire);
+                        let mut last = timer_last_call_ns.load(Ordering::Acquire);
+                        while now.saturating_sub(last) >= TIMER_PERIOD_NS {
+                            last += TIMER_PERIOD_NS;
+                        }
+                        timer_last_call_ns.store(last, Ordering::Release);
+                        let out_val = {
+                            let mut s = mixer_state.lock().unwrap();
+                            *s = (*s) * 1000 + (now / 1_000_000);
+                            *s
+                        };
+                        publish_i64(po.get(), out_val);
+                        trace.push("pub", "/out", out_val);
+                        let fired = timers_done.fetch_add(1, Ordering::AcqRel) + 1;
+                        if recording {
+                            touch_marker(&format!("timer_{fired}_done"));
+                            if fired >= TARGET_TIMERS {
+                                stop.store(true, Ordering::Release);
+                            }
+                        } else if fired == 1 {
+                            let (lock, cv) = &*handoff_sync;
+                            let mut phase = lock.lock().unwrap();
+                            *phase = 2;
+                            cv.notify_all();
+                        }
+                        can_be_taken_from.store(true, Ordering::Release);
+                        let _ = rmw_trigger_guard_condition(gc.get());
+                    }
+                    None => std::thread::yield_now(),
+                }
+            }
+        }));
+    }
+
+    for w in workers {
+        w.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    clock_thread.join().unwrap();
+    trace.flush_env();
+    if recording {
+        touch_marker("done");
+    } else {
+        drain_until_verdict(ws_exec, &[sub_a]);
+    }
+
+    assert_eq!(rmw_destroy_publisher(node, pub_out), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_guard_condition(interrupt_gc), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_exec), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+unsafe fn produce_mt_timer_sub_wipe() {
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "wipe_stimulus", "/");
+    let pub_clock = make_pub(node, "/clock", ts);
+    let pub_a = make_pub(node, "/a", ts);
+    wait_matched(pub_clock, 1);
+    wait_matched(pub_a, 1);
+    wait_marker("ready_for_batch1");
+
+    // Publish BOTH /clock=100 ms (timer due) AND /a(7) before Worker 0 waits,
+    // so ONE recorded rmw_wait returns sub_a ready AND has timer_ due.
+    publish_i64(pub_clock, 100_000_000);
+    wait_marker("clock_100");
+    publish_i64(pub_a, 7);
+    touch_marker("batch1_sent");
+    wait_marker("a_taken");
+
+    // Second timer at 200 ms folds state after /a(7): (100 + 7) * 1000 + 200 = 107_200.
+    publish_i64(pub_clock, 200_000_000);
+    wait_marker("timer_2_done");
+
+    wait_marker("done");
+    assert_eq!(rmw_destroy_publisher(node, pub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_publisher(node, pub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
+/// Regression for `takes_not_replayed: 1` when one recorded `rmw_wait` has
+/// BOTH a due ROS-time timer AND a ready subscription `sub_a` in the same
+/// `MutuallyExclusive` callback group:
+/// Worker 0 picks `timer_` first (`can_be_taken_from = false`), leaving
+/// `sub_a` in `wait_set_`. On replay, while Worker 0 is inside `tick()`,
+/// Worker 1 deterministically enters `get_next_executable`, sees `sub_a`
+/// locked, clears `wait_set_` (exact `rcl_wait_set_clear`), and calls
+/// `rmw_wait`. Splitting timer+take windows ensures `sub_a` is never left
+/// sitting in `wait_set_` while `timer_` runs, so `takes_not_replayed == 0`.
+unsafe fn run_mt_timer_sub_wipe() {
+    const TIMER_PERIOD_NS: i64 = 100_000_000;
+
+    let recording = std::env::var_os(RECORD_ENV).is_some();
+    let ts = int64_ts();
+    let (mut opts, mut ctx) = init_context();
+    let node = make_node(&mut ctx, "mixer", "/");
+    let sub_clock = make_sub(node, "/clock", ts);
+    let sub_a = make_sub(node, "/a", ts);
+    let pub_out = make_pub(node, "/out", ts);
+    let interrupt_gc = rmw_create_guard_condition(&mut ctx);
+    assert!(!interrupt_gc.is_null());
+    let ws_clock = rmw_create_wait_set(&mut ctx, 4);
+    let ws_exec = rmw_create_wait_set(&mut ctx, 8);
+    assert!(!ws_clock.is_null() && !ws_exec.is_null());
+
+    let ros_clock_ns = Arc::new(AtomicI64::new(0));
+    let timers_done = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let can_be_taken_from = Arc::new(AtomicBool::new(true));
+    let timer_last_call_ns = Arc::new(AtomicI64::new(0));
+    let mixer_state = Arc::new(Mutex::new(0i64));
+    let trace = TraceLog::new();
+    let verdict_path: Arc<Option<PathBuf>> = Arc::new(
+        (!recording)
+            .then(|| std::env::var(REPLAY_ENV).ok())
+            .flatten()
+            .map(|p| append_suffix(Path::new(&p), ".verdict.json")),
+    );
+
+    let clock_thread = {
+        let ws = SendPtr(ws_clock);
+        let sub = SendPtr(sub_clock);
+        let gc = SendPtr(interrupt_gc);
+        let ros_clock_ns = Arc::clone(&ros_clock_ns);
+        let stop = Arc::clone(&stop);
+        let verdict_path = Arc::clone(&verdict_path);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if verdict_path.as_deref().is_some_and(verdict_ready) {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                let (ret, ready) = wait_subs(ws.get(), &[sub.get()], 20);
+                if ret == RMW_RET_OK && !ready.is_empty() {
+                    if let Some(ns) = take_i64(sub.get()) {
+                        ros_clock_ns.store(ns, Ordering::Release);
+                        let _ = rmw_trigger_guard_condition(gc.get());
+                        if recording && ns == 100_000_000 {
+                            touch_marker("clock_100");
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    if recording {
+        // Warm up shared wait set with Worker 1 doing one idle wait first so
+        // `ws_exec` records `Record::SharedWaitSet`.
+        let wsp = SendPtr(ws_exec);
+        let sap = SendPtr(sub_a);
+        let gcp = SendPtr(interrupt_gc);
+        let w1 = std::thread::spawn(move || {
+            let _ = wait_subs_and_guards(wsp.get(), &[sap.get()], &[gcp.get()], Some(5));
+        });
+        w1.join().unwrap();
+
+        touch_marker("ready_for_batch1");
+        wait_marker("batch1_sent");
+
+        // Wait until BOTH sub_a is ready AND timer is due (now == 100 ms):
+        // one recorded WaitRec has timeout_ns == 0, ready == [sub_a, ...],
+        // a wait output (Timer #1 -> 100), AND a matched take (/a -> 7).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (ret, ready_subs, _) =
+                wait_subs_and_guards(ws_exec, &[sub_a], &[interrupt_gc], Some(0));
+            if ret == RMW_RET_OK && !ready_subs.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for /a(7)");
+            std::thread::yield_now();
+        }
+        // Timer #1 runs first (rclcpp checks timers before subs): 0*1000 + 100 = 100.
+        let now = ros_clock_ns.load(Ordering::Acquire);
+        timer_last_call_ns.store(TIMER_PERIOD_NS, Ordering::Release);
+        let out1 = {
+            let mut s = mixer_state.lock().unwrap();
+            *s = (*s) * 1000 + (now / 1_000_000);
+            *s
+        };
+        publish_i64(pub_out, out1);
+        trace.push("pub", "/out", out1);
+        // Leftover /a(7) is taken from the same wait: state = 100 + 7 = 107.
+        let va = take_i64(sub_a).expect("take /a(7)");
+        trace.push("take", "/a", va);
+        {
+            let mut s = mixer_state.lock().unwrap();
+            *s += va;
+        }
+        touch_marker("a_taken");
+
+        // Wait for /clock=200 ms and fire Timer #2: 107*1000 + 200 = 107_200.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = wait_subs_and_guards(ws_exec, &[sub_a], &[interrupt_gc], Some(20));
+            let now = ros_clock_ns.load(Ordering::Acquire);
+            if now >= 2 * TIMER_PERIOD_NS {
+                let out2 = {
+                    let mut s = mixer_state.lock().unwrap();
+                    *s = (*s) * 1000 + (now / 1_000_000);
+                    *s
+                };
+                publish_i64(pub_out, out2);
+                trace.push("pub", "/out", out2);
+                touch_marker("timer_2_done");
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for 200 ms");
+        }
+        stop.store(true, Ordering::Release);
+        clock_thread.join().unwrap();
+        trace.flush_env();
+        touch_marker("done");
+    } else {
+        // Replay with 2 workers modeling exact rclcpp::MultiThreadedExecutor
+        // (timers checked first, rcl_wait_set_clear wipes any locked leftover
+        // sub_a when Worker 1 enters wait_for_work while Worker 0 runs Timer #1).
+        #[derive(Default)]
+        struct SharedWaitSet {
+            timer_ready: bool,
+            sub_a_ready: bool,
+        }
+        #[derive(Clone, Copy)]
+        enum Exec {
+            Timer,
+            SubA,
+        }
+        let wait_mutex = Arc::new(Mutex::new(SharedWaitSet::default()));
+        // phase 0: Worker 1 waits until Worker 0 has picked Timer #1 (holding
+        //          can_be_taken_from == false) and signals phase = 1.
+        // phase 1: Worker 1 runs get_next_executable (clearing wait_set_ and
+        //          calling rmw_wait), then sets phase = 2 so Worker 0 finishes Timer #1.
+        let wipe_sync = Arc::new((Mutex::new(0u8), Condvar::new()));
+
+        let mut workers = Vec::new();
+        for worker_id in 0..2usize {
+            let ws = SendPtr(ws_exec);
+            let sa = SendPtr(sub_a);
+            let po = SendPtr(pub_out);
+            let gc = SendPtr(interrupt_gc);
+            let ros_clock_ns = Arc::clone(&ros_clock_ns);
+            let timers_done = Arc::clone(&timers_done);
+            let stop = Arc::clone(&stop);
+            let can_be_taken_from = Arc::clone(&can_be_taken_from);
+            let timer_last_call_ns = Arc::clone(&timer_last_call_ns);
+            let mixer_state = Arc::clone(&mixer_state);
+            let trace = Arc::clone(&trace);
+            let wait_mutex = Arc::clone(&wait_mutex);
+            let verdict_path = Arc::clone(&verdict_path);
+            let wipe_sync = Arc::clone(&wipe_sync);
+            workers.push(std::thread::spawn(move || {
+                let timer_is_due =
+                    |now: i64, last: i64| now > 0 && now.saturating_sub(last) >= TIMER_PERIOD_NS;
+                let pick_ready = |ws_state: &mut SharedWaitSet| -> Option<Exec> {
+                    if ws_state.timer_ready
+                        && can_be_taken_from
+                            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        ws_state.timer_ready = false;
+                        return Some(Exec::Timer);
+                    }
+                    if ws_state.sub_a_ready
+                        && can_be_taken_from
+                            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        ws_state.sub_a_ready = false;
+                        return Some(Exec::SubA);
+                    }
+                    None
+                };
+
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    if stop.load(Ordering::Acquire)
+                        || verdict_path.as_deref().is_some_and(verdict_ready)
+                    {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    if worker_id == 1 {
+                        let (lock, cv) = &*wipe_sync;
+                        let mut phase = lock.lock().unwrap();
+                        while *phase < 1
+                            && !stop.load(Ordering::Acquire)
+                            && Instant::now() < deadline
+                        {
+                            phase = cv.wait_timeout(phase, Duration::from_millis(10)).unwrap().0;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    let exec = {
+                        let mut ws_state = wait_mutex.lock().unwrap();
+                        if stop.load(Ordering::Acquire)
+                            || verdict_path.as_deref().is_some_and(verdict_ready)
+                        {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        if let Some(e) = pick_ready(&mut ws_state) {
+                            Some(e)
+                        } else {
+                            // Exact rcl_wait_set_clear: wipes any locked leftover sub_a!
+                            ws_state.timer_ready = false;
+                            ws_state.sub_a_ready = false;
+                            let group_free = can_be_taken_from.load(Ordering::Acquire);
+                            let subs: &[*mut ffi::rmw_subscription_t] =
+                                if group_free { &[sa.get()] } else { &[] };
+                            let gcs = [gc.get()];
+                            let now_before = ros_clock_ns.load(Ordering::Acquire);
+                            let last_before = timer_last_call_ns.load(Ordering::Acquire);
+                            let timeout_ms = if group_free && timer_is_due(now_before, last_before)
+                            {
+                                Some(0)
+                            } else {
+                                Some(20)
+                            };
+                            let (ret, ready_subs, _) =
+                                wait_subs_and_guards(ws.get(), subs, &gcs, timeout_ms);
+                            if worker_id == 1 {
+                                let (lock, cv) = &*wipe_sync;
+                                let mut phase = lock.lock().unwrap();
+                                if *phase == 1 {
+                                    *phase = 2;
+                                    cv.notify_all();
+                                }
+                            }
+                            if verdict_path.as_deref().is_some_and(verdict_ready) {
+                                stop.store(true, Ordering::Release);
+                                break;
+                            }
+                            let now_after = ros_clock_ns.load(Ordering::Acquire);
+                            ws_state.sub_a_ready =
+                                group_free && ret == RMW_RET_OK && !ready_subs.is_empty();
+                            let last_after = timer_last_call_ns.load(Ordering::Acquire);
+                            ws_state.timer_ready =
+                                group_free && timer_is_due(now_after, last_after);
+                            pick_ready(&mut ws_state)
+                        }
+                    };
+                    match exec {
+                        Some(Exec::Timer) => {
+                            let fired = timers_done.fetch_add(1, Ordering::AcqRel) + 1;
+                            if fired == 1 {
+                                // Hold Timer #1 open (can_be_taken_from == false) while
+                                // Worker 1 runs wait_for_work + rcl_wait_set_clear!
+                                let (lock, cv) = &*wipe_sync;
+                                let mut phase = lock.lock().unwrap();
+                                *phase = 1;
+                                cv.notify_all();
+                                while *phase < 2
+                                    && !stop.load(Ordering::Acquire)
+                                    && Instant::now() < deadline
+                                {
+                                    phase = cv
+                                        .wait_timeout(phase, Duration::from_millis(10))
+                                        .unwrap()
+                                        .0;
+                                }
+                            }
+                            let now = ros_clock_ns.load(Ordering::Acquire);
+                            let mut last = timer_last_call_ns.load(Ordering::Acquire);
+                            while now.saturating_sub(last) >= TIMER_PERIOD_NS {
+                                last += TIMER_PERIOD_NS;
+                            }
+                            timer_last_call_ns.store(last, Ordering::Release);
+                            let out_val = {
+                                let mut s = mixer_state.lock().unwrap();
+                                *s = (*s) * 1000 + (now / 1_000_000);
+                                *s
+                            };
+                            publish_i64(po.get(), out_val);
+                            trace.push("pub", "/out", out_val);
+                            can_be_taken_from.store(true, Ordering::Release);
+                            let _ = rmw_trigger_guard_condition(gc.get());
+                        }
+                        Some(Exec::SubA) => {
+                            if let Some(val) = take_i64(sa.get()) {
+                                trace.push("take", "/a", val);
+                                let mut s = mixer_state.lock().unwrap();
+                                *s += val;
+                            }
+                            can_be_taken_from.store(true, Ordering::Release);
+                            let _ = rmw_trigger_guard_condition(gc.get());
+                        }
+                        None => std::thread::yield_now(),
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        clock_thread.join().unwrap();
+        trace.flush_env();
+        drain_until_verdict(ws_exec, &[sub_a]);
+    }
+
+    assert_eq!(rmw_destroy_publisher(node, pub_out), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_a), RMW_RET_OK);
+    assert_eq!(rmw_destroy_subscription(node, sub_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_guard_condition(interrupt_gc), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_exec), RMW_RET_OK);
+    assert_eq!(rmw_destroy_wait_set(ws_clock), RMW_RET_OK);
+    assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    assert_eq!(rmw_shutdown(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_context_fini(&mut ctx), RMW_RET_OK);
+    assert_eq!(rmw_init_options_fini(&mut opts), RMW_RET_OK);
+}
+
 unsafe fn produce_mt_independent_timer() {
     let ts = int64_ts();
     let (mut opts, mut ctx) = init_context();
@@ -2293,6 +3018,97 @@ fn shared_wait_set_rclcpp_mixer_with_clock_and_timer_replays_identically() {
         read_trace_values(&t_mut, "pub", "/out").first(),
         Some(&1897)
     );
+}
+
+#[test]
+#[serial]
+fn shared_wait_set_sibling_handoff_prevents_timer_theft_and_unanchored_outputs() {
+    // Hand-written literal oracle expectations for produce_mt_handoff_race:
+    //   /a(1) -> state = 1; /clock crosses 100 ms during take_turn_for, then
+    //   advances to 130 ms before Timer #1 fires: 1 * 1000 + 130 = 1130 (NOT 1100!).
+    //   /a(2) -> state = 1132; Timer #2 at 200 ms: 1132 * 1000 + 200 = 1_132_200.
+    let expected_a = vec![1i64, 2];
+    let expected_out = vec![1130i64, 1_132_200];
+
+    let f = Fixture::new("mt-handoff-race");
+    let t_rec = f.path.join("mt-handoff-rec.trace");
+    let log = f.record_with_producer(
+        "mt_handoff_race",
+        "produce_mt_handoff_race",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(read_trace_values(&t_rec, "take", "/a"), expected_a);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out"), expected_out);
+
+    for run_idx in 1..=2 {
+        let t_rep = f.path.join(format!("mt-handoff-rep-{run_idx}.trace"));
+        f.run_expect(
+            "mt_handoff_race",
+            &[
+                (REPLAY_ENV, log.display().to_string()),
+                (TRACE_ENV, t_rep.display().to_string()),
+            ],
+            true,
+        );
+        let v = read_verdict(&log);
+        assert_eq!(v["verdict"], "identical", "run {run_idx}: {v:#}");
+        assert_eq!(v["segments_divergent"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["outputs_before_first_event"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["takes_not_replayed"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["outputs_compared"], 2, "run {run_idx}: {v:#}");
+        assert_eq!(
+            v["units_served"], v["units_recorded"],
+            "run {run_idx}: {v:#}"
+        );
+        assert_eq!(read_trace_values(&t_rep, "take", "/a"), expected_a);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out"), expected_out);
+    }
+}
+
+#[test]
+#[serial]
+fn shared_wait_set_timer_and_ready_sub_in_one_wait_never_drops_take_on_sibling_clear() {
+    // Hand-written literal oracle expectations for produce_mt_timer_sub_wipe:
+    //   Wait with timer due (100 ms) AND sub_a(7) ready:
+    //     Timer #1 runs first: 0 * 1000 + 100 = 100
+    //     /a(7) taken next: state = 100 + 7 = 107
+    //     Timer #2 at 200 ms: 107 * 1000 + 200 = 107_200 (NOT 100_200!).
+    let expected_a = vec![7i64];
+    let expected_out = vec![100i64, 107_200];
+
+    let f = Fixture::new("mt-timer-sub-wipe");
+    let t_rec = f.path.join("mt-wipe-rec.trace");
+    let log = f.record_with_producer(
+        "mt_timer_sub_wipe",
+        "produce_mt_timer_sub_wipe",
+        &[(TRACE_ENV, t_rec.display().to_string())],
+    );
+    assert_eq!(read_trace_values(&t_rec, "take", "/a"), expected_a);
+    assert_eq!(read_trace_values(&t_rec, "pub", "/out"), expected_out);
+
+    for run_idx in 1..=2 {
+        let t_rep = f.path.join(format!("mt-wipe-rep-{run_idx}.trace"));
+        f.run_expect(
+            "mt_timer_sub_wipe",
+            &[
+                (REPLAY_ENV, log.display().to_string()),
+                (TRACE_ENV, t_rep.display().to_string()),
+            ],
+            true,
+        );
+        let v = read_verdict(&log);
+        assert_eq!(v["verdict"], "identical", "run {run_idx}: {v:#}");
+        assert_eq!(v["segments_divergent"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["outputs_before_first_event"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["takes_not_replayed"], 0, "run {run_idx}: {v:#}");
+        assert_eq!(v["outputs_compared"], 2, "run {run_idx}: {v:#}");
+        assert_eq!(
+            v["units_served"], v["units_recorded"],
+            "run {run_idx}: {v:#}"
+        );
+        assert_eq!(read_trace_values(&t_rep, "take", "/a"), expected_a);
+        assert_eq!(read_trace_values(&t_rep, "pub", "/out"), expected_out);
+    }
 }
 
 #[test]
