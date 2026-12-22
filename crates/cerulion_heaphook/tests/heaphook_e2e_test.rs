@@ -1053,3 +1053,76 @@ fn fork_child_clears_an_armed_window_and_survives_thread_exit() {
     assert_completed(&run, "fork");
     run.assert_fact("fork_child_ok", "1");
 }
+
+fn dtor_order_helper_so() -> &'static PathBuf {
+    static LIB: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_dtor_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dtor order dir");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dtor_order_lib.c");
+        let lib = dir.join("dtor_order_helper.so");
+        let out = Command::new("cc")
+            .args([
+                "-shared", "-fPIC", "-O0", "-Wall", "-Wextra", "-Werror", "-pthread",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(&lib)
+            .arg("-ldl")
+            .output()
+            .expect("compile dtor_order_lib fixture with cc");
+        assert!(
+            out.status.success(),
+            "dtor_order_lib fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        lib
+    })
+}
+
+/// Other libraries' pthread destructors running both before and after
+/// heaphook's own destructor can allocate and free safely, and nothing can
+/// re-arm a window after heaphook's destructor has run.
+#[test]
+fn other_library_destructors_running_before_and_after_heaphook_can_allocate_and_free() {
+    let preload = format!(
+        "{}:{}",
+        dtor_order_helper_so().display(),
+        hook_so().display()
+    );
+    let mut child = Command::new(window_lifecycle_bin())
+        .arg("dtor_order")
+        .env("LD_PRELOAD", &preload)
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn window_lifecycle dtor_order");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait window_lifecycle dtor_order")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("window_lifecycle dtor_order did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("drain window_lifecycle dtor_order");
+    let run = Run {
+        stdout: String::from_utf8(output.stdout).expect("dtor_order stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("dtor_order stderr UTF-8"),
+        ok: output.status.success(),
+    };
+    assert_completed(&run, "dtor_order");
+    run.assert_fact("early_ran", "1");
+    run.assert_fact("late_ran", "1");
+    run.assert_fact("before_count", "1");
+    run.assert_fact("after_count", "1");
+    run.assert_fact("after_rearm_blocked", "1");
+}

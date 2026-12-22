@@ -405,10 +405,10 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
         return ArmOutcome::Unavailable;
     }
     // Decide armability WITHOUT publishing the window yet.
-    match WINDOW.try_with(|w| w.borrow().is_none()) {
-        Ok(false) => ArmOutcome::AlreadyArmed,
-        Err(_) => ArmOutcome::Unavailable,
-        Ok(true) => {
+    match WINDOW.try_with(|w| w.try_borrow().map(|slot| slot.is_none())) {
+        Ok(Ok(false)) => ArmOutcome::AlreadyArmed,
+        Ok(Err(_)) | Err(_) => ArmOutcome::Unavailable,
+        Ok(Ok(true)) => {
             // COVERAGE BEFORE EXPOSURE: put the slot into the GLOBAL quarantine
             // BEFORE the thread-local window becomes visible, so there is no gap
             // in which another thread could free an in-slot pointer and miss both
@@ -445,10 +445,14 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
             }
             // Now publish the window. Same-thread, so no TOCTOU with the check
             // above; a window cannot appear between the check and here.
-            let armed = WINDOW
-                .try_with(|w| *w.borrow_mut() = Some(BorrowWindow::new(base, tail_limit)))
-                .map(|()| ArmOutcome::Armed)
-                .unwrap_or(ArmOutcome::Unavailable);
+            let armed = match WINDOW.try_with(|w| {
+                w.try_borrow_mut().map(|mut slot| {
+                    *slot = Some(BorrowWindow::new(base, tail_limit));
+                })
+            }) {
+                Ok(Ok(())) => ArmOutcome::Armed,
+                _ => ArmOutcome::Unavailable,
+            };
             if armed == ArmOutcome::Armed {
                 // Under the control guard so a pthread_setspecific calloc
                 // cannot bump the window that was just published.
@@ -469,7 +473,10 @@ pub fn disarm_window() -> Option<Option<crate::window::EscapeKind>> {
     if window_poisoned() {
         return None; // The stuck cell must never be touched.
     }
-    let taken = WINDOW.try_with(|w| w.borrow_mut().take()).ok().flatten();
+    let taken = WINDOW
+        .try_with(|w| w.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
     taken.map(|w| w.escape())
 }
 
@@ -482,7 +489,11 @@ pub fn with_window_mut<R>(f: impl FnOnce(&mut BorrowWindow) -> R, absent: impl F
     if window_poisoned() || window_suspended() {
         return absent();
     }
-    match WINDOW.try_with(|w| w.borrow_mut().as_mut().map(f)) {
+    match WINDOW.try_with(|w| {
+        w.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().map(f))
+    }) {
         Ok(Some(r)) => r,
         _ => absent(),
     }
@@ -496,7 +507,7 @@ pub fn with_window<R>(f: impl FnOnce(&BorrowWindow) -> R, absent: impl FnOnce() 
     if window_poisoned() || window_suspended() {
         return absent();
     }
-    match WINDOW.try_with(|w| w.borrow().as_ref().map(f)) {
+    match WINDOW.try_with(|w| w.try_borrow().ok().and_then(|slot| slot.as_ref().map(f))) {
         Ok(Some(r)) => r,
         _ => absent(),
     }

@@ -9852,10 +9852,13 @@ jobs:
       - name: cerulion_heaphook e2e tests
         run: cargo test --locked -p cerulion_heaphook --test heaphook_e2e_test
       - name: Build release heaphook
+        if: ${{ !cancelled() }}
         run: cargo build --release --locked -p cerulion_heaphook
       - name: Dynamic TLS reachability on the release library
+        if: ${{ !cancelled() }}
         run: python3 tools/ci/check_heaphook_dynamic_tls.py target/release/libcerulion_heaphook.so
       - name: Dynamic TLS reachability fails on the published 2.2.0 library
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           arch=$(uname -m)
@@ -9879,6 +9882,7 @@ jobs:
           fi
           echo "published 2.2.0 library failed the check as expected (exit $rc)"
       - name: Allocation cost before and after
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
@@ -9918,17 +9922,25 @@ jobs:
           new="$PWD/target/release/libcerulion_heaphook.so"
           sha256sum "$old" "$new"
           docker run --rm \
+            -e "HOST_ARCH=$arch" \
             -v "$old:/hooks/old.so:ro" \
             -v "$new:/hooks/new.so:ro" \
             ros:jazzy bash -lc '
               set -euo pipefail
-              if ! command -v gz >/dev/null; then
-                apt-get update
-                apt-get install -y gz-sim8-cli || apt-get install -y gz-harmonic
-              fi
-              gz sim --version || true
-              world=$(find /usr -name empty.sdf 2>/dev/null | head -n 1 || true)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends ros-jazzy-ros-gz-sim
+              set +u
+              source /opt/ros/jazzy/setup.bash
+              set -u
+              which gz
+              gz sim --version
+              world=$(find /opt/ros/jazzy /usr -name empty.sdf 2>/dev/null | head -n 1 || true)
               echo "world=${world:-none}"
+              if [ -z "$world" ]; then
+                echo "empty world not found"
+                exit 1
+              fi
               run_n() {
                 label="$1"; hook="$2"; n="$3"; shift 3
                 ok=0; crash=0; other=0
@@ -9943,19 +9955,30 @@ jobs:
                   set -e
                   if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then ok=$((ok+1))
                   elif [ "$rc" -eq 139 ] || [ "$rc" -eq 134 ]; then crash=$((crash+1))
-                  else other=$((other+1)); echo "$label rc=$rc"; tail -n 20 /tmp/gz.err || true
+                  else other=$((other+1)); echo "$label run $i rc=$rc"; tail -n 20 /tmp/gz.err || true
                   fi
                 done
                 echo "$label ok=$ok crash=$crash other=$other"
+                LAST_OK=$ok; LAST_CRASH=$crash; LAST_OTHER=$other
               }
+              fail=0
               run_n version-nohook "" 5 gz sim --version
+              [ "$LAST_OK" -eq 5 ] || { echo "version-nohook expected ok=5"; fail=1; }
               run_n version-old /hooks/old.so 5 gz sim --version
-              run_n version-new /hooks/new.so 5 gz sim --version
-              if [ -z "$world" ]; then
-                echo "empty world not found"
-                exit 1
+              if [ "$HOST_ARCH" = "x86_64" ] && [ "$LAST_CRASH" -ne 5 ]; then
+                echo "version-old control did not crash 5/5 on x86_64"
+                fail=1
               fi
+              run_n version-new /hooks/new.so 5 gz sim --version
+              [ "$LAST_OK" -eq 5 ] && [ "$LAST_CRASH" -eq 0 ] && [ "$LAST_OTHER" -eq 0 ] || { echo "version-new failed"; fail=1; }
               run_n empty-nohook "" 5 gz sim -s -r "$world"
+              [ "$LAST_OK" -eq 5 ] || { echo "empty-nohook expected ok=5"; fail=1; }
               run_n empty-old /hooks/old.so 5 gz sim -s -r "$world"
+              if [ "$HOST_ARCH" = "x86_64" ] && [ "$LAST_CRASH" -ne 5 ]; then
+                echo "empty-old control did not crash 5/5 on x86_64"
+                fail=1
+              fi
               run_n empty-new /hooks/new.so 5 gz sim -s -r "$world"
+              [ "$LAST_OK" -eq 5 ] && [ "$LAST_CRASH" -eq 0 ] && [ "$LAST_OTHER" -eq 0 ] || { echo "empty-new failed"; fail=1; }
+              exit "$fail"
             '

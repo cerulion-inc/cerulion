@@ -167,7 +167,7 @@ pub fn arm_destructor_for_this_thread() {
     // SAFETY: `key` was returned by `pthread_key_create`. The non-null value
     // is a sentinel; the destructor does not dereference it.
     let rc =
-        unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, 1usize as *const c_void) };
+        unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, ptr::dangling::<c_void>()) };
     if rc == 0 {
         // SAFETY: same Cell.
         unsafe { (*ptr::addr_of!((*ptr).dtor_armed)).set(true) };
@@ -186,21 +186,29 @@ extern "C" fn thread_exit(_sentinel: *mut c_void) {
         return;
     }
     let poisoned = unsafe { (*ptr::addr_of!((*ptr).window_poisoned)).get() };
-    // SAFETY: `window` is a RefCell in this thread's block. Shared access is
-    // enough because RefCell is interior-mutable. Dropping the taken window
-    // may call `free`, which re-enters this module through raw pointers only.
-    let window = unsafe { &*ptr::addr_of!((*ptr).window) };
-    if poisoned {
-        // Fork child inherited a mid-borrow window. Do not free the ledger.
-        if let Ok(mut slot) = window.try_borrow_mut() {
-            if let Some(win) = slot.take() {
-                core::mem::forget(win);
-            }
-        }
-    } else if let Ok(mut slot) = window.try_borrow_mut() {
-        let _taken = slot.take();
-    }
-    // SAFETY: mark destroyed so later destructor frees take the same absent
-    // path Rust TLS teardown used to take.
+    // SAFETY: mark destroyed BEFORE dropping the window so any re-entrant
+    // `free`/`malloc` while the ledger drops — and any later library
+    // destructor on this thread — sees `Destroyed`, takes the plain allocator /
+    // global-classification path, and cannot re-arm a window.
     unsafe { (*ptr::addr_of!((*ptr).destroyed)).set(true) };
+    // Take the window out and release the `RefCell` borrow BEFORE dropping
+    // the `BorrowWindow` (same order as `disarm_window`). Dropping the
+    // ledger `Vec` calls `free`, which re-enters the hook; the borrow must
+    // already be gone so no re-entrant hook can observe an active borrow.
+    let taken = {
+        // SAFETY: `window` is a RefCell in this thread's live block.
+        let window = unsafe { &*ptr::addr_of!((*ptr).window) };
+        window
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    };
+    if let Some(win) = taken {
+        if poisoned {
+            // Fork child inherited a mid-borrow window. Do not free the ledger.
+            core::mem::forget(win);
+        } else {
+            drop(win);
+        }
+    }
 }
