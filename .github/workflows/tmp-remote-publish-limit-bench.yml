@@ -290,6 +290,29 @@ jobs:
           } > "$s"
           cat "$s" >> "$GITHUB_STEP_SUMMARY"
 
+
+      - name: Record terminal demo
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p record-artifact
+          export BENCH_CLI_NEW="$PWD/target/debug/cerulion"
+          export BENCH_CONNECTD_NEW="$PWD/target/debug/cerulion-connectd"
+          export RECORD_TERMINAL=1
+          export RECORD_DIR="$PWD/record-artifact"
+          cargo test -p cerulion_remoted --test remote_publish_process_bench_test record_terminal_demo -- --exact --nocapture --test-threads=1 > record-artifact/record.log 2>&1 || true
+          cat record-artifact/record.log
+          ls -la record-artifact
+
+      - name: Upload terminal recording
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-publish-limit-recording
+          path: record-artifact/
+          retention-days: 14
+
       - name: Package built binaries with sha256 sums
         if: always()
         run: |

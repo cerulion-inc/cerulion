@@ -967,3 +967,101 @@ fn bench_process_lifecycle_with_real_clients() {
     eprintln!("[bench] process failures={failures:?}");
     assert!(failures.is_empty(), "failed cases: {failures:?}");
 }
+
+#[test]
+#[serial]
+fn record_terminal_demo() {
+    if std::env::var_os("RECORD_TERMINAL").is_none() {
+        eprintln!("[record] skipped: RECORD_TERMINAL not set");
+        return;
+    }
+    let out_dir = PathBuf::from(std::env::var("RECORD_DIR").expect("RECORD_DIR"));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let bins = Bins::load();
+    let robot = Robot::start(true);
+    let home = desk_home();
+    wait_relay_reachable(&bins, &robot, home.path(), Duration::from_secs(90));
+
+    let refused_topic = "/demo/refused";
+    let normal_topic = "/demo/normal";
+    let script_path = out_dir.join("demo.sh");
+    let demo = format!(
+        r#"#!/bin/bash
+echo '$ sha256sum ./cerulion ./cerulion-connectd ./cerulion-remoted'
+sha256sum ./cerulion ./cerulion-connectd ./cerulion-remoted
+echo '$ ./cerulion --version'
+./cerulion --version
+sleep 1
+echo
+echo '# separate subscriber for the refused request'
+echo '$ ./cerulion topic echo --local {refused_topic} &'
+./cerulion topic echo --local {refused_topic} &
+SUB1=$!
+sleep 2
+echo
+echo '# 7 messages at 10 Hz is 600 ms, over the 500 ms limit'
+echo '$ ./cerulion topic pub --robot <robot> {refused_topic} std_msgs/String MSG --times 7 --rate 10 --wait-subscribers 1'
+./cerulion topic pub --robot {eid} {refused_topic} std_msgs/String '{"data":"demo"}' --times 7 --rate 10 --wait-subscribers 1
+echo "exit=$?"
+sleep 2
+kill $SUB1 2>/dev/null
+wait $SUB1 2>/dev/null
+echo
+echo '# separate subscriber for the normal publish'
+echo '$ ./cerulion topic echo --local {normal_topic} &'
+./cerulion topic echo --local {normal_topic} > normal-echo.txt &
+SUB2=$!
+sleep 2
+echo
+echo '# 6 messages at 10 Hz is 500 ms, allowed'
+echo '$ ./cerulion topic pub --robot <robot> {normal_topic} std_msgs/String MSG --times 6 --rate 10 --wait-subscribers 2'
+./cerulion topic pub --robot {eid} {normal_topic} std_msgs/String '{"data":"demo"}' --times 6 --rate 10 --wait-subscribers 2
+echo "exit=$?"
+sleep 3
+kill $SUB2 2>/dev/null
+wait $SUB2 2>/dev/null
+echo '# frames the separate subscriber received:'
+echo '$ cat normal-echo.txt'
+cat normal-echo.txt
+echo "subscriber_frames=$(grep -c '^data:' normal-echo.txt)"
+sleep 2
+"#,
+        refused_topic = refused_topic,
+        normal_topic = normal_topic,
+        eid = robot.eid,
+    );
+    std::fs::write(&script_path, demo).unwrap();
+
+    let bin_dir = bins.new_cli.parent().unwrap().to_path_buf();
+    let status = Command::new("script")
+        .args(["-q", "-f", "--log-timing"])
+        .arg(out_dir.join("timing.txt"))
+        .arg("-c")
+        .arg(format!("bash {}", script_path.display()))
+        .arg(out_dir.join("typescript.txt"))
+        .current_dir(&bin_dir)
+        .env("CERULION_HOME", home.path())
+        .env("CERULION_CONNECTD_BIN", &bins.new_connectd)
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm")
+        .env_remove("CERULION_NETWORK")
+        .status()
+        .expect("run script");
+    eprintln!("[record] script exit={status:?}");
+    eprintln!(
+        "[record] robot {}",
+        binary_identity(Path::new(env!("CARGO_BIN_EXE_cerulion-remoted")))
+    );
+    eprintln!("[record] cli {}", binary_identity(&bins.new_cli));
+    let text = std::fs::read_to_string(out_dir.join("typescript.txt")).unwrap_or_default();
+    eprintln!("[record] typescript:\n{text}");
+    assert!(status.success(), "script failed");
+    assert!(
+        text.contains("at most 500 ms of publishing"),
+        "refusal text missing"
+    );
+    assert!(
+        text.contains("subscriber_frames=6"),
+        "subscriber did not count 6 frames"
+    );
+}
