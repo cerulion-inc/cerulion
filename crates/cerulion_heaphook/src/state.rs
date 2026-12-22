@@ -333,6 +333,7 @@ pub fn mid_bump_poison_hook_for_test() {
 /// load-bearing: allocator calls arrive during thread teardown (glibc/libstdc++
 /// pthread-key destructors free memory after Rust's thread-locals are gone), and
 /// a `with` there would PANIC and abort the process out of `extern "C" free`.
+#[cfg(test)]
 #[inline]
 pub fn with_guard<R>(f: impl FnOnce() -> R, reentrant: impl FnOnce() -> R) -> R {
     // Set the flag (if clear) inside try_with; run f OUTSIDE so the flag stays
@@ -510,6 +511,7 @@ pub fn disarm_window() -> Option<Option<crate::window::EscapeKind>> {
 
 /// Run `f` against this thread's armed window (mutable), or `absent` if none (or
 /// the TLS is destroyed — see [`with_guard`] for why `try_with` is required).
+#[cfg(test)]
 pub fn with_window_mut<R>(f: impl FnOnce(&mut BorrowWindow) -> R, absent: impl FnOnce() -> R) -> R {
     // A poisoned cell may be stuck mid-borrow — never touch it.
     // A release callback's allocations must not bump
@@ -773,6 +775,7 @@ pub enum FreeClass {
 
 /// Classify `addr` for `free`, removing a matched segment atomically. `addr`
 /// must already be known non-bootstrap (the interposer checks that first).
+#[cfg(test)]
 pub fn classify_and_remove_for_free(addr: usize) -> FreeClass {
     classify_and_remove_for_free_tls(crate::tls_ie::current_block(), addr)
 }
@@ -865,6 +868,7 @@ pub fn end_release_handoff(start: usize) {
 /// If `addr` is in this thread's armed window, latch the reallocation escape and
 /// return the pointer's ledger size (the exact bytes to move to the real heap);
 /// otherwise `None`. Thread-local, so no cross-thread race.
+#[cfg(test)]
 pub fn window_realloc_escape(addr: usize) -> Option<usize> {
     window_realloc_escape_tls(crate::tls_ie::current_block(), addr)
 }
@@ -1020,6 +1024,7 @@ pub enum UsableOutcome {
 /// Classify `addr` for `malloc_usable_size`. `addr` must already be known
 /// non-null and non-bootstrap (the interposer reports 0 for a bootstrap
 /// pointer).
+#[cfg(test)]
 pub fn classify_usable(addr: usize) -> UsableOutcome {
     classify_usable_tls(crate::tls_ie::current_block(), addr)
 }
