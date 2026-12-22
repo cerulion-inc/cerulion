@@ -939,7 +939,7 @@ pub struct WaitSetData {
     /// This wait set's wake channel for guard conditions, created on first use.
     /// `None` when creation failed: warned once per wait set with the existing
     /// warning, and the wait then notices a trigger at its 20 ms block cap.
-    pub guard_wake: Mutex<Option<Arc<cerulion_core::wake::Doorbell>>>,
+    pub(crate) guard_wake: Mutex<Option<Arc<cerulion_core::wake::Doorbell>>>,
     /// Whether this wait set already logged the creation-failure warning.
     guard_wake_warned: AtomicBool,
     /// Parks entered from a predicted window: the kernel lead timed out (or there was none).
@@ -2125,6 +2125,10 @@ impl GuardWaitRegistration {
         if self.registered {
             return false;
         }
+        // Fault seam (test builds only): a trigger lands HERE, before this
+        // wait is on any guard's list, so only the recheck can find it.
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::maybe_trigger_guard_before_register();
         for g in &self.guards {
             let mut l = g.waiters.lock().unwrap_or_else(|e| e.into_inner());
             l.push(runtime::GuardWaiter {
@@ -2216,6 +2220,14 @@ impl WaitSetData {
             }
         }
         slot.clone()
+    }
+
+    /// Ring this wait set's guard wake channel without setting any guard
+    /// flag (test builds only): a notification with nothing ready.
+    #[cfg(feature = "test-seams")]
+    pub fn ring_guard_wake_for_test(&self) {
+        let slot = self.guard_wake.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().expect("wait set guard wake channel").ring();
     }
 
     /// The registration object for a call whose fd snapshot found attached

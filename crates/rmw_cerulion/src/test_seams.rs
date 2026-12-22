@@ -960,6 +960,50 @@ pub(crate) fn guard_wake_create_fails() -> bool {
     FAIL_GUARD_WAKE_CREATE.load(Ordering::SeqCst)
 }
 
+/// Read the missed-wake counter.
+pub fn guard_wake_cap_misses() -> u64 {
+    crate::runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::SeqCst)
+}
+
+/// A trigger to run once, right before a wait adds itself to its guards'
+/// lists.
+static TRIGGER_BEFORE_REGISTER: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+static TRIGGERS_BEFORE_REGISTER_FIRED: AtomicU64 = AtomicU64::new(0);
+
+pub struct TriggerBeforeRegisterGuard;
+
+impl TriggerBeforeRegisterGuard {
+    pub fn arm(trigger: impl FnOnce() + Send + 'static) -> Self {
+        *TRIGGER_BEFORE_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trigger));
+        Self
+    }
+}
+
+impl Drop for TriggerBeforeRegisterGuard {
+    fn drop(&mut self) {
+        *TRIGGER_BEFORE_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub fn triggers_before_register_fired() -> u64 {
+    TRIGGERS_BEFORE_REGISTER_FIRED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn maybe_trigger_guard_before_register() {
+    let armed = TRIGGER_BEFORE_REGISTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(trigger) = armed {
+        trigger();
+        TRIGGERS_BEFORE_REGISTER_FIRED.fetch_add(1, Ordering::SeqCst);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::EnvVarGuard;

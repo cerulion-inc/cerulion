@@ -661,7 +661,7 @@ pub(crate) fn next_guard_waiter_id() -> u64 {
 
 /// Waits whose block ran out the full 20 ms cap and whose attached guards
 /// then held a triggered flag: a wake that was missed. Expected 0.
-pub static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Record one missed wake (see [`GUARD_WAKE_CAP_MISSES`]).
 pub(crate) fn note_guard_wake_cap_miss() {

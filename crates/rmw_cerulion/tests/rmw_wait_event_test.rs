@@ -2202,10 +2202,7 @@ fn notification_without_readiness_never_re_enters_the_spin_more_than_once_per_ca
         const RINGS: u64 = 6;
         // A notification with nothing ready: ring the wait set's own guard
         // wake channel directly, without setting the guard's flag.
-        let ring_untriggered = || {
-            let slot = data.guard_wake.lock().unwrap();
-            slot.as_ref().expect("wait set guard wake channel").ring();
-        };
+        let ring_untriggered = || data.ring_guard_wake_for_test();
         let mut seen = blocks_entered(ws);
         for _ in 0..RINGS {
             seen = await_fresh_block(ws, seen);
@@ -3380,12 +3377,7 @@ fn a_no_readiness_notify_storm_does_not_rearm_the_idle_spin() {
                 }
             });
             await_fresh_block(ws, seen);
-            data.guard_wake
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("wait set guard wake channel")
-                .ring(); // NOTHING ready
+            data.ring_guard_wake_for_test(); // NOTHING ready
             let ret = handle.join().expect("storm wait");
             assert_eq!(ret, ffi::RMW_RET_TIMEOUT, "storm call {call}");
         }
@@ -4329,7 +4321,7 @@ fn guard_wake_stress_never_misses_a_trigger_with_the_cap_lengthened() {
         let (context, node, _opts) = setup_node(&format!("wev_gs_{suffix}"));
         let gc = rmw_create_guard_condition(context);
         let ws = rmw_create_wait_set(context, 4);
-        let misses_before = runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::Relaxed);
+        let misses_before = test_seams::guard_wake_cap_misses();
         let mut worst = Duration::ZERO;
         const ROUNDS: u64 = 300;
         for round in 0..ROUNDS {
@@ -4360,7 +4352,7 @@ fn guard_wake_stress_never_misses_a_trigger_with_the_cap_lengthened() {
             );
             worst = worst.max(took);
         }
-        let misses = runtime::GUARD_WAKE_CAP_MISSES.load(Ordering::Relaxed) - misses_before;
+        let misses = test_seams::guard_wake_cap_misses() - misses_before;
         eprintln!("guard-wake stress: rounds={ROUNDS} worst_wait={worst:?} cap_misses={misses}");
         assert_eq!(misses, 0, "missed-wake counter must stay 0");
         assert_eq!(guard_waiter_count(gc), 0, "registration must be released");
@@ -4610,4 +4602,51 @@ fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
             Err(format!("expected one creation-failure warning, got {n}"))
         }
     });
+}
+
+/// Deterministic missed-wake catcher: a trigger lands after the entry
+/// probe and before the wait is on the guard's list, with the block cap
+/// lengthened to 10 s (test builds only). Only the recheck after
+/// registration can find it; without the recheck the wait sits until the
+/// lengthened cap and fails the bound.
+#[test]
+#[serial]
+fn a_trigger_before_registration_is_found_by_the_recheck() {
+    let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
+    test_seams::set_block_cap_override_ms(10_000);
+    unsafe {
+        let suffix = unique_suffix();
+        let (context, node, _opts) = setup_node(&format!("wev_gb_{suffix}"));
+        let gc = rmw_create_guard_condition(context);
+        let ws = rmw_create_wait_set(context, 4);
+        // A first call that times out disarms the entry spin, so the next
+        // call probes once and then blocks.
+        let (ret, _) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 0, nsec: 0 });
+        assert_eq!(ret, ffi::RMW_RET_TIMEOUT);
+        let fired = test_seams::triggers_before_register_fired();
+        let g = gc as usize;
+        let _arm = test_seams::TriggerBeforeRegisterGuard::arm(move || {
+            assert_eq!(
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t),
+                RMW_RET_OK
+            );
+        });
+        let start = Instant::now();
+        let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 30, nsec: 0 });
+        let took = start.elapsed();
+        test_seams::set_block_cap_override_ms(0);
+        assert_eq!(test_seams::triggers_before_register_fired() - fired, 1);
+        assert_eq!(
+            ret, RMW_RET_OK,
+            "trigger before registration missed (took {took:?})"
+        );
+        assert!(ready[0]);
+        assert!(
+            took < Duration::from_secs(5),
+            "wait took {took:?}: the trigger before registration was not found by the recheck"
+        );
+        assert_eq!(rmw_destroy_wait_set(ws), RMW_RET_OK);
+        assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
 }
