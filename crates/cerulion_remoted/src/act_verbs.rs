@@ -586,19 +586,17 @@ fn send_unless_blocked(
                     }
                 }
                 None => match latch.active_holder(mono_now) {
-                    Some(holder) => {
-                        if caller_id != Some(holder.session.as_str()) {
-                            return SendGateOutcome::LeaseHeld {
-                                held_by: holder.session.clone(),
-                                role: holder.role.as_str(),
-                                fencing_token: holder.fencing_token,
-                            };
-                        }
+                    Some(holder) if caller_id != Some(holder.session.as_str()) => {
+                        return SendGateOutcome::LeaseHeld {
+                            held_by: holder.session.clone(),
+                            role: holder.role.as_str(),
+                            fencing_token: holder.fencing_token,
+                        };
                     }
                     None if lease.require_lease() => {
                         return SendGateOutcome::LeaseRequired;
                     }
-                    None => {}
+                    Some(_) | None => {}
                 },
             }
             send();
@@ -1188,21 +1186,20 @@ impl TopicPublishVerb {
                     "the publish was stopped after {sent} of {times} messages because the client connection closed{skipped}."
                 ))));
             }
-            Some(Stop::SlowRun) => {
-                // Never report a slow-run error if every requested message already went out.
-                if sent < times {
-                    if sent == 0 {
-                        return Err(verb_error(VerbError::Unavailable(format!(
-                            "the publish was stopped before any message went out because it ran longer than {} ms.",
-                            MAX_REMOTE_PUBLISH_SPAN.as_millis()
-                        ))));
-                    }
+            // Never report a slow-run error if every requested message already went out.
+            Some(Stop::SlowRun) if sent < times => {
+                if sent == 0 {
                     return Err(verb_error(VerbError::Unavailable(format!(
-                        "the publish was stopped after {sent} of {times} messages because it ran longer than {} ms{skipped}.",
+                        "the publish was stopped before any message went out because it ran longer than {} ms.",
                         MAX_REMOTE_PUBLISH_SPAN.as_millis()
                     ))));
                 }
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the publish was stopped after {sent} of {times} messages because it ran longer than {} ms{skipped}.",
+                    MAX_REMOTE_PUBLISH_SPAN.as_millis()
+                ))));
             }
+            Some(Stop::SlowRun) => {}
             Some(Stop::Deadline) => {
                 return Err(verb_error(VerbError::Internal(format!(
                     "the publish was still running {} s after it started and was stopped after \
