@@ -25,9 +25,10 @@ jobs:
       - name: Capture Case 1 (real Humble talker) and Case 2 (real undecodable ros_discovery_info)
         shell: bash
         run: |
-          set -euo pipefail
+          set -eo pipefail
           mkdir -p /tmp/capture
           source /opt/ros/humble/setup.bash
+          set -u
 
           # Case 1: Real ROS 2 Humble talker on domain 44
           export ROS_DOMAIN_ID=44
