@@ -55,21 +55,7 @@ jobs:
           echo "check_added_lines exit_code=$cal_rc" | tee -a "$LOGS/summary.txt"
 
           echo "=== 5. B.3 uncommitted red-test proof on drain_if_rung ===" | tee -a "$LOGS/summary.txt"
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("crates/rmw_cerulion/src/runtime.rs")
-          s = p.read_text()
-          old = """    pub(crate) fn drain_if_rung(&self) {
-        if self.rung.swap(false, Ordering::AcqRel) {
-            self.doorbell.drain();
-        }
-    }"""
-          new = """    pub(crate) fn drain_if_rung(&self) {
-        let _ = self.rung.swap(false, Ordering::AcqRel);
-    }"""
-          assert old in s, "drain_if_rung not found"
-          p.write_text(s.replace(old, new, 1))
-          PY
+          python3 -c 'import pathlib; p=pathlib.Path("crates/rmw_cerulion/src/runtime.rs"); s=p.read_text(); old="        if self.rung.swap(false, Ordering::AcqRel) {\n            self.doorbell.drain();\n        }"; new="        let _ = self.rung.swap(false, Ordering::AcqRel);"; assert old in s; p.write_text(s.replace(old, new, 1))'
 
           set +e
           cargo test -p rmw_cerulion --lib -- a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture > "$LOGS/b3-red.log" 2>&1
