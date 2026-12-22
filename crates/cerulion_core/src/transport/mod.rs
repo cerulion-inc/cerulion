@@ -3793,6 +3793,91 @@ impl TransportManager {
         }))
     }
 
+    /// Create a no-listener publisher for a per-client service reply topic.
+    ///
+    /// Reply topics are single-writer with `history_size == 0`, so the server
+    /// never delivers retained history or consumes `SubscriberConnected` events.
+    /// Omitting the publisher-side event listener saves 4 kept FDs (own event
+    /// shm + UDS + notifier self-connection shm + UDS) and 1 `.port_tag` fsync
+    /// per `(service, client)` pair without touching the ABI-pinned
+    /// `CerulionPublisher` struct.
+    pub(crate) fn create_reply_publisher(
+        &self,
+        topic: &str,
+        max_slice_len: MaxSliceLen,
+        topic_config: TopicServiceConfig,
+    ) -> TransportResult<service::ReplyPublisher> {
+        let topic_owned = topic.to_string();
+        let map_err = move |reason: String| TransportError::PublisherCreation {
+            topic: topic_owned.clone(),
+            reason,
+        };
+        let (data_service, event_service) =
+            self.open_topic_services(topic, &map_err, topic_config)?;
+
+        if topic_config.publisher_provisioning == PublisherProvisioning::SingleWriter {
+            let live_publishers = data_service.dynamic_config().number_of_publishers();
+            if live_publishers > 0 {
+                return Err(map_err(format!(
+                    "the topic already has {live_publishers} attached publisher(s) -- \
+                     service reply topics are single-writer"
+                )));
+            }
+        }
+
+        let mut publisher_builder = data_service
+            .publisher_builder()
+            .initial_max_slice_len(max_slice_len.get() as usize);
+        let history_is_floor = wire_header_attribute::history_is_floor(data_service.attributes());
+        publisher_builder = retain_own_history(publisher_builder, history_is_floor, 0);
+
+        let publisher = publisher_builder.create().map_err(|e| {
+            use iceoryx2::port::publisher::PublisherCreateError;
+            let hint = if matches!(e, PublisherCreateError::ExceedsMaxSupportedPublishers) {
+                let slots = data_service.static_config().max_publishers();
+                if slots == 1 {
+                    " -- a publisher already holds the reply topic's only slot".to_string()
+                } else {
+                    format!(" -- all {slots} of the topic's publisher slots are attached")
+                }
+            } else {
+                String::new()
+            };
+            map_err(format!("{e}{hint}"))
+        })?;
+
+        let notifier = event_service.notifier_builder().create().map_err(|e| {
+            use iceoryx2::port::notifier::NotifierCreateError;
+            let hint = if matches!(e, NotifierCreateError::ExceedsMaxSupportedNotifiers) {
+                event_port_exhaustion_hint(
+                    "notifier",
+                    event_service.static_config().max_notifiers(),
+                )
+            } else {
+                String::new()
+            };
+            map_err(format!("{e}{hint}"))
+        })?;
+
+        tracing::debug!(
+            topic = %topic,
+            max_slice_len = max_slice_len.get(),
+            "service reply publisher created (no event listener)"
+        );
+
+        shm_guard::advise_shm_pools_no_hugepage(
+            shm_guard::PoolAdviseSite::Publisher,
+            &self.shm_segment_prefix(),
+        );
+
+        Ok(service::ReplyPublisher::new(
+            Arc::from(topic),
+            publisher,
+            notifier,
+            event_service,
+        ))
+    }
+
     /// Declare the wire sequences restored publishers start at.
     ///
     /// The map is topic -> the sequence that topic's FIRST replayed frame must
