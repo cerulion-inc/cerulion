@@ -1637,12 +1637,65 @@ pub fn rmw_distro_compatible(baked: &str, runtime: &str) -> bool {
         )
 }
 
+/// Return the first entry in `AMENT_PREFIX_PATH` whose path components start
+/// with `/opt/ros/humble` (matching whole path components, never substrings
+/// such as `/opt/ros/humble_ws`).
+pub fn humble_prefix_in_ament_path(ament_prefix_path: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = ament_prefix_path?;
+    if raw.is_empty() {
+        return None;
+    }
+    for entry in std::env::split_paths(raw) {
+        let mut comps = entry.components();
+        if matches!(comps.next(), Some(std::path::Component::RootDir))
+            && matches!(comps.next(), Some(std::path::Component::Normal(c)) if c == OsStr::new("opt"))
+            && matches!(comps.next(), Some(std::path::Component::Normal(c)) if c == OsStr::new("ros"))
+            && matches!(comps.next(), Some(std::path::Component::Normal(c)) if c.to_str().is_some_and(|s| s.eq_ignore_ascii_case("humble")))
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// Refusal printed when `ROS_DISTRO` is unset or empty while
+/// `AMENT_PREFIX_PATH` clearly points at ROS 2 Humble.
+pub fn humble_unset_distro_refusal(matched_prefix: &Path) -> String {
+    format!(
+        "ROS_DISTRO is unset, but AMENT_PREFIX_PATH points at ROS 2 Humble ({}): refusing to \
+         fall through to the Jazzy {RMW_LIB_FILENAME} beside `cerulion`; source \
+         /opt/ros/humble/setup.bash (or set ROS_DISTRO=humble) and install the \
+         `{HUMBLE_RMW_PACKAGE}` Debian package (apt install {HUMBLE_RMW_PACKAGE}), or set \
+         {LIB_DIR_ENV} to a directory containing a Humble-built {RMW_LIB_FILENAME}",
+        matched_prefix.display()
+    )
+}
+
 /// Pure resolver over explicit env/path inputs (tested directly without mutating
 /// process environment or system paths).
 pub fn resolve_lib_dirs_from(
     lib_dir_env: Option<&OsStr>,
     ros_distro: Option<&str>,
     ros_version: Option<&str>,
+    exe_dir: Option<&Path>,
+    humble_system_dir: &Path,
+) -> CliResult<LibDirs> {
+    resolve_lib_dirs_with_ament_path(
+        lib_dir_env,
+        ros_distro,
+        ros_version,
+        None,
+        exe_dir,
+        humble_system_dir,
+    )
+}
+
+/// Pure resolver over explicit env/path inputs including `AMENT_PREFIX_PATH`.
+pub fn resolve_lib_dirs_with_ament_path(
+    lib_dir_env: Option<&OsStr>,
+    ros_distro: Option<&str>,
+    ros_version: Option<&str>,
+    ament_prefix_path: Option<&OsStr>,
     exe_dir: Option<&Path>,
     humble_system_dir: &Path,
 ) -> CliResult<LibDirs> {
@@ -1683,7 +1736,15 @@ pub fn resolve_lib_dirs_from(
                 }
             }
         }
-        _ => exe_dir.to_path_buf(),
+        Some(_) => exe_dir.to_path_buf(),
+        None => {
+            if ros_version.map(str::trim) != Some("1") {
+                if let Some(prefix) = humble_prefix_in_ament_path(ament_prefix_path) {
+                    return Err(CliError::Validation(humble_unset_distro_refusal(&prefix)));
+                }
+            }
+            exe_dir.to_path_buf()
+        }
     };
     Ok(LibDirs { rmw_dir, hook_dir })
 }
@@ -1695,11 +1756,13 @@ pub fn resolve_lib_dirs() -> CliResult<LibDirs> {
     let env_val = std::env::var_os(LIB_DIR_ENV);
     let distro = std::env::var("ROS_DISTRO").ok();
     let version = std::env::var("ROS_VERSION").ok();
+    let ament_prefix_path = std::env::var_os("AMENT_PREFIX_PATH");
     let exe = std::env::current_exe()?;
-    resolve_lib_dirs_from(
+    resolve_lib_dirs_with_ament_path(
         env_val.as_deref(),
         distro.as_deref(),
         version.as_deref(),
+        ament_prefix_path.as_deref(),
         exe.parent(),
         Path::new(HUMBLE_RMW_LIB_DIR),
     )

@@ -81,6 +81,23 @@ pub(super) fn decide_rmw(
     let lib = match lib {
         Ok(lib) => lib,
         Err(err) => {
+            let fix = if err.contains("AMENT_PREFIX_PATH") {
+                format!(
+                    "source /opt/ros/humble/setup.bash (or set ROS_DISTRO=humble) and install \
+                     the `{}` Debian package (apt install {}), or set {} to a directory \
+                     containing a Humble-built {}",
+                    crate::ros2_cmd::HUMBLE_RMW_PACKAGE,
+                    crate::ros2_cmd::HUMBLE_RMW_PACKAGE,
+                    crate::ros2_cmd::LIB_DIR_ENV,
+                    crate::ros2_cmd::RMW_LIB_FILENAME,
+                )
+            } else {
+                format!(
+                    "set {} to the directory that holds {}",
+                    crate::ros2_cmd::LIB_DIR_ENV,
+                    crate::ros2_cmd::RMW_LIB_FILENAME
+                )
+            };
             return Outcome::new(
                 if ros_sourced {
                     Status::Fail
@@ -89,11 +106,7 @@ pub(super) fn decide_rmw(
                 },
                 format!("cannot resolve the library directory: {err}"),
             )
-            .with_fix(format!(
-                "set {} to the directory that holds {}",
-                crate::ros2_cmd::LIB_DIR_ENV,
-                crate::ros2_cmd::RMW_LIB_FILENAME
-            ));
+            .with_fix(fix);
         }
     };
     let other_rmw = rmw_env
@@ -192,7 +205,12 @@ fn run_rmw(_ctx: &Context) -> Outcome {
     };
     let raw_distro = std::env::var("ROS_DISTRO").ok();
     let raw_version = std::env::var("ROS_VERSION").ok();
-    let ros_distro = ros2_distro(raw_distro.as_deref(), raw_version.as_deref());
+    let ament_path = std::env::var_os("AMENT_PREFIX_PATH");
+    let ament_humble = (raw_version.as_deref().map(str::trim) != Some("1"))
+        .then(|| crate::ros2_cmd::humble_prefix_in_ament_path(ament_path.as_deref()))
+        .flatten();
+    let ros_distro = ros2_distro(raw_distro.as_deref(), raw_version.as_deref())
+        .or(ament_humble.as_ref().map(|_| "humble"));
     let rmw_env = std::env::var("RMW_IMPLEMENTATION").ok();
     decide_rmw(
         std::env::consts::OS,
@@ -397,5 +415,16 @@ mod tests {
             None,
         );
         assert_eq!(o.status, Status::Skip);
+    }
+
+    #[test]
+    fn rmw_fails_when_ament_prefix_points_at_humble_with_ros_distro_unset() {
+        let refusal = crate::ros2_cmd::humble_unset_distro_refusal(Path::new("/opt/ros/humble"));
+        let out = decide_rmw("linux", Err(&refusal), false, None, Some("humble"), None);
+        assert_eq!(out.status, Status::Fail);
+        assert!(out.summary.contains("AMENT_PREFIX_PATH"), "{}", out.summary);
+        let fix = out.fix.as_deref().unwrap_or("");
+        assert!(fix.contains("cerulion-rmw-humble"), "{fix}");
+        assert!(fix.contains("ROS_DISTRO=humble"), "{fix}");
     }
 }

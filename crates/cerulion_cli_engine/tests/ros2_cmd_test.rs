@@ -4867,3 +4867,138 @@ fn humble_refuses_unstamped_library_beside_binary_and_names_humble_package() {
         EXIT_UNAVAILABLE
     );
 }
+
+#[test]
+fn jazzy_selects_jazzy_dir_even_when_humble_library_is_installed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("usr-bin");
+    let humble_dir = tmp.path().join("usr-lib-cerulion-rmw-humble");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir exe_dir");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble_dir");
+    std::fs::write(
+        exe_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=jazzy bindings=generated caps=fetch_function\0",
+    )
+    .expect("write jazzy lib");
+    std::fs::write(
+        humble_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write humble lib");
+
+    let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+        None,
+        Some("jazzy"),
+        Some("2"),
+        Some(std::ffi::OsStr::new("/opt/ros/jazzy")),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("jazzy resolves");
+    assert_eq!(
+        dirs.rmw_dir, exe_dir,
+        "ROS_DISTRO=jazzy must select the Jazzy library dir even when the Humble library is installed"
+    );
+    assert_eq!(dirs.hook_dir, exe_dir);
+}
+
+#[test]
+fn unset_ros_distro_with_humble_ament_prefix_refuses_without_falling_through() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("usr-bin");
+    let humble_dir = tmp.path().join("usr-lib-cerulion-rmw-humble");
+    std::fs::create_dir_all(&exe_dir).expect("mkdir exe_dir");
+    std::fs::create_dir_all(&humble_dir).expect("mkdir humble_dir");
+    std::fs::write(
+        exe_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=jazzy bindings=generated caps=fetch_function\0",
+    )
+    .expect("write jazzy lib");
+    std::fs::write(
+        humble_dir.join(RMW_LIB_FILENAME),
+        b"\0distro=humble bindings=generated caps=fetch_function\0",
+    )
+    .expect("write humble lib");
+
+    for raw in [
+        "/opt/ros/humble",
+        "/opt/ros/humble/",
+        "/opt/ros/humble/local",
+        "/home/user/ws/install:/opt/ros/humble",
+        "/opt/ros/jazzy:/opt/ros/humble",
+    ] {
+        for distro in [None, Some(""), Some("   ")] {
+            let err = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+                None,
+                distro,
+                None,
+                Some(std::ffi::OsStr::new(raw)),
+                Some(&exe_dir),
+                &humble_dir,
+            )
+            .expect_err(&format!(
+                "must refuse for AMENT_PREFIX_PATH={raw} distro={distro:?}"
+            ));
+            let msg = err.to_string();
+            assert!(msg.contains("ROS_DISTRO is unset"), "{msg}");
+            assert!(msg.contains("AMENT_PREFIX_PATH"), "{msg}");
+            assert!(msg.contains("cerulion-rmw-humble"), "{msg}");
+            assert!(msg.contains("CERULION_LIB_DIR"), "{msg}");
+        }
+    }
+
+    for raw in [
+        "/opt/ros/humble_ws",
+        "/opt/ros/my_humble",
+        "/home/user/humble/install",
+        "/opt/ros/jazzy",
+        "",
+    ] {
+        let dirs = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+            None,
+            None,
+            None,
+            Some(std::ffi::OsStr::new(raw)),
+            Some(&exe_dir),
+            &humble_dir,
+        )
+        .expect(&format!("must not refuse for AMENT_PREFIX_PATH={raw}"));
+        assert_eq!(dirs.rmw_dir, exe_dir, "AMENT_PREFIX_PATH={raw}");
+    }
+
+    let jazzy_wins = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+        None,
+        Some("jazzy"),
+        Some("2"),
+        Some(std::ffi::OsStr::new("/opt/ros/humble")),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("explicit ROS_DISTRO=jazzy wins");
+    assert_eq!(jazzy_wins.rmw_dir, exe_dir);
+
+    let custom = tmp.path().join("custom");
+    std::fs::create_dir_all(&custom).expect("mkdir custom");
+    let lib_dir_wins = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+        Some(custom.as_os_str()),
+        None,
+        None,
+        Some(std::ffi::OsStr::new("/opt/ros/humble")),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("explicit CERULION_LIB_DIR wins");
+    assert_eq!(lib_dir_wins.rmw_dir, custom);
+    assert_eq!(lib_dir_wins.hook_dir, custom);
+
+    let ros1 = cerulion_cli_engine::ros2_cmd::resolve_lib_dirs_with_ament_path(
+        None,
+        None,
+        Some("1"),
+        Some(std::ffi::OsStr::new("/opt/ros/humble")),
+        Some(&exe_dir),
+        &humble_dir,
+    )
+    .expect("ROS 1 shell keeps default");
+    assert_eq!(ros1.rmw_dir, exe_dir);
+}
