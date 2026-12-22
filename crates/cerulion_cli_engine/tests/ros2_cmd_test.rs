@@ -4812,8 +4812,11 @@ fn lib_dir_without_heaphook_warns_naming_folder_without_fallback() {
         "must not fall back to an installed heap hook"
     );
     assert!(
-        logs_contain(&custom_str) && logs_contain("libcerulion_heaphook.so"),
-        "warning must name the CERULION_LIB_DIR folder and libcerulion_heaphook.so"
+        logs_contain(&custom_str)
+            && logs_contain(
+                "CERULION_LIB_DIR does not contain libcerulion_heaphook.so; skipping heap-hook preload without falling back to an installed copy"
+            ),
+        "warning must name the CERULION_LIB_DIR folder and carry the exact clean message"
     );
 
     // 2. cerulion graph run (ros2: entry) path shares the same warning and no-fallback rule.

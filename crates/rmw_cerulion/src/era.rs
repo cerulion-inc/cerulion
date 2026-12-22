@@ -1582,7 +1582,7 @@ mod tests {
         // case is caught by the era_claim_for_observed oracles).
         assert!(
             BINDINGS_SOURCE == "vendored" || BUILT_FOR_DISTRO != VENDORED_DEV_DISTRO,
-            "generated bindings must never bake the unclaimed marker:              bindings_source={BINDINGS_SOURCE} built_for_distro={BUILT_FOR_DISTRO}"
+            "generated bindings must never bake the unclaimed marker: bindings_source={BINDINGS_SOURCE} built_for_distro={BUILT_FOR_DISTRO}"
         );
     }
 

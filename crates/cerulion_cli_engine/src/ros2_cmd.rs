@@ -3083,7 +3083,7 @@ pub fn stage_base_child_env_with_hook_dir(
         tracing::warn!(
             lib_dir = %hook_dir.display(),
             heaphook = HEAPHOOK_FILENAME,
-            "CERULION_LIB_DIR does not contain libcerulion_heaphook.so; skipping heap-hook              preload without falling back to an installed copy"
+            "CERULION_LIB_DIR does not contain libcerulion_heaphook.so; skipping heap-hook preload without falling back to an installed copy"
         );
     }
     match decide_preload(preload_env.as_deref(), hook_dir, hook_exists)? {
