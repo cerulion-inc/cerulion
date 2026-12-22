@@ -1,0 +1,135 @@
+name: Nav2 47b66b38 1024 ulimit check (preflight + 5 Humble + 5 Jazzy + separate late-peer)
+
+on:
+  push:
+    branches: [tmp/nav2-47b66b38-1024]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  harness-preflight:
+    name: harness-preflight (cleanup, leftover catch, slot reader)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test cleanup, deliberate leftover catch, and slot reader
+        run: |
+          set -euo pipefail
+          cp .github/sim-1024/run_sim_1024.sh /tmp/run_sim_1024.sh
+          chmod +x /tmp/run_sim_1024.sh
+          mkdir -p logs
+          bash /tmp/run_sim_1024.sh preflight logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nav2-47b66b38-preflight
+          path: logs/
+
+  nav2-1024:
+    name: Nav2 47b66b38 5 runs at ulimit -n 1024 on ${{ matrix.distro }}
+    needs: harness-preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy]
+    container:
+      image: ros:${{ matrix.distro }}-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build toolchain, Nav2 sim, RViz2, Xvfb
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ "${{ matrix.distro }}" = "humble" ]; then
+            NAV2_PKGS="ros-humble-nav2-bringup ros-humble-turtlebot3-gazebo ros-humble-turtlebot3-simulations ros-humble-rviz2"
+          else
+            NAV2_PKGS="ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-rviz2"
+          fi
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential cmake curl ca-certificates git clang libclang-dev \
+            pkg-config procps python3 xvfb libgl1-mesa-dri $NAV2_PKGS
+          mkdir -p logs
+          cp .github/sim-1024/nav2_goal_runner.py /tmp/nav2_goal_runner.py
+          cp .github/sim-1024/probe_pe_slots.py /tmp/probe_pe_slots.py
+          cp .github/sim-1024/run_sim_1024.sh /tmp/run_sim_1024.sh
+          chmod +x /tmp/nav2_goal_runner.py /tmp/probe_pe_slots.py /tmp/run_sim_1024.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Build new-build rmw_cerulion, cerulion_heaphook, cerulion_cli (NO v2.2.0 yet)
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
+          export PATH="$HOME/.cargo/bin:$PATH"
+          IOX_WANT=47b66b3883a33a20eacd30a5d6c9fd70469925a5
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            echo "tree: $(git rev-parse 'HEAD^{tree}')"
+            grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | sort | uniq -c
+            bad=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | grep -vc "rev=$IOX_WANT" || true)
+            n=$(grep -o 'iceoryx2?rev=[0-9a-f]*' Cargo.lock | wc -l)
+            if [ "$n" -eq 0 ] || [ "$bad" -ne 0 ]; then
+              echo "FATAL: Cargo.lock has $n iceoryx2 git sources, $bad not at $IOX_WANT"
+              exit 1
+            fi
+            export CERULION_RMW_EXPECT_BINDINGS=system
+            cargo build --locked --release -p rmw_cerulion -p cerulion_heaphook -p cerulion_cli -v > logs/build-combined.log 2>&1 || { tail -40 logs/build-combined.log; exit 1; }
+            if grep -q 'VENDORED bindings' logs/build-combined.log; then echo "FATAL: vendored bindings"; exit 1; fi
+            mkdir -p /tmp/prefix_fix/bin /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport
+            cp target/release/cerulion /tmp/prefix_fix/bin/cerulion
+            cp target/release/librmw_cerulion.so /tmp/prefix_fix/bin/librmw_cerulion.so
+            cp target/release/libcerulion_heaphook.so /tmp/prefix_fix/bin/libcerulion_heaphook.so
+            touch /tmp/prefix_fix/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
+            sha256sum /tmp/prefix_fix/bin/* | tee logs/bins-sha256.txt
+          } 2>&1 | tee logs/build-summary.txt
+
+      - name: Run 5 counted Nav2 runs at hard+soft ulimit -n 1024 (new-build ONLY, zero v2.2.0 files)
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
+          MAX_REPLACEMENTS=3 bash /tmp/run_sim_1024.sh main5 "${{ matrix.distro }}" logs
+
+      - name: Build v2.2.0 ONLY AFTER main 5 succeeded and run 1 separate late-peer run
+        if: success()
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/${{ matrix.distro }}/setup.bash; set -u
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cp .github/sim-1024/v220_peer.py /tmp/v220_peer.py
+          chmod +x /tmp/v220_peer.py
+          git worktree add -f --detach /tmp/wt_220 v2.2.0
+          (
+            cd /tmp/wt_220
+            export CERULION_RMW_EXPECT_BINDINGS=system
+            cargo build --locked --release -p rmw_cerulion > "$GITHUB_WORKSPACE/logs/build-v220.log" 2>&1
+          )
+          mkdir -p /tmp/prefix_220/lib /tmp/prefix_220/share/ament_index/resource_index/rmw_typesupport
+          cp /tmp/wt_220/target/release/librmw_cerulion.so /tmp/prefix_220/lib/librmw_cerulion.so
+          touch /tmp/prefix_220/share/ament_index/resource_index/rmw_typesupport/rmw_cerulion
+          git worktree remove --force /tmp/wt_220
+          bash /tmp/run_sim_1024.sh late_peer "${{ matrix.distro }}" logs
+
+      - name: Upload Nav2 47b66b38 1024 logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nav2-47b66b38-${{ matrix.distro }}-logs
+          path: logs/
