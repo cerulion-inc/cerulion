@@ -237,6 +237,86 @@ fn subscriber_before_publisher_emits_no_scan_anomaly_warn_ci() {
     );
 }
 
+/// The first service request and reply create and connect ports on first use,
+/// and the server creates the per-client reply publisher lazily. With
+/// per-mapping shared-memory advice, sending and taking the first request and
+/// sending and taking the first reply must perform zero `/proc/self/maps`
+/// scans.
+/// Published iceoryx2 has no per-mapping advice and keeps the scan.
+#[cfg(all(target_os = "linux", iceoryx2_shm_advice_at_mapping))]
+#[test]
+#[serial]
+fn first_service_reply_performs_zero_maps_scans() {
+    use cerulion_core::testing::IsolatedRoot;
+    use cerulion_core::transport::service::{derive_client_guid, ServiceEnvelope};
+    use cerulion_core::transport::shm_pool_advice_scans_run;
+    use cerulion_core::transport::TransportConfig;
+    use cerulion_core::wire::fnv1a_hash;
+
+    let root = IsolatedRoot::mint("fr_scan");
+    let manager = TransportManager::init_for_test(
+        TransportConfig {
+            node_name: format!("fr_{}", std::process::id()),
+            ..Default::default()
+        },
+        root.config(),
+    )
+    .expect("isolated transport manager");
+
+    let service = "/fr_scan";
+    let slice = MaxSliceLen::const_new(64 * 1024);
+    let req_hash = fnv1a_hash(b"first_reply_zero_scan_req");
+    let resp_hash = fnv1a_hash(b"first_reply_zero_scan_resp");
+
+    let mut server = manager
+        .create_service_server(service, slice, req_hash, resp_hash)
+        .expect("create service server");
+    let guid = derive_client_guid("first_reply_zero_scan_client", service, 0);
+    let mut client = manager
+        .create_service_client(service, guid, slice, req_hash, resp_hash)
+        .expect("create service client");
+
+    let scans_before = shm_pool_advice_scans_run();
+
+    let seq = client.send_request(b"first-request").expect("send request");
+
+    let mut got_envelope: Option<ServiceEnvelope> = None;
+    let mut got_req = Vec::new();
+    let taken = server
+        .try_take_one_request(|envelope, payload| {
+            got_envelope = Some(envelope);
+            got_req.extend_from_slice(payload);
+        })
+        .expect("take request");
+    assert!(taken, "server must receive and serve the first request");
+    let envelope = got_envelope.expect("request envelope must be present");
+    assert_eq!(envelope.sequence, seq);
+    assert_eq!(got_req, b"first-request");
+
+    server
+        .send_response(&envelope, b"first-reply")
+        .expect("send first reply");
+
+    let mut got_resp_seq: Option<i64> = None;
+    let mut got_resp = Vec::new();
+    let got_reply = client
+        .try_take_one_response(|rseq, payload| {
+            got_resp_seq = Some(rseq);
+            got_resp.extend_from_slice(payload);
+        })
+        .expect("take first reply");
+    assert!(got_reply, "client must receive the first reply");
+    assert_eq!(got_resp_seq, Some(seq));
+    assert_eq!(got_resp, b"first-reply");
+
+    let scans_after = shm_pool_advice_scans_run();
+    assert_eq!(
+        scans_after - scans_before,
+        0,
+        "first service request and reply must not scan /proc/self/maps (scans before={scans_before}, after={scans_after})"
+    );
+}
+
 /// Shared memory advice applied at mapping time, checked through the kernel's
 /// own view (`VmFlags:` in `/proc/self/smaps`: `nh` is `MADV_NOHUGEPAGE`, `dc`
 /// is `MADV_DONTFORK`) and through real `fork` children.
