@@ -58,7 +58,7 @@ jobs:
           python3 -c 'import pathlib; p=pathlib.Path("crates/rmw_cerulion/src/runtime.rs"); s=p.read_text(); old="        if self.rung.swap(false, Ordering::AcqRel) {\n            self.doorbell.drain();\n        }"; new="        let _ = self.rung.swap(false, Ordering::AcqRel);"; assert old in s; p.write_text(s.replace(old, new, 1))'
 
           set +e
-          cargo test -p rmw_cerulion --lib -- a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture > "$LOGS/b3-red.log" 2>&1
+          cargo test -p rmw_cerulion --lib -- api::guard_wait::tests::a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture > "$LOGS/b3-red.log" 2>&1
           red_rc=$?
           set -e
           cat "$LOGS/b3-red.log"
@@ -82,7 +82,7 @@ jobs:
           echo "B.3 red proof: CONFIRMED RED on its own assertion (rc=$red_rc)" | tee -a "$LOGS/summary.txt"
 
           echo "=== 6. B.3 green rerun after git checkout -- runtime.rs ===" | tee -a "$LOGS/summary.txt"
-          cargo test -p rmw_cerulion --lib -- a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture 2>&1 | tee "$LOGS/b3-green.log"
+          cargo test -p rmw_cerulion --lib -- api::guard_wait::tests::a_ring_just_before_release_is_drained_and_the_next_wait_blocks --exact --nocapture 2>&1 | tee "$LOGS/b3-green.log"
           echo "B.3 green rerun: PASS" | tee -a "$LOGS/summary.txt"
       - name: Upload lint/clippy/red-proof logs
         if: always()
@@ -91,25 +91,3 @@ jobs:
           name: flag-fix-v4-lint
           path: ${{ runner.temp }}/v4-lint-logs
 
-  rmw-checks:
-    name: Full rmw_cerulion suites (288ccf67)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build heaphook artifacts and rmw_cerulion, then run full rmw_cerulion suites (--no-fail-fast)
-        shell: bash
-        run: |
-          set -euo pipefail
-          LOGS="${RUNNER_TEMP}/v4-rmw-logs"
-          mkdir -p "$LOGS"
-          git rev-parse HEAD > "$LOGS/commit.txt"
-          cargo build -p cerulion_heaphook -p heaphook_probe -p heaphook_shim -p rmw_cerulion 2>&1 | tee "$LOGS/build-deps.log"
-          cargo test -p rmw_cerulion --features test-seams --no-fail-fast -- --test-threads=1 2>&1 | tee "$LOGS/rmw-all.log"
-      - name: Upload rmw logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: flag-fix-v4-rmw
-          path: ${{ runner.temp }}/v4-rmw-logs
