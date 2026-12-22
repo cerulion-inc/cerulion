@@ -1333,3 +1333,75 @@ fn parameter_events_publisher_opens_a_service_created_by_220() {
 fn parameter_events_subscription_opens_a_service_created_by_220() {
     unsafe { assert_subscription_opens_v220_service("/parameter_events", parameter_event_ts()) }
 }
+
+#[test]
+#[ignore = "subprocess helper invoked by rosout_override_publisher_opens_existing_topic"]
+fn rosout_override_join_child() {
+    if std::env::var(ENV_CHILD).as_deref() != Ok("1") {
+        return;
+    }
+    let topic_str = std::env::var(ENV_TOPIC).expect("topic env");
+    unsafe {
+        let (_, node) = setup_node("rosout_override_child");
+        let qos = transient_local_depth_1000_qos();
+        let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let ctopic = CString::new(topic_str.as_str()).expect("topic");
+        let publisher = rmw_create_publisher(node, log_ts(), ctopic.as_ptr(), &qos, &opts);
+        let err = ffi::last_rcl_error_text();
+        eprintln!(
+            "OVERRIDE_JOIN publisher {topic_str}: created={} error={err:?}",
+            !publisher.is_null()
+        );
+        assert!(
+            !publisher.is_null(),
+            "a TRANSIENT_LOCAL depth-1000 /rosout publisher with CERULION_RMW_SLICE_CEILING=rcl_interfaces/Log:2097152 must open {topic_str} created without the override; error: {err:?}"
+        );
+        assert_eq!(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}
+
+/// A process with CERULION_RMW_SLICE_CEILING=rcl_interfaces/Log:2097152 must
+/// be able to create a TRANSIENT_LOCAL publisher on a /rosout topic that
+/// normal processes already hold open (history 12, buffer ceiling 16).
+/// Fails on e8264a2d, where the override raised history to 16 and buffer to 22.
+#[test]
+#[serial]
+fn rosout_override_publisher_opens_existing_topic() {
+    let suffix = unique_suffix();
+    let topic = format!("/rmw_override_join/{suffix}/rosout");
+    unsafe {
+        let (_, node) = setup_node(&format!("rosout_holder_{suffix}"));
+        let qos = transient_local_depth_1000_qos();
+        let opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
+        let ctopic = CString::new(topic.as_str()).expect("topic");
+        let holder = rmw_create_publisher(node, log_ts(), ctopic.as_ptr(), &qos, &opts);
+        assert!(!holder.is_null(), "holder publisher must be created");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("rosout_override_join_child")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(ENV_CHILD, "1")
+            .env(ENV_TOPIC, &topic)
+            .env("CERULION_RMW_SLICE_CEILING", "rcl_interfaces/Log:2097152")
+            .output()
+            .expect("spawn rosout_override_join_child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "override child failed ({}):
+stdout:
+{stdout}
+stderr:
+{stderr}",
+            output.status
+        );
+
+        assert_eq!(rmw_destroy_publisher(node, holder), RMW_RET_OK);
+        assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
+    }
+}

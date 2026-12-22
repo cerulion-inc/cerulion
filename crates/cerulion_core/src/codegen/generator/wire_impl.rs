@@ -430,8 +430,8 @@ const TIER_TINY: usize = 16 * 1024;
 ///
 /// Do NOT add a third copy of the table; add callers of this match.
 // A type added here that was unlisted before keeps history 12, the history
-// it had as an unlisted type, unless a CERULION_RMW_SLICE_CEILING entry names
-// it. Add it to `NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES` in
+// it had as an unlisted type, with or without a CERULION_RMW_SLICE_CEILING
+// entry naming it. Add it to `NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES` in
 // crates/rmw_cerulion/src/api/pubsub.rs as well.
 pub(crate) fn variable_schema_listed_tier(qualified_name: &str) -> Option<usize> {
     match qualified_name {
