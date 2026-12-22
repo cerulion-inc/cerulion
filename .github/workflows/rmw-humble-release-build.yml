@@ -19,9 +19,15 @@ on:
       - 'tools/scripts/build_rmw.sh'
       - 'tools/scripts/build_rmw_container.sh'
       - 'tools/scripts/verify_rmw_release_build.sh'
+      - 'tools/scripts/test_verify_rmw_release_build.sh'
+      - '.cargo/**'
       - '.github/workflows/rmw-humble-release-build.yml'
       - 'crates/rmw_cerulion/**'
       - 'crates/cerulion_core/**'
+      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
       - 'crates/cerulion_heaphook/**'
       - 'crates/native_ros2_messages/**'
       - 'Cargo.toml'
@@ -32,9 +38,15 @@ on:
       - 'tools/scripts/build_rmw.sh'
       - 'tools/scripts/build_rmw_container.sh'
       - 'tools/scripts/verify_rmw_release_build.sh'
+      - 'tools/scripts/test_verify_rmw_release_build.sh'
+      - '.cargo/**'
       - '.github/workflows/rmw-humble-release-build.yml'
       - 'crates/rmw_cerulion/**'
       - 'crates/cerulion_core/**'
+      - 'crates/cerulion_bag/**'
+      - 'crates/cerulion_macros/**'
+      - 'crates/cerulion_node_abi/**'
+      - 'crates/cerulion_pairing/**'
       - 'crates/cerulion_heaphook/**'
       - 'crates/native_ros2_messages/**'
       - 'Cargo.toml'
@@ -65,6 +77,9 @@ jobs:
             runs_on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Self-test the output checks
+        run: tools/scripts/test_verify_rmw_release_build.sh
 
       - name: Build librmw_cerulion.so inside ros:humble
         env:
