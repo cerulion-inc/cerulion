@@ -151,6 +151,20 @@ pub struct SegmentRegistry {
     segments: Vec<Segment>,
 }
 
+fn push_segment_fallible(segments: &mut Vec<Segment>, seg: Segment) -> bool {
+    if segments.len() == segments.capacity() && segments.try_reserve(1).is_err() {
+        return false;
+    }
+    if let Some(slot) = segments.spare_capacity_mut().first_mut() {
+        slot.write(seg);
+        // SAFETY: `spare_capacity_mut()` has length >= 1 and element 0 was just initialized.
+        unsafe { segments.set_len(segments.len() + 1) };
+        true
+    } else {
+        false
+    }
+}
+
 impl SegmentRegistry {
     /// An empty registry.
     pub const fn new() -> Self {
@@ -337,14 +351,24 @@ impl SegmentRegistry {
             seg.handoff_refs = seg.handoff_refs.saturating_add(1);
             true
         } else {
-            self.segments.push(Segment {
-                start,
-                len,
-                cookie: 0,
-                tombstoned: false,
-                handoff_refs: 1,
-                persistent: false,
-            });
+            // `false` means existing persistent coverage with no close owed, so
+            // a failed insert must not return it: the caller would unregister
+            // the segment and release it without quarantine coverage. The
+            // reserved-spare invariant should make this unreachable; abort, as
+            // the allocating push did on out-of-memory before.
+            if !push_segment_fallible(
+                &mut self.segments,
+                Segment {
+                    start,
+                    len,
+                    cookie: 0,
+                    tombstoned: false,
+                    handoff_refs: 1,
+                    persistent: false,
+                },
+            ) {
+                std::process::abort();
+            }
             true
         }
     }
@@ -375,12 +399,9 @@ impl SegmentRegistry {
     /// removed, `false` if none started there (a double-unregister or an
     /// unknown address — the caller reports it; never a silent success).
     pub fn unregister(&mut self, start: usize) -> bool {
-        if let Some(idx) = self.segments.iter().position(|s| s.start == start) {
-            self.segments.remove(idx);
-            true
-        } else {
-            false
-        }
+        let before = self.segments.len();
+        self.segments.retain(|s| s.start != start);
+        self.segments.len() < before
     }
 
     /// The segment containing `addr`, if any (the exact-range classification).
