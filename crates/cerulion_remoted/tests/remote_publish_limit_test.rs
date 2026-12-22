@@ -3,14 +3,16 @@
 //! connection-close cancellation, and half-closed stream safety.
 
 use std::future::Future;
+use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerud::client::OpsClient;
 use cerud::lease::ControlLease;
+use cerud::receipt::{read_all, ReceiptOutcome};
 use cerulion_core::TransportManager;
 use cerulion_link::{
     alpn, build_endpoint, dial, direct_addr, open_frame_stream, Endpoint, EndpointAddr,
@@ -232,8 +234,9 @@ async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
     });
 
     let topic = format!("/remote_limit/close_mid_pub_{}", std::process::id());
-    let transport = TransportManager::get_or_init().expect("process transport");
-    let sub = transport.create_subscriber(&topic).expect("create sub");
+    // A separate subscriber records each arrival on its own thread, so a frame
+    // is stamped when it arrives, not when this test next polls.
+    let log = FrameLog::start(&topic);
 
     let conn = bounded("dial ops", dial(&desk_ep, robot_addr, alpn::OPS))
         .await
@@ -259,44 +262,18 @@ async fn remote_publish_connection_close_mid_publish_stops_before_completion() {
     });
 
     // Wait for the first frame to arrive, then immediately close the connection.
-    let mut received = 0usize;
-    let mut arrivals: Vec<Instant> = Vec::new();
-    let wait_first = Instant::now() + Duration::from_secs(5);
-    while received == 0 && Instant::now() < wait_first {
-        let _ = sub.try_receive(|_| {
-            received += 1;
-            arrivals.push(Instant::now());
-        });
-        if received == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-    assert!(received >= 1, "expected at least one initial frame");
+    assert!(
+        log.wait_for_first(Duration::from_secs(5)).await,
+        "expected at least one initial frame"
+    );
 
-    let closed_at = Instant::now();
     conn.close(0u32.into(), b"client closed mid-publish");
     drop(conn);
     desk_ep.close().await;
 
     // Drain through the rest of the 500 ms window + margin.
-    let drain_until = Instant::now() + Duration::from_millis(800);
-    while Instant::now() < drain_until {
-        let _ = sub.try_receive(|_| {
-            received += 1;
-            arrivals.push(Instant::now());
-        });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let after_close: Vec<f64> = arrivals
-        .iter()
-        .filter(|t| **t >= closed_at)
-        .map(|t| t.duration_since(closed_at).as_secs_f64() * 1000.0)
-        .collect();
-    println!(
-        "disconnect_mid_publish: frames={received} frames_after_close={} last_frame_after_close_ms={:.2}",
-        after_close.len(),
-        after_close.last().copied().unwrap_or(0.0)
-    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let received = log.finish().len();
 
     let _ = stop_tx.send(());
     let _ = bounded("server stop", server).await;
@@ -448,4 +425,339 @@ async fn remote_publish_liveness_probe_succeeds_over_loopback_quic_after_wait() 
     robot_ep.close().await;
 
     assert_eq!(reply["frames"], 1);
+}
+
+/// A separate subscriber that records when each frame on a topic arrived, on
+/// its own thread (same shape as the bench file's FrameLog).
+struct FrameLog {
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameLog {
+    fn start(topic: &str) -> Self {
+        let topic = topic.to_string();
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let (a, d, r) = (Arc::clone(&arrivals), Arc::clone(&done), Arc::clone(&ready));
+        let handle = std::thread::spawn(move || {
+            let manager = TransportManager::get_or_init().expect("process transport");
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("create subscriber");
+            r.store(true, Ordering::Release);
+            while !d.load(Ordering::Relaxed) {
+                let _ = sub.try_receive(|_| a.lock().unwrap().push(Instant::now()));
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            loop {
+                let mut got = false;
+                let _ = sub.try_receive(|_| {
+                    got = true;
+                    a.lock().unwrap().push(Instant::now());
+                });
+                if !got {
+                    break;
+                }
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ready.load(Ordering::Acquire), "subscriber did not attach");
+        Self {
+            arrivals,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Instant> {
+        self.arrivals.lock().unwrap().clone()
+    }
+
+    async fn wait_for_first(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while self.snapshot().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        !self.snapshot().is_empty()
+    }
+
+    fn finish(mut self) -> Vec<Instant> {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.snapshot()
+    }
+}
+
+/// Offsets after the first message at which the stop is sent, one per run.
+const STOP_OFFSETS_MS: [u64; 10] = [0, 3, 8, 14, 17, 25, 50, 100, 170, 250];
+
+/// Messages after the stop, and the last one's delay after the stop, or
+/// `none`. `stop_at` is taken just before the stop is sent.
+fn after_stop(arrivals: &[Instant], stop_at: Instant) -> (usize, String) {
+    let after: Vec<&Instant> = arrivals.iter().filter(|t| **t >= stop_at).collect();
+    let last = after
+        .last()
+        .map(|t| format!("{:.2}", t.duration_since(stop_at).as_secs_f64() * 1000.0))
+        .unwrap_or_else(|| "none".to_string());
+    (after.len(), last)
+}
+
+/// Write one line straight to stdout. libtest captures `println!` but not a
+/// direct write to stdout, so this line shows for a passing test.
+fn print_measurement(line: &str) {
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+async fn call_verb_on(
+    conn: &cerulion_link::Connection,
+    verb: &'static str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (send, recv) = bounded("open bi", open_frame_stream(conn))
+        .await
+        .expect("open bi ok");
+    tokio::task::spawn_blocking(move || {
+        let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv))
+            .map_err(|e| e.to_string())?;
+        client.call(verb, args).map_err(|e| e.to_string())
+    })
+    .await
+    .expect("call task joined")
+}
+
+fn publish_31_args(topic: &str) -> serde_json::Value {
+    json!({
+        "topic": topic,
+        "type": "std_msgs/String",
+        "message": {"data": "tick"},
+        "times": 31,
+        "rate_hz": 60.0,
+        "wait_subscribers_s": 5.0,
+    })
+}
+
+/// Server-side receipts for `topic-publish` calls, in order: `(args_digest, outcome)`.
+fn publish_receipts(dir: &Path) -> Vec<(String, ReceiptOutcome)> {
+    read_all(&dir.join("receipts.log"))
+        .expect("read receipts")
+        .into_iter()
+        .filter(|r| r.verb == "topic-publish")
+        .map(|r| (r.args_digest, r.outcome))
+        .collect()
+}
+
+/// The e-stop mid-publish, 31 messages at 60 Hz, 10 runs, e-stop sent 0-250 ms
+/// after the first message. Prints how many messages arrived after the e-stop
+/// was sent and the last one's delay. Skipped on macOS, where late sleep
+/// wakeups can make the 550 ms cut-off end a run first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "timing print for Linux CI; on macOS late sleep wakeups can make the 550 ms cut-off end a run before the e-stop"
+)]
+async fn estop_mid_publish_prints_messages_after_the_estop() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x63; 32]).await;
+    let desk_ep = disabled_endpoint([0x64; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    for (run, &offset_ms) in STOP_OFFSETS_MS.iter().enumerate() {
+        let topic = format!("/remote_limit/estop_print_{}/{run}", std::process::id());
+        let log = FrameLog::start(&topic);
+        let conn = bounded("dial ops", dial(&desk_ep, robot_addr.clone(), alpn::OPS))
+            .await
+            .expect("dial ok");
+        // The e-stop goes over its own ops connection, so the publish call on
+        // the first connection cannot hold it up.
+        let estop_conn = bounded(
+            "dial ops for e-stop",
+            dial(&desk_ep, robot_addr.clone(), alpn::OPS),
+        )
+        .await
+        .expect("dial ok");
+        let args = publish_31_args(&topic);
+        let call_conn = conn.clone();
+        let call =
+            tokio::spawn(async move { call_verb_on(&call_conn, "topic-publish", args).await });
+
+        assert!(
+            log.wait_for_first(Duration::from_secs(5)).await,
+            "run {run}: no first frame"
+        );
+        let first = log.snapshot()[0];
+        let send_at = first + Duration::from_millis(offset_ms);
+        while Instant::now() < send_at {
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        let stop_at = Instant::now();
+        let estop = call_verb_on(&estop_conn, "engage-estop", json!({})).await;
+        assert!(estop.is_ok(), "run {run}: engage-estop failed: {estop:?}");
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("publish reply within 5 s")
+            .expect("publish task joined");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let arrivals = log.finish();
+        let (count, last) = after_stop(&arrivals, stop_at);
+        print_measurement(&format!(
+            "remote_publish_stop_time estop run={run} offset_ms={offset_ms} frames={} frames_after_stop={count} last_frame_after_stop_ms={last}",
+            arrivals.len()
+        ));
+        assert!(
+            arrivals.len() < 31,
+            "run {run}: e-stop mid-publish must stop before all 31 messages (got {})",
+            arrivals.len()
+        );
+        let reply_text = format!("{reply:?}");
+        assert!(
+            reply_text.contains("e-stop engaged after"),
+            "run {run}: expected the e-stop stop reason, got {reply_text}"
+        );
+        let cleared = call_verb_on(&estop_conn, "clear-estop", json!({})).await;
+        estop_conn.close(0u32.into(), b"done");
+        assert!(
+            cleared.is_ok(),
+            "run {run}: clear-estop failed: {cleared:?}"
+        );
+        conn.close(0u32.into(), b"done");
+    }
+
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    robot_ep.close().await;
+    desk_ep.close().await;
+}
+
+/// The client disconnect mid-publish, 31 messages at 60 Hz, 10 runs, the
+/// client connection closed 0-250 ms after the first message. Prints how many
+/// messages arrived after the close was sent and the last one's delay. The
+/// disconnected client cannot read the reply, so the stop reason is checked
+/// on the server: the receipt for that publish must record an error, and the
+/// last message must arrive well before the 550 ms cut-off could have ended
+/// the run (no e-stop is engaged in this test). Skipped on macOS, where late
+/// sleep wakeups can make the 550 ms cut-off end a run first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "timing print for Linux CI; on macOS late sleep wakeups can make the 550 ms cut-off end a run before the disconnect"
+)]
+async fn disconnect_mid_publish_prints_messages_after_the_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let robot_ep = disabled_endpoint([0x65; 32]).await;
+    let desk_ep = disabled_endpoint([0x66; 32]).await;
+    let (classify, ops) = build_ops_robot(
+        dir.path(),
+        *robot_ep.id().as_bytes(),
+        *desk_ep.id().as_bytes(),
+    );
+    let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let serve_ep = robot_ep.clone();
+    let server = tokio::spawn(async move {
+        serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
+    });
+
+    for (run, &offset_ms) in STOP_OFFSETS_MS.iter().enumerate() {
+        let topic = format!(
+            "/remote_limit/disconnect_print_{}/{run}",
+            std::process::id()
+        );
+        let log = FrameLog::start(&topic);
+        let conn = bounded("dial ops", dial(&desk_ep, robot_addr.clone(), alpn::OPS))
+            .await
+            .expect("dial ok");
+        let (send, recv) = bounded("open bi", open_frame_stream(&conn))
+            .await
+            .expect("open bi ok");
+        let args = publish_31_args(&topic);
+        let digest = cerud::receipt::args_digest(&args);
+        let client_task = tokio::task::spawn_blocking(move || {
+            let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
+            client
+                .call("topic-publish", args)
+                .map(|_| "ok".to_string())
+                .unwrap_or_else(|e| format!("{e:?}"))
+        });
+
+        assert!(
+            log.wait_for_first(Duration::from_secs(5)).await,
+            "run {run}: no first frame"
+        );
+        let first = log.snapshot()[0];
+        let close_at = first + Duration::from_millis(offset_ms);
+        while Instant::now() < close_at {
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        let stop_at = Instant::now();
+        conn.close(0u32.into(), b"client closed mid-publish");
+        drop(conn);
+
+        let reply = bounded("client stop", client_task)
+            .await
+            .unwrap_or_else(|e| format!("join {e}"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let arrivals = log.finish();
+        let (count, last) = after_stop(&arrivals, stop_at);
+        print_measurement(&format!(
+            "remote_publish_stop_time disconnect run={run} offset_ms={offset_ms} frames={} frames_after_stop={count} last_frame_after_stop_ms={last}",
+            arrivals.len()
+        ));
+        assert!(
+            arrivals.len() < 31,
+            "run {run}: closing the client connection mid-publish must stop before all 31 messages (got {})",
+            arrivals.len()
+        );
+        // Wait for the server to record the outcome.
+        let mut outcome = None;
+        let until = Instant::now() + Duration::from_secs(5);
+        while outcome.is_none() && Instant::now() < until {
+            outcome = publish_receipts(dir.path())
+                .into_iter()
+                .find(|(d, o)| *d == digest && *o != ReceiptOutcome::Intent)
+                .map(|(_, o)| o);
+            if outcome.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert!(
+            matches!(outcome, Some(ReceiptOutcome::Error(_))),
+            "run {run}: the server receipt for this publish must record an error, got {outcome:?} (client saw {reply})"
+        );
+        let span_ms = arrivals
+            .last()
+            .map(|t| t.duration_since(first).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        assert!(
+            span_ms < 450.0,
+            "run {run}: the last message arrived {span_ms:.2} ms after the first, too close to the 550 ms cut-off to rule it out"
+        );
+    }
+
+    let _ = stop_tx.send(());
+    let _ = bounded("server stop", server).await;
+    robot_ep.close().await;
+    desk_ep.close().await;
 }

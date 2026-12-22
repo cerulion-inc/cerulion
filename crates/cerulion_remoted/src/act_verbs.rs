@@ -332,14 +332,13 @@ struct SlowRunWatch {
     first_send_at: Arc<OnceLock<Instant>>,
     frames_done: Arc<AtomicBool>,
     limit: Duration,
-    /// Test-only clock for the slow-run cut-off; `None` reads `Instant::now()`.
-    #[cfg(test)]
-    clock: Option<CutoffTestClock>,
+    /// Clock the slow-run cut-off reads.
+    clock: CutoffClock,
 }
 
 /// Test-only clock for the slow-run cut-off. It starts at a real `Instant`
 /// and moves only when a test advances it, so cut-off tests do not depend on
-/// how late the OS wakes a sleeping thread. Release builds have no such clock
+/// how late the OS wakes a sleeping thread. Shipped builds have no such clock
 /// and read `Instant::now()`.
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -364,10 +363,41 @@ impl CutoffTestClock {
     }
 }
 
-/// Now, on `clock` in a test that set one, otherwise `Instant::now()`.
-#[cfg(test)]
-fn cutoff_now(clock: Option<&CutoffTestClock>) -> Instant {
-    clock.map_or_else(Instant::now, CutoffTestClock::now)
+/// The clock the slow-run cut-off reads, in the watcher and in both send
+/// gates. In shipped builds it holds no state and `now()` is
+/// `Instant::now()`. In tests it can follow a [`CutoffTestClock`] that the
+/// test advances.
+#[derive(Clone, Debug, Default)]
+struct CutoffClock {
+    #[cfg(test)]
+    controlled: Option<CutoffTestClock>,
+}
+
+impl CutoffClock {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.controlled {
+            return clock.now();
+        }
+        Instant::now()
+    }
+
+    /// Follow `clock` instead of `Instant::now()`.
+    #[cfg(test)]
+    fn follow(clock: CutoffTestClock) -> Self {
+        Self {
+            controlled: Some(clock),
+        }
+    }
+
+    /// Move the controlled clock forward by `by`. Does nothing when the clock
+    /// reads `Instant::now()`.
+    #[cfg(test)]
+    fn advance(&self, by: Duration) {
+        if let Some(clock) = &self.controlled {
+            clock.advance(by);
+        }
+    }
 }
 
 /// Exact span from the first message to the last message of `times` messages
@@ -505,13 +535,10 @@ fn watched_with_controls<R>(
                     Some(Stop::Deadline)
                 } else if slow_run.as_ref().is_some_and(|watch| {
                     !watch.frames_done.load(std::sync::atomic::Ordering::Acquire)
-                        && watch.first_send_at.get().is_some_and(|at| {
-                            #[cfg(test)]
-                            let now = cutoff_now(watch.clock.as_ref());
-                            #[cfg(not(test))]
-                            let now = Instant::now();
-                            now >= *at + watch.limit
-                        })
+                        && watch
+                            .first_send_at
+                            .get()
+                            .is_some_and(|at| watch.clock.now() >= *at + watch.limit)
                 }) {
                     Some(Stop::SlowRun)
                 } else if estop_reads_engaged(&lease) {
@@ -722,8 +749,7 @@ pub struct TopicPublishVerb {
     shutdown: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     post_send_delay: Option<Duration>,
-    #[cfg(test)]
-    cutoff_clock: Option<CutoffTestClock>,
+    cutoff_clock: CutoffClock,
     /// Added to the test clock after each sent frame but the last.
     #[cfg(test)]
     cutoff_step: Duration,
@@ -751,8 +777,7 @@ impl TopicPublishVerb {
             shutdown: None,
             #[cfg(test)]
             post_send_delay: None,
-            #[cfg(test)]
-            cutoff_clock: None,
+            cutoff_clock: CutoffClock::default(),
             #[cfg(test)]
             cutoff_step: Duration::ZERO,
             #[cfg(test)]
@@ -813,7 +838,7 @@ impl TopicPublishVerb {
     /// sent frame but the last.
     #[cfg(test)]
     fn with_cutoff_clock(mut self, clock: CutoffTestClock, step: Duration) -> Self {
-        self.cutoff_clock = Some(clock);
+        self.cutoff_clock = CutoffClock::follow(clock);
         self.cutoff_step = step;
         self
     }
@@ -960,7 +985,6 @@ impl TopicPublishVerb {
             first_send_at: Arc::clone(&first_send_at),
             frames_done: Arc::clone(&frames_done),
             limit: slow_run_limit,
-            #[cfg(test)]
             clock: self.cutoff_clock.clone(),
         });
         let mut sent_count: u64 = 0;
@@ -1042,17 +1066,12 @@ impl TopicPublishVerb {
                             }
                             #[cfg(test)]
                             if first_send_at.get().is_none() {
-                                if let Some(clock) = &self.cutoff_clock {
-                                    clock.advance(self.cutoff_before_first);
-                                }
+                                self.cutoff_clock.advance(self.cutoff_before_first);
                             }
                             if !self.single_shot_only
                                 && first_send_at.get().is_some_and(|at| {
-                                    #[cfg(test)]
-                                    let now = cutoff_now(self.cutoff_clock.as_ref());
-                                    #[cfg(not(test))]
-                                    let now = Instant::now();
-                                    now.saturating_duration_since(*at) > slow_run_limit
+                                    self.cutoff_clock.now().saturating_duration_since(*at)
+                                        > slow_run_limit
                                 })
                             {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1062,11 +1081,7 @@ impl TopicPublishVerb {
                             match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
                             {
                                 SendGateOutcome::Sent => {
-                                    #[cfg(test)]
-                                    let sent_at = cutoff_now(self.cutoff_clock.as_ref());
-                                    #[cfg(not(test))]
-                                    let sent_at = Instant::now();
-                                    let _ = first_send_at.set(sent_at);
+                                    let _ = first_send_at.set(self.cutoff_clock.now());
                                     sent_count += 1;
                                     if sent_count >= times {
                                         frames_done
@@ -1079,12 +1094,10 @@ impl TopicPublishVerb {
                                         }
                                     }
                                     #[cfg(test)]
-                                    if let Some(clock) = &self.cutoff_clock {
-                                        if sent_count < times {
-                                            clock.advance(self.cutoff_step);
-                                        } else {
-                                            clock.advance(self.cutoff_after_last);
-                                        }
+                                    if sent_count < times {
+                                        self.cutoff_clock.advance(self.cutoff_step);
+                                    } else {
+                                        self.cutoff_clock.advance(self.cutoff_after_last);
                                     }
                                 }
                                 SendGateOutcome::Estop => {
@@ -1179,16 +1192,11 @@ impl TopicPublishVerb {
                             }
                             #[cfg(test)]
                             if first_send_at.get().is_none() {
-                                if let Some(clock) = &self.cutoff_clock {
-                                    clock.advance(self.cutoff_before_first);
-                                }
+                                self.cutoff_clock.advance(self.cutoff_before_first);
                             }
                             if first_send_at.get().is_some_and(|at| {
-                                #[cfg(test)]
-                                let now = cutoff_now(self.cutoff_clock.as_ref());
-                                #[cfg(not(test))]
-                                let now = Instant::now();
-                                now.saturating_duration_since(*at) > slow_run_limit
+                                self.cutoff_clock.now().saturating_duration_since(*at)
+                                    > slow_run_limit
                             }) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                                 send_stop = Some(Stop::SlowRun);
@@ -1197,11 +1205,7 @@ impl TopicPublishVerb {
                             match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
                             {
                                 SendGateOutcome::Sent => {
-                                    #[cfg(test)]
-                                    let sent_at = cutoff_now(self.cutoff_clock.as_ref());
-                                    #[cfg(not(test))]
-                                    let sent_at = Instant::now();
-                                    let _ = first_send_at.set(sent_at);
+                                    let _ = first_send_at.set(self.cutoff_clock.now());
                                     sent_count += 1;
                                     if sent_count >= times {
                                         frames_done
@@ -1214,12 +1218,10 @@ impl TopicPublishVerb {
                                         }
                                     }
                                     #[cfg(test)]
-                                    if let Some(clock) = &self.cutoff_clock {
-                                        if sent_count < times {
-                                            clock.advance(self.cutoff_step);
-                                        } else {
-                                            clock.advance(self.cutoff_after_last);
-                                        }
+                                    if sent_count < times {
+                                        self.cutoff_clock.advance(self.cutoff_step);
+                                    } else {
+                                        self.cutoff_clock.advance(self.cutoff_after_last);
                                     }
                                 }
                                 SendGateOutcome::Estop => {
@@ -3447,7 +3449,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         target_os = "macos",
-        ignore = "real-time pacing depends on sleep wakeups, which GitHub macOS runner delays by tens of ms; runs on Linux"
+        ignore = "real-time pacing depends on sleep wakeups, which GitHub's macOS runners delay by tens of ms; runs on Linux"
     )]
     fn remote_publish_allows_exact_500ms_including_rounding_edges_and_single_message() {
         let manager =
@@ -4052,7 +4054,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         target_os = "macos",
-        ignore = "real-time pacing depends on sleep wakeups, which GitHub macOS runner delays by tens of ms; runs on Linux"
+        ignore = "real-time pacing depends on sleep wakeups, which GitHub's macOS runners delay by tens of ms; runs on Linux"
     )]
     fn frames_after_a_slow_client_probe_keep_their_rate_on_both_transports() {
         let pid = std::process::id();
@@ -4248,22 +4250,22 @@ mod tests {
             cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default())
                 .expect("init transport manager");
         for injected in [true, false] {
-            // 109 ms per gap: 545 ms from frame 1 to frame 6 would finish. The
-            // 6th gap is not needed: after frame 5 the clock is 436 ms past
-            // frame 1. Add 23 ms per gap instead: 5 gaps = 575 ms.
+            // 111 ms per gap. Frame 5 goes out at 4 x 111 = 444 ms, and the
+            // clock then reads 5 x 111 = 555 ms, just past the 550 ms stop, so
+            // frame 6 is not sent.
             let err = cutoff_clock_request(
                 &manager,
                 injected,
                 "over",
-                Duration::from_millis(115),
+                Duration::from_millis(111),
                 Duration::ZERO,
                 Duration::ZERO,
             )
             .expect_err("a span past 550 ms must stop before the last message");
             let text = err.to_string();
             assert_eq!(class_of(err), "unavailable", "injected={injected}");
-            // Frame 1 at 0, frame 2 at 115, frame 3 at 230, frame 4 at 345,
-            // frame 5 at 460, then 575 ms before frame 6: stopped after 5.
+            // Frame 1 at 0, frame 2 at 111, frame 3 at 222, frame 4 at 333,
+            // frame 5 at 444, then 555 ms before frame 6: stopped after 5.
             let expected =
                 "the publish was stopped after 5 of 6 messages because it ran longer than 500 ms.";
             assert!(
