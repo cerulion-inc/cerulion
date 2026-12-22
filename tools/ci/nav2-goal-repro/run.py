@@ -752,11 +752,67 @@ def run_fix_verify(bin_path: str, out_dir: Path, fix_lib: str, machine: str) -> 
     }, indent=2))
 
 
+
+
+def run_fix_schedstat(bin_path: str, out_dir: Path, fix_lib: str, nofsync_so: str, iters: int) -> None:
+    require_lib(fix_lib, "CERULION_EXTRA_LIB")
+    if not Path(nofsync_so).is_file():
+        raise RuntimeError(f"REQUIRED libnofsync.so missing: {nofsync_so}")
+
+    def safe_cmd(cmd):
+        try:
+            r = subprocess.run(cmd, text=True, capture_output=True, timeout=5)
+            return r.stdout.strip()
+        except Exception as e:
+            return f"err:{e}"
+
+    cpu_model = ""
+    for l in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+        if l.startswith("model name"):
+            cpu_model = l.split(":", 1)[1].strip()
+            break
+    host_info = {
+        "cpu_model": cpu_model,
+        "nproc": os.cpu_count(),
+        "clk_tck": os.sysconf("SC_CLK_TCK"),
+        "findmnt_tmp": findmnt_info("/tmp"),
+        "lsblk": safe_cmd(["lsblk", "-o", "NAME,TYPE,SIZE,ROTA,MODEL,MOUNTPOINT"]),
+        "sched_schedstats": Path("/proc/sys/kernel/sched_schedstats").read_text().strip() if Path("/proc/sys/kernel/sched_schedstats").exists() else "missing",
+        "psi_cpu_exists": Path("/proc/pressure/cpu").exists(),
+        "psi_io_exists": Path("/proc/pressure/io").exists(),
+    }
+    (out_dir / "host_info.json").write_text(json.dumps(host_info, indent=2))
+    print(f"=== FIX-SCHEDSTAT iters={iters}x5={iters*5}/arm (fix vs fix_nofsync) ===", flush=True)
+    print(f"  cpu={cpu_model} nproc={host_info['nproc']} sched_schedstats={host_info['sched_schedstats']} psi_cpu={host_info['psi_cpu_exists']} psi_io={host_info['psi_io_exists']}", flush=True)
+
+    arms = [
+        ("fix", fix_lib, {}),
+        ("fix_nofsync", fix_lib, {"LD_PRELOAD": nofsync_so}),
+    ]
+    for i in range(iters):
+        for label, lib_dir, extra in arms:
+            set_iox2_root("disk")
+            env = make_env("rmw_cerulion", lib_dir, extra)
+            p = subprocess.run(
+                [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+                 "--clients", "5", "--goals", "2", "--timeout-ms", "5000"],
+                env=env, text=True, capture_output=True, timeout=180,
+            )
+            (out_dir / f"sched_{label}_t{i}.stdout.log").write_text(p.stdout)
+            (out_dir / f"sched_{label}_t{i}.stderr.log").write_text(p.stderr)
+            if p.returncode != 0:
+                raise RuntimeError(f"[fix-schedstat {label} t{i}] exited {p.returncode}: {p.stderr[-500:]}")
+            if label == "fix_nofsync" and "[NOFSYNC_STATS]" not in p.stderr:
+                raise RuntimeError(f"[fix-schedstat fix_nofsync t{i}] missing [NOFSYNC_STATS]!")
+        if (i + 1) % 5 == 0:
+            print(f"  completed {i + 1}/{iters} interleaved iterations ({cpu_load_str()})", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "leftover-service", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "fix-schedstat", "leftover-service", "smoke"], default="11k")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--shard", default="0")
     ap.add_argument("--machine", default="0")
@@ -774,6 +830,9 @@ def main():
 
     print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
 
+    if args.suite == "fix-schedstat":
+        run_fix_schedstat(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""), nofsync_so, args.iters)
+        return
     if args.suite == "fix-11k":
         run_fix_11k(args.bin_path, out_dir, main_lib, os.environ.get("CERULION_EXTRA_LIB", ""),
                     nofsync_so, args.iters, args.machine)

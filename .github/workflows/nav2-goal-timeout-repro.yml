@@ -13,15 +13,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  jazzy-fix-verify:
-    name: jazzy fix-verify (strace maps/madvise + live smaps nh/dc)
+  fix-schedstat:
+    name: ${{ matrix.distro }} 11k fix vs fix_nofsync (schedstat + blkio/PSI)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [jazzy, humble]
     container:
-      image: ros:jazzy-ros-base
+      image: ros:${{ matrix.distro }}-ros-base
       options: --shm-size=4g
     env:
-      ROS_DISTRO: jazzy
+      ROS_DISTRO: ${{ matrix.distro }}
       CARGO_TERM_COLOR: never
       __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
     steps:
@@ -31,11 +35,11 @@ jobs:
       - name: Configure git safe.directory
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Install toolchain and Jazzy packages
+      - name: Install toolchain and ROS action packages
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace \
-            ros-jazzy-rclcpp-action ros-jazzy-example-interfaces ros-jazzy-std-msgs ros-jazzy-rmw-fastrtps-cpp
+            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 util-linux \
+            ros-${ROS_DISTRO}-rclcpp-action ros-${ROS_DISTRO}-example-interfaces ros-${ROS_DISTRO}-std-msgs ros-${ROS_DISTRO}-rmw-fastrtps-cpp
       - name: Install Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
         with:
@@ -46,7 +50,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
           files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
           hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
           echo "hash=$hh" >> "$GITHUB_OUTPUT"
@@ -57,118 +61,39 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            cargo-rmw-distros-jazzy-${{ steps.headers.outputs.hash }}-main-
-            cargo-rmw-distros-jazzy-
-      - name: Build fix/shm-advice-at-mapping and repro_bin
+            cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-
+            cargo-rmw-distros-${{ matrix.distro }}-
+      - name: Build fix/shm-advice-at-mapping, repro_bin, libnofsync.so
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
           git fetch origin fix/shm-advice-at-mapping
           FIX_SHA=$(git rev-parse origin/fix/shm-advice-at-mapping)
+          echo "Building fix/shm-advice-at-mapping at $FIX_SHA"
           git worktree add --detach /tmp/wt-fix "$FIX_SHA"
           git config --global --add safe.directory /tmp/wt-fix
           CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
-          mkdir -p /tmp/cer_fix/lib /tmp/jazzy-fix-verify
+          mkdir -p /tmp/cer_fix/lib /tmp/fix-schedstat-results
           cp -f target/release/librmw_cerulion.so /tmp/cer_fix/lib/librmw_cerulion.so
-          echo "$FIX_SHA" > /tmp/jazzy-fix-verify/fix_sha.txt
+          echo "$FIX_SHA" > /tmp/fix-schedstat-results/fix_sha.txt
+          gcc -shared -fPIC -O2 -o /tmp/libnofsync.so tools/ci/nav2-goal-repro/nofsync.c
           cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/repro-build -j
-      - name: Run fix-verify on Jazzy
+      - name: Run 20x5 interleaved fix vs fix_nofsync with schedstat/blkio/PSI
         shell: bash
         run: |
           set -euo pipefail
-          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
           ulimit -n 65536 || ulimit -n
-          CERULION_EXTRA_LIB=/tmp/cer_fix/lib \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/jazzy-fix-verify --suite fix-verify --machine 0
-      - name: Upload jazzy-fix-verify results
+          CERULION_EXTRA_LIB=/tmp/cer_fix/lib NOFSYNC_SO=/tmp/libnofsync.so \
+            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/fix-schedstat-results --suite fix-schedstat --iters 20
+      - name: Upload results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-jazzy-fix-verify
-          path: /tmp/jazzy-fix-verify
-          retention-days: 3
-
-  leftover-service:
-    name: humble leftover .service repeat-abort + cerulion clean (reopened PubSub)
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    container:
-      image: ros:humble-ros-base
-      options: --shm-size=4g
-    env:
-      ROS_DISTRO: humble
-      CARGO_TERM_COLOR: never
-      __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      - name: Configure git safe.directory
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Install toolchain and Humble packages
-        run: |
-          bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 \
-            ros-humble-rclcpp-action ros-humble-example-interfaces ros-humble-std-msgs ros-humble-rmw-fastrtps-cpp
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
-        with:
-          toolchain: stable
-          components: rustfmt
-      - name: Fingerprint distro headers
-        id: headers
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source /opt/ros/humble/setup.bash; set -u
-          files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
-          hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
-          echo "hash=$hh" >> "$GITHUB_OUTPUT"
-      - name: Restore cargo cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-rmw-distros-humble-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-rmw-distros-humble-${{ steps.headers.outputs.hash }}-main-
-            cargo-rmw-distros-humble-
-      - name: Build main and v2.2.0 (rmw_cerulion + cerulion CLI) and repro_bin
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source /opt/ros/humble/setup.bash; set -u
-          cargo build --locked -p rmw_cerulion -p cerulion_cli --release
-          mkdir -p /tmp/cer_main/lib /tmp/cer_main/bin
-          cp -f target/release/librmw_cerulion.so /tmp/cer_main/lib/librmw_cerulion.so
-          cp -f target/release/cerulion /tmp/cer_main/bin/cerulion
-          git worktree add --detach /tmp/wt-v220 v2.2.0
-          git config --global --add safe.directory /tmp/wt-v220
-          cargo build --manifest-path /tmp/wt-v220/Cargo.toml --locked -p rmw_cerulion -p cerulion_cli --release
-          mkdir -p /tmp/cer_220_inst/lib /tmp/cer_220_inst/bin
-          cp -f /tmp/wt-v220/target/release/librmw_cerulion.so /tmp/cer_220_inst/lib/librmw_cerulion.so
-          cp -f /tmp/wt-v220/target/release/cerulion /tmp/cer_220_inst/bin/cerulion
-          cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/repro-build -j
-      - name: Run leftover .service repeat-abort + cerulion clean test
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +u; source /opt/ros/humble/setup.bash; set -u
-          CERULION_MAIN_LIB=/tmp/cer_main/lib CERULION_V220_INST_LIB=/tmp/cer_220_inst/lib \
-          CERULION_CLI_MAIN=/tmp/cer_main/bin/cerulion CERULION_CLI_V220=/tmp/cer_220_inst/bin/cerulion \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/leftover-svc-results --suite leftover-service
-      - name: Upload leftover-service results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: nav2-leftover-service-pubsub
-          path: /tmp/leftover-svc-results
+          name: nav2-fix-schedstat-${{ matrix.distro }}
+          path: /tmp/fix-schedstat-results
           retention-days: 3

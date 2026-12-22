@@ -2,6 +2,77 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+struct SchedSample {
+  uint64_t run_ns = 0;
+  uint64_t rq_wait_ns = 0;
+  uint64_t slices = 0;
+  uint64_t blkio_ticks = 0;
+  uint64_t psi_cpu_us = 0;
+  uint64_t psi_io_some_us = 0;
+  uint64_t psi_io_full_us = 0;
+};
+
+static uint64_t parse_psi_total(const char *path, const char *prefix) {
+  FILE *f = std::fopen(path, "r");
+  if (!f) return 0;
+  char line[256];
+  uint64_t val = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (std::strncmp(line, prefix, std::strlen(prefix)) == 0) {
+      const char *p = std::strstr(line, "total=");
+      if (p) val = std::strtoull(p + 6, nullptr, 10);
+      break;
+    }
+  }
+  std::fclose(f);
+  return val;
+}
+
+static SchedSample sample_sched(int srv_tid) {
+  SchedSample s;
+  if (srv_tid > 0) {
+    char p[128];
+    std::snprintf(p, sizeof(p), "/proc/self/task/%d/schedstat", srv_tid);
+    if (FILE *f = std::fopen(p, "r")) {
+      unsigned long long a = 0, b = 0, c = 0;
+      if (std::fscanf(f, "%llu %llu %llu", &a, &b, &c) == 3) {
+        s.run_ns = a; s.rq_wait_ns = b; s.slices = c;
+      }
+      std::fclose(f);
+    }
+    std::snprintf(p, sizeof(p), "/proc/self/task/%d/stat", srv_tid);
+    if (FILE *f = std::fopen(p, "r")) {
+      char buf[1024];
+      size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+      buf[n] = '\0';
+      std::fclose(f);
+      // Field 2 is (comm) which may contain spaces; skip past last ')'
+      char *rparen = std::strrchr(buf, ')');
+      if (rparen) {
+        // After ')', next token is field 3 (state); field 42 is delayacct_blkio_ticks -> index 42 - 3 = 39
+        char *cur = rparen + 1;
+        for (int idx = 3; idx <= 42; ++idx) {
+          while (*cur == ' ') ++cur;
+          if (!*cur) break;
+          if (idx == 42) {
+            s.blkio_ticks = std::strtoull(cur, nullptr, 10);
+            break;
+          }
+          while (*cur && *cur != ' ') ++cur;
+        }
+      }
+    }
+  }
+  s.psi_cpu_us = parse_psi_total("/proc/pressure/cpu", "some ");
+  s.psi_io_some_us = parse_psi_total("/proc/pressure/io", "some ");
+  s.psi_io_full_us = parse_psi_total("/proc/pressure/io", "full ");
+  return s;
+}
+
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -152,7 +223,11 @@ int main(int argc, char **argv) {
     exec_srv.add_node(srv_node);
     exec_cli.add_node(cli_node);
     exec_sub.add_node(sub_node);
-    std::thread th_srv([&]() { exec_srv.spin(); });
+    std::atomic<int> srv_tid{0};
+  std::thread th_srv([&]() {
+    srv_tid.store((int)syscall(SYS_gettid), std::memory_order_release);
+    exec_srv.spin();
+  });
     std::thread th_cli([&]() { exec_cli.spin(); });
     std::thread th_sub([&]() { exec_sub.spin(); });
 
@@ -250,22 +325,32 @@ int main(int argc, char **argv) {
     for (int g = 1; g <= goals; ++g) {
       Fibonacci::Goal goal;
       goal.order = 3;
+      int stid = srv_tid.load(std::memory_order_acquire);
+      SchedSample sc0 = sample_sched(stid);
       int64_t t0 = now_ns();
       auto fut = client->async_send_goal(goal);
       int64_t t_send = now_ns();
       auto status = fut.wait_for(std::chrono::milliseconds(timeout_ms));
       int64_t t3 = now_ns();
+      SchedSample sc1 = sample_sched(stid);
       int64_t t1 = srv_node->last_handle_goal_ns();
       bool ok = false;
       if (status == std::future_status::ready) {
         auto gh = fut.get();
         ok = (gh != nullptr);
       }
-      char line[256];
+      char line[384];
       std::snprintf(line, sizeof(line),
-                    "GOAL c=%d g=%d ok=%d t0_ns=%lld t_send_ns=%lld t1_ns=%lld t3_ns=%lld send_us=%lld rtt_us=%lld",
+                    "GOAL c=%d g=%d ok=%d t0_ns=%lld t_send_ns=%lld t1_ns=%lld t3_ns=%lld send_us=%lld rtt_us=%lld srv_run_us=%llu srv_rq_wait_us=%llu srv_slices=%llu srv_blkio_ticks=%llu psi_cpu_us=%llu psi_io_some_us=%llu psi_io_full_us=%llu",
                     c, g, ok ? 1 : 0, (long long)t0, (long long)t_send, (long long)t1, (long long)t3,
-                    (long long)((t_send - t0) / 1000), (long long)((t3 - t0) / 1000));
+                    (long long)((t_send - t0) / 1000), (long long)((t3 - t0) / 1000),
+                    (unsigned long long)((sc1.run_ns - sc0.run_ns) / 1000ULL),
+                    (unsigned long long)((sc1.rq_wait_ns - sc0.rq_wait_ns) / 1000ULL),
+                    (unsigned long long)(sc1.slices - sc0.slices),
+                    (unsigned long long)(sc1.blkio_ticks - sc0.blkio_ticks),
+                    (unsigned long long)(sc1.psi_cpu_us - sc0.psi_cpu_us),
+                    (unsigned long long)(sc1.psi_io_some_us - sc0.psi_io_some_us),
+                    (unsigned long long)(sc1.psi_io_full_us - sc0.psi_io_full_us));
       goal_lines.emplace_back(line);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
