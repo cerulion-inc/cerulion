@@ -778,7 +778,10 @@ pub struct OrphanedLoan {
 pub struct PublisherData {
     pub topic: String,
     pub type_name: String,
-    pub best_effort: bool,
+    /// Resolved concrete reliability policy (`RELIABLE` or `BEST_EFFORT`),
+    /// shared by `rmw_publisher_get_actual_qos`, endpoint introspection, and
+    /// `rmw_publisher_wait_for_all_acked`.
+    pub reliability: u32,
     pub bridge: Arc<crate::bridge::AnyBridge>,
     pub inner: Mutex<PublisherInner>,
     /// Publisher gid: the iceoryx2 port id, which every sample the port
