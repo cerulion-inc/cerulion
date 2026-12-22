@@ -952,6 +952,9 @@ jobs:
       - name: Published crates verification self-test
         run: ./tools/scripts/test_verify_published.sh
 
+      - name: Humble RMW archive verifier self-test
+        run: ./tools/scripts/test_verify_rmw_humble_archive_container.sh
+
       # The release attaches the Android Java facade as an archive this script
       # builds; the release workflow runs it only outside pull requests, so
       # its oracle table runs here on every pull request.

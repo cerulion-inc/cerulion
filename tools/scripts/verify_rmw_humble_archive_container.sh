@@ -70,6 +70,229 @@ die() {
     exit 1
 }
 
+hook_line='^cerulion heap hook loaded: abi v[0-9][0-9]* won_malloc=1$'
+
+start_ros2() {
+    start_log=$1
+    shift
+    setsid cerulion ros2 run "$@" > "$start_log" 2>&1 &
+    started_pid=$!
+    start_tries=0
+    while :; do
+        start_pgid=$(ps -o pgid= -p "$started_pid" 2>/dev/null | tr -d ' ' || true)
+        [ "$start_pgid" != "$started_pid" ] || break
+        if [ -z "$start_pgid" ]; then
+            return 0
+        fi
+        [ "$start_tries" -lt 50 ] ||
+            die "launcher $started_pid never became its own process group leader"
+        sleep 0.1
+        start_tries=$((start_tries + 1))
+    done
+}
+
+group_alive() {
+    kill -0 -- "-$1" 2>/dev/null
+}
+
+stop_ros2() {
+    stop_pid=$1
+    [ -n "$stop_pid" ] || return 0
+    for stop_signal in INT TERM KILL; do
+        group_alive "$stop_pid" || break
+        kill "-$stop_signal" -- "-$stop_pid" 2>/dev/null || true
+        stop_waited=0
+        while group_alive "$stop_pid" && [ "$stop_waited" -lt "$stop_grace" ]; do
+            sleep 1
+            stop_waited=$((stop_waited + 1))
+        done
+    done
+    wait "$stop_pid" 2>/dev/null || true
+    if group_alive "$stop_pid"; then
+        die "process group $stop_pid survived SIGKILL"
+    fi
+}
+
+wait_for_line() {
+    wait_file=$1
+    wait_pattern=$2
+    wait_deadline=$3
+    wait_elapsed=0
+    while [ "$wait_elapsed" -lt "$wait_deadline" ]; do
+        if grep -q -- "$wait_pattern" "$wait_file" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+        wait_elapsed=$((wait_elapsed + 1))
+    done
+    return 1
+}
+
+# read_verdict_field FILE FIELD: print a top-level scalar field from a JSON
+# verdict file (booleans as true/false, strings unquoted). Returns non-zero if
+# the file is missing, unreadable, invalid JSON, or lacks FIELD.
+read_verdict_field() {
+    python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+path, field = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(data, dict) or field not in data:
+    sys.exit(1)
+val = data[field]
+if isinstance(val, bool):
+    print("true" if val else "false")
+elif isinstance(val, (str, int, float)):
+    print(val)
+else:
+    sys.exit(1)
+PY
+}
+
+# wait_for_final_verdict FILE DEADLINE: wait up to DEADLINE seconds for FILE to
+# hold a JSON object whose "verdict" string is non-empty and not "running".
+wait_for_final_verdict() {
+    verdict_file=$1
+    verdict_deadline=$2
+    verdict_elapsed=0
+    last_verdict=""
+    while [ "$verdict_elapsed" -lt "$verdict_deadline" ]; do
+        if [ -f "$verdict_file" ]; then
+            if cur=$(read_verdict_field "$verdict_file" verdict 2>/dev/null); then
+                last_verdict=$cur
+                if [ -n "$cur" ] && [ "$cur" != running ]; then
+                    return 0
+                fi
+            fi
+        fi
+        sleep 1
+        verdict_elapsed=$((verdict_elapsed + 1))
+    done
+    if [ -f "$verdict_file" ]; then
+        if cur=$(read_verdict_field "$verdict_file" verdict 2>/dev/null); then
+            last_verdict=$cur
+            if [ -n "$cur" ] && [ "$cur" != running ]; then
+                return 0
+            fi
+        fi
+    fi
+    if [ -n "$last_verdict" ]; then
+        printf 'wait_for_final_verdict: %s stayed on verdict "%s" after %ss\n' \
+            "$verdict_file" "$last_verdict" "$verdict_deadline" >&2
+    elif [ -f "$verdict_file" ]; then
+        printf 'wait_for_final_verdict: %s had no valid JSON verdict after %ss\n' \
+            "$verdict_file" "$verdict_deadline" >&2
+    else
+        printf 'wait_for_final_verdict: %s did not appear within %ss\n' \
+            "$verdict_file" "$verdict_deadline" >&2
+    fi
+    return 1
+}
+
+# check_hook_loaded LIB_DIR LAUNCHER_LOG TALKER_LOG: run the talker through
+# cerulion ros2 run with LIB_DIR and CERULION_HEAPHOOK_DEBUG=1. A ros2 run
+# --prefix wrapper records the talker's own PID before exec and redirects only
+# the talker's stdout/stderr into TALKER_LOG, so the Python launcher's own
+# breadcrumb stays in LAUNCHER_LOG. Pass only if the running talker publishes,
+# maps LIB_DIR/libcerulion_heaphook.so in /proc/<pid>/maps, and prints the
+# hook's load line with won_malloc=1 in TALKER_LOG.
+check_hook_loaded() {
+    hook_dir=$1
+    hook_log=$2
+    talker_log=$3
+    proc_root=${CERULION_PROC_ROOT:-/proc}
+    hook_deadline=${CERULION_HOOK_DEADLINE:-15}
+    expected_hook="$hook_dir/libcerulion_heaphook.so"
+    if [ -e "$expected_hook" ]; then
+        expected_hook=$(readlink -f "$expected_hook")
+    fi
+
+    hook_tmp=$(mktemp -d "${TMPDIR:-/tmp}/cerulion-hook-check.XXXXXX")
+    talker_pid_file="$hook_tmp/talker.pid"
+    talker_wrap="$hook_tmp/wrap.sh"
+    cat > "$talker_wrap" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$$" > "$CERULION_TALKER_PID_FILE"
+exec "$@" > "$CERULION_TALKER_LOG" 2>&1
+EOF
+    chmod 0755 "$talker_wrap"
+    : > "$talker_log"
+
+    CERULION_LIB_DIR="$hook_dir" \
+    CERULION_HEAPHOOK_DEBUG=1 \
+    CERULION_TALKER_PID_FILE="$talker_pid_file" \
+    CERULION_TALKER_LOG="$talker_log" \
+        start_ros2 "$hook_log" --prefix "sh $talker_wrap" demo_nodes_cpp talker
+    hook_launcher_pid=$started_pid
+    talker_pid=$hook_launcher_pid
+
+    check_rc=0
+    node_pid=""
+    if ! wait_for_line "$talker_log" 'Publishing:' "$hook_deadline"; then
+        printf 'hook check: the talker did not publish within %ss\n' "$hook_deadline"
+        check_rc=1
+    fi
+
+    if [ "$check_rc" -eq 0 ]; then
+        if [ -s "$talker_pid_file" ]; then
+            node_pid=$(tr -d ' \t\r\n' < "$talker_pid_file")
+        fi
+        case "$node_pid" in
+            '' | *[!0-9]*)
+                printf 'hook check: invalid or missing talker pid (%s)\n' "${node_pid:-empty}"
+                check_rc=1
+                ;;
+        esac
+    fi
+
+    if [ "$check_rc" -eq 0 ] && [ "$node_pid" = "$hook_launcher_pid" ]; then
+        printf 'hook check: resolved pid %s is the launcher, not the talker\n' "$node_pid"
+        check_rc=1
+    fi
+
+    if [ "$check_rc" -eq 0 ]; then
+        if ! kill -0 "$node_pid" 2>/dev/null; then
+            printf 'hook check: talker pid %s exited before %s/%s/maps could be read\n' \
+                "$node_pid" "$proc_root" "$node_pid"
+            check_rc=1
+        fi
+    fi
+
+    if [ "$check_rc" -eq 0 ]; then
+        maps_file="$proc_root/$node_pid/maps"
+        if [ ! -r "$maps_file" ]; then
+            printf 'hook check: cannot read %s\n' "$maps_file"
+            check_rc=1
+        elif ! grep -Fq "$expected_hook" "$maps_file"; then
+            printf 'hook check: talker pid %s does not map %s in %s\n' \
+                "$node_pid" "$expected_hook" "$maps_file"
+            check_rc=1
+        fi
+        if ! grep -Eq "$hook_line" "$talker_log"; then
+            printf 'hook check: talker pid %s log has no "cerulion heap hook loaded ... won_malloc=1" line\n' \
+                "$node_pid"
+            check_rc=1
+        elif grep -q 'won_malloc=0' "$talker_log"; then
+            printf 'hook check: talker pid %s log reported won_malloc=0\n' "$node_pid"
+            check_rc=1
+        fi
+    fi
+
+    stop_ros2 "$hook_launcher_pid"
+    talker_pid=
+    rm -rf "$hook_tmp"
+    return "$check_rc"
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
+
 main_archive=${MAIN_ARCHIVE:?MAIN_ARCHIVE must name the Linux archive}
 humble_archive=${HUMBLE_ARCHIVE:?HUMBLE_ARCHIVE must name the Humble rmw archive}
 target=${TARGET:?TARGET must name the Linux target}
@@ -180,47 +403,6 @@ source /opt/ros/humble/setup.bash
 set -u
 [ "${ROS_DISTRO:-}" = humble ] || die "expected ROS_DISTRO=humble, got '${ROS_DISTRO:-}'"
 
-start_ros2() {
-    start_log=$1
-    shift
-    setsid cerulion ros2 run "$@" > "$start_log" 2>&1 &
-    started_pid=$!
-    start_tries=0
-    while :; do
-        start_pgid=$(ps -o pgid= -p "$started_pid" 2>/dev/null | tr -d ' ' || true)
-        [ "$start_pgid" != "$started_pid" ] || break
-        if [ -z "$start_pgid" ]; then
-            return 0
-        fi
-        [ "$start_tries" -lt 50 ] ||
-            die "launcher $started_pid never became its own process group leader"
-        sleep 0.1
-        start_tries=$((start_tries + 1))
-    done
-}
-
-group_alive() {
-    kill -0 -- "-$1" 2>/dev/null
-}
-
-stop_ros2() {
-    stop_pid=$1
-    [ -n "$stop_pid" ] || return 0
-    for stop_signal in INT TERM KILL; do
-        group_alive "$stop_pid" || break
-        kill "-$stop_signal" -- "-$stop_pid" 2>/dev/null || true
-        stop_waited=0
-        while group_alive "$stop_pid" && [ "$stop_waited" -lt "$stop_grace" ]; do
-            sleep 1
-            stop_waited=$((stop_waited + 1))
-        done
-    done
-    wait "$stop_pid" 2>/dev/null || true
-    if group_alive "$stop_pid"; then
-        die "process group $stop_pid survived SIGKILL"
-    fi
-}
-
 cleanup() {
     cleanup_status=$?
     trap - EXIT
@@ -234,21 +416,6 @@ cleanup() {
     exit "$cleanup_status"
 }
 trap cleanup EXIT
-
-wait_for_line() {
-    wait_file=$1
-    wait_pattern=$2
-    wait_deadline=$3
-    wait_elapsed=0
-    while [ "$wait_elapsed" -lt "$wait_deadline" ]; do
-        if grep -q -- "$wait_pattern" "$wait_file" 2>/dev/null; then
-            return 0
-        fi
-        sleep 1
-        wait_elapsed=$((wait_elapsed + 1))
-    done
-    return 1
-}
 
 # Step 4: the bundled Jazzy library must be refused on Humble, by name.
 stage="4 jazzy library refused on humble"
@@ -347,39 +514,18 @@ dump() {
 stage="6 heap hook loaded"
 hook="$humble_dir/libcerulion_heaphook.so"
 [ -f "$hook" ] || die "the Humble archive does not carry libcerulion_heaphook.so"
-hook_line='^cerulion heap hook loaded: abi v[0-9][0-9]* won_malloc=1$'
 
-# check_hook_loaded LIB_DIR LOG: run the talker with LIB_DIR and
-# CERULION_HEAPHOOK_DEBUG=1; pass only if it published and printed the hook's
-# load line with won_malloc=1.
-check_hook_loaded() {
-    hook_dir=$1
-    hook_log=$2
-    set +e
-    CERULION_LIB_DIR="$hook_dir" CERULION_HEAPHOOK_DEBUG=1 \
-        timeout 8 cerulion ros2 run demo_nodes_cpp talker > "$hook_log" 2>&1
-    hook_status=$?
-    set -e
-    pkill -KILL -f 'demo_nodes_cpp/talker' 2>/dev/null || true
-    if ! grep -q 'Publishing:' "$hook_log"; then
-        printf 'hook check: the talker did not publish (exit %s)\n' "$hook_status"
-        return 1
-    fi
-    if ! grep -Eq "$hook_line" "$hook_log"; then
-        printf 'hook check: no "cerulion heap hook loaded ... won_malloc=1" line (exit %s)\n' "$hook_status"
-        return 1
-    fi
-    return 0
-}
-
-if ! check_hook_loaded "$humble_dir" "$out/heaphook.log" | tee "$out/heaphook-result.txt"; then
-    dump "$out/heaphook.log"
+if ! check_hook_loaded "$humble_dir" "$out/heaphook.log" "$out/heaphook.talker.log" \
+    > "$out/heaphook-result.txt"; then
+    cat "$out/heaphook-result.txt" >&2
+    dump "$out/heaphook.log" "$out/heaphook.talker.log"
     die "the heap hook from the Humble archive was not reported loaded"
 fi
+cat "$out/heaphook-result.txt"
 grep -F 'auto-injecting the Cerulion heap hook' "$out/heaphook.log" |
     grep -F "$hook" > /dev/null ||
     die "the CLI did not preload the heap hook from the Humble archive"
-grep -E "$hook_line" "$out/heaphook.log" | sort -u | tee -a "$out/heaphook-result.txt"
+grep -E "$hook_line" "$out/heaphook.talker.log" | sort -u | tee -a "$out/heaphook-result.txt"
 
 # Negative control: the same assertion must fail without the hook.
 stage="6b heap hook check fails without the hook"
@@ -391,19 +537,21 @@ rm -f "$nohook_dir/libcerulion_heaphook.so"
 [ ! -e "$nohook_dir/libcerulion_heaphook.so" ] || die "could not remove the hook from $nohook_dir"
 rm -rf "${HOME:-/root}/.cerulion/ros2"
 set +e
-check_hook_loaded "$nohook_dir" "$out/heaphook-removed.log" | tee "$out/heaphook-removed-result.txt"
-nohook_check=${PIPESTATUS[0]}
+check_hook_loaded "$nohook_dir" "$out/heaphook-removed.log" "$out/heaphook-removed.talker.log" \
+    > "$out/heaphook-removed-result.txt"
+nohook_check=$?
 set -e
-if grep -q 'heap hook loaded' "$out/heaphook-removed.log"; then
-    dump "$out/heaphook-removed.log"
+cat "$out/heaphook-removed-result.txt"
+if grep -q 'heap hook loaded' "$out/heaphook-removed.log" "$out/heaphook-removed.talker.log"; then
+    dump "$out/heaphook-removed.log" "$out/heaphook-removed.talker.log"
     die "the hook reported loaded with libcerulion_heaphook.so removed from the Humble archive"
 fi
 if [ "$nohook_check" -eq 0 ]; then
-    dump "$out/heaphook-removed.log"
+    dump "$out/heaphook-removed.log" "$out/heaphook-removed.talker.log"
     die "the heap hook check passed with libcerulion_heaphook.so removed"
 fi
-grep -q 'Publishing:' "$out/heaphook-removed.log" || {
-    dump "$out/heaphook-removed.log"
+grep -q 'Publishing:' "$out/heaphook-removed.talker.log" || {
+    dump "$out/heaphook-removed.log" "$out/heaphook-removed.talker.log"
     die "without the hook the talker did not run, so the negative control proves nothing about the hook"
 }
 printf 'heap hook check fails as required with libcerulion_heaphook.so removed (the talker still ran)\n' |
@@ -517,28 +665,25 @@ fi
 setsid timeout 60 cerulion ros2 run --replay-deliveries "$dl_log" demo_nodes_cpp listener \
     > "$out/deliveries-replay.log" 2>&1 &
 listener_pid=$!
-if ! wait_for_line "$dl_log.verdict.json" '"verdict"' 50; then
+if ! wait_for_final_verdict "$dl_log.verdict.json" 50; then
     stop_ros2 "$listener_pid"
     listener_pid=
-    dump "$out/deliveries-replay.log"
-    die "the replay wrote no verdict file within 50s"
+    dump "$out/deliveries-replay.log" "$dl_log.verdict.json"
+    die "the replay did not write a final verdict within 50s"
 fi
 sleep 1
 stop_ros2 "$listener_pid"
 listener_pid=
 cp "$dl_log.verdict.json" "$out/deliveries-verdict.json"
 cat "$out/deliveries-verdict.json"
-verdict_field() {
-    sed -n "s/^ *\"$1\": \([^,]*\),*$/\1/p" "$out/deliveries-verdict.json" | tr -d ' '
-}
-verdict=$(verdict_field verdict)
-complete=$(verdict_field log_complete)
-units_recorded=$(verdict_field units_recorded)
-units_served=$(verdict_field units_served)
+verdict=$(read_verdict_field "$out/deliveries-verdict.json" verdict || true)
+complete=$(read_verdict_field "$out/deliveries-verdict.json" log_complete || true)
+units_recorded=$(read_verdict_field "$out/deliveries-verdict.json" units_recorded || true)
+units_served=$(read_verdict_field "$out/deliveries-verdict.json" units_served || true)
 replayed=$(grep -c 'I heard: \[Hello World: ' "$out/deliveries-replay.log" || true)
 printf 'replay verdict %s, log_complete %s, units recorded %s, served %s, replayed messages %s\n' \
     "$verdict" "$complete" "$units_recorded" "$units_served" "$replayed" | tee "$out/deliveries-result.txt"
-[ "$verdict" = '"identical"' ] || die "the delivery replay verdict is $verdict, not identical"
+[ "$verdict" = identical ] || die "the delivery replay verdict is $verdict, not identical"
 [ "$complete" = true ] || die "the delivery log is not complete (log_complete $complete)"
 [ -n "$units_recorded" ] && [ "$units_recorded" -gt 0 ] || die "the delivery log recorded no units"
 [ "$units_served" = "$units_recorded" ] ||
