@@ -50,6 +50,7 @@ jobs:
             python3 tools/scripts/check_added_lines.py --base origin/main
             bash tools/scripts/check_public_surface.sh
             bash tools/scripts/check_agents_md.sh
+            cargo check --keep-going --all-targets -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli
             cargo test --no-run -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli
           } 2>&1 | tee bench-logs/gate.log
 
@@ -198,7 +199,7 @@ jobs:
           # The named test must run and FAIL on the commit that adds it.
           expect_fail() {
             local dir=$1 log=$2 name=$3 extra=$4; shift 4
-            touch "$dir/crates/cerud/src/server.rs" "$dir/crates/cerulion_remoted/src/act_verbs.rs"
+            for f in crates/cerud/src/server.rs crates/cerud/src/verbs/mod.rs crates/cerulion_remoted/src/act_verbs.rs crates/cerulion_remoted/src/ops.rs; do [ -f "$dir/$f" ] && touch "$dir/$f"; done
             set +e
             (cd "$dir" && CARGO_TARGET_DIR="$FF_TARGET" cargo test "$@" "$name" -- --nocapture $extra) > "$log" 2>&1
             local status=$?
