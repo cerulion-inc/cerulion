@@ -4392,8 +4392,13 @@ fn a_trigger_between_registration_and_recheck_is_served() {
         let gc = rmw_create_guard_condition(context);
         let ws = rmw_create_wait_set(context, 4);
         let fired = test_seams::triggers_after_register_fired();
-        let state = (*gc).data as *const runtime::GuardConditionState;
-        let _arm = test_seams::TriggerAfterRegisterGuard::arm(state);
+        let g = gc as usize;
+        let _arm = test_seams::TriggerAfterRegisterGuard::arm(move || {
+            assert_eq!(
+                rmw_trigger_guard_condition(g as *mut ffi::rmw_guard_condition_t),
+                RMW_RET_OK
+            );
+        });
         let start = Instant::now();
         let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 5, nsec: 0 });
         assert_eq!(test_seams::triggers_after_register_fired() - fired, 1);

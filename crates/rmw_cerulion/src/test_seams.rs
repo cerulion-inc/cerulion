@@ -1054,23 +1054,29 @@ pub(crate) fn block_cap_override_ms() -> u64 {
     BLOCK_CAP_OVERRIDE_MS.load(Ordering::SeqCst)
 }
 
-/// A guard to trigger once, right after a wait registers on its guards and
-/// before it reads their flags again.
-static TRIGGER_AFTER_REGISTER: AtomicUsize = AtomicUsize::new(0);
+/// A trigger to run once, right after a wait registers on its guards and
+/// before it reads their flags again. The test supplies the trigger as a
+/// closure, so the seam itself reads no guard.
+static TRIGGER_AFTER_REGISTER: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 static TRIGGERS_AFTER_REGISTER_FIRED: AtomicU64 = AtomicU64::new(0);
 
 pub struct TriggerAfterRegisterGuard;
 
 impl TriggerAfterRegisterGuard {
-    pub fn arm(state: *const crate::runtime::GuardConditionState) -> Self {
-        TRIGGER_AFTER_REGISTER.store(state as usize, Ordering::SeqCst);
+    pub fn arm(trigger: impl FnOnce() + Send + 'static) -> Self {
+        *TRIGGER_AFTER_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(trigger));
         Self
     }
 }
 
 impl Drop for TriggerAfterRegisterGuard {
     fn drop(&mut self) {
-        TRIGGER_AFTER_REGISTER.store(0, Ordering::SeqCst);
+        *TRIGGER_AFTER_REGISTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1079,11 +1085,12 @@ pub fn triggers_after_register_fired() -> u64 {
 }
 
 pub(crate) fn maybe_trigger_guard_after_register() {
-    let p = TRIGGER_AFTER_REGISTER.swap(0, Ordering::SeqCst);
-    if p != 0 {
-        // SAFETY: the test keeps the guard condition alive while armed.
-        let state = unsafe { &*(p as *const crate::runtime::GuardConditionState) };
-        state.trigger();
+    let armed = TRIGGER_AFTER_REGISTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(trigger) = armed {
+        trigger();
         TRIGGERS_AFTER_REGISTER_FIRED.fetch_add(1, Ordering::SeqCst);
     }
 }
