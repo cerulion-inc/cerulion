@@ -19,9 +19,10 @@ jobs:
     timeout-minutes: 80
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         distro: [jazzy, humble]
-        machine: [0]
+        machine: [0, 1, 2, 3]
     container:
       image: ros:${{ matrix.distro }}-ros-base
       options: --shm-size=4g
@@ -139,7 +140,7 @@ jobs:
           gcc -shared -fPIC -O2 -o /tmp/libnofsync.so tools/ci/nav2-goal-repro/nofsync.c
           cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/repro-build -j
-      - name: Smoke skip-empty (2 pairs + 1 nofsync process)
+      - name: Full skip-empty (25 pairs + 5 nofsync processes)
         shell: bash
         run: |
           set -euo pipefail
@@ -147,12 +148,12 @@ jobs:
           ulimit -n 65536 || ulimit -n
           CERULION_EXTRA_LIB=/tmp/cer_fix/lib CERULION_SKIP_EMPTY_LIB=/tmp/cer_skip/lib NOFSYNC_SO=/tmp/libnofsync.so \
             python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/skip-empty-results \
-              --suite skip-empty --pairs 2 --nofsync-procs 1 --machine "${{ matrix.machine }}"
+              --suite skip-empty --pairs 25 --nofsync-procs 5 --machine "${{ matrix.machine }}"
           cat /tmp/skip-empty-results/manifest_m${{ matrix.machine }}.json
       - name: Upload results (even on timeout or failure)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-skip-empty-smoke-${{ matrix.distro }}-m${{ matrix.machine }}
+          name: nav2-skip-empty-full-${{ matrix.distro }}-m${{ matrix.machine }}
           path: /tmp/skip-empty-results
           retention-days: 3
