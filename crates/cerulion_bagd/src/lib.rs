@@ -7240,9 +7240,6 @@ struct WriterInit {
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
     schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
-    /// When true, hold the schema catalog attachment until file close / rotation
-    /// so deferred channel registrations can contribute their definitions first.
-    catalog_at_close: bool,
     ring_manifest_attachments: Vec<(String, Vec<u8>)>,
     attachments: Vec<(String, Vec<u8>)>,
     topic_names: Vec<String>,
@@ -7313,8 +7310,6 @@ struct WriterCore {
     /// This recording's pruned schema provenance, written into EVERY
     /// file (rotation included, so each is self-describing). Empty writes nothing.
     schema_catalog: Arc<cerulion_bag::BagSchemaCatalog>,
-    catalog_at_close: bool,
-    deferred_catalog_bytes: u64,
     /// Pre-serialized `(name, json)` trace-ring manifest attachments, written
     /// into EVERY file (including rotation siblings). Serialized once at spawn
     /// so this thread never touches drain-side state.
@@ -7511,26 +7506,6 @@ struct WriterCore {
 }
 
 impl WriterCore {
-    /// Count the deferred schema-catalog attachment bytes once per catalog
-    /// change so size-capped rotation reserves room before closing a file.
-    fn catalog_reservation(
-        catalog: &cerulion_bag::BagSchemaCatalog,
-        cap: Option<u64>,
-    ) -> Result<u64, BagdError> {
-        if cap.is_none() || catalog.is_empty() {
-            return Ok(0);
-        }
-        let framing = cerulion_bag::record::encode_attachment(
-            &mut Vec::new(),
-            0,
-            0,
-            cerulion_bag::SCHEMA_DOCS_ATTACHMENT,
-            cerulion_bag::SCHEMA_DOCS_MEDIA_TYPE,
-            &[],
-        );
-        Ok(framing as u64 + catalog.encode()?.len() as u64)
-    }
-
     /// Create the first bag file (ON the writer thread — the `BagWriter` never
     /// crosses the thread boundary), writing the ring-manifest + metadata
     /// attachments.
@@ -7557,12 +7532,7 @@ impl WriterCore {
         for (name, bytes) in &init.attachments {
             writer.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        let deferred_catalog_bytes = if init.catalog_at_close {
-            Self::catalog_reservation(&init.schema_catalog, init.size_cap_bytes)?
-        } else {
-            writer.write_schema_catalog(&init.schema_catalog)?;
-            0
-        };
+        writer.write_schema_catalog(&init.schema_catalog)?;
         tracing::info!(path = %display_bag_path(Some(&init.path), init.display_dir.as_deref()), file_index = 0u32, "bagd opened bag file");
         let ring_rank_bytes = init
             .rings
@@ -7587,8 +7557,6 @@ impl WriterCore {
             compression: init.compression,
             created_topics: init.created_topics,
             schema_catalog: init.schema_catalog,
-            catalog_at_close: init.catalog_at_close,
-            deferred_catalog_bytes,
             ring_manifest_attachments: init.ring_manifest_attachments,
             attachments: init.attachments,
             topic_names: init.topic_names,
@@ -7692,11 +7660,13 @@ impl WriterCore {
                 self.topic_names[*idx].clone_from(&topic.topic);
                 self.created_topics.push(topic.clone());
             }
-            if let Some(catalog) = &batch.catalog {
-                self.deferred_catalog_bytes =
-                    Self::catalog_reservation(catalog, self.size_cap_bytes)?;
-                self.schema_catalog.clone_from(catalog);
-            }
+        }
+        if let Some(catalog) = &batch.catalog {
+            // Write the fuller catalog immediately before the late topic's
+            // first message lands, so even an unfinalized (SIGKILL) file
+            // carries the definition.
+            self.writer.write_schema_catalog(catalog)?;
+            self.schema_catalog.clone_from(catalog);
         }
         // TEST SEAM: panic the writer thread mid-run — on the
         // second batch, once at least one has written — so the drain-side
@@ -8698,11 +8668,7 @@ impl WriterCore {
         // `chunk_max_bytes` (4 MiB), so testing durable bytes alone let a
         // size-capped recording run past its cap and never roll: MEASURED, a
         // 64 KiB cap produced ONE file instead of the expected several.
-        if self.writer.bytes_written()
-            + self.writer.open_chunk_bytes()
-            + self.deferred_catalog_bytes
-            < cap
-        {
+        if self.writer.bytes_written() + self.writer.open_chunk_bytes() < cap {
             return Ok(());
         }
         // Close the open chunk BEFORE rolling so the file that reaches the cap
@@ -8743,11 +8709,7 @@ impl WriterCore {
         for (name, bytes) in &self.attachments {
             next.write_attachment(name, attachment_media_type(name), 0, 0, bytes)?;
         }
-        if self.catalog_at_close {
-            self.writer.write_schema_catalog(&self.schema_catalog)?;
-        } else {
-            next.write_schema_catalog(&self.schema_catalog)?;
-        }
+        next.write_schema_catalog(&self.schema_catalog)?;
         // Reserved channel IDs follow initial user channels, which can grow
         // across rotations as deferred topics register.
         self.state_channel_id = next.state_channel_id();
@@ -8772,9 +8734,6 @@ impl WriterCore {
         coverage_bytes: &[u8],
         state_coverage_bytes: Option<&[u8]>,
     ) -> Result<(), BagdError> {
-        if self.catalog_at_close {
-            self.writer.write_schema_catalog(&self.schema_catalog)?;
-        }
         self.writer.write_attachment(
             RECORD_HEALTH_ATTACHMENT,
             "application/json",
@@ -10848,6 +10807,11 @@ struct Recorder {
     /// Deferred channel registrations waiting to enter the writer queue on
     /// the next batch (preserved across `TrySendError::Full` retries).
     pending_channels: Vec<(usize, TopicSchema)>,
+    /// Fuller schema catalog waiting to be appended to the bag before the
+    /// newly registered channel's first message (set only when a late topic
+    /// adds at least one new doc or hash binding; preserved across
+    /// `TrySendError::Full` retries).
+    pending_catalog: Option<Arc<cerulion_bag::BagSchemaCatalog>>,
     /// Count of taps in `self.taps` with `registered == false`. Zero in steady
     /// state so `prepare_deferred_channels` is an O(1) zero-alloc branch.
     unregistered_taps: usize,
@@ -12332,6 +12296,7 @@ impl Recorder {
             status_unavailable,
             writer_handle: None,
             pending_channels: Vec::new(),
+            pending_catalog: None,
             unregistered_taps: 0,
             resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             rings_unavailable,
@@ -14623,7 +14588,6 @@ impl Recorder {
             }
         }
         self.unregistered_taps = deferred_count;
-        let catalog_at_close = deferred_count > 0;
         // Resolve what this machine knows about the hashes it just
         // learned — name the "unknown" channels and prune the catalog down to the
         // closure these topics actually need.
@@ -14651,7 +14615,7 @@ impl Recorder {
         // The writer thread creates + owns the bag (the `!Send`
         // `BagWriter` never crosses the boundary). This is now the only
         // path.
-        self.spawn_writer_thread(topics, catalog_at_close)?;
+        self.spawn_writer_thread(topics)?;
         Ok(())
     }
 
@@ -14804,11 +14768,7 @@ impl Recorder {
     /// and owns it for the run's life. Opens the bounded drain→writer channel.
     /// Called ONCE, from [`Recorder::ensure_writer`] on the threaded path. From
     /// here `self.writer` stays `None` but the bag exists (`bag_exists()`).
-    fn spawn_writer_thread(
-        &mut self,
-        topics: Vec<TopicSchema>,
-        catalog_at_close: bool,
-    ) -> Result<(), BagdError> {
+    fn spawn_writer_thread(&mut self, topics: Vec<TopicSchema>) -> Result<(), BagdError> {
         // Pre-serialize the ring manifests so the writer thread never touches
         // the drain-owned `TraceRingConsumer`s (needed on every rotation file).
         // The bytes `RingIdentity::render` produced at setup,
@@ -14847,7 +14807,6 @@ impl Recorder {
             compression: self.cfg.compression,
             created_topics: topics,
             schema_catalog: self.resolved_catalog.clone(),
-            catalog_at_close,
             ring_manifest_attachments,
             attachments: self.cfg.attachments.clone(),
             topic_names: self.taps.iter().map(|t| t.topic.clone()).collect(),
@@ -14998,7 +14957,7 @@ impl Recorder {
             .as_ref()
             .map(|r| r.answers())
             .unwrap_or_default();
-        let mut extra = resolve_recording_schemas(
+        let extra = resolve_recording_schemas(
             self.cfg.schema_catalog.as_ref(),
             &answers,
             &mut topics,
@@ -15007,16 +14966,12 @@ impl Recorder {
         );
         if !extra.is_empty() {
             // The writer may still hold the preceding catalog Arc for an earlier file.
-            extra
-                .docs
-                .extend(self.resolved_catalog.docs.iter().cloned());
-            extra
-                .hashes
-                .extend(self.resolved_catalog.hashes.iter().cloned());
-            self.resolved_catalog = Arc::new(cerulion_bag::BagSchemaCatalog::new(
-                extra.docs,
-                extra.hashes,
-            ));
+            let mut merged = (*self.resolved_catalog).clone();
+            if merged.merge(extra) {
+                let arc = Arc::new(merged);
+                self.resolved_catalog = arc.clone();
+                self.pending_catalog = Some(arc);
+            }
         }
         self.pending_channels
             .extend(indices.into_iter().zip(topics));
@@ -15045,7 +15000,8 @@ impl Recorder {
     /// quiet (no-stall) run produces byte-identical bag content to the original
     /// inline path.
     fn flush_threaded(&mut self, blocking: bool) -> Result<(), BagdError> {
-        if !self.has_pending() && self.pending_channels.is_empty() {
+        if !self.has_pending() && self.pending_channels.is_empty() && self.pending_catalog.is_none()
+        {
             return Ok(());
         }
         self.prepare_deferred_channels(false);
@@ -15102,8 +15058,7 @@ impl Recorder {
         // per-flush clone of the vector.
         let batch = WriteBatch {
             per_tap,
-            catalog: (!self.pending_channels.is_empty() && !self.resolved_catalog.is_empty())
-                .then(|| self.resolved_catalog.clone()),
+            catalog: self.pending_catalog.take(),
             registrations: std::mem::take(&mut self.pending_channels),
             catch_up,
         };
@@ -15145,6 +15100,7 @@ impl Recorder {
                         unreachable!("non-blocking flush only sends WriterMsg::Batch");
                     };
                     self.pending_channels = returned.registrations;
+                    self.pending_catalog = returned.catalog;
                     for (i, samples) in returned.per_tap.into_iter().enumerate() {
                         // Every restored frame was HARVESTED
                         // before the flush attempted it (the window harvests each
@@ -15216,9 +15172,10 @@ impl Recorder {
                 // `_` drops the returned batch, releasing its SHM borrows (the
                 // force-drop A/B control OR a disconnected/dead writer).
                 Err(TrySendError::Full(msg)) => {
-                    // Forced frame drop drops frames, never channel registrations.
+                    // Forced frame drop drops frames, never channel registrations or catalog updates.
                     if let WriterMsg::Batch(returned) = msg {
                         self.pending_channels = returned.registrations;
+                        self.pending_catalog = returned.catalog;
                     }
                     (false, false)
                 }
@@ -20252,6 +20209,7 @@ impl Recorder {
             status_unavailable: false,
             writer_handle: None,
             pending_channels: Vec::new(),
+            pending_catalog: None,
             unregistered_taps: 0,
             resolved_catalog: Arc::new(cerulion_bag::BagSchemaCatalog::empty()),
             state_rings: Vec::new(),

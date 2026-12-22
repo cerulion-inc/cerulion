@@ -826,3 +826,69 @@ fn two_migrations_are_byte_identical_and_the_output_is_a_fixed_point() {
     let again = refusal(&a, dir.path());
     assert!(again.contains("nothing to migrate"), "{again}");
 }
+
+/// When an input bag carries multiple `__cerulion/schemas.json` copies (early
+/// copy + fuller late copy), `bag migrate` preserves and remaps every
+/// definition across both copies.
+#[test]
+fn migrate_preserves_and_remaps_early_and_late_schema_catalog_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = Chan {
+        topic: "/outer",
+        name: "unknown",
+        current: outer_hash(true),
+        recorded: outer_hash(false),
+    };
+    let chans: &[&Chan] = &[&IMU, &outer];
+    let path = dir.path().join("multi_cat_current.mcap");
+    let schemas: Vec<TopicSchema> = chans
+        .iter()
+        .map(|c| TopicSchema {
+            topic: c.topic.into(),
+            schema_name: c.name.into(),
+            schema_hash: c.current,
+            wire_fixed_size: 0,
+        })
+        .collect();
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &schemas).unwrap();
+    // Early copy: only /imu binding.
+    let early = BagSchemaCatalog::new(
+        vec![],
+        vec![SchemaHashName {
+            schema_hash: IMU.recorded,
+            qualified: IMU.name.into(),
+        }],
+    );
+    w.write_schema_catalog(&early).unwrap();
+    let f0 = frame(IMU.current, 1, 100, &[1, 2]);
+    w.write_message(IMU.topic, 1, 100, 100, &[&f0]).unwrap();
+    // Late copy: custom outer type doc + its earlier hash binding.
+    let late = outer_catalog(outer.recorded);
+    w.write_schema_catalog(&late).unwrap();
+    let f1 = frame(outer.current, 1, 200, &[3, 4]);
+    w.write_message(outer.topic, 1, 200, 200, &[&f1]).unwrap();
+    w.finalize().unwrap();
+
+    let mut remap = BTreeMap::new();
+    for c in chans {
+        if c.current != c.recorded {
+            remap.insert(c.topic.to_string(), c.recorded);
+        }
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let recorded_bytes = restamp_bag_with_earlier_hash_editing(&bytes, &remap, |_, _| {});
+    let input = dir.path().join("multi_cat_earlier.mcap");
+    std::fs::write(&input, recorded_bytes).unwrap();
+
+    let out = dir.path().join("multi_cat_migrated.mcap");
+    migrate(&input, &out).expect("migrate succeeds on multi-copy catalog");
+
+    let reader = BagReader::open(&out).unwrap();
+    let cat = reader
+        .schema_catalog()
+        .expect("migrated bag must preserve merged schema catalog");
+    assert_eq!(cat.name_for_hash(IMU.current), Some(IMU.name));
+    assert_eq!(cat.name_for_hash(outer.current), Some("acme/Outer"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Outer"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/Inner"));
+}

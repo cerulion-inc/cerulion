@@ -284,3 +284,145 @@ fn two_runs_carrying_the_same_catalog_are_byte_identical() {
         "the schema attachment must be byte-deterministic like the rest of the bag"
     );
 }
+
+#[test]
+fn schema_catalog_merges_multiple_copies_in_file_order_including_unfinalized() {
+    let dir = tempdir();
+    let path = dir.join("multi.mcap");
+    let payload: Vec<u8> = vec![0x5Au8; 16];
+
+    let early = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "go/Bms".into(),
+            encoding: SchemaEncoding::Msg,
+            text: BMS_TEXT.into(),
+            deps: vec![],
+        }],
+        vec![SchemaHashName {
+            schema_hash: BMS_HASH,
+            qualified: "go/Bms".into(),
+        }],
+    );
+    let late = BagSchemaCatalog::new(
+        vec![SchemaDoc {
+            qualified: "go/LowState".into(),
+            encoding: SchemaEncoding::Msg,
+            text: LOWSTATE_TEXT.into(),
+            deps: vec!["go/Bms".into()],
+        }],
+        vec![SchemaHashName {
+            schema_hash: LOWSTATE_HASH,
+            qualified: "go/LowState".into(),
+        }],
+    );
+
+    let mut w = BagWriter::create(&path, BagWriterConfig::default(), &topics()).unwrap();
+    w.write_schema_catalog(&early).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w.write_schema_catalog(&late).unwrap();
+    w.write_chunk(|c| c.write_message("/lowstate", 1, 200, 200, &[&payload[..]]))
+        .unwrap();
+
+    // Snapshot BEFORE finalize (simulating SIGKILL / unfinalized file):
+    // BagReader::schema_catalog() must still merge both copies via the
+    // data-section scan fallback.
+    let unfinalized_path = dir.join("multi_unfinalized.mcap");
+    std::fs::copy(&path, &unfinalized_path).unwrap();
+    let unfinalized_reader = BagReader::open(&unfinalized_path).unwrap();
+    let got_unfinalized = unfinalized_reader
+        .schema_catalog()
+        .expect("unfinalized bag must merge both schema catalog copies");
+    assert_eq!(got_unfinalized, oracle());
+
+    // Finalized bag: BagReader::schema_catalog() merges every copy from the
+    // summary attachment index.
+    w.finalize().unwrap();
+    let reader = BagReader::open(&path).unwrap();
+    let copies: Vec<_> = reader
+        .attachments()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.name == SCHEMA_DOCS_ATTACHMENT)
+        .collect();
+    assert_eq!(copies.len(), 2, "precondition: two catalog copies on disk");
+    let got = reader
+        .schema_catalog()
+        .expect("finalized bag must merge both schema catalog copies");
+    assert_eq!(got, oracle());
+}
+
+#[test]
+fn schema_catalog_skips_corrupt_or_future_copies_without_losing_valid_ones() {
+    let dir = tempdir();
+    let payload: Vec<u8> = vec![0x3Cu8; 16];
+    let valid = oracle();
+    let future_bytes = {
+        let mut v: serde_json::Value = serde_json::from_slice(&valid.encode().unwrap()).unwrap();
+        v["version"] = serde_json::json!(cerulion_bag::SCHEMA_CATALOG_VERSION + 1);
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    // 1. Corrupt first + valid second -> preserves valid second.
+    let p1 = dir.join("corrupt_first.mcap");
+    let mut w1 = BagWriter::create(&p1, BagWriterConfig::default(), &topics()).unwrap();
+    w1.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        b"not json",
+    )
+    .unwrap();
+    w1.write_schema_catalog(&valid).unwrap();
+    w1.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w1.finalize().unwrap();
+    assert_eq!(
+        BagReader::open(&p1).unwrap().schema_catalog(),
+        Some(valid.clone()),
+        "a corrupt first copy must not shadow a valid second copy"
+    );
+
+    // 2. Valid first + future-version second -> preserves valid first.
+    let p2 = dir.join("corrupt_second.mcap");
+    let mut w2 = BagWriter::create(&p2, BagWriterConfig::default(), &topics()).unwrap();
+    w2.write_schema_catalog(&valid).unwrap();
+    w2.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        &future_bytes,
+    )
+    .unwrap();
+    w2.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w2.finalize().unwrap();
+    assert_eq!(
+        BagReader::open(&p2).unwrap().schema_catalog(),
+        Some(valid),
+        "a future-version second copy must not lose definitions from a valid first copy"
+    );
+
+    // 3. All copies corrupt/future -> None.
+    let p3 = dir.join("all_corrupt.mcap");
+    let mut w3 = BagWriter::create(&p3, BagWriterConfig::default(), &topics()).unwrap();
+    w3.write_attachment(SCHEMA_DOCS_ATTACHMENT, "application/json", 0, 0, b"bad")
+        .unwrap();
+    w3.write_attachment(
+        SCHEMA_DOCS_ATTACHMENT,
+        "application/json",
+        0,
+        0,
+        &future_bytes,
+    )
+    .unwrap();
+    w3.write_chunk(|c| c.write_message("/lowstate", 0, 100, 100, &[&payload[..]]))
+        .unwrap();
+    w3.finalize().unwrap();
+    assert!(
+        BagReader::open(&p3).unwrap().schema_catalog().is_none(),
+        "when every catalog copy is unreadable, schema_catalog() answers None"
+    );
+}

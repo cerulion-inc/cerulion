@@ -738,3 +738,767 @@ fn duplicate_quiet_topic_rejected_without_overwriting_existing_file() {
     cleanup(&out);
     let _ = std::fs::remove_file(&ready);
 }
+
+// ============================================================================
+// 7. Real SIGKILL subprocess tests + late custom type + rotation single-copy
+//    catalog + duplicate publishing topic sha256 preservation.
+// ============================================================================
+
+const EARLY_CUSTOM_HASH: u64 = 0xCAFE_1111_0000_0001;
+const LATE_CUSTOM_HASH: u64 = 0xCAFE_2222_0000_0002;
+
+fn custom_two_type_catalog() -> BagSchemaCatalog {
+    use cerulion_core::{SchemaDoc, SchemaEncoding, SchemaHashName};
+    BagSchemaCatalog::new(
+        vec![
+            SchemaDoc {
+                qualified: "acme/EarlySensor".into(),
+                encoding: SchemaEncoding::Msg,
+                text: "uint32 seq\nfloat32 val\n".into(),
+                deps: vec![],
+            },
+            SchemaDoc {
+                qualified: "acme/LateSensor".into(),
+                encoding: SchemaEncoding::Msg,
+                text: "int64 stamp\nfloat64 reading\n".into(),
+                deps: vec![],
+            },
+        ],
+        vec![
+            SchemaHashName {
+                schema_hash: EARLY_CUSTOM_HASH,
+                qualified: "acme/EarlySensor".into(),
+            },
+            SchemaHashName {
+                schema_hash: LATE_CUSTOM_HASH,
+                qualified: "acme/LateSensor".into(),
+            },
+        ],
+    )
+}
+
+/// Child-process entry point for the real SIGKILL subprocess tests below.
+/// Never runs as part of the normal suite (`#[ignore]`); spawned by parent
+/// tests via `std::env::current_exe()`.
+#[test]
+#[ignore]
+fn sigkill_recorder_subprocess_entry() {
+    let Ok(iox2_json) = std::env::var("BAGD_SIGKILL_IOX2_JSON") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("BAGD_SIGKILL_OUT").expect("OUT"));
+    let ready = std::path::PathBuf::from(std::env::var("BAGD_SIGKILL_READY").expect("READY"));
+    let topics_raw = std::env::var("BAGD_SIGKILL_TOPICS").expect("TOPICS");
+    let cat_path = std::env::var("BAGD_SIGKILL_CATALOG_PATH").expect("CATALOG_PATH");
+    let schema_wait_ms: u64 = std::env::var("BAGD_SIGKILL_SCHEMA_WAIT_MS")
+        .expect("SCHEMA_WAIT_MS")
+        .parse()
+        .expect("u64 schema_wait_ms");
+
+    let config = cerulion_core::TransportConfig {
+        node_name: "cerulion_bagd_sigkill_child".into(),
+        clock: Arc::new(cerulion_core::VirtualClock::new()),
+        subscriber_buffer_size: 16,
+        network: None,
+    };
+    let mgr = TransportManager::init_with_ix_config_json(config, &iox2_json)
+        .expect("child init_with_ix_config_json");
+    let taps: Vec<TapSpec> = topics_raw
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(TapSpec::attach)
+        .collect();
+    let cat_bytes = std::fs::read(&cat_path).expect("read catalog file");
+    let catalog = BagSchemaCatalog::decode(&cat_bytes).expect("decode catalog");
+
+    let mut cfg = test_cfg(out, taps, ready);
+    cfg.schema_wait = Duration::from_millis(schema_wait_ms);
+    cfg.chunk_max_bytes = 1;
+    cfg.schema_catalog = Some(catalog);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _ = run_bagd(mgr, cfg, shutdown);
+}
+
+fn spawn_sigkill_child(
+    iox2_json: &str,
+    out: &std::path::Path,
+    ready: &std::path::Path,
+    topics: &[&str],
+    cat_path: &std::path::Path,
+    schema_wait_ms: u64,
+) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "sigkill_recorder_subprocess_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("BAGD_SIGKILL_IOX2_JSON", iox2_json)
+        .env("BAGD_SIGKILL_OUT", out)
+        .env("BAGD_SIGKILL_READY", ready)
+        .env("BAGD_SIGKILL_TOPICS", topics.join(","))
+        .env("BAGD_SIGKILL_CATALOG_PATH", cat_path)
+        .env("BAGD_SIGKILL_SCHEMA_WAIT_MS", schema_wait_ms.to_string())
+        .spawn()
+        .expect("spawn bagd sigkill child")
+}
+
+/// Inspect channels, message counts, and whether a schema catalog carrying
+/// `acme/LateSensor` appeared before the first message on `late_topic`.
+struct LinearScanReport {
+    channels: std::collections::BTreeMap<String, String>,
+    msg_counts: std::collections::BTreeMap<String, usize>,
+    catalog_precedes_first_late_msg: Option<bool>,
+}
+
+fn scan_unfinalized_or_finalized(
+    path: &std::path::Path,
+    late_topic: Option<&str>,
+) -> LinearScanReport {
+    let bytes = std::fs::read(path).expect("read bag bytes");
+    let linear = mcap::read::LinearReader::new_with_options(
+        &bytes,
+        mcap::read::Options::IgnoreEndMagic.into(),
+    )
+    .expect("linear reader");
+    let mut schemas = std::collections::BTreeMap::<u16, String>::new();
+    let mut channel_id_to_topic = std::collections::BTreeMap::<u16, String>::new();
+    let mut channels = std::collections::BTreeMap::<String, String>::new();
+    let mut msg_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut saw_late_catalog = false;
+    let mut catalog_precedes_first_late_msg = None;
+
+    for rec in linear {
+        match rec {
+            Ok(mcap::records::Record::Schema { header, .. }) => {
+                schemas.insert(header.id, header.name);
+            }
+            Ok(mcap::records::Record::Channel(ch)) => {
+                let sname = schemas.get(&ch.schema_id).cloned().unwrap_or_default();
+                channel_id_to_topic.insert(ch.id, ch.topic.clone());
+                channels.insert(ch.topic, sname);
+            }
+            Ok(mcap::records::Record::Attachment { header, data, .. }) => {
+                if header.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT {
+                    if let Ok(cat) = BagSchemaCatalog::decode(&data) {
+                        if cat.docs.iter().any(|d| d.qualified == "acme/LateSensor") {
+                            saw_late_catalog = true;
+                        }
+                    }
+                }
+            }
+            Ok(mcap::records::Record::Message { header, .. }) => {
+                if let Some(topic) = channel_id_to_topic.get(&header.channel_id) {
+                    *msg_counts.entry(topic.clone()).or_insert(0) += 1;
+                    if late_topic == Some(topic.as_str())
+                        && catalog_precedes_first_late_msg.is_none()
+                    {
+                        catalog_precedes_first_late_msg = Some(saw_late_catalog);
+                    }
+                }
+            }
+            Ok(mcap::records::Record::Chunk { data, .. }) => {
+                let mut pos = 0usize;
+                while pos + 9 <= data.len() {
+                    let opcode = data[pos];
+                    let len =
+                        u64::from_le_bytes(data[pos + 1..pos + 9].try_into().unwrap()) as usize;
+                    let body_start = pos + 9;
+                    let Some(body_end) = body_start.checked_add(len) else {
+                        break;
+                    };
+                    if body_end > data.len() {
+                        break;
+                    }
+                    pos = body_end;
+                    if let Ok(mcap::records::Record::Message { header, .. }) =
+                        mcap::parse_record(opcode, &data[body_start..body_end])
+                    {
+                        if let Some(topic) = channel_id_to_topic.get(&header.channel_id) {
+                            *msg_counts.entry(topic.clone()).or_insert(0) += 1;
+                            if late_topic == Some(topic.as_str())
+                                && catalog_precedes_first_late_msg.is_none()
+                            {
+                                catalog_precedes_first_late_msg = Some(saw_late_catalog);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    LinearScanReport {
+        channels,
+        msg_counts,
+        catalog_precedes_first_late_msg,
+    }
+}
+
+#[test]
+fn sigkill_busy_custom_and_late_custom_after_both_sent() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (mgr, iox2_json) = make_manager_with_json(16);
+    let topic_busy = unique_topic("sigkill_both_busy");
+    let topic_late = unique_topic("sigkill_both_late");
+    let out = unique_out("sigkill_both");
+    let ready = unique_out("sigkill_both_ready");
+    let cat_path = unique_out("sigkill_both_cat");
+    std::fs::write(&cat_path, custom_two_type_catalog().encode().unwrap()).unwrap();
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let mut pub_late = publisher(&mgr, &topic_late, 256);
+
+    let mut child = spawn_sigkill_child(
+        &iox2_json,
+        &out,
+        &ready,
+        &[&topic_busy, &topic_late],
+        &cat_path,
+        250,
+    );
+    assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready file");
+    settle();
+
+    // Publish busy frames and wait until bag is created + busy frames are on disk.
+    for seq in 0..3u32 {
+        let f = build_frame(
+            EARLY_CUSTOM_HASH,
+            seq,
+            1_000 + u64::from(seq) * 100,
+            &[1; 8],
+        );
+        pub_busy.publish_raw(&f).unwrap();
+    }
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 3, LIVENESS_CEILING),
+        "busy frames did not flush before late topic"
+    );
+
+    // Now the late custom topic speaks for the first time.
+    for seq in 0..2u32 {
+        let f = build_frame(
+            LATE_CUSTOM_HASH,
+            seq,
+            5_000 + u64::from(seq) * 100,
+            &[2; 16],
+        );
+        pub_late.publish_raw(&f).unwrap();
+    }
+    assert!(
+        wait_for_topic_frames(&out, &topic_late, 2, LIVENESS_CEILING),
+        "late frames did not flush before SIGKILL"
+    );
+
+    // Hard SIGKILL the recorder child process.
+    child.kill().expect("SIGKILL child");
+    let status = child.wait().expect("reap child");
+    assert_eq!(status.signal(), Some(9), "child must die from SIGKILL");
+
+    let reader = BagReader::open(&out).expect("open SIGKILL bag");
+    let (_, completeness) = reader.recover_messages().expect("recover messages");
+    assert!(
+        !completeness.is_finalized(),
+        "SIGKILL bag must be unfinalized"
+    );
+
+    let cat = reader
+        .schema_catalog()
+        .expect("SIGKILL bag must carry merged early + late schema catalog");
+    assert_eq!(
+        cat.name_for_hash(EARLY_CUSTOM_HASH),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(cat.name_for_hash(LATE_CUSTOM_HASH), Some("acme/LateSensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/EarlySensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/LateSensor"));
+
+    let scan = scan_unfinalized_or_finalized(&out, Some(&topic_late));
+    assert_eq!(
+        scan.channels.get(&topic_busy).map(String::as_str),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(
+        scan.channels.get(&topic_late).map(String::as_str),
+        Some("acme/LateSensor")
+    );
+    assert_eq!(scan.msg_counts.get(&topic_busy).copied().unwrap_or(0), 3);
+    assert_eq!(scan.msg_counts.get(&topic_late).copied().unwrap_or(0), 2);
+    assert_eq!(
+        scan.catalog_precedes_first_late_msg,
+        Some(true),
+        "fuller schema catalog must precede late topic's first message on disk"
+    );
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&cat_path);
+}
+
+#[test]
+fn sigkill_busy_custom_and_late_topic_before_late_sends() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (mgr, iox2_json) = make_manager_with_json(16);
+    let topic_busy = unique_topic("sigkill_before_busy");
+    let topic_late = unique_topic("sigkill_before_late");
+    let out = unique_out("sigkill_before");
+    let ready = unique_out("sigkill_before_ready");
+    let cat_path = unique_out("sigkill_before_cat");
+    std::fs::write(&cat_path, custom_two_type_catalog().encode().unwrap()).unwrap();
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let _pub_late = publisher(&mgr, &topic_late, 256);
+
+    let mut child = spawn_sigkill_child(
+        &iox2_json,
+        &out,
+        &ready,
+        &[&topic_busy, &topic_late],
+        &cat_path,
+        250,
+    );
+    assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready file");
+    settle();
+
+    for seq in 0..3u32 {
+        let f = build_frame(
+            EARLY_CUSTOM_HASH,
+            seq,
+            1_000 + u64::from(seq) * 100,
+            &[3; 8],
+        );
+        pub_busy.publish_raw(&f).unwrap();
+    }
+    assert!(
+        wait_for_topic_frames(&out, &topic_busy, 3, LIVENESS_CEILING),
+        "busy frames did not flush before SIGKILL"
+    );
+
+    child.kill().expect("SIGKILL child");
+    let status = child.wait().expect("reap child");
+    assert_eq!(status.signal(), Some(9), "child must die from SIGKILL");
+
+    let reader = BagReader::open(&out).expect("open SIGKILL bag");
+    let (_, completeness) = reader.recover_messages().expect("recover messages");
+    assert!(
+        !completeness.is_finalized(),
+        "SIGKILL bag must be unfinalized"
+    );
+
+    // Busy custom type definition MUST already be in __cerulion/schemas.json
+    // even though the quiet topic never spoke and finalize never ran.
+    let cat = reader
+        .schema_catalog()
+        .expect("SIGKILL bag must already carry busy custom type schema catalog");
+    assert_eq!(
+        cat.name_for_hash(EARLY_CUSTOM_HASH),
+        Some("acme/EarlySensor")
+    );
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/EarlySensor"));
+
+    let scan = scan_unfinalized_or_finalized(&out, None);
+    assert_eq!(
+        scan.channels.get(&topic_busy).map(String::as_str),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(scan.msg_counts.get(&topic_busy).copied().unwrap_or(0), 3);
+    assert!(
+        !scan.channels.contains_key(&topic_late),
+        "SIGKILL bag must not list a quiet topic that never sent: {:?}",
+        scan.channels
+    );
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&cat_path);
+}
+
+#[test]
+fn sigkill_both_busy_custom_topics_killed_partway() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (mgr, iox2_json) = make_manager_with_json(16);
+    let topic_a = unique_topic("sigkill_partway_a");
+    let topic_b = unique_topic("sigkill_partway_b");
+    let out = unique_out("sigkill_partway");
+    let ready = unique_out("sigkill_partway_ready");
+    let cat_path = unique_out("sigkill_partway_cat");
+    std::fs::write(&cat_path, custom_two_type_catalog().encode().unwrap()).unwrap();
+
+    let mut pub_a = publisher(&mgr, &topic_a, 256);
+    let mut pub_b = publisher(&mgr, &topic_b, 256);
+
+    let mut child = spawn_sigkill_child(
+        &iox2_json,
+        &out,
+        &ready,
+        &[&topic_a, &topic_b],
+        &cat_path,
+        250,
+    );
+    assert!(wait_for_file(&ready, LIVENESS_CEILING), "ready file");
+    settle();
+
+    for seq in 0..4u32 {
+        let fa = build_frame(
+            EARLY_CUSTOM_HASH,
+            seq,
+            1_000 + u64::from(seq) * 100,
+            &[4; 8],
+        );
+        let fb = build_frame(
+            LATE_CUSTOM_HASH,
+            seq,
+            1_050 + u64::from(seq) * 100,
+            &[5; 16],
+        );
+        pub_a.publish_raw(&fa).unwrap();
+        pub_b.publish_raw(&fb).unwrap();
+    }
+    assert!(wait_for_topic_frames(&out, &topic_a, 4, LIVENESS_CEILING));
+    assert!(wait_for_topic_frames(&out, &topic_b, 4, LIVENESS_CEILING));
+
+    child.kill().expect("SIGKILL child");
+    let status = child.wait().expect("reap child");
+    assert_eq!(status.signal(), Some(9), "child must die from SIGKILL");
+
+    let reader = BagReader::open(&out).expect("open SIGKILL bag");
+    let (_, completeness) = reader.recover_messages().expect("recover messages");
+    assert!(!completeness.is_finalized());
+
+    let cat = reader
+        .schema_catalog()
+        .expect("SIGKILL bag must carry both custom definitions");
+    assert_eq!(
+        cat.name_for_hash(EARLY_CUSTOM_HASH),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(cat.name_for_hash(LATE_CUSTOM_HASH), Some("acme/LateSensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/EarlySensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/LateSensor"));
+
+    let scan = scan_unfinalized_or_finalized(&out, None);
+    assert_eq!(
+        scan.channels.get(&topic_a).map(String::as_str),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(
+        scan.channels.get(&topic_b).map(String::as_str),
+        Some("acme/LateSensor")
+    );
+    assert_eq!(scan.msg_counts.get(&topic_a).copied().unwrap_or(0), 4);
+    assert_eq!(scan.msg_counts.get(&topic_b).copied().unwrap_or(0), 4);
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_file(&cat_path);
+}
+
+#[test]
+fn late_custom_type_on_normally_closed_bag_writes_definition_before_first_message() {
+    let mgr = make_manager(16);
+    let topic_busy = unique_topic("late_custom_busy");
+    let topic_late = unique_topic("late_custom_late");
+    let out = unique_out("late_custom_closed");
+    let ready = unique_out("late_custom_closed_ready");
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 256);
+    let mut pub_late = publisher(&mgr, &topic_late, 256);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_busy), TapSpec::attach(&topic_late)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(250);
+    cfg.chunk_max_bytes = 1;
+    cfg.schema_catalog = Some(custom_two_type_catalog());
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let _stop = ShutdownOnDrop(shutdown.clone());
+
+    assert!(wait_for_file(&ready, LIVENESS_CEILING));
+    settle();
+
+    let f0 = build_frame(EARLY_CUSTOM_HASH, 0, 1_000, &[1; 8]);
+    pub_busy.publish_raw(&f0).unwrap();
+    assert!(wait_for_topic_frames(
+        &out,
+        &topic_busy,
+        1,
+        LIVENESS_CEILING
+    ));
+
+    let f1 = build_frame(LATE_CUSTOM_HASH, 0, 5_000, &[2; 16]);
+    pub_late.publish_raw(&f1).unwrap();
+    assert!(wait_for_topic_frames(
+        &out,
+        &topic_late,
+        1,
+        LIVENESS_CEILING
+    ));
+
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = handle.join().unwrap().unwrap();
+    assert_eq!(summary.messages, 2);
+
+    let reader = BagReader::open(&out).unwrap();
+    let cat = reader
+        .schema_catalog()
+        .expect("closed bag must carry merged early + late custom catalog");
+    assert_eq!(
+        cat.name_for_hash(EARLY_CUSTOM_HASH),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(cat.name_for_hash(LATE_CUSTOM_HASH), Some("acme/LateSensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/EarlySensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/LateSensor"));
+
+    let scan = scan_unfinalized_or_finalized(&out, Some(&topic_late));
+    assert_eq!(
+        scan.catalog_precedes_first_late_msg,
+        Some(true),
+        "fuller schema catalog must precede late topic's first message in finalized bag"
+    );
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}
+
+#[test]
+fn rotation_keeps_early_and_late_catalog_definitions_in_single_copy_on_rotated_file() {
+    let mgr = make_manager(32);
+    let topic_busy = unique_topic("rot_cat_busy");
+    let topic_late = unique_topic("rot_cat_late");
+    let out = unique_out("rot_cat");
+    let ready = unique_out("rot_cat_ready");
+
+    let mut pub_busy = publisher(&mgr, &topic_busy, 4096);
+    let mut pub_late = publisher(&mgr, &topic_late, 4096);
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_busy), TapSpec::attach(&topic_late)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(250);
+    cfg.chunk_max_bytes = 1;
+    // Small size cap so publishing after late registration triggers rotation.
+    cfg.size_cap_bytes = Some(4096);
+    cfg.schema_catalog = Some(custom_two_type_catalog());
+
+    let handle = spawn_bagd(mgr.clone(), cfg, shutdown.clone());
+    let _stop = ShutdownOnDrop(shutdown.clone());
+
+    assert!(wait_for_file(&ready, LIVENESS_CEILING));
+    settle();
+
+    // Early frame opens file 0 with only the busy topic's schema.
+    let f0 = build_frame(EARLY_CUSTOM_HASH, 0, 1_000, &[0xAA; 64]);
+    pub_busy.publish_raw(&f0).unwrap();
+    assert!(wait_for_topic_frames(
+        &out,
+        &topic_busy,
+        1,
+        LIVENESS_CEILING
+    ));
+
+    // Late topic registers and appends the fuller catalog on file 0.
+    let f_late = build_frame(LATE_CUSTOM_HASH, 0, 2_000, &[0xBB; 64]);
+    pub_late.publish_raw(&f_late).unwrap();
+    assert!(wait_for_topic_frames(
+        &out,
+        &topic_late,
+        1,
+        LIVENESS_CEILING
+    ));
+
+    // Push enough payload to force rotation into file 1.
+    for seq in 1..20u32 {
+        let f = build_frame(
+            EARLY_CUSTOM_HASH,
+            seq,
+            3_000 + u64::from(seq) * 100,
+            &[0xCC; 512],
+        );
+        pub_busy.publish_raw(&f).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    shutdown.store(true, Ordering::Relaxed);
+    let summary = handle.join().unwrap().unwrap();
+    assert!(
+        summary.bag_paths.len() >= 2,
+        "expected rotation into >= 2 files, got {:?}",
+        summary.bag_paths
+    );
+
+    // The rotated file (file 1) must have ONE cumulative catalog copy holding
+    // BOTH early and late definitions.
+    let rotated_reader = BagReader::open(&summary.bag_paths[1]).unwrap();
+    let catalog_copies: Vec<_> = rotated_reader
+        .attachments()
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.name == cerulion_bag::SCHEMA_DOCS_ATTACHMENT)
+        .collect();
+    assert_eq!(
+        catalog_copies.len(),
+        1,
+        "rotated file must start with exactly ONE cumulative catalog copy, got {}",
+        catalog_copies.len()
+    );
+    let cat = rotated_reader
+        .schema_catalog()
+        .expect("rotated file must carry merged schema catalog");
+    assert_eq!(
+        cat.name_for_hash(EARLY_CUSTOM_HASH),
+        Some("acme/EarlySensor")
+    );
+    assert_eq!(cat.name_for_hash(LATE_CUSTOM_HASH), Some("acme/LateSensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/EarlySensor"));
+    assert!(cat.docs.iter().any(|d| d.qualified == "acme/LateSensor"));
+
+    for p in &summary.bag_paths {
+        cleanup(p);
+    }
+    let _ = std::fs::remove_file(&ready);
+}
+
+/// Minimal FIPS 180-4 SHA-256 for asserting an existing destination file is
+/// untouched without adding a dev-dependency.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn duplicate_publishing_topic_rejected_without_touching_existing_file() {
+    let mgr = make_manager(16);
+    let topic_dup = unique_topic("dup_publishing");
+    let out = unique_out("dup_publishing");
+    let ready = unique_out("dup_publishing_ready");
+
+    let mut pub_dup = publisher(&mgr, &topic_dup, 256);
+
+    let sentinel = b"existing-bag-file-must-stay-byte-identical-on-duplicate-topic";
+    std::fs::write(&out, sentinel).expect("write sentinel");
+    let hash_before = sha256(&std::fs::read(&out).expect("read sentinel before"));
+
+    let stop_pub = Arc::new(AtomicBool::new(false));
+    let stop_pub_bg = stop_pub.clone();
+    let pub_thread = std::thread::spawn(move || {
+        let mut seq = 0u32;
+        while !stop_pub_bg.load(Ordering::Relaxed) {
+            let f = build_frame(
+                UInt32::SCHEMA_HASH,
+                seq,
+                1_000 + u64::from(seq),
+                &seq.to_le_bytes(),
+            );
+            let _ = pub_dup.publish_raw(&f);
+            seq = seq.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut cfg = test_cfg(
+        out.clone(),
+        vec![TapSpec::attach(&topic_dup), TapSpec::attach(&topic_dup)],
+        ready.clone(),
+    );
+    cfg.schema_wait = Duration::from_millis(250);
+
+    let err = run_bagd(mgr.clone(), cfg, shutdown).expect_err("duplicate topic must fail");
+    stop_pub.store(true, Ordering::Relaxed);
+    pub_thread.join().expect("publisher thread join");
+
+    assert!(
+        matches!(
+            err,
+            BagdError::Bag(cerulion_bag::BagError::DuplicateTopic { ref topic })
+                if topic == &topic_dup
+        ),
+        "expected DuplicateTopic({topic_dup}), got {err:?}"
+    );
+    let hash_after = sha256(&std::fs::read(&out).expect("read sentinel after"));
+    assert_eq!(
+        hash_before, hash_after,
+        "existing destination file sha256 must not change on duplicate publishing topic"
+    );
+
+    cleanup(&out);
+    let _ = std::fs::remove_file(&ready);
+}

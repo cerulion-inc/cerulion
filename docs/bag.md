@@ -958,9 +958,11 @@ Consequences, stated plainly:
 
 A topic that is silent through the whole `--schema-wait-ms` window has its
 channel registration deferred until its first frame arrives, at which point it
-is registered with its real wire schema hash and resolved name. Only a topic
-that never sends a message before shutdown is registered at finalize as an
-empty hash-0 placeholder channel.
+is registered with its real wire schema hash and resolved name. A normally
+stopped recording lists still-silent topics with 0 messages (as empty hash-0
+placeholder channels registered at finalize), whereas a recording whose
+recorder was killed (`SIGKILL`) does not list topics that had not sent anything
+yet.
 
 ### What sequence gaps tell you
 
