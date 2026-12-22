@@ -137,10 +137,10 @@ fn live_discovers_nodes_and_exchanges_chatter_both_directions() {
 
     // Direction 1: ROS 2 talker -> Cerulion reader.
     let rx_msg = smol::block_on(async {
-        let mut stream = reader.as_async_stream();
+        let stream = reader.as_async_stream();
         let deadline = Instant::now() + Duration::from_secs(15);
         let timer = smol::Timer::at(deadline);
-        futures::pin_mut!(timer);
+        futures::pin_mut!(stream, timer);
         loop {
             let next = stream.next();
             futures::pin_mut!(next);
