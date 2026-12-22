@@ -131,7 +131,7 @@ mod tests {
             (Some(1 << 42), Some(372 * MIB_U32)),
             (Some(1 << 39), Some(46 * MIB_U32)),
             // a 47-bit host under a 512 GiB RLIMIT_AS behaves as 39-bit
-            (Some(512 * 1024 * MIB_U32), Some(46 * MIB_U32)),
+            (Some(512 * 1024 * MIB_U32 as u64), Some(46 * MIB_U32)),
             (Some(1 << 36), Some(16 * MIB_U32)),
             (Some(0), Some(16 * MIB_U32)),
         ];

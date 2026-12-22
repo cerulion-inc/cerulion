@@ -868,7 +868,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // tuple, and the clamp constant can move without touching the gate.
         // The per-type slice ceiling also sets the topic's history limit
         // (`ros_topic_history_depth`), the clamp below and the create floor.
-        let capped = address_space_capped_slice(&bridge, &ros_topic);
+        let capped = address_space_capped_slice(&bridge, ros_topic);
         let slice_len = capped.uncapped;
         let publisher_slice_len = capped.slice_len;
         let history_limit = ros_topic_history_depth(slice_len);
