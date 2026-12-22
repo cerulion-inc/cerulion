@@ -4,6 +4,10 @@ on:
   push:
     branches: [tmp/guard-wake-checks]
 
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
 
