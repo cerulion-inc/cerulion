@@ -936,12 +936,12 @@ pub struct WaitSetData {
     /// `CERULION_RMW_PERIOD_PARK` as read when `rmw_create_wait_set` built this wait set.
     period_park_switch: PeriodParkSwitch,
 
-/// This wait set's wake channel for guard conditions, created on first use.
-/// `None` when creation failed: warned once per wait set with the existing
-/// warning, and the wait then notices a trigger at its 20 ms block cap.
-pub guard_wake: Mutex<Option<Arc<cerulion_core::wake::Doorbell>>>,
-/// Whether this wait set already logged the creation-failure warning.
-guard_wake_warned: AtomicBool,
+    /// This wait set's wake channel for guard conditions, created on first use.
+    /// `None` when creation failed: warned once per wait set with the existing
+    /// warning, and the wait then notices a trigger at its 20 ms block cap.
+    pub guard_wake: Mutex<Option<Arc<cerulion_core::wake::Doorbell>>>,
+    /// Whether this wait set already logged the creation-failure warning.
+    guard_wake_warned: AtomicBool,
     /// Parks entered from a predicted window: the kernel lead timed out (or there was none).
     #[cfg(cerulion_period_park)]
     pub predicted_parks: AtomicU64,
@@ -2101,7 +2101,6 @@ unsafe fn count_attached_entities(
     n
 }
 
-
 /// One `rmw_wait` call's registration of its wait set's wake channel on
 /// every attached guard condition. Registered ONCE per call, before the
 /// call's first block, and held across every block and ladder rung of the
@@ -2223,12 +2222,8 @@ unsafe fn register_guard_wait(
     #[cfg(feature = "test-seams")]
     crate::test_seams::maybe_trigger_guard_after_register();
     let recheck = any_guard_triggered(guard_conditions);
-    (
-        Some(GuardWaitRegistration { id, wake, lists }),
-        recheck,
-    )
+    (Some(GuardWaitRegistration { id, wake, lists }), recheck)
 }
-
 
 impl WaitSetData {
     /// This wait set's guard wake channel, created on first use. On a
@@ -2449,7 +2444,12 @@ unsafe fn drain_entity(
             let _ = i;
         }
         EntityRef::GuardWake => {
-            if let Some(w) = ws.guard_wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(w) = ws
+                .guard_wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
                 w.drain();
             }
         }
@@ -2835,7 +2835,12 @@ unsafe fn drain_wake_signals(
             let _ = handle;
         }
         if guard_conditions.is_null() || (*guard_conditions).guard_condition_count == 0 {
-        } else if let Some(w) = ws.guard_wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        } else if let Some(w) = ws
+            .guard_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             ws.drain_calls.fetch_add(1, Ordering::Relaxed);
             w.drain();
         }

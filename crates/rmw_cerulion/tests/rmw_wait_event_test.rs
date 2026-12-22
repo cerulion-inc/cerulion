@@ -58,11 +58,11 @@
 #![cfg(unix)]
 
 use serial_test::serial;
-use tracing_test::traced_test;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tracing_test::traced_test;
 
 use rmw_cerulion::ffi::{self, RMW_RET_OK};
 use rmw_cerulion::*;
@@ -2210,8 +2210,8 @@ fn notification_without_readiness_never_re_enters_the_spin_more_than_once_per_ca
         for _ in 0..RINGS {
             seen = await_fresh_block(ws, seen);
             ring_untriggered(); // a notification with NOTHING ready
-                         // Let the wake be served before the next sync (a ring racing
-                         // the previous wake's drain would coalesce into one fd wake).
+                                // Let the wake be served before the next sync (a ring racing
+                                // the previous wake's drain would coalesce into one fd wake).
             std::thread::sleep(Duration::from_millis(5));
         }
         await_fresh_block(ws, blocks_entered(ws));
@@ -4274,13 +4274,14 @@ fn the_period_park_switch_turns_the_learned_park_off_and_every_arm_delivers() {
     }
 }
 
-
 // =====================================================================
 // One wake channel per wait set (guard conditions register on it)
 // =====================================================================
 
 fn open_fds() -> usize {
-    std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0)
+    std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.count())
+        .unwrap_or(0)
 }
 
 unsafe fn wait_on_guards(
@@ -4310,7 +4311,11 @@ unsafe fn wait_on_guards(
 fn guard_waiter_count(gc: *mut ffi::rmw_guard_condition_t) -> usize {
     unsafe {
         let state = &*((*gc).data as *const runtime::GuardConditionState);
-        state.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
+        state
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -4346,17 +4351,13 @@ fn guard_wake_stress_never_misses_a_trigger_with_the_cap_lengthened() {
                 t0
             });
             let start = Instant::now();
-            let (ret, ready) = wait_on_guards(
-                ws,
-                &[gc],
-                ffi::rmw_time_t {
-                    sec: 30,
-                    nsec: 0,
-                },
-            );
+            let (ret, ready) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 30, nsec: 0 });
             let took = start.elapsed();
             let _ = trig.join().unwrap();
-            assert_eq!(ret, RMW_RET_OK, "round {round}: trigger missed (took {took:?})");
+            assert_eq!(
+                ret, RMW_RET_OK,
+                "round {round}: trigger missed (took {took:?})"
+            );
             assert!(ready[0], "round {round}: guard not ready");
             assert!(
                 took < Duration::from_secs(5),
@@ -4441,7 +4442,10 @@ fn two_wait_sets_on_one_guard_both_wake() {
         let took = t0.elapsed();
         assert_eq!((r1, r2), (RMW_RET_OK, RMW_RET_OK));
         assert!(ok1[0] && ok2[0]);
-        assert!(took < Duration::from_secs(2), "both waits must wake promptly: {took:?}");
+        assert!(
+            took < Duration::from_secs(2),
+            "both waits must wake promptly: {took:?}"
+        );
         assert_eq!(guard_waiter_count(gc), 0);
         assert_eq!(rmw_destroy_wait_set(ws1), RMW_RET_OK);
         assert_eq!(rmw_destroy_wait_set(ws2), RMW_RET_OK);
@@ -4469,7 +4473,10 @@ fn guards_created_and_destroyed_while_another_waits() {
                 wait_on_guards(
                     w as *mut ffi::rmw_wait_set_t,
                     &[g as *mut ffi::rmw_guard_condition_t],
-                    ffi::rmw_time_t { sec: 0, nsec: 50_000_000 },
+                    ffi::rmw_time_t {
+                        sec: 0,
+                        nsec: 50_000_000,
+                    },
                 )
             }
         });
@@ -4546,14 +4553,7 @@ fn a_trigger_racing_a_timeout_is_never_lost() {
             assert_eq!(trig.join().unwrap(), RMW_RET_OK);
             let served = ret == RMW_RET_OK && ready[0];
             if !served {
-                let (ret2, ready2) = wait_on_guards(
-                    ws,
-                    &[gc],
-                    ffi::rmw_time_t {
-                        sec: 1,
-                        nsec: 0,
-                    },
-                );
+                let (ret2, ready2) = wait_on_guards(ws, &[gc], ffi::rmw_time_t { sec: 1, nsec: 0 });
                 assert_eq!(ret2, RMW_RET_OK, "round {round}: trigger lost");
                 assert!(ready2[0], "round {round}: trigger lost");
             }
