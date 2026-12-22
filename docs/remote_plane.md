@@ -231,13 +231,31 @@ checks the lease: there is no timer. What follows depends on the request:
 - A call that already reached the graph is not cancelled by a lapse. The graph
   node that received it decides what happens next.
 
-No lease is required by default. With no live lease, a mutating call from any
-paired desk that passes the other checks goes through.
+No lease is required by default, and no shipped client acquires or renews
+one. `cerulion topic pub --robot` sends no lease fields, and there is no user
+setting that requires a lease. So normal remote driving does not run under a
+lease. With no live lease, a mutating call from any paired desk that passes
+the other checks goes through, and a caller with no lease can send again
+after another operator's lease lapses.
 
-The default deadman window is **500 ms**
-(`LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM`, `crates/cerud/src/constants.rs`).
-`acquire-lease` sets the lease TTL with `ttl_ms`, 30 s when omitted, from
-100 ms to 5 minutes.
+**A repeated `topic-publish` keeps publishing on the robot.** With `times`
+and `rate_hz`, the robot publishes the message again and again, for a
+subscriber wait plus frames of up to 90 s. A repeat that started while its
+caller held no lease is not stopped when a lease expires. It is not stopped
+when the desk disconnects either: the robot runs the request to its end and
+only then reads the closed connection. While those frames keep arriving, the
+actuator node's command timeout does not trip. Do not use repeats on motion
+topics.
+
+The lease TTL is set by `ttl_ms` on `acquire-lease`: **30 s** when omitted
+(`DEFAULT_OPS_LEASE_TTL_MS`), from 100 ms to 5 minutes
+(`MIN_OPS_LEASE_TTL_MS` to `MAX_OPS_LEASE_TTL_MS`, `crates/cerud/src/lease.rs`).
+A `renew-lease` or a repeated `acquire-lease` by the holder can change it with
+its own `ttl_ms`, and keeps the current TTL when `ttl_ms` is omitted. The
+**500 ms** constant `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM`
+(`crates/cerud/src/constants.rs`) is the lease state's default window. It is
+used as the TTL only for a lease granted with no TTL, and `acquire-lease`
+always passes one. `lease-status` reports it as `deadman_window_ms`.
 
 **The node that drives the actuators must stop on its own.** Give it a command
 timeout, so it stops when commands stop arriving. Only an explicit e-stop
@@ -258,10 +276,10 @@ keeps the lease from lapsing only while:
 T + (R/2) + J  <  deadman_window
 ```
 
-| Path | Typical round trip | Against a 500 ms window |
+| Path | Typical round trip | Against a lease with a 500 ms TTL |
 |---|---|---|
 | LAN or direct hole punch | under 5 ms | Ample. Renew every 100 ms and normal jitter does not lapse the lease. |
-| Relayed wide-area | 100 to 300 ms plus jitter | Tight against 500 ms. One stall or a jitter burst can push a renewal past the TTL and lapse the lease. |
+| Relayed wide-area | 100 to 300 ms plus jitter | Tight against a 500 ms TTL. One stall or a jitter burst can push a renewal past the TTL and lapse the lease. |
 
 A lapse on a slow link frees the lease. It does not stop the robot, so a
 degraded control link can leave a robot moving on its last command. Size the
@@ -364,8 +382,10 @@ engager on record. The `clear-estop` verb clears it. It is persisted to
 machine. After a crash, `cerulion-netd` starts `cerulion-remoted` again, after
 a wait of at least 5 s, only while this machine still serves. A
 drop **longer** than the lease TTL lapses the lease. The lapse frees the lease
-and sends no stop, so the robot keeps doing what its last command told it
-until its actuator node times out or an operator engages the e-stop.
+and sends no stop, so the robot keeps doing what its last command told it.
+An actuator node's command timeout helps only once commands stop arriving. A
+repeated `topic-publish` keeps sending commands on the robot, and a dropped
+desk connection does not stop it.
 
 ## It never bricks offline
 

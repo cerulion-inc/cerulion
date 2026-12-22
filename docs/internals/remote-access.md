@@ -606,9 +606,10 @@ preempting an active operator lease additionally requires role `OWNER`.
   TLS-authenticated device key, not the QUIC connection id; e-stop is robot
   state persisting across reconnects until cleared, and a different paired key
   cannot take the floor from the first engager (`crates/cerud/tests/lease_test.rs`
-  pure; `estop_starvation_test.rs` e2e). The default deadman window is
-  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms); `acquire-lease` sets the
-  lease TTL with `ttl_ms` (30 s by default, 100 ms to 5 minutes). A lease that
+  pure; `estop_starvation_test.rs` e2e). `acquire-lease` sets the lease TTL
+  with `ttl_ms` (30 s by default, 100 ms to 5 minutes). The deadman window
+  `LEASE_DEADMAN_WINDOW_MS_ROBOT_CONFIRM` (500 ms) is the lease state's default
+  window, used as the TTL only when a lease is granted with none. A lease that
   is not renewed within its TTL lapses. The lapse is noticed only when a later
   request calls `poll_deadman`, whose result every non-test caller discards, and
   it frees the lease without sending any stop to the robot. Only an explicit
