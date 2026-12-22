@@ -523,7 +523,7 @@ fn verify_zero_frames_with_sentinel(topic: &str, log: FrameLog) -> usize {
     }
     let total = log.finish().len();
     assert!(
-        total >= before + 1,
+        total > before,
         "post-case sentinel on {topic} was not received (before={before}, total={total})"
     );
     before
@@ -572,7 +572,7 @@ async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
             let call =
                 tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
             let t_request = Instant::now();
-            let mut cut_at = None;
+            let cut_at;
 
             match *case {
                 "cut_wait_both" | "cut_wait_client_to_robot" | "cut_wait_robot_to_client" => {
