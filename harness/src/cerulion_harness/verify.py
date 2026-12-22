@@ -114,21 +114,21 @@ def _rows(arm, entry, measured, problems):
             problems.append(f"{arm}: {rel} is in the ledger but not in the measured manifest")
         elif measured[rel] != row.get("measured_sha256"):
             problems.append(f"{arm}: {rel}: the ledger's measured hash is not the manifest's")
-        strings_changed = row.get("strings_changed")
-        strings_ok = strings_changed is None or _check_declared_entries(
-            arm, rel, "strings_changed", strings_changed, problems
-        )
-        code_changed = row.get("code_changed")
+        strings_changed = None
+        strings_ok = True
+        if "strings_changed" in row:
+            strings_changed = row["strings_changed"]
+            strings_ok = _check_declared_entries(arm, rel, "strings_changed", strings_changed, problems)
         code_ok = True
         edits = None
-        if code_changed is not None:
+        if "code_changed" in row:
+            code_changed = row["code_changed"]
             if not isinstance(code_changed, dict):
                 problems.append(f"{arm}: {rel}: code_changed must be an object")
                 code_ok = False
-            else:
-                edits = code_changed.get("edits")
-                if edits is not None:
-                    code_ok = _check_declared_entries(arm, rel, "code_changed.edits", edits, problems)
+            elif "edits" in code_changed:
+                edits = code_changed["edits"]
+                code_ok = _check_declared_entries(arm, rel, "code_changed.edits", edits, problems)
         if not isinstance(status, str) or status not in STATUSES:
             problems.append(f"{arm}: {rel}: unknown status {status!r}")
         elif status == "identical" and row.get("public_sha256") != row.get("measured_sha256"):

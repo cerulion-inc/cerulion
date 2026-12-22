@@ -384,6 +384,18 @@ class Tampering(unittest.TestCase):
         )
         self.assertEqual(len(problems), 2)
 
+    def test_a_null_strings_changed_on_a_non_edited_row(self):
+        def edit(data):
+            self.row(data, "rcp", "rcpx/server.py")["strings_changed"] = None
+        problems = self.check(self.ledger(edit), "rcp: rcpx/server.py: strings_changed must be a list")
+        self.assertEqual(len(problems), 1)
+
+    def test_a_null_code_changed_edits_on_a_non_edited_row(self):
+        def edit(data):
+            self.row(data, "rcp", "rcpx/server.py")["code_changed"] = {"edits": None}
+        problems = self.check(self.ledger(edit), "rcp: rcpx/server.py: code_changed.edits must be a list")
+        self.assertEqual(len(problems), 1)
+
     def test_a_declared_text_that_is_not_in_the_shipped_file(self):
         def edit(data):
             self.row(data, "rcp", "rcpx/r2/core.py")["strings_changed"][0]["public"] = "a string nobody wrote"
