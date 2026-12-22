@@ -1857,15 +1857,15 @@ impl StagingLease {
             match file.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => continue,
-                // Locking is not supported here. Keep the lock file: a sweeper
-                // that cannot lock it leaves the entry alone.
+                // Locking failed (unsupported, or a transient error such as
+                // ENOLCK). Remove the lock file and stage without a lease: an
+                // unlocked lock file could later be taken by a sweeper, which
+                // would then delete this live entry, while an entry with no
+                // lock file is never swept.
                 Err(std::fs::TryLockError::Error(_)) => {
-                    return Ok(Self {
-                        entry_path,
-                        lock_path,
-                        committed: false,
-                        _lock_file: Some(file),
-                    });
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Ok(Self::unleased(dir, &entry_name));
                 }
             }
             if !same_inode(&file, &lock_path) {
