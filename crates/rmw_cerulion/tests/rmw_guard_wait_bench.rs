@@ -410,7 +410,7 @@ fn subs_and_guards_bench() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "measurement, run explicitly with --ignored --nocapture"]
 fn subs_and_guards_idle_only_bench() {
     const SUBS: usize = 50;
     const GUARDS: usize = 10;
@@ -420,17 +420,28 @@ fn subs_and_guards_idle_only_bench() {
         .unwrap_or(60);
     let idle_dur = Duration::from_secs(idle_secs);
     unsafe {
-        let context = Box::into_raw(Box::new(ffi::rmw_context_t::default()));
-        let init_opts = ffi::rmw_init_options_t::default();
-        assert_eq!(rmw_init(&init_opts, context), RMW_RET_OK);
-        let name = std::ffi::CString::new("bench_idle_node").unwrap();
+        let mut options: Box<ffi::rmw_init_options_t> = Box::new(std::mem::zeroed());
+        let allocator: ffi::rcutils_allocator_t = std::mem::zeroed();
+        assert_eq!(rmw_init_options_init(&mut *options, allocator), RMW_RET_OK);
+        let context: *mut ffi::rmw_context_t = Box::leak(Box::new(std::mem::zeroed()));
+        assert_eq!(rmw_init(&*options, context), RMW_RET_OK);
+        let name = std::ffi::CString::new("subs_guards_idle_bench").unwrap();
         let ns = std::ffi::CString::new("/").unwrap();
         let node = rmw_create_node(context, name.as_ptr(), ns.as_ptr());
         assert!(!node.is_null());
-        let ws = rmw_create_wait_set(context, 0);
-        assert!(!ws.is_null());
-        let ts = point_type_support();
-        let qos = ffi::rmw_qos_profile_t::default();
+        let ws = rmw_create_wait_set(context, 128);
+        let ts = point_ts();
+        let qos = ffi::rmw_qos_profile_t {
+            history: ffi::RMW_QOS_POLICY_HISTORY_KEEP_LAST,
+            depth: 8,
+            reliability: ffi::RMW_QOS_POLICY_RELIABILITY_RELIABLE,
+            durability: ffi::RMW_QOS_POLICY_DURABILITY_VOLATILE,
+            deadline: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            lifespan: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            liveliness: ffi::RMW_QOS_POLICY_LIVELINESS_AUTOMATIC,
+            liveliness_lease_duration: ffi::rmw_time_t { sec: 0, nsec: 0 },
+            avoid_ros_namespace_conventions: false,
+        };
         let pub_opts: ffi::rmw_publisher_options_t = std::mem::zeroed();
         let sub_opts: ffi::rmw_subscription_options_t = std::mem::zeroed();
         let mut subs = Vec::new();
