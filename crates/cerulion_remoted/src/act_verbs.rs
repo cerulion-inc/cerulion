@@ -3526,9 +3526,40 @@ mod tests {
                     if loaded { "loaded" } else { "idle" }
                 );
                 let mut overshoots_ms = Vec::with_capacity(RUNS);
+                let mut frame_span_overshoots_ms = Vec::with_capacity(RUNS);
                 let mut dropped = 0usize;
                 for run in 0..RUNS {
                     let topic = format!("/overshoot_{label}_{}_{run}", std::process::id());
+                    let arrivals = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+                    let sub_done = Arc::new(AtomicBool::new(false));
+                    let sub_ready = Arc::new(AtomicBool::new(false));
+                    let sub_thread = {
+                        let topic = topic.clone();
+                        let arrivals = Arc::clone(&arrivals);
+                        let sub_done = Arc::clone(&sub_done);
+                        let sub_ready = Arc::clone(&sub_ready);
+                        let injected_mgr = if use_injected {
+                            Some(Arc::clone(&manager))
+                        } else {
+                            None
+                        };
+                        std::thread::spawn(move || {
+                            let mgr = injected_mgr.unwrap_or_else(|| {
+                                cerulion_core::TransportManager::get_or_init()
+                                    .expect("process transport")
+                            });
+                            let sub = mgr.create_subscriber(&topic).expect("create subscriber");
+                            sub_ready.store(true, Ordering::Release);
+                            while !sub_done.load(Ordering::Relaxed) {
+                                let _ = sub
+                                    .try_receive(|_| arrivals.lock().unwrap().push(Instant::now()));
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        })
+                    };
+                    while !sub_ready.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     let verb = if use_injected {
                         TopicPublishVerb::new(lease()).with_transport(Arc::clone(&manager))
                     } else {
@@ -3544,6 +3575,10 @@ mod tests {
                         "wait_subscribers_s": 0.0,
                     }));
                     let elapsed = started.elapsed();
+                    std::thread::sleep(Duration::from_millis(10));
+                    sub_done.store(true, Ordering::Relaxed);
+                    let _ = sub_thread.join();
+                    let times_seen = arrivals.lock().unwrap().clone();
                     match res {
                         Ok(v) if v["frames"] == 6 => {
                             // Process transport includes a 500 ms post-publish linger.
@@ -3557,22 +3592,32 @@ mod tests {
                                 .as_secs_f64()
                                 * 1000.0;
                             overshoots_ms.push(overshoot);
+                            if let (Some(first), Some(last)) =
+                                (times_seen.first(), times_seen.last())
+                            {
+                                let span = last.saturating_duration_since(*first);
+                                let span_over =
+                                    span.saturating_sub(MAX_REMOTE_PUBLISH_SPAN).as_secs_f64()
+                                        * 1000.0;
+                                frame_span_overshoots_ms.push(span_over);
+                            }
                         }
                         _ => dropped += 1,
                     }
                 }
                 overshoots_ms.sort_by(|a, b| a.total_cmp(b));
-                let p50 = overshoots_ms
-                    .get(overshoots_ms.len() / 2)
-                    .copied()
-                    .unwrap_or(0.0);
-                let p95 = overshoots_ms
-                    .get((overshoots_ms.len() * 95) / 100)
-                    .copied()
-                    .unwrap_or(0.0);
+                frame_span_overshoots_ms.sort_by(|a, b| a.total_cmp(b));
+                let pct = |xs: &[f64], num: usize, den: usize| -> f64 {
+                    xs.get((xs.len() * num) / den).copied().unwrap_or(0.0)
+                };
+                let p50 = pct(&overshoots_ms, 1, 2);
+                let p95 = pct(&overshoots_ms, 95, 100);
                 let max = overshoots_ms.last().copied().unwrap_or(0.0);
+                let fp50 = pct(&frame_span_overshoots_ms, 1, 2);
+                let fp95 = pct(&frame_span_overshoots_ms, 95, 100);
+                let fmax = frame_span_overshoots_ms.last().copied().unwrap_or(0.0);
                 eprintln!(
-                    "overshoot[{label}]: runs={RUNS} dropped={dropped} p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms margin={}ms",
+                    "overshoot[{label}]: runs={RUNS} dropped={dropped} wall_p50={p50:.2}ms wall_p95={p95:.2}ms wall_max={max:.2}ms frame_span_p50={fp50:.2}ms frame_span_p95={fp95:.2}ms frame_span_max={fmax:.2}ms margin={}ms",
                     REMOTE_PUBLISH_OVERRUN_MARGIN.as_millis()
                 );
                 assert_eq!(
