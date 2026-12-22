@@ -114,7 +114,7 @@ set +u
 source "/opt/ros/$distro/setup.bash"
 set -u
 [ "${ROS_DISTRO:-}" = "$distro" ] || { echo "expected ROS_DISTRO=$distro, got ${ROS_DISTRO:-}"; exit 1; }
-ldd --version | head -n 1
+ldd --version || true
 mkdir -p /tmp/prefix/lib
 cp /rmw/librmw_cerulion.so /tmp/prefix/lib/librmw_cerulion.so
 ldd /tmp/prefix/lib/librmw_cerulion.so
