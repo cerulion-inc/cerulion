@@ -1638,19 +1638,18 @@ fn over_ceiling_message(
 /// (LoanError::ExceedsMaxLoanSize), log the refusal text at error level the
 /// first time this topic refuses a message, set the rcl error string to the
 /// same text so the caller can read it, and return RMW_RET_ERROR. Any other
-/// failure logs the fallback text exactly as before and returns fallback_ret,
-/// with no size advice. Error path only: a publish that fits never calls it.
+/// failure logs the fallback text exactly as before and returns
+/// RMW_RET_ERROR, with no size advice. Error path only: a publish that fits never calls it.
 fn report_publish_failure(
     data: &PublisherData,
     ceiling: u32,
     error: &TransportError,
     frame: usize,
     fallback: &str,
-    fallback_ret: rmw_ret_t,
 ) -> rmw_ret_t {
     if !is_over_ceiling(error) {
         tracing::error!(topic = %data.topic, error = %error, "{fallback}");
-        return fallback_ret;
+        return RMW_RET_ERROR;
     }
     let text = over_ceiling_message(
         frame,
@@ -1782,14 +1781,7 @@ unsafe fn publish_impl(
                     wake_after_send(&mut inner.publisher, &data.topic);
                     RMW_RET_OK
                 }
-                Err(e) => report_publish_failure(
-                    data,
-                    ceiling,
-                    &e,
-                    frame_len,
-                    "publish failed",
-                    RMW_RET_ERROR,
-                ),
+                Err(e) => report_publish_failure(data, ceiling, &e, frame_len, "publish failed"),
             }
         } else {
             // VOLATILE hot path (flatten-into-loan): size
@@ -1815,7 +1807,6 @@ unsafe fn publish_impl(
                         &e,
                         frame_size,
                         "SHM loan failed",
-                        RMW_RET_ERROR,
                     );
                 }
             };
@@ -1989,18 +1980,11 @@ pub unsafe extern "C" fn rmw_borrow_loaned_message(
         // typesupport's `init_function` on the payload — the loaned
         // message's REAL construction. repr(C) padding stays unwritten
         // until the publish path zeroes the layout's pad ranges.
-        let ceiling = inner.publisher.max_slice_len().get();
         let mut loan = match inner.publisher.loan_raw_uninit(frame_len) {
             Ok(l) => l,
             Err(e) => {
-                return report_publish_failure(
-                    data,
-                    ceiling,
-                    &e,
-                    frame_len,
-                    "SHM loan failed",
-                    RMW_RET_BAD_ALLOC,
-                );
+                tracing::error!(topic = %data.topic, error = %e, "SHM loan failed");
+                return RMW_RET_BAD_ALLOC;
             }
         };
         let bytes = loan.bytes_uninit_mut();
@@ -2451,14 +2435,7 @@ unsafe fn publish_copy_of_slot_struct(
     let mut copy_loan = match inner.publisher.loan_raw_uninit(frame_size) {
         Ok(l) => l,
         Err(e) => {
-            return report_publish_failure(
-                data,
-                ceiling,
-                &e,
-                frame_size,
-                "SHM loan failed",
-                RMW_RET_ERROR,
-            );
+            return report_publish_failure(data, ceiling, &e, frame_size, "SHM loan failed");
         }
     };
     let written = match data

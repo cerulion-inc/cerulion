@@ -8,9 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- ROS 2 system message types in `rcl_interfaces` (`ParameterEvent` at 4 MiB, `Log` at 1 MiB, and parameter/logger helper types), `lifecycle_msgs` (16 KiB), and `bond/Status` (16 KiB), plus `nav_msgs/Goals` and `nav_msgs/Trajectory` (4 MiB) and `geometry_msgs/VelocityWithCovarianceStamped` (16 KiB), are now listed in the per-type slice ceiling table instead of falling back to the 128 MiB catch-all. Topics such as `/parameter_events`, `/rosout`, `/bond`, and lifecycle transition topics now receive the full 32 subscriber slots rather than 8, unblocking multi-node ROS 2 stacks such as Nav2. Messages larger than those ceilings (for example a `ParameterEvent` above 4 MiB or a `Log` above 1 MiB) are refused at publish time until the ceiling is raised with `CERULION_RMW_SLICE_CEILING`.
-- `rmw_create_publisher` and `rmw_create_subscription` now report the real error (including the topic name and slot limit on exhaustion) through the ROS `rcutils` error state on every failure path instead of leaving error state unset and surfacing `invalid allocator`.
-- `rmw_publish` of a message larger than its publisher's slice ceiling now returns an error and sets the ROS `rcutils` error state to `message of <frame> bytes on topic '<topic>' (<pkg/Type>) exceeds this publisher's slice ceiling of <ceiling> bytes. Set CERULION_RMW_SLICE_CEILING=<pkg/Type>:<bytes> to at least <frame> bytes and restart the process.` (a fixed-layout type gets the first sentence only), logged at error level the first time each topic refuses a message. Before, the refusal only wrote a log line that named the topic but not the ceiling, and left the error state unset. Later messages that fit still publish.
+
+- ROS 2 system topics such as `/parameter_events`, `/rosout` and `/bond` now allow 32 subscribers instead of 8. This covers 18 message types, each with a message size limit:
+  - 4 MiB: `rcl_interfaces/ParameterEvent`, `Parameter`, `ParameterValue`, `ParameterEventDescriptors`; `nav_msgs/Goals`, `Trajectory`
+  - 1 MiB: `rcl_interfaces/Log`
+  - 256 KiB: `rcl_interfaces/ParameterDescriptor`, `ListParametersResult`
+  - 16 KiB: `rcl_interfaces/LoggerLevel`, `SetLoggerLevelsResult`, `SetParametersResult`; `lifecycle_msgs/TransitionEvent`, `TransitionDescription`, `State`, `Transition`; `bond/Status`; `geometry_msgs/VelocityWithCovarianceStamped`
+- When a publisher or subscription can't be created, ROS now gets the real reason, including the topic and the slot limit. On Humble and Jazzy, a subscription that finds no free slot still raises `invalid allocator`; the reason is printed on stderr.
+- A message over its topic's size limit now returns an error that names the topic, type, size and limit, and says how to raise the limit. Before, the reason was only logged.
+
+### Changed
+
+- The 18 types above used to accept messages up to 128 MiB. Larger messages than the new limits are now refused until you set `CERULION_RMW_SLICE_CEILING` for that type in the publishing process. Messages that fit still go through.
+- With `CERULION_RMW_SLICE_CEILING` set for one of these types, a late-joining subscriber gets up to 12 past messages, where 2.2.0 gave up to 16. Without it, nothing changes.
+- **Upgrading from 2.2.0:** if a 2.2.0 process creates one of these topics first, it stays at 8 subscribers until every process using it has stopped, so start an updated process first. If you set `CERULION_RMW_SLICE_CEILING` for one of these types, stop every 2.2.0 process before you start updated ones, because a 2.2.0 process with that setting may not be able to join.
+
+### Known limits
+
+- A service still takes at most 16 clients.
+- All the nodes in one process share its address space. Where that is limited to 512 GiB, as on 64-bit Raspberry Pi OS on a Pi 3 or Pi 4, a simulated test worked up to 14 nodes in one process. Past that, nodes start, but some don't receive every message and no error names the affected topics. Running nodes in separate processes avoids this.
 
 ## [2.2.0] - 2026-12-21
 
