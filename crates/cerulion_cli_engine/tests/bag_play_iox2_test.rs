@@ -3026,3 +3026,140 @@ fn a_restart_inside_an_open_duration_window_is_still_played() {
         wide.topics
     );
 }
+
+#[test]
+fn a_quiet_start_placeholder_hash_zero_bag_rejects_all_frames_and_reports_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let quiet = format!("/quiet/only{}", unique());
+    let empty = format!("/quiet/empty{}", unique());
+    let frames: Vec<Recorded> = (0..3u32)
+        .map(|i| Recorded {
+            topic: quiet.clone(),
+            bytes: frame(
+                HASH_A,
+                i,
+                1_000_000_000 + u64::from(i) * 10_000_000,
+                &[i as u8; 16],
+            ),
+        })
+        .collect();
+    let bag = write_bag(
+        dir.path(),
+        "quiet.mcap",
+        &[(&quiet, 0), (&empty, 0)],
+        &frames,
+    );
+
+    let m = manager("quiet_only");
+    let mut banner = Vec::new();
+    let summary = bag_cmd::bag_play_with_manager(
+        &m,
+        &bag,
+        PlayOptions {
+            rate: WINDOW_RATE,
+            ..PlayOptions::default()
+        },
+        Arc::new(AtomicBool::new(true)),
+        &mut banner,
+    )
+    .expect("bag_play_with_manager returns Ok(summary) even when all frames are rejected");
+    let banner = String::from_utf8(banner).unwrap();
+
+    assert!(
+        banner.contains("[no schema recorded (placeholder hash 0)]"),
+        "banner must mark hash 0 as placeholder: {banner}"
+    );
+    assert!(
+        banner.contains("opened before the topic sent anything"),
+        "banner must explain placeholder hash 0: {banner}"
+    );
+    assert!(
+        !banner.contains("byte-verbatim"),
+        "banner must not claim byte-verbatim playback for hash 0: {banner}"
+    );
+    assert_eq!(summary.total_injected(), 0);
+    assert_eq!(summary.total_rejected(), 3);
+    let err = summary
+        .all_rejected_error()
+        .expect("all-rejected run must produce a non-zero exit error");
+    assert!(err.contains(&quiet), "{err}");
+    assert!(
+        err.contains("opened before the topic sent anything"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_partial_bag_with_normal_and_quiet_topics_warns_and_scopes_to_topics_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let normal = format!("/partial/normal{}", unique());
+    let quiet = format!("/partial/quiet{}", unique());
+    let mut frames: Vec<Recorded> = Vec::new();
+    for i in 0..3u32 {
+        let ts = 1_000_000_000 + u64::from(i) * 10_000_000;
+        frames.push(Recorded {
+            topic: normal.clone(),
+            bytes: frame(HASH_A, i, ts, &[i as u8; 16]),
+        });
+        frames.push(Recorded {
+            topic: quiet.clone(),
+            bytes: frame(HASH_A, i, ts, &[i as u8; 16]),
+        });
+    }
+    let bag = write_bag(
+        dir.path(),
+        "partial.mcap",
+        &[(&normal, HASH_A), (&quiet, 0)],
+        &frames,
+    );
+
+    let m = manager("partial_both");
+    let both = play_once(
+        &m,
+        &bag,
+        PlayOptions {
+            rate: WINDOW_RATE,
+            ..PlayOptions::default()
+        },
+    );
+    assert_eq!(both.total_injected(), 3);
+    assert_eq!(both.total_rejected(), 3);
+    assert_eq!(both.all_rejected_error(), None);
+    let rendered = bag_cmd::render_play_summary(&both);
+    assert!(
+        rendered.contains(&format!("warning: {quiet}: 0 frames played and 3 rejected")),
+        "partial rejection must warn about the fully rejected topic: {rendered}"
+    );
+
+    // Selecting only the quiet topic makes the run all-rejected.
+    let quiet_only = play_once(
+        &m,
+        &bag,
+        PlayOptions {
+            rate: WINDOW_RATE,
+            topics: vec![quiet.clone()],
+            ..PlayOptions::default()
+        },
+    );
+    assert_eq!(quiet_only.total_injected(), 0);
+    assert_eq!(quiet_only.total_rejected(), 3);
+    let err = quiet_only
+        .all_rejected_error()
+        .expect("selecting only the quiet topic must report all-rejected");
+    assert!(err.contains(&quiet), "{err}");
+
+    // Selecting only the normal topic succeeds cleanly with no warning.
+    let normal_only = play_once(
+        &m,
+        &bag,
+        PlayOptions {
+            rate: WINDOW_RATE,
+            topics: vec![normal.clone()],
+            ..PlayOptions::default()
+        },
+    );
+    assert_eq!(normal_only.total_injected(), 3);
+    assert_eq!(normal_only.total_rejected(), 0);
+    assert_eq!(normal_only.all_rejected_error(), None);
+    assert!(!bag_cmd::render_play_summary(&normal_only).contains("warning:"));
+}
