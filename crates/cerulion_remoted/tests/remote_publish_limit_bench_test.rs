@@ -741,8 +741,7 @@ async fn bench_estop_mid_publish_and_during_probe() {
                 let after = arrivals.iter().filter(|t| **t > engaged_at).count();
                 let last_after_estop_ms = arrivals
                     .iter()
-                    .filter(|t| **t > engaged_at)
-                    .next_back()
+                    .rfind(|t| **t > engaged_at)
                     .map(|t| format!("{:.2}", t.duration_since(engaged_at).as_secs_f64() * 1000.0))
                     .unwrap_or_else(|| "none".to_string());
                 eprintln!(
