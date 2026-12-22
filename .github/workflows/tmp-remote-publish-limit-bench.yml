@@ -3,8 +3,7 @@ name: tmp-remote-publish-limit-bench
 # Throwaway bench for the remote publish limit branch. Runs on every push to
 # this branch (workflow_dispatch only works for files on the default branch).
 on:
-  push:
-    branches: [tmp/remote-publish-limit]
+  workflow_dispatch:
 
 permissions:
   contents: read

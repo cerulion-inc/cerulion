@@ -995,31 +995,32 @@ sleep 1
 echo
 echo '# separate subscriber for the refused request'
 echo '$ ./cerulion topic echo --local {refused_topic} &'
-./cerulion topic echo --local {refused_topic} &
-SUB1=$!
-sleep 2
-echo
 echo '# 7 messages at 10 Hz is 600 ms, over the 500 ms limit'
 echo '$ ./cerulion topic pub --robot <robot> {refused_topic} std_msgs/String MSG --times 7 --rate 10 --wait-subscribers 1'
-./cerulion topic pub --robot {eid} {refused_topic} std_msgs/String '{"data":"demo"}' --times 7 --rate 10 --wait-subscribers 1
+./cerulion topic pub --robot {eid} {refused_topic} std_msgs/String '{{"data":"demo"}}' --times 7 --rate 10 --wait-subscribers 1
+echo "exit=$?"
+sleep 1
+echo
+echo '# 6 messages at 10 Hz is 500 ms, allowed; separate local subscriber attaches once topic exists'
+echo '$ ./cerulion topic pub --robot <robot> {normal_topic} std_msgs/String MSG --times 6 --rate 10 --wait-subscribers 2 &'
+./cerulion topic pub --robot {eid} {normal_topic} std_msgs/String '{{"data":"demo"}}' --times 6 --rate 10 --wait-subscribers 2 &
+PUB2=$!
+SUB2=""
+for _ in $(seq 1 40); do
+  if ./cerulion topic list --local 2>/dev/null | grep -qx '{normal_topic}'; then
+    ./cerulion topic echo --local {normal_topic} > normal-echo.txt &
+    SUB2=$!
+    break
+  fi
+  sleep 0.1
+done
+wait $PUB2
 echo "exit=$?"
 sleep 2
-kill $SUB1 2>/dev/null
-wait $SUB1 2>/dev/null
-echo
-echo '# separate subscriber for the normal publish'
-echo '$ ./cerulion topic echo --local {normal_topic} &'
-./cerulion topic echo --local {normal_topic} > normal-echo.txt &
-SUB2=$!
-sleep 2
-echo
-echo '# 6 messages at 10 Hz is 500 ms, allowed'
-echo '$ ./cerulion topic pub --robot <robot> {normal_topic} std_msgs/String MSG --times 6 --rate 10 --wait-subscribers 2'
-./cerulion topic pub --robot {eid} {normal_topic} std_msgs/String '{"data":"demo"}' --times 6 --rate 10 --wait-subscribers 2
-echo "exit=$?"
-sleep 3
-kill $SUB2 2>/dev/null
-wait $SUB2 2>/dev/null
+if [ -n "$SUB2" ]; then
+  kill $SUB2 2>/dev/null
+  wait $SUB2 2>/dev/null
+fi
 echo '# frames the separate subscriber received:'
 echo '$ cat normal-echo.txt'
 cat normal-echo.txt

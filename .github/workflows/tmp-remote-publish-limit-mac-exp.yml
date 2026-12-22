@@ -1,58 +1,47 @@
-name: tmp-remote-publish-limit-mac-exp
+name: Tmp Remote Publish Limit Mac Timing Experiment
 
 on:
   push:
-    branches: [tmp/remote-publish-limit]
+    branches:
+      - tmp/remote-publish-limit
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  ITERS: "20"
+concurrency:
+  group: tmp-mac-exp-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  mac:
-    runs-on: macos-latest
-    timeout-minutes: 75
+  experiment:
+    name: Timing A/B/C (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Prep runner
-        run: python3 -B tools/scripts/ci_pkg_shard.py --prep macos
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.95.0
-      - name: Experiment
-        run: bash .github/tmp-mac-exp/run.sh macos
-      - name: Upload
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Parts A, B, and C
+        env:
+          OUT_DIR: ${{ github.workspace }}/exp-logs
+          MAIN_SHA: 6945a4142216ea9ad45fcf7864173f2835814fd8
+          PR_SHA: a03884e83968f0d325cb5467f598a161fef93a0c
+          RUNS: "20"
+        run: bash .github/tmp-mac-exp/run.sh
+      - name: Compile-check recording test (ubuntu-latest)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked --no-run -p cerulion_remoted --test remote_publish_process_bench_test --features iroh-remote
+      - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v4
         with:
-          name: mac-exp-macos
-          path: mac-exp-logs/
-
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Prep runner
-        run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.95.0
-      - name: Experiment
-        run: bash .github/tmp-mac-exp/run.sh linux
-      - name: Upload
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mac-exp-linux
-          path: mac-exp-logs/
+          name: mac-exp-logs-${{ matrix.os }}
+          path: exp-logs/
+          retention-days: 7

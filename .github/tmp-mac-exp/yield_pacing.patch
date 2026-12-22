@@ -1,0 +1,27 @@
+diff --git a/crates/cerulion_msgio/src/publish.rs b/crates/cerulion_msgio/src/publish.rs
+index c060d3e6..a41be2dd 100644
+--- a/crates/cerulion_msgio/src/publish.rs
++++ b/crates/cerulion_msgio/src/publish.rs
+@@ -281,7 +281,7 @@ fn sleep_until(at: Instant, running: &AtomicBool) -> bool {
+         if now >= at {
+             return true;
+         }
+-        std::thread::sleep((at - now).min(Duration::from_millis(50))); // ALLOW: paces --rate and the linger in a one-shot CLI verb
++        std::thread::yield_now();
+     }
+ }
+ 
+diff --git a/crates/cerulion_remoted/src/act_verbs.rs b/crates/cerulion_remoted/src/act_verbs.rs
+index e1ed62d4..8ecd3c08 100644
+--- a/crates/cerulion_remoted/src/act_verbs.rs
++++ b/crates/cerulion_remoted/src/act_verbs.rs
+@@ -1362,8 +1362,7 @@ fn publish_on_manager(
+                 if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                     break;
+                 }
+-                let remaining = next.saturating_duration_since(Instant::now());
+-                std::thread::sleep(remaining.min(ESTOP_POLL)); // ALLOW: bounded inter-frame wait in act verb
++                std::thread::yield_now();
+             }
+             if !running.load(std::sync::atomic::Ordering::Relaxed) {
+                 break;
