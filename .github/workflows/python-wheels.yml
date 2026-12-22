@@ -258,8 +258,10 @@ jobs:
               -v "$GITHUB_WORKSPACE:/workspace:ro" \
               "$CONTAINER_IMAGE" \
               bash -euo pipefail -c '
-                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1; then
-                  echo "Expected a clean container without Rust" >&2
+                grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release
+                echo "ARCH=$(uname -m)"
+                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1; then
+                  echo "Expected a clean container without Rust (cargo/rustc/rustup)" >&2
                   exit 1
                 fi
                 cd /smoke
@@ -342,6 +344,12 @@ jobs:
               -v "$RUNNER_TEMP:/smoke" \
               "$CONTAINER_IMAGE" \
               bash -euo pipefail -c '
+                grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release
+                echo "ARCH=$(uname -m)"
+                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1 || command -v rustup >/dev/null 2>&1; then
+                  echo "Expected a clean container without Rust (cargo/rustc/rustup)" >&2
+                  exit 1
+                fi
                 cd /smoke
                 "$PYTHON_BIN" -m venv no-deps
                 py=/smoke/no-deps/bin/python

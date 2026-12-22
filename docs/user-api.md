@@ -4969,11 +4969,20 @@ iceoryx2 shared memory. One process-wide transport lives behind `connect()`:
 a Python process that loads it must not also load another module
 embedding `cerulion_core`.
 
-To build from a source checkout instead:
+To build from a source checkout instead (Python 3.11 through 3.14 use the
+default `abi3` feature; Python 3.10 builds a non-`abi3` extension with
+`--no-default-features`):
 
 ```bash
 pip install maturin
 cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
+```
+
+On Python 3.10:
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
 ```
 
 ```python
