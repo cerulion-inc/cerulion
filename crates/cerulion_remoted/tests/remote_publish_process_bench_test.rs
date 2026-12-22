@@ -375,6 +375,13 @@ impl Client {
     }
 }
 
+struct PublishSpec<'a> {
+    topic: &'a str,
+    times: u64,
+    rate: Option<f64>,
+    wait_s: f64,
+}
+
 struct Bins {
     new_cli: PathBuf,
     new_connectd: PathBuf,
@@ -412,11 +419,14 @@ impl Bins {
         client: Client,
         robot: &Robot,
         home: &Path,
-        topic: &str,
-        times: u64,
-        rate: Option<f64>,
-        wait_s: f64,
+        spec: &PublishSpec<'_>,
     ) -> Command {
+        let PublishSpec {
+            topic,
+            times,
+            rate,
+            wait_s,
+        } = *spec;
         let message = r#"{"data":"bench"}"#;
         let mut command = if client.is_cli() {
             let mut c = Command::new(self.cli(client));
@@ -593,7 +603,17 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
                     ShmCounter::start(&topic)
                 };
                 let mut child = bins
-                    .publish_command(client, &robot, home.path(), &topic, times, rate, wait_s)
+                    .publish_command(
+                        client,
+                        &robot,
+                        home.path(),
+                        &PublishSpec {
+                            topic: &topic,
+                            times,
+                            rate,
+                            wait_s,
+                        },
+                    )
                     .spawn()
                     .expect("spawn client");
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
@@ -681,10 +701,12 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                     client,
                     &robot,
                     home.path(),
-                    &topic,
-                    times,
-                    Some(rate),
-                    wait,
+                    &PublishSpec {
+                        topic: &topic,
+                        times,
+                        rate: Some(rate),
+                        wait_s: wait,
+                    },
                 );
                 command.process_group(0);
                 let mut child = command.spawn().expect("spawn client");
@@ -711,7 +733,8 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 let mut child_note = String::new();
                 match interrupt {
                     Interrupt::CtrlCDuringWait | Interrupt::CtrlCMidPublish => {
-                        signal(&pid.to_string(), "-INT");
+                        // A terminal Ctrl+C delivers SIGINT to the foreground process group.
+                        signal(&format!("-{pid}"), "-INT");
                     }
                     Interrupt::KillGroupMidPublish => {
                         signal(&format!("-{pid}"), "-KILL");
