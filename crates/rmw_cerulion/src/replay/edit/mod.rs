@@ -1186,8 +1186,7 @@ impl State {
         // SAFETY: `key` is tracked in `self.guards` until `destroyed()` runs
         // before `GuardConditionState` is freed.
         let guard = unsafe { &*(key as *const GuardConditionState) };
-        let triggered = guard.triggered.swap(false, Ordering::AcqRel);
-        triggered
+        guard.triggered.swap(false, Ordering::AcqRel)
     }
 }
 
