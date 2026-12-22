@@ -667,7 +667,32 @@ pub(crate) static GUARD_WAKE_CAP_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Record one missed wake (see [`GUARD_WAKE_CAP_MISSES`]).
 pub(crate) fn note_guard_wake_cap_miss() {
-    GUARD_WAKE_CAP_MISSES.fetch_add(1, Ordering::Relaxed);
+    let total = GUARD_WAKE_CAP_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(path) = std::env::var("CERULION_GUARD_WAKE_MISSES_OUT") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "pid={} event=miss total={total}", std::process::id());
+        }
+    }
+}
+
+/// Write this process's missed-wake count when CERULION_GUARD_WAKE_MISSES_OUT is set.
+pub(crate) fn record_guard_wake_cap_misses(event: &str) {
+    if let Ok(path) = std::env::var("CERULION_GUARD_WAKE_MISSES_OUT") {
+        let total = GUARD_WAKE_CAP_MISSES.load(Ordering::Relaxed);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "pid={} event={event} total={total}", std::process::id());
+        }
+    }
 }
 
 impl GuardConditionState {

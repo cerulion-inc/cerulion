@@ -1748,6 +1748,7 @@ pub unsafe extern "C" fn rmw_destroy_wait_set(wait_set: *mut ffi::rmw_wait_set_t
     if !ffi::is_our_identifier((*wait_set).implementation_identifier) {
         return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
     }
+    crate::runtime::record_guard_wake_cap_misses("destroy_wait_set");
     drop(Box::from_raw((*wait_set).data as *mut WaitSetData));
     drop(Box::from_raw(wait_set));
     RMW_RET_OK
