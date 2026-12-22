@@ -136,6 +136,10 @@ pub(super) struct StaleReading {
     pub(super) resim_errors: usize,
     /// Why the resim slot scan did not finish in full, if incomplete.
     pub(super) resim_incomplete: Option<String>,
+    /// Dead run directories in the run registry waiting for `cerulion clean`.
+    pub(super) stale_runs: usize,
+    /// Declared shared-memory object names across those dead runs.
+    pub(super) stale_run_shm_names: usize,
 }
 
 /// What the report-only `.shm_state` scan found.
@@ -209,6 +213,13 @@ pub(super) fn decide_stale(r: &StaleReading) -> Outcome {
             )
         ));
     }
+    if r.stale_runs > 0 {
+        found.push(format!(
+            "{} ({} declared shared-memory object(s)) in run registry",
+            plural(len(r.stale_runs), "stale run", "stale runs"),
+            r.stale_run_shm_names
+        ));
+    }
     let mut incomplete = Vec::new();
     if r.registry_errors > 0 {
         incomplete.push(format!(
@@ -255,7 +266,12 @@ pub(super) fn decide_stale(r: &StaleReading) -> Outcome {
             "resim_leftover_segments",
             Reading::Int(r.resim_leftover_segments),
         )
-        .reading("resim_errors", Reading::Int(len(r.resim_errors)));
+        .reading("resim_errors", Reading::Int(len(r.resim_errors)))
+        .reading("stale_runs", Reading::Int(len(r.stale_runs)))
+        .reading(
+            "stale_run_shm_names",
+            Reading::Int(len(r.stale_run_shm_names)),
+        );
     if let Some(scan) = &r.state_files {
         outcome = outcome
             .reading("state_file_dir", Reading::Text(scan.dir.clone()))
@@ -363,6 +379,16 @@ fn run_stale(_ctx: &Context) -> Outcome {
     });
     #[cfg(not(unix))]
     let state_files = None;
+    #[cfg(unix)]
+    let (stale_run_count, stale_run_shm_names) = crate::run_dir::run_dir_root()
+        .ok()
+        .map(|root| {
+            let inspection = crate::run_sweep::inspect_stale_runs(&root);
+            (inspection.dead_runs, inspection.shm_names)
+        })
+        .unwrap_or((0, 0));
+    #[cfg(not(unix))]
+    let (stale_run_count, stale_run_shm_names) = (0usize, 0usize);
     decide_stale(&StaleReading {
         node_dir: crate::shm_state::iceoryx2_node_dir().display().to_string(),
         dead_nodes: report.dead_nodes.len(),
@@ -372,6 +398,8 @@ fn run_stale(_ctx: &Context) -> Outcome {
         resim_leftover_segments: resim.leftover_segments,
         resim_errors: resim.errors.len(),
         resim_incomplete,
+        stale_runs: stale_run_count,
+        stale_run_shm_names,
     })
 }
 
@@ -464,7 +492,24 @@ mod tests {
             resim_leftover_segments: 0,
             resim_errors: 0,
             resim_incomplete: None,
+            stale_runs: 0,
+            stale_run_shm_names: 0,
         }
+    }
+
+    #[test]
+    fn stale_runs_warn_in_decide_stale() {
+        let mut r = reading(0, 0, Some(0));
+        r.stale_runs = 2;
+        r.stale_run_shm_names = 4;
+        let o = decide_stale(&r);
+        assert_eq!(o.status, Status::Warn);
+        assert!(o.summary.contains("2 stale runs"), "{}", o.summary);
+        assert_eq!(o.readings.get("stale_runs"), Some(&Reading::Int(2)));
+        assert_eq!(
+            o.readings.get("stale_run_shm_names"),
+            Some(&Reading::Int(4))
+        );
     }
 
     #[test]

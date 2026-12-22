@@ -285,6 +285,7 @@ fn write_worker_plan(dir: &Path, ns: &str, ready: &Path, ix_config_json: String)
         wedge_page: None,
         pause_tag: None,
         host: None,
+        stop_on_stdin_eof: false,
     };
     let path = dir.join("worker_plan.json");
     std::fs::write(

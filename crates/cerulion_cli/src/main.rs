@@ -3284,10 +3284,53 @@ fn clean_iceoryx2_state(mode: SweepMode) -> CliResult<()> {
     } else {
         SweepMode::ReportOnly
     });
+    clean_stale_runs(mode);
     if mode.reports_only() {
         println!("{NOTHING_WAS_REMOVED}");
     }
     result
+}
+
+/// Sweep or report dead run directories left by killed runs.
+fn clean_stale_runs(mode: SweepMode) {
+    #[cfg(unix)]
+    {
+        let Ok(root) = cerulion_cli_engine::run_dir::run_dir_root() else {
+            return;
+        };
+        match mode {
+            SweepMode::ReportOnly => {
+                let inspection = cerulion_cli_engine::run_sweep::inspect_stale_runs(&root);
+                if inspection.dead_runs > 0 || inspection.unknown_runs > 0 {
+                    println!(
+                        "Stale run directories `cerulion clean` would sweep: {} dead run(s) ({} declared shared-memory object(s)) under {} (report only; none was removed)",
+                        inspection.dead_runs,
+                        inspection.shm_names,
+                        root.display()
+                    );
+                }
+            }
+            SweepMode::Remove => {
+                let report = cerulion_cli_engine::run_sweep::sweep_stale_runs(&root);
+                if report.reclaimed_anything() || report.runs_partially_reclaimed > 0 {
+                    println!(
+                        "Stale run directories: reclaimed {} dead run(s), unlinked {} shared-memory object(s) (up to {} bytes).",
+                        report.runs_reclaimed, report.names_unlinked, report.bytes_reclaimed
+                    );
+                    if report.runs_partially_reclaimed > 0 {
+                        println!(
+                            "Stale run directories: {} dead run(s) were kept because some shared-memory objects could not be unlinked yet.",
+                            report.runs_partially_reclaimed
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
 }
 
 /// Sweep every lockable resim private namespace slot and print its summary.
