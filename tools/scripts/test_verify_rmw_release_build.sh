@@ -117,11 +117,112 @@ EOF
 chmod +x "$work/bin/uname" "$work/bin/readelf" "$work/bin/docker" \
     "$work/bin/ldd" "$work/bin/timeout" "$work/bin/python3"
 
-# The rmw names the verifier holds a Humble library to, read from the verifier.
-humble_rmw_symbols=$(sed -n "/humble_rmw_symbols='/,/^    '$/p" "$verify" | sed '1d;$d')
+# The 87 rmw functions Humble looks up, derived independently of the verifier
+# from ros2/rmw_implementation tag 2.8.6, commit a0f867e8787cc522300e6971013c423ca59c0059
+# (rmw_implementation/src/functions.cpp):
+# rmw_init, looked up by name, and the 86 names in prefetch_symbols(). The fake
+# exports are built from this list, so a wrong name in the verifier fails here.
+humble_rmw_symbols='
+    rmw_borrow_loaned_message
+    rmw_client_request_publisher_get_actual_qos
+    rmw_client_response_subscription_get_actual_qos
+    rmw_client_set_on_new_response_callback
+    rmw_compare_gids_equal
+    rmw_context_fini
+    rmw_count_publishers
+    rmw_count_subscribers
+    rmw_create_client
+    rmw_create_guard_condition
+    rmw_create_node
+    rmw_create_publisher
+    rmw_create_service
+    rmw_create_subscription
+    rmw_create_wait_set
+    rmw_deserialize
+    rmw_destroy_client
+    rmw_destroy_guard_condition
+    rmw_destroy_node
+    rmw_destroy_publisher
+    rmw_destroy_service
+    rmw_destroy_subscription
+    rmw_destroy_wait_set
+    rmw_event_set_callback
+    rmw_feature_supported
+    rmw_fini_publisher_allocation
+    rmw_fini_subscription_allocation
+    rmw_get_client_names_and_types_by_node
+    rmw_get_gid_for_publisher
+    rmw_get_implementation_identifier
+    rmw_get_node_names
+    rmw_get_node_names_with_enclaves
+    rmw_get_publisher_names_and_types_by_node
+    rmw_get_publishers_info_by_topic
+    rmw_get_serialization_format
+    rmw_get_serialized_message_size
+    rmw_get_service_names_and_types
+    rmw_get_service_names_and_types_by_node
+    rmw_get_subscriber_names_and_types_by_node
+    rmw_get_subscriptions_info_by_topic
+    rmw_get_topic_names_and_types
+    rmw_init
+    rmw_init_options_copy
+    rmw_init_options_fini
+    rmw_init_options_init
+    rmw_init_publisher_allocation
+    rmw_init_subscription_allocation
+    rmw_node_get_graph_guard_condition
+    rmw_publish
+    rmw_publish_loaned_message
+    rmw_publish_serialized_message
+    rmw_publisher_assert_liveliness
+    rmw_publisher_count_matched_subscriptions
+    rmw_publisher_event_init
+    rmw_publisher_get_actual_qos
+    rmw_publisher_get_network_flow_endpoints
+    rmw_publisher_wait_for_all_acked
+    rmw_qos_profile_check_compatible
+    rmw_return_loaned_message_from_publisher
+    rmw_return_loaned_message_from_subscription
+    rmw_send_request
+    rmw_send_response
+    rmw_serialize
+    rmw_service_request_subscription_get_actual_qos
+    rmw_service_response_publisher_get_actual_qos
+    rmw_service_server_is_available
+    rmw_service_set_on_new_request_callback
+    rmw_set_log_severity
+    rmw_shutdown
+    rmw_subscription_count_matched_publishers
+    rmw_subscription_event_init
+    rmw_subscription_get_actual_qos
+    rmw_subscription_get_content_filter
+    rmw_subscription_get_network_flow_endpoints
+    rmw_subscription_set_content_filter
+    rmw_subscription_set_on_new_message_callback
+    rmw_take
+    rmw_take_event
+    rmw_take_loaned_message
+    rmw_take_loaned_message_with_info
+    rmw_take_request
+    rmw_take_response
+    rmw_take_serialized_message
+    rmw_take_serialized_message_with_info
+    rmw_take_with_info
+    rmw_trigger_guard_condition
+    rmw_wait
+'
 export humble_rmw_symbols
-[ "$(printf "%s\n" "$humble_rmw_symbols" | grep -c .)" -eq 87 ] ||
-    fail "read $(printf "%s\n" "$humble_rmw_symbols" | grep -c .) rmw names from the verifier, wanted 87"
+
+# The verifier's own list must name exactly these functions.
+verifier_rmw_symbols=$(sed -n "/humble_rmw_symbols='/,/^    '$/p" "$verify" | sed '1d;$d')
+printf '%s\n' "$verifier_rmw_symbols" | tr -s '[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u > "$work/verifier-names"
+printf '%s\n' "$humble_rmw_symbols" | tr -s '[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u > "$work/humble-names"
+if ! cmp -s "$work/humble-names" "$work/verifier-names"; then
+    missing=$(comm -23 "$work/humble-names" "$work/verifier-names" | tr '\n' ' ')
+    extra=$(comm -13 "$work/humble-names" "$work/verifier-names" | tr '\n' ' ')
+    fail "the verifier's Humble rmw list differs from the 87 functions Humble looks up; missing:${missing:- none}; extra:${extra:- none}"
+fi
+printf 'ok: the verifier lists exactly the 87 rmw functions Humble looks up\n'
 
 # A stand-in for the container root, whose setup.bash sets the ROS_DISTRO a
 # case asks for.
