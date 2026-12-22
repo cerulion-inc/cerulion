@@ -568,7 +568,7 @@ fn parameter_events_xproc_child() {
 
         for (node, (p, s)) in nodes
             .into_iter()
-            .zip(pubs.into_iter().zip(subs.into_iter()))
+            .zip(pubs.into_iter().zip(subs))
         {
             assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
             assert_eq!(rmw_destroy_publisher(node, p), RMW_RET_OK);
