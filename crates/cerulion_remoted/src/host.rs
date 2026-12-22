@@ -267,6 +267,7 @@ pub(crate) enum OpsHost {
     Daemon {
         lease: EstopLease,
         rcpd: Option<Arc<RcpdEstop>>,
+        shutdown: Option<Arc<AtomicBool>>,
     },
     /// A library host: `restart`, `engage-estop` and the act verbs are refused
     /// by name, so it has no lease to engage and no rcpd to send to.
@@ -293,6 +294,7 @@ impl OpsHost {
         OpsHost::Daemon {
             lease: EstopLease::new(Arc::new(Mutex::new(ControlLease::with_default_window()))),
             rcpd: None,
+            shutdown: None,
         }
     }
 
@@ -306,6 +308,21 @@ impl OpsHost {
                 clock,
             ),
             rcpd: None,
+            shutdown: None,
+        }
+    }
+
+    /// Attach a host shutdown flag to a daemon ops host so in-flight repeating
+    /// `topic-publish` loops abort and new `topic-publish`/`service-call`
+    /// requests are refused immediately once stop is requested.
+    pub(crate) fn with_shutdown_flag(self, flag: Arc<AtomicBool>) -> Self {
+        match self {
+            OpsHost::Daemon { lease, rcpd, .. } => OpsHost::Daemon {
+                lease,
+                rcpd,
+                shutdown: Some(flag),
+            },
+            other => other,
         }
     }
 
@@ -331,7 +348,12 @@ impl OpsHost {
     /// When the daemon is given a `link` outside a tokio runtime.
     pub(crate) fn with_rcpd_estop(self, link: Option<&RcpLink>, shared: &SharedTrust) -> Self {
         match (self, link) {
-            (OpsHost::Daemon { lease, .. }, Some(link)) => {
+            (
+                OpsHost::Daemon {
+                    lease, shutdown, ..
+                },
+                Some(link),
+            ) => {
                 let epoch = lease.epoch();
                 OpsHost::Daemon {
                     lease,
@@ -341,6 +363,7 @@ impl OpsHost {
                         tokio::runtime::Handle::current(),
                         epoch,
                     ))),
+                    shutdown,
                 }
             }
             (host, _) => host,
@@ -662,22 +685,27 @@ impl BoundPlane {
             LocalSchemaSource::Socket(socket) => base.with_local_schema_provider(socket),
             LocalSchemaSource::InProcess(source) => base.with_in_process_schema_provider(source),
         };
-        let (ops_host, server_name, rcp) = match plane.host {
-            HostKind::Daemon { rcp } => (
-                OpsHost::daemon_with_latch(
-                    plane.files.estop_latch_file.clone(),
-                    RemotedClock::wall(),
-                ),
-                DAEMON_SERVER_NAME,
-                Some(rcp),
-            ),
+        let (ops_host, server_name, rcp, daemon_shutdown) = match plane.host {
+            HostKind::Daemon { rcp } => {
+                let shutdown_flag = Arc::new(AtomicBool::new(false));
+                (
+                    OpsHost::daemon_with_latch(
+                        plane.files.estop_latch_file.clone(),
+                        RemotedClock::wall(),
+                    )
+                    .with_shutdown_flag(shutdown_flag.clone()),
+                    DAEMON_SERVER_NAME,
+                    Some(rcp),
+                    Some(shutdown_flag),
+                )
+            }
             HostKind::Embedded => {
                 tracing::info!(
                     "cerulion_remoted: serving as a library host; restart, engage-estop, \
                      clear-estop and the act verbs are refused and no rcp plane is served \
                      (daemon only)"
                 );
-                (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None)
+                (OpsHost::Embedded, EMBEDDED_SERVER_NAME, None, None)
             }
             HostKind::EmbeddedTeleop(profile) => {
                 let lease = EstopLease::open(
@@ -709,7 +737,15 @@ impl BoundPlane {
                     },
                     EMBEDDED_SERVER_NAME,
                     None,
+                    None,
                 )
+            }
+        };
+        let shutdown_signal = daemon_shutdown.clone();
+        let shutdown = async move {
+            shutdown.await;
+            if let Some(flag) = shutdown_signal {
+                flag.store(true, std::sync::atomic::Ordering::Release);
             }
         };
         let result = crate::daemon::serve_core(
@@ -727,6 +763,9 @@ impl BoundPlane {
             shutdown,
         )
         .await;
+        if let Some(flag) = daemon_shutdown {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         // Local readers settle on this runtime; keep its drivers running while
         // the blocking control threads join, including current-thread hosts.
         tokio::task::spawn_blocking(move || drop(outbound))

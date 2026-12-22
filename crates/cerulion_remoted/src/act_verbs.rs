@@ -80,9 +80,23 @@ use crate::estop_lease::EstopLease;
 /// with a clone of the `EstopLease` its `engage-estop` verb engages through; a
 /// library host registers refusals under the same names instead.
 pub fn register(verbs: &mut cerud::verbs::VerbRegistry, lease: EstopLease) {
+    register_with_shutdown(verbs, lease, None);
+}
+
+pub(crate) fn register_with_shutdown(
+    verbs: &mut cerud::verbs::VerbRegistry,
+    lease: EstopLease,
+    shutdown: Option<Arc<AtomicBool>>,
+) {
+    let mut topic_publish = TopicPublishVerb::new(lease.clone());
+    let mut service_call = ServiceCallVerb::new(lease);
+    if let Some(flag) = shutdown {
+        topic_publish = topic_publish.with_shutdown_flag(flag.clone());
+        service_call = service_call.with_shutdown_flag(flag);
+    }
     verbs
-        .register(Box::new(TopicPublishVerb::new(lease.clone())))
-        .register(Box::new(ServiceCallVerb::new(lease)))
+        .register(Box::new(topic_publish))
+        .register(Box::new(service_call))
         .register(Box::new(TopicSnapshotVerb))
         .register(Box::new(TopicEchoOnceVerb));
 }
@@ -296,10 +310,14 @@ enum Stop {
     },
     /// Strict `require_lease` mode became active with no lease held.
     LeaseRequired,
-    /// The embedded host runtime is shutting down.
+    /// The host runtime is shutting down.
     Shutdown,
     /// The deadline passed.
     Deadline,
+}
+
+fn is_shutting_down(shutdown: Option<&Arc<AtomicBool>>) -> bool {
+    shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Run `op` with a running flag that a watcher thread clears when, given
@@ -312,7 +330,7 @@ fn watched_with_shutdown<R>(
     shutdown: Option<&Arc<AtomicBool>>,
     op: impl FnOnce(&AtomicBool) -> R,
 ) -> (R, Option<Stop>) {
-    if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+    if is_shutting_down(shutdown) {
         return (op(&AtomicBool::new(false)), Some(Stop::Shutdown));
     }
     if refuse_under_estop(lease, verb).is_err() {
@@ -329,10 +347,7 @@ fn watched_with_shutdown<R>(
         );
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let stop = if shutdown
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                {
+                let stop = if is_shutting_down(shutdown.as_ref()) {
                     Some(Stop::Shutdown)
                 } else if deadline.is_some_and(|at| Instant::now() >= at) {
                     Some(Stop::Deadline)
@@ -358,6 +373,7 @@ fn watched_with_shutdown<R>(
     (out, stop)
 }
 
+#[cfg(test)]
 fn watched<R>(
     lease: &EstopLease,
     verb: &'static str,
@@ -612,6 +628,11 @@ impl TopicPublishVerb {
             max_age: self.single_shot_max_age,
         });
         refuse_under_estop(&self.lease, TOPIC_PUBLISH)?;
+        if is_shutting_down(self.shutdown.as_ref()) {
+            return Err(verb_error(VerbError::Unavailable(format!(
+                "the host is shutting down; refusing {TOPIC_PUBLISH}"
+            ))));
+        }
         let provided_token = optional_fencing_token(args)?;
         let provided_lease_id = optional_lease_id(args)?;
         let admitted_lease = self
@@ -741,36 +762,39 @@ impl TopicPublishVerb {
                         &name,
                         admission,
                         running,
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if is_shutting_down(self.shutdown.as_ref()) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::Shutdown);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
-                            }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
+                            {
+                                SendGateOutcome::Sent => {}
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -801,36 +825,39 @@ impl TopicPublishVerb {
                         &name,
                         running,
                         |_| (),
-                        |send| match send_unless_blocked(
-                            &self.lease,
-                            caller_id,
-                            admitted_token,
-                            send,
-                        ) {
-                            SendGateOutcome::Sent => {}
-                            SendGateOutcome::Estop => {
+                        |send| {
+                            if is_shutting_down(self.shutdown.as_ref()) {
                                 running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::Estop);
+                                send_stop = Some(Stop::Shutdown);
+                                return;
                             }
-                            SendGateOutcome::LeaseLost => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseLost);
-                            }
-                            SendGateOutcome::LeaseHeld {
-                                held_by,
-                                role,
-                                fencing_token,
-                            } => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseHeld {
+                            match send_unless_blocked(&self.lease, caller_id, admitted_token, send)
+                            {
+                                SendGateOutcome::Sent => {}
+                                SendGateOutcome::Estop => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::Estop);
+                                }
+                                SendGateOutcome::LeaseLost => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseLost);
+                                }
+                                SendGateOutcome::LeaseHeld {
                                     held_by,
                                     role,
                                     fencing_token,
-                                });
-                            }
-                            SendGateOutcome::LeaseRequired => {
-                                running.store(false, std::sync::atomic::Ordering::Relaxed);
-                                send_stop = Some(Stop::LeaseRequired);
+                                } => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseHeld {
+                                        held_by,
+                                        role,
+                                        fencing_token,
+                                    });
+                                }
+                                SendGateOutcome::LeaseRequired => {
+                                    running.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    send_stop = Some(Stop::LeaseRequired);
+                                }
                             }
                         },
                     )
@@ -874,7 +901,7 @@ impl TopicPublishVerb {
             }
             Some(Stop::Shutdown) => {
                 return Err(verb_error(VerbError::Unavailable(format!(
-                    "the embedded host is shutting down after {sent} of {times} frames{skipped}"
+                    "the host is shutting down after {sent} of {times} frames{skipped}"
                 ))))
             }
             Some(Stop::Deadline) => {
@@ -1196,6 +1223,7 @@ impl VerbHandler for TopicPublishVerb {
 /// the live control lease re-checked under the lease's lock at the send.
 pub struct ServiceCallVerb {
     lease: EstopLease,
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl ServiceCallVerb {
@@ -1205,11 +1233,23 @@ impl ServiceCallVerb {
     pub fn new(lease: impl Into<EstopLease>) -> Self {
         Self {
             lease: lease.into(),
+            shutdown: None,
         }
+    }
+
+    /// Refuse new calls and abort in-flight waits when `shutdown` is set.
+    pub(crate) fn with_shutdown_flag(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     fn execute_inner(&self, caller_id: Option<&str>, args: &Value) -> CerudResult<Value> {
         refuse_under_estop(&self.lease, SERVICE_CALL)?;
+        if is_shutting_down(self.shutdown.as_ref()) {
+            return Err(verb_error(VerbError::Unavailable(format!(
+                "the host is shutting down; refusing {SERVICE_CALL}"
+            ))));
+        }
         let provided_token = optional_fencing_token(args)?;
         let provided_lease_id = optional_lease_id(args)?;
         let admitted_lease = self
@@ -1240,42 +1280,58 @@ impl ServiceCallVerb {
         };
         let admitted_token = admitted_lease.as_ref().map(|(_, token)| *token);
         let mut send_stop: Option<Stop> = None;
-        let (call, stop) = watched(&self.lease, SERVICE_CALL, None, |running| {
-            service::service_call_gated(&req, &types, running, |send| {
-                match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
-                    SendGateOutcome::Sent => {}
-                    SendGateOutcome::Estop => {
+        let (call, stop) = watched_with_shutdown(
+            &self.lease,
+            SERVICE_CALL,
+            None,
+            self.shutdown.as_ref(),
+            |running| {
+                service::service_call_gated(&req, &types, running, |send| {
+                    if is_shutting_down(self.shutdown.as_ref()) {
                         running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::Estop);
+                        send_stop = Some(Stop::Shutdown);
+                        return;
                     }
-                    SendGateOutcome::LeaseLost => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseLost);
-                    }
-                    SendGateOutcome::LeaseHeld {
-                        held_by,
-                        role,
-                        fencing_token,
-                    } => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseHeld {
+                    match send_unless_blocked(&self.lease, caller_id, admitted_token, send) {
+                        SendGateOutcome::Sent => {}
+                        SendGateOutcome::Estop => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::Estop);
+                        }
+                        SendGateOutcome::LeaseLost => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseLost);
+                        }
+                        SendGateOutcome::LeaseHeld {
                             held_by,
                             role,
                             fencing_token,
-                        });
+                        } => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseHeld {
+                                held_by,
+                                role,
+                                fencing_token,
+                            });
+                        }
+                        SendGateOutcome::LeaseRequired => {
+                            running.store(false, std::sync::atomic::Ordering::Relaxed);
+                            send_stop = Some(Stop::LeaseRequired);
+                        }
                     }
-                    SendGateOutcome::LeaseRequired => {
-                        running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        send_stop = Some(Stop::LeaseRequired);
-                    }
-                }
-            })
-        });
+                })
+            },
+        );
         let stop = send_stop.or(stop);
         let text = match (call, stop) {
             (Err(e), Some(Stop::Estop)) => {
                 return Err(verb_error(VerbError::Unavailable(format!(
                     "the robot's e-stop engaged, so {SERVICE_CALL} stopped without a response: {e}"
+                ))))
+            }
+            (_, Some(Stop::Shutdown)) => {
+                return Err(verb_error(VerbError::Unavailable(format!(
+                    "the host is shutting down, so {SERVICE_CALL} stopped without a response"
                 ))))
             }
             (_, Some(Stop::LeaseLost)) => {
