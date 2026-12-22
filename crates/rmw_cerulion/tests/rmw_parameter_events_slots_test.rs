@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use cerulion_core::testing::{IsolatedRoot, CHILD_IOX2_PREFIX_ENV, CHILD_IOX2_ROOT_ENV};
+use cerulion_core::transport::{TransportConfig, TransportManager};
 use rmw_cerulion::ffi::{self, RMW_RET_OK};
 use rmw_cerulion::type_bridge::ros_type;
 use rmw_cerulion::*;
@@ -406,6 +407,18 @@ fn parameter_events_xproc_child() {
             .expect("read stdin line");
         assert_eq!(got.trim(), expected, "unexpected parent command");
     };
+
+    // The parent passes its isolated iceoryx2 root in the environment; join it
+    // before rmw_init, which otherwise opens the default namespace.
+    let config = cerulion_core::testing::child_iceoryx_config().expect("isolated root");
+    TransportManager::init_with_config(
+        TransportConfig {
+            node_name: format!("rmw_cerulion_{}", std::process::id()),
+            ..Default::default()
+        },
+        config,
+    )
+    .expect("child transport on the isolated root");
 
     unsafe {
         let context = init_context();
