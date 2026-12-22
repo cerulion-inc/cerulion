@@ -4947,7 +4947,7 @@ You generally don't set these; the CLI generates the right feature wiring per no
 ## Python client
 
 For a Python release listed on PyPI, run `pip install cerulion` with Python
-3.11 or later. Every wheel includes `cerulion.rcp.RcpClient`. See
+3.10 or later. Every wheel includes `cerulion.rcp.RcpClient`. See
 [Python installation](python.md#install) for wheel selection and source builds.
 
 Building Python nodes with `cerulion_pynode` requires a Cerulion source checkout.

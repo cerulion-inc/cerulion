@@ -79,7 +79,7 @@ instead of `rcp-agent`, and a repeated or malformed value fails the call.
 ### From Python
 
 For a Python release listed on PyPI, run `pip install cerulion` with Python
-3.11 or later. Set `CERULION_RCP_TOKEN` in the client environment to the same
+3.10 or later. Set `CERULION_RCP_TOKEN` in the client environment to the same
 value as on the server:
 
 ```python

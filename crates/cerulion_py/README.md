@@ -25,7 +25,7 @@ with RcpClient(
 |---|---|
 | Standard CPython on Linux `x86_64` or `aarch64` with glibc 2.28 or later | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
 | Standard CPython on macOS 11 or later on Apple silicon (`arm64`) | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
-| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP |
+| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP and `cerulion.so101` |
 
 The NumPy dependency marker checks the Python implementation, OS, and CPU
 architecture. It can also apply to a pure-Python install, for example on Linux

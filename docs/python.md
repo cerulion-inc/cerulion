@@ -13,14 +13,16 @@ a built wheel directly.
 
 Wheel builds target Python 3.10 through 3.14 (a `cp311-abi3` wheel for Python
 3.11 through 3.14 and a separate non-`abi3` `cp310` wheel for Python 3.10).
-Every wheel includes `cerulion.rcp.RcpClient`. The local transport requires a
-native wheel.
+Every wheel includes `cerulion.rcp.RcpClient` and `cerulion.so101`. The local
+transport requires a native wheel. The `cerulion` Python package has its own
+version number (currently `0.1.0`), separate from the `cerulion` CLI and Rust
+workspace version (currently `2.2.0`).
 
 | Python and platform | What pip installs |
 |---|---|
 | Standard CPython on Linux `x86_64` or `aarch64` with glibc 2.28 or later | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
 | Standard CPython on macOS 11 or later on Apple silicon (`arm64`) | Native wheel with RCP, local shared-memory transport, and `numpy>=1.26` as a dependency |
-| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP |
+| Windows, Intel macOS, free-threaded CPython, and other environments without a compatible native wheel | Pure-Python wheel with RCP and `cerulion.so101` |
 
 The NumPy dependency marker checks the Python implementation, OS, and CPU
 architecture. It can also apply to a pure-Python install, for example on Linux
