@@ -41,7 +41,7 @@ jobs:
       - name: Prepare logs
         run: mkdir -p bench-logs bench-logs/lost-link
 
-      - name: Early compile, format, and clippy gate (fail fast)
+      - name: Early compile and format gate (fail fast)
         id: gate
         run: |
           set -euo pipefail
@@ -50,9 +50,16 @@ jobs:
             python3 tools/scripts/check_added_lines.py --base origin/main
             bash tools/scripts/check_public_surface.sh
             bash tools/scripts/check_agents_md.sh
-            cargo clippy -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli --all-targets --no-deps -- -D warnings
             cargo test --no-run -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli
           } 2>&1 | tee bench-logs/gate.log
+
+      - name: Clippy -D warnings (--keep-going)
+        id: clippy
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          cargo clippy --keep-going -p cerud -p cerulion_remoted -p cerulion_msgio -p cerulion_cli --all-targets --no-deps -- -D warnings 2>&1 | tee bench-logs/clippy.log
+          exit "${PIPESTATUS[0]}"
 
       - name: Unit and integration tests
         id: tests
@@ -219,6 +226,7 @@ jobs:
         if: always()
         env:
           O_GATE: ${{ steps.gate.outcome }}
+          O_CLIPPY: ${{ steps.clippy.outcome }}
           O_TESTS: ${{ steps.tests.outcome }}
           O_OVERSHOOT: ${{ steps.overshoot.outcome }}
           O_LINK: ${{ steps.link.outcome }}
@@ -233,7 +241,8 @@ jobs:
             echo
             echo "| step | result |"
             echo "|---|---|"
-            echo "| early compile/fmt/clippy gate | $O_GATE |"
+            echo "| early compile/fmt gate | $O_GATE |"
+            echo "| clippy -D warnings (--keep-going) | $O_CLIPPY |"
             echo "| unit and integration tests | $O_TESTS |"
             echo "| overshoot | $O_OVERSHOOT |"
             echo "| link bench | $O_LINK |"
@@ -287,7 +296,7 @@ jobs:
       - name: Fail if any step failed
         if: always()
         env:
-          OUTCOMES: ${{ steps.gate.outcome }} ${{ steps.tests.outcome }} ${{ steps.overshoot.outcome }} ${{ steps.link.outcome }} ${{ steps.build.outcome }} ${{ steps.process.outcome }} ${{ steps.lost_link.outcome }} ${{ steps.failing_first.outcome }}
+          OUTCOMES: ${{ steps.gate.outcome }} ${{ steps.clippy.outcome }} ${{ steps.tests.outcome }} ${{ steps.overshoot.outcome }} ${{ steps.link.outcome }} ${{ steps.build.outcome }} ${{ steps.process.outcome }} ${{ steps.lost_link.outcome }} ${{ steps.failing_first.outcome }}
         run: |
           rc=0
           for o in $OUTCOMES; do
