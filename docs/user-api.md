@@ -328,7 +328,7 @@ last sign of life (up to 1 s for the probe acknowledgement plus up to
 500 ms of publishing). That probe only proves the client's network process
 is reachable: `cerulion topic pub --robot` spawns `cerulion-connectd act`
 as a child, so killing only the parent `cerulion` process can leave the
-child alive and still acknowledging probes. A request delayed in transit
+child alive and still acknowledging probes. Ctrl+C during that wait publishes nothing only when the signal reaches the whole process group, as a terminal Ctrl+C does. A SIGINT sent to only the parent `cerulion` process leaves `cerulion-connectd act` running, and it still publishes, the same as in 2.2.0. A request delayed in transit
 that finds a subscriber immediately skips the probe; if the client never
 receives the reply, whether the publish ran is unknown; and the actuator
 node still needs its own command timeout. Engaging the robot's e-stop stops
