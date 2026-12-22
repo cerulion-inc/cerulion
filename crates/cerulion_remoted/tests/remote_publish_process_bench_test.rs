@@ -346,7 +346,7 @@ fn verify_zero_frames_with_sentinel(topic: &str, counter: ShmCounter) -> usize {
     }
     let total = counter.finish().len();
     assert!(
-        total >= before + 1,
+        total > before,
         "post-case sentinel on {topic} was not received (before={before}, total={total})"
     );
     before
