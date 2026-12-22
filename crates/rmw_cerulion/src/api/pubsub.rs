@@ -389,11 +389,23 @@ pub fn borrow_destroy_leak_count() -> u64 {
     BORROW_DESTROY_LEAKS.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
 pub(crate) unsafe fn bridge_for(
     type_support: *const ffi::rosidl_message_type_support_t,
+    create_context: Option<(&str, &str)>,
 ) -> Result<Arc<AnyBridge>, rmw_ret_t> {
-    let handle = super::resolve_introspection(type_support).ok_or(RMW_RET_INVALID_ARGUMENT)?;
+    let Some(handle) = super::resolve_introspection(type_support) else {
+        // On the create path, the C++ bridge gate sets its own rcl error
+        // when it refuses, so only a plain resolution failure gets the
+        // message below.
+        if let Some((entity_kind, ros_topic)) = create_context {
+            if super::cpp_typesupport_gate().refusal_message().is_none() {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "{entity_kind} creation failed for topic '{ros_topic}': invalid or unsupported message type support"
+                ));
+            }
+        }
+        return Err(RMW_RET_INVALID_ARGUMENT);
+    };
     let bridge = match handle {
         super::IntrospectionHandle::C(members) => BridgedMessage::new(members).map(AnyBridge::C),
         super::IntrospectionHandle::Cpp(members) => {
@@ -403,41 +415,15 @@ pub(crate) unsafe fn bridge_for(
     match bridge {
         Ok(b) => Ok(Arc::new(b)),
         Err(e) => {
-            tracing::error!(error = %e, "type bridge registration failed");
+            if let Some((entity_kind, ros_topic)) = create_context {
+                tracing::error!(topic = %ros_topic, error = %e, "type bridge registration failed");
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "{entity_kind} creation failed for topic '{ros_topic}': type bridge registration failed: {e}"
+                ));
+            } else {
+                tracing::error!(error = %e, "type bridge registration failed");
+            }
             Err(RMW_RET_ERROR)
-        }
-    }
-}
-
-unsafe fn bridge_for_create(
-    type_support: *const ffi::rosidl_message_type_support_t,
-    entity_kind: &str,
-    ros_topic: &str,
-) -> Option<Arc<AnyBridge>> {
-    let Some(handle) = super::resolve_introspection(type_support) else {
-        // The C++ bridge gate sets its own rcl error when it refuses, so
-        // only a plain resolution failure gets the message below.
-        if super::cpp_typesupport_gate().refusal_message().is_none() {
-            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
-                "{entity_kind} creation failed for topic '{ros_topic}': invalid or unsupported message type support"
-            ));
-        }
-        return None;
-    };
-    let bridge = match handle {
-        super::IntrospectionHandle::C(members) => BridgedMessage::new(members).map(AnyBridge::C),
-        super::IntrospectionHandle::Cpp(members) => {
-            CppBridgedMessage::new(members).map(AnyBridge::Cpp)
-        }
-    };
-    match bridge {
-        Ok(b) => Some(Arc::new(b)),
-        Err(e) => {
-            tracing::error!(topic = %ros_topic, error = %e, "type bridge registration failed");
-            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
-                "{entity_kind} creation failed for topic '{ros_topic}': type bridge registration failed: {e}"
-            ));
-            None
         }
     }
 }
@@ -881,7 +867,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
                 return std::ptr::null_mut();
             }
         };
-        let Some(bridge) = bridge_for_create(type_support, "publisher", ros_topic) else {
+        let Ok(bridge) = bridge_for(type_support, Some(("publisher", ros_topic))) else {
             return std::ptr::null_mut();
         };
 
@@ -2995,7 +2981,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 return std::ptr::null_mut();
             }
         };
-        let Some(bridge) = bridge_for_create(type_support, "subscription", ros_topic) else {
+        let Ok(bridge) = bridge_for(type_support, Some(("subscription", ros_topic))) else {
             return std::ptr::null_mut();
         };
 
