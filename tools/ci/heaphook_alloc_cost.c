@@ -49,7 +49,6 @@ int main(int argc, char **argv) {
     } else {
         ns = bench(size, pairs);
     }
-    printf("ns_per_pair=%.2f
-", ns);
+    printf("ns_per_pair=%.2f\n", ns);
     return 0;
 }

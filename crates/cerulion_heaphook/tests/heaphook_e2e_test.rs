@@ -470,8 +470,8 @@ fn assert_completed(run: &Run, probe: &str) {
     );
     assert!(
         run.ok,
-        "probe `{probe}` exited nonzero\nstderr:\n{}",
-        run.stderr
+        "probe `{probe}` exited nonzero\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        run.stdout, run.stderr
     );
 }
 
@@ -1085,10 +1085,12 @@ fn dtor_order_helper_so() -> &'static PathBuf {
 /// re-arm a window after heaphook's destructor has run.
 #[test]
 fn other_library_destructors_running_before_and_after_heaphook_can_allocate_and_free() {
+    // glibc runs preloaded .init_array constructors in reverse LD_PRELOAD order,
+    // so placing the helper after the hook creates early_key before DTOR_KEY.
     let preload = format!(
         "{}:{}",
-        dtor_order_helper_so().display(),
-        hook_so().display()
+        hook_so().display(),
+        dtor_order_helper_so().display()
     );
     let mut child = Command::new(window_lifecycle_bin())
         .arg("dtor_order")

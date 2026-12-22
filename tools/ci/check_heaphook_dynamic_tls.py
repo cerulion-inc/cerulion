@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Fail if a hooked allocator can reach __tls_get_addr or a TLSDESC slot.
 
-Indirect register calls are counted but not followed. That is a limit of
-this check, not a proof that those targets are safe.
+Traversal stops at `rust_begin_unwind` (the cold abort landing pad rustc emits
+on `extern "C"` functions in a `panic = "unwind"` workspace; it never returns
+to the caller). Indirect register calls are counted but not followed. That is a
+limit of this check, not a proof that those targets are safe.
 """
 import re
 import subprocess
@@ -24,6 +26,17 @@ HOOKS = [
 
 def run(args):
     return subprocess.check_output(args, text=True, errors="replace")
+
+
+def parse_imm(text):
+    text = text.strip()
+    if text.startswith("0x") or text.startswith("0X"):
+        return int(text, 16)
+    return int(text, 10)
+
+
+def is_unwind_abort_boundary(sym):
+    return "rust_begin_unwind" in sym
 
 
 def main():
@@ -73,12 +86,43 @@ def main():
     indirect = defaultdict(int)
 
     for _a, n, i, e in funcs:
+        # Track aarch64 adrp page bases per register within each function so
+        # `adrp xN, page` followed by `ldr xM, [xN, #off]` or
+        # `add xM, xN, #off` resolves to the exact GOT/TLSDESC slot address.
+        reg_page = {}
         for line in dis[i:e]:
             if "__tls_get_addr" in line and ("call" in line or "jmp" in line):
                 tls_users.add(n)
             mslot = re.search(r"# ([0-9a-f]+)", line)
             if mslot and int(mslot.group(1), 16) in tlsdesc_slots:
                 tls_users.add(n)
+
+            m_adrp = re.search(r"\badrp\s+(x\d+),\s+([0-9a-f]+)", line)
+            if m_adrp:
+                reg_page[m_adrp.group(1)] = int(m_adrp.group(2), 16)
+                continue
+
+            m_ldr = re.search(r"\bldr\s+(x\d+),\s+\[(x\d+)(?:,\s*#((?:0x)?[0-9a-fA-F]+))?\]", line)
+            if m_ldr:
+                rd, rn, imm_s = m_ldr.group(1), m_ldr.group(2), m_ldr.group(3)
+                if rn in reg_page:
+                    slot = reg_page[rn] + (parse_imm(imm_s) if imm_s else 0)
+                    if slot in tlsdesc_slots:
+                        tls_users.add(n)
+                    elif slot in got_target and got_target[slot]:
+                        calls[n].add(got_target[slot])
+                reg_page.pop(rd, None)
+
+            m_add = re.search(r"\badd\s+(x\d+),\s+(x\d+),\s+#((?:0x)?[0-9a-fA-F]+)", line)
+            if m_add:
+                rd, rn, imm_s = m_add.group(1), m_add.group(2), m_add.group(3)
+                if rn in reg_page:
+                    slot = reg_page[rn] + parse_imm(imm_s)
+                    if slot in tlsdesc_slots:
+                        tls_users.add(n)
+                if rd != rn:
+                    reg_page.pop(rd, None)
+
             is_call = "call" in line or re.search(r"\b(jmp|bl|b|blr)\b", line)
             if not is_call:
                 continue
@@ -113,6 +157,8 @@ def main():
             if u in seen:
                 continue
             seen.add(u)
+            if is_unwind_abort_boundary(u):
+                continue
             for v in calls[u]:
                 v = v.split("@")[0]
                 if v not in parent and v != root:
