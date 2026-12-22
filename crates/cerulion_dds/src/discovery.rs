@@ -43,15 +43,12 @@
 
 use std::time::Instant;
 
+use cerulion_core::transport::failure_regime_latch::{FailureRegimeLatch, RegimeDecision};
 use futures::{Stream, StreamExt};
-#[cfg(test)]
-use ros2_client::entities_info::ParticipantEntitiesInfo;
 use ros2_client::ros2::{policy, QosPolicies, QosPolicyBuilder};
 use ros2_client::rustdds::{
     DomainParticipant, DomainParticipantStatusEvent, StatusEvented as _, TopicKind, GUID,
 };
-#[cfg(test)]
-use ros2_client::NodeEvent;
 
 use crate::participant::RawDiscoveryParticipant;
 use crate::pei_cdr::adapter::PeiCdrAdapter;
@@ -181,7 +178,7 @@ where
 {
     let mut nodes: Vec<DiscoveredNode> = Vec::new();
     let mut participants: Vec<DiscoveredParticipant> = Vec::new();
-    let mut decode_failures: usize = 0;
+    let mut decode_latch = FailureRegimeLatch::new();
     let mut closed_early = false;
     let mut pei_open = true;
 
@@ -201,14 +198,41 @@ where
                     futures::future::Either::Left((Some(Ok(pei)), _)),
                     _,
                 )) => {
+                    if let Some(suppressed) = decode_latch.on_success() {
+                        tracing::info!(
+                            suppressed,
+                            total_failures = decode_latch.total_failures(),
+                            "cerulion_dds: ros_discovery_info decoding recovered"
+                        );
+                    }
                     merge_decoded_pei(&mut nodes, &pei);
                 }
                 futures::future::Either::Left((
                     futures::future::Either::Left((Some(Err(err)), _)),
                     _,
-                )) => {
-                    record_pei_decode_failure(&mut decode_failures, &err);
-                }
+                )) => match decode_latch.on_failure() {
+                    RegimeDecision::Loud => {
+                        tracing::warn!(
+                            error = %err,
+                            "cerulion_dds: rejected ros_discovery_info sample"
+                        );
+                    }
+                    RegimeDecision::StillFailing { total, suppressed } => {
+                        tracing::warn!(
+                            error = %err,
+                            total_failures = total,
+                            suppressed,
+                            "cerulion_dds: ros_discovery_info decode failures continuing"
+                        );
+                    }
+                    RegimeDecision::Suppressed { suppressed } => {
+                        tracing::debug!(
+                            error = %err,
+                            suppressed,
+                            "cerulion_dds: rejected ros_discovery_info sample (suppressed)"
+                        );
+                    }
+                },
                 futures::future::Either::Left((futures::future::Either::Left((None, _)), _)) => {
                     pei_open = false;
                 }
@@ -242,21 +266,12 @@ where
         }
     }
 
-    (nodes, participants, decode_failures, closed_early)
-}
-
-/// Record one rejected ros_discovery_info sample with rate-limited logging:
-/// log the first failure in the window loudly, and suppress repeats so a
-/// misbehaving peer cannot flood logs (caller emits one summary line at window
-/// end if failures > 1).
-fn record_pei_decode_failure(failures: &mut usize, detail: &str) {
-    *failures += 1;
-    if *failures == 1 {
-        tracing::warn!(
-            error = %detail,
-            "cerulion_dds: rejected ros_discovery_info sample (further decode failures in this window will be summarized)"
-        );
-    }
+    (
+        nodes,
+        participants,
+        decode_latch.total_failures() as usize,
+        closed_early,
+    )
 }
 
 /// Fold one width-agnostic DecodedPei into the node table with snapshot
@@ -272,79 +287,6 @@ fn merge_decoded_pei(nodes: &mut Vec<DiscoveredNode>, pei: &DecodedPei) {
             participant_prefix: prefix,
         });
     }
-}
-
-/// The bounded SPDP/SEDP status-event collect loop — extracted from
-/// [`LiveDiscovery::discover`] so the in-module tests can drive it over a
-/// hand-fed `async_channel` with NO DDS peer.
-///
-/// It harvests ONLY the event-fed halves — the `ros_discovery_info`
-/// node table (`NodeEvent::ROS`) + remote-participant vendor ids
-/// (`ParticipantDiscovered`) — and PACES the window. ENDPOINTS are NOT
-/// accumulated here: they come from the loss-proof DiscoveryDB snapshot in
-/// [`LiveDiscovery::discover`] (via `snapshot_endpoints`), so
-/// `WriterDetected`/`ReaderDetected` events (and their `EndpointDescription`) are
-/// deliberately ignored on this path. Returns `(nodes, participants,
-/// closed_early)` — `closed_early` is true iff the status channel closed before
-/// the deadline (a spinner death; the caller warns loudly and
-/// still uses the PARTIAL node/participant set).
-///
-/// The deadline is enforced INDEPENDENTLY of `select`'s poll
-/// bias. `futures::future::select` polls its FIRST future (recv) before the
-/// timer, so a sustained discovery-event flood (a hostile or churning peer)
-/// keeps recv perpetually `Ready` and the timer arm alone can be starved
-/// indefinitely — the top-of-loop `Instant` check bounds the window regardless
-/// of recv readiness. The timer stays as the WAKE source for the quiet case
-/// (no busy loop); the `Instant` check is the guarantee.
-#[cfg(test)]
-pub(crate) async fn collect_endpoints(
-    status: async_channel::Receiver<NodeEvent>,
-    deadline: Instant,
-) -> (Vec<DiscoveredNode>, Vec<DiscoveredParticipant>, bool) {
-    // The ROS graph node table (from `ros_discovery_info`) +
-    // the remote-participant vendor map (from SPDP) — the wire rung's
-    // endpoint→node + vendor→mapping inputs. (Endpoints themselves ride the DB
-    // snapshot, not this loop.)
-    let mut nodes: Vec<DiscoveredNode> = Vec::new();
-    let mut participants: Vec<DiscoveredParticipant> = Vec::new();
-    let mut closed_early = false;
-    let timer = smol::Timer::at(deadline);
-    futures::pin_mut!(timer);
-    loop {
-        // The select-bias-independent deadline check.
-        if collect_deadline_reached(Instant::now(), deadline) {
-            break;
-        }
-        let recv = status.recv();
-        futures::pin_mut!(recv);
-        match futures::future::select(recv, timer.as_mut()).await {
-            futures::future::Either::Left((Ok(NodeEvent::DDS(event)), _)) => {
-                // Remote participant's vendor id (SPDP) — the
-                // correlation-mapping key. Upsert (a participant may be
-                // re-announced); latest wins. Endpoint-detected events on this
-                // arm (`WriterDetected`/`ReaderDetected`) map to `None` here and
-                // are ignored — the DB snapshot is their loss-proof source.
-                if let Some(p) = event_participant(&event) {
-                    upsert_participant(&mut participants, p);
-                }
-            }
-            // `ros_discovery_info` (TRANSIENT_LOCAL) —
-            // ParticipantEntitiesInfo → the node table for the endpoint→node
-            // service join.
-            futures::future::Either::Left((Ok(NodeEvent::ROS(pei)), _)) => {
-                merge_ros_nodes(&mut nodes, &pei);
-            }
-            // Status channel closed (spinner exited) before the deadline —
-            // stop with the partial set; the caller warns.
-            futures::future::Either::Left((Err(_closed), _)) => {
-                closed_early = true;
-                break;
-            }
-            // The collection window elapsed (the quiet-case wake path).
-            futures::future::Either::Right((_elapsed, _)) => break,
-        }
-    }
-    (nodes, participants, closed_early)
 }
 
 /// Extract a remote participant's vendor identity from an SPDP
@@ -385,38 +327,6 @@ fn upsert_participant(list: &mut Vec<DiscoveredParticipant>, p: DiscoveredPartic
         existing.vendor_id = p.vendor_id;
     } else {
         list.push(p);
-    }
-}
-
-/// Fold one `ros_discovery_info` `ParticipantEntitiesInfo`
-/// into the node table. Each hosted node maps to a [`DiscoveredNode`] keyed by
-/// the participant's 12-byte GUID prefix (the accessible join granularity —
-/// `ros2-client` keeps `writer_gid_seq` private).
-///
-/// The table key is `(participant_prefix, namespace, name)` — same-named nodes
-/// on DIFFERENT participants must not collapse into one. A
-/// PEI is a FULL per-participant snapshot (`ros_discovery_info` is
-/// `TRANSIENT_LOCAL` and re-announced whole on any change), so folding it in
-/// REPLACES that participant's entire node set: this participant's prior nodes
-/// are pruned first (so a node that dropped out is removed), then the announced
-/// set is inserted. Other participants' nodes are untouched.
-#[cfg(test)]
-fn merge_ros_nodes(nodes: &mut Vec<DiscoveredNode>, pei: &ParticipantEntitiesInfo) {
-    // `pei.gid()` returns a private `Gid`; convert via the public
-    // `From<Gid> for GUID` impl (Gid stays unnamed) and take its 16-byte GUID.
-    let guid: GUID = pei.gid().into();
-    let bytes = guid.to_bytes();
-    let prefix: [u8; 12] = bytes[..12].try_into().expect("16 >= 12");
-    // Snapshot semantics: drop this participant's prior nodes (prunes any that
-    // dropped out) then re-insert the whole announced set. Other participants'
-    // nodes (a different prefix) are retained in place.
-    nodes.retain(|n| n.participant_prefix != prefix);
-    for n in pei.nodes() {
-        nodes.push(DiscoveredNode {
-            namespace: n.namespace().to_string(),
-            name: n.name().to_string(),
-            participant_prefix: prefix,
-        });
     }
 }
 
@@ -624,59 +534,49 @@ mod tests {
         }
     }
 
-    /// A flood-filler event that maps to NEITHER a node NOR a participant
-    /// (`TopicDetected` is not `ParticipantDiscovered`/`ROS`) — keeps the channel
-    /// perpetually Ready without polluting the collected node/participant sets.
-    fn flood_event() -> NodeEvent {
-        NodeEvent::DDS(DomainParticipantStatusEvent::TopicDetected {
+    /// A flood-filler status event that maps to no participant, keeping the
+    /// DDS status stream perpetually Ready without fabricating participants.
+    fn flood_event() -> DomainParticipantStatusEvent {
+        DomainParticipantStatusEvent::TopicDetected {
             name: "rt/flood".to_string(),
             type_name: "std_msgs::msg::dds_::String_".to_string(),
-        })
+        }
     }
 
-    /// The deadline check under a sustained event flood: the flood must NOT
-    /// starve the deadline. `futures::future::select` polls recv first, so
-    /// without the top-of-loop `Instant` check a perpetually-Ready channel keeps
-    /// the loop consuming events past the window — this test's flooder runs 3 s
-    /// past the 200 ms deadline, and `collect_endpoints` would only return when
-    /// the flooder stopped (elapsed >= ~3.2 s, failing the 1.5 s bound). The
-    /// `Instant` check breaks at the deadline regardless of recv readiness.
-    /// Bounds are generous (200 ms window, 1.5 s allowance) so a stalled CI VM
-    /// does not flake the pin.
+    /// The deadline check under a sustained event flood on the production
+    /// collector: the flood must NOT starve the deadline.
     #[test]
     fn sustained_event_flood_cannot_starve_the_deadline() {
-        let (tx, rx) = async_channel::bounded::<NodeEvent>(8);
+        let (tx, rx) = async_channel::bounded::<DomainParticipantStatusEvent>(8);
         let window = Duration::from_millis(200);
         let deadline = Instant::now() + window;
         let flood_stop = deadline + Duration::from_millis(3000);
 
-        let (nodes, participants, closed_early, elapsed) = smol::block_on(async move {
-            let ex = smol::LocalExecutor::new();
-            // The flooder keeps the channel perpetually Ready until well past
-            // the deadline. When the consumer stops and drops `rx`, the
-            // pending send errs and the flooder exits (no deadlock).
-            let flood = ex.spawn(async move {
-                while Instant::now() < flood_stop {
-                    if tx.send(flood_event()).await.is_err() {
-                        return;
+        let (nodes, participants, decode_failures, closed_early, elapsed) =
+            smol::block_on(async move {
+                let ex = smol::LocalExecutor::new();
+                let flood = ex.spawn(async move {
+                    while Instant::now() < flood_stop {
+                        if tx.send(flood_event()).await.is_err() {
+                            return;
+                        }
                     }
-                }
+                });
+                let started = Instant::now();
+                let pei_stream = futures::stream::pending::<Result<DecodedPei, String>>();
+                let (nodes, parts, fails, closed) =
+                    ex.run(collect_live_streams(rx, pei_stream, deadline)).await;
+                let elapsed = started.elapsed();
+                drop(flood);
+                (nodes, parts, fails, closed, elapsed)
             });
-            let started = Instant::now();
-            let (nodes, parts, closed) = ex.run(collect_endpoints(rx, deadline)).await;
-            let elapsed = started.elapsed();
-            drop(flood);
-            (nodes, parts, closed, elapsed)
-        });
 
         assert!(
             elapsed < Duration::from_millis(1500),
-            "the deadline must bound the collect regardless of recv readiness \
-             (elapsed {elapsed:?}; without the deadline check this runs until the flooder stops at ~3.2 s)"
+            "the deadline must bound the collect regardless of stream readiness (elapsed {elapsed:?})"
         );
         assert!(!closed_early, "the channel never closed before the break");
-        // `TopicDetected` is neither a node (ROS PEI) nor a participant
-        // (SPDP ParticipantDiscovered), so the flood fabricates neither.
+        assert_eq!(decode_failures, 0);
         assert!(nodes.is_empty(), "the flood must not fabricate a node");
         assert!(
             participants.is_empty(),
@@ -684,32 +584,25 @@ mod tests {
         );
     }
 
-    /// A status channel that closes BEFORE the deadline (spinner
-    /// death) returns the PARTIAL node/participant set collected so far and flags
-    /// `closed_early` — the caller's loud warn keys off the flag. The
-    /// partial set is the EVENT-fed half (nodes/participants); endpoints ride
-    /// the DB snapshot, independent of the channel. A `ros_discovery_info` PEI is
-    /// delivered, then the channel closes — the node survives, the flag is set.
+    /// A DDS status stream that closes BEFORE the deadline returns the partial
+    /// node set collected so far and flags closed_early.
     #[test]
     fn closed_channel_returns_partial_set_and_flags_closed_early() {
-        use ros2_client::entities_info::NodeEntitiesInfo;
-        use ros2_client::NodeName;
-
         let part_guid = GUID::new_participant_guid();
-        let node_info = NodeEntitiesInfo::new(NodeName::new("/robot", "talker").expect("name"));
-        let pei = ParticipantEntitiesInfo::new(part_guid.into(), vec![node_info]);
+        let pei = decoded_pei_for(part_guid, &[("/robot", "talker")]);
 
-        let (tx, rx) = async_channel::unbounded::<NodeEvent>();
-        tx.send_blocking(NodeEvent::ROS(pei)).expect("send");
-        tx.send_blocking(flood_event()).expect("send"); // maps to no node/participant
-        drop(tx); // spinner death: the channel closes with the deadline far away
+        let (dds_tx, dds_rx) = async_channel::unbounded::<DomainParticipantStatusEvent>();
+        dds_tx.send_blocking(flood_event()).expect("send");
+        drop(dds_tx);
 
+        let pei_stream = futures::stream::iter([Ok(pei)]);
         let deadline = Instant::now() + Duration::from_secs(30);
-        let (nodes, participants, closed_early) = smol::block_on(collect_endpoints(rx, deadline));
+        let (nodes, participants, decode_failures, closed_early) =
+            smol::block_on(collect_live_streams(dds_rx, pei_stream, deadline));
 
         assert!(closed_early, "a pre-deadline close must be flagged");
+        assert_eq!(decode_failures, 0);
         assert!(participants.is_empty(), "no ParticipantDiscovered was sent");
-        // The partial node set collected before the close survives (hand oracle).
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "talker");
         assert_eq!(nodes[0].fully_qualified_name(), "/robot/talker");
@@ -900,65 +793,53 @@ mod tests {
         );
     }
 
-    /// A `ros_discovery_info` `ParticipantEntitiesInfo`
-    /// (delivered as `NodeEvent::ROS`) folds into the node table, keyed by the
-    /// participant's 12-byte GUID prefix (hand oracle). This is the endpoint→node
-    /// service-join input.
-    #[test]
-    fn ros_discovery_info_builds_node_table() {
-        // `ParticipantEntitiesInfo` is already in scope from the module import.
-        use ros2_client::entities_info::NodeEntitiesInfo;
-        use ros2_client::NodeName;
-
-        let part_guid = GUID::new_participant_guid();
-        let node_info = NodeEntitiesInfo::new(NodeName::new("/robot", "talker").expect("name"));
-        // `ParticipantEntitiesInfo::new` takes a private `Gid`; `.into()` infers
-        // it from the param type (the `From<GUID>` impl is public).
-        let pei = ParticipantEntitiesInfo::new(part_guid.into(), vec![node_info]);
-
-        let (tx, rx) = async_channel::unbounded::<NodeEvent>();
-        tx.send_blocking(NodeEvent::ROS(pei)).expect("send");
-        drop(tx);
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let (nodes, _parts, _closed) = smol::block_on(collect_endpoints(rx, deadline));
-
-        let expected_prefix: [u8; 12] = part_guid.to_bytes()[..12].try_into().unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, "talker");
-        assert_eq!(nodes[0].participant_prefix, expected_prefix);
-        // The fully-qualified name is the namespace under which the node's
-        // get_type_description service is served (robust to the namespace form).
-        assert_eq!(nodes[0].fully_qualified_name(), "/robot/talker");
-    }
-
-    // ─────────────────── merge_ros_nodes rekey + snapshot (d.2) ─────────────
-
-    /// A `ParticipantEntitiesInfo` over `nodes` (namespace, base name pairs)
-    /// keyed to `part_guid`'s prefix — the `merge_ros_nodes` input oracle.
-    fn pei_for(part_guid: GUID, node_pairs: &[(&str, &str)]) -> ParticipantEntitiesInfo {
-        use ros2_client::entities_info::NodeEntitiesInfo;
-        use ros2_client::NodeName;
-        let infos: Vec<NodeEntitiesInfo> = node_pairs
-            .iter()
-            .map(|(ns, name)| NodeEntitiesInfo::new(NodeName::new(ns, name).expect("name")))
-            .collect();
-        ParticipantEntitiesInfo::new(part_guid.into(), infos)
-    }
-
     fn prefix_of(g: GUID) -> [u8; 12] {
         g.to_bytes()[..12].try_into().unwrap()
     }
 
-    /// Two SAME-named nodes on DIFFERENT participants must
-    /// both survive (a `(namespace, name)` key would collapse them).
+    fn decoded_pei_for(part_guid: GUID, node_pairs: &[(&str, &str)]) -> DecodedPei {
+        use crate::pei_cdr::{DecodedNodeInfo, GidWidth};
+        DecodedPei {
+            participant_prefix: prefix_of(part_guid),
+            gid_width: GidWidth::Bytes16,
+            nodes: node_pairs
+                .iter()
+                .map(|(ns, name)| DecodedNodeInfo {
+                    namespace: (*ns).to_owned(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A decoded ros_discovery_info PEI folds into the node table via the
+    /// production collect_live_streams collector, keyed by participant prefix.
     #[test]
-    fn merge_ros_nodes_keeps_same_named_nodes_on_different_participants() {
+    fn ros_discovery_info_builds_node_table() {
+        let part_guid = GUID::new_participant_guid();
+        let pei = decoded_pei_for(part_guid, &[("/robot", "talker")]);
+
+        let dds_stream = futures::stream::empty::<DomainParticipantStatusEvent>();
+        let pei_stream = futures::stream::iter([Ok(pei)]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (nodes, _parts, decode_failures, _closed) =
+            smol::block_on(collect_live_streams(dds_stream, pei_stream, deadline));
+
+        assert_eq!(decode_failures, 0);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "talker");
+        assert_eq!(nodes[0].participant_prefix, prefix_of(part_guid));
+        assert_eq!(nodes[0].fully_qualified_name(), "/robot/talker");
+    }
+
+    /// Two same-named nodes on different participants must both survive.
+    #[test]
+    fn merge_decoded_pei_keeps_same_named_nodes_on_different_participants() {
         let a = GUID::new_participant_guid();
         let b = GUID::new_participant_guid();
         let mut nodes: Vec<DiscoveredNode> = Vec::new();
-        merge_ros_nodes(&mut nodes, &pei_for(a, &[("/robot", "talker")]));
-        merge_ros_nodes(&mut nodes, &pei_for(b, &[("/robot", "talker")]));
+        merge_decoded_pei(&mut nodes, &decoded_pei_for(a, &[("/robot", "talker")]));
+        merge_decoded_pei(&mut nodes, &decoded_pei_for(b, &[("/robot", "talker")]));
         assert_eq!(
             nodes.len(),
             2,
@@ -972,40 +853,36 @@ mod tests {
             .all(|n| n.name == "talker" && n.namespace == "/robot"));
     }
 
-    /// A participant re-announcing with a CHANGED node list
-    /// REPLACES its whole set — the dropped node is pruned, others unaffected.
+    /// A participant re-announcing with a changed node list replaces its whole
+    /// set: dropped nodes are pruned while other participants stay untouched.
     #[test]
-    fn merge_ros_nodes_replaces_participant_snapshot_and_prunes() {
+    fn merge_decoded_pei_replaces_participant_snapshot_and_prunes() {
         let a = GUID::new_participant_guid();
         let b = GUID::new_participant_guid();
         let mut nodes: Vec<DiscoveredNode> = Vec::new();
-        // A hosts alpha+beta; B hosts gamma (a bystander whose set must survive).
-        merge_ros_nodes(&mut nodes, &pei_for(a, &[("/", "alpha"), ("/", "beta")]));
-        merge_ros_nodes(&mut nodes, &pei_for(b, &[("/", "gamma")]));
+        merge_decoded_pei(
+            &mut nodes,
+            &decoded_pei_for(a, &[("/", "alpha"), ("/", "beta")]),
+        );
+        merge_decoded_pei(&mut nodes, &decoded_pei_for(b, &[("/", "gamma")]));
         assert_eq!(nodes.len(), 3);
 
-        // A re-announces with ONLY alpha → beta pruned; gamma (participant B)
-        // untouched.
-        merge_ros_nodes(&mut nodes, &pei_for(a, &[("/", "alpha")]));
+        merge_decoded_pei(&mut nodes, &decoded_pei_for(a, &[("/", "alpha")]));
         let names: BTreeSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(nodes.len(), 2, "beta pruned on the snapshot replace");
+        assert_eq!(nodes.len(), 2, "beta pruned on snapshot replace");
         assert!(names.contains("alpha"));
-        assert!(
-            names.contains("gamma"),
-            "the other participant's set survives"
-        );
-        assert!(!names.contains("beta"), "the dropped node is pruned");
+        assert!(names.contains("gamma"), "other participant's set survives");
+        assert!(!names.contains("beta"), "dropped node is pruned");
     }
 
-    /// A multi-node PEI folds every hosted node under one
-    /// participant prefix.
+    /// A multi-node PEI folds every hosted node under one participant prefix.
     #[test]
-    fn merge_ros_nodes_multi_node_pei() {
+    fn merge_decoded_pei_multi_node_pei() {
         let a = GUID::new_participant_guid();
         let mut nodes: Vec<DiscoveredNode> = Vec::new();
-        merge_ros_nodes(
+        merge_decoded_pei(
             &mut nodes,
-            &pei_for(a, &[("/", "n1"), ("/robot", "n2"), ("/robot/sub", "n3")]),
+            &decoded_pei_for(a, &[("/", "n1"), ("/robot", "n2"), ("/robot/sub", "n3")]),
         );
         assert_eq!(nodes.len(), 3);
         assert!(nodes.iter().all(|n| n.participant_prefix == prefix_of(a)));
@@ -1087,7 +964,10 @@ mod tests {
     #[cfg(feature = "jazzy")]
     #[test]
     fn jazzy_feature_selects_the_16_byte_gid_world() {
-        let pei = pei_for(GUID::new_participant_guid(), &[]);
+        let pei = ros2_client::entities_info::ParticipantEntitiesInfo::new(
+            GUID::new_participant_guid().into(),
+            Vec::new(),
+        );
         assert_eq!(
             std::mem::size_of_val(&pei.gid()),
             16,
@@ -1174,6 +1054,7 @@ mod tests {
     /// 24-byte (Humble) PEI and a 16-byte (Jazzy) PEI from different
     /// participants into the same node table, and counts + rate-limits rejected
     /// samples without dropping valid peers.
+    #[tracing_test::traced_test]
     #[test]
     fn collect_live_streams_merges_16_and_24_byte_peis_and_counts_failures() {
         use crate::pei_cdr::{DecodedNodeInfo, GidWidth, PeiDecodeError};
@@ -1206,6 +1087,9 @@ mod tests {
             .send_blocking(Err("truncated payload".to_string()))
             .expect("send truncated");
         pei_tx.send_blocking(Ok(jazzy_pei)).expect("send jazzy");
+        pei_tx
+            .send_blocking(Err("post-recovery bad sample".to_string()))
+            .expect("send post-recovery");
         drop(pei_tx);
         drop(dds_tx);
 
@@ -1214,7 +1098,18 @@ mod tests {
             smol::block_on(collect_live_streams(dds_rx, pei_rx, deadline));
 
         assert!(closed_early, "dds_rx closed before deadline");
-        assert_eq!(decode_failures, 2, "both rejected PEI samples counted");
+        assert_eq!(
+            decode_failures, 3,
+            "total_failures is monotonic across recovery"
+        );
+        assert!(
+            logs_contain("ros_discovery_info decoding recovered"),
+            "FailureRegimeLatch must report recovery after a valid sample"
+        );
+        assert!(
+            logs_contain("post-recovery bad sample"),
+            "FailureRegimeLatch must re-arm loud warning after recovery"
+        );
         let fqns: Vec<String> = nodes.iter().map(|n| n.fully_qualified_name()).collect();
         assert_eq!(fqns, vec!["/humble_talker", "/robot/jazzy_listener"]);
     }

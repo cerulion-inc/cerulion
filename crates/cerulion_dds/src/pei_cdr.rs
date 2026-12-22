@@ -298,11 +298,9 @@ pub(crate) mod adapter {
 
     use super::{decode_pei_cdr, CdrEndian, DecodedPei, PeiDecodeError};
 
-    const SUPPORTED_ENCODINGS: [RepresentationIdentifier; 4] = [
+    const SUPPORTED_ENCODINGS: [RepresentationIdentifier; 2] = [
         RepresentationIdentifier::CDR_LE,
         RepresentationIdentifier::CDR_BE,
-        RepresentationIdentifier::PL_CDR_LE,
-        RepresentationIdentifier::PL_CDR_BE,
     ];
 
     /// rustdds deserializer adapter for ros_discovery_info that decodes
@@ -633,5 +631,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn adapter_rejects_pl_cdr_encodings() {
+        use ros2_client::rustdds::no_key::{Decode, DeserializerAdapter};
+        use ros2_client::rustdds::RepresentationIdentifier;
+
+        let supported = adapter::PeiCdrAdapter::supported_encodings();
+        assert_eq!(
+            supported,
+            &[
+                RepresentationIdentifier::CDR_LE,
+                RepresentationIdentifier::CDR_BE,
+            ]
+        );
+        for enc in [
+            RepresentationIdentifier::PL_CDR_LE,
+            RepresentationIdentifier::PL_CDR_BE,
+        ] {
+            let err = adapter::PeiCdrDecoder
+                .decode_bytes(&[], enc)
+                .expect_err("PL_CDR must be rejected");
+            assert_eq!(err, PeiDecodeError::UnsupportedEncoding(enc.as_bytes()));
+        }
     }
 }
