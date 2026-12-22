@@ -12,6 +12,8 @@ struct SchedSample {
   uint64_t rq_wait_ns = 0;
   uint64_t slices = 0;
   uint64_t blkio_ticks = 0;
+  uint64_t minflt = 0;
+  uint64_t majflt = 0;
   uint64_t psi_cpu_us = 0;
   uint64_t psi_io_some_us = 0;
   uint64_t psi_io_full_us = 0;
@@ -59,7 +61,9 @@ static SchedSample sample_sched(int srv_tid) {
         for (int idx = 3; idx <= 42; ++idx) {
           while (*cur == ' ') ++cur;
           if (!*cur) break;
-          if (idx == 42) {
+          if (idx == 10) s.minflt = std::strtoull(cur, nullptr, 10);
+          else if (idx == 12) s.majflt = std::strtoull(cur, nullptr, 10);
+          else if (idx == 42) {
             s.blkio_ticks = std::strtoull(cur, nullptr, 10);
             break;
           }
@@ -95,6 +99,12 @@ static SchedSample sample_sched(int srv_tid) {
 using Fibonacci = example_interfaces::action::Fibonacci;
 using GoalHandleFib = rclcpp_action::ServerGoalHandle<Fibonacci>;
 using AddTwoInts = example_interfaces::srv::AddTwoInts;
+
+static int64_t real_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
 
 static int64_t now_ns() {
   struct timespec ts {};
@@ -181,6 +191,8 @@ int main(int argc, char **argv) {
   int clients = 1;
   int goals = 3;
   int timeout_ms = 5000;
+  std::string ready_file;
+  std::string go_file;
   int idle_ms = 0;
   std::string action_name = "/compute_path_to_pose";
 
@@ -192,6 +204,8 @@ int main(int argc, char **argv) {
     else if (a == "--clients" && i + 1 < argc) clients = std::atoi(argv[++i]);
     else if (a == "--goals" && i + 1 < argc) goals = std::atoi(argv[++i]);
     else if (a == "--timeout-ms" && i + 1 < argc) timeout_ms = std::atoi(argv[++i]);
+    else if (a == "--ready-file" && i + 1 < argc) ready_file = argv[++i];
+    else if (a == "--go-file" && i + 1 < argc) go_file = argv[++i];
     else if (a == "--idle-ms" && i + 1 < argc) idle_ms = std::atoi(argv[++i]);
     else if (a == "--action" && i + 1 < argc) action_name = argv[++i];
   }
@@ -302,12 +316,33 @@ int main(int argc, char **argv) {
     srv_tid.store((int)syscall(SYS_gettid), std::memory_order_release);
     exec_srv.spin();
   });
-  std::thread th_cli([&exec_cli]() { exec_cli.spin(); });
+  std::atomic<int> cli_tid{0};
+  std::thread th_cli([&]() {
+    cli_tid.store((int)syscall(SYS_gettid), std::memory_order_release);
+    exec_cli.spin();
+  });
 
   std::printf("META mode=composed nodes=%d bg_topics=%d clients=%d idle_ms=%d vmas=%zu fds=%zu\n",
               nodes, bg_topics, clients, idle_ms, count_iox2_maps(), count_open_fds());
   std::fflush(stdout);
 
+  while (srv_tid.load(std::memory_order_acquire) == 0 || cli_tid.load(std::memory_order_acquire) == 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (!ready_file.empty()) {
+    if (FILE *rf = std::fopen(ready_file.c_str(), "w")) {
+      std::fprintf(rf, "%d %d\n", srv_tid.load(), cli_tid.load());
+      std::fclose(rf);
+    }
+    if (!go_file.empty()) {
+      for (int w = 0; w < 2000; ++w) {
+        if (access(go_file.c_str(), F_OK) == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  }
+  int64_t sync_real = real_now_ns();
+  int64_t sync_mono = now_ns();
   std::vector<std::string> goal_lines;
   goal_lines.reserve((size_t)(clients * goals));
   for (int c = 1; c <= clients; ++c) {
@@ -346,7 +381,7 @@ int main(int argc, char **argv) {
       }
       char line[384];
       std::snprintf(line, sizeof(line),
-                    "GOAL c=%d g=%d ok=%d t0_ns=%lld t_send_ns=%lld t1_ns=%lld t3_ns=%lld send_us=%lld rtt_us=%lld srv_run_us=%llu srv_rq_wait_us=%llu srv_slices=%llu srv_blkio_ticks=%llu psi_cpu_us=%llu psi_io_some_us=%llu psi_io_full_us=%llu",
+                    "GOAL c=%d g=%d ok=%d t0_ns=%lld t_send_ns=%lld t1_ns=%lld t3_ns=%lld send_us=%lld rtt_us=%lld srv_run_us=%llu srv_rq_wait_us=%llu srv_slices=%llu srv_blkio_ticks=%llu psi_cpu_us=%llu psi_io_some_us=%llu psi_io_full_us=%llu srv_minflt=%llu srv_majflt=%llu",
                     c, g, ok ? 1 : 0, (long long)t0, (long long)t_send, (long long)t1, (long long)t3,
                     (long long)((t_send - t0) / 1000), (long long)((t3 - t0) / 1000),
                     (unsigned long long)((sc1.run_ns - sc0.run_ns) / 1000ULL),
@@ -355,13 +390,17 @@ int main(int argc, char **argv) {
                     (unsigned long long)(sc1.blkio_ticks - sc0.blkio_ticks),
                     (unsigned long long)(sc1.psi_cpu_us - sc0.psi_cpu_us),
                     (unsigned long long)(sc1.psi_io_some_us - sc0.psi_io_some_us),
-                    (unsigned long long)(sc1.psi_io_full_us - sc0.psi_io_full_us));
+                    (unsigned long long)(sc1.psi_io_full_us - sc0.psi_io_full_us),
+                    (unsigned long long)(sc1.minflt - sc0.minflt),
+                    (unsigned long long)(sc1.majflt - sc0.majflt));
       goal_lines.emplace_back(line);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
   size_t final_vmas = count_iox2_maps();
   size_t final_fds = count_open_fds();
+  std::printf("CLOCK_SYNC real_ns=%lld mono_ns=%lld srv_tid=%d cli_tid=%d main_tid=%d\n",
+              (long long)sync_real, (long long)sync_mono, srv_tid.load(), cli_tid.load(), (int)syscall(SYS_gettid));
   for (const auto &l : goal_lines) {
     std::printf("%s vmas=%zu fds=%zu\n", l.c_str(), final_vmas, final_fds);
   }

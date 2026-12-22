@@ -13,17 +13,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fix-schedstat:
-    name: ${{ matrix.distro }} 11k fix vs fix_nofsync (schedstat + blkio/PSI)
+  trace-11k:
+    name: ${{ matrix.distro }} 11k strace slow-reply trace (machine ${{ matrix.machine }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
         distro: [jazzy, humble]
+        machine: [0, 1]
     container:
       image: ros:${{ matrix.distro }}-ros-base
-      options: --shm-size=4g
+      options: --shm-size=4g --cap-add=SYS_PTRACE
     env:
       ROS_DISTRO: ${{ matrix.distro }}
       CARGO_TERM_COLOR: never
@@ -38,7 +39,7 @@ jobs:
       - name: Install toolchain and ROS action packages
         run: |
           bash tools/ci/rmw-distros/apt_install.sh setup \
-            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 util-linux \
+            build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3 strace util-linux \
             ros-${ROS_DISTRO}-rclcpp-action ros-${ROS_DISTRO}-example-interfaces ros-${ROS_DISTRO}-std-msgs ros-${ROS_DISTRO}-rmw-fastrtps-cpp
       - name: Install Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
@@ -65,35 +66,37 @@ jobs:
           restore-keys: |
             cargo-rmw-distros-${{ matrix.distro }}-${{ steps.headers.outputs.hash }}-main-
             cargo-rmw-distros-${{ matrix.distro }}-
-      - name: Build fix/shm-advice-at-mapping, repro_bin, libnofsync.so
+      - name: Build fix/shm-advice-at-mapping (44c3f126), repro_bin, libnofsync.so
         shell: bash
         run: |
           set -euo pipefail
           set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
+          sysctl -w kernel.sched_schedstats=1 2>/dev/null || true
           git fetch origin fix/shm-advice-at-mapping
           FIX_SHA=$(git rev-parse origin/fix/shm-advice-at-mapping)
           echo "Building fix/shm-advice-at-mapping at $FIX_SHA"
           git worktree add --detach /tmp/wt-fix "$FIX_SHA"
           git config --global --add safe.directory /tmp/wt-fix
           CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
-          mkdir -p /tmp/cer_fix/lib /tmp/fix-schedstat-results
+          mkdir -p /tmp/cer_fix/lib /tmp/trace-11k-results
           cp -f target/release/librmw_cerulion.so /tmp/cer_fix/lib/librmw_cerulion.so
-          echo "$FIX_SHA" > /tmp/fix-schedstat-results/fix_sha.txt
+          echo "$FIX_SHA" > /tmp/trace-11k-results/fix_sha.txt
           gcc -shared -fPIC -O2 -o /tmp/libnofsync.so tools/ci/nav2-goal-repro/nofsync.c
           cmake -S tools/ci/nav2-goal-repro -B /tmp/repro-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/repro-build -j
-      - name: Run 20x5 interleaved fix vs fix_nofsync with schedstat/blkio/PSI
+      - name: Run 20x5 noload + 4x5 untraced control + 5x5 bgload strace-11k
         shell: bash
         run: |
           set -euo pipefail
           set +u; source "/opt/ros/${ROS_DISTRO}/setup.bash"; set -u
           ulimit -n 65536 || ulimit -n
           CERULION_EXTRA_LIB=/tmp/cer_fix/lib NOFSYNC_SO=/tmp/libnofsync.so \
-            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/fix-schedstat-results --suite fix-schedstat --iters 20
-      - name: Upload results
+            python3 tools/ci/nav2-goal-repro/run.py /tmp/repro-build/repro_bin /tmp/trace-11k-results \
+              --suite trace-11k --iters 20 --ctrl-iters 4 --bg-iters 5 --machine "${{ matrix.machine }}"
+      - name: Upload results (even on timeout)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: nav2-fix-schedstat-${{ matrix.distro }}
-          path: /tmp/fix-schedstat-results
+          name: nav2-trace-11k-${{ matrix.distro }}-m${{ matrix.machine }}
+          path: /tmp/trace-11k-results
           retention-days: 3

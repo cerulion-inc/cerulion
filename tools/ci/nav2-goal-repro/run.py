@@ -808,14 +808,152 @@ def run_fix_schedstat(bin_path: str, out_dir: Path, fix_lib: str, nofsync_so: st
             print(f"  completed {i + 1}/{iters} interleaved iterations ({cpu_load_str()})", flush=True)
 
 
+
+
+def _run_one_traced(bin_path: str, env: dict, out_dir: Path, tag: str, attach_strace: bool) -> dict:
+    ready_f = Path(f"/dev/shm/repro_ready_{os.getpid()}.txt")
+    go_f = Path(f"/dev/shm/repro_go_{os.getpid()}.txt")
+    strace_f = Path(f"/dev/shm/repro_strace_{os.getpid()}.log")
+    for fp in (ready_f, go_f, strace_f):
+        fp.unlink(missing_ok=True)
+
+    cmd = [bin_path, "--mode", "composed", "--nodes", "6", "--bg-topics", "207",
+           "--clients", "5", "--goals", "2", "--timeout-ms", "5000"]
+    if attach_strace:
+        cmd += ["--ready-file", str(ready_f), "--go-file", str(go_f)]
+
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    st_proc = None
+    if attach_strace:
+        t_wait = time.monotonic()
+        while not ready_f.exists() and proc.poll() is None and (time.monotonic() - t_wait) < 60.0:
+            time.sleep(0.02)
+        if ready_f.exists() and proc.poll() is None:
+            tids = ready_f.read_text().strip().split()
+            if len(tids) == 2:
+                st_proc = subprocess.Popen(
+                    ["strace", "-ttt", "-T", "-yy", "-p", tids[0], "-p", tids[1], "-o", str(strace_f)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.15)
+        go_f.write_text("go\n")
+
+    out_s, err_s = proc.communicate(timeout=180)
+    if st_proc is not None:
+        try:
+            st_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            st_proc.terminate()
+            st_proc.wait(timeout=3)
+
+    (out_dir / f"{tag}.stdout.log").write_text(out_s)
+    (out_dir / f"{tag}.stderr.log").write_text(err_s)
+
+    # Save strace log if ANY first reply (g=1) > 20ms OR if tag ends with _t0 (baseline)
+    has_slow = False
+    for line in out_s.splitlines():
+        if line.startswith("GOAL ") and " g=1 " in line:
+            for tok in line.split():
+                if tok.startswith("rtt_us=") and int(tok.split("=")[1]) > 20000:
+                    has_slow = True
+                    break
+    if attach_strace and strace_f.exists() and (has_slow or tag.endswith("_t0")):
+        shutil.copy2(strace_f, out_dir / f"{tag}.strace.log")
+    for fp in (ready_f, go_f, strace_f):
+        fp.unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"[trace-11k {tag}] exited {proc.returncode}: {err_s[-400:]}")
+    return {"tag": tag, "has_slow": has_slow}
+
+
+def run_trace_11k(bin_path: str, out_dir: Path, fix_lib: str, nofsync_so: str,
+                  iters: int, bg_iters: int, ctrl_iters: int, machine: str) -> None:
+    require_lib(fix_lib, "CERULION_EXTRA_LIB")
+    if not Path(nofsync_so).is_file():
+        raise RuntimeError(f"REQUIRED libnofsync.so missing: {nofsync_so}")
+
+    def safe_cmd(cmd):
+        try:
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=5).stdout.strip()
+        except Exception as e:
+            return f"err:{e}"
+
+    cpu_model = ""
+    for l in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+        if l.startswith("model name"):
+            cpu_model = l.split(":", 1)[1].strip()
+            break
+    host_info = {
+        "machine": machine,
+        "cpu_model": cpu_model,
+        "nproc": os.cpu_count(),
+        "clk_tck": os.sysconf("SC_CLK_TCK"),
+        "findmnt_tmp": findmnt_info("/tmp"),
+        "lsblk": safe_cmd(["lsblk", "-o", "NAME,TYPE,SIZE,ROTA,MODEL,MOUNTPOINT"]),
+        "sched_schedstats": Path("/proc/sys/kernel/sched_schedstats").read_text().strip() if Path("/proc/sys/kernel/sched_schedstats").exists() else "missing",
+        "psi_cpu_exists": Path("/proc/pressure/cpu").exists(),
+        "psi_io_exists": Path("/proc/pressure/io").exists(),
+    }
+    (out_dir / f"host_info_m{machine}.json").write_text(json.dumps(host_info, indent=2))
+    print(f"=== TRACE-11K m{machine}: noload={iters}x5 ctrl={ctrl_iters}x5 bgload={bg_iters}x5 ===", flush=True)
+    print(f"  cpu={cpu_model} sched_schedstats={host_info['sched_schedstats']}", flush=True)
+
+    ros_tmpfs = Path("/dev/shm/ros_log_tmpfs")
+    ros_tmpfs.mkdir(parents=True, exist_ok=True)
+
+    noload_arms = [
+        ("fix", {}),
+        ("fix_nofsync", {"LD_PRELOAD": nofsync_so}),
+        ("fix_tmpfs_log", {"ROS_LOG_DIR": str(ros_tmpfs)}),
+        ("fix_nofsync_tmpfs_log", {"LD_PRELOAD": nofsync_so, "ROS_LOG_DIR": str(ros_tmpfs)}),
+    ]
+
+    # Phase 1: No-load interleaved (strace attached after setup, before goal 1)
+    for i in range(iters):
+        for label, extra in noload_arms:
+            set_iox2_root("disk")
+            env = make_env("rmw_cerulion", fix_lib, extra)
+            _run_one_traced(bin_path, env, out_dir, f"noload_m{machine}_{label}_t{i}", attach_strace=True)
+        if (i + 1) % 5 == 0:
+            print(f"  noload {i+1}/{iters} ({cpu_load_str()})", flush=True)
+
+    # Phase 2: Small untraced control (no strace)
+    for i in range(ctrl_iters):
+        for label, extra in [("fix_untraced", {}), ("fix_nofsync_untraced", {"LD_PRELOAD": nofsync_so})]:
+            set_iox2_root("disk")
+            env = make_env("rmw_cerulion", fix_lib, extra)
+            _run_one_traced(bin_path, env, out_dir, f"ctrl_m{machine}_{label}_t{i}", attach_strace=False)
+    print(f"  untraced control done ({ctrl_iters}x5/arm)", flush=True)
+
+    # Phase 3: Background disk write+fsync stress test (separate from no-load!)
+    bg_script = "import os, time\nf=open('/tmp/bg_fsync_stress.dat','wb'); buf=b'x'*4096\nwhile True:\n f.seek(0); f.write(buf); f.flush(); os.fsync(f.fileno()); time.sleep(0.005)\n"
+    bg_proc = subprocess.Popen(["python3", "-c", bg_script])
+    try:
+        for i in range(bg_iters):
+            for label, extra in noload_arms:
+                set_iox2_root("disk")
+                env = make_env("rmw_cerulion", fix_lib, extra)
+                _run_one_traced(bin_path, env, out_dir, f"bgload_m{machine}_{label}_t{i}", attach_strace=True)
+            print(f"  bgload {i+1}/{bg_iters} ({cpu_load_str()})", flush=True)
+    finally:
+        bg_proc.terminate()
+        try:
+            bg_proc.wait(timeout=3)
+        except Exception:
+            bg_proc.kill()
+        Path("/tmp/bg_fsync_stress.dat").unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_path")
     ap.add_argument("out_dir")
-    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "fix-schedstat", "leftover-service", "smoke"], default="11k")
+    ap.add_argument("--suite", choices=["11k-check", "11k", "disk-exp", "strace-proof", "leftover-test", "fsync-match-11k", "fix-11k", "fix-verify", "fix-schedstat", "trace-11k", "leftover-service", "smoke"], default="11k")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--shard", default="0")
     ap.add_argument("--machine", default="0")
+    ap.add_argument("--bg-iters", type=int, default=5)
+    ap.add_argument("--ctrl-iters", type=int, default=4)
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -830,6 +968,10 @@ def main():
 
     print(f"=== Nav2 Repro suite={args.suite} distro={ros_distro} ulimit_n={ULIMIT_N} {cpu_load_str()} ===", flush=True)
 
+    if args.suite == "trace-11k":
+        run_trace_11k(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""), nofsync_so,
+                      args.iters, args.bg_iters, args.ctrl_iters, args.machine)
+        return
     if args.suite == "fix-schedstat":
         run_fix_schedstat(args.bin_path, out_dir, os.environ.get("CERULION_EXTRA_LIB", ""), nofsync_so, args.iters)
         return
