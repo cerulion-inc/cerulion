@@ -11324,6 +11324,30 @@ fn fold_price(sticky: Option<u64>, live: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Whether an unsettled ledger entry should be reconsidered on retry (and kept
+/// from being overwritten by `AppearedAfterBagCreation` once the bag exists).
+fn is_unsettled_retryable(reason: &UntappedReason) -> bool {
+    !reason.is_terminal() || matches!(reason, UntappedReason::BudgetExhausted { .. })
+}
+
+/// Whether a skipped verdict should be settled into `discovery_known` now.
+///
+/// `BudgetExhausted` is only final once the count of successfully attached
+/// discovered taps reaches `DISCOVERY_MAX_TAPS` (or the bag already exists).
+fn should_settle_skipped(
+    reason: &UntappedReason,
+    attached_discovered_taps: usize,
+    bag_created: bool,
+) -> bool {
+    if bag_created {
+        return true;
+    }
+    match reason {
+        UntappedReason::BudgetExhausted { .. } => attached_discovered_taps >= DISCOVERY_MAX_TAPS,
+        _ => reason.is_terminal(),
+    }
+}
+
 fn open_tap(
     mgr: &TransportManager,
     topic: &str,
@@ -13307,7 +13331,7 @@ impl Recorder {
             .discovery_ledger
             .iter()
             .filter(|(topic, reason)| {
-                !reason.is_terminal() && !self.discovery_known.contains(*topic)
+                is_unsettled_retryable(reason) && !self.discovery_known.contains(*topic)
             })
             .map(|(topic, _)| topic.clone())
             .collect();
@@ -13323,10 +13347,9 @@ impl Recorder {
     ///
     /// `live` is a full enumeration when a scan calls this and the retryable
     /// topics alone when `retry_refused_attaches` does. The prune below keeps a
-    /// verdict only for a topic in `live` or a terminal one. A retry's `live`
-    /// holds every unsettled non-terminal verdict, and settled ones (kept out
-    /// of it) only exist once the bag does, when the first plan has already
-    /// settled or pruned every non-terminal verdict, so a retry prunes nothing.
+    /// verdict only for a topic in `live`, a settled terminal one, or
+    /// `DeclaredNotLive`. A retry's `live` holds every unsettled retryable
+    /// verdict, so a retry prunes nothing.
     fn plan_and_attach(&mut self, mgr: &TransportManager, live: &[String]) {
         let bag_created = self.bag_exists();
         let discovered_taps = self
@@ -13405,20 +13428,22 @@ impl Recorder {
             }
         }
 
+        let attached_discovered_taps = discovered_taps + added;
         for (topic, reason) in decision.skipped {
-            // A topic that was live all along and merely failed
-            // to ATTACH must not be re-labelled "appeared after bag creation".
-            // That verdict is terminal, so it would overwrite the true reason
-            // (and its transport error) permanently, and its remedy — widen the
-            // discovery window — cannot help a tap that could not be opened.
+            // A topic that was live all along and merely failed to ATTACH (or
+            // was held out by a planned-but-failed attach's tentative budget
+            // slot) must not be re-labelled "appeared after bag creation".
             // Keep the substantive prior reason and simply stop re-deciding it.
             let reason = match (&reason, self.discovery_ledger.get(&topic)) {
-                (UntappedReason::AppearedAfterBagCreation, Some(prior)) if !prior.is_terminal() => {
+                (UntappedReason::AppearedAfterBagCreation, Some(prior))
+                    if is_unsettled_retryable(prior) =>
+                {
                     prior.clone()
                 }
                 _ => reason,
             };
-            let terminal_now = reason.is_terminal() || bag_created;
+            let terminal_now =
+                should_settle_skipped(&reason, attached_discovered_taps, bag_created);
             if terminal_now {
                 // Settled: never re-decide, never re-log.
                 self.discovery_known.insert(topic.clone());
@@ -13442,13 +13467,29 @@ impl Recorder {
         }
 
         // Prune verdicts for producers that are GONE: a transient topic that
-        // failed to attach once must not keep the recording marked
-        // coverage-INCOMPLETE for a producer that no longer exists. Terminal
-        // verdicts stay — they describe a decision this run made, not a
-        // condition that can lapse.
+        // failed to attach (or was only tentatively budget-refused while a slot
+        // remained free) must not keep the recording marked coverage-INCOMPLETE
+        // for a producer that no longer exists. Settled terminal verdicts and
+        // `DeclaredNotLive` stay; a declared-untapped topic whose transient
+        // producer disappeared reverts to its seeded verdict instead of
+        // vanishing from coverage.
         let live_set: BTreeSet<&String> = live.iter().collect();
-        self.discovery_ledger
-            .retain(|topic, reason| reason.is_terminal() || live_set.contains(topic));
+        let mut restore_declared = Vec::new();
+        self.discovery_ledger.retain(|topic, reason| {
+            let keep_if_gone = reason.is_terminal()
+                && (!matches!(reason, UntappedReason::BudgetExhausted { .. })
+                    || self.discovery_known.contains(topic));
+            if keep_if_gone || live_set.contains(topic) {
+                return true;
+            }
+            if let Some((_, seeded)) = self.cfg.declared_untapped.iter().find(|(t, _)| t == topic) {
+                restore_declared.push((topic.clone(), seeded.clone()));
+            }
+            false
+        });
+        for (topic, seeded) in restore_declared {
+            self.discovery_ledger.insert(topic, seeded);
+        }
 
         // Settle accounting: only a tap ACTUALLY ADDED re-opens the window. A
         // topic that keeps failing to attach is re-planned on every scan, and
@@ -14824,6 +14865,14 @@ impl Recorder {
             writable,
             ring_records_live,
         });
+        // Channel set is now closed: settle any pending tentative
+        // `BudgetExhausted` verdicts so a subsequent disappearance scan cannot
+        // prune the coverage gap before a retry runs.
+        for (topic, reason) in &self.discovery_ledger {
+            if matches!(reason, UntappedReason::BudgetExhausted { .. }) {
+                self.discovery_known.insert(topic.clone());
+            }
+        }
         Ok(())
     }
 
@@ -24077,6 +24126,425 @@ mod refused_attach_retry_tests {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    fn read_saved_coverage(path: &std::path::Path) -> RecordCoverage {
+        let reader = cerulion_bag::BagReader::open(path).expect("open finalized bag");
+        let att = reader
+            .attachment(RECORD_COVERAGE_ATTACHMENT)
+            .expect("read attachment")
+            .expect("record_coverage.json must be present");
+        serde_json::from_slice(&att.data).expect("parse record_coverage.json")
+    }
+
+    /// 255 discovered taps + live A (one-slot held, fails open) + live B
+    /// (sorted after A): B is budget-refused while A occupies the planned slot,
+    /// stays unsettled because only 255 taps actually attached, and is
+    /// reconsidered and attached once A disappears.
+    #[test]
+    #[serial]
+    fn budget_refused_topic_is_reconsidered_after_planned_attach_fails_and_disappears() {
+        let mgr = isolated_manager();
+        let declared = "/budget_retry/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_retry/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_retry/z_a";
+        let topic_b = "/budget_retry/z_b";
+        let pub_a = one_slot_publisher(&mgr, topic_a);
+        let holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_reconsider");
+
+        let discovered_count = |r: &Recorder| {
+            r.taps
+                .iter()
+                .filter(|t| matches!(t.source, TapSource::Discovered))
+                .count()
+        };
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS - 1);
+        assert!(!tapped(&rec, topic_a));
+        assert!(!tapped(&rec, topic_b));
+        assert!(
+            matches!(
+                rec.discovery_ledger.get(topic_a),
+                Some(UntappedReason::AttachFailed { .. })
+            ),
+            "A must be AttachFailed: {:?}",
+            rec.discovery_ledger
+        );
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            }),
+            "B must be BudgetExhausted while A consumes the planned slot"
+        );
+
+        // While A is still live and failing, sorted order keeps A planned first
+        // and B as BudgetExhausted without exceeding the 256 ceiling.
+        let _ = rec.retry_refused_attaches(&mgr);
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS - 1);
+        assert!(!tapped(&rec, topic_b));
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+
+        // A disappears: B must be reconsidered and attached into the free slot.
+        drop(holder);
+        drop(pub_a);
+        rec.rescan_discovery(&mgr);
+
+        assert!(
+            tapped(&rec, topic_b),
+            "B must attach once A disappears and the 256th slot is free"
+        );
+        assert_eq!(discovered_count(&rec), DISCOVERY_MAX_TAPS);
+        assert!(!rec.discovery_ledger.contains_key(topic_b));
+        assert!(!rec.discovery_ledger.contains_key(topic_a));
+        assert!(rec.discovery_known.contains(topic_b));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+
+        rec.ensure_writer(true).expect("force-create bag");
+        let summary = rec.finalize().expect("finalize bag");
+        assert!(summary.record_coverage.tapped.contains_key(topic_b));
+        assert!(!summary.record_coverage.untapped.contains_key(topic_b));
+        assert!(!summary.record_coverage.untapped.contains_key(topic_a));
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert!(saved.tapped.contains_key(topic_b));
+            assert!(!saved.untapped.contains_key(topic_b));
+            assert!(!saved.untapped.contains_key(topic_a));
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
+    }
+
+    /// Negative control: when 256 discovered taps are genuinely attached, a
+    /// budget-refused topic is settled into `discovery_known` and is not
+    /// re-planned repeatedly.
+    #[test]
+    #[serial]
+    fn genuinely_full_budget_stays_terminal_and_stops_retrying() {
+        let mgr = isolated_manager();
+        let declared = "/budget_full/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..DISCOVERY_MAX_TAPS)
+            .map(|i| {
+                let name = format!("/budget_full/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let extra = "/budget_full/z_extra";
+        let _extra_pub = mgr
+            .create_publisher(extra, MaxSliceLen::const_new(64), 0)
+            .expect("extra publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_full");
+        let discovered_count = rec
+            .taps
+            .iter()
+            .filter(|t| matches!(t.source, TapSource::Discovered))
+            .count();
+        assert_eq!(discovered_count, DISCOVERY_MAX_TAPS);
+        assert!(!tapped(&rec, extra));
+        assert_eq!(
+            rec.discovery_ledger.get(extra),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert!(
+            rec.discovery_known.contains(extra),
+            "genuinely full budget must settle the refusal into discovery_known"
+        );
+        assert_eq!(
+            rec.retry_refused_attaches(&mgr),
+            0,
+            "settled budget refusal must not churn retry_refused_attaches"
+        );
+
+        rec.rescan_discovery(&mgr);
+        assert!(!tapped(&rec, extra));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        drop(filler_pubs);
+    }
+
+    /// If the bag is created while B is an unsettled `BudgetExhausted`, B must
+    /// settle with its `BudgetExhausted` reason rather than being relabelled
+    /// `AppearedAfterBagCreation`.
+    #[test]
+    #[serial]
+    fn unsettled_budget_refusal_keeps_reason_after_bag_creation() {
+        let mgr = isolated_manager();
+        let declared = "/budget_bag/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_bag/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_bag/z_a";
+        let topic_b = "/budget_bag/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_after_bag");
+        assert!(
+            !rec.discovery_known.contains(topic_b),
+            "B must stay unsettled while only 255 discovered taps are attached"
+        );
+        rec.ensure_writer(true).expect("force-create bag");
+        assert!(rec.bag_exists());
+
+        let _ = rec.retry_refused_attaches(&mgr);
+        assert!(!tapped(&rec, topic_b));
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            }),
+            "unsettled BudgetExhausted must not become AppearedAfterBagCreation"
+        );
+        assert!(rec.discovery_known.contains(topic_b));
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+
+        if let Ok(summary) = rec.finalize() {
+            for path in summary.bag_paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        drop(filler_pubs);
+    }
+
+    /// When A's subscriber slot frees and A attaches into the 256th slot,
+    /// B's previously unsettled `BudgetExhausted` settles into `discovery_known`
+    /// and stops retrying.
+    #[test]
+    #[serial]
+    fn budget_refusal_settles_once_planned_attach_succeeds_and_fills_cap() {
+        let mgr = isolated_manager();
+        let declared = "/budget_heal/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_heal/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_heal/z_a";
+        let topic_b = "/budget_heal/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let _pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_heal");
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        drop(holder);
+        assert_eq!(rec.retry_refused_attaches(&mgr), 2);
+        assert!(tapped(&rec, topic_a));
+        assert!(!tapped(&rec, topic_b));
+        assert!(
+            rec.discovery_known.contains(topic_b),
+            "B must settle once the 256th discovered tap actually attaches"
+        );
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert_eq!(rec.retry_refused_attaches(&mgr), 0);
+        drop(filler_pubs);
+    }
+
+    /// After bag creation, if a tentatively budget-refused producer exits and a
+    /// scan runs before any retry, the saved coverage must still report its
+    /// `BudgetExhausted` gap.
+    #[test]
+    #[serial]
+    fn budget_refusal_survives_departure_scan_after_bag_creation() {
+        let mgr = isolated_manager();
+        let declared = "/budget_depart/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_depart/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_depart/z_a";
+        let topic_b = "/budget_depart/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+        let pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+
+        let mut rec = armed_recorder(&mgr, declared, "budget_depart");
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        rec.ensure_writer(true).expect("force-create bag");
+        assert!(rec.bag_exists());
+        assert!(rec.discovery_known.contains(topic_b));
+
+        // B exits and a full scan runs before any retry_refused_attaches.
+        drop(pub_b);
+        rec.rescan_discovery(&mgr);
+
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+
+        let summary = rec.finalize().expect("finalize bag");
+        assert_eq!(
+            summary.record_coverage.untapped.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert_eq!(
+                saved.untapped.get(topic_b),
+                Some(&UntappedReason::BudgetExhausted {
+                    budget: DISCOVERY_MAX_TAPS
+                })
+            );
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
+    }
+
+    /// A caller-declared `DeclaredNotLive` topic that appears behind a failing
+    /// planned attach, gets an unsettled `BudgetExhausted`, and then disappears
+    /// untapped must revert to `DeclaredNotLive` (still eligible for discovery)
+    /// rather than vanishing from saved coverage.
+    #[test]
+    #[serial]
+    fn declared_not_live_topic_reverts_when_tentative_budget_refusal_disappears() {
+        let mgr = isolated_manager();
+        let declared = "/budget_declared/declared";
+        let _declared_pub = mgr
+            .create_publisher(declared, MaxSliceLen::const_new(64), 0)
+            .expect("declared publisher");
+
+        let filler_pubs: Vec<CerulionPublisher> = (0..(DISCOVERY_MAX_TAPS - 1))
+            .map(|i| {
+                let name = format!("/budget_declared/d{i:03}");
+                mgr.create_publisher(&name, MaxSliceLen::const_new(64), 0)
+                    .expect("filler publisher")
+            })
+            .collect();
+        let topic_a = "/budget_declared/z_a";
+        let topic_b = "/budget_declared/z_b";
+        let _pub_a = one_slot_publisher(&mgr, topic_a);
+        let _holder = mgr
+            .create_data_only_subscriber(topic_a)
+            .expect("hold A's only subscriber slot");
+
+        let out = std::env::temp_dir().join(format!(
+            "bagd_retry_budget_declared_{}.mcap",
+            std::process::id()
+        ));
+        let mut cfg = BagdConfig::new(out, vec![TapSpec::attach(declared)]);
+        cfg.discover_live = true;
+        cfg.status_period = None;
+        cfg.declared_untapped = vec![(topic_b.to_string(), UntappedReason::DeclaredNotLive)];
+        let mut rec = Recorder::setup(&mgr, cfg, &AtomicBool::new(false)).expect("Recorder::setup");
+
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        // B appears behind failing A and gets a tentative BudgetExhausted.
+        let pub_b = mgr
+            .create_publisher(topic_b, MaxSliceLen::const_new(64), 0)
+            .expect("B publisher");
+        rec.rescan_discovery(&mgr);
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::BudgetExhausted {
+                budget: DISCOVERY_MAX_TAPS
+            })
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        // B disappears untapped: its seeded DeclaredNotLive verdict must be
+        // restored and stay unsettled for future discovery.
+        drop(pub_b);
+        rec.rescan_discovery(&mgr);
+        assert_eq!(
+            rec.discovery_ledger.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        assert!(!rec.discovery_known.contains(topic_b));
+
+        rec.ensure_writer(true).expect("force-create bag");
+        let summary = rec.finalize().expect("finalize bag");
+        assert_eq!(
+            summary.record_coverage.untapped.get(topic_b),
+            Some(&UntappedReason::DeclaredNotLive)
+        );
+        for path in &summary.bag_paths {
+            let saved = read_saved_coverage(path);
+            assert_eq!(
+                saved.untapped.get(topic_b),
+                Some(&UntappedReason::DeclaredNotLive)
+            );
+            let _ = std::fs::remove_file(path);
+        }
+        drop(filler_pubs);
     }
 }
 
