@@ -26,7 +26,7 @@ fi
 uptime | tee -a "$OUT_DIR/env.txt" || true
 
 # ---- PART A: standalone Rust sleep + pacing benchmark (no cerulion code) ----
-if [ "\${SKIP_PART_A:-0}" = "1" ]; then
+if [ "${SKIP_PART_A:-0}" = "1" ]; then
   echo "=== PART A: skipped (SKIP_PART_A=1, already captured in run 51097566858) ==="
 else
   echo "=== PART A: sleep_bench ==="
@@ -50,6 +50,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ "${SKIP_PART_B:-0}" = "1" ]; then
+  echo "=== PART B0/B: skipped (SKIP_PART_B=1, already captured in run 51100230863) ==="
+else
 # ---- PART B0: unchanged a03884e8 overshoot (no-abort) for apples-to-apples comparison ----
 echo "=== PART B0: unchanged a03884e8 overshoot ==="
 git -C "$REPO_ROOT" worktree add --detach "$WT_BASE/b0" "$PR_SHA"
@@ -84,6 +87,8 @@ git -C "$REPO_ROOT" worktree add --detach "$WT_BASE/b" "$PR_SHA"
   echo "TOTAL: pass=$pass fail=$fail" | tee -a "$OUT_DIR/part_b_yield_lib_summary.txt"
 )
 
+fi
+
 # ---- PART C1: watcher stop latency on a03884e8 ----
 echo "=== PART C1: watcher stop latency on a03884e8 ==="
 git -C "$REPO_ROOT" worktree add --detach "$WT_BASE/c1" "$PR_SHA"
@@ -97,10 +102,7 @@ av = Path("crates/cerulion_remoted/src/act_verbs.rs")
 s = av.read_text()
 idx = s.rfind("}")
 assert idx != -1
-av.write_text(s[:idx] + "
-" + inc + "
-}
-")
+av.write_text(s[:idx] + chr(10) + inc + chr(10) + "}" + chr(10))
 PY
   cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_watcher_stop_latency_a03884e8     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_a03884e8.txt"
 )
@@ -118,10 +120,7 @@ av = Path("crates/cerulion_remoted/src/act_verbs.rs")
 s = av.read_text()
 idx = s.rfind("}")
 assert idx != -1
-av.write_text(s[:idx] + "
-" + inc + "
-}
-")
+av.write_text(s[:idx] + chr(10) + inc + chr(10) + "}" + chr(10))
 PY
   cargo test --locked -p cerulion_remoted --lib     act_verbs::tests::measure_watcher_stop_latency_main     -- --ignored --nocapture --test-threads=1     2>&1 | tee "$OUT_DIR/part_c_watcher_main.txt"
 )

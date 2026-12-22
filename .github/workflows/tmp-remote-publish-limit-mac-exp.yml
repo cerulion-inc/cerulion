@@ -35,6 +35,7 @@ jobs:
           PR_SHA: a03884e83968f0d325cb5467f598a161fef93a0c
           RUNS: "20"
           SKIP_PART_A: "1"
+          SKIP_PART_B: "1"
         run: bash .github/tmp-mac-exp/run.sh
       - name: Compile-check recording test (ubuntu-latest)
         if: matrix.os == 'ubuntu-latest'
