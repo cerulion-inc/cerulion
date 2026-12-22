@@ -115,7 +115,8 @@ jobs:
           set -e
           cat bench-logs/link-bench.log
           grep -Eq '^test result: ok\. 4 passed; 0 failed' bench-logs/link-bench.log || status=1
-          runs=$(grep -c '^\[bench\] case=' bench-logs/link-bench.log || true)
+          # The first line of each test is printed right after 'test NAME ... '.
+          runs=$(grep -c '\[bench\] case=' bench-logs/link-bench.log || true)
           echo "link bench case runs: $runs"
           # 5 cut cases x 3 + 2 e-stop cases x 3 + 3 ops-client runs.
           [ "$runs" -eq 24 ] || status=1
@@ -155,8 +156,8 @@ jobs:
           grep -Eq '^test result: ok\. 1 passed; 0 failed' bench-logs/process-bench.log || status=1
           runs=$(grep -c '^\[bench\] case=' bench-logs/process-bench.log || true)
           echo "process bench case runs: $runs"
-          # 4 clients x 5 cases x 3 runs, plus 2 CLIs x 5 interrupts x 3 runs.
-          [ "$runs" -eq 90 ] || status=1
+          # 4 clients x 6 cases x 3 runs, plus 2 CLIs x 5 interrupts x 3 runs.
+          [ "$runs" -eq 102 ] || status=1
           exit $status
 
       - name: Lost-link bench (#1635 Case A netns + Case A-Relay)
@@ -285,9 +286,28 @@ jobs:
             echo '```'
             echo
             echo "### not run"
-            echo "- real MCP client (cerulion-inc/cerulion-mcp): private repository, unreachable from a public workflow with contents: read. Needs a PAT/App token with read access to cerulion-inc/cerulion-mcp (and cerulion-inc/cerulion-hindsight for optional hindsight deps)."
+            echo "- not tested with an MCP client"
           } > "$s"
           cat "$s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package built binaries with sha256 sums
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p bin-artifact
+          for b in cerulion cerulion-connectd cerulion-remoted; do
+            [ -f "target/debug/$b" ] && cp "target/debug/$b" bin-artifact/ || true
+          done
+          (cd bin-artifact && ls -1 && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          git rev-parse HEAD > bin-artifact/COMMIT
+
+      - name: Upload built binaries
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-publish-limit-binaries
+          path: bin-artifact/
+          retention-days: 14
 
       - name: Upload bench logs
         if: always()
