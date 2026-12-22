@@ -39,8 +39,8 @@ use tokio::net::UdpSocket;
 const RUNS_PER_CASE: usize = 3;
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 const T_NOW: u64 = 1_000_000_000_000;
-const ROBOT_ID: RobotId = RobotId([0x41; 16]);
-const OWNER: AccountId = AccountId([0x42; 16]);
+const ROBOT_ID: RobotId = RobotId([0x41; 32]);
+const OWNER: AccountId = AccountId([0x42; 32]);
 const CHASSIS: [u8; 32] = [0x43; 32];
 const MAC_KEY: &[u8] = b"remote-publish-limit-bench-mac-key";
 
@@ -92,11 +92,12 @@ fn build_ops_robot(
     let index_path = dir.join("device_index.json");
     let receipt_path = dir.join("receipts.log");
     let root_set = RootSet::new(vec![pk(&sk(1))], 1).unwrap();
-    let mut store = TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, CHASSIS, T_NOW)
-        .unwrap()
-        .with_path(&store_path);
+    let mut store =
+        TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, &CHASSIS, T_NOW)
+            .unwrap()
+            .with_path(&store_path);
     store
-        .claim(OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+        .claim(OWNER, &CHASSIS, PrincipalKind::Human, T_NOW)
         .unwrap();
     store.save(MAC_KEY).unwrap();
 
@@ -294,18 +295,38 @@ struct FrameLog {
 
 impl FrameLog {
     fn start(topic: &str) -> Self {
-        let manager = TransportManager::get_or_init().expect("process transport");
-        let sub = manager.create_subscriber(topic).expect("create subscriber");
+        Self::start_after(topic, Duration::ZERO)
+    }
+
+    fn start_after(topic: &str, delay: Duration) -> Self {
+        let topic = topic.to_string();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let a = Arc::clone(&arrivals);
         let d = Arc::clone(&done);
+        let r = Arc::clone(&ready);
         let handle = std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let manager = TransportManager::get_or_init().expect("process transport");
+            let sub = manager
+                .create_subscriber(&topic)
+                .expect("create subscriber");
+            r.store(true, Ordering::Release);
             while !d.load(Ordering::Relaxed) {
                 let _ = sub.try_receive(|_| a.lock().unwrap().push(Instant::now()));
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
+        if delay.is_zero() {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ready.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(ready.load(Ordering::Acquire), "subscriber did not attach");
+        }
         Self {
             arrivals,
             done,
@@ -455,6 +476,59 @@ fn span_ms(at: &[Instant]) -> u128 {
     }
 }
 
+fn publish_local_frames(topic: &str, count: u64) {
+    let walker = cerulion_msgio::checked_walker(cerulion_msgio::builtin_schemas()).unwrap();
+    let running = AtomicBool::new(true);
+    let req = cerulion_msgio::publish::PubRequest {
+        topic,
+        message: r#"{"data":"control"}"#,
+        times: count,
+        rate_hz: Some(50.0),
+        wait_subscribers: Duration::from_secs(2),
+    };
+    let report = cerulion_msgio::publish::publish_message(
+        &req,
+        &walker,
+        "std_msgs/String",
+        &running,
+        |_| (),
+    )
+    .expect("local control publish succeeds");
+    assert_eq!(report.frames, count);
+    assert!(
+        report.subscribers >= 1,
+        "control publish on {topic} saw 0 subscribers"
+    );
+}
+
+fn verify_subscriber_control() {
+    let topic = format!("/bench/control_count_{}", std::process::id());
+    let log = FrameLog::start(&topic);
+    publish_local_frames(&topic, 5);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while log.count() < 5 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got = log.finish().len();
+    eprintln!("[bench] control_subscriber expected=5 counted={got}");
+    assert_eq!(got, 5, "subscriber control must count all 5 local frames");
+}
+
+fn verify_zero_frames_with_sentinel(topic: &str, log: FrameLog) -> usize {
+    let before = log.count();
+    publish_local_frames(topic, 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while log.count() < before + 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let total = log.finish().len();
+    assert!(
+        total >= before + 1,
+        "post-case sentinel on {topic} was not received (before={before}, total={total})"
+    );
+    before
+}
+
 fn topic_for(case: &str, run: usize) -> String {
     format!("/bench/{case}_{run}_{}", std::process::id())
 }
@@ -463,6 +537,7 @@ fn topic_for(case: &str, run: usize) -> String {
 #[serial]
 #[ignore = "link bench"]
 async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
+    verify_subscriber_control();
     let cases = [
         "cut_wait_both",
         "cut_wait_client_to_robot",
@@ -479,17 +554,12 @@ async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
             // so the wait runs past 100 ms and any frame sent later is counted.
             // Otherwise the subscriber is attached before publishing.
             let log = if during_wait {
-                let topic = topic.clone();
-                Some(tokio::task::spawn_blocking(move || {
-                    std::thread::sleep(Duration::from_millis(250));
-                    FrameLog::start(&topic)
-                }))
+                FrameLog::start_after(&topic, Duration::from_millis(250))
             } else {
-                let topic = topic.clone();
-                Some(tokio::task::spawn_blocking(move || FrameLog::start(&topic)))
+                FrameLog::start(&topic)
             };
             if !during_wait {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let conn = rig.connect().await;
             let (times, wait_s) = match *case {
@@ -516,7 +586,6 @@ async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
                     tokio::time::sleep(Duration::from_millis(3500)).await;
                 }
                 "cut_mid_publish_both" => {
-                    let log = log.as_ref().unwrap();
                     assert!(
                         log.wait_for_first(Duration::from_secs(3)).await,
                         "no first frame"
@@ -528,7 +597,6 @@ async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
                 "cut_right_after_ack" => {
                     // The wait ends near 300 ms; the probe then runs and is
                     // acked, and the first frame follows the ack.
-                    let log = log.as_ref().unwrap();
                     assert!(
                         log.wait_for_first(Duration::from_secs(3)).await,
                         "no first frame"
@@ -541,7 +609,13 @@ async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
             }
 
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let arrivals = log.unwrap().await.unwrap().finish();
+            let arrivals = if during_wait {
+                let got = verify_zero_frames_with_sentinel(&topic, log);
+                assert_eq!(got, 0, "{case} run {run}: expected zero frames");
+                Vec::new()
+            } else {
+                log.finish()
+            };
             let reply = match tokio::time::timeout(Duration::from_secs(5), call).await {
                 Ok(Ok(r)) => format!("{r:?}"),
                 other => format!("{other:?}"),
@@ -598,17 +672,12 @@ async fn bench_estop_mid_publish_and_during_probe() {
             let topic = topic_for(case, run);
             let during_probe = *case == "estop_during_probe";
             let log = if during_probe {
-                let topic = topic.clone();
-                tokio::task::spawn_blocking(move || {
-                    std::thread::sleep(Duration::from_millis(250));
-                    FrameLog::start(&topic)
-                })
+                FrameLog::start_after(&topic, Duration::from_millis(250))
             } else {
-                let topic = topic.clone();
-                tokio::task::spawn_blocking(move || FrameLog::start(&topic))
+                FrameLog::start(&topic)
             };
             if !during_probe {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let conn = rig.connect().await;
             let args = publish_args(&topic, 6, 10.0, if during_probe { 0.3 } else { 0.0 });
@@ -628,7 +697,6 @@ async fn bench_estop_mid_publish_and_during_probe() {
                 let estop = rig.direct_call("engage-estop", json!({})).await;
                 assert!(estop.is_ok(), "engage-estop failed: {estop:?}");
             } else {
-                let log = log.as_ref().unwrap();
                 assert!(
                     log.wait_for_first(Duration::from_secs(3)).await,
                     "no first frame"
@@ -642,7 +710,13 @@ async fn bench_estop_mid_publish_and_during_probe() {
 
             let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            let arrivals = log.await.unwrap().finish();
+            let arrivals = if during_probe {
+                let got = verify_zero_frames_with_sentinel(&topic, log);
+                assert_eq!(got, 0, "e-stop during the probe must publish zero frames");
+                Vec::new()
+            } else {
+                log.finish()
+            };
             let after_estop = arrivals.iter().filter(|t| **t > engaged_at).count();
             eprintln!(
                 "[bench] case={case} run={run} frames={} frames_after_estop_sent={after_estop} estop_round_trip_ms={} reply={reply:?}",
@@ -728,7 +802,7 @@ async fn bench_ops_client_one_stream_per_call() {
         let over = call_on(&conn, "topic-publish", publish_args(&topic, 200, 10.0, 0.0)).await;
         call_conn_close(&conn);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let over_frames = log.finish().len();
+        let over_frames = verify_zero_frames_with_sentinel(&topic, log);
 
         // Within the limit, after a wait that ages the request past 100 ms.
         let topic = topic_for("ops_client_aged", run);
