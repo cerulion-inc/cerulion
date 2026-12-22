@@ -635,8 +635,16 @@ async fn estop_mid_publish_prints_messages_after_the_estop() {
             reply_text.contains("e-stop engaged after"),
             "run {run}: expected the e-stop stop reason, got {reply_text}"
         );
-        let cleared = call_verb_on(&estop_conn, "clear-estop", json!({})).await;
         estop_conn.close(0u32.into(), b"done");
+        // An ops connection serves one call, so clear the e-stop over a new one.
+        let clear_conn = bounded(
+            "dial ops to clear e-stop",
+            dial(&desk_ep, robot_addr.clone(), alpn::OPS),
+        )
+        .await
+        .expect("dial ok");
+        let cleared = call_verb_on(&clear_conn, "clear-estop", json!({})).await;
+        clear_conn.close(0u32.into(), b"done");
         assert!(
             cleared.is_ok(),
             "run {run}: clear-estop failed: {cleared:?}"
