@@ -121,6 +121,42 @@ jobs:
             ${{ runner.temp }}/rmw/build-env.txt
           if-no-files-found: error
 
+  # The ROS 2 Humble rmw, built the same way inside `ros:humble` (Ubuntu
+  # 22.04) on a runner of each architecture. It ships as a separate
+  # `cerulion-rmw-humble-VERSION-TARGET` tarball, like the Lyrical one. The
+  # `package-rmw-humble` job packs it, and `verify-rmw-humble` checks the
+  # packed tarball before `release` uploads it.
+  rmw-humble:
+    name: Build rmw_cerulion for Humble ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build librmw_cerulion.so inside ros:humble
+        env:
+          CERULION_RMW_TOOLCHAIN: 1.95.0
+        run: tools/scripts/build_rmw.sh humble . "$RUNNER_TEMP/rmw"
+
+      - name: Upload rmw library and evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-humble-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/rmw/librmw_cerulion.so
+            ${{ runner.temp }}/rmw/librmw_cerulion.so.evidence.txt
+            ${{ runner.temp }}/rmw/build-env.txt
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.target }}
     # `inputs` is only read on a dispatch, where `smoke_tag` is a real string
@@ -517,10 +553,131 @@ jobs:
             ${{ runner.temp }}/rmw-verify/*.log
           if-no-files-found: ignore
 
+  # Packs the Humble rmw archives once, the way the release job packs the
+  # Lyrical ones: the Humble library, plus the heap hook and the license
+  # files from the Linux archive of the same target, so CERULION_LIB_DIR can
+  # name the unpacked directory alone. `verify-rmw-humble` checks these
+  # tarballs and `release` uploads the same files, so the check covers the
+  # archive that ships. Runs on a plain dispatch too, so it can be proven
+  # without pushing a tag.
+  package-rmw-humble:
+    name: Package the Humble rmw archives
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    needs: [build, rmw-humble]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Read the workspace version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the Linux archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cerulion-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download the Humble rmw library for x86_64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-humble-x86_64-unknown-linux-gnu
+          path: rmw-humble/rmw-humble-x86_64-unknown-linux-gnu
+
+      - name: Download the Humble rmw library for aarch64
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rmw-humble-aarch64-unknown-linux-gnu
+          path: rmw-humble/rmw-humble-aarch64-unknown-linux-gnu
+
+      - name: Package the Humble rmw archives
+        run: |
+          set -eu
+          version=$(tools/scripts/workspace_version.sh)
+          mkdir -p humble-assets
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            main="release-assets/cerulion-${version}-${target}.tar.gz"
+            lib="rmw-humble/rmw-humble-${target}/librmw_cerulion.so"
+            [ -f "$main" ] || { echo "::error::no $main to take the heap hook from"; exit 1; }
+            [ -f "$lib" ] || { echo "::error::the rmw-humble job left no librmw_cerulion.so for $target"; exit 1; }
+            stem="cerulion-rmw-humble-${version}-${target}"
+            src="extract/cerulion-${version}-${target}"
+            mkdir -p "$stem" extract
+            tar xzf "$main" -C extract
+            cp "$lib" "$stem/librmw_cerulion.so"
+            cp "$src/libcerulion_heaphook.so" "$src/LICENSE" "$src/NOTICE" "$src/LICENSE-BSD-3-CLAUSE" "$src/THIRD-PARTY-LICENSES.md" "$stem/"
+            chmod +x "$stem/librmw_cerulion.so" "$stem/libcerulion_heaphook.so"
+            tar czf "humble-assets/$stem.tar.gz" "$stem"
+            (cd humble-assets && sha256sum "$stem.tar.gz" > "$stem.tar.gz.sha256")
+            rm -rf "$stem" extract
+          done
+          ls -l humble-assets
+
+      - name: Upload the Humble rmw archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cerulion-rmw-humble
+          path: humble-assets/*
+          if-no-files-found: error
+
+  # Checks the packed Humble rmw archives in ros:humble-ros-base (Ubuntu
+  # 22.04), natively on each architecture, through the shipped CLI: the
+  # bundled Jazzy library must be refused on Humble by the distro guard, and
+  # the Humble archive must carry a talker to a listener. A Humble archive
+  # that fails this must never be published. Runs on a plain dispatch too.
+  verify-rmw-humble:
+    name: Verify the Humble rmw archive ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.smoke_tag == ''
+    needs: [build, package-rmw-humble]
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the Linux archive for this target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cerulion-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download the Humble rmw archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cerulion-rmw-humble
+          path: humble-assets
+
+      - name: Check the Humble rmw archive in ros:humble-ros-base
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          version=$(tools/scripts/workspace_version.sh)
+          main="release-assets/cerulion-${version}-${TARGET}.tar.gz"
+          humble="humble-assets/cerulion-rmw-humble-${version}-${TARGET}.tar.gz"
+          # The Linux archive's own checksum must hold too.
+          (cd release-assets && sha256sum -c "cerulion-${version}-${TARGET}.tar.gz.sha256")
+          tools/scripts/verify_rmw_humble_archive.sh "$main" "$humble" "$TARGET" "$RUNNER_TEMP/rmw-humble-verify"
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rmw-humble-verify-${{ matrix.target }}
+          path: ${{ runner.temp }}/rmw-humble-verify/
+          if-no-files-found: ignore
+
   release:
     name: Publish GitHub Release assets
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: [build, android-java, verify-rmw, rmw-lyrical]
+    needs: [build, android-java, verify-rmw, rmw-lyrical, verify-rmw-humble]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -538,6 +695,15 @@ jobs:
           pattern: cerulion-*
           path: release-assets
           merge-multiple: true
+
+      # The Humble rmw archives, packed once by package-rmw-humble and checked
+      # by verify-rmw-humble, land beside the other assets, so SHA256SUMS
+      # covers them.
+      - name: Download the Humble rmw archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cerulion-rmw-humble
+          path: release-assets
 
       # One download per target, by name, into a folder named for its
       # artifact, which is where the packaging step below reads each library.
