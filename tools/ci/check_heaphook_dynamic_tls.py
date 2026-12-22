@@ -8,6 +8,11 @@ it never returns to the caller). Any dynamic-TLS users reachable past
 Indirect register calls are counted and listed by source function, but not
 followed; that is a limit of this check, not a proof that those targets are
 safe.
+
+The 9 hooked names are resolved through the dynamic symbol table
+(`readelf --dyn-syms -W`), by address, so identical-code folding that makes
+one name an alias of another at the same address still checks that body. A
+hooked name that is not a defined exported function fails the check.
 """
 import re
 import subprocess
@@ -54,6 +59,21 @@ def main():
             funcs.append([int(m.group(1), 16), m.group(2).split("@")[0], i])
     for k in range(len(funcs)):
         funcs[k].append(funcs[k + 1][2] if k + 1 < len(funcs) else len(dis))
+
+    # Defined exported functions from the dynamic symbol table: name -> address.
+    dyn_funcs = {}
+    for line in run(["readelf", "--dyn-syms", "-W", path]).splitlines():
+        parts = line.split()
+        if len(parts) < 8 or not parts[0].endswith(":"):
+            continue
+        _num, value, _size, typ, _bind, _vis, ndx = parts[:7]
+        name = parts[7].split("@")[0]
+        if typ not in ("FUNC", "IFUNC") or ndx == "UND":
+            continue
+        try:
+            dyn_funcs.setdefault(name, int(value, 16))
+        except ValueError:
+            continue
 
     def enclosing(addr):
         best = None
@@ -150,13 +170,50 @@ def main():
                 indirect[n] += 1
 
     byname = {n for _a, n, _i, _e in funcs}
+    label_at = {}
+    for a, n, _i, _e in funcs:
+        label_at.setdefault(a, n)
+
+    # Map every name to the label objdump printed for the body at its address,
+    # so an alias and its target share one disassembled body, as a root and as
+    # a call target.
+    canon = {}
+    for name, addr in dyn_funcs.items():
+        canon[name] = label_at.get(addr, name)
+
+    def canonical(name):
+        name = name.split("@")[0]
+        return canon.get(name, name)
+
+    for src in list(calls):
+        calls[src] = {canonical(v) for v in calls[src]}
+
     failed = False
+    missing = []
     all_unwind_boundaries = set()
     all_indirect_funcs = {}
 
-    for root in HOOKS:
+    for hook in HOOKS:
+        if hook not in dyn_funcs:
+            print(f"{hook}: FAIL not exported as a defined function")
+            missing.append(hook)
+            failed = True
+            continue
+        root = canonical(hook)
+        if root != hook:
+            others = sorted(
+                n for n, a in dyn_funcs.items()
+                if a == dyn_funcs[hook] and n != hook
+            )
+            print(
+                f"{hook}: alias at 0x{dyn_funcs[hook]:x}, same body as "
+                + ", ".join(others)
+                + f" (checked as {root})"
+            )
         if root not in byname:
-            print(f"{root}: not exported in this image")
+            print(f"{hook}: FAIL exported at 0x{dyn_funcs[hook]:x} but no disassembled body")
+            missing.append(hook)
+            failed = True
             continue
         seen = set()
         parent = {}
@@ -180,7 +237,7 @@ def main():
         for u in seen:
             if indirect[u] > 0:
                 all_indirect_funcs[u] = indirect[u]
-        print(f"{root}: reachable={len(seen)} tls_users={len(hits)} unresolved_indirect={ind}")
+        print(f"{hook}: reachable={len(seen)} tls_users={len(hits)} unresolved_indirect={ind}")
         for h in hits:
             path_syms = [h]
             cur = h
@@ -218,8 +275,11 @@ def main():
         for fn, cnt in sorted(all_indirect_funcs.items(), key=lambda kv: (-kv[1], kv[0])):
             print(f"  [indirect] {fn}: {cnt}")
 
+    if missing:
+        print("FAIL: hooked function(s) not checked: " + ", ".join(missing))
     if failed:
-        print("FAIL: a hooked function reaches dynamic TLS")
+        if not missing:
+            print("FAIL: a hooked function reaches dynamic TLS")
         return 1
     print("PASS: no hooked function reaches __tls_get_addr or a TLSDESC slot")
     return 0
