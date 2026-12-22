@@ -119,11 +119,17 @@ spelling under that path (`http`, `www.`, another case, a malformed UUID, `/file
 extra segment) stays the repository reference it was. The question is an anonymous `GET`
 of the attachment URL, which carries no credential even when `GITHUB_TOKEN` is set, follows
 no redirect and reads no body. The forge's first response already separates the verdicts:
-an attachment a stranger can open answers `302` with a `Location` naming the storage host,
-and one that is missing or closed to a stranger answers `404`. So `302` with a `Location`
-is clean, and `404` and `410` are `ref-unopenable`. A `302` with no `Location`, any other
-redirect, and every other status follow the no-answer rules below, as do throttles, server
-errors, transport errors and timeouts, with the same retries, budget, deadline, cache and
+an attachment a stranger can open answers `302` with an absolute `https` `Location` on
+GitHub's attachment storage host, `github-production-user-asset-6210df.s3.amazonaws.com`,
+compared lower case, and one that is missing or closed to a stranger answers `404`. So only that
+`302` is clean, and `404` and `410` are `ref-unopenable`. The `Location` is parsed, and a
+`302` whose `Location` is missing, relative, `http`, on any other host or a lookalike of
+the storage host, or carries userinfo or a port other than 443, and a `Location` that does
+not parse, is unchecked and follows the no-answer rules below, as does any other redirect
+or status. A `URI` header is not read. Attachments are cached apart from repository
+references, so a served attachment never clears a repository reference that shares its
+UUID. Throttles, server
+errors, transport errors and timeouts follow the no-answer rules below, with the same retries, budget, deadline, cache and
 `--offline` behaviour as a repository reference.
 
 `200` means public and is clean. `404` and `410` mean private, renamed away, taken down or

@@ -1076,6 +1076,34 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 ATTACH_OPENER = [urllib.request.build_opener(NoRedirects())]
+# The one host GitHub redirects an attachment to. Seen live, anonymously, for
+# videos and png images alike: the first response is 302 with a Location on it.
+ATTACH_STORE_HOST = 'github-production-user-asset-6210df' + '.s3.amazonaws.com'
+# Cache keys for attachments carry this prefix, which no repository owner can
+# be, so an attachment and a repository reference spelled with the same UUID
+# never share a verdict.
+ATTACH_CACHE = chr(0) + 'attachment'
+
+
+def _attachment_location_ok(loc):
+    """True only for an absolute https URL whose host is exactly
+    ATTACH_STORE_HOST, with no userinfo and no port other than 443. Anything
+    else, a malformed URL included, is False and never raises."""
+    if not loc.lower().startswith('https://'):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(loc)
+        if parts.scheme != 'https' or '@' in parts.netloc:
+            return False
+        if parts.username is not None or parts.password is not None:
+            return False
+        port = parts.port
+        host = parts.hostname
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    return host == ATTACH_STORE_HOST
 
 
 def attachment_status(uuid, remaining=None, clock=time.monotonic, note=None):
@@ -1118,10 +1146,11 @@ def attachment_status(uuid, remaining=None, clock=time.monotonic, note=None):
                 return resp.status
         except urllib.error.HTTPError as e:
             if e.code == 302:
-                if _header(e.headers, 'Location') or _header(e.headers, 'URI'):
+                if _attachment_location_ok(_header(e.headers, 'Location')):
                     return 302
-                # A 302 that names nowhere serves nothing a stranger can follow.
-                say('status 302 without location')
+                # A 302 that does not name the storage host, a sign-in page for
+                # one, serves nothing a stranger is known to be able to open.
+                say('status 302 unchecked redirect')
                 return None
             say('status %d' % e.code)
             if not _no_answer(e.code, e.headers):
@@ -1246,7 +1275,7 @@ class RefResolver(object):
         same budget and deadline, 'unverified' under --offline. 302 is served.
         An injected fetch (the self-test's canned forge) is asked under the
         owner 'user-attachments' and the UUID in place of a repository."""
-        key = (ATTACH_OWNER, uuid.lower())
+        key = (ATTACH_CACHE, uuid.lower())
         if key in self.cache:
             return self.cache[key]
         if self.offline:
@@ -3828,7 +3857,7 @@ R_WITHDRAWN = 'qz' + 'rkv-withdrawn'     # 410: taken down, and still a not-foun
 R_ONEWORD = 'qz' + 'rkvsolo'             # no separator: the shape cannot see it
 CANNED_FORGE = {(RO, R_SELF): 200, (RO, R_PUB): 200, (RO, R_PRIV): 404, (RO, R_GONE): 404,
                 (RO, R_SLOW): 429, (RO, R_WITHDRAWN): 410, (RO, R_ONEWORD): 404}
-EXPECTED_ARMS = 310
+EXPECTED_ARMS = 314
 
 
 COND_RX = re.compile(r'^  conversation:$.*?^    if: >-\n(.*?)^    runs-on:', re.S | re.M)
@@ -6773,7 +6802,7 @@ def self_test(out, base_env, argv0):
                 return ATTACH_ANSWERS[repo.lower()]
             if owner.lower() == ATTACH_OWNER:
                 a_asked.append(owner.lower() + '/' + repo.lower())
-                return 404
+                return 404 if repo.lower() in (ATTACH_REPO, 'files') else 302
             return canned(owner, repo, remaining)
 
         def a_url(uuid, prefix='https://' + FORGE_HOST + '/user-attachments/assets/'):
@@ -6845,7 +6874,7 @@ def self_test(out, base_env, argv0):
         # The shipped probe, driven through a canned transport seated under the
         # real no-redirect opener: method, URL, headers, and the hop not taken.
         a_seen = []
-        s3 = 'https://' + 'storage-' + 'stand' + '.invalid/asset'
+        s3 = 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/1/2-asset.mp4'
 
         def a_table(u):
             if u.endswith(A_OPEN):
@@ -6891,7 +6920,7 @@ def self_test(out, base_env, argv0):
             and all(u.startswith('https://' + FORGE_HOST + '/user-attachments/assets/')
                     for u, _, _ in a_reqs)
             and not any(k.lower() == 'authorization' for _, _, h in a_reqs for k in h)
-            and not any('storage-' in u for u, _, _ in a_reqs),
+            and not any('github-production-user-asset-6210df.s3.amazonaws.com' in u for u, _, _ in a_reqs),
             'codes=%s reqs=%s' % (a_codes, [(u, mth, sorted(h)) for u, mth, h in a_reqs]))
         # A whole body scan through the default probes, with a token in the
         # environment: the attachment question carries none of it.
@@ -6913,6 +6942,128 @@ def self_test(out, base_env, argv0):
             rc_slow is None and slow_seen == REF_ATTEMPTS
             and rc_noloc is None and len(a_seen) == 1,
             'slow=%s seen=%d' % (rc_slow, len(a_seen)))
+
+        # WHERE A 302 POINTS. Only an absolute https Location on the storage host
+        # GitHub serves attachments from is the served verdict. Anything else a
+        # 302 can name is unchecked: no answer, never clean.
+        A_ELSE = 'a1b2c3d4-0000-4000-8000-00000000eeee'
+        store = 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com'
+        redirects = [
+            ('a-sign-in-page', {'Location': 'https://' + FORGE_HOST + '/login?return_to=x'}),
+            ('a-relative-location', {'Location': '/login'}),
+            ('an-http-location', {'Location': 'http://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/1/2-asset.mp4'}),
+            ('another-host', {'Location': 'https://' + 'storage-' + 'stand' + '.invalid/a'}),
+            ('a-suffixed-lookalike', {'Location': store + '.evil.example/a'}),
+            ('a-prefixed-lookalike', {'Location': 'https://evil-' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/a'}),
+            ('userinfo', {'Location': 'https://' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '@evil.example/a'}),
+            ('an-unexpected-port', {'Location': store + ':8443/a'}),
+            ('a-malformed-location', {'Location': 'https://[' + 'github-production-user-asset-6210df.s3.amazonaws.com' + '/a'}),
+            ('a-uri-header-and-no-location', {'URI': s3}),
+        ]
+        redirect_table = {}
+
+        class _RedirectHost(_AttachHost):
+            def https_open(self, req):
+                a_seen.append((req.full_url, req.get_method(), dict(req.header_items())))
+                if req.full_url in redirect_table:
+                    return _Canned(req.full_url, 302, redirect_table[req.full_url])
+                return _Canned(req.full_url, 206, {'Content-Type': 'video/mp4'})
+
+        def r_through(call):
+            del a_seen[:]
+            was, was_sleep = ATTACH_OPENER[0], time.sleep
+            ATTACH_OPENER[0] = urllib.request.build_opener(_RedirectHost(), NoRedirects())
+            time.sleep = lambda s: None
+            try:
+                return call()
+            finally:
+                ATTACH_OPENER[0], time.sleep = was, was_sleep
+
+        bad_redirects = []
+        for i, (label, headers) in enumerate(redirects):
+            uid = A_ELSE[:-1] + '%x' % i
+            url = 'https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + ATTACH_REPO + '/' + uid
+            redirect_table[url] = headers
+            f = os.path.join(tmp, 'attach-redirect-body.md')
+            with open(f, 'w', encoding='utf-8') as fh:
+                fh.write('walkthrough: ' + url + '\n')
+            try:
+                code = r_through(lambda: attachment_status(uid))
+                rc, lines = r_through(lambda: run(
+                    ['messages', '--conversation', '--skip-code', '--pr-body-file', f,
+                     '--hard', REF_UNVERIFIED, '--no-allow'] + mine,
+                    refenv, repo_ref, fetch=None))
+            except Exception as e:
+                code, rc, lines = 'crash ' + type(e).__name__, None, []
+            if not (code is None and rc == EXIT_NORUN
+                    and any(ln.startswith('NOT QUERIED ' + REF_NOANSWER + ': ')
+                            for ln in lines)):
+                bad_redirects.append((label, code, rc))
+        arm('ref-an-attachment-302-that-does-not-name-the-storage-host-is-unchecked',
+            not bad_redirects, str(bad_redirects))
+        ok_ports = []
+        for loc in (store + ':443/a', 'HTTPS://' + 'github-production-user-asset-6210df.s3.amazonaws.com'.upper() + '/a'):
+            uid = A_ELSE[:-1] + 'f'
+            redirect_table['https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + ATTACH_REPO
+                           + '/' + uid] = {'Location': loc}
+            ok_ports.append(r_through(lambda: attachment_status(uid)))
+        arm('ref-an-attachment-302-to-the-storage-host-is-served-with-default-port-or-case',
+            ok_ports == [302, 302] and a_through(lambda: attachment_status(A_OPEN)) == 302,
+            str(ok_ports))
+        # ONE CACHE, TWO KINDS OF REFERENCE. A served attachment must not clear
+        # the repository reference github.com/user-attachments/<same uuid>, in
+        # either order.
+        # Driven through the default probes: the attachment opener answers the
+        # attachment, the API opener answers 404 for the repository.
+        def c_through(call):
+            was_a, was_f = ATTACH_OPENER[0], FORGE_OPENER[0]
+            api_seen = []
+            ATTACH_OPENER[0] = urllib.request.build_opener(_AttachHost(), NoRedirects())
+            FORGE_OPENER[0] = urllib.request.build_opener(
+                _CannedHost(lambda u: (404, {}), api_seen), ApiHostRedirects())
+            try:
+                return call(), api_seen
+            finally:
+                ATTACH_OPENER[0], FORGE_OPENER[0] = was_a, was_f
+
+        cache_bad = []
+        for order in ('attachment-first', 'repository-first'):
+            att = a_url(A_OPEN)
+            repo_ref_url = 'https://' + FORGE_HOST + '/' + ATTACH_OWNER + '/' + A_OPEN
+            text = (att + ' then ' + repo_ref_url if order == 'attachment-first'
+                    else repo_ref_url + ' then ' + att)
+            f = os.path.join(tmp, 'attach-cache-body.md')
+            with open(f, 'w', encoding='utf-8') as fh:
+                fh.write(text + '\n')
+            (rc, lines), api_seen = c_through(lambda: run(
+                ['messages', '--conversation', '--skip-code', '--pr-body-file', f,
+                 '--hard', REF_UNVERIFIED, '--no-allow'] + mine,
+                refenv, repo_ref, fetch=None))
+            if not (rc == EXIT_HIT and len(a_hard(lines)) == 1):
+                cache_bad.append((order, rc, len(a_hard(lines)), len(api_seen)))
+        arm('ref-a-served-attachment-does-not-clear-a-repository-named-by-the-same-uuid',
+            not cache_bad, str(cache_bad))
+
+        # THE SHIPPED OPENER'S OWN REDIRECT POLICY. The arms above seat
+        # NoRedirects themselves, so this one keeps whatever redirect handler
+        # ATTACH_OPENER was built with and swaps only the transport under it.
+        def s_through(call):
+            del a_seen[:]
+            was = ATTACH_OPENER[0]
+            keep = [h for h in was.handlers
+                    if not isinstance(h, urllib.request.HTTPSHandler)]
+            ATTACH_OPENER[0] = urllib.request.build_opener(_AttachHost(), *keep)
+            try:
+                return call()
+            finally:
+                ATTACH_OPENER[0] = was
+
+        s_code = s_through(lambda: attachment_status(A_OPEN))
+        s_seen = list(a_seen)
+        arm('ref-the-shipped-attachment-opener-follows-no-redirect',
+            s_code == 302 and len(s_seen) == 1
+            and not any('github-production-user-asset-6210df.s3.amazonaws.com' in u for u, _, _ in s_seen),
+            'code=%s reqs=%s' % (s_code, [u for u, _, _ in s_seen]))
 
         # The attachment probe's error arms, through a function seated in
         # ATTACH_OPENER: transport errors, timeouts, and the deadline around a retry.
