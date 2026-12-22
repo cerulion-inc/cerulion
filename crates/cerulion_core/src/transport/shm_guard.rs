@@ -439,14 +439,12 @@ static LAST_SEEN_FORK_DONTFORK_FAILED: std::sync::atomic::AtomicU32 =
 /// Compare the fork's failed `MADV_DONTFORK` count against `last_seen`.
 /// When it grew, advance `last_seen` atomically so concurrent port creations
 /// log one growth once, and emit the fork-exclusion warning at `warn` level.
-#[cfg(all(
-    unix,
-    any(
-        test,
-        all(
-            iceoryx2_shm_advice_at_mapping,
-            any(target_os = "linux", target_os = "android")
-        )
+#[cfg(unix)]
+#[cfg(any(
+    test,
+    all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
     )
 ))]
 fn warn_if_fork_dontfork_failed(
@@ -708,6 +706,7 @@ pub(crate) fn all_iceoryx2_shm_vma_ranges_in_dir(
 /// Once-at-arm pass over `/proc/self/maps`: call `exclude_at_birth` on every
 /// iceoryx2 shared-memory block mapped in this process (any prefix, whichever
 /// linked library mapped it) before the arm-time ledger is read.
+#[cfg(unix)]
 #[cfg(all(
     any(test, iceoryx2_shm_advice_at_mapping),
     any(target_os = "linux", target_os = "android")
