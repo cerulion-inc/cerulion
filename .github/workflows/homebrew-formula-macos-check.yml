@@ -25,15 +25,15 @@ jobs:
           TARGET=aarch64-apple-darwin
           rustup toolchain install 1.95.0 --profile minimal
           read -r -a packages <<< "$(tools/scripts/check_no_dev_issuer.sh --print-packages)"
-          printf 'packages: %s\n' "\${packages[*]}"
+          printf 'packages: %s\n' "${packages[*]}"
           package() {
             label=$1
             version=$(tools/scripts/workspace_version.sh)
-            stem="cerulion-\${version}-\${TARGET}"
+            stem="cerulion-${version}-${TARGET}"
             out="$RUNNER_TEMP/archives/$label"
             stage="$out/$stem"
             mkdir -p "$stage"
-            cargo +1.95.0 build --release --locked "\${packages[@]}" --target "$TARGET"
+            cargo +1.95.0 build --release --locked "${packages[@]}" --target "$TARGET"
             for b in cerulion cerulion-netd cerulion-connectd cerulion-remoted cerulion-rcpd; do
               cp "target/$TARGET/release/$b" "$stage/$b"
             done
@@ -182,11 +182,11 @@ jobs:
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1)
           {
             echo "=== main comparison: brew install (archive built from origin/main) ==="
-            "\${clean_env[@]}" brew reinstall local/cerulion-check/cerulion
+            "${clean_env[@]}" brew reinstall local/cerulion-check/cerulion
             echo "brew reinstall exit: $?"
-            "\${clean_env[@]}" brew list --versions cerulion
+            "${clean_env[@]}" brew list --versions cerulion
             echo "=== main comparison: cerulion-install-rust ==="
-            "\${clean_env[@]}" cerulion-install-rust
+            "${clean_env[@]}" cerulion-install-rust
             echo "cerulion-install-rust exit: $?"
             ls -la "$MAINHOME/.cargo/bin" || true
           } > "$PROOF/main-comparison.log" 2>&1
@@ -198,5 +198,5 @@ jobs:
         with:
           name: homebrew-formula-macos-proof
           path: |
-            \${{ runner.temp }}/proof
+            ${{ runner.temp }}/proof
           if-no-files-found: warn
