@@ -108,8 +108,8 @@ sha256sum "$CERULION_LIB_DIR/librmw_cerulion.so"
 Run this while the talker is still running; `pgrep` matches the `talker`
 process itself, not the `ros2 run` wrapper. The path ends in the versioned
 Humble folder. To see the heap hook load, start the talker with
-`CERULION_HEAPHOOK_DEBUG=1`. It prints
-`cerulion heap hook loaded: abi v2 won_malloc=1`, and the maps of the talker
+`CERULION_HEAPHOOK_DEBUG=1`. It prints a
+line ending in `heap hook loaded: abi v2 won_malloc=1`, and the maps of the talker
 list `libcerulion_heaphook.so` from the same folder. If the archive folder has
 no `libcerulion_heaphook.so`, the talker still runs and publishes, but that
 line is missing and no heap hook is mapped.
