@@ -1,7 +1,7 @@
 # Cerulion Python client
 
 For a [Python release listed on PyPI](https://pypi.org/project/cerulion/), use
-Python 3.11 or later:
+Python 3.10 through 3.14:
 
 ```console
 pip install cerulion
@@ -61,6 +61,12 @@ In a Python virtual environment, install maturin and build from the
 pip install maturin
 cd crates/cerulion_py
 RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
+```
+
+On Python 3.10, pass `--no-default-features` to build the non-`abi3` extension:
+
+```console
+RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
 ```
 
 On supported Unix source-build hosts outside the wheel matrix, such as Intel

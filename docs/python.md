@@ -7,13 +7,12 @@ zenoh. Raw frames contain a 40-byte wire header and an opaque payload.
 
 ## Install
 
-For a [Python release listed on PyPI](https://pypi.org/project/cerulion/), use
-Python 3.11 or later:
+`cerulion` is not published to PyPI yet. Build and install from a Cerulion
+source checkout (see [Build from source](#build-from-source) below), or install
+a built wheel directly.
 
-```console
-pip install cerulion
-```
-
+Wheel builds target Python 3.10 through 3.14 (a `cp311-abi3` wheel for Python
+3.11 through 3.14 and a separate non-`abi3` `cp310` wheel for Python 3.10).
 Every wheel includes `cerulion.rcp.RcpClient`. The local transport requires a
 native wheel.
 
@@ -32,11 +31,19 @@ installs the RCP client without NumPy.
 ### Build from source
 
 To build the native client from a Cerulion source checkout, use a Python
-virtual environment:
+virtual environment (Python 3.11 through 3.14 use the default `abi3` feature;
+Python 3.10 builds a non-`abi3` extension with `--no-default-features`):
 
 ```bash
 pip install maturin
 cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release
+```
+
+On Python 3.10:
+
+```bash
+pip install maturin
+cd crates/cerulion_py && RUSTUP_TOOLCHAIN=1.95.0 maturin develop --release --no-default-features
 ```
 
 On supported Unix source-build hosts outside the wheel matrix, such as Intel
@@ -765,7 +772,7 @@ generator the same way (the template seeds 0 before loading the checkpoint).
 
 `cerulion.rcp.RcpClient` (also re-exported at top level as `cerulion.RcpClient`)
 is a pure-Python MCP Streamable HTTP client for `cerulion-rcpd` and hosted RCP
-gateways. It uses only the Python 3.11+ standard library (`http.client`,
+gateways. It uses only the Python 3.10+ standard library (`http.client`,
 `urllib.parse`, `json`), requires no third-party HTTP packages, and works
 whether or not the compiled `cerulion._native` extension is present.
 
@@ -848,7 +855,7 @@ RCP errors derive from `cerulion.rcp.RcpError` (also exported on `cerulion`):
 ## SO-101 arm bridge (`cerulion.so101`)
 
 `cerulion.so101` (re-exported at top level on `cerulion`) is a pure-Python
-3.11+ standard-library bridge for 6-DOF SO-101 robotic arms using Feetech
+3.10+ standard-library bridge for 6-DOF SO-101 robotic arms using Feetech
 STS3215 servos (servo IDs 1..6: `shoulder_pan`, `shoulder_lift`, `elbow_flex`,
 `wrist_flex`, `wrist_roll`, `gripper`). Importing `cerulion.so101` works with
 or without the compiled `cerulion._native` extension. Real serial hardware via
