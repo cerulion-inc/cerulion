@@ -566,10 +566,7 @@ fn parameter_events_xproc_child() {
         println!("{REPLY_PREFIX}DONE:{total_nodes}");
         wait_cmd("SHUTDOWN");
 
-        for (node, (p, s)) in nodes
-            .into_iter()
-            .zip(pubs.into_iter().zip(subs))
-        {
+        for (node, (p, s)) in nodes.into_iter().zip(pubs.into_iter().zip(subs)) {
             assert_eq!(rmw_destroy_subscription(node, s), RMW_RET_OK);
             assert_eq!(rmw_destroy_publisher(node, p), RMW_RET_OK);
             assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
