@@ -9851,3 +9851,111 @@ jobs:
         run: cargo build --locked -p cerulion_heaphook -p heaphook_probe -p heaphook_shim
       - name: cerulion_heaphook e2e tests
         run: cargo test --locked -p cerulion_heaphook --test heaphook_e2e_test
+      - name: Build release heaphook
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: Dynamic TLS reachability on the release library
+        run: python3 tools/ci/check_heaphook_dynamic_tls.py target/release/libcerulion_heaphook.so
+      - name: Dynamic TLS reachability fails on the published 2.2.0 library
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          sha256sum "$old"
+          set +e
+          python3 tools/ci/check_heaphook_dynamic_tls.py "$old"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "published 2.2.0 library unexpectedly passed the dynamic TLS check"
+            exit 1
+          fi
+          echo "published 2.2.0 library failed the check as expected (exit $rc)"
+      - name: Allocation cost before and after
+        run: |
+          set -euo pipefail
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          gcc -O2 -pthread tools/ci/heaphook_alloc_cost.c -o /tmp/heaphook_alloc_cost
+          python3 tools/ci/heaphook_alloc_cost.py /tmp/heaphook_alloc_cost "$old" target/release/libcerulion_heaphook.so
+  heaphook-gz-sim:
+    name: Heaphook gz sim (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: [changes]
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.pkgs), 'cerulion_heaphook') }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+      - name: Build release heaphook
+        run: cargo build --release --locked -p cerulion_heaphook
+      - name: gz sim on Jazzy with the runner-built hook
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) triple=x86_64-unknown-linux-gnu ;;
+            aarch64) triple=aarch64-unknown-linux-gnu ;;
+            *) echo "unexpected arch $arch"; exit 1 ;;
+          esac
+          curl -fsSL -o /tmp/cerulion-2.2.0.tar.gz "https://github.com/cerulion-inc/cerulion/releases/download/v2.2.0/cerulion-2.2.0-${triple}.tar.gz"
+          mkdir -p /tmp/cerulion-2.2.0
+          tar -xzf /tmp/cerulion-2.2.0.tar.gz -C /tmp/cerulion-2.2.0
+          old=$(find /tmp/cerulion-2.2.0 -name libcerulion_heaphook.so | head -n 1)
+          new="$PWD/target/release/libcerulion_heaphook.so"
+          sha256sum "$old" "$new"
+          docker run --rm \
+            -v "$old:/hooks/old.so:ro" \
+            -v "$new:/hooks/new.so:ro" \
+            ros:jazzy bash -lc '
+              set -euo pipefail
+              if ! command -v gz >/dev/null; then
+                apt-get update
+                apt-get install -y gz-sim8-cli || apt-get install -y gz-harmonic
+              fi
+              gz sim --version || true
+              world=$(find /usr -name empty.sdf 2>/dev/null | head -n 1 || true)
+              echo "world=${world:-none}"
+              run_n() {
+                label="$1"; hook="$2"; n="$3"; shift 3
+                ok=0; crash=0; other=0
+                for i in $(seq 1 "$n"); do
+                  set +e
+                  if [ -n "$hook" ]; then
+                    LD_PRELOAD="$hook" timeout 8 "$@" >/tmp/gz.out 2>/tmp/gz.err
+                  else
+                    timeout 8 "$@" >/tmp/gz.out 2>/tmp/gz.err
+                  fi
+                  rc=$?
+                  set -e
+                  if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then ok=$((ok+1))
+                  elif [ "$rc" -eq 139 ] || [ "$rc" -eq 134 ]; then crash=$((crash+1))
+                  else other=$((other+1)); echo "$label rc=$rc"; tail -n 20 /tmp/gz.err || true
+                  fi
+                done
+                echo "$label ok=$ok crash=$crash other=$other"
+              }
+              run_n version-nohook "" 5 gz sim --version
+              run_n version-old /hooks/old.so 5 gz sim --version
+              run_n version-new /hooks/new.so 5 gz sim --version
+              if [ -z "$world" ]; then
+                echo "empty world not found"
+                exit 1
+              fi
+              run_n empty-nohook "" 5 gz sim -s -r "$world"
+              run_n empty-old /hooks/old.so 5 gz sim -s -r "$world"
+              run_n empty-new /hooks/new.so 5 gz sim -s -r "$world"
+            '

@@ -958,3 +958,98 @@ fn late_dlopen_of_heaphook_succeeds_or_fails_cleanly_without_crashing() {
         other => panic!("unexpected dlopen_ok fact {other:?}:\n{}", run.stdout),
     }
 }
+
+fn window_lifecycle_bin() -> &'static PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = profile_dir().join(format!("heaphook_window_lifecycle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create window lifecycle dir");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/window_lifecycle.c");
+        let bin = dir.join("window_lifecycle");
+        let out = Command::new("cc")
+            .args(["-O0", "-Wall", "-Wextra", "-Werror", "-pthread"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-ldl")
+            .output()
+            .expect("compile window_lifecycle fixture with cc");
+        assert!(
+            out.status.success(),
+            "window_lifecycle fixture did not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        bin
+    })
+}
+
+fn run_window_lifecycle(mode: &str) -> Run {
+    let hook = hook_so();
+    let mut child = Command::new(window_lifecycle_bin())
+        .arg(mode)
+        .env("LD_PRELOAD", &hook)
+        .env_remove("CERULION_HEAPHOOK_DEBUG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn window_lifecycle");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while child
+        .try_wait()
+        .expect("try_wait window_lifecycle")
+        .is_none()
+    {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("window_lifecycle {mode} did not exit within {CHILD_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().expect("drain window_lifecycle");
+    Run {
+        stdout: String::from_utf8(output.stdout).expect("window_lifecycle stdout UTF-8"),
+        stderr: String::from_utf8(output.stderr).expect("window_lifecycle stderr UTF-8"),
+        ok: output.status.success(),
+    }
+}
+
+/// A thread that never armed a window exits without a registered destructor
+/// and without crashing a later allocation.
+#[test]
+fn thread_that_never_armed_a_window_exits_cleanly() {
+    let run = run_window_lifecycle("never_armed");
+    assert_completed(&run, "never_armed");
+    run.assert_fact("never_armed_ok", "1");
+}
+
+/// A thread that exits with its window still armed drops the ledger in the
+/// pthread destructor and the process keeps allocating.
+#[test]
+fn thread_exit_with_an_armed_window_drops_the_ledger_without_crashing() {
+    let run = run_window_lifecycle("thread_exit");
+    assert_completed(&run, "thread_exit");
+    run.assert_fact("thread_exit_armed_ok", "1");
+}
+
+/// Disarm runs on the calling thread only. A worker disarm must not take the
+/// main thread's armed window.
+#[test]
+fn disarm_on_another_thread_leaves_this_threads_window_armed() {
+    let run = run_window_lifecycle("cross_thread");
+    assert_completed(&run, "cross_thread");
+    run.assert_fact("cross_main_in", "1");
+    run.assert_fact("cross_worker_disarm_rc", "-2");
+    run.assert_fact("cross_main_still_armed", "1");
+    run.assert_fact("cross_main_disarm_rc", "0");
+}
+
+/// Fork while armed, then a thread exit in the child, must not crash and must
+/// not keep the inherited window.
+#[test]
+fn fork_child_clears_an_armed_window_and_survives_thread_exit() {
+    let run = run_window_lifecycle("fork");
+    assert_completed(&run, "fork");
+    run.assert_fact("fork_child_ok", "1");
+}

@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Fail if a hooked allocator can reach __tls_get_addr or a TLSDESC slot.
+
+Indirect register calls are counted but not followed. That is a limit of
+this check, not a proof that those targets are safe.
+"""
+import re
+import subprocess
+import sys
+from collections import defaultdict, deque
+
+HOOKS = [
+    "malloc",
+    "free",
+    "calloc",
+    "realloc",
+    "memalign",
+    "aligned_alloc",
+    "posix_memalign",
+    "malloc_usable_size",
+    "reallocarray",
+]
+
+
+def run(args):
+    return subprocess.check_output(args, text=True, errors="replace")
+
+
+def main():
+    path = sys.argv[1]
+    dis = run(["objdump", "-d", path]).splitlines()
+    rel = run(["readelf", "-rW", path])
+
+    funcs = []
+    for i, line in enumerate(dis):
+        m = re.match(r"^([0-9a-f]+) <(.+)>:$", line)
+        if m:
+            funcs.append([int(m.group(1), 16), m.group(2).split("@")[0], i])
+    for k in range(len(funcs)):
+        funcs[k].append(funcs[k + 1][2] if k + 1 < len(funcs) else len(dis))
+
+    def enclosing(addr):
+        best = None
+        for a, n, _i, _e in funcs:
+            if a <= addr:
+                best = n
+            else:
+                break
+        return best
+
+    got_target = {}
+    tlsdesc_slots = set()
+    for line in rel.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            slot = int(parts[0], 16)
+        except ValueError:
+            continue
+        kind = parts[2]
+        if kind in ("R_X86_64_RELATIVE", "R_AARCH64_RELATIVE"):
+            got_target[slot] = enclosing(int(parts[-1], 16))
+        elif "TLSDESC" in kind:
+            tlsdesc_slots.add(slot)
+        elif "JUMP_SLOT" in kind or "GLOB_DAT" in kind:
+            name = parts[4] if len(parts) > 4 else parts[-1]
+            got_target[slot] = name.split("@")[0]
+
+    starts = {a: n for a, n, _i, _e in funcs}
+    calls = defaultdict(set)
+    tls_users = set()
+    indirect = defaultdict(int)
+
+    for _a, n, i, e in funcs:
+        for line in dis[i:e]:
+            if "__tls_get_addr" in line and ("call" in line or "jmp" in line):
+                tls_users.add(n)
+            mslot = re.search(r"# ([0-9a-f]+)", line)
+            if mslot and int(mslot.group(1), 16) in tlsdesc_slots:
+                tls_users.add(n)
+            is_call = "call" in line or re.search(r"\b(jmp|bl|b|blr)\b", line)
+            if not is_call:
+                continue
+            direct = re.search(r"\b([0-9a-f]+) <([^>]+)>", line)
+            if direct and "rip" not in line and "[x" not in line:
+                target_addr = int(direct.group(1), 16)
+                target = starts.get(target_addr, direct.group(2).split("@")[0])
+                calls[n].add(target)
+                continue
+            if mslot and ("call" in line or "jmp" in line or "ldr" in line):
+                slot = int(mslot.group(1), 16)
+                tgt = got_target.get(slot)
+                if tgt:
+                    calls[n].add(tgt)
+                elif "call" in line:
+                    indirect[n] += 1
+                continue
+            if re.search(r"\b(call|jmp)\s+\*", line) or re.search(r"\bblr\b", line):
+                indirect[n] += 1
+
+    byname = {n for _a, n, _i, _e in funcs}
+    failed = False
+    for root in HOOKS:
+        if root not in byname:
+            print(f"{root}: not exported in this image")
+            continue
+        seen = set()
+        parent = {}
+        q = deque([root])
+        while q:
+            u = q.popleft()
+            if u in seen:
+                continue
+            seen.add(u)
+            for v in calls[u]:
+                v = v.split("@")[0]
+                if v not in parent and v != root:
+                    parent[v] = u
+                if v in byname and v not in seen:
+                    q.append(v)
+        hits = sorted(u for u in seen if u in tls_users)
+        ind = sum(indirect[u] for u in seen)
+        print(f"{root}: reachable={len(seen)} tls_users={len(hits)} unresolved_indirect={ind}")
+        for h in hits:
+            path = [h]
+            cur = h
+            for _ in range(12):
+                if cur not in parent:
+                    break
+                cur = parent[cur]
+                path.append(cur)
+            print("  " + " <- ".join(path))
+            failed = True
+    if failed:
+        print("FAIL: a hooked function reaches dynamic TLS")
+        return 1
+    print("PASS: no hooked function reaches __tls_get_addr or a TLSDESC slot")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

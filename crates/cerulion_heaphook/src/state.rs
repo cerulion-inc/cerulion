@@ -7,13 +7,13 @@
 //! Everything here is `cfg`-gated to Linux/GNU (its only `use` site is the
 //! interposer); the LOGIC it wraps lives in the pure `#[cfg]`-free modules.
 
+#[cfg(test)]
 use core::cell::RefCell;
 use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::abi::ReleaseCallback;
 use crate::classify::{classify_ptr, PtrClass};
-use crate::recursion::ReentryFlag;
 use crate::registry::SegmentRegistry;
 use crate::window::{align_up, BorrowWindow};
 
@@ -450,7 +450,9 @@ pub fn arm_window(base: usize, tail_limit: usize) -> ArmOutcome {
                 .map(|()| ArmOutcome::Armed)
                 .unwrap_or(ArmOutcome::Unavailable);
             if armed == ArmOutcome::Armed {
-                crate::tls_ie::arm_destructor_for_this_thread();
+                // Under the control guard so a pthread_setspecific calloc
+                // cannot bump the window that was just published.
+                with_control_guard(crate::tls_ie::arm_destructor_for_this_thread);
             }
             armed
         }
