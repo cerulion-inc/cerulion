@@ -4278,10 +4278,13 @@ pub fn render_scan(
     if !placeholder.is_empty() {
         out.push_str(&format!(
             "\nnote: {} topic(s) carry placeholder schema hash 0: {}.\n  \
-             The bag was opened before the topic sent anything, so no type was recorded for it. \
-             `cerulion bag play` will reject its frames.\n  \
-             Record again with a longer `cerulion bag record --schema-wait-ms` (default 2000), \
-             or start the recording while the topic is publishing.\n",
+             Hash 0 means no type was recorded for the channel: either the bag was opened \
+             before the topic sent anything, or the publisher stamps hash 0 itself. \
+             `cerulion bag play` rejects frames whose wire hash differs from 0 and plays \
+             frames that carry hash 0.\n  \
+             If its frames were rejected, record again with a longer \
+             `cerulion bag record --schema-wait-ms` (default 2000), or start the recording \
+             while the topic is publishing.\n",
             placeholder.len(),
             placeholder.join(", ")
         ));
@@ -10538,8 +10541,12 @@ mod tests {
             "placeholder note must explain why no type was recorded: {text}"
         );
         assert!(
-            text.contains("`cerulion bag play` will reject its frames"),
-            "placeholder note must state bag play rejects its frames: {text}"
+            text.contains("rejects frames whose wire hash differs from 0 and plays"),
+            "placeholder note must say which frames bag play rejects: {text}"
+        );
+        assert!(
+            !text.contains("will reject its frames"),
+            "placeholder note must not claim every hash-0 channel is rejected: {text}"
         );
         assert!(
             text.contains("--schema-wait-ms"),

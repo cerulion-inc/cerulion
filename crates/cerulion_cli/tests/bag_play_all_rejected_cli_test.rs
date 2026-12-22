@@ -229,3 +229,57 @@ fn bag_play_partial_rejection_exits_zero_with_warning_and_honors_topics_filter()
         "clean --topics {normal} must not warn:\n{normal_out}"
     );
 }
+
+#[test]
+fn bag_info_hash_zero_note_does_not_claim_matching_hash_zero_frames_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let topic = format!("/cli_raw_hash_zero_{}", std::process::id());
+    let frames: Vec<(&str, u32, u64, Vec<u8>)> = (0..3u32)
+        .map(|i| {
+            let ts = 1_000_000_000 + u64::from(i) * 10_000_000;
+            (topic.as_str(), i, ts, wire_frame(0, i, ts, &[i as u8; 16]))
+        })
+        .collect();
+    let bag = write_bag(
+        dir.path(),
+        "raw_zero.mcap",
+        &[(topic.as_str(), "unknown", 0)],
+        &frames,
+    );
+    let bag_str = bag.to_str().unwrap();
+
+    // A raw publisher may stamp hash 0 itself, so the channel hash and the
+    // frame hashes agree and playback publishes every frame.
+    let play = run_cerulion(
+        dir.path(),
+        "playz",
+        &["bag", "play", bag_str, "--rate", "100"],
+    );
+    let stdout = String::from_utf8_lossy(&play.stdout);
+    let stderr = String::from_utf8_lossy(&play.stderr);
+    assert_eq!(
+        play.status.code(),
+        Some(0),
+        "hash-0 channel with hash-0 frames must play\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("total published: 3"),
+        "hash-0 frames must be published\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let info = run_cerulion(dir.path(), "infoz", &["bag", "info", bag_str]);
+    let info_out = String::from_utf8_lossy(&info.stdout);
+    assert_eq!(info.status.code(), Some(0));
+    assert!(
+        info_out.contains("[no schema recorded (placeholder hash 0)]"),
+        "expected placeholder marker in bag info:\n{info_out}"
+    );
+    assert!(
+        !info_out.contains("will reject its frames"),
+        "bag info must not claim bag play rejects frames that match hash 0:\n{info_out}"
+    );
+    assert!(
+        info_out.contains("plays frames that carry hash 0"),
+        "bag info must say hash-0 frames play:\n{info_out}"
+    );
+}
