@@ -1,0 +1,115 @@
+name: Throwaway Galactic Preflight (fail-before-fix + old-main overlap)
+
+on:
+  push:
+    branches:
+      - tmp/galactic-1620-preflight
+
+permissions:
+  contents: read
+
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+
+jobs:
+  preflight:
+    name: preflight-fail-before-fix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ros:galactic-ros-base
+      options: --shm-size=1g
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Install build deps
+        run: |
+          bash tools/ci/rmw-distros/apt_install.sh setup \
+            build-essential curl ca-certificates git clang libclang-dev pkg-config procps python3
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Fingerprint galactic headers
+        id: headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/galactic/setup.bash; set -u
+          files=$(for p in ${AMENT_PREFIX_PATH//:/ }; do [ -d "$p/include" ] && find "$p/include" -type f \( -name '*.h' -o -name '*.hpp' \); done | sort)
+          hh=$(printf '%s\n' "$files" | xargs sha256sum | sha256sum | cut -c1-16)
+          echo "hash=$hh" >> "$GITHUB_OUTPUT"
+      - name: Restore galactic cargo cache (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-rmw-distros-galactic-${{ steps.headers.outputs.hash }}-main-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-rmw-distros-galactic-${{ steps.headers.outputs.hash }}-main-
+            cargo-rmw-distros-galactic-${{ steps.headers.outputs.hash }}-
+      - name: 1. Run failing stall + random tests on a2989835
+        shell: bash
+        run: |
+          set -u
+          set +u; source /opt/ros/galactic/setup.bash; set -u
+          git config --global --add safe.directory /__w/cerulion/cerulion
+          cp tools/tmp_preflight_inject.py /tmp/inject.py
+          python3 /tmp/inject.py gate_tests
+          echo "=== A2989835 EXACT STALL TEST ==="
+          set +e
+          cargo test --locked -p rmw_cerulion --release --lib shared_lane_clock_pin_does_not_jump_ahead_of_earlier_take_on_different_subscription -- --exact --nocapture
+          echo "RC_A2989835_EXACT=$?"
+          echo "=== A2989835 RANDOM INVARIANT TEST ==="
+          cargo test --locked -p rmw_cerulion --release --lib seeded_random_shared_lane_traces_never_place_unit_before_earlier_take_on_same_thread -- --exact --nocapture
+          echo "RC_A2989835_RANDOM=$?"
+          set -e
+          git checkout -- crates/rmw_cerulion/src/replay/gate.rs
+      - name: 2. Run same failing tests + 30x repaired overlap test on old main dc64e06b
+        shell: bash
+        run: |
+          set -u
+          set +u; source /opt/ros/galactic/setup.bash; set -u
+          git checkout dc64e06b -- crates/
+          python3 /tmp/inject.py gate_tests
+          echo "=== DC64E06B EXACT STALL TEST ==="
+          set +e
+          cargo test --locked -p rmw_cerulion --release --lib shared_lane_clock_pin_does_not_jump_ahead_of_earlier_take_on_different_subscription -- --exact --nocapture
+          echo "RC_DC64E06B_EXACT=$?"
+          echo "=== DC64E06B RANDOM INVARIANT TEST ==="
+          cargo test --locked -p rmw_cerulion --release --lib seeded_random_shared_lane_traces_never_place_unit_before_earlier_take_on_same_thread -- --exact --nocapture
+          echo "RC_DC64E06B_RANDOM=$?"
+          set -e
+          git checkout dc64e06b -- crates/rmw_cerulion/src/replay/gate.rs
+          python3 /tmp/inject.py repair_overlap
+          cargo test --locked -p rmw_cerulion --release --test rmw_replay_mt_xproc_test --no-run
+          bin=$(find target/release/deps -maxdepth 1 -type f -executable -name 'rmw_replay_mt_xproc_test-*' | head -n 1)
+          echo "=== DC64E06B 30x REPAIRED OVERLAP TEST ==="
+          pass=0; fail=0; slow=0; ov=0
+          for i in $(seq 1 30); do
+            t0=$(date +%s%N)
+            out=$(mktemp)
+            set +e
+            "$bin" shared_wait_set_multithreaded_executor_replays_identically_detects_divergence_and_edits --exact --nocapture >"$out" 2>&1
+            rc=$?
+            set -e
+            t1=$(date +%s%N)
+            dur=$(awk "BEGIN { printf \"%.3f\", ($t1 - $t0) / 1000000000 }")
+            is_slow=$(awk "BEGIN { print ($dur >= 3.0) ? 1 : 0 }")
+            has_ov=$(grep -c "OVERLAP_REACHED" "$out" || true)
+            if [ "$has_ov" -gt 0 ]; then ov=$((ov + 1)); fi
+            if [ "$rc" -eq 0 ]; then pass=$((pass + 1)); st="PASS"; else fail=$((fail + 1)); st="FAIL(rc=$rc)"; fi
+            if [ "$is_slow" -eq 1 ]; then slow=$((slow + 1)); fi
+            printf "OLD_REPAIRED %02d %s %ss ov=%d\n" "$i" "$st" "$dur" "$has_ov"
+            if [ "$rc" -ne 0 ]; then
+              grep -E "assertion|done_count|out_b|overlap|watchdog|panicked" "$out" | head -n 8 || true
+            fi
+            rm -f "$out"
+          done
+          echo "SUMMARY_OLD_REPAIRED total=30 pass=$pass fail=$fail slow_ge_3s=$slow overlap_reached=$ov"
