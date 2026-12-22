@@ -1,0 +1,13 @@
+diff --git a/crates/rmw_cerulion/src/api/guard_wait.rs b/crates/rmw_cerulion/src/api/guard_wait.rs
+index 1e4c22b0..62c56380 100644
+--- a/crates/rmw_cerulion/src/api/guard_wait.rs
++++ b/crates/rmw_cerulion/src/api/guard_wait.rs
+@@ -3432,7 +3432,7 @@ unsafe fn rmw_wait_live(
+                     // Period-learned park: a regular topic's window that opens inside
+                     // this budget replaces the block (kernel lead, then a park on its bell).
+                     #[cfg(cerulion_period_park)]
+-                    let plan = if parked && predict && !skip_block {
++                    let plan = if parked && predict {
+                         ws.predicted_plan(budget)
+                     } else {
+                         None

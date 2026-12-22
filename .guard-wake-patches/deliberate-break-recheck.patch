@@ -1,0 +1,14 @@
+diff --git a/crates/rmw_cerulion/src/api/guard_wait.rs b/crates/rmw_cerulion/src/api/guard_wait.rs
+index 9d4c7934..e636e45d 100644
+--- a/crates/rmw_cerulion/src/api/guard_wait.rs
++++ b/crates/rmw_cerulion/src/api/guard_wait.rs
+@@ -2141,7 +2141,8 @@ impl GuardWaitRegistration {
+         // registration and before the recheck.
+         #[cfg(feature = "test-seams")]
+         crate::test_seams::maybe_trigger_guard_after_register();
+-        self.any_triggered()
++        let _ = self.any_triggered();
++        false // DELIBERATE BREAK: skip the recheck
+     }
+ 
+     /// Leave every list, under each list's lock (the lock `trigger` rings

@@ -11,10 +11,13 @@ defaults:
 permissions:
   contents: read
 
+env:
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: 1
+
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     container:
       image: ros:jazzy-ros-base
       options: --shm-size=2g
@@ -32,18 +35,116 @@ jobs:
           components: rustfmt, clippy
       - name: fmt, clippy, tests
         run: |
-          set +e; set -uo pipefail
+          set -euo pipefail
+          rc=0
           set +u; source /opt/ros/jazzy/setup.bash; set -u
           export CERULION_RMW_EXPECT_BINDINGS=system
           mkdir -p logs
-          cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; echo "fmt rc=$?" || true
-          git diff --stat
-          cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/clippy-all.log 2>&1; echo "clippy all rc=$?" || true
-          cargo clippy -p rmw_cerulion -- -D warnings > logs/clippy-lib.log 2>&1; echo "clippy lib rc=$?" || true
-          cargo test -p rmw_cerulion -- --test-threads=1 > logs/test.log 2>&1; echo "test rc=$?" || true
-          grep -E "^test result|FAILED|panicked|failures:" logs/test.log | head -80 || true
+          if cargo fmt -p rmw_cerulion -- --check > logs/fmt.log 2>&1; then
+            echo "fmt rc=0"
+          else
+            c=$?; echo "fmt rc=$c"; rc=1
+          fi
+          if cargo clippy -p rmw_cerulion --all-targets -- -D warnings > logs/clippy-all.log 2>&1; then
+            echo "clippy all rc=0"
+          else
+            c=$?; echo "clippy all rc=$c"; rc=1
+          fi
+          if cargo clippy -p rmw_cerulion -- -D warnings > logs/clippy-lib.log 2>&1; then
+            echo "clippy lib rc=0"
+          else
+            c=$?; echo "clippy lib rc=$c"; rc=1
+          fi
+          if cargo test -p rmw_cerulion -- --test-threads=1 --nocapture > logs/test.log 2>&1; then
+            echo "test rc=0"
+          else
+            c=$?; echo "test rc=$c"; rc=1
+          fi
+          grep -E "^test result|FAILED|panicked|failures:|NOT TESTED" logs/test.log | head -120
+          exit $rc
+      - name: period-park tests on x86
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          export CERULION_RMW_EXPECT_BINDINGS=system
+          uname -m
+          cargo clippy -p rmw_cerulion --features period-park --all-targets -- -D warnings > logs/clippy-period.log 2>&1
+          cargo test -p rmw_cerulion --features period-park --test rmw_wait_event_test -- --test-threads=1 --nocapture > logs/test-period.log 2>&1
+          grep -E "^test |^test result|NOT TESTED|period park recheck|FAILED|panicked" logs/test-period.log | head -200
+          if grep -q "NOT TESTED: a_trigger_before_registration_skips_the_predicted_plan" logs/test-period.log; then
+            echo "period-park predicted-plan test reported NOT TESTED"
+            exit 1
+          fi
+          grep -q "test a_trigger_before_registration_skips_the_predicted_plan ... ok" logs/test-period.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: guard-wake-checks
+          path: logs/
+
+  breaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ros:jazzy-ros-base
+      options: --shm-size=2g
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain deps
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash tools/ci/rmw-distros/apt_install.sh setup build-essential cmake curl ca-certificates git clang libclang-dev pkg-config procps python3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: break patches and creation-failure comparison
+        run: |
+          set -euo pipefail
+          set +u; source /opt/ros/jazzy/setup.bash; set -u
+          export CERULION_RMW_EXPECT_BINDINGS=system
+          mkdir -p logs
+          rc=0
+          T=rmw_wait_event_test
+
+          echo "=== creation failure on HEAD ==="
+          cargo test -p rmw_cerulion --test $T -- --test-threads=1 --nocapture guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning > logs/creation-head.log 2>&1
+          grep "creation failure fallback" logs/creation-head.log
+
+          run_break() {
+            name=$1; patch=$2; features=$3; filter=$4
+            echo "=== break $name ==="
+            git checkout HEAD -- crates/rmw_cerulion
+            git apply --check ".guard-wake-patches/$patch"
+            git apply ".guard-wake-patches/$patch"
+            git diff --stat
+            if cargo test -p rmw_cerulion $features --test $T -- --test-threads=1 --nocapture $filter > "logs/break-$name.log" 2>&1; then
+              echo "break $name: tests PASSED (expected failure)"
+              rc=1
+            else
+              echo "break $name: tests failed as expected"
+            fi
+            grep -E "^test |^test result|panicked|NOT TESTED|creation failure fallback|period park recheck|took" "logs/break-$name.log" | head -60
+            git checkout HEAD -- crates/rmw_cerulion
+          }
+
+          run_break unregistered-timeout revert-unregistered-timeout-fix.patch "" guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning
+          run_break skip-plan revert-skip-plan-fix.patch "--features period-park" a_trigger_before_registration_skips_the_predicted_plan
+          run_break recheck deliberate-break-recheck.patch "" "guard_wake_stress_never_misses a_trigger_before_registration_is_found"
+
+          echo "=== creation failure on 2cd5e4f4 src ==="
+          git checkout 2cd5e4f4 -- crates/rmw_cerulion/src
+          cargo test -p rmw_cerulion --test $T --no-run > logs/creation-2cd5e4f4-build.log 2>&1
+          if cargo test -p rmw_cerulion --test $T -- --test-threads=1 --nocapture guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning > logs/creation-2cd5e4f4.log 2>&1; then
+            echo "2cd5e4f4 test rc=0"
+          else
+            echo "2cd5e4f4 test rc=$?"
+          fi
+          grep "creation failure fallback" logs/creation-2cd5e4f4.log
+          git checkout HEAD -- crates/rmw_cerulion
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guard-wake-breaks
           path: logs/

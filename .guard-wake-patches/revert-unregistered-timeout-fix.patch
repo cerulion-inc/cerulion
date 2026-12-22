@@ -1,0 +1,18 @@
+diff --git a/crates/rmw_cerulion/src/api/guard_wait.rs b/crates/rmw_cerulion/src/api/guard_wait.rs
+index 49225584..39b8ccd9 100644
+--- a/crates/rmw_cerulion/src/api/guard_wait.rs
++++ b/crates/rmw_cerulion/src/api/guard_wait.rs
+@@ -3496,13 +3496,6 @@ unsafe fn rmw_wait_live(
+                         guards_released = true;
+                         continue;
+                     }
+-                    if !skip_block
+-                        && outcome == BlockWake::Timeout
+-                        && guard_reg.is_none()
+-                        && !guard_shared.is_empty()
+-                    {
+-                        unregistered_timeout = true;
+-                    }
+                     if !skip_block && outcome == BlockWake::Timeout && budget >= BLOCK_CAP {
+                         cap_timeout = true;
+                     }
