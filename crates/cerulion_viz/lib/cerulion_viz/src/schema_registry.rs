@@ -20,9 +20,13 @@
 //! store schemas, so the two halves of the pipeline agree on the schema
 //! universe.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cerulion_core::codegen::{parse_rosmsg, FrameWalker, MessageSchema};
+use cerulion_core::codegen::{
+    parse_rosmsg, resolve_fixed_nested, FieldType, FrameValue, FrameWalker, MessageSchema,
+    WalkError,
+};
 use cerulion_core::{SchemaDoc, SchemaEncoding};
 
 /// The env var naming the bridge's mapping-config file. A LITERAL mirror of
@@ -115,25 +119,339 @@ pub fn walker_with_store(msg_dirs: &[PathBuf]) -> FrameWalker {
     walker_with_store_and_docs(msg_dirs, &[])
 }
 
-/// [`walker_with_store`] PLUS robot-served schema-closure docs (the remote
-/// arm) — builtins ∪ store(`msg_dirs`) ∪ `docs`, so a CUSTOM type a robot serves
-/// over the network (fetched via the `schema` verb) becomes decodable and
-/// renderable by the daemon's walker. Docs are appended LAST, so a robot-served
-/// definition wins a rare qualified-name collision with a store/built-in entry
-/// (the by-qualified layout resolver is last-insert-wins, matching the bridge
-/// codec's shadow ladder). `docs.is_empty()` is byte-identical to [`walker_with_store`].
+/// Viewer-local lookup table mapping recipe-3 schema hashes to qualified schema
+/// names (computed once when schemas load, never per frame).
 ///
-/// Each `msg`-encoded doc is parsed via `parse_rosmsg`; a `yaml`-encoded doc is
-/// warn-SKIPPED — the daemon carries no workspace-YAML schema parser (that lives
-/// in the CLI engine, which the daemon must not depend on), and robot-served ROS
-/// types are `.msg`. A doc that fails to parse is skipped with a `warn!` (the rest
-/// still seed) — one bad doc never takes down the walker.
-pub fn walker_with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> FrameWalker {
+/// Ambiguous recipe-3 hashes (two distinct qualified names hashing to the same
+/// value) are recorded in `ambiguous` and refused rather than picked arbitrarily.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recipe3Table {
+    by_hash: BTreeMap<u64, String>,
+    ambiguous: BTreeSet<u64>,
+    by_name: BTreeMap<String, u64>,
+}
+
+impl Recipe3Table {
+    /// Build a recipe-3 lookup table from already-resolved schemas.
+    pub fn from_resolved(resolved: &BTreeMap<String, MessageSchema>) -> Self {
+        let mut entries = Vec::with_capacity(resolved.len());
+        for (qname, schema) in resolved {
+            if let Ok(r3) = schema.checked_schema_hash_recipe3() {
+                entries.push((r3, qname.clone()));
+            }
+        }
+        Self::from_entries(entries)
+    }
+
+    /// Build a recipe-3 lookup table from `(recipe3_hash, qualified_name)` pairs.
+    /// Any hash claimed by two distinct qualified names is marked ambiguous and
+    /// refused by both [`name_for_hash`](Self::name_for_hash) and
+    /// [`hash_for_name`](Self::hash_for_name).
+    pub fn from_entries(entries: impl IntoIterator<Item = (u64, String)>) -> Self {
+        let mut table = Self::default();
+        for (hash, qname) in entries {
+            table.by_name.insert(qname.clone(), hash);
+            if table.ambiguous.contains(&hash) {
+                continue;
+            }
+            match table.by_hash.get(&hash) {
+                None => {
+                    table.by_hash.insert(hash, qname);
+                }
+                Some(existing) if existing == &qname => {}
+                Some(_) => {
+                    table.by_hash.remove(&hash);
+                    table.ambiguous.insert(hash);
+                }
+            }
+        }
+        table
+    }
+
+    /// Resolve a recipe-3 hash to its unique qualified schema name, or `None` if
+    /// unknown or ambiguous.
+    pub fn name_for_hash(&self, hash: u64) -> Option<&str> {
+        self.by_hash.get(&hash).map(String::as_str)
+    }
+
+    /// Return the unambiguous recipe-3 hash for `qualified_name`, or `None` if
+    /// unknown or ambiguous.
+    pub fn hash_for_name(&self, qualified_name: &str) -> Option<u64> {
+        let hash = *self.by_name.get(qualified_name)?;
+        if self.ambiguous.contains(&hash) {
+            return None;
+        }
+        Some(hash)
+    }
+
+    /// Whether `hash` was claimed by two or more distinct schemas.
+    pub fn is_ambiguous(&self, hash: u64) -> bool {
+        self.ambiguous.contains(&hash)
+    }
+}
+
+/// Viewer-side schema walker combining the shared recipe-4 [`FrameWalker`] with
+/// a viewer-local [`Recipe3Table`].
+///
+/// Current-recipe (recipe 4) frames hit [`FrameWalker::walk_by_hash`] first with
+/// zero extra map lookups; recipe-3 hashes fall back to [`Recipe3Table`] and
+/// decode by qualified schema name via [`FrameWalker::walk`].
+#[derive(Clone)]
+pub struct VizWalker {
+    walker: FrameWalker,
+    recipe3: Recipe3Table,
+    builtin_only_closure: BTreeSet<String>,
+}
+
+impl VizWalker {
+    /// Build a [`VizWalker`] from a raw schema list (last-insert-wins on name
+    /// collision, matching [`FrameWalker::new`]).
+    pub fn from_schemas(schemas: Vec<MessageSchema>) -> Self {
+        Self::from_schemas_with_overridden(schemas, &BTreeSet::new())
+    }
+
+    fn from_schemas_with_overridden(
+        schemas: Vec<MessageSchema>,
+        overridden: &BTreeSet<String>,
+    ) -> Self {
+        let resolved = resolved_winners(&schemas);
+        let recipe3 = Recipe3Table::from_resolved(&resolved);
+        let builtin_only_closure = compute_builtin_only_closure(&resolved, overridden);
+        let walker = finish_walker(schemas);
+        Self {
+            walker,
+            recipe3,
+            builtin_only_closure,
+        }
+    }
+
+    /// Construct a [`VizWalker`] from an existing [`FrameWalker`] and an explicit
+    /// [`Recipe3Table`].
+    pub fn with_recipe3_table(walker: FrameWalker, recipe3: Recipe3Table) -> Self {
+        Self {
+            walker,
+            recipe3,
+            builtin_only_closure: BTreeSet::new(),
+        }
+    }
+
+    /// Build a [`VizWalker`] over every built-in ROS 2 schema.
+    pub fn builtin() -> Self {
+        Self::from_schemas(builtin_schemas())
+    }
+
+    /// Build a [`VizWalker`] over built-ins plus workspace `.msg` store dirs.
+    pub fn with_store(msg_dirs: &[PathBuf]) -> Self {
+        Self::with_store_and_docs(msg_dirs, &[])
+    }
+
+    /// Build a [`VizWalker`] over built-ins plus store dirs plus robot-served docs.
+    pub fn with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> Self {
+        let (schemas, overridden) = collect_schemas_with_store_and_docs(msg_dirs, docs);
+        Self::from_schemas_with_overridden(schemas, &overridden)
+    }
+
+    /// Build a [`VizWalker`] from [`BRIDGE_CONFIG_ENV`].
+    pub fn from_bridge_config_env() -> Self {
+        Self::from_bridge_config_env_with_docs(&[])
+    }
+
+    /// Build a [`VizWalker`] from [`BRIDGE_CONFIG_ENV`] plus robot-served docs.
+    pub fn from_bridge_config_env_with_docs(docs: &[SchemaDoc]) -> Self {
+        let dirs = match std::env::var(BRIDGE_CONFIG_ENV) {
+            Ok(path) => bridge_config_msg_dirs(Path::new(&path)),
+            Err(_) => Vec::new(),
+        };
+        Self::with_store_and_docs(&dirs, docs)
+    }
+
+    /// Borrow the underlying recipe-4 [`FrameWalker`].
+    pub fn frame_walker(&self) -> &FrameWalker {
+        &self.walker
+    }
+
+    /// Borrow the viewer-local [`Recipe3Table`].
+    pub fn recipe3_table(&self) -> &Recipe3Table {
+        &self.recipe3
+    }
+
+    /// Decode `frame` using recipe 4 first, falling back to [`Recipe3Table`]
+    /// name-based decoding only when recipe 4 reports `UnknownSchemaHash`.
+    pub fn walk_by_hash<'a>(&self, frame: &'a [u8]) -> Result<FrameValue<'a>, WalkError> {
+        walk_with_recipe3(&self.walker, Some(&self.recipe3), frame)
+    }
+
+    /// Resolve a wire hash to its qualified schema name, checking recipe 4 first
+    /// and falling back to the unambiguous recipe-3 table.
+    pub fn schema_name_for_hash(&self, hash: u64) -> Option<&str> {
+        self.walker
+            .schema_name_for_hash(hash)
+            .or_else(|| self.recipe3.name_for_hash(hash))
+    }
+
+    /// Current (recipe 4) hash for `qualified_name`.
+    pub fn schema_hash_for(&self, qualified_name: &str) -> Option<u64> {
+        self.walker.schema_hash_for(qualified_name)
+    }
+
+    /// Unambiguous recipe-3 hash for `qualified_name`.
+    pub fn recipe3_hash_for(&self, qualified_name: &str) -> Option<u64> {
+        self.recipe3.hash_for_name(qualified_name)
+    }
+
+    /// Whether the walker knows `qualified_name`.
+    pub fn knows(&self, qualified_name: &str) -> bool {
+        self.walker.knows(qualified_name)
+    }
+
+    /// Whether `qualified_name` and every transitive nested dependency are
+    /// unshadowed built-in ROS 2 schemas.
+    pub fn has_builtin_only_closure(&self, qualified_name: &str) -> bool {
+        self.builtin_only_closure.contains(qualified_name)
+    }
+
+    /// Compare a robot-served `.msg` closure for `qualified_name` against this
+    /// viewer's definition, including all nested types (variable-size and
+    /// variable-length array elements). Returns `true` only when the robot's
+    /// closure parses cleanly and yields the exact same recipe-4 hash.
+    pub fn verify_remote_recipe3_docs(&self, qualified_name: &str, docs: &[SchemaDoc]) -> bool {
+        let Some(local_r4) = self.schema_hash_for(qualified_name) else {
+            return false;
+        };
+        let mut schemas = builtin_schemas();
+        let mut saw_any = false;
+        for doc in docs {
+            match doc.encoding {
+                SchemaEncoding::Msg => {
+                    let (pkg, ty) = match doc.qualified.split_once('/') {
+                        Some((p, t)) => (Some(p), t),
+                        None => (None, doc.qualified.as_str()),
+                    };
+                    match parse_rosmsg(&doc.text, ty, pkg) {
+                        Ok(schema) => {
+                            saw_any = true;
+                            schemas.push(schema);
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                SchemaEncoding::Yaml => return false,
+            }
+        }
+        if !saw_any {
+            return false;
+        }
+        let resolved = resolved_winners(&schemas);
+        let Some(robot_schema) = resolved.get(qualified_name) else {
+            return false;
+        };
+        robot_schema.checked_schema_hash().ok() == Some(local_r4)
+    }
+}
+
+/// Shared decode helper: tries recipe 4 via [`FrameWalker::walk_by_hash`] first
+/// (zero extra work on current-recipe frames), and falls back to `recipe3`
+/// name-based decoding via [`FrameWalker::walk`] only on `UnknownSchemaHash`.
+pub fn walk_with_recipe3<'a>(
+    walker: &FrameWalker,
+    recipe3: Option<&Recipe3Table>,
+    frame: &'a [u8],
+) -> Result<FrameValue<'a>, WalkError> {
+    match walker.walk_by_hash(frame) {
+        Ok(fv) => Ok(fv),
+        Err(WalkError::UnknownSchemaHash(hash)) => {
+            if let Some(qname) = recipe3.and_then(|t| t.name_for_hash(hash)) {
+                walker.walk(qname, frame)
+            } else {
+                Err(WalkError::UnknownSchemaHash(hash))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn resolved_winners(schemas: &[MessageSchema]) -> BTreeMap<String, MessageSchema> {
+    let mut winners: BTreeMap<String, MessageSchema> = BTreeMap::new();
+    for schema in schemas {
+        winners.insert(schema.qualified_name(), schema.clone());
+    }
+    let mut resolved: Vec<MessageSchema> = winners.into_values().collect();
+    let _ = resolve_fixed_nested(&mut resolved);
+    resolved
+        .into_iter()
+        .map(|s| (s.qualified_name(), s))
+        .collect()
+}
+
+fn compute_builtin_only_closure(
+    resolved: &BTreeMap<String, MessageSchema>,
+    overridden: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (qname, root) in resolved {
+        if !is_builtin_schema_name(qname) || overridden.contains(qname) {
+            continue;
+        }
+        let mut ok = true;
+        let mut seen = BTreeSet::new();
+        seen.insert(qname.clone());
+        let mut queue = vec![root];
+        while let Some(schema) = queue.pop() {
+            for field in &schema.fields {
+                let mut ft = &field.field_type;
+                while let FieldType::FixedArray { element_type, .. }
+                | FieldType::DynamicArray { element_type } = ft
+                {
+                    ft = element_type;
+                }
+                let FieldType::Nested {
+                    schema_name,
+                    package,
+                    ..
+                } = ft
+                else {
+                    continue;
+                };
+                let nested_q = match package {
+                    Some(p) => format!("{p}/{schema_name}"),
+                    None => schema_name.clone(),
+                };
+                if !is_builtin_schema_name(&nested_q) || overridden.contains(&nested_q) {
+                    ok = false;
+                    break;
+                }
+                if seen.insert(nested_q.clone()) {
+                    match resolved.get(&nested_q) {
+                        Some(dep) => queue.push(dep),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            out.insert(qname.clone());
+        }
+    }
+    out
+}
+
+fn collect_schemas_with_store_and_docs(
+    msg_dirs: &[PathBuf],
+    docs: &[SchemaDoc],
+) -> (Vec<MessageSchema>, BTreeSet<String>) {
     let mut schemas: Vec<MessageSchema> = builtin_schemas();
+    let mut overridden = BTreeSet::new();
     let mut store_count = 0usize;
     for dir in msg_dirs {
         for schema in read_store_schemas(dir) {
             store_count += 1;
+            overridden.insert(schema.qualified_name());
             schemas.push(schema);
         }
     }
@@ -156,6 +474,7 @@ pub fn walker_with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> F
                 match parse_rosmsg(&doc.text, ty, pkg) {
                     Ok(schema) => {
                         doc_count += 1;
+                        overridden.insert(schema.qualified_name());
                         schemas.push(schema);
                     }
                     Err(e) => tracing::warn!(
@@ -179,6 +498,24 @@ pub fn walker_with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> F
              — custom remote types are decodable"
         );
     }
+    (schemas, overridden)
+}
+
+/// [`walker_with_store`] PLUS robot-served schema-closure docs (the remote
+/// arm) — builtins ∪ store(`msg_dirs`) ∪ `docs`, so a CUSTOM type a robot serves
+/// over the network (fetched via the `schema` verb) becomes decodable and
+/// renderable by the daemon's walker. Docs are appended LAST, so a robot-served
+/// definition wins a rare qualified-name collision with a store/built-in entry
+/// (the by-qualified layout resolver is last-insert-wins, matching the bridge
+/// codec's shadow ladder). `docs.is_empty()` is byte-identical to [`walker_with_store`].
+///
+/// Each `msg`-encoded doc is parsed via `parse_rosmsg`; a `yaml`-encoded doc is
+/// warn-SKIPPED — the daemon carries no workspace-YAML schema parser (that lives
+/// in the CLI engine, which the daemon must not depend on), and robot-served ROS
+/// types are `.msg`. A doc that fails to parse is skipped with a `warn!` (the rest
+/// still seed) — one bad doc never takes down the walker.
+pub fn walker_with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> FrameWalker {
+    let (schemas, _) = collect_schemas_with_store_and_docs(msg_dirs, docs);
     finish_walker(schemas)
 }
 

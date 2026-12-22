@@ -87,7 +87,10 @@ use rerun::RecordingStream;
 use crate::blueprint::{apply_runtime_blueprint, send_blueprint_once, BlueprintPlan};
 use crate::pointcloud::{FieldsLogAction, FieldsWarnLatch};
 use crate::representation::Representation;
-use crate::sink::{dispatch_frame, dispatch_or_stage, RenderProof, SinkState};
+use crate::schema_registry::{Recipe3Table, VizWalker};
+use crate::sink::{
+    dispatch_frame_with_viz_walker, dispatch_or_stage_with_viz_walker, RenderProof, SinkState,
+};
 use crate::tf::log_viz_statics_once;
 
 /// Bounded viz-batch queue depth (per-pass batches). A pass runs per producer
@@ -340,6 +343,8 @@ enum VizMsg {
     /// the new walker and frames before it against the old — deterministic. The
     /// `FrameWalker` is two `BTreeMap`s and a `Box` (~56 bytes), so the enum stays small.
     SwapWalker(FrameWalker),
+    /// Atomically replace the worker's [`VizWalker`] (recipe 4 + recipe 3 table).
+    SwapVizWalker(Box<VizWalker>),
     /// Runtime layout: apply a client-driven blueprint (the
     /// `set_blueprint` verb). Handled ON the worker — the ONE thread that owns
     /// the `RecordingStream` and is allowed to block on it — by
@@ -617,11 +622,42 @@ impl VizLogWorker {
         )
     }
 
+    /// Spawn the worker with a [`VizWalker`] (recipe 4 + viewer-local recipe 3 table).
+    pub fn spawn_with_viz_walker(
+        rec: RecordingStream,
+        walker: VizWalker,
+        state: SinkState,
+    ) -> std::io::Result<Self> {
+        Self::spawn_viz_with_hooks(
+            rec,
+            walker,
+            state,
+            ReconnectHooks::production(),
+            PROBE_INTERVAL,
+        )
+    }
+
     /// Spawn with injected reconnect hooks + probe interval (test seam; also the
     /// single implementation [`Self::spawn`] delegates to).
     pub fn spawn_with_hooks(
         rec: RecordingStream,
         walker: FrameWalker,
+        state: SinkState,
+        hooks: ReconnectHooks,
+        probe_interval: Duration,
+    ) -> std::io::Result<Self> {
+        Self::spawn_viz_with_hooks(
+            rec,
+            VizWalker::with_recipe3_table(walker, Recipe3Table::default()),
+            state,
+            hooks,
+            probe_interval,
+        )
+    }
+
+    fn spawn_viz_with_hooks(
+        rec: RecordingStream,
+        walker: VizWalker,
         state: SinkState,
         hooks: ReconnectHooks,
         probe_interval: Duration,
@@ -850,6 +886,25 @@ impl VizLogWorker {
         }
     }
 
+    /// Blocking [`VizWalker`] swap (recipe 4 + recipe 3 table).
+    pub fn swap_viz_walker(&self, walker: VizWalker) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let _ = tx.send(VizMsg::SwapVizWalker(Box::new(walker)));
+    }
+
+    /// Non-blocking [`VizWalker`] swap for the daemon poll thread.
+    pub fn try_swap_viz_walker(&self, walker: VizWalker) -> Option<VizWalker> {
+        let tx = self.tx.as_ref()?;
+        match tx.try_send(VizMsg::SwapVizWalker(Box::new(walker))) {
+            Ok(()) => None,
+            Err(TrySendError::Full(VizMsg::SwapVizWalker(w))) => Some(*w),
+            Err(TrySendError::Full(_)) => None,
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+
     /// The running total of viz frames dropped because the viewer wedged
     /// (Principle #3 queryability; surfaced at the owner's teardown).
     pub fn dropped_frames(&self) -> u64 {
@@ -977,7 +1032,7 @@ fn run(
     rec: RecordingStream,
     // Mutable so a `SwapWalker` message can replace it in place
     // between batches (the daemon reseeds it with a remote schema).
-    mut walker: FrameWalker,
+    mut walker: VizWalker,
     mut state: SinkState,
     rx: Receiver<VizMsg>,
     counters: Arc<VizWorkerCounters>,
@@ -1141,7 +1196,12 @@ fn run(
                 continue;
             }
             Some(VizMsg::SwapWalker(new_walker)) => {
-                walker = new_walker;
+                walker = VizWalker::with_recipe3_table(new_walker, Recipe3Table::default());
+                tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
+                None
+            }
+            Some(VizMsg::SwapVizWalker(new_walker)) => {
+                walker = *new_walker;
                 tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
                 None
             }
@@ -1225,7 +1285,7 @@ fn run(
 #[allow(clippy::too_many_arguments)]
 fn handle_message(
     rec: &RecordingStream,
-    walker: &FrameWalker,
+    walker: &VizWalker,
     state: &mut SinkState,
     hooks: &ReconnectHooks,
     counters: &VizWorkerCounters,
@@ -1295,7 +1355,7 @@ fn handle_message(
             handled.barrier_ack = Some(ack);
         }
         Some(VizMsg::InstallModel { .. }) => unreachable!("InstallModel is handled in run()"),
-        Some(VizMsg::SwapWalker(_)) => {
+        Some(VizMsg::SwapWalker(_) | VizMsg::SwapVizWalker(_)) => {
             // Unreachable by construction: `run` intercepts `SwapWalker` before
             // dispatch (it needs `walker` by ownership) and substitutes None. If a
             // future refactor lets one slip through, the worker's `catch_unwind`
@@ -1506,7 +1566,7 @@ fn resubmit_bound_model_statics(rec: &RecordingStream, state: &mut SinkState) {
 /// every per-sample frame, fold the coalesced count), now off the tick thread.
 fn process_batch(
     rec: &RecordingStream,
-    walker: &FrameWalker,
+    walker: &VizWalker,
     state: &mut SinkState,
     inputs: Vec<InputFrames>,
 ) {
@@ -1515,7 +1575,7 @@ fn process_batch(
         let mut staged: Option<Vec<u8>> = None;
         let mut coalesced: u64 = 0;
         for frame in input.frames {
-            dispatch_or_stage(
+            dispatch_or_stage_with_viz_walker(
                 rec,
                 walker,
                 &input.name,
@@ -1526,7 +1586,7 @@ fn process_batch(
             );
         }
         if let Some(frame) = staged.take() {
-            dispatch_frame(rec, walker, &input.name, &frame, state);
+            dispatch_frame_with_viz_walker(rec, walker, &input.name, &frame, state);
         }
         if coalesced > 0 {
             state.record_coalesced(coalesced);
