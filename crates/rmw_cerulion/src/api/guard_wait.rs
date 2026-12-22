@@ -939,7 +939,7 @@ pub struct WaitSetData {
     /// This wait set's wake channel for guard conditions, created on first use.
     /// `None` when creation failed: warned once per wait set with the existing
     /// warning, and the wait then notices a trigger at its 20 ms block cap.
-    pub(crate) guard_wake: Mutex<Option<Arc<cerulion_core::wake::Doorbell>>>,
+    pub(crate) guard_wake: Mutex<Option<Arc<runtime::GuardWakeChannel>>>,
     /// Whether this wait set already logged the creation-failure warning.
     guard_wake_warned: AtomicBool,
     /// Parks entered from a predicted window: the kernel lead timed out (or there was none).
@@ -2113,7 +2113,7 @@ unsafe fn count_attached_entities(
 /// pointer in the caller's guard array, as on main.
 struct GuardWaitRegistration {
     id: u64,
-    wake: Arc<cerulion_core::wake::Doorbell>,
+    wake: Arc<runtime::GuardWakeChannel>,
     guards: Vec<(usize, Arc<runtime::GuardShared>)>,
     registered: bool,
 }
@@ -2153,12 +2153,14 @@ impl GuardWaitRegistration {
         if !self.registered {
             return;
         }
+        #[cfg(feature = "test-seams")]
+        crate::test_seams::maybe_trigger_guard_before_release();
         for (_, g) in &self.guards {
             let mut l = g.waiters.lock().unwrap_or_else(|e| e.into_inner());
             l.retain(|w| w.id != self.id);
         }
         self.registered = false;
-        self.wake.drain();
+        self.wake.drain_if_rung();
     }
 
     /// Whether this wait set's guard wake channel is readable now: a
@@ -2207,7 +2209,7 @@ impl WaitSetData {
     /// This wait set's guard wake channel, created on first use. On a
     /// creation failure the existing warning is logged once for this wait
     /// set, and later calls retry the creation without logging again.
-    pub(crate) fn guard_wake_channel(&self) -> Option<Arc<cerulion_core::wake::Doorbell>> {
+    pub(crate) fn guard_wake_channel(&self) -> Option<Arc<runtime::GuardWakeChannel>> {
         let mut slot = self.guard_wake.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let created = cerulion_core::wake::Doorbell::new();
@@ -2221,14 +2223,16 @@ impl WaitSetData {
                 created
             };
             match created {
-                Ok(d) => *slot = Some(Arc::new(d)),
+                Ok(d) => *slot = Some(Arc::new(runtime::GuardWakeChannel::new(d))),
                 Err(e) => {
                     if !self.guard_wake_warned.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             error = %e,
-                            "guard-condition doorbell creation failed — triggers on this \
-                             guard will wake a blocked rmw_wait at its 20ms pump cap \
-                             instead of immediately (check the process fd limit)"
+                            concat!(
+                                "guard-condition doorbell creation failed — ", // dash-ok
+                                "triggers on this guard will wake a blocked rmw_wait at its ",
+                                "20ms pump cap instead of immediately (check the process fd limit)"
+                            )
                         );
                     }
                 }
@@ -2445,7 +2449,7 @@ unsafe fn drain_entity(
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
             {
-                w.drain();
+                w.drain_if_rung();
             }
         }
         EntityRef::Service(i) => {
@@ -2825,7 +2829,7 @@ unsafe fn drain_wake_signals(
                 .as_ref()
             {
                 ws.drain_calls.fetch_add(1, Ordering::Relaxed);
-                w.drain();
+                w.drain_if_rung();
             }
         }
     }
@@ -4788,5 +4792,53 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    #[test]
+    fn a_ring_just_before_release_is_drained_and_the_next_wait_blocks() {
+        let ws = WaitSetData::default();
+        let gc = runtime::GuardConditionState::new();
+        let mut reg = ws
+            .guard_registration(vec![(0, Arc::clone(&gc.shared))])
+            .expect("guard wake channel");
+
+        // 1. Trigger lands right before release leaves the guard's list.
+        assert!(!reg.register());
+        gc.trigger();
+        reg.release();
+        // Flag is read after draining.
+        assert!(gc.shared.triggered.swap(false, Ordering::AcqRel));
+
+        // 2. Next wait on the same wait set must still block for its full
+        // timeout rather than waking immediately on an undrained ring.
+        assert!(!reg.register());
+        let t0 = Instant::now();
+        let outcome = ws.fd_block(Duration::from_millis(50));
+        let took = t0.elapsed();
+        assert_eq!(outcome, BlockWake::Timeout);
+        assert!(
+            took >= Duration::from_millis(40),
+            "next wait must block after drained ring, took {took:?}"
+        );
+        reg.release();
+
+        // 3. Same check when the ring comes from ring_guard_wake_for_test.
+        #[cfg(feature = "test-seams")]
+        {
+            assert!(!reg.register());
+            ws.ring_guard_wake_for_test();
+            reg.release();
+
+            assert!(!reg.register());
+            let t1 = Instant::now();
+            let outcome2 = ws.fd_block(Duration::from_millis(50));
+            let took2 = t1.elapsed();
+            assert_eq!(outcome2, BlockWake::Timeout);
+            assert!(
+                took2 >= Duration::from_millis(40),
+                "next wait must block after drained test ring, took {took2:?}"
+            );
+            reg.release();
+        }
     }
 }
