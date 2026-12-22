@@ -275,7 +275,7 @@ def _marker_errors(metadata: EmailMessage, native_platform: str | None) -> list[
     errors = []
     for platform, implementation, expected in cases:
         os_id, system, machine, os_name = _MARKER_PLATFORMS[platform]
-        for version in ("3.10", "3.11", "3.13", "3.14"):
+        for version in ("3.10", "3.11", "3.12", "3.13", "3.14"):
             environment = {
                 "implementation_name": implementation,
                 "implementation_version": version + ".0" if implementation == "cpython" else "7.3.19",
@@ -350,7 +350,7 @@ def _pip_probe_errors(dist_dir: Path, wheels: dict[str, Wheel]) -> list[str]:
         if py_tag == "cp310" and abi_tag == "cp310":
             probes.append((platform, "310", "cp", "cp310", tag))
         else:
-            for version in ("311", "313", "314"):
+            for version in ("311", "312", "313", "314"):
                 probes.append((platform, version, "cp", f"cp{version}", tag))
             if platform != "manylinux_2_28_x86_64":
                 probes.append((platform, "313", "cp", "cp313t", PURE_TAG))

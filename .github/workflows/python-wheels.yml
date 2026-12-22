@@ -183,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   smoke-native:
-    name: Smoke test (${{ matrix.platform.tag }}, Python ${{ matrix.python-version }})
+    name: Smoke test (${{ matrix.platform.name }}, Python ${{ matrix.python-version }})
     needs: assemble
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 20
@@ -191,12 +191,26 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - tag: manylinux_2_28_x86_64
+          - name: ubuntu-22.04 x86_64
+            tag: manylinux_2_28_x86_64
             os: ubuntu-22.04
-          - tag: manylinux_2_28_aarch64
+            image: ubuntu:22.04
+          - name: ubuntu-22.04 aarch64
+            tag: manylinux_2_28_aarch64
             os: ubuntu-22.04-arm
-          - tag: macosx_11_0_arm64
+            image: ubuntu:22.04
+          - name: ubuntu-24.04 x86_64
+            tag: manylinux_2_28_x86_64
+            os: ubuntu-24.04
+            image: ubuntu:24.04
+          - name: ubuntu-24.04 aarch64
+            tag: manylinux_2_28_aarch64
+            os: ubuntu-24.04-arm
+            image: ubuntu:24.04
+          - name: macos-15 arm64
+            tag: macosx_11_0_arm64
             os: macos-15
+            image: ""
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -215,6 +229,7 @@ jobs:
         shell: bash
         env:
           CERULION_PY_FIXTURE: ${{ runner.temp }}/fixture/cerulion_py_fixture
+          CONTAINER_IMAGE: ${{ matrix.platform.image }}
           EXPECTED_PLATFORM: ${{ matrix.platform.tag }}
           PYTHON_VERSION: ${{ matrix.python-version }}
           PYTHONDONTWRITEBYTECODE: "1"
@@ -223,12 +238,69 @@ jobs:
           cd "$RUNNER_TEMP"
           chmod +x "$CERULION_PY_FIXTURE"
 
-          python -m venv smoke-venv
-          py=./smoke-venv/bin/python
-          "$py" -m pip download --only-binary=:all: -d deps wheels/*py3-none-any.whl
-          "$py" -m pip install --no-index --find-links wheels --find-links deps --report report.json cerulion
-          "$py" -m pip check
-          "$py" - <<'PY'
+          if [ -n "$CONTAINER_IMAGE" ]; then
+            # Run Linux wheel installs inside a clean Ubuntu container without Rust.
+            python -m pip download --only-binary=:all: -d deps wheels/*py3-none-any.whl
+            python -m pip download --only-binary=:all: -d test-deps 'pytest>=8,<9'
+            PYTHON_BIN="$(command -v python)"
+            PYTHON_ROOT="$(python -c 'import sys; print(sys.base_prefix)')"
+            docker run --rm --shm-size=512m \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e PYTHONDONTWRITEBYTECODE=1 \
+              -e EXPECTED_PLATFORM \
+              -e PYTHON_VERSION \
+              -e PYTHON_BIN="$PYTHON_BIN" \
+              -e LD_LIBRARY_PATH="$PYTHON_ROOT/lib" \
+              -e CERULION_PY_FIXTURE=/smoke/fixture/cerulion_py_fixture \
+              -v "$PYTHON_ROOT:$PYTHON_ROOT:ro" \
+              -v "$RUNNER_TEMP:/smoke" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" \
+              "$CONTAINER_IMAGE" \
+              bash -euo pipefail -c '
+                if command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1; then
+                  echo "Expected a clean container without Rust" >&2
+                  exit 1
+                fi
+                cd /smoke
+                "$PYTHON_BIN" -m venv smoke-venv
+                py=/smoke/smoke-venv/bin/python
+                "$py" -m pip install --no-index --find-links /smoke/wheels --find-links /smoke/deps --report /smoke/report.json cerulion
+                "$py" -m pip check
+                "$py" -c "
+          import json, os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          installs = {e[\"metadata\"][\"name\"].lower(): e for e in json.loads(Path(\"/smoke/report.json\").read_text(encoding=\"utf-8\"))[\"install\"]}
+          selected = urlsplit(installs[\"cerulion\"][\"download_info\"][\"url\"]).path
+          expected_abi = \"cp310-cp310\" if os.environ[\"PYTHON_VERSION\"] == \"3.10\" else \"cp311-abi3\"
+          assert selected.endswith(f\"-{expected_abi}-\" + os.environ[\"EXPECTED_PLATFORM\"] + \".whl\"), selected
+          assert \"numpy\" in installs
+          "
+                "$py" -m pip install --no-index --find-links /smoke/test-deps "pytest>=8,<9"
+                tests=/workspace/crates/cerulion_py/tests
+                "$py" -m pytest -p no:cacheprovider -q \
+                  "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
+                  "$tests/test_bag.py" "$tests/test_transport_async.py" \
+                  "$tests/test_schemas.py" "$tests/test_docs.py"
+              '
+
+            so="$(find smoke-venv -name '_native*.so' -print -quit)"
+            [ -n "$so" ] || { echo "Native extension missing from venv" >&2; exit 1; }
+            dyn_syms="$(nm -D --defined-only "$so")"
+            leaked="$(grep -E 'iceoryx2|__internal_default_logger' <<< "$dyn_syms" || true)"
+            if [ -n "$leaked" ]; then
+              echo "Wheel exports hidden transport symbols:" >&2
+              printf '%s\n' "$leaked" >&2
+              exit 1
+            fi
+          else
+            python -m venv smoke-venv
+            py=./smoke-venv/bin/python
+            "$py" -m pip download --only-binary=:all: -d deps wheels/*py3-none-any.whl
+            "$py" -m pip install --no-index --find-links wheels --find-links deps --report report.json cerulion
+            "$py" -m pip check
+            "$py" - <<'PY'
           import json
           import os
           from pathlib import Path
@@ -241,36 +313,59 @@ jobs:
           assert "numpy" in installs
           PY
 
-          if [ "$(uname -s)" = Linux ]; then
-            so="$(find smoke-venv -name '_native*.so' -print -quit)"
-            [ -n "$so" ] || { echo "Native extension missing from venv" >&2; exit 1; }
-            dyn_syms="$(nm -D --defined-only "$so")"
-            leaked="$(grep -E 'iceoryx2|__internal_default_logger' <<< "$dyn_syms" || true)"
-            if [ -n "$leaked" ]; then
-              echo "Wheel exports hidden transport symbols:" >&2
-              printf '%s\n' "$leaked" >&2
-              exit 1
-            fi
+            "$py" -m pip install 'pytest>=8,<9'
+            tests="$GITHUB_WORKSPACE/crates/cerulion_py/tests"
+            "$py" -m pytest -p no:cacheprovider -q \
+              "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
+              "$tests/test_bag.py" "$tests/test_transport_async.py" \
+              "$tests/test_schemas.py" "$tests/test_docs.py"
           fi
-
-          "$py" -m pip install 'pytest>=8,<9'
-          tests="$GITHUB_WORKSPACE/crates/cerulion_py/tests"
-          "$py" -m pytest -p no:cacheprovider -q \
-            "$tests/test_packaging.py" "$tests/test_rcp_client.py" "$tests/test_roundtrip.py" \
-            "$tests/test_bag.py" "$tests/test_transport_async.py" \
-            "$tests/test_schemas.py" "$tests/test_docs.py"
       - name: Import RCP from a native wheel without NumPy
         if: matrix.python-version == '3.11'
         shell: bash
         env:
+          CONTAINER_IMAGE: ${{ matrix.platform.image }}
           EXPECTED_PLATFORM: ${{ matrix.platform.tag }}
         run: |
           unset PYTHONPATH
           cd "$RUNNER_TEMP"
-          python -m venv no-deps
-          py=./no-deps/bin/python
-          "$py" -m pip install --no-index --no-deps wheels/*-cp311-abi3-"$EXPECTED_PLATFORM".whl
-          "$py" - <<'PY'
+          if [ -n "$CONTAINER_IMAGE" ]; then
+            PYTHON_BIN="$(command -v python)"
+            PYTHON_ROOT="$(python -c 'import sys; print(sys.base_prefix)')"
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/tmp \
+              -e EXPECTED_PLATFORM \
+              -e PYTHON_BIN="$PYTHON_BIN" \
+              -e LD_LIBRARY_PATH="$PYTHON_ROOT/lib" \
+              -v "$PYTHON_ROOT:$PYTHON_ROOT:ro" \
+              -v "$RUNNER_TEMP:/smoke" \
+              "$CONTAINER_IMAGE" \
+              bash -euo pipefail -c '
+                cd /smoke
+                "$PYTHON_BIN" -m venv no-deps
+                py=/smoke/no-deps/bin/python
+                "$py" -m pip install --no-index --no-deps /smoke/wheels/*-cp311-abi3-"$EXPECTED_PLATFORM".whl
+                "$py" -c "
+          from importlib.util import find_spec
+          import cerulion
+          from cerulion.rcp import RcpClient
+          assert find_spec(\"numpy\") is None
+          assert cerulion.RcpClient is RcpClient
+          try:
+              cerulion.connect
+          except ModuleNotFoundError as exc:
+              assert exc.name == \"numpy\"
+              assert \"python -m pip install \x27numpy>=1.26\x27\" in str(exc)
+          else:
+              raise AssertionError(\"Native client access must ask for NumPy\")
+          "
+              '
+          else
+            python -m venv no-deps
+            py=./no-deps/bin/python
+            "$py" -m pip install --no-index --no-deps wheels/*-cp311-abi3-"$EXPECTED_PLATFORM".whl
+            "$py" - <<'PY'
           from importlib.util import find_spec
 
           import cerulion
@@ -286,6 +381,7 @@ jobs:
           else:
               raise AssertionError("Native client access must ask for NumPy")
           PY
+          fi
 
   smoke-pure:
     name: Smoke test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -296,7 +392,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, macos-15-intel]
-        python-version: ["3.10", "3.11", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
