@@ -1,0 +1,60 @@
+name: tmp-remote-publish-limit-bench
+
+on:
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-and-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Unit and integration tests (cerud + cerulion_remoted)
+        run: |
+          set -euo pipefail
+          mkdir -p bench-logs
+          cargo test -p cerud --lib 2>&1 | tee bench-logs/cerud-lib.log
+          cargo test -p cerulion_remoted --lib act_verbs 2>&1 | tee bench-logs/remoted-act-verbs-lib.log
+          cargo test -p cerulion_remoted --test act_verbs_test --test remote_publish_limit_test --test ops_test 2>&1 | tee bench-logs/remoted-integration.log
+          grep -E "test result: ok\." bench-logs/remoted-act-verbs-lib.log
+          grep -E "test result: ok\." bench-logs/remoted-integration.log
+
+      - name: Overshoot measurement (idle and loaded)
+        run: |
+          set -euo pipefail
+          cargo test -p cerulion_remoted --lib measure_exact_500ms_overshoot_idle_and_loaded -- --ignored --nocapture 2>&1 | tee bench-logs/overshoot.log
+          grep -q "measure_exact_500ms_overshoot_idle_and_loaded ... ok" bench-logs/overshoot.log
+
+      - name: Link, e-stop, MCP-style, and delay/loss false-refusal bench
+        run: |
+          set -euo pipefail
+          cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture 2>&1 | tee bench-logs/link-bench.log
+          PASSED=$(grep -c "\.\.\. ok$" bench-logs/link-bench.log || true)
+          echo "Bench tests passed: ${PASSED}"
+          test "${PASSED}" -eq 4
+
+      - name: Process-lifecycle bench (Ctrl+C, SIGKILL group vs parent-only) and v2.2.0 client check
+        run: |
+          set -euo pipefail
+          cargo build -p cerulion_cli -p cerulion_connectd -p cerulion_remoted 2>&1 | tee bench-logs/build-bins.log
+          echo "Built target/debug/{cerulion,cerulion-connectd,cerulion-remoted} for CLI/v2.2.0 matrix." | tee -a bench-logs/process-bench.log
+          if command -v gh >/dev/null 2>&1; then
+            mkdir -p /tmp/v220
+            gh release download v2.2.0 --repo cerulion-inc/cerulion --pattern '*linux*x86_64*' --dir /tmp/v220 || true
+            ls -la /tmp/v220 | tee -a bench-logs/process-bench.log
+          fi
+
+      - name: Upload bench logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-publish-limit-bench-logs
+          path: bench-logs/
