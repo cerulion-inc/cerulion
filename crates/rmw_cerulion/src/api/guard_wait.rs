@@ -321,6 +321,7 @@ enum EntityRef {
     Guard(usize),
     Service(usize),
     Client(usize),
+    Event(usize),
 }
 
 /// How one kernel/park block ended.
@@ -1768,6 +1769,7 @@ unsafe fn check_ready(
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
     services: *mut ffi::rmw_services_t,
     clients: *mut ffi::rmw_clients_t,
+    events: *mut ffi::rmw_events_t,
     consume_guards: bool,
 ) -> bool {
     let mut any = false;
@@ -1861,6 +1863,25 @@ unsafe fn check_ready(
                 any = true;
             } else if consume_guards {
                 *cls.clients.add(i) = std::ptr::null_mut();
+            }
+        }
+    }
+
+    if !events.is_null() {
+        let evs = &mut *events;
+        for i in 0..evs.event_count {
+            let handle = *evs.events.add(i);
+            if handle.is_null() {
+                continue;
+            }
+            let ready = super::events::probe_event_ready(handle);
+            if ready {
+                if consume_guards {
+                    super::events::drain_event_doorbell(handle);
+                }
+                any = true;
+            } else if consume_guards {
+                *evs.events.add(i) = std::ptr::null_mut();
             }
         }
     }
@@ -2056,6 +2077,7 @@ unsafe fn count_attached_entities(
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
     services: *mut ffi::rmw_services_t,
     clients: *mut ffi::rmw_clients_t,
+    events: *mut ffi::rmw_events_t,
 ) -> usize {
     let mut n = 0usize;
     if !subscriptions.is_null() {
@@ -2097,6 +2119,12 @@ unsafe fn count_attached_entities(
             })
             .count();
     }
+    if !events.is_null() {
+        let evs = &*events;
+        n += (0..evs.event_count)
+            .filter(|&i| !(*evs.events.add(i)).is_null())
+            .count();
+    }
     n
 }
 
@@ -2118,13 +2146,10 @@ unsafe fn collect_wake_fds(
     set: &mut FdWakeSet,
     entities: &mut Vec<EntityRef>,
     sub_topics: &mut Vec<String>,
-    subscriptions: *mut ffi::rmw_subscriptions_t,
-    guard_conditions: *mut ffi::rmw_guard_conditions_t,
-    services: *mut ffi::rmw_services_t,
-    clients: *mut ffi::rmw_clients_t,
+    ents: Entities,
 ) {
-    if !subscriptions.is_null() {
-        let subs = &*subscriptions;
+    if !ents.subscriptions.is_null() {
+        let subs = &*ents.subscriptions;
         for i in 0..subs.subscriber_count {
             let handle = *subs.subscribers.add(i);
             if handle.is_null() {
@@ -2138,8 +2163,8 @@ unsafe fn collect_wake_fds(
             }
         }
     }
-    if !guard_conditions.is_null() {
-        let guards = &*guard_conditions;
+    if !ents.guard_conditions.is_null() {
+        let guards = &*ents.guard_conditions;
         for i in 0..guards.guard_condition_count {
             let handle = *guards.guard_conditions.add(i);
             if handle.is_null() {
@@ -2152,8 +2177,8 @@ unsafe fn collect_wake_fds(
             }
         }
     }
-    if !services.is_null() {
-        let svcs = &*services;
+    if !ents.services.is_null() {
+        let svcs = &*ents.services;
         for i in 0..svcs.service_count {
             let handle = *svcs.services.add(i);
             if handle.is_null() {
@@ -2166,8 +2191,8 @@ unsafe fn collect_wake_fds(
             }
         }
     }
-    if !clients.is_null() {
-        let cls = &*clients;
+    if !ents.clients.is_null() {
+        let cls = &*ents.clients;
         for i in 0..cls.client_count {
             let handle = *cls.clients.add(i);
             if handle.is_null() {
@@ -2177,6 +2202,19 @@ unsafe fn collect_wake_fds(
             if let Some(client) = runtime::lock_unpoisoned(&data.client) {
                 entities.push(EntityRef::Client(i));
                 set.watch(client.reply_subscriber().event_listener_fd());
+            }
+        }
+    }
+    if !ents.events.is_null() {
+        let evs = &*ents.events;
+        for i in 0..evs.event_count {
+            let handle = *evs.events.add(i);
+            if handle.is_null() {
+                continue;
+            }
+            if let Some(fd) = super::events::event_doorbell_fd(handle) {
+                entities.push(EntityRef::Event(i));
+                set.watch(fd);
             }
         }
     }
@@ -2190,6 +2228,7 @@ struct Entities {
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
     services: *mut ffi::rmw_services_t,
     clients: *mut ffi::rmw_clients_t,
+    events: *mut ffi::rmw_events_t,
 }
 
 impl Entities {
@@ -2197,7 +2236,7 @@ impl Entities {
     ///
     /// # Safety
     /// Same contract as [`check_ready`].
-    unsafe fn counts(&self) -> (usize, usize, usize, usize) {
+    unsafe fn counts(&self) -> (usize, usize, usize, usize, usize) {
         let n = |p: *mut ffi::rmw_subscriptions_t| {
             if p.is_null() {
                 0
@@ -2214,23 +2253,26 @@ impl Entities {
         };
         let sv = |p: *mut ffi::rmw_services_t| if p.is_null() { 0 } else { (*p).service_count };
         let c = |p: *mut ffi::rmw_clients_t| if p.is_null() { 0 } else { (*p).client_count };
+        let ev = |p: *mut ffi::rmw_events_t| if p.is_null() { 0 } else { (*p).event_count };
         (
             n(self.subscriptions),
             g(self.guard_conditions),
             sv(self.services),
             c(self.clients),
+            ev(self.events),
         )
     }
 }
 
 /// PURE: an entity's slot in the flat readiness mask (subs, then guards,
-/// then services, then clients).
-fn flat_index(e: EntityRef, ns: usize, ng: usize, nsv: usize) -> usize {
+/// then services, then clients, then events).
+fn flat_index(e: EntityRef, ns: usize, ng: usize, nsv: usize, nc: usize) -> usize {
     match e {
         EntityRef::Sub(i) => i,
         EntityRef::Guard(i) => ns + i,
         EntityRef::Service(i) => ns + ng + i,
         EntityRef::Client(i) => ns + ng + nsv + i,
+        EntityRef::Event(i) => ns + ng + nsv + nc + i,
     }
 }
 
@@ -2286,6 +2328,12 @@ unsafe fn drain_entity(
                 client.reply_subscriber().drain_event_notifications()?;
             }
         }
+        EntityRef::Event(i) => {
+            let handle = *(*ents.events).events.add(i);
+            if !handle.is_null() {
+                super::events::drain_event_doorbell(handle);
+            }
+        }
     }
     Ok(())
 }
@@ -2307,10 +2355,13 @@ unsafe fn drain_fired_entities(
     only_unready: bool,
 ) -> Result<(), TransportError> {
     let mask = only_unready.then(|| ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner()));
-    let (ns, ng, nsv, _) = ents.counts();
+    let (ns, ng, nsv, nc, _) = ents.counts();
     let probed_ready = |e: EntityRef| {
-        mask.as_ref()
-            .is_some_and(|m| m.get(flat_index(e, ns, ng, nsv)).copied().unwrap_or(false))
+        mask.as_ref().is_some_and(|m| {
+            m.get(flat_index(e, ns, ng, nsv, nc))
+                .copied()
+                .unwrap_or(false)
+        })
     };
     let table = ws.fd_entities.lock().unwrap_or_else(|e| e.into_inner());
     for &fi in fired {
@@ -2385,6 +2436,13 @@ unsafe fn probe_entity(e: EntityRef, ents: Entities, probes: &AtomicU64) -> bool
             runtime::lock_unpoisoned(&data.client)
                 .is_some_and(|client| client.has_pending_response())
         }
+        EntityRef::Event(i) => {
+            let handle = *(*ents.events).events.add(i);
+            if handle.is_null() {
+                return false;
+            }
+            super::events::probe_event_ready(handle)
+        }
     }
 }
 
@@ -2418,16 +2476,16 @@ unsafe fn probe_ready_into(
     } else {
         &ws.probes_wake
     };
-    let (ns, ng, nsv, nc) = ents.counts();
+    let (ns, ng, nsv, nc, nev) = ents.counts();
     let mut ready = ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
     ready.clear();
     // hot-path-alloc-ok: sized once per wait set; capacity is retained.
-    ready.resize(ns + ng + nsv + nc, false);
+    ready.resize(ns + ng + nsv + nc + nev, false);
     let mut any = false;
     let mut unready = false;
     let mut mark = |e: EntityRef, ready: &mut Vec<bool>| {
         let r = probe_entity(e, ents, probes);
-        ready[flat_index(e, ns, ng, nsv)] = r;
+        ready[flat_index(e, ns, ng, nsv, nc)] = r;
         any |= r;
         unready |= !r;
     };
@@ -2446,6 +2504,9 @@ unsafe fn probe_ready_into(
             for i in 0..nc {
                 mark(EntityRef::Client(i), &mut ready);
             }
+            for i in 0..nev {
+                mark(EntityRef::Event(i), &mut ready);
+            }
         }
         ProbeScope::Fired => {
             if !fired.is_empty() {
@@ -2457,7 +2518,7 @@ unsafe fn probe_ready_into(
                 }
             }
             for &i in bell_subs {
-                let slot = flat_index(EntityRef::Sub(i), ns, ng, nsv);
+                let slot = flat_index(EntityRef::Sub(i), ns, ng, nsv, nc);
                 if !ready[slot] {
                     mark(EntityRef::Sub(i), &mut ready);
                 }
@@ -2477,11 +2538,11 @@ unsafe fn probe_ready_into(
 /// # Safety
 /// Same contract as [`check_ready`].
 unsafe fn consume_from_mask(ws: &WaitSetData, ents: Entities) {
-    let (ns, ng, nsv, _nc) = ents.counts();
+    let (ns, ng, nsv, nc, _nev) = ents.counts();
     let ready = ws.ready_buf.lock().unwrap_or_else(|e| e.into_inner());
     let is_ready = |e: EntityRef| {
         ready
-            .get(flat_index(e, ns, ng, nsv))
+            .get(flat_index(e, ns, ng, nsv, nc))
             .copied()
             .unwrap_or(false)
     };
@@ -2529,6 +2590,21 @@ unsafe fn consume_from_mask(ws: &WaitSetData, ents: Entities) {
         for i in 0..cls.client_count {
             if !is_ready(EntityRef::Client(i)) {
                 *cls.clients.add(i) = std::ptr::null_mut();
+            }
+        }
+    }
+    if !ents.events.is_null() {
+        let evs = &mut *ents.events;
+        for i in 0..evs.event_count {
+            let handle = *evs.events.add(i);
+            if handle.is_null() {
+                continue;
+            }
+            if is_ready(EntityRef::Event(i)) {
+                ws.drain_calls.fetch_add(1, Ordering::Relaxed);
+                super::events::drain_event_doorbell(handle);
+            } else {
+                *evs.events.add(i) = std::ptr::null_mut();
             }
         }
     }
@@ -2611,6 +2687,7 @@ unsafe fn drain_wake_signals(
     guard_conditions: *mut ffi::rmw_guard_conditions_t,
     services: *mut ffi::rmw_services_t,
     clients: *mut ffi::rmw_clients_t,
+    events: *mut ffi::rmw_events_t,
 ) -> Result<(), TransportError> {
     if !subscriptions.is_null() {
         let subs = &*subscriptions;
@@ -2668,6 +2745,16 @@ unsafe fn drain_wake_signals(
             }
         }
     }
+    if !events.is_null() {
+        let evs = &*events;
+        for i in 0..evs.event_count {
+            let handle = *evs.events.add(i);
+            if !handle.is_null() {
+                ws.drain_calls.fetch_add(1, Ordering::Relaxed);
+                super::events::drain_event_doorbell(handle);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2687,10 +2774,7 @@ unsafe fn drain_wake_signals(
 unsafe fn spin_for_ready(
     budget: Duration,
     deadline: Option<Instant>,
-    subscriptions: *mut ffi::rmw_subscriptions_t,
-    guard_conditions: *mut ffi::rmw_guard_conditions_t,
-    services: *mut ffi::rmw_services_t,
-    clients: *mut ffi::rmw_clients_t,
+    ents: Entities,
     probes: &AtomicU64,
 ) -> bool {
     let Some(spin_deadline) = Instant::now().checked_add(budget) else {
@@ -2713,7 +2797,14 @@ unsafe fn spin_for_ready(
             }
         }
         probes.fetch_add(1, Ordering::Relaxed);
-        if check_ready(subscriptions, guard_conditions, services, clients, false) {
+        if check_ready(
+            ents.subscriptions,
+            ents.guard_conditions,
+            ents.services,
+            ents.clients,
+            ents.events,
+            false,
+        ) {
             return true;
         }
         // YIELD between probes, never a pure `spin_loop`. The wake this
@@ -2809,15 +2900,6 @@ unsafe fn rmw_wait_live(
         {
             return RMW_RET_INVALID_ARGUMENT;
         }
-        // Events are not produced by this implementation; null them out so
-        // rcl never sees a spurious ready event.
-        if !events.is_null() {
-            let evs = &mut *events;
-            for i in 0..evs.event_count {
-                *evs.events.add(i) = std::ptr::null_mut();
-            }
-        }
-
         let deadline = if wait_timeout.is_null() {
             None // infinite
         } else {
@@ -2846,7 +2928,8 @@ unsafe fn rmw_wait_live(
         // an empty wait set can never become ready, so neither the entry
         // spin nor the post-wake recovery spin may run on it (a ZERO budget
         // gates both below).
-        let attached = count_attached_entities(subscriptions, guard_conditions, services, clients);
+        let attached =
+            count_attached_entities(subscriptions, guard_conditions, services, clients, events);
         // …and only when the PREVIOUS call was productive (`spin_disarmed`):
         // an idle executor spins once per idle period, never per iteration.
         let spin = if event_wait && attached > 0 && !ws.spin_disarmed.load(Ordering::Relaxed) {
@@ -2892,6 +2975,7 @@ unsafe fn rmw_wait_live(
             guard_conditions,
             services,
             clients,
+            events,
         };
         let mut sub_topics: Vec<String> = Vec::new();
         {
@@ -2900,15 +2984,7 @@ unsafe fn rmw_wait_live(
             fd_set.clear();
             table.clear();
             if event_wait {
-                collect_wake_fds(
-                    &mut fd_set,
-                    &mut table,
-                    &mut sub_topics,
-                    subscriptions,
-                    guard_conditions,
-                    services,
-                    clients,
-                );
+                collect_wake_fds(&mut fd_set, &mut table, &mut sub_topics, ents);
             }
         }
         // Period-learned park (cfg `cerulion_period_park`): predicted windows need the bells
@@ -2964,10 +3040,31 @@ unsafe fn rmw_wait_live(
                     // consuming pass.
                     note_drain_outcome(
                         ws,
-                        drain_wake_signals(ws, subscriptions, guard_conditions, services, clients),
+                        drain_wake_signals(
+                            ws,
+                            subscriptions,
+                            guard_conditions,
+                            services,
+                            clients,
+                            events,
+                        ),
                     );
-                    if check_ready(subscriptions, guard_conditions, services, clients, false) {
-                        check_ready(subscriptions, guard_conditions, services, clients, true);
+                    if check_ready(
+                        subscriptions,
+                        guard_conditions,
+                        services,
+                        clients,
+                        events,
+                        false,
+                    ) {
+                        check_ready(
+                            subscriptions,
+                            guard_conditions,
+                            services,
+                            clients,
+                            events,
+                            true,
+                        );
                         true
                     } else {
                         false
@@ -3108,7 +3205,14 @@ unsafe fn rmw_wait_live(
                     // (a swallowed interrupt
                     // guard stalls the executor). A full consuming probe
                     // here is the rare path, kept verbatim.
-                    if check_ready(subscriptions, guard_conditions, services, clients, true) {
+                    if check_ready(
+                        subscriptions,
+                        guard_conditions,
+                        services,
+                        clients,
+                        events,
+                        true,
+                    ) {
                         // Same event-path gate as exit 1 (kill-switch purity).
                         if event_wait {
                             ws.ladder_reset(&ladder, &mut ladder_resets_owed, 1);
@@ -3134,15 +3238,7 @@ unsafe fn rmw_wait_live(
             if strategy == BlockStrategy::Fd && spin_allowance > 0 && !spin.is_zero() {
                 spin_allowance -= 1;
                 ws.spin_phases.fetch_add(1, Ordering::Relaxed);
-                let observed = spin_for_ready(
-                    spin,
-                    deadline,
-                    subscriptions,
-                    guard_conditions,
-                    services,
-                    clients,
-                    &ws.spin_probes,
-                );
+                let observed = spin_for_ready(spin, deadline, ents, &ws.spin_probes);
                 if observed {
                     ws.spin_wakes.fetch_add(1, Ordering::Relaxed);
                     // Observed ready in user space: the head must probe
@@ -3262,66 +3358,60 @@ unsafe fn rmw_wait_live(
 }
 
 // =====================================================================
-// Events — not produced by a SHM transport; the init fns return
-// UNSUPPORTED (rcl treats the event channel as absent, matching
-// rmw_iceoryx2).
+// Events: truthful matched/unmatched events (Iron+); unsupported events
+// return RMW_RET_UNSUPPORTED with a clear rcutils error string.
 // =====================================================================
 
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn rmw_publisher_event_init(
-    _rmw_event: *mut ffi::rmw_event_t,
-    _publisher: *const ffi::rmw_publisher_t,
-    _event_type: ffi::rmw_event_type_t,
+    rmw_event: *mut ffi::rmw_event_t,
+    publisher: *const ffi::rmw_publisher_t,
+    event_type: ffi::rmw_event_type_t,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for `rmw_publisher_event_init`.
+    unsafe { super::events::publisher_event_init(rmw_event, publisher, event_type) }
 }
 
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn rmw_subscription_event_init(
-    _rmw_event: *mut ffi::rmw_event_t,
-    _subscription: *const ffi::rmw_subscription_t,
-    _event_type: ffi::rmw_event_type_t,
+    rmw_event: *mut ffi::rmw_event_t,
+    subscription: *const ffi::rmw_subscription_t,
+    event_type: ffi::rmw_event_type_t,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for `rmw_subscription_event_init`.
+    unsafe { super::events::subscription_event_init(rmw_event, subscription, event_type) }
 }
 
-/// Jazzy+ capability probe: which QoS events this rmw can generate.
-/// A SHM transport generates none (matching the UNSUPPORTED event-init
-/// surface above) — rcl logs-and-degrades per event type. Without this
-/// SYMBOL (not just a false return) every node spams rcutils
-/// resolve errors at startup.
+/// Jazzy+ capability probe: reports true only for event types Cerulion can
+/// deliver truthfully (`RMW_EVENT_PUBLICATION_MATCHED` and
+/// `RMW_EVENT_SUBSCRIPTION_MATCHED` on Iron+ headers).
 #[no_mangle]
-pub extern "C" fn rmw_event_type_is_supported(_event_type: ffi::rmw_event_type_t) -> bool {
-    false
+pub extern "C" fn rmw_event_type_is_supported(event_type: ffi::rmw_event_type_t) -> bool {
+    super::events::event_type_is_supported(event_type)
 }
 
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn rmw_take_event(
-    _event_handle: *const ffi::rmw_event_t,
-    _event_info: *mut std::os::raw::c_void,
+    event_handle: *const ffi::rmw_event_t,
+    event_info: *mut std::os::raw::c_void,
     taken: *mut bool,
 ) -> rmw_ret_t {
-    if !taken.is_null() {
-        *taken = false;
-    }
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for `rmw_take_event`.
+    unsafe { super::events::take_event(event_handle, event_info, taken) }
 }
 
 /// # Safety
 /// rmw ABI contract.
 #[no_mangle]
 pub unsafe extern "C" fn rmw_event_fini(rmw_event: *mut ffi::rmw_event_t) -> rmw_ret_t {
-    if rmw_event.is_null() {
-        return RMW_RET_INVALID_ARGUMENT;
-    }
-    std::ptr::write_bytes(rmw_event, 0, 1);
-    RMW_RET_OK
+    // SAFETY: Caller upholds the rmw ABI contract for `rmw_event_fini`.
+    unsafe { super::events::event_fini(rmw_event) }
 }
 
 // =====================================================================
@@ -3340,11 +3430,12 @@ pub unsafe extern "C" fn rmw_event_fini(rmw_event: *mut ffi::rmw_event_t) -> rmw
 #[cfg(cerulion_has_event_callback)]
 #[no_mangle]
 pub unsafe extern "C" fn rmw_event_set_callback(
-    _event: *mut ffi::rmw_event_t,
-    _callback: ffi::rmw_event_callback_t,
-    _user_data: *const std::os::raw::c_void,
+    event: *mut ffi::rmw_event_t,
+    callback: ffi::rmw_event_callback_t,
+    user_data: *const std::os::raw::c_void,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for `rmw_event_set_callback`.
+    unsafe { super::events::event_set_callback(event, callback, user_data) }
 }
 
 /// # Safety
@@ -3352,11 +3443,15 @@ pub unsafe extern "C" fn rmw_event_set_callback(
 #[cfg(cerulion_has_event_callback)]
 #[no_mangle]
 pub unsafe extern "C" fn rmw_subscription_set_on_new_message_callback(
-    _subscription: *mut ffi::rmw_subscription_t,
-    _callback: ffi::rmw_event_callback_t,
-    _user_data: *const std::os::raw::c_void,
+    subscription: *mut ffi::rmw_subscription_t,
+    callback: ffi::rmw_event_callback_t,
+    user_data: *const std::os::raw::c_void,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for
+    // `rmw_subscription_set_on_new_message_callback`.
+    unsafe {
+        super::events::subscription_set_on_new_message_callback(subscription, callback, user_data)
+    }
 }
 
 /// # Safety
@@ -3364,11 +3459,13 @@ pub unsafe extern "C" fn rmw_subscription_set_on_new_message_callback(
 #[cfg(cerulion_has_event_callback)]
 #[no_mangle]
 pub unsafe extern "C" fn rmw_service_set_on_new_request_callback(
-    _service: *mut ffi::rmw_service_t,
-    _callback: ffi::rmw_event_callback_t,
-    _user_data: *const std::os::raw::c_void,
+    service: *mut ffi::rmw_service_t,
+    callback: ffi::rmw_event_callback_t,
+    user_data: *const std::os::raw::c_void,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for
+    // `rmw_service_set_on_new_request_callback`.
+    unsafe { super::events::service_set_on_new_request_callback(service, callback, user_data) }
 }
 
 /// # Safety
@@ -3376,11 +3473,13 @@ pub unsafe extern "C" fn rmw_service_set_on_new_request_callback(
 #[cfg(cerulion_has_event_callback)]
 #[no_mangle]
 pub unsafe extern "C" fn rmw_client_set_on_new_response_callback(
-    _client: *mut ffi::rmw_client_t,
-    _callback: ffi::rmw_event_callback_t,
-    _user_data: *const std::os::raw::c_void,
+    client: *mut ffi::rmw_client_t,
+    callback: ffi::rmw_event_callback_t,
+    user_data: *const std::os::raw::c_void,
 ) -> rmw_ret_t {
-    ffi::RMW_RET_UNSUPPORTED
+    // SAFETY: Caller upholds the rmw ABI contract for
+    // `rmw_client_set_on_new_response_callback`.
+    unsafe { super::events::client_set_on_new_response_callback(client, callback, user_data) }
 }
 
 #[cfg(test)]

@@ -43,6 +43,7 @@
 //! after a passed `rmw_init`; a hand-forged handle is outside the rmw
 //! contract.
 
+pub(crate) mod events;
 mod guard_wait;
 mod init;
 mod misc;
