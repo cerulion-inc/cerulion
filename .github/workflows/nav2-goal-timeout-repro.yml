@@ -91,33 +91,30 @@ jobs:
           if [ "$COPY_TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
             echo "COPIED FORK TREE MISMATCH: $COPY_TREE"; exit 1
           fi
-          PATCH_CFG=()
-          while read -r crate dir; do
-            PATCH_CFG+=(--config "patch.\"https://github.com/cerulion-inc/iceoryx2\".${crate}.path=\"/tmp/iox2-patched/${dir}\"")
-          done <<'EOF'
-iceoryx2 iceoryx2
-iceoryx2-bb-concurrency iceoryx2-bb/concurrency
-iceoryx2-bb-container iceoryx2-bb/container
-iceoryx2-bb-derive-macros iceoryx2-bb/derive-macros
-iceoryx2-bb-elementary iceoryx2-bb/elementary
-iceoryx2-bb-elementary-traits iceoryx2-bb/elementary-traits
-iceoryx2-bb-flatbuffers iceoryx2-bb/flatbuffers
-iceoryx2-bb-linux iceoryx2-bb/linux
-iceoryx2-bb-lock-free iceoryx2-bb/lock-free
-iceoryx2-bb-loggers iceoryx2-bb/loggers
-iceoryx2-bb-memory iceoryx2-bb/memory
-iceoryx2-bb-posix iceoryx2-bb/posix
-iceoryx2-bb-print iceoryx2-bb/print
-iceoryx2-bb-system-types iceoryx2-bb/system-types
-iceoryx2-cal iceoryx2-cal
-iceoryx2-log iceoryx2-log/log
-iceoryx2-log-types iceoryx2-log/types
-iceoryx2-pal-concurrency-sync iceoryx2-pal/concurrency-sync
-iceoryx2-pal-configuration iceoryx2-pal/configuration
-iceoryx2-pal-os-api iceoryx2-pal/os-api
-iceoryx2-pal-posix iceoryx2-pal/posix
-iceoryx2-pal-print iceoryx2-pal/print
-EOF
+          PATCH_CFG=(
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2.path="/tmp/iox2-patched/iceoryx2"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-concurrency.path="/tmp/iox2-patched/iceoryx2-bb/concurrency"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-container.path="/tmp/iox2-patched/iceoryx2-bb/container"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-derive-macros.path="/tmp/iox2-patched/iceoryx2-bb/derive-macros"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-elementary.path="/tmp/iox2-patched/iceoryx2-bb/elementary"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-elementary-traits.path="/tmp/iox2-patched/iceoryx2-bb/elementary-traits"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-flatbuffers.path="/tmp/iox2-patched/iceoryx2-bb/flatbuffers"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-linux.path="/tmp/iox2-patched/iceoryx2-bb/linux"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-lock-free.path="/tmp/iox2-patched/iceoryx2-bb/lock-free"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-loggers.path="/tmp/iox2-patched/iceoryx2-bb/loggers"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-memory.path="/tmp/iox2-patched/iceoryx2-bb/memory"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-posix.path="/tmp/iox2-patched/iceoryx2-bb/posix"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-print.path="/tmp/iox2-patched/iceoryx2-bb/print"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-bb-system-types.path="/tmp/iox2-patched/iceoryx2-bb/system-types"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-cal.path="/tmp/iox2-patched/iceoryx2-cal"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-log.path="/tmp/iox2-patched/iceoryx2-log/log"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-log-types.path="/tmp/iox2-patched/iceoryx2-log/types"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-concurrency-sync.path="/tmp/iox2-patched/iceoryx2-pal/concurrency-sync"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-configuration.path="/tmp/iox2-patched/iceoryx2-pal/configuration"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-os-api.path="/tmp/iox2-patched/iceoryx2-pal/os-api"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-posix.path="/tmp/iox2-patched/iceoryx2-pal/posix"'
+            --config 'patch."https://github.com/cerulion-inc/iceoryx2".iceoryx2-pal-print.path="/tmp/iox2-patched/iceoryx2-pal/print"'
+          )
           cp /tmp/wt-fix/Cargo.lock /tmp/skip-empty-results/Cargo.lock.before-patch
           cargo build --manifest-path /tmp/wt-fix/Cargo.toml -p rmw_cerulion --release "${PATCH_CFG[@]}"
           cp -f target/release/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so
