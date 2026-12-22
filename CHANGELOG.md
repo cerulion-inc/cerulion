@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- ROS 2 system message types in `rcl_interfaces` (`ParameterEvent` at 4 MiB, `Log` at 256 KiB, and parameter/logger helper types), `lifecycle_msgs` (16 KiB), and `bond/Status` (16 KiB) are now listed in the per-type slice ceiling table instead of falling back to the 128 MiB catch-all. Topics such as `/parameter_events`, `/rosout`, `/bond`, and lifecycle transition topics now receive the full 32 subscriber slots rather than 8, unblocking multi-node ROS 2 stacks such as Nav2. Messages larger than those ceilings (for example a `ParameterEvent` above 4 MiB) are refused at publish time until the ceiling is raised with `CERULION_RMW_SLICE_CEILING`.
+- `rmw_create_publisher` and `rmw_create_subscription` now report the real error (including the topic name and slot limit on exhaustion) through the ROS `rcutils` error state on every failure path instead of leaving error state unset and surfacing `invalid allocator`.
+
 ## [2.2.0] - 2026-12-21
 
 ### Migration
