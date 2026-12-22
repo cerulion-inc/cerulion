@@ -749,9 +749,6 @@ impl ChildState {
                 let state =
                     &*((*graph_guard).data as *const rmw_cerulion::runtime::GuardConditionState);
                 state.triggered.store(false, Ordering::Release);
-                if let Some(d) = &state.doorbell {
-                    d.drain();
-                }
                 "ok".into()
             }
             ["wait_graph_guard", timeout_ms] => {
