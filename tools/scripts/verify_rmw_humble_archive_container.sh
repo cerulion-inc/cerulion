@@ -37,11 +37,13 @@
 #      no talker running. The verdict file must say identical with
 #      log_complete true and units_recorded == units_served > 0, and the
 #      replayed listener must print what it heard.
-#  10. Nav2: map_server, planner_server and a lifecycle manager under
-#      cerulion ros2 run, with a static map -> base_link transform. The
-#      lifecycle manager must report the managed nodes active, and
-#      ros2 action send_goal /compute_path_to_pose on rmw_cerulion must be
-#      accepted, finish SUCCEEDED and return a path with poses.
+#  10. A planner-only Nav2 setup of four processes: map_server,
+#      planner_server, a lifecycle manager and a static map -> base_link
+#      transform, each under cerulion ros2 run. The lifecycle manager must
+#      report the managed nodes active, and ros2 action send_goal
+#      /compute_path_to_pose on rmw_cerulion must be accepted, finish
+#      SUCCEEDED and return a path with poses. This does not start the
+#      nav2_bringup stack, Gazebo, or a navigation goal.
 #
 # Env:
 #   MAIN_ARCHIVE    file name under /in of cerulion-VERSION-TARGET.tar.gz
@@ -126,12 +128,13 @@ expected_members=$(printf '%s\n' \
     "$humble_stem/LICENSE" \
     "$humble_stem/LICENSE-BSD-3-CLAUSE" \
     "$humble_stem/NOTICE" \
+    "$humble_stem/README.md" \
     "$humble_stem/THIRD-PARTY-LICENSES.md" \
     "$humble_stem/libcerulion_heaphook.so" \
     "$humble_stem/librmw_cerulion.so" | sort)
 actual_members=$(tar tzf "$in/$humble_archive" | sort)
 [ "$actual_members" = "$expected_members" ] ||
-    die "$humble_archive does not hold exactly the library, the heap hook and the license files"
+    die "$humble_archive does not hold exactly the library, the heap hook, the README and the license files"
 for f in cerulion librmw_cerulion.so libcerulion_heaphook.so; do
     [ -f "$main_dir/$f" ] || die "$main_archive does not carry $f"
 done
@@ -546,7 +549,7 @@ printf 'replay verdict %s, log_complete %s, units recorded %s, served %s, replay
 }
 
 # Step 10: a Nav2 planning goal.
-stage="10 nav2 planning goal"
+stage="10 planner-only nav2 path request"
 rm -rf "${HOME:-/root}/.cerulion/ros2"
 nav2_dir="$work/nav2"
 rm -rf "$nav2_dir"
@@ -639,17 +642,17 @@ nav2_poses=$(grep -c '^ *- header:' "$out/nav2-goal.log" || true)
 }
 grep -q '^Goal accepted' "$out/nav2-goal.log" || {
     dump "$out/nav2-goal.log"
-    die "the Nav2 planning goal was not accepted"
+    die "the /compute_path_to_pose request was not accepted"
 }
 grep -q '^Goal finished with status: SUCCEEDED' "$out/nav2-goal.log" || {
     dump "$out/nav2-goal.log" "$out/nav2-planner.log"
-    die "the Nav2 planning goal did not finish with SUCCEEDED"
+    die "the /compute_path_to_pose request did not finish with SUCCEEDED"
 }
 [ "$nav2_poses" -gt 1 ] || {
     dump "$out/nav2-goal.log"
-    die "the Nav2 planning goal returned $nav2_poses poses"
+    die "the /compute_path_to_pose request returned $nav2_poses poses"
 }
-printf 'Nav2 planning goal accepted and SUCCEEDED with %s poses\n' "$nav2_poses" | tee "$out/nav2-result.txt"
+printf 'planner-only Nav2 setup (map_server, planner_server, lifecycle_manager, static tf): /compute_path_to_pose accepted and SUCCEEDED with %s poses\n' "$nav2_poses" | tee "$out/nav2-result.txt"
 for pid in "${nav2_pids[@]}"; do
     stop_ros2 "$pid"
 done
