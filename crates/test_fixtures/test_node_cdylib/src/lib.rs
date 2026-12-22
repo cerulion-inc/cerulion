@@ -413,3 +413,52 @@ impl RetainedOutput {
         Ok(())
     }
 }
+
+/// Test-only helper: create an iceoryx2 publisher using THIS cdylib's own
+/// statically linked copy of `cerulion_core` and `iceoryx2`, keeping the
+/// manager and publisher alive behind the returned opaque handle until
+/// `cerulion_test_drop_iox2_publisher` is called.
+#[no_mangle]
+pub unsafe extern "C" fn cerulion_test_map_iox2_publisher(
+    prefix_out: *mut u8,
+    prefix_cap: usize,
+    prefix_len: *mut usize,
+) -> *mut std::ffi::c_void {
+    if prefix_out.is_null() || prefix_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let pid = std::process::id();
+    let Ok(mgr) = cerulion_core::transport::TransportManager::init(
+        cerulion_core::transport::TransportConfig {
+            node_name: format!("cdylib_shm_probe_{pid}"),
+            ..Default::default()
+        },
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let topic = format!("/shm_advice_cdylib_fail_{pid}");
+    let Ok(publisher) = mgr.create_publisher_simple(
+        &topic,
+        cerulion_core::wire::MaxSliceLen::const_new(64 * 1024),
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let bytes = b"iox2_";
+    let n = bytes.len().min(prefix_cap);
+    // SAFETY: caller supplied a writable buffer of at least `prefix_cap` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), prefix_out, n);
+        *prefix_len = n;
+    }
+    let boxed: Box<dyn std::any::Any> = Box::new((mgr, publisher));
+    Box::into_raw(Box::new(boxed)) as *mut std::ffi::c_void
+}
+
+/// Drop the opaque handle returned by `cerulion_test_map_iox2_publisher`.
+#[no_mangle]
+pub unsafe extern "C" fn cerulion_test_drop_iox2_publisher(ptr: *mut std::ffi::c_void) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` was produced by `cerulion_test_map_iox2_publisher`.
+        drop(unsafe { Box::from_raw(ptr as *mut Box<dyn std::any::Any>) });
+    }
+}

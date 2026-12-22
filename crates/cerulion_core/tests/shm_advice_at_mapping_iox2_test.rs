@@ -205,7 +205,12 @@ fn a_block_a_subscriber_maps_after_its_creation_is_advised() {
     let mut publisher = mgr
         .create_publisher_simple(topic, MaxSliceLen::const_new(1024 * 1024))
         .expect("publisher");
-    publisher.publish_raw(&[7u8; 64]).expect("publish");
+    let total = cerulion_core::wire::WireHeader::SIZE + 8;
+    let mut header = cerulion_core::wire::WireHeader::new(0x889, 1, 1_000);
+    header.total_size = total as u32;
+    let mut frame = vec![7u8; total];
+    header.write_to_buf(&mut frame[..cerulion_core::wire::WireHeader::SIZE]);
+    publisher.publish_raw(&frame).expect("publish");
 
     let before: Vec<usize> = pools(&root.prefix).iter().map(|b| b.start).collect();
     assert!(!before.is_empty(), "the publisher's own blocks are mapped");
@@ -255,5 +260,240 @@ fn dontfork_outcomes_from_the_mapping_reach_the_arm_time_sweep() {
     assert!(
         after.excluded >= before.excluded + (fork_after.excluded - fork_before.excluded),
         "the arm-time sweep includes the fork's outcomes: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+#[cfg(iceoryx2_shm_advice_at_mapping)]
+fn cdylib_mapped_block_dontfork_failure_is_reported_at_arm() {
+    use cerulion_core::state_carrier::sweep_birth_exclusions_at_arm;
+
+    const ENV_CHILD: &str = "CER_SHM_ADVICE_CDYLIB_CHILD";
+
+    if std::env::var_os(ENV_CHILD).is_some() {
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_RET_K: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+        // Fail every madvise(..., MADV_DONTFORK) in this child with EPERM so
+        // the cdylib's mapping-time call and the main process's arm-time pass
+        // both hit a real kernel error without any release-build hook.
+        let filter = [
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 3,
+                k: libc::SYS_madvise as u32,
+            },
+            SockFilter {
+                code: BPF_LD_W_ABS,
+                jt: 0,
+                jf: 0,
+                k: 32,
+            },
+            SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: 0,
+                jf: 1,
+                k: libc::MADV_DONTFORK as u32,
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+            },
+            SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+
+        let cdylib_path = cerulion_core::testing::find_fixture_cdylib("test_node_cdylib");
+        // SAFETY: test_node_cdylib is a workspace cdylib built against this repo.
+        let lib = unsafe { libloading::Library::new(&cdylib_path) }.expect("load test_node_cdylib");
+        type MapFn = unsafe extern "C" fn(*mut u8, usize, *mut usize) -> *mut std::ffi::c_void;
+        type DropFn = unsafe extern "C" fn(*mut std::ffi::c_void);
+        // SAFETY: symbols are exported by test_node_cdylib with matching signatures.
+        let map_fn: libloading::Symbol<'_, MapFn> =
+            unsafe { lib.get(b"cerulion_test_map_iox2_publisher\0") }.expect("map symbol");
+        let drop_fn: libloading::Symbol<'_, DropFn> =
+            unsafe { lib.get(b"cerulion_test_drop_iox2_publisher\0") }.expect("drop symbol");
+
+        // SAFETY: PR_SET_NO_NEW_PRIVS + SECCOMP_MODE_FILTER apply only to this child.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0,
+            "PR_SET_NO_NEW_PRIVS failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &prog as *const SockFprog,
+                    0,
+                    0,
+                )
+            },
+            0,
+            "PR_SET_SECCOMP failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let mut prefix_buf = [0u8; 128];
+        let mut prefix_len = 0usize;
+        // SAFETY: valid writable buffer; handle is dropped below.
+        let handle = unsafe { map_fn(prefix_buf.as_mut_ptr(), prefix_buf.len(), &mut prefix_len) };
+        assert!(
+            !handle.is_null(),
+            "cdylib must map an iceoryx2 publisher even when MADV_DONTFORK fails"
+        );
+        let cdylib_prefix = std::str::from_utf8(&prefix_buf[..prefix_len]).expect("utf8 prefix");
+        assert!(
+            !pools(cdylib_prefix).is_empty(),
+            "cdylib-mapped iceoryx2 blocks must appear in /proc/self/maps"
+        );
+
+        let sweep = sweep_birth_exclusions_at_arm();
+        // SAFETY: handle was returned by map_fn above.
+        unsafe { drop_fn(handle) };
+
+        assert!(
+            sweep.failed >= 1,
+            "main process arm-time sweep must report cdylib MADV_DONTFORK failure, got {sweep:?}"
+        );
+        assert_eq!(
+            sweep.last_errno,
+            libc::EPERM,
+            "arm-time sweep must surface the EPERM from MADV_DONTFORK, got {sweep:?}"
+        );
+        assert!(
+            !sweep.every_attempt_succeeded(),
+            "every_attempt_succeeded must be false when a cdylib block fails, got {sweep:?}"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("cdylib_mapped_block_dontfork_failure_is_reported_at_arm")
+        .arg("--nocapture")
+        .env(ENV_CHILD, "1")
+        .output()
+        .expect("spawn child");
+    assert!(
+        out.status.success(),
+        "cdylib child failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// Measure the arm-time `/proc/self/maps` pass at ~11,000 VMAs.
+/// Ignored in default PR CI so it does not add runtime; run explicitly with
+/// `-- --ignored --exact measure_arm_time_pass_at_11000_mappings --nocapture`.
+#[test]
+#[ignore]
+#[cfg(iceoryx2_shm_advice_at_mapping)]
+fn measure_arm_time_pass_at_11000_mappings() {
+    use cerulion_core::state_carrier::sweep_birth_exclusions_at_arm;
+    use std::time::Instant;
+
+    let root = IsolatedRoot::mint("shmadvbench");
+    let mgr = manager(&root, "shmadvbench");
+    let _pub = mgr
+        .create_publisher_simple("/shm_advice_bench", MaxSliceLen::const_new(64 * 1024))
+        .expect("publisher");
+
+    // Create 11,000 distinct non-mergeable VMAs by alternating protections.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let target_vmas = 11_000usize;
+    let mut maps: Vec<*mut libc::c_void> = Vec::with_capacity(target_vmas);
+    for i in 0..target_vmas {
+        let prot = if i % 2 == 0 {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_WRITE
+        };
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed at {i}");
+        maps.push(p);
+    }
+
+    let vma_count = std::fs::read_to_string("/proc/self/maps")
+        .expect("read /proc/self/maps")
+        .lines()
+        .count();
+    assert!(
+        vma_count >= target_vmas,
+        "expected >= {target_vmas} VMAs, got {vma_count}"
+    );
+
+    // Warm up 2 passes, then measure 25 samples.
+    for _ in 0..2 {
+        let _ = sweep_birth_exclusions_at_arm();
+    }
+    let samples = 25usize;
+    let mut durations_us = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let t0 = Instant::now();
+        let sweep = sweep_birth_exclusions_at_arm();
+        let dt_us = t0.elapsed().as_micros();
+        assert!(sweep.excluded > 0, "must exclude iceoryx2 blocks");
+        durations_us.push(dt_us);
+    }
+
+    for p in maps {
+        unsafe {
+            libc::munmap(p, page_size);
+        }
+    }
+
+    durations_us.sort_unstable();
+    let median_us = durations_us[samples / 2];
+    let worst_us = *durations_us.last().unwrap();
+    let min_us = *durations_us.first().unwrap();
+    println!(
+        "ARM_SWEEP_BENCH vma_count={vma_count} samples={samples} min_us={min_us} median_us={median_us} worst_us={worst_us}"
     );
 }

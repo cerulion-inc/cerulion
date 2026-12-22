@@ -367,18 +367,27 @@ fn record_birth_exclusion(outcome: ExclusionOutcome) {
 /// Callers that want a WINDOW rather than a lifetime take two snapshots.
 pub fn sweep_birth_exclusions_at_arm() -> ForkExclusionSweep {
     use std::sync::atomic::Ordering::Relaxed;
+    // Built against the iceoryx2 fork that excludes each shared memory block
+    // from `fork` inheritance as it is mapped, run one `/proc/self/maps` pass
+    // here (off the tick path, once at arm) so blocks mapped by any other
+    // linked copy of iceoryx2 in this process (under any prefix) are also
+    // excluded and any failure reaches this process's ledger before it is read.
+    #[cfg(all(
+        iceoryx2_shm_advice_at_mapping,
+        any(target_os = "linux", target_os = "android")
+    ))]
+    {
+        crate::transport::shm_guard::exclude_all_iceoryx2_shm_at_arm();
+    }
     let mut sweep = ForkExclusionSweep {
         excluded: BIRTH_EXCLUDED.load(Relaxed),
         unsupported: BIRTH_UNSUPPORTED.load(Relaxed),
         failed: BIRTH_FAILED.load(Relaxed),
         last_errno: BIRTH_LAST_ERRNO.load(Relaxed),
     };
-    // Built against the iceoryx2 fork that excludes each shared memory block
-    // from `fork` inheritance as it is mapped, those `MADV_DONTFORK` calls are
-    // made inside the fork, not through `exclude_at_birth`. Their outcomes,
-    // failures included, are added here so the arm-time check still sees every
-    // attempt on an iceoryx2 block. Linux and Android only: elsewhere the fork
-    // advises nothing and the create-time scan still calls `exclude_at_birth`.
+    // Add the fork's mapping-time outcomes from this linked copy so a block
+    // that failed at mapping and later succeeded in the arm-time pass still
+    // leaves `failed >= 1` and `every_attempt_succeeded() == false`.
     #[cfg(all(
         iceoryx2_shm_advice_at_mapping,
         any(target_os = "linux", target_os = "android")
@@ -387,7 +396,7 @@ pub fn sweep_birth_exclusions_at_arm() -> ForkExclusionSweep {
         let from_fork = iceoryx2_bb_posix::memory_mapping::shared_memory_dontfork_outcomes();
         sweep.excluded = sweep.excluded.saturating_add(from_fork.excluded);
         sweep.failed = sweep.failed.saturating_add(from_fork.failed);
-        if from_fork.failed > 0 {
+        if from_fork.failed > 0 && sweep.last_errno == 0 {
             sweep.last_errno = from_fork.last_errno;
         }
     }

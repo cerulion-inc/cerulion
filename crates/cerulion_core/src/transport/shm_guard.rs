@@ -429,11 +429,70 @@ fn should_warn_scan_anomaly(site: PoolAdviseSite, found: usize) -> bool {
     matches!(site, PoolAdviseSite::Publisher) && found == 0
 }
 
+#[cfg(all(
+    iceoryx2_shm_advice_at_mapping,
+    any(target_os = "linux", target_os = "android")
+))]
+static LAST_SEEN_FORK_DONTFORK_FAILED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Compare the fork's failed `MADV_DONTFORK` count against `last_seen`.
+/// When it grew, advance `last_seen` atomically so concurrent port creations
+/// log one growth once, and emit the fork-exclusion warning at `warn` level.
+#[cfg(all(
+    unix,
+    any(
+        test,
+        all(
+            iceoryx2_shm_advice_at_mapping,
+            any(target_os = "linux", target_os = "android")
+        )
+    )
+))]
+fn warn_if_fork_dontfork_failed(
+    last_seen: &std::sync::atomic::AtomicU32,
+    failed: u32,
+    last_errno: i32,
+) -> bool {
+    let prev = last_seen.fetch_max(failed, std::sync::atomic::Ordering::Relaxed);
+    if failed > prev {
+        tracing::warn!(
+            mapping = crate::state_carrier::ForkExcludedMapping::IceoryxPool.label(),
+            errno = last_errno,
+            "could NOT exclude a mapping from fork inheritance; a capture child \
+             that reads it would see live, torn bytes instead of faulting"
+        );
+        return true;
+    }
+    false
+}
+
+#[cfg(all(
+    iceoryx2_shm_advice_at_mapping,
+    any(target_os = "linux", target_os = "android")
+))]
+fn check_fork_dontfork_failures_and_warn() {
+    let outcomes = iceoryx2_bb_posix::memory_mapping::shared_memory_dontfork_outcomes();
+    warn_if_fork_dontfork_failed(
+        &LAST_SEEN_FORK_DONTFORK_FAILED,
+        outcomes.failed,
+        outcomes.last_errno,
+    );
+}
+
+#[cfg(all(
+    not(iceoryx2_shm_advice_at_mapping),
+    any(target_os = "linux", target_os = "android")
+))]
+fn check_fork_dontfork_failures_and_warn() {}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &str) {
     // The iceoryx2 fork advises each shared memory block as it is mapped,
-    // so this scan has nothing left to do.
+    // so this scan has nothing left to do. Still surface any new fork-exclusion
+    // failure recorded by this linked copy of iceoryx2.
     if cfg!(iceoryx2_shm_advice_at_mapping) {
+        check_fork_dontfork_failures_and_warn();
         return;
     }
     // The local (in-process) transport maps no shared-memory pools at all, so
@@ -539,6 +598,130 @@ pub(crate) fn advise_shm_pools_no_hugepage(site: PoolAdviseSite, shm_prefix: &st
 /// platforms; both are irrelevant off Linux and Android.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn advise_shm_pools_no_hugepage(_site: PoolAdviseSite, _shm_prefix: &str) {}
+
+/// Suffixes iceoryx2 appends to its POSIX shared-memory objects (matches
+/// `iceoryx2::config::Service` defaults plus the CAL `SharedMemory` default).
+/// Cerulion's own state ring (`/dev/shm/cer_rg_<hex>`) has no such suffix, so
+/// matching these excludes every iceoryx2 block under ANY prefix without ever
+/// touching the state ring.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+const ICEORYX2_SHM_SUFFIXES: &[&str] = &[
+    ".data",
+    ".dynamic",
+    ".connection",
+    ".event",
+    ".blackboard_mgmt",
+    ".blackboard_data",
+    ".shm",
+];
+
+#[cfg(all(
+    iceoryx2_shm_advice_at_mapping,
+    any(target_os = "linux", target_os = "android")
+))]
+fn iceoryx2_shm_dir() -> std::borrow::Cow<'static, str> {
+    #[cfg(target_os = "linux")]
+    {
+        std::borrow::Cow::Borrowed("/dev/shm/")
+    }
+    #[cfg(target_os = "android")]
+    {
+        let dir = std::env::var("CERULION_SHM_DIR")
+            .ok()
+            .filter(|v| v.starts_with('/') && !v.split('/').any(|c| c == ".."))
+            .or_else(|| {
+                std::env::var("TMPDIR")
+                    .ok()
+                    .filter(|v| v.starts_with('/') && !v.split('/').any(|c| c == ".."))
+                    .map(|t| format!("{}/cerulion-shm", t.trim_end_matches('/')))
+            })
+            .unwrap_or_else(|| "/data/local/tmp/cerulion-shm".to_string());
+        if dir.ends_with('/') {
+            std::borrow::Cow::Owned(dir)
+        } else {
+            std::borrow::Cow::Owned(format!("{dir}/"))
+        }
+    }
+}
+
+/// Parse every `MAP_SHARED` iceoryx2 shared-memory VMA in `maps_contents`
+/// under `shm_dir`, regardless of `global.prefix` or which linked copy of
+/// iceoryx2 mapped it. Pure helper (no I/O) so unit tests can pin it directly.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+pub(crate) fn all_iceoryx2_shm_vma_ranges_in_dir(
+    maps_contents: &str,
+    shm_dir: &str,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for line in maps_contents.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else {
+            continue;
+        };
+        let Some(perms) = fields.next() else {
+            continue;
+        };
+        if !perms.ends_with('s') {
+            continue;
+        }
+        if fields.by_ref().take(3).count() < 3 {
+            continue;
+        }
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        if !path.starts_with(shm_dir) {
+            continue;
+        }
+        if !ICEORYX2_SHM_SUFFIXES.iter().any(|suf| path.ends_with(suf)) {
+            continue;
+        }
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        if start >= end {
+            continue;
+        }
+        ranges.push((start, end));
+    }
+    ranges
+}
+
+/// Once-at-arm pass over `/proc/self/maps`: call `exclude_at_birth` on every
+/// iceoryx2 shared-memory block mapped in this process (any prefix, whichever
+/// linked library mapped it) before the arm-time ledger is read.
+#[cfg(all(
+    iceoryx2_shm_advice_at_mapping,
+    any(target_os = "linux", target_os = "android")
+))]
+pub(crate) fn exclude_all_iceoryx2_shm_at_arm() {
+    if cfg!(feature = "local-transport") {
+        return;
+    }
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    let dir = iceoryx2_shm_dir();
+    let ranges = all_iceoryx2_shm_vma_ranges_in_dir(&maps, &dir);
+    for (start, end) in ranges {
+        // SAFETY: each range comes from our own current `/proc/self/maps`.
+        // `MADV_DONTFORK` is non-destructive; any failure is recorded in the
+        // birth ledger and logged by `exclude_at_birth`.
+        unsafe {
+            crate::state_carrier::exclude_at_birth(
+                start as *mut libc::c_void,
+                end - start,
+                crate::state_carrier::ForkExcludedMapping::IceoryxPool,
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -852,6 +1035,131 @@ zzzz-yyyy rw-s 00000000 00:1f 11111    /dev/shm/iox2_bad
             shm_vma_ranges(maps, "iox2_"),
             Vec::<(usize, usize)>::new(),
             "a hardcoded default marker misses it (the custom-prefix regression)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_dontfork_failure_warning_logs_once_per_growth_and_is_race_safe() {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Barrier, Mutex,
+        };
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct Capture(Arc<Mutex<Vec<(Level, String)>>>);
+
+        struct MsgVisitor(String);
+        impl Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+
+        impl Subscriber for Capture {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = MsgVisitor(String::new());
+                event.record(&mut visitor);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Capture(Arc::clone(&events));
+        let last_seen = Arc::new(AtomicU32::new(0));
+
+        tracing::subscriber::with_default(subscriber, || {
+            // No failures -> logs nothing.
+            assert!(!warn_if_fork_dontfork_failed(&last_seen, 0, 0));
+            assert!(events.lock().unwrap().is_empty());
+
+            // First growth (0 -> 1) -> logs once with exact text and WARN level.
+            assert!(warn_if_fork_dontfork_failed(&last_seen, 1, libc::EPERM));
+            {
+                let guard = events.lock().unwrap();
+                assert_eq!(guard.len(), 1);
+                assert_eq!(guard[0].0, Level::WARN);
+                assert_eq!(
+                    guard[0].1,
+                    "could NOT exclude a mapping from fork inheritance; a capture child that reads it would see live, torn bytes instead of faulting"
+                );
+            }
+
+            // No growth (still 1) -> logs nothing.
+            assert!(!warn_if_fork_dontfork_failed(&last_seen, 1, libc::EPERM));
+            assert_eq!(events.lock().unwrap().len(), 1);
+        });
+
+        // Concurrent port creations seeing one growth (1 -> 2) -> exactly one thread logs.
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let logged = Arc::new(AtomicU32::new(0));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let last_seen = Arc::clone(&last_seen);
+                let logged = Arc::clone(&logged);
+                let events = Arc::clone(&events);
+                std::thread::spawn(move || {
+                    let sub = Capture(events);
+                    tracing::subscriber::with_default(sub, || {
+                        barrier.wait();
+                        if warn_if_fork_dontfork_failed(&last_seen, 2, libc::ENOMEM) {
+                            logged.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(logged.load(Ordering::Relaxed), 1);
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn arm_time_iceoryx2_scan_matches_any_prefix_and_skips_state_ring() {
+        let maps = "\
+7f0000001000-7f0000003000 rw-s 00000000 00:1f 101    /dev/shm/iox2_abc.data
+7f0000004000-7f0000006000 rw-s 00000000 00:1f 102    /dev/shm/cer_p_deadbeef_svc.connection
+7f0000007000-7f0000009000 rw-s 00000000 00:1f 103    /dev/shm/otherlib_custom.dynamic (deleted)
+7f000000a000-7f000000c000 rw-s 00000000 00:1f 104    /dev/shm/cer_rg_0123456789abcdef
+7f000000d000-7f000000f000 rw-p 00000000 00:1f 105    /dev/shm/iox2_private.data
+55a000000000-55a000021000 rw-p 00000000 00:00 0      [heap]
+";
+        assert_eq!(
+            all_iceoryx2_shm_vma_ranges_in_dir(maps, "/dev/shm/"),
+            vec![
+                (0x7f0000001000, 0x7f0000003000),
+                (0x7f0000004000, 0x7f0000006000),
+                (0x7f0000007000, 0x7f0000009000),
+            ],
+            "must match iceoryx2 segments under any prefix (including deleted) and skip state ring and private maps"
         );
     }
 }
