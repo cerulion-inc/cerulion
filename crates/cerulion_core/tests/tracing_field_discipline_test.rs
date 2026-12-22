@@ -575,7 +575,8 @@ const DECLARED_SITES: &[Declared] = &[
             "{text}#bf0d7d04",
         ],
         reason: "PASS-THROUGH: `report_publish_failure` logs `fallback`, one of \
-                 the constant texts `publish failed` or `SHM loan failed` the \
+                 the constant texts `publish failed`, `SHM loan failed` or \
+                 `serialized publish failed` the \
                  publish paths logged before, when a publish fails for any \
                  reason other than the slice ceiling; on a ceiling refusal it \
                  logs `text`, the whole over-ceiling paragraph that names the \
