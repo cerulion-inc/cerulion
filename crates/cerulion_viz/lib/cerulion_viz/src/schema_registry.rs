@@ -27,7 +27,11 @@ use cerulion_core::codegen::{
     parse_rosmsg, resolve_fixed_nested, FieldType, FrameValue, FrameWalker, MessageSchema,
     WalkError,
 };
+use cerulion_core::wire::WireHeader;
 use cerulion_core::{SchemaDoc, SchemaEncoding};
+
+/// Schema hash recipes accepted by the live viewer.
+pub const SUPPORTED_SCHEMA_HASH_RECIPES: &[u32] = &[3, 4];
 
 /// The env var naming the bridge's mapping-config file. A LITERAL mirror of
 /// `dds_bridge`'s `config::CONFIG_ENV` (this support lib cannot depend on the
@@ -134,8 +138,24 @@ pub struct Recipe3Table {
 impl Recipe3Table {
     /// Build a recipe-3 lookup table from already-resolved schemas.
     pub fn from_resolved(resolved: &BTreeMap<String, MessageSchema>) -> Self {
+        Self::from_resolved_excluding(resolved, &BTreeSet::new())
+    }
+
+    /// Build a recipe-3 lookup table from already-resolved schemas, excluding
+    /// any schema name in `excluded` (e.g. types for which the viewer has seen
+    /// two differing parsed definitions, or any type containing one).
+    pub fn from_resolved_excluding(
+        resolved: &BTreeMap<String, MessageSchema>,
+        excluded: &BTreeSet<String>,
+    ) -> Self {
+        if !SUPPORTED_SCHEMA_HASH_RECIPES.contains(&3) {
+            return Self::default();
+        }
         let mut entries = Vec::with_capacity(resolved.len());
         for (qname, schema) in resolved {
+            if excluded.contains(qname) {
+                continue;
+            }
             if let Ok(r3) = schema.checked_schema_hash_recipe3() {
                 entries.push((r3, qname.clone()));
             }
@@ -207,15 +227,17 @@ impl VizWalker {
     /// Build a [`VizWalker`] from a raw schema list (last-insert-wins on name
     /// collision, matching [`FrameWalker::new`]).
     pub fn from_schemas(schemas: Vec<MessageSchema>) -> Self {
-        Self::from_schemas_with_overridden(schemas, &BTreeSet::new())
+        Self::from_schemas_with_overridden(schemas, &[], &BTreeSet::new())
     }
 
     fn from_schemas_with_overridden(
         schemas: Vec<MessageSchema>,
+        historical_schemas: &[MessageSchema],
         overridden: &BTreeSet<String>,
     ) -> Self {
         let resolved = resolved_winners(&schemas);
-        let recipe3 = Recipe3Table::from_resolved(&resolved);
+        let conflicted = compute_conflicted_closure(&schemas, historical_schemas, &resolved);
+        let recipe3 = Recipe3Table::from_resolved_excluding(&resolved, &conflicted);
         let builtin_only_closure = compute_builtin_only_closure(&resolved, overridden);
         let walker = finish_walker(schemas);
         Self {
@@ -247,8 +269,20 @@ impl VizWalker {
 
     /// Build a [`VizWalker`] over built-ins plus store dirs plus robot-served docs.
     pub fn with_store_and_docs(msg_dirs: &[PathBuf], docs: &[SchemaDoc]) -> Self {
+        Self::with_store_docs_and_history(msg_dirs, docs, &[])
+    }
+
+    /// Build a [`VizWalker`] over built-ins plus store dirs plus active `docs`,
+    /// also accounting for `historical_docs` (previously replaced or refused
+    /// built-in-shadowing definitions) when invalidating conflicting recipe-3 types.
+    pub fn with_store_docs_and_history(
+        msg_dirs: &[PathBuf],
+        docs: &[SchemaDoc],
+        historical_docs: &[SchemaDoc],
+    ) -> Self {
         let (schemas, overridden) = collect_schemas_with_store_and_docs(msg_dirs, docs);
-        Self::from_schemas_with_overridden(schemas, &overridden)
+        let historical_schemas = parse_msg_docs(historical_docs);
+        Self::from_schemas_with_overridden(schemas, &historical_schemas, &overridden)
     }
 
     /// Build a [`VizWalker`] from [`BRIDGE_CONFIG_ENV`].
@@ -258,11 +292,20 @@ impl VizWalker {
 
     /// Build a [`VizWalker`] from [`BRIDGE_CONFIG_ENV`] plus robot-served docs.
     pub fn from_bridge_config_env_with_docs(docs: &[SchemaDoc]) -> Self {
+        Self::from_bridge_config_env_with_docs_and_history(docs, &[])
+    }
+
+    /// Build a [`VizWalker`] from [`BRIDGE_CONFIG_ENV`] plus active `docs` and
+    /// `historical_docs` (previously replaced or built-in-shadowing definitions).
+    pub fn from_bridge_config_env_with_docs_and_history(
+        docs: &[SchemaDoc],
+        historical_docs: &[SchemaDoc],
+    ) -> Self {
         let dirs = match std::env::var(BRIDGE_CONFIG_ENV) {
             Ok(path) => bridge_config_msg_dirs(Path::new(&path)),
             Err(_) => Vec::new(),
         };
-        Self::with_store_and_docs(&dirs, docs)
+        Self::with_store_docs_and_history(&dirs, docs, historical_docs)
     }
 
     /// Borrow the underlying recipe-4 [`FrameWalker`].
@@ -275,8 +318,9 @@ impl VizWalker {
         &self.recipe3
     }
 
-    /// Decode `frame` using recipe 4 first, falling back to [`Recipe3Table`]
-    /// name-based decoding only when recipe 4 reports `UnknownSchemaHash`.
+    /// Decode `frame` using [`SUPPORTED_SCHEMA_HASH_RECIPES`]: tries recipe 4
+    /// first, falling back to [`Recipe3Table`] name-based decoding only when
+    /// recipe 4 reports `UnknownSchemaHash`.
     pub fn walk_by_hash<'a>(&self, frame: &'a [u8]) -> Result<FrameValue<'a>, WalkError> {
         walk_with_recipe3(&self.walker, Some(&self.recipe3), frame)
     }
@@ -284,9 +328,18 @@ impl VizWalker {
     /// Resolve a wire hash to its qualified schema name, checking recipe 4 first
     /// and falling back to the unambiguous recipe-3 table.
     pub fn schema_name_for_hash(&self, hash: u64) -> Option<&str> {
-        self.walker
-            .schema_name_for_hash(hash)
-            .or_else(|| self.recipe3.name_for_hash(hash))
+        let r4 = if SUPPORTED_SCHEMA_HASH_RECIPES.contains(&4) {
+            self.walker.schema_name_for_hash(hash)
+        } else {
+            None
+        };
+        r4.or_else(|| {
+            if SUPPORTED_SCHEMA_HASH_RECIPES.contains(&3) {
+                self.recipe3.name_for_hash(hash)
+            } else {
+                None
+            }
+        })
     }
 
     /// Current (recipe 4) hash for `qualified_name`.
@@ -296,6 +349,9 @@ impl VizWalker {
 
     /// Unambiguous recipe-3 hash for `qualified_name`.
     pub fn recipe3_hash_for(&self, qualified_name: &str) -> Option<u64> {
+        if !SUPPORTED_SCHEMA_HASH_RECIPES.contains(&3) {
+            return None;
+        }
         self.recipe3.hash_for_name(qualified_name)
     }
 
@@ -349,25 +405,215 @@ impl VizWalker {
     }
 }
 
-/// Shared decode helper: tries recipe 4 via [`FrameWalker::walk_by_hash`] first
-/// (zero extra work on current-recipe frames), and falls back to `recipe3`
-/// name-based decoding via [`FrameWalker::walk`] only on `UnknownSchemaHash`.
+/// Shared decode helper: decodes `frame` accepting only the hash recipes listed
+/// in [`SUPPORTED_SCHEMA_HASH_RECIPES`]. Tries recipe 4 via
+/// [`FrameWalker::walk_by_hash`] first (zero extra work on current-recipe
+/// frames), and falls back to `recipe3` name-based decoding via
+/// [`FrameWalker::walk`] only on `UnknownSchemaHash`.
 pub fn walk_with_recipe3<'a>(
     walker: &FrameWalker,
     recipe3: Option<&Recipe3Table>,
     frame: &'a [u8],
 ) -> Result<FrameValue<'a>, WalkError> {
-    match walker.walk_by_hash(frame) {
-        Ok(fv) => Ok(fv),
-        Err(WalkError::UnknownSchemaHash(hash)) => {
-            if let Some(qname) = recipe3.and_then(|t| t.name_for_hash(hash)) {
-                walker.walk(qname, frame)
-            } else {
-                Err(WalkError::UnknownSchemaHash(hash))
+    walk_with_recipes(walker, recipe3, SUPPORTED_SCHEMA_HASH_RECIPES, frame)
+}
+
+/// Decode `frame` accepting only the hash recipes listed in `recipes`.
+pub fn walk_with_recipes<'a>(
+    walker: &FrameWalker,
+    recipe3: Option<&Recipe3Table>,
+    recipes: &[u32],
+    frame: &'a [u8],
+) -> Result<FrameValue<'a>, WalkError> {
+    let unknown_hash = if recipes.contains(&4) {
+        match walker.walk_by_hash(frame) {
+            Ok(fv) => return Ok(fv),
+            Err(WalkError::UnknownSchemaHash(hash)) => hash,
+            Err(e) => return Err(e),
+        }
+    } else {
+        let Some(header) = WireHeader::read_from_buf(frame) else {
+            return Err(WalkError::FrameTooShort {
+                need: WireHeader::SIZE,
+                have: frame.len(),
+            });
+        };
+        header.schema_hash
+    };
+    if recipes.contains(&3) {
+        if let Some(qname) = recipe3.and_then(|t| t.name_for_hash(unknown_hash)) {
+            return walker.walk(qname, frame);
+        }
+    }
+    Err(WalkError::UnknownSchemaHash(unknown_hash))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonicalFieldType {
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    String,
+    Bytes,
+    StringFixed(usize),
+    FixedArray(Box<CanonicalFieldType>, usize),
+    DynamicArray(Box<CanonicalFieldType>),
+    Nested(String),
+}
+
+fn canonical_field_type(ft: &FieldType, owner_pkg: Option<&str>) -> CanonicalFieldType {
+    match ft {
+        FieldType::Bool => CanonicalFieldType::Bool,
+        FieldType::I8 => CanonicalFieldType::I8,
+        FieldType::U8 => CanonicalFieldType::U8,
+        FieldType::I16 => CanonicalFieldType::I16,
+        FieldType::U16 => CanonicalFieldType::U16,
+        FieldType::I32 => CanonicalFieldType::I32,
+        FieldType::U32 => CanonicalFieldType::U32,
+        FieldType::I64 => CanonicalFieldType::I64,
+        FieldType::U64 => CanonicalFieldType::U64,
+        FieldType::F32 => CanonicalFieldType::F32,
+        FieldType::F64 => CanonicalFieldType::F64,
+        FieldType::String => CanonicalFieldType::String,
+        FieldType::Bytes => CanonicalFieldType::Bytes,
+        FieldType::StringFixed(n) => CanonicalFieldType::StringFixed(*n),
+        FieldType::FixedArray {
+            element_type,
+            length,
+        } => CanonicalFieldType::FixedArray(
+            Box::new(canonical_field_type(element_type, owner_pkg)),
+            *length,
+        ),
+        FieldType::DynamicArray { element_type } => CanonicalFieldType::DynamicArray(Box::new(
+            canonical_field_type(element_type, owner_pkg),
+        )),
+        FieldType::Nested {
+            schema_name,
+            package,
+            ..
+        } => {
+            let pkg = package.as_deref().or(owner_pkg);
+            let q = match pkg {
+                Some(p) => format!("{p}/{schema_name}"),
+                None => schema_name.clone(),
+            };
+            CanonicalFieldType::Nested(q)
+        }
+    }
+}
+
+fn canonical_schema_signature(schema: &MessageSchema) -> Vec<(String, CanonicalFieldType)> {
+    let owner_pkg = schema.package.as_deref();
+    schema
+        .fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                canonical_field_type(&f.field_type, owner_pkg),
+            )
+        })
+        .collect()
+}
+
+fn nested_deps_of(schema: &MessageSchema) -> Vec<String> {
+    let owner_pkg = schema.package.as_deref();
+    let mut deps = Vec::new();
+    for field in &schema.fields {
+        let mut ft = &field.field_type;
+        while let FieldType::FixedArray { element_type, .. }
+        | FieldType::DynamicArray { element_type } = ft
+        {
+            ft = element_type;
+        }
+        if let FieldType::Nested {
+            schema_name,
+            package,
+            ..
+        } = ft
+        {
+            let pkg = package.as_deref().or(owner_pkg);
+            let q = match pkg {
+                Some(p) => format!("{p}/{schema_name}"),
+                None => schema_name.clone(),
+            };
+            deps.push(q);
+        }
+    }
+    deps
+}
+
+/// Find every schema name for which the viewer has seen two differing parsed
+/// definitions (across built-ins, store, active docs, and historical/replaced or
+/// refused built-in-shadowing docs), plus every type that contains any of them
+/// directly or transitively.
+fn compute_conflicted_closure(
+    active_schemas: &[MessageSchema],
+    historical_schemas: &[MessageSchema],
+    resolved: &BTreeMap<String, MessageSchema>,
+) -> BTreeSet<String> {
+    let mut first_sig: BTreeMap<String, Vec<(String, CanonicalFieldType)>> = BTreeMap::new();
+    let mut conflicted: BTreeSet<String> = BTreeSet::new();
+    let mut contained_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for schema in active_schemas.iter().chain(historical_schemas.iter()) {
+        let qname = schema.qualified_name();
+        let sig = canonical_schema_signature(schema);
+        match first_sig.get(&qname) {
+            None => {
+                first_sig.insert(qname.clone(), sig);
+            }
+            Some(prev) if prev != &sig => {
+                conflicted.insert(qname.clone());
+            }
+            Some(_) => {}
+        }
+        for dep in nested_deps_of(schema) {
+            contained_by.entry(dep).or_default().insert(qname.clone());
+        }
+    }
+    for (qname, schema) in resolved {
+        for dep in nested_deps_of(schema) {
+            contained_by.entry(dep).or_default().insert(qname.clone());
+        }
+    }
+
+    let mut queue: Vec<String> = conflicted.iter().cloned().collect();
+    while let Some(name) = queue.pop() {
+        if let Some(parents) = contained_by.get(&name) {
+            for parent in parents {
+                if conflicted.insert(parent.clone()) {
+                    queue.push(parent.clone());
+                }
             }
         }
-        Err(e) => Err(e),
     }
+    conflicted
+}
+
+fn parse_msg_docs(docs: &[SchemaDoc]) -> Vec<MessageSchema> {
+    let mut out = Vec::new();
+    for doc in docs {
+        if doc.encoding != SchemaEncoding::Msg {
+            continue;
+        }
+        let (pkg, ty) = match doc.qualified.split_once('/') {
+            Some((p, t)) => (Some(p), t),
+            None => (None, doc.qualified.as_str()),
+        };
+        if let Ok(schema) = parse_rosmsg(&doc.text, ty, pkg) {
+            out.push(schema);
+        }
+    }
+    out
 }
 
 fn resolved_winners(schemas: &[MessageSchema]) -> BTreeMap<String, MessageSchema> {

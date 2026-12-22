@@ -14,7 +14,9 @@ use cerulion_core::message::ShmMessage;
 use cerulion_core::shm_runtime::write_offset_entry;
 use cerulion_core::wire::{MaxPayloadCapacity, StepTag, WireHeader};
 use cerulion_core::{SchemaDoc, SchemaEncoding};
-use cerulion_viz::schema_registry::{Recipe3Table, VizWalker};
+use cerulion_viz::schema_registry::{
+    walk_with_recipes, Recipe3Table, VizWalker, SUPPORTED_SCHEMA_HASH_RECIPES,
+};
 use cerulion_viz::sink::{dispatch_frame_with_viz_walker, SinkState};
 use cerulion_viz::tf::transforms_from_frame_with_viz_walker;
 use native_ros2_messages::builtin_interfaces::TimeSnapshot;
@@ -543,5 +545,194 @@ fn remote_recipe3_verification_refuses_differing_nested_definitions() {
     assert!(
         !walker.verify_remote_recipe3_docs("custom_msgs/Outer", &mismatched_docs),
         "differing nested definition must be refused"
+    );
+}
+
+#[test]
+fn supported_schema_hash_recipes_contains_core_hash_recipe() {
+    assert!(
+        SUPPORTED_SCHEMA_HASH_RECIPES.contains(&cerulion_core::trace::bag::HASH_RECIPE),
+        "SUPPORTED_SCHEMA_HASH_RECIPES must include cerulion_core::trace::bag::HASH_RECIPE"
+    );
+}
+
+#[test]
+fn supported_schema_hash_recipes_decodes_recorded_210_and_220_hashes_and_refuses_unlisted() {
+    // Recorded directly from real Cerulion 2.1.0 (recipe 3) and 2.2.0 (recipe 4)
+    // publishers for `sensor_msgs/Imu` — written as numeric literals, not computed
+    // by the code under test.
+    const IMU_HASH_2_1_0_RECIPE_3: u64 = 0xA993_49E4_F040_BA93;
+    const IMU_HASH_2_2_0_RECIPE_4: u64 = 0x9601_8018_53CD_9E4A;
+    const UNLISTED_RECIPE_HASH: u64 = 0x1111_2222_3333_4444;
+
+    let walker = VizWalker::builtin();
+    let snap = ImuSnapshot {
+        header: header_bytes(42, "imu_recorded"),
+        orientation: QuaternionSnapshot {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        linear_acceleration: Vector3Snapshot {
+            x: 0.25,
+            y: -0.5,
+            z: 9.81,
+        },
+        ..Default::default()
+    };
+
+    for &recipe in SUPPORTED_SCHEMA_HASH_RECIPES {
+        let recorded_hash = match recipe {
+            3 => IMU_HASH_2_1_0_RECIPE_3,
+            4 => IMU_HASH_2_2_0_RECIPE_4,
+            other => panic!("unexpected recipe {other} in SUPPORTED_SCHEMA_HASH_RECIPES"),
+        };
+        let frame =
+            frame_with_hash::<Imu>(recorded_hash, |w| w.write_from_snapshot(&snap).unwrap());
+        let fv = walker
+            .walk_by_hash(&frame)
+            .unwrap_or_else(|e| panic!("recipe {recipe} must decode recorded Imu frame: {e:?}"));
+        let hdr = as_nested(field(&fv, "header"));
+        assert_eq!(as_str(field(hdr, "frame_id")), "imu_recorded");
+        assert_eq!(as_i32(field(as_nested(field(hdr, "stamp")), "sec")), 42);
+        let lin = as_nested(field(&fv, "linear_acceleration"));
+        assert!((as_f64(field(lin, "z")) - 9.81).abs() < 1e-9);
+    }
+
+    // A hash from an unlisted recipe is refused.
+    let unlisted_frame = frame_with_hash::<Imu>(UNLISTED_RECIPE_HASH, |w| {
+        w.write_from_snapshot(&snap).unwrap()
+    });
+    assert!(matches!(
+        walker.walk_by_hash(&unlisted_frame),
+        Err(WalkError::UnknownSchemaHash(h)) if h == UNLISTED_RECIPE_HASH
+    ));
+
+    // Excluding recipe 3 from the accepted recipe list refuses the recorded 2.1.0 hash.
+    let r3_frame = frame_with_hash::<Imu>(IMU_HASH_2_1_0_RECIPE_3, |w| {
+        w.write_from_snapshot(&snap).unwrap()
+    });
+    assert!(matches!(
+        walk_with_recipes(
+            walker.frame_walker(),
+            Some(walker.recipe3_table()),
+            &[4],
+            &r3_frame
+        ),
+        Err(WalkError::UnknownSchemaHash(h)) if h == IMU_HASH_2_1_0_RECIPE_3
+    ));
+}
+
+#[test]
+fn conflicting_nested_definition_invalidates_recipe3_and_identical_or_comment_reoffer_keeps_it() {
+    let info_v1 = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "string label\nfloat64 score\n".to_string(),
+        deps: Vec::new(),
+    };
+    let info_v1_comments = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "# comment added\nstring label   # inline comment\n\nfloat64 score\n".to_string(),
+        deps: Vec::new(),
+    };
+    let info_v2 = SchemaDoc {
+        qualified: "my_msgs/Info".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "string label\nfloat64 score\nfloat64 confidence\n".to_string(),
+        deps: Vec::new(),
+    };
+    let track = SchemaDoc {
+        qualified: "my_msgs/Track".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "my_msgs/Info info\nint32 id\n".to_string(),
+        deps: vec!["my_msgs/Info".to_string()],
+    };
+
+    // Baseline: only v1 seen -> recipe 3 hash for Track is present.
+    let w_v1 = VizWalker::with_store_and_docs(&[], &[info_v1.clone(), track.clone()]);
+    let track_r3 = w_v1.recipe3_hash_for("my_msgs/Track").expect("r3 hash");
+    let track_r4_v1 = w_v1.schema_hash_for("my_msgs/Track").expect("r4 hash");
+
+    // Re-offering exact same definition or comment/spacing variant keeps recipe 3 active.
+    let w_same = VizWalker::with_store_docs_and_history(
+        &[],
+        &[info_v1_comments.clone(), track.clone()],
+        std::slice::from_ref(&info_v1),
+    );
+    assert_eq!(
+        w_same.recipe3_hash_for("my_msgs/Track"),
+        Some(track_r3),
+        "comment/spacing-only difference must NOT invalidate recipe 3"
+    );
+
+    // Replacing Info with v2 (keeping v1 in history) invalidates recipe 3 for BOTH Info and Track,
+    // while recipe 4 for Track (now v2's hash) remains valid.
+    let w_conflict =
+        VizWalker::with_store_docs_and_history(&[], &[info_v2.clone(), track.clone()], &[info_v1]);
+    assert_eq!(
+        w_conflict.recipe3_hash_for("my_msgs/Info"),
+        None,
+        "conflicted nested type must lose recipe 3 hash"
+    );
+    assert_eq!(
+        w_conflict.recipe3_hash_for("my_msgs/Track"),
+        None,
+        "container of conflicted nested type must lose recipe 3 hash"
+    );
+    let track_r4_v2 = w_conflict
+        .schema_hash_for("my_msgs/Track")
+        .expect("recipe 4 remains active");
+    assert_ne!(track_r4_v2, track_r4_v1);
+}
+
+#[test]
+fn conflicting_builtin_header_invalidates_recipe3_imu_but_preserves_recipe4() {
+    let custom_header = SchemaDoc {
+        qualified: "std_msgs/Header".to_string(),
+        encoding: SchemaEncoding::Msg,
+        text: "builtin_interfaces/Time stamp\nstring frame_id\nuint32 extra_seq\n".to_string(),
+        deps: vec!["builtin_interfaces/Time".to_string()],
+    };
+    let walker = VizWalker::with_store_docs_and_history(&[], &[], &[custom_header]);
+    assert_eq!(
+        walker.recipe3_hash_for("std_msgs/Header"),
+        None,
+        "conflicted Header must lose recipe 3 hash"
+    );
+    assert_eq!(
+        walker.recipe3_hash_for("sensor_msgs/Imu"),
+        None,
+        "Imu contains Header so its recipe 3 hash must be invalidated"
+    );
+
+    let r4 = walker
+        .schema_hash_for("sensor_msgs/Imu")
+        .expect("recipe 4 Imu remains active");
+    let snap = ImuSnapshot {
+        header: header_bytes(5, "imu"),
+        linear_acceleration: Vector3Snapshot {
+            x: 0.0,
+            y: 0.0,
+            z: 9.81,
+        },
+        ..Default::default()
+    };
+    let f4 = frame_with_hash::<Imu>(r4, |w| w.write_from_snapshot(&snap).unwrap());
+    assert!(
+        walker.walk_by_hash(&f4).is_ok(),
+        "recipe 4 Imu must still decode"
+    );
+    let f3 = frame_with_hash::<Imu>(0xA993_49E4_F040_BA93, |w| {
+        w.write_from_snapshot(&snap).unwrap()
+    });
+    assert!(
+        matches!(
+            walker.walk_by_hash(&f3),
+            Err(WalkError::UnknownSchemaHash(0xA993_49E4_F040_BA93))
+        ),
+        "recipe 3 Imu must be refused after Header conflict"
     );
 }

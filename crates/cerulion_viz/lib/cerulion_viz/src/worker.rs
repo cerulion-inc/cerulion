@@ -1197,11 +1197,13 @@ fn run(
             }
             Some(VizMsg::SwapWalker(new_walker)) => {
                 walker = VizWalker::with_recipe3_table(new_walker, Recipe3Table::default());
+                state.invalidate_schema_memos();
                 tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
                 None
             }
             Some(VizMsg::SwapVizWalker(new_walker)) => {
                 walker = *new_walker;
+                state.invalidate_schema_memos();
                 tracing::debug!("cerulion_viz: viz walker swapped (new schema set installed)");
                 None
             }
