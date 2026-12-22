@@ -584,3 +584,357 @@ fn a_32_byte_header_kept_hash_channel_is_still_checked_during_its_upgrade() {
     }
     assert_eq!(cur.hash_remap_miss_count(), 0);
 }
+
+/// Build a finalized two-chunk uncompressed bag where the first chunk holds a
+/// kept-hash channel with one stray frame and the second chunk holds an inner
+/// record whose declared length runs past the chunk body (a torn chunk inside
+/// a finalized file).
+fn bag_with_torn_second_chunk_after_stray_frame() -> Vec<u8> {
+    let stray = frame(0x0BAD_0BAD_0BAD_0BAD, 2);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = mcap::WriteOptions::new()
+            .compression(None)
+            .use_chunks(true)
+            .create(&mut buf)
+            .unwrap();
+        let schema = w
+            .add_schema("geometry_msgs/Pose", "cerulion", &descriptor(3, POSE, 24))
+            .unwrap();
+        let cid = w
+            .add_channel(schema, "/pose_fixed", "cerulion", &Default::default())
+            .unwrap();
+        // First chunk: good frame + stray frame.
+        w.write_to_known_channel(
+            &mcap::records::MessageHeader {
+                channel_id: cid,
+                sequence: 1,
+                log_time: 10,
+                publish_time: 10,
+            },
+            &frame(POSE, 1),
+        )
+        .unwrap();
+        w.write_to_known_channel(
+            &mcap::records::MessageHeader {
+                channel_id: cid,
+                sequence: 2,
+                log_time: 20,
+                publish_time: 20,
+            },
+            &stray,
+        )
+        .unwrap();
+        w.flush().unwrap();
+
+        // Second chunk: one frame whose inner record length we tear below.
+        w.write_to_known_channel(
+            &mcap::records::MessageHeader {
+                channel_id: cid,
+                sequence: 3,
+                log_time: 30,
+                publish_time: 30,
+            },
+            &frame(POSE, 3),
+        )
+        .unwrap();
+        w.flush().unwrap();
+        w.finish().unwrap();
+    }
+    let mut bytes = buf.into_inner();
+    let summary = mcap::Summary::read(&bytes)
+        .unwrap()
+        .expect("finalized summary");
+    assert_eq!(summary.chunk_indexes.len(), 2, "PRECONDITION: two chunks");
+    let second = &summary.chunk_indexes[1];
+    let chunk_start = second.chunk_start_offset as usize;
+    // Top-level Chunk record: 1-byte opcode (0x06) + 8-byte record len +
+    // Chunk header (8+8+8+4 + 4-byte compression_len + 0-byte compression + 8-byte records_len = 40 bytes).
+    let records_start = chunk_start + 1 + 8 + 40;
+    assert_eq!(
+        bytes[records_start], 0x05,
+        "PRECONDITION: the second chunk starts with a Message record"
+    );
+    // Inflate the inner Message record's length past the end of the second
+    // chunk's body so FrameWalker fails with BagError::Malformed after reading
+    // the first chunk.
+    let torn_len = second.uncompressed_size + 64;
+    bytes[records_start + 1..records_start + 9].copy_from_slice(&torn_len.to_le_bytes());
+    bytes
+}
+
+/// A frame walk that fails on a torn chunk after seeing a stray frame must not
+/// publish or double-count that miss across retries.
+#[test]
+fn a_torn_chunk_after_a_stray_frame_does_not_double_count_across_walks() {
+    let r = BagReader::from_bytes(bag_with_torn_second_chunk_after_stray_frame());
+    r.install_hash_remap(table()).unwrap();
+    assert!(
+        matches!(r.user_frames(), Err(BagError::Malformed { .. })),
+        "first walk fails on the torn second chunk"
+    );
+    assert_eq!(
+        r.hash_remap_miss_count(),
+        0,
+        "failed build publishes nothing"
+    );
+    assert!(
+        matches!(r.user_frames(), Err(BagError::Malformed { .. })),
+        "second walk fails on the same torn second chunk"
+    );
+    assert_eq!(
+        r.hash_remap_miss_count(),
+        0,
+        "repeated failed walks never count misses"
+    );
+}
+
+/// Two threads starting the first frame walk at the same moment must build and
+/// count the miss only once, both for a kept-hash channel and for a
+/// changed-hash channel.
+#[test]
+fn two_threads_starting_the_first_walk_together_count_a_miss_once() {
+    use std::sync::{Arc, Barrier};
+
+    let kept_frames: Vec<Vec<u8>> = std::iter::once(frame(0x0BAD_0BAD_0BAD_0BAD, 1))
+        .chain((0..2000u32).map(|i| frame(POSE, (i % 250) as u8)))
+        .collect();
+    let changed_frames: Vec<Vec<u8>> = std::iter::once(frame(0x0BAD_0BAD_0BAD_0BAD, 1))
+        .chain((0..2000u32).map(|i| frame(POSE_STAMPED_R3, (i % 250) as u8)))
+        .collect();
+    let cases = [
+        (
+            "kept-hash",
+            bag(&[Spec {
+                topic: "/pose_fixed",
+                schema: "geometry_msgs/Pose",
+                recipe: 3,
+                hash: POSE,
+                frames: kept_frames,
+            }]),
+        ),
+        (
+            "changed-hash",
+            bag(&[pose_stamped_spec(3, POSE_STAMPED_R3, changed_frames)]),
+        ),
+    ];
+
+    for (label, bytes) in cases {
+        for round in 0..10 {
+            let r = Arc::new(BagReader::from_bytes(bytes.clone()));
+            r.install_hash_remap(table()).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let r = Arc::clone(&r);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut walk = r.user_frames().unwrap();
+                        let mut count = 0usize;
+                        while walk.next_user_frame().unwrap().is_some() {
+                            count += 1;
+                        }
+                        assert_eq!(count, 2001);
+                        assert_eq!(r.hash_remap_miss_count(), 1);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                r.hash_remap_miss_count(),
+                1,
+                "{label} round {round}: concurrent first walks must count the miss once"
+            );
+        }
+    }
+}
+
+/// A hand-built 32-byte header frame carrying `hash`: 32-byte v1 header
+/// (no step_tag) + 24-byte body = 56 bytes total.
+fn v1_frame(hash: u64, seq: u8) -> Vec<u8> {
+    let mut f = Vec::new();
+    f.extend_from_slice(&hash.to_le_bytes()); // schema_hash
+    f.extend_from_slice(&56u32.to_le_bytes()); // total_size
+    f.extend_from_slice(&56u32.to_le_bytes()); // offset_table_offset
+    f.extend_from_slice(&0u32.to_le_bytes()); // offset_table_count
+    f.extend_from_slice(&[seq, 0, 0, 0]); // sequence
+    f.extend_from_slice(&1000u64.to_le_bytes()); // timestamp_ns
+    f.extend_from_slice(&[seq; 8]);
+    f.extend_from_slice(&[seq + 1; 16]);
+    assert_eq!(f.len(), 56);
+    f
+}
+
+/// A version 1 descriptor (18 bytes, no wire header version), written by hand.
+fn v1_descriptor(recipe: u32, hash: u64, fixed_size: u32) -> Vec<u8> {
+    let mut d = vec![0x01, 0x00];
+    d.extend_from_slice(&recipe.to_le_bytes());
+    d.extend_from_slice(&hash.to_le_bytes());
+    d.extend_from_slice(&fixed_size.to_le_bytes());
+    assert_eq!(d.len(), 18);
+    d
+}
+
+/// A hand-built 32-byte header bag with one stray frame on a kept-hash channel:
+/// good frames upgrade with the kept hash, the stray frame upgrades with its
+/// own hash and is counted once on the walk and once on the stream.
+#[test]
+fn a_32_byte_header_kept_hash_channel_counts_a_stray_frame_during_its_upgrade() {
+    let stray_hash = 0x0BAD_0BAD_0BAD_0BAD;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = mcap::WriteOptions::new()
+            .compression(None)
+            .create(&mut buf)
+            .unwrap();
+        let schema = w
+            .add_schema(
+                "geometry_msgs/Pose",
+                "cerulion",
+                &v1_descriptor(3, POSE, 24),
+            )
+            .unwrap();
+        let cid = w
+            .add_channel(schema, "/pose_fixed", "cerulion", &Default::default())
+            .unwrap();
+        for (i, f) in [
+            v1_frame(POSE, 1),
+            v1_frame(stray_hash, 2),
+            v1_frame(POSE, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            w.write_to_known_channel(
+                &mcap::records::MessageHeader {
+                    channel_id: cid,
+                    sequence: i as u32,
+                    log_time: 10 + i as u64,
+                    publish_time: 10 + i as u64,
+                },
+                &f,
+            )
+            .unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let r = BagReader::from_bytes(buf.into_inner());
+    assert_eq!(r.legacy_wire_header_topics().unwrap(), vec!["/pose_fixed"]);
+    r.install_hash_remap(table()).unwrap();
+    let want = vec![
+        ("/pose_fixed".to_string(), frame(POSE, 1)),
+        ("/pose_fixed".to_string(), frame(stray_hash, 2)),
+        ("/pose_fixed".to_string(), frame(POSE, 3)),
+    ];
+    assert_eq!(walked(&r), want);
+    assert_eq!(
+        r.hash_remap_miss_count(),
+        1,
+        "walk counts the stray frame once"
+    );
+    assert_eq!(walked(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 1, "second walk counts nothing");
+    assert_eq!(streamed(&r), want);
+    assert_eq!(r.hash_remap_miss_count(), 2, "stream counts it again");
+}
+
+thread_local! {
+    static CAPTURED_LOGS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Process-wide `tracing` subscriber that routes events to the calling thread's
+/// capture buffer when one is active. Installing it as the global default once
+/// keeps `tracing`'s callsite interest cache enabled even when other parallel
+/// tests hit the same callsites first.
+struct ThreadLocalSink;
+
+impl tracing::Subscriber for ThreadLocalSink {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
+        tracing::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        CAPTURED_LOGS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(lines) = slot.as_mut() else {
+                return;
+            };
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0.push_str(&format!("{v:?}"));
+                    }
+                }
+            }
+            let mut msg = Msg(String::new());
+            event.record(&mut msg);
+            lines.push(format!("{} {}", event.metadata().level(), msg.0));
+        });
+    }
+    fn enter(&self, _: &tracing::Id) {}
+    fn exit(&self, _: &tracing::Id) {}
+}
+
+fn captured_warnings(f: impl FnOnce()) -> Vec<String> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(ThreadLocalSink);
+    });
+    tracing::callsite::rebuild_interest_cache();
+    CAPTURED_LOGS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    f();
+    let lines = CAPTURED_LOGS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    lines
+        .into_iter()
+        .filter(|l| l.starts_with("WARN "))
+        .collect()
+}
+
+/// The first frame walk must carry its hash-remap repeat-limiter state into
+/// the reader so a later message stream does not re-warn as if the miss were
+/// new.
+#[test]
+fn a_walk_carries_its_repeat_limiter_state_into_a_later_stream() {
+    let stray = frame(0x0BAD_0BAD_0BAD_0BAD, 1);
+    for (topic, schema, hash) in [
+        ("/pose", "geometry_msgs/PoseStamped", POSE_STAMPED_R3),
+        ("/pose_fixed", "geometry_msgs/Pose", POSE),
+    ] {
+        let r = BagReader::from_bytes(bag(&[Spec {
+            topic,
+            schema,
+            recipe: 3,
+            hash,
+            frames: vec![stray.clone()],
+        }]));
+        r.install_hash_remap(table()).unwrap();
+
+        let walk_warns = captured_warnings(|| {
+            assert_eq!(walked(&r).len(), 1);
+        });
+        assert_eq!(
+            walk_warns.len(),
+            1,
+            "{topic}: first walk logs one loud warning"
+        );
+        assert_eq!(r.hash_remap_miss_count(), 1);
+
+        let stream_warns = captured_warnings(|| {
+            assert_eq!(streamed(&r).len(), 1);
+        });
+        assert!(
+            stream_warns.is_empty(),
+            "{topic}: later stream must not repeat the warning; got {stream_warns:?}"
+        );
+        assert_eq!(r.hash_remap_miss_count(), 2);
+    }
+}
