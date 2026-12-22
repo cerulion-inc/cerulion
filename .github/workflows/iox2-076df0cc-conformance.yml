@@ -1,0 +1,79 @@
+name: iceoryx2 076df0cc conformance tests (with f8af8ffb fallback on failure)
+
+on:
+  push:
+    branches: [tmp/iox2-076df0cc-conformance]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  iox2-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cal and core conformance test suites on 076df0cc (and f8af8ffb on failure)
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/logs"
+          LOGS="$GITHUB_WORKSPACE/logs"
+          git clone https://github.com/cerulion-inc/iceoryx2.git /tmp/iox2
+          cd /tmp/iox2
+          git fetch --all --tags -q || true
+          TARGET=076df0cc9f337af084786bc1eca59e8843c654fb
+          git fetch origin "$TARGET" -q || true
+          git checkout "$TARGET"
+          echo "rev=$(git rev-parse HEAD) tree=$(git rev-parse HEAD^{tree})" | tee "$LOGS/meta.txt"
+
+          : > "$LOGS/summary.txt"
+          FAILED=()
+
+          run_suite() {
+            local tag="$1" pkg="$2" tgt="$3"
+            local log="$LOGS/${tag}_${tgt}.log"
+            echo "=== [$tag] $pkg --test $tgt ==="
+            local rc=0
+            timeout 1200 cargo test -p "$pkg" --test "$tgt" > "$log" 2>&1 || rc=$?
+            local res
+            res=$(grep -E "test result:" "$log" | tail -n1 || echo "NO_RESULT")
+            local passed failed
+            passed=$(echo "$res" | sed -nE "s/.* ([0-9]+) passed;.*/\1/p")
+            failed=$(echo "$res" | sed -nE "s/.*; ([0-9]+) failed;.*/\1/p")
+            if [ -z "$passed" ]; then passed=0; fi
+            if [ -z "$failed" ]; then failed=0; fi
+            local ran=$((passed + failed))
+            echo "rev=$tag pkg=$pkg target=$tgt rc=$rc ran=$ran passed=$passed failed=$failed res=$res" | tee -a "$LOGS/summary.txt"
+            if [ "$rc" -ne 0 ] || [ "$ran" -eq 0 ] || [ "$failed" -ne 0 ]; then
+              tail -30 "$log"
+              return 1
+            fi
+            return 0
+          }
+
+          run_suite 076df0cc iceoryx2-cal-conformance-tests iceoryx2-cal-conformance-tests-tests || FAILED+=("iceoryx2-cal-conformance-tests:iceoryx2-cal-conformance-tests-tests")
+          run_suite 076df0cc iceoryx2-conformance-tests iceoryx2-conformance-tests-tests || FAILED+=("iceoryx2-conformance-tests:iceoryx2-conformance-tests-tests")
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "=== Running failed conformance targets on f8af8ffb ===" | tee -a "$LOGS/summary.txt"
+            git fetch origin f8af8ffb -q || true
+            git checkout f8af8ffb
+            git rev-parse HEAD | tee -a "$LOGS/summary.txt"
+            for spec in "${FAILED[@]}"; do
+              pkg="${spec%%:*}"
+              tgt="${spec##*:}"
+              run_suite f8af8ffb "$pkg" "$tgt" || true
+            done
+          fi
+
+          cat "$LOGS/summary.txt"
+          if [ "${#FAILED[@]}" -gt 0 ]; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iox2-076df0cc-conformance
+          path: logs/
