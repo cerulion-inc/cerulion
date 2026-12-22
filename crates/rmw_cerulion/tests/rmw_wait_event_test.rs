@@ -62,7 +62,6 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tracing_test::traced_test;
 
 use rmw_cerulion::ffi::{self, RMW_RET_OK};
 use rmw_cerulion::*;
@@ -4409,11 +4408,14 @@ fn a_trigger_between_registration_and_recheck_is_served() {
     }
 }
 
-/// Two wait sets blocked on one guard both wake on one trigger, and each
-/// returns the guard ready.
+/// Two wait sets blocked on one guard (undefined by rcl/wait.h, but we
+/// still pin deterministic behavior matching main): one trigger is returned
+/// ready by exactly one wait set, the losing wait set keeps waiting without
+/// returning early or spinning, and the next trigger wakes the second wait
+/// set.
 #[test]
 #[serial]
-fn two_wait_sets_on_one_guard_both_wake() {
+fn two_wait_sets_on_one_guard_each_trigger_wakes_one() {
     let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
     unsafe {
         let suffix = unique_suffix();
@@ -4421,33 +4423,77 @@ fn two_wait_sets_on_one_guard_both_wake() {
         let gc = rmw_create_guard_condition(context);
         let ws1 = rmw_create_wait_set(context, 4);
         let ws2 = rmw_create_wait_set(context, 4);
-        let spawn = |ws: *mut ffi::rmw_wait_set_t| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = |id: u8, ws: *mut ffi::rmw_wait_set_t| {
             let (w, g) = (ws as usize, gc as usize);
+            let tx = tx.clone();
             std::thread::spawn(move || {
-                wait_on_guards(
+                let res = wait_on_guards(
                     w as *mut ffi::rmw_wait_set_t,
                     &[g as *mut ffi::rmw_guard_condition_t],
                     ffi::rmw_time_t { sec: 5, nsec: 0 },
-                )
+                );
+                let _ = tx.send((id, res));
             })
         };
-        let h1 = spawn(ws1);
-        let h2 = spawn(ws2);
+        let h1 = spawn(1, ws1);
+        let h2 = spawn(2, ws2);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while guard_waiter_count(gc) < 2 && Instant::now() < deadline {
+        while (blocks_entered(ws1) == 0 || blocks_entered(ws2) == 0 || guard_waiter_count(gc) < 2)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(guard_waiter_count(gc), 2, "both wait sets must register");
+
+        // First trigger: exactly one wait set consumes the flag and returns ready.
         let t0 = Instant::now();
         assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
-        let (r1, ok1) = h1.join().unwrap();
-        let (r2, ok2) = h2.join().unwrap();
-        let took = t0.elapsed();
-        assert_eq!((r1, r2), (RMW_RET_OK, RMW_RET_OK));
-        assert!(ok1[0] && ok2[0]);
+        let (first_id, (r1, ok1)) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first wait set must wake promptly");
+        let took1 = t0.elapsed();
+        assert_eq!(r1, RMW_RET_OK, "first wake returned {r1} after {took1:?}");
+        assert!(ok1[0], "first wake must report the guard ready");
+
+        // The losing wait set must keep waiting: no early return and no spinning.
+        let loser_ws = if first_id == 1 { ws2 } else { ws1 };
+        let cpu_before = process_cpu();
+        let blocks_before = blocks_entered(loser_ws);
         assert!(
-            took < Duration::from_secs(2),
-            "both waits must wake promptly: {took:?}"
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "losing wait set must not return early after the first trigger"
+        );
+        let cpu_delta = process_cpu().saturating_sub(cpu_before);
+        let blocks_delta = blocks_entered(loser_ws).saturating_sub(blocks_before);
+        eprintln!("two-wait-sets loser idle 150ms: cpu={cpu_delta:?} blocks={blocks_delta}");
+        assert!(
+            cpu_delta < Duration::from_millis(50),
+            "losing wait set spun while waiting: cpu={cpu_delta:?} blocks={blocks_delta}"
+        );
+        assert!(
+            blocks_delta < 300,
+            "losing wait set churned blocks while waiting: blocks={blocks_delta}"
+        );
+
+        // Second trigger: the losing wait set wakes and returns ready.
+        let t1 = Instant::now();
+        assert_eq!(rmw_trigger_guard_condition(gc), RMW_RET_OK);
+        let (second_id, (r2, ok2)) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second wait set must wake on the next trigger");
+        let took2 = t1.elapsed();
+        assert_ne!(second_id, first_id);
+        assert_eq!(r2, RMW_RET_OK, "second wake returned {r2} after {took2:?}");
+        assert!(ok2[0], "second wake must report the guard ready");
+
+        h1.join().unwrap();
+        h2.join().unwrap();
+        let loser_data = &*((*loser_ws).data as *const WaitSetData);
+        assert_eq!(
+            loser_data.spin_probes.load(Ordering::Relaxed),
+            0,
+            "losing wait set must not spin under CERULION_LIVE_SPIN_US=0"
         );
         assert_eq!(guard_waiter_count(gc), 0);
         assert_eq!(rmw_destroy_wait_set(ws1), RMW_RET_OK);
@@ -4571,8 +4617,46 @@ fn a_trigger_racing_a_timeout_is_never_lost() {
 /// the 20 ms cap, and logs the existing warning once for the wait set.
 #[test]
 #[serial]
-#[traced_test]
 fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
+    struct WarningCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl tracing::Subscriber for WarningCounter {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut msg = Message(String::new());
+            event.record(&mut msg);
+            if msg.0.contains("guard-condition doorbell creation failed") {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _log_guard =
+        tracing::subscriber::set_default(WarningCounter(std::sync::Arc::clone(&warnings)));
     let _spin = EnvVarGuard::set("CERULION_LIVE_SPIN_US", "0");
     let _seam_reset = SeamReset;
     unsafe {
@@ -4674,17 +4758,8 @@ fn guard_wake_creation_failure_falls_back_to_the_cap_with_one_warning() {
         assert_eq!(rmw_destroy_guard_condition(gc), RMW_RET_OK);
         assert_eq!(rmw_destroy_node(node), RMW_RET_OK);
     }
-    logs_assert(|lines: &[&str]| {
-        let n = lines
-            .iter()
-            .filter(|l| l.contains("guard-condition doorbell creation failed"))
-            .count();
-        if n == 1 {
-            Ok(())
-        } else {
-            Err(format!("expected one creation-failure warning, got {n}"))
-        }
-    });
+    let n = warnings.load(Ordering::Relaxed);
+    assert_eq!(n, 1, "expected one creation-failure warning, got {n}");
 }
 
 /// Deterministic missed-wake catcher: a trigger lands after the entry
