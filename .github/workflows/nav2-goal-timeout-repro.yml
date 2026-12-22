@@ -78,10 +78,59 @@ jobs:
           if [ "$TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
             echo "FORK TREE MISMATCH: $TREE"; exit 1
           fi
-          cargo build --manifest-path /tmp/wt-fix/Cargo.toml --locked -p rmw_cerulion --release
+          # Cargo does not rebuild a git dependency whose checkout was edited in place
+          # (smoke 51072896354 finished in 0.38s and produced a byte-identical library).
+          # Build the patched fork from a copy outside the cargo git checkout, via [patch].
+          rm -rf /tmp/iox2-patched
+          mkdir -p /tmp/iox2-patched
+          git -C "$SRC" archive "$TREE" | tar -x -C /tmp/iox2-patched
+          git -C /tmp/iox2-patched init -q
+          git -C /tmp/iox2-patched add -A
+          COPY_TREE=$(git -C /tmp/iox2-patched write-tree)
+          echo "copied_patched_tree=$COPY_TREE" | tee -a /tmp/skip-empty-results/versions.txt
+          if [ "$COPY_TREE" != "7bb3763b6d187afef2a4db25727af8971ca5131a" ]; then
+            echo "COPIED FORK TREE MISMATCH: $COPY_TREE"; exit 1
+          fi
+          PATCH_CFG=()
+          while read -r crate dir; do
+            PATCH_CFG+=(--config "patch.\"https://github.com/cerulion-inc/iceoryx2\".${crate}.path=\"/tmp/iox2-patched/${dir}\"")
+          done <<'EOF'
+iceoryx2 iceoryx2
+iceoryx2-bb-concurrency iceoryx2-bb/concurrency
+iceoryx2-bb-container iceoryx2-bb/container
+iceoryx2-bb-derive-macros iceoryx2-bb/derive-macros
+iceoryx2-bb-elementary iceoryx2-bb/elementary
+iceoryx2-bb-elementary-traits iceoryx2-bb/elementary-traits
+iceoryx2-bb-flatbuffers iceoryx2-bb/flatbuffers
+iceoryx2-bb-linux iceoryx2-bb/linux
+iceoryx2-bb-lock-free iceoryx2-bb/lock-free
+iceoryx2-bb-loggers iceoryx2-bb/loggers
+iceoryx2-bb-memory iceoryx2-bb/memory
+iceoryx2-bb-posix iceoryx2-bb/posix
+iceoryx2-bb-print iceoryx2-bb/print
+iceoryx2-bb-system-types iceoryx2-bb/system-types
+iceoryx2-cal iceoryx2-cal
+iceoryx2-log iceoryx2-log/log
+iceoryx2-log-types iceoryx2-log/types
+iceoryx2-pal-concurrency-sync iceoryx2-pal/concurrency-sync
+iceoryx2-pal-configuration iceoryx2-pal/configuration
+iceoryx2-pal-os-api iceoryx2-pal/os-api
+iceoryx2-pal-posix iceoryx2-pal/posix
+iceoryx2-pal-print iceoryx2-pal/print
+EOF
+          cp /tmp/wt-fix/Cargo.lock /tmp/skip-empty-results/Cargo.lock.before-patch
+          cargo build --manifest-path /tmp/wt-fix/Cargo.toml -p rmw_cerulion --release "${PATCH_CFG[@]}"
           cp -f target/release/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so
+          cp /tmp/wt-fix/Cargo.lock /tmp/skip-empty-results/Cargo.lock.after-patch
+          if diff -q /tmp/skip-empty-results/Cargo.lock.before-patch /tmp/skip-empty-results/Cargo.lock.after-patch >/dev/null; then
+            echo "Cargo.lock unchanged by path patch" | tee -a /tmp/skip-empty-results/versions.txt
+          else
+            echo "Cargo.lock changed by path patch:" | tee -a /tmp/skip-empty-results/versions.txt
+            diff -u /tmp/skip-empty-results/Cargo.lock.before-patch /tmp/skip-empty-results/Cargo.lock.after-patch | tee -a /tmp/skip-empty-results/versions.txt || true
+          fi
           if cmp -s /tmp/cer_fix/lib/librmw_cerulion.so /tmp/cer_skip/lib/librmw_cerulion.so; then
-            echo "WARNING: fix and fix_skip_empty libraries are byte-identical" | tee -a /tmp/skip-empty-results/versions.txt
+            echo "ERROR: fix and fix_skip_empty libraries are byte-identical; patch was not built in" | tee -a /tmp/skip-empty-results/versions.txt
+            exit 1
           else
             echo "fix and fix_skip_empty libraries differ (patch built in)" | tee -a /tmp/skip-empty-results/versions.txt
           fi
