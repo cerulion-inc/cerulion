@@ -15,6 +15,8 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
   RELEASED_TARBALL: cerulion-2.2.0-x86_64-unknown-linux-gnu.tar.gz
   RELEASED_SHA256: 864bb2acaacf622f97302ea6b83283f83a7991de84d9f643557a5aa0602f7f30
 
@@ -26,6 +28,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Prep runner
+        run: python3 -B tools/scripts/ci_pkg_shard.py --prep linux
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
