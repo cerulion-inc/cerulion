@@ -527,10 +527,11 @@ fn double_drain_and_dead_client_response() {
     server
         .send_response(&ghost, b"into-the-void")
         .expect("response to dead client is Ok (warned, not an error)");
-    assert_eq!(
-        server.known_client_count(),
-        0,
-        "a response that reaches no subscriber keeps no reply publisher"
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || server
+            .known_client_count()
+            == 0),
+        "a response that reaches no subscriber keeps no reply publisher (off-thread cleanup)"
     );
 
     // Empty double-drain.
@@ -628,11 +629,82 @@ fn departed_clients_leave_no_reply_publisher_or_sequence_entry_behind() {
     server
         .send_response(&envelopes[0], b"pong")
         .expect("a response to a departed client is Ok");
-    assert_eq!(
-        (server.known_client_count(), server.tracked_client_count()),
-        (2, 2),
-        "the departed client's entries are gone, the two live clients' kept"
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            (server.known_client_count(), server.tracked_client_count()) == (2, 2)
+        }),
+        "the departed client's entries are gone off-thread, the two live clients' kept, got ({}, {})",
+        server.known_client_count(),
+        server.tracked_client_count()
     );
+}
+
+/// Departed-client cleanup runs on the background worker thread, not on the
+/// thread that takes requests or sends responses.
+#[test]
+fn departed_client_cleanup_runs_on_the_background_worker_thread() {
+    use cerulion_core::transport::service::{
+        departed_cleanup_runs_for_test, last_departed_cleanup_thread_for_test,
+    };
+    let transport = test_transport("cleanup_thread");
+    let service = &unique_service("/cleanup_thread_svc");
+    let mut server = transport
+        .create_service_server(service, SLICE, req_hash(service), resp_hash(service))
+        .expect("server");
+    let caller = std::thread::current().id();
+
+    // A response that reaches no subscriber schedules cleanup.
+    let ghost = ServiceEnvelope {
+        client_guid: derive_client_guid("ghost", service, 0),
+        sequence: 1,
+    };
+    let before = departed_cleanup_runs_for_test();
+    server
+        .send_response(&ghost, b"into-the-void")
+        .expect("response to dead client is Ok");
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            departed_cleanup_runs_for_test() > before && server.known_client_count() == 0
+        }),
+        "worker should run the cleanup scheduled by the void response"
+    );
+    let (name, id) = last_departed_cleanup_thread_for_test().expect("cleanup ran");
+    assert_eq!(name.as_deref(), Some("cer-svc-prewarm"));
+    assert_ne!(id, caller, "cleanup must not run on the response thread");
+
+    // A new client's first request schedules cleanup of departed clients.
+    let mut first = transport
+        .create_service_client(
+            service,
+            derive_client_guid("cleanup_cli", service, 1),
+            SLICE,
+            req_hash(service),
+            resp_hash(service),
+        )
+        .expect("first client");
+    first.send_request(b"ping").expect("send");
+    drain_requests(&mut server, |_, _| {}).expect("take");
+    let before = departed_cleanup_runs_for_test();
+    let mut second = transport
+        .create_service_client(
+            service,
+            derive_client_guid("cleanup_cli", service, 2),
+            SLICE,
+            req_hash(service),
+            resp_hash(service),
+        )
+        .expect("second client");
+    second.send_request(b"ping").expect("send");
+    drain_requests(&mut server, |_, _| {}).expect("take");
+    assert!(
+        wait_until(std::time::Duration::from_secs(2), || {
+            departed_cleanup_runs_for_test() > before
+        }),
+        "worker should run the cleanup scheduled by a new client's request"
+    );
+    let (name, id) = last_departed_cleanup_thread_for_test().expect("cleanup ran");
+    assert_eq!(name.as_deref(), Some("cer-svc-prewarm"));
+    assert_ne!(id, caller, "cleanup must not run on the request thread");
 }
 
 /// A failed send must not burn a sequence number —

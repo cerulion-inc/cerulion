@@ -299,6 +299,9 @@ struct ServerReplyState {
     last_seen_seq: Mutex<BTreeMap<[u8; 16], i64>>,
     sweep_requested: AtomicBool,
     sweep_exclude_guid: Mutex<Option<[u8; 16]>>,
+    /// Clients whose response reached no subscriber. The worker drops them
+    /// without probing, as the response path used to do inline.
+    void_reply_guids: Mutex<BTreeSet<[u8; 16]>>,
 }
 
 impl ServerReplyState {
@@ -411,23 +414,21 @@ impl ServerReplyState {
         self.slot_cv.notify_all();
     }
 
-    fn forget_client(&self, guid: &[u8; 16]) {
-        let removed = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            match slots.get(guid) {
-                Some(ReplySlot::Ready(_)) => slots.remove(guid),
-                _ => None,
-            }
-        };
-        {
-            let mut seq = self.last_seen_seq.lock().unwrap_or_else(|e| e.into_inner());
-            seq.remove(guid);
-        }
-        // Drop the reply publisher outside all locks.
-        drop(removed);
-    }
-
     fn sweep_departed_clients(&self) {
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            *LAST_SWEEP_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                std::thread::current().name().map(str::to_owned),
+                std::thread::current().id(),
+            ));
+            SWEEP_RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+        let void_guids = std::mem::take(
+            &mut *self
+                .void_reply_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let exclude = self
             .sweep_exclude_guid
             .lock()
@@ -448,10 +449,14 @@ impl ServerReplyState {
         if let Some(arrived) = exclude {
             guids.remove(&arrived);
         }
-        if guids.is_empty() {
+        let mut departed: Vec<[u8; 16]> = void_guids.iter().copied().collect();
+        for guid in &departed {
+            guids.remove(guid);
+        }
+        if guids.is_empty() && departed.is_empty() {
             return;
         }
-        let mut departed = Vec::new();
+
         let mut unprobed = 0usize;
         let mut first_unprobed = None;
         for guid in guids {
@@ -520,6 +525,27 @@ impl ServerReplyState {
             .unwrap_or_else(|e| e.into_inner())
             .len()
     }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+static LAST_SWEEP_THREAD: Mutex<Option<(Option<String>, std::thread::ThreadId)>> = Mutex::new(None);
+#[cfg(any(test, feature = "test-helpers"))]
+static SWEEP_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test seam: name and id of the thread that last ran departed-client
+/// cleanup.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn last_departed_cleanup_thread_for_test() -> Option<(Option<String>, std::thread::ThreadId)> {
+    LAST_SWEEP_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Test seam: how many times departed-client cleanup has run.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn departed_cleanup_runs_for_test() -> u64 {
+    SWEEP_RUNS.load(Ordering::Relaxed)
 }
 
 struct PrewarmWorkerState {
@@ -1222,10 +1248,32 @@ impl ServiceServer {
         if let Err(e) = publisher.notify_sent_sample() {
             tracing::debug!(service = %self.service, error = ?e, "response notify failed");
         }
-        // Release local Arc before forgetting so drop happens outside locks.
+        // Release this call's reference before any later drop.
         drop(publisher);
         if recipients == 0 {
-            self.reply_state.forget_client(&envelope.client_guid);
+            // No subscriber on the reply topic: the client is gone. Hand its
+            // publisher and sequence entry to the background worker instead of
+            // unlinking here, and make sure an earlier new-client sweep does
+            // not skip this GUID.
+            {
+                let mut exclude = self
+                    .reply_state
+                    .sweep_exclude_guid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *exclude == Some(envelope.client_guid) {
+                    *exclude = None;
+                }
+            }
+            self.reply_state
+                .void_reply_guids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(envelope.client_guid);
+            self.reply_state
+                .sweep_requested
+                .store(true, Ordering::Release);
+            ServicePrewarmWorker::global().wake(false);
         }
         tracing::debug!(
             service = %self.service,
@@ -1516,6 +1564,7 @@ impl TransportManager {
             last_seen_seq: Mutex::new(BTreeMap::new()),
             sweep_requested: AtomicBool::new(false),
             sweep_exclude_guid: Mutex::new(None),
+            void_reply_guids: Mutex::new(BTreeSet::new()),
         });
         ServicePrewarmWorker::global().register(&reply_state);
         Ok(ServiceServer {
