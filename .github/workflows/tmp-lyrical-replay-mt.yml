@@ -38,7 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           set +u; source /opt/ros/lyrical/setup.bash; set -u
-          LOGS="/tmp/lyrical-mt-logs"
+          git config --global --add safe.directory '*'
+          LOGS="${RUNNER_TEMP}/lyrical-mt-logs"
           mkdir -p "$LOGS"
 
           MAIN_SHA="6945a414"
@@ -125,4 +126,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lyrical-replay-mt-30x
-          path: /tmp/lyrical-mt-logs
+          path: ${{ runner.temp }}/lyrical-mt-logs
