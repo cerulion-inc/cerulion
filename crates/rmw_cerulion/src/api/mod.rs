@@ -105,9 +105,17 @@ fn cpp_typesupport_gate() -> CppBridgeGate {
 ///
 /// # Safety
 /// `ts` must be null or a valid rosidl message typesupport handle.
-pub(crate) unsafe fn resolve_introspection(
+pub(crate) enum IntrospectionResolveError {
+    /// The C++ bridge gate refused the handle and already populated the rcl
+    /// error state, so the caller must not overwrite it.
+    RefusedByCppGate,
+    /// No supported introspection handle could be resolved.
+    Missing,
+}
+
+pub(crate) unsafe fn resolve_introspection_checked(
     ts: *const ffi::rosidl_message_type_support_t,
-) -> Option<IntrospectionHandle> {
+) -> Result<IntrospectionHandle, IntrospectionResolveError> {
     for (attempt, ident) in identifier_probe_order(if ts.is_null() {
         std::ptr::null()
     } else {
@@ -117,13 +125,6 @@ pub(crate) unsafe fn resolve_introspection(
     .enumerate()
     {
         if attempt > 0 {
-            // The failed first probe went through rosidl's
-            // type_support_dispatch, which SET the process rcutils
-            // error state; clear it so a SUCCESSFUL fallback doesn't
-            // leave a stale string for rcl to report on the next
-            // unrelated failure (rmw_fastrtps resets between probes
-            // the same way). On total failure the last probe's error
-            // is deliberately left in place — it is the diagnostic.
             ffi::rcutils_reset_error_best_effort();
         }
         if let Some(handle) = resolve_for_identifier(ts, ident) {
@@ -132,25 +133,25 @@ pub(crate) unsafe fn resolve_introspection(
                 continue;
             }
             if ident == ffi::INTROSPECTION_C_IDENTIFIER {
-                return Some(IntrospectionHandle::C(
+                return Ok(IntrospectionHandle::C(
                     data as *const ffi::rosidl_typesupport_introspection_c__MessageMembers,
                 ));
             }
-            // C++ bridge gate: the hand-mirror is shaped per era by the
-            // same capability cfgs that name the era, so every era is
-            // admitted and the only refusing verdict left is a vendored
-            // build under a runtime the snapshot does not admit; see
-            // cpp_typesupport_gate. The C arm above stays fully functional
-            // on every era.
             if cpp_typesupport_gate().emit_refusal() {
-                return None;
+                return Err(IntrospectionResolveError::RefusedByCppGate);
             }
-            return Some(IntrospectionHandle::Cpp(
+            return Ok(IntrospectionHandle::Cpp(
                 data as *const ffi::introspection_cpp::CppMessageMembers,
             ));
         }
     }
-    None
+    Err(IntrospectionResolveError::Missing)
+}
+
+pub(crate) unsafe fn resolve_introspection(
+    ts: *const ffi::rosidl_message_type_support_t,
+) -> Option<IntrospectionHandle> {
+    resolve_introspection_checked(ts).ok()
 }
 
 /// Probe order for introspection identifiers, keyed by the top-level

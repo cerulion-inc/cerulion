@@ -363,6 +363,39 @@ pub(crate) unsafe fn bridge_for(
     }
 }
 
+unsafe fn bridge_for_create(
+    type_support: *const ffi::rosidl_message_type_support_t,
+    entity_kind: &str,
+    ros_topic: &str,
+) -> Option<Arc<AnyBridge>> {
+    let handle = match super::resolve_introspection_checked(type_support) {
+        Ok(h) => h,
+        Err(super::IntrospectionResolveError::RefusedByCppGate) => return None,
+        Err(super::IntrospectionResolveError::Missing) => {
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "{entity_kind} creation failed for topic '{ros_topic}': invalid or unsupported message type support"
+            ));
+            return None;
+        }
+    };
+    let bridge = match handle {
+        super::IntrospectionHandle::C(members) => BridgedMessage::new(members).map(AnyBridge::C),
+        super::IntrospectionHandle::Cpp(members) => {
+            CppBridgedMessage::new(members).map(AnyBridge::Cpp)
+        }
+    };
+    match bridge {
+        Ok(b) => Some(Arc::new(b)),
+        Err(e) => {
+            tracing::error!(topic = %ros_topic, error = %e, "type bridge registration failed");
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "{entity_kind} creation failed for topic '{ros_topic}': type bridge registration failed: {e}"
+            ));
+            None
+        }
+    }
+}
+
 /// The rmw BRIDGE half of the slice-ceiling override: the ceiling for a bridged topic's
 /// SHM slots, resolved through the core per-type lookup.
 ///
@@ -776,22 +809,37 @@ pub unsafe extern "C" fn rmw_create_publisher(
 ) -> *mut ffi::rmw_publisher_t {
     ffi::ffi_guard(std::ptr::null_mut(), || unsafe {
         if node.is_null() || qos.is_null() || publisher_options.is_null() {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: node, qos, or publisher_options is null",
+            );
             return std::ptr::null_mut();
         }
         if !ffi::is_our_identifier((*node).implementation_identifier) {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: node belongs to a different RMW implementation",
+            );
             return std::ptr::null_mut();
         }
         let Some(ros_topic) = ffi::cstr(topic_name) else {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_publisher: topic name is null or not valid UTF-8",
+            );
             return std::ptr::null_mut();
         };
-        let Ok(rt) = runtime::runtime() else {
-            return std::ptr::null_mut();
+        let rt = match runtime::runtime() {
+            Ok(rt) => rt,
+            Err(error) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "publisher creation failed for topic '{ros_topic}': rmw runtime is not initialized ({error})"
+                ));
+                return std::ptr::null_mut();
+            }
         };
-        let Ok(bridge) = bridge_for(type_support) else {
+        let Some(bridge) = bridge_for_create(type_support, "publisher", ros_topic) else {
             return std::ptr::null_mut();
         };
 
-        // The ROS name IS the Cerulion canonical name (identity mapping — see
+        // The ROS name IS the Cerulion canonical name (identity mapping, see
         // `runtime::ros_topic_to_cerulion`). A relative name cannot arrive
         // through rcl; one reaching here is refused LOUDLY, never prefixed.
         let topic = match runtime::ros_topic_to_cerulion(ros_topic) {
@@ -802,6 +850,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
                     error = %error,
                     "publisher creation refused: the ROS name is not a fully-qualified topic name"
                 );
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "publisher creation failed for topic '{ros_topic}': {error}"
+                ));
                 return std::ptr::null_mut();
             }
         };
@@ -946,6 +997,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         // ceiling, a later open merely tolerates it).
         if let Err(error) = rt.claim_topic_scope(&topic) {
             tracing::error!(topic = %topic, error = %error, "publisher scope admission failed");
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "publisher creation failed for topic '{topic}': {error}"
+            ));
             return std::ptr::null_mut();
         }
         let publisher = match rt.transport.create_publisher_with_topic_config(
@@ -956,6 +1010,7 @@ pub unsafe extern "C" fn rmw_create_publisher(
         ) {
             Ok(p) => p,
             Err(e) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
                 tracing::error!(topic = %topic, error = %e, "publisher creation failed");
                 return std::ptr::null_mut();
             }
@@ -2728,12 +2783,21 @@ pub unsafe extern "C" fn rmw_create_subscription(
 ) -> *mut ffi::rmw_subscription_t {
     ffi::ffi_guard(std::ptr::null_mut(), || unsafe {
         if node.is_null() || qos.is_null() || subscription_options.is_null() {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: node, qos, or subscription_options is null",
+            );
             return std::ptr::null_mut();
         }
         if !ffi::is_our_identifier((*node).implementation_identifier) {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: node belongs to a different RMW implementation",
+            );
             return std::ptr::null_mut();
         }
         let Some(ros_topic) = ffi::cstr(topic_name) else {
+            let _ = ffi::rcutils_set_error_state_best_effort(
+                "rmw_create_subscription: topic name is null or not valid UTF-8",
+            );
             return std::ptr::null_mut();
         };
         // Lyrical and Rolling: `acceptable_buffer_backends`. CPU is always
@@ -2768,17 +2832,19 @@ pub unsafe extern "C" fn rmw_create_subscription(
                 }
             }
         }
-        let Ok(rt) = runtime::runtime() else {
-            return std::ptr::null_mut();
+        let rt = match runtime::runtime() {
+            Ok(rt) => rt,
+            Err(error) => {
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "subscription creation failed for topic '{ros_topic}': rmw runtime is not initialized ({error})"
+                ));
+                return std::ptr::null_mut();
+            }
         };
-        let Ok(bridge) = bridge_for(type_support) else {
+        let Some(bridge) = bridge_for_create(type_support, "subscription", ros_topic) else {
             return std::ptr::null_mut();
         };
 
-        // Identity mapping — see `rmw_create_publisher`. A subscription on ROS
-        // `/chatter` reads the canonical `/chatter`, which is ALSO where a desk
-        // mirror of a remote `/chatter` is re-injected — the reverse direction
-        // a slash-stripped spelling would break.
         let topic = match runtime::ros_topic_to_cerulion(ros_topic) {
             Ok(topic) => topic,
             Err(error) => {
@@ -2787,6 +2853,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
                     error = %error,
                     "subscription creation refused: the ROS name is not a fully-qualified topic name"
                 );
+                let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                    "subscription creation failed for topic '{ros_topic}': {error}"
+                ));
                 return std::ptr::null_mut();
             }
         };
@@ -2878,6 +2947,9 @@ pub unsafe extern "C" fn rmw_create_subscription(
         }
         if let Err(error) = rt.claim_input_scope(&topic) {
             tracing::error!(topic = %topic, error = %error, "subscription scope admission failed");
+            let _ = ffi::rcutils_set_error_state_best_effort(&format!(
+                "subscription creation failed for topic '{topic}': {error}"
+            ));
             return std::ptr::null_mut();
         }
         let create = if keep_last {
@@ -2894,9 +2966,7 @@ pub unsafe extern "C" fn rmw_create_subscription(
         ) {
             Ok(s) => s,
             Err(e) => {
-                if matches!(e, TransportError::SafeOverflowRequired { .. }) {
-                    let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
-                }
+                let _ = ffi::rcutils_set_error_state_best_effort(&e.to_string());
                 tracing::error!(topic = %topic, error = %e, "subscription creation failed");
                 return std::ptr::null_mut();
             }
