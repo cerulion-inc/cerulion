@@ -538,9 +538,29 @@ fn children_named(parent: u32, name: &str) -> Vec<u32> {
             continue;
         };
         let comm = &stat[open + 1..close];
+        // comm is cut to 15 characters, so match the executable's basename
+        // from cmdline first and fall back to the truncated comm.
+        let exe = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .map(|raw| {
+                String::from_utf8_lossy(&raw)
+                    .split('\0')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .and_then(|argv0| {
+                Path::new(&argv0)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            });
+        let matches_name = match exe.as_deref() {
+            Some(base) if !base.is_empty() => base == name,
+            _ => comm == &name[..name.len().min(15)],
+        };
         let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
         let ppid = rest.get(1).and_then(|p| p.parse::<u32>().ok());
-        if ppid == Some(parent) && comm == name {
+        if ppid == Some(parent) && matches_name {
             out.push(pid);
         }
     }
@@ -576,6 +596,59 @@ fn topic_for(case: &str, client: Client, run: usize) -> String {
     )
 }
 
+/// Relay readiness check, run before the first counted run on a relay robot.
+/// Asks the robot for `lease-status` over the default relays (read-only), and
+/// waits until the robot answers or `limit` passes. Counted runs are never
+/// retried; this only makes sure the robot has published its relay record.
+fn wait_relay_reachable(bins: &Bins, robot: &Robot, home: &Path, limit: Duration) {
+    let started = Instant::now();
+    let deadline = started + limit;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let mut child = Command::new(&bins.new_connectd)
+            .args(["act", "--eid", &robot.eid])
+            .args(["--key-file", &home.join("desk.key").display().to_string()])
+            .args(["--verb", "lease-status", "--args", "{}", "--timeout", "10"])
+            .env("CERULION_HOME", home)
+            .env("NO_COLOR", "1")
+            .env_remove("CERULION_NETWORK")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn relay readiness probe");
+        let outcome = wait_child(&mut child, Duration::from_secs(20));
+        if outcome.code == Some(3) || outcome.code.is_none() {
+            eprintln!(
+                "[bench] relay_not_ready eid={} attempt={attempts} at_ms={} exit={:?} stderr={:?}",
+                &robot.eid[..12],
+                started.elapsed().as_millis(),
+                outcome.code,
+                short(&outcome.stderr)
+            );
+        }
+        // Exit 3 is "could not be reached"; any other exit means the robot answered.
+        if outcome.code.is_some() && outcome.code != Some(3) {
+            eprintln!(
+                "[bench] relay_ready eid={} attempts={attempts} waited_ms={} exit={:?}",
+                &robot.eid[..12],
+                started.elapsed().as_millis(),
+                outcome.code
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "robot {} not reachable over the relay within {limit:?} ({attempts} attempts): {}",
+                robot.eid,
+                short(&outcome.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
     for client in [
         Client::NewCli,
@@ -585,8 +658,14 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
     ] {
         let robot = Robot::start(client.is_cli());
         let home = desk_home();
+        if client.is_cli() {
+            wait_relay_reachable(bins, &robot, home.path(), Duration::from_secs(90));
+        }
         for (case, times, rate, wait_s, delayed_sub_ms, expect_frames) in [
             ("healthy_single", 1u64, None, 1.0f64, 0u64, 1usize),
+            // Single publish whose subscriber attaches at 180 ms, so the request
+            // ages past 100 ms and the reachability check runs before the frame.
+            ("healthy_single_aged_wait", 1, None, 1.0, 180, 1),
             ("healthy_exact_500ms", 6, Some(10.0), 1.0, 0, 6),
             // Wait ages the request past 100 ms so the liveness probe runs on
             // both new and released 2.2.0 clients, direct and relayed.
@@ -602,6 +681,7 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
                 } else {
                     ShmCounter::start(&topic)
                 };
+                let t0 = Instant::now();
                 let mut child = bins
                     .publish_command(
                         client,
@@ -617,15 +697,27 @@ fn healthy_and_over_limit(bins: &Bins, failures: &mut Vec<String>) {
                     .spawn()
                     .expect("spawn client");
                 let outcome = wait_child(&mut child, Duration::from_secs(45));
+                let client_done_ms = t0.elapsed().as_millis();
                 let receipts_after = robot.receipt_count();
+                let mut first_frame_ms = "n/a".to_string();
                 let (frame_count, span) = if expect_frames == 0 {
                     (verify_zero_frames_with_sentinel(&topic, counter), 0)
                 } else {
                     let frames = counter.finish();
+                    first_frame_ms = frames
+                        .first()
+                        .map(|f| {
+                            if *f >= t0 {
+                                f.duration_since(t0).as_millis().to_string()
+                            } else {
+                                "before_spawn".to_string()
+                            }
+                        })
+                        .unwrap_or_else(|| "none".to_string());
                     (frames.len(), span_ms(&frames))
                 };
                 eprintln!(
-                    "[bench] case={case} client={} run={run} frames={frame_count} span_ms={span} receipts_delta={} exit={:?} stdout={:?} stderr={:?}",
+                    "[bench] case={case} client={} run={run} frames={frame_count} span_ms={span} delayed_sub_ms={delayed_sub_ms} first_frame_ms={first_frame_ms} client_done_ms={client_done_ms} receipts_delta={} exit={:?} stdout={:?} stderr={:?}",
                     client.label(),
                     receipts_after.saturating_sub(receipts_before),
                     outcome.code,
@@ -678,6 +770,7 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
     for client in [Client::NewCli, Client::ReleasedCli] {
         let robot = Robot::start(true);
         let home = desk_home();
+        wait_relay_reachable(bins, &robot, home.path(), Duration::from_secs(90));
         for interrupt in [
             Interrupt::CtrlCGroupDuringWait,
             Interrupt::CtrlCParentOnlyDuringWait,
@@ -742,6 +835,12 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                     }
                 }
                 let kids_before = children_named(pid, "cerulion-connectd");
+                if kids_before.is_empty() {
+                    failures.push(format!(
+                        "{case} {} run {run}: no cerulion-connectd child of the CLI found",
+                        client.label()
+                    ));
+                }
                 let interrupted_at = Instant::now();
                 let signal_sent_ms = interrupted_at.duration_since(t0).as_millis();
                 match interrupt {
@@ -764,6 +863,19 @@ fn interrupts(bins: &Bins, failures: &mut Vec<String>) {
                 std::thread::sleep(Duration::from_millis(150));
                 let survivors: Vec<u32> =
                     kids_before.iter().copied().filter(|k| alive(*k)).collect();
+                // Parent-only signals must leave cerulion-connectd running; group
+                // signals must end it. Checked 150 ms after the signal.
+                let expect_survivor = matches!(
+                    interrupt,
+                    Interrupt::CtrlCParentOnlyDuringWait | Interrupt::KillParentOnlyMidPublish
+                );
+                if !kids_before.is_empty() && survivors.is_empty() == expect_survivor {
+                    failures.push(format!(
+                        "{case} {} run {run}: connectd survivors={survivors:?} (expected {})",
+                        client.label(),
+                        if expect_survivor { "alive" } else { "none" }
+                    ));
+                }
                 let mut sub_scheduled_ms: Option<u128> = None;
                 if during_wait {
                     // Attach the subscriber strictly AFTER SIGINT (signal_sent_ms + 600 ms)

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Remote `topic-publish` (`cerulion topic pub --robot` and remote ops callers) now caps repeated publishing at 500 ms from first frame to last (`(times - 1) / rate_hz <= 0.5 s`), stops a running publish if it overruns 500 ms past its first send or if the client connection closes, and runs a 1 s transport reachability probe before the first frame when a request has aged more than 100 ms on the robot.
+- Ctrl+C, a killed client, or a cut link while the robot is publishing does not stop frames the robot already accepted. Up to 500 ms of them can still go out, and a send already in progress cannot be interrupted. Only a connection the robot sees close stops the publish early.
+- Ctrl+C while the robot is still waiting for a subscriber publishes nothing. Sending SIGINT to only the parent `cerulion` process leaves `cerulion-connectd act` running, and that child still publishes, the same as in 2.2.0.
+- Longer `cerulion topic pub --robot` repeats are refused by the robot until a client that splits them ships.
 
 ## [2.2.0] - 2026-12-21
 

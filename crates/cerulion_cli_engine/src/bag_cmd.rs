@@ -1181,18 +1181,15 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     // second terminal line: the two answer different questions (what was on the
     // wire vs what state was captured) and escalate on different conditions.
     let state = read_state_coverage(&reader, scan.finalized);
-    // The FLASHBACK section. A capture's manifest states what it
-    // CLAIMS to cover and what it actually holds, and until this it was written
-    // into the bag and surfaced by nothing — so the one number that says a
-    // capture covers two seconds of the thirty it advertises was readable only by
-    // opening the JSON by hand.
-    let flashback = read_flashback_manifest(&reader, scan.finalized);
+    let capture_scope = CaptureMetadataScope::read(&reader);
+    let flashback = read_flashback_manifest_with_scope(&reader, capture_scope);
+    let capture_coverage = matches!(&coverage, CoverageReading::Present(c) if c.window_capture);
     // The record-time PRODUCER ATTRIBUTION. Its own block for the same
     // reason the state one has its own: a `__cerulion/frame_producers` channel
     // written into a bag that no shipped command surfaces is a claim nobody can
     // check (the `prefix_lost` / `mirrors_established` precedent — the PR that
     // adds a durable field renders it).
-    let labels = read_producer_labels(&reader, scan.finalized);
+    let (labels, labels_origin) = read_producer_labels_with_origin(&reader, scan.finalized);
     // The per-topic ABSORBANCE VERDICT. The
     // always-on Flashback plane trades absorbance for a bounded standing
     // footprint. We accept that trade on one condition: the
@@ -1211,14 +1208,48 @@ pub fn bag_info(path: &Path, schemas_dir: Option<&Path>) -> CliResult<String> {
     let state_rings = read_state_rings(&reader, scan.finalized);
     let ros2 = read_ros2_entries(&reader, scan.finalized);
     let mut out = render_scan(&scan, path, &walker, catalog.as_ref());
+    let late_taps = match &coverage {
+        CoverageReading::Present(c) => render_capture_late_taps(c, &scan.channels, capture_scope),
+        _ => String::new(),
+    };
+    if capture_scope != CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
+    }
+    let source_metadata = capture_scope == CaptureMetadataScope::SourceCapture
+        && (capture_coverage
+            || !matches!(
+                flashback,
+                FlashbackReading::Absent | FlashbackReading::IndexUnreadable
+            ));
+    let labels_in_this_file = source_metadata && labels_origin == ProducerLabelOrigin::FileRecords;
+    if labels_in_this_file {
+        out.push_str(&render_producer_labels_in_this_file(&labels));
+    }
+    if source_metadata {
+        out.push_str("\nRecording metadata below describes the source capture.\n");
+    }
     out.push_str(&render_coverage_section(&coverage));
-    if let CoverageReading::Present(coverage) = &coverage {
-        render_capture_late_taps(&mut out, coverage, &scan.channels);
+    if capture_scope == CaptureMetadataScope::ThisFile {
+        out.push_str(&late_taps);
     }
     out.push_str(&render_state_coverage_section(&state));
     out.push_str(&render_state_rings_section(&state_rings));
-    out.push_str(&render_flashback_section(&flashback));
-    out.push_str(&render_producer_labels_section(&labels));
+    if matches!(flashback, FlashbackReading::Absent) && capture_coverage {
+        out.push_str(if source_metadata {
+            "\nflashback source capture:\n"
+        } else {
+            "\nflashback capture:\n"
+        });
+        out.push_str(
+            "  capture triggers: unknown (capture manifest missing)\n  \
+             recorded replay eligibility: unknown (capture manifest missing)\n",
+        );
+    } else {
+        out.push_str(&render_flashback_section(&flashback));
+    }
+    if !labels_in_this_file {
+        out.push_str(&render_producer_labels_section(&labels));
+    }
     out.push_str(&render_absorbance_section(&absorbance));
     out.push_str(&render_ros2_entries_section(&ros2));
     Ok(out)
@@ -1431,27 +1462,50 @@ pub enum ProducerLabelReading {
 /// An older bag has no such channel and no such records, so the fallback
 /// finds nothing and renders nothing — exactly what [`ProducerLabelReading::Absent`]
 /// rendered for it before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProducerLabelOrigin {
+    HealthManifest,
+    FileRecords,
+}
+
+#[cfg(test)]
 fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelReading {
+    read_producer_labels_with_origin(reader, finalized).0
+}
+
+fn read_producer_labels_with_origin(
+    reader: &BagReader,
+    finalized: bool,
+) -> (ProducerLabelReading, ProducerLabelOrigin) {
     match reader.attachment(cerulion_bagd::RECORD_HEALTH_ATTACHMENT) {
-        Ok(Some(att)) => match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
-            Ok(h) => ProducerLabelReading::Present {
-                rows: h
-                    .topics
-                    .into_iter()
-                    .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
-                    .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
-                    .collect(),
-                // The manifest states its own totals; nothing was skipped
-                // reading it.
-                unreportable: 0,
+        Ok(Some(att)) => (
+            match serde_json::from_slice::<cerulion_bagd::RecordHealth>(&att.data) {
+                Ok(h) => ProducerLabelReading::Present {
+                    rows: h
+                        .topics
+                        .into_iter()
+                        .filter(|(_, t)| t.producer_labels > 0 || t.label_catch_up)
+                        .map(|(topic, t)| (topic, t.producer_labels, t.label_catch_up))
+                        .collect(),
+                    // The manifest states its own totals; nothing was skipped
+                    // reading it.
+                    unreportable: 0,
+                },
+                Err(e) => ProducerLabelReading::Malformed {
+                    artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
+                    detail: e.to_string(),
+                },
             },
-            Err(e) => ProducerLabelReading::Malformed {
-                artifact: cerulion_bagd::RECORD_HEALTH_ATTACHMENT.to_string(),
-                detail: e.to_string(),
-            },
-        },
-        Ok(None) if finalized => count_producer_labels_in_place(reader),
-        Ok(None) => ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
+        Ok(None) if finalized => (
+            count_producer_labels_in_place(reader),
+            ProducerLabelOrigin::FileRecords,
+        ),
+        Ok(None) => (
+            ProducerLabelReading::IndexUnreadable,
+            ProducerLabelOrigin::HealthManifest,
+        ),
         Err(e) => {
             tracing::debug!(
                 attachment = cerulion_bagd::RECORD_HEALTH_ATTACHMENT,
@@ -1459,7 +1513,10 @@ fn read_producer_labels(reader: &BagReader, finalized: bool) -> ProducerLabelRea
                 "bag info: could not read the attachment index while looking for the producer \
                  labels"
             );
-            ProducerLabelReading::IndexUnreadable
+            (
+                ProducerLabelReading::IndexUnreadable,
+                ProducerLabelOrigin::HealthManifest,
+            )
         }
     }
 }
@@ -1696,6 +1753,15 @@ pub fn render_producer_labels_section(reading: &ProducerLabelReading) -> String 
             }
             out
         }
+    }
+}
+
+fn render_producer_labels_in_this_file(reading: &ProducerLabelReading) -> String {
+    let rendered = render_producer_labels_section(reading);
+    if let Some(rest) = rendered.strip_prefix("\nproducers:") {
+        format!("\nproducers in this file:{rest}")
+    } else {
+        rendered
     }
 }
 
@@ -2400,45 +2466,67 @@ pub fn render_state_rings_section(reading: &StateRingsReading) -> String {
 // The capture manifest, as `bag info` reports it
 // ---------------------------------------------------------------------------
 
-/// What `bag info` found when it went looking for a bag's
-/// [`cerulion_bagd::FLASHBACK_ATTACHMENT`].
-///
-/// The same four arms, and the same reasons, as [`StateCoverageReading`]:
-/// "this is not a capture", "the manifest could not be LOOKED AT", "it is there
-/// and unreadable" and "here is what it says" are four situations with four
-/// remedies.
-///
-/// ABSENT claims nothing about the RECORDER, on the state-manifest precedent: an
-/// ordinary recording carries no capture manifest, and neither does a capture
-/// written before these fields existed.
+/// The result of inspecting the bag's embedded Flashback manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlashbackReading {
-    /// The bag is FINALIZED and carries no capture manifest — an ordinary
-    /// recording, not a flashback.
+    /// The finalized bag has no capture manifest. This alone does not identify its origin.
     Absent,
     /// The attachment index could not be read, so the manifest could not be
     /// looked at. NOT evidence that none exists.
     IndexUnreadable,
     /// The manifest is present but its JSON did not decode.
     Malformed(String),
-    /// The manifest decoded.
+    /// Recorded claims about this capture. Inspection does not validate them.
     Present(Box<cerulion_bagd::FlashbackManifest>),
+    /// A derived bag copied the manifest. Its claims apply only to the source capture.
+    SourceOnly(Box<cerulion_bagd::FlashbackManifest>),
+    /// The manifest decoded, but the writer header could not be read to establish its scope.
+    HeaderUnreadable,
 }
 
-/// Read the OPTIONAL capture manifest out of a bag.
-///
-/// WARN-NEVER-REFUSE, the `record_coverage.json` precedent exactly: this is
-/// ADDITIVE reporting, so no failure here may turn a readable bag into an
-/// unreadable one.
-fn read_flashback_manifest(reader: &BagReader, finalized: bool) -> FlashbackReading {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMetadataScope {
+    ThisFile,
+    SourceCapture,
+    Unknown,
+}
+
+impl CaptureMetadataScope {
+    fn read(reader: &BagReader) -> Self {
+        match reader.header_library().as_deref() {
+            Some(crate::bag_slice::SLICE_LIBRARY | crate::bag_migrate::MIGRATE_LIBRARY) => {
+                Self::SourceCapture
+            }
+            Some(_) => Self::ThisFile,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Read the capture manifest, if present, directly from the MCAP.
+/// This reports what the recorder wrote without running or validating replay.
+pub fn read_flashback_manifest(reader: &BagReader) -> FlashbackReading {
+    read_flashback_manifest_with_scope(reader, CaptureMetadataScope::read(reader))
+}
+
+fn read_flashback_manifest_with_scope(
+    reader: &BagReader,
+    scope: CaptureMetadataScope,
+) -> FlashbackReading {
     match reader.attachment(cerulion_bagd::FLASHBACK_ATTACHMENT) {
         Ok(Some(att)) => {
             match serde_json::from_slice::<cerulion_bagd::FlashbackManifest>(&att.data) {
-                Ok(m) => FlashbackReading::Present(Box::new(m)),
+                Ok(m) => match scope {
+                    CaptureMetadataScope::ThisFile => FlashbackReading::Present(Box::new(m)),
+                    CaptureMetadataScope::SourceCapture => {
+                        FlashbackReading::SourceOnly(Box::new(m))
+                    }
+                    CaptureMetadataScope::Unknown => FlashbackReading::HeaderUnreadable,
+                },
                 Err(e) => FlashbackReading::Malformed(e.to_string()),
             }
         }
-        Ok(None) if finalized => FlashbackReading::Absent,
+        Ok(None) if reader.has_readable_footer() => FlashbackReading::Absent,
         Ok(None) => FlashbackReading::IndexUnreadable,
         Err(e) => {
             tracing::debug!(
@@ -2463,26 +2551,30 @@ pub fn render_flashback_section(reading: &FlashbackReading) -> String {
         FlashbackReading::Absent | FlashbackReading::IndexUnreadable => String::new(),
         FlashbackReading::Malformed(e) => format!(
             "\nflashback: the bag's `{}` is present but MALFORMED ({}), so what this capture \
-             claims to cover cannot be read. The frames themselves are unaffected — only the \
-             report is unavailable for this bag.\n",
+             claims to cover cannot be read. The frames themselves are unaffected.\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT,
             crate::topic_cmd::sanitize_display(e)
         ),
-        FlashbackReading::Present(m) => render_flashback_manifest(m),
+        FlashbackReading::Present(m) => render_flashback_manifest(m, false),
+        FlashbackReading::SourceOnly(m) => render_flashback_manifest(m, true),
+        FlashbackReading::HeaderUnreadable => String::from(
+            "\nflashback: cannot tell whether the manifest describes this file (MCAP header unreadable).\n  \
+             capture triggers: unknown\n  omitted distinct triggers: unknown\n  \
+             recorded replay eligibility: unknown\n",
+        ),
     }
 }
 
-/// Render a decoded capture manifest. PURE.
-///
-/// # Why the shortfall gets its own sentence
-///
-/// The CLAIM and the ACHIEVEMENT are two numbers an operator has to subtract,
-/// and a report that offers only the claim hides the shortfall. So the
-/// shortfall is stated in words when there is one, and the block stays a single
-/// quiet line when there is not — a capture that covered everything it promised
-/// should not read like a report about coverage.
-fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
-    let mut out = String::from("\nflashback capture");
+fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest, source_only: bool) -> String {
+    use crate::topic_cmd::sanitize_display;
+
+    let mut out = String::from(if source_only {
+        "\nflashback source capture"
+    } else {
+        "\nflashback capture"
+    });
     if let Some(seq) = m.seq {
         out.push_str(&format!(" #{seq}"));
     }
@@ -2490,6 +2582,62 @@ fn render_flashback_manifest(m: &cerulion_bagd::FlashbackManifest) -> String {
         out.push_str(" (PINNED — excluded from retention eviction)");
     }
     out.push_str(":\n");
+
+    match m.causes.as_deref() {
+        None => out.push_str("  capture triggers: unknown (not recorded)\n"),
+        Some([]) => out.push_str("  capture triggers: none recorded\n"),
+        Some(causes) => {
+            out.push_str("  capture triggers:\n");
+            for cause in causes {
+                out.push_str("    ");
+                out.push_str(&sanitize_display(&cause.kind));
+                if !cause.subject.is_empty() {
+                    out.push_str(" [");
+                    out.push_str(&sanitize_display(&cause.subject));
+                    out.push(']');
+                }
+                out.push_str(": ");
+                out.push_str(&sanitize_display(&cause.detail));
+                out.push('\n');
+            }
+        }
+    }
+    let omissions = match (m.causes_dropped, m.causes_dropped_exact) {
+        (Some(0), Some(true)) => None,
+        (None, _) => Some("unknown (not recorded)".to_string()),
+        (Some(0), _) => Some("unknown (recorded count: 0; exactness unknown)".to_string()),
+        (Some(n), Some(true)) => Some(format!("{n} (exact)")),
+        (Some(n), Some(false)) => Some(format!("at least 1, at most {n}")),
+        (Some(n), None) => Some(format!(
+            "at least 1 (recorded count: {n}; exactness unknown)"
+        )),
+    };
+    if let Some(omissions) = omissions {
+        out.push_str(&format!("  omitted distinct triggers: {omissions}\n"));
+    }
+    if source_only {
+        out.push_str("  replay eligibility: unknown (manifest describes the source capture)\n");
+    } else {
+        let anchor = m.anchor.as_ref();
+        let recorded = anchor.and_then(|anchor| anchor.resimmable);
+        let verdict = match recorded {
+            Some(true) => "yes (replay not run)",
+            Some(false) => "no",
+            None => "unknown (not recorded)",
+        };
+        out.push_str(&format!("  recorded replay eligibility: {verdict}\n"));
+        if let Some(reason) = anchor
+            .and_then(|anchor| anchor.resimmable_reason.as_deref())
+            .filter(|reason| !reason.trim().is_empty())
+        {
+            out.push_str(&format!(
+                "  recorded reason: {}\n",
+                sanitize_display(reason)
+            ));
+        } else if recorded.is_some() {
+            out.push_str("  recorded reason: unknown (not recorded)\n");
+        }
+    }
 
     // The two spans, and the difference. `None` on either side means the bag
     // predates the field, so nothing is asserted about it rather than a zero
@@ -2934,14 +3082,14 @@ pub fn render_coverage_section(reading: &CoverageReading) -> String {
 }
 
 fn render_capture_late_taps(
-    out: &mut String,
     coverage: &cerulion_bagd::RecordCoverage,
     channels: &[ChannelScan],
-) {
+    scope: CaptureMetadataScope,
+) -> String {
     use std::fmt::Write as _;
 
     if !coverage.window_capture {
-        return;
+        return String::new();
     }
     let mut late = coverage
         .tapped
@@ -2949,9 +3097,19 @@ fn render_capture_late_taps(
         .filter(|(_, tap)| tap.attached_late)
         .peekable();
     if late.peek().is_none() {
-        return;
+        return String::new();
     }
-    out.push_str("late source coverage (taps attached after recording started):\n");
+    let mut out = String::from(match scope {
+        CaptureMetadataScope::ThisFile => {
+            "late source coverage (taps attached after recording started):\n"
+        }
+        CaptureMetadataScope::SourceCapture => {
+            "\nlate source observations in this file (taps attached late in the source recording):\n"
+        }
+        CaptureMetadataScope::Unknown => {
+            "\nlate source observations in this file (taps marked late in coverage metadata):\n"
+        }
+    });
     for (topic, _) in late {
         let channel = channels
             .binary_search_by(|channel| channel.topic.cmp(topic))
@@ -2972,13 +3130,20 @@ fn render_capture_late_taps(
                     out.push_str("frames observed, but no readable wire timestamp.\n");
                 }
             }
-            _ => out.push_str("no frame observed in this capture.\n"),
+            _ => out.push_str(if scope == CaptureMetadataScope::ThisFile {
+                "no frame observed in this capture.\n"
+            } else {
+                "no frame observed in this file.\n"
+            }),
         }
     }
-    out.push_str(
-        "  If you can repeat the operation, confirm a test frame appears in a capture \
-         before retrying.\n",
-    );
+    if scope == CaptureMetadataScope::ThisFile {
+        out.push_str(
+            "  If you can repeat the operation, confirm a test frame appears in a capture \
+             before retrying.\n",
+        );
+    }
+    out
 }
 
 /// The environment variable that widens bagd's discovery SETTLE window —
@@ -3138,8 +3303,8 @@ pub fn render_coverage(coverage: &cerulion_bagd::RecordCoverage) -> String {
             "  this is a FLASHBACK CAPTURE, not a continuous recording: the FRAMES column below \
              is what this WINDOW holds (its recorder kept draining before and after it), and the \
              bag begins no earlier than the window's floor on any topic — so it makes no claim \
-             about the START of any stream. What the capture was ABOUT — its span, its causes \
-             and whether it can be resumed — is in its own `{}`.\n",
+             about the START of any stream. The capture's span, triggers and recorded replay \
+             verdict come from its `{}` attachment.\n",
             cerulion_bagd::FLASHBACK_ATTACHMENT
         ));
     }
@@ -14841,6 +15006,7 @@ mod state_section {
             window_cap_bytes: Some(335_544_320),
             truncated_frames: Some(63_451),
             topics_with_no_frames: Some(4),
+            ..Default::default()
         };
         let out = render_flashback_section(&FlashbackReading::Present(Box::new(short.clone())));
         assert!(out.contains("flashback capture #7"), "{out}");
