@@ -1,139 +1,182 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Link and process-lifecycle bench for remote `topic-publish` limits.
+//! Link bench for the remote `topic-publish` limits: link cuts, e-stop, added
+//! delay and packet loss, and an ops client that calls the way an MCP client
+//! does (one bidi stream per call, reply read, then close). It is NOT the MCP
+//! client itself.
 //!
 //! Marked `#[ignore]` so normal CI runs stay fast. Run explicitly with:
-//! `cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture`
+//! `cargo test -p cerulion_remoted --test remote_publish_limit_bench_test -- --ignored --nocapture --test-threads=1`
 //!
-//! Every case counts frames with a separate local subscriber on the robot's
-//! `TransportManager` rather than trusting the RPC reply alone.
+//! Every case counts frames with a separate subscriber on the robot's process
+//! transport rather than trusting the RPC reply alone. Each `[bench]` line is
+//! one run.
 
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cerud::lease::{ControlLease, LeaseConfig};
+use cerud::client::OpsClient;
+use cerud::lease::ControlLease;
+use cerulion_core::TransportManager;
 use cerulion_link::{
-    alpn, dial, loopback_addr, open_frame_stream, Endpoint, QuicOpsStream, RelayMode, SecretKey,
-    TransportAddr,
+    alpn, build_endpoint, dial, direct_addr, open_frame_stream, Endpoint, EndpointAddr,
+    EndpointConfig, QuicOpsStream, RelayConfig,
 };
-use cerulion_ops_proto::OpsClient;
-use cerulion_remoted::act_verbs::{TopicPublishVerb, REMOTE_PUBLISH_MAX_SPAN};
-use cerulion_remoted::authorizer::PairingAuthorizer;
-use cerulion_remoted::classify::Classifier;
-use cerulion_remoted::ops::{OpsServing, OpsServingConfig};
-use cerulion_remoted::shutdown::ShutdownStage;
-use cerulion_remoted::trust::{SharedTrust, TrustStore};
-use serde_json::json;
+use cerulion_pairing::format::{AccountId, PrincipalKind, PublicKey, RobotId, RootSet};
+use cerulion_pairing::verify::TrustStore;
+use cerulion_remoted::pairing_verbs::SharedCodePairSessions;
+use cerulion_remoted::{
+    handle_accepted_planes, OpsServing, PairingAuthorizer, RemotedClock, SharedTrust,
+};
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Value};
 use serial_test::serial;
 use tokio::net::UdpSocket;
-use tokio::sync::oneshot;
 
 const RUNS_PER_CASE: usize = 3;
+const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const T_NOW: u64 = 1_000_000_000_000;
+const ROBOT_ID: RobotId = RobotId([0x41; 16]);
+const OWNER: AccountId = AccountId([0x42; 16]);
+const CHASSIS: [u8; 32] = [0x43; 32];
+const MAC_KEY: &[u8] = b"remote-publish-limit-bench-mac-key";
 
-async fn disabled_endpoint(seed: [u8; 32]) -> Endpoint {
-    let mut b = Endpoint::empty_builder();
-    b = b
-        .secret_key(SecretKey::from_bytes(&seed))
-        .alpns(vec![alpn::OPS.to_vec()])
-        .relay_mode(RelayMode::Disabled);
-    b.bind().await.expect("bind loopback endpoint")
+async fn bounded<F: Future>(what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(STEP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {STEP_TIMEOUT:?}: {what}"))
 }
 
-fn build_robot(
+async fn disabled_endpoint(secret: [u8; 32]) -> Endpoint {
+    bounded(
+        "bind endpoint",
+        build_endpoint(EndpointConfig::new(secret).with_relay(RelayConfig::Disabled)),
+    )
+    .await
+    .expect("endpoint binds")
+}
+
+fn loopback_of(bound: &[SocketAddr]) -> Vec<SocketAddr> {
+    bound
+        .iter()
+        .map(|a| {
+            if a.ip().is_unspecified() {
+                match a {
+                    SocketAddr::V4(v4) => SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port())),
+                    SocketAddr::V6(v6) => SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port())),
+                }
+            } else {
+                *a
+            }
+        })
+        .collect()
+}
+
+fn sk(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn pk(k: &SigningKey) -> PublicKey {
+    PublicKey(k.verifying_key().to_bytes())
+}
+
+fn build_ops_robot(
     dir: &Path,
-    robot_id: [u8; 32],
-    desk_id: [u8; 32],
-    manager: Arc<cerulion_core::TransportManager>,
-) -> (Arc<Classifier>, Arc<OpsServing>, Arc<Mutex<ControlLease>>) {
-    let mut store = TrustStore::new(robot_id);
-    store.claim(desk_id, "owner", 1).unwrap();
-    let trust = SharedTrust::new(store, dir.join("trust.json")).unwrap();
-    let lease = Arc::new(Mutex::new(ControlLease::new(LeaseConfig::default())));
-    let classify = Arc::new(Classifier::new(trust.clone()));
+    robot_key: [u8; 32],
+    desk_key: [u8; 32],
+) -> (Arc<PairingAuthorizer>, Arc<OpsServing>) {
+    let store_path = dir.join("trust_store");
+    let index_path = dir.join("device_index.json");
+    let receipt_path = dir.join("receipts.log");
+    let root_set = RootSet::new(vec![pk(&sk(1))], 1).unwrap();
+    let mut store = TrustStore::provision(ROBOT_ID, PublicKey(robot_key), root_set, CHASSIS, T_NOW)
+        .unwrap()
+        .with_path(&store_path);
+    store
+        .claim(OWNER, CHASSIS, PrincipalKind::Human, T_NOW)
+        .unwrap();
+    store.save(MAC_KEY).unwrap();
+
+    let mut index = cerulion_remoted::DeviceAccountIndex::new().with_path(&index_path);
+    index.bind(PublicKey(desk_key), OWNER);
+    index.save(MAC_KEY).unwrap();
+
+    let shared = SharedTrust::new(store, index, MAC_KEY.to_vec());
+    let lease = Arc::new(Mutex::new(ControlLease::with_default_window()));
+    let sessions = SharedCodePairSessions::new();
+    let clock = RemotedClock::fixed(T_NOW);
+    let classify = Arc::new(PairingAuthorizer::from_shared(shared.clone()));
     let ops = Arc::new(
         OpsServing::new(
-            OpsServingConfig {
-                robot_id: "bench-robot".into(),
-                receipt_path: dir.join("receipts.log"),
-                hostname: "bench-robot".into(),
-                version: "0.0.0-bench".into(),
-                log_path: dir.join("remoted.log"),
-                restart_cmd: None,
-                restart_args: vec![],
-                restart_work_dir: None,
-                restart_timeout: Duration::from_secs(5),
-                stop_cmd: None,
-                stop_args: vec![],
-                start_cmd: None,
-                start_args: vec![],
-                schemas_dir: dir.join("schemas"),
-                code_pair_sessions: None,
-            },
-            trust,
-            Arc::clone(&lease),
-            Arc::new(PairingAuthorizer::new(classify.trust())),
-            ShutdownStage::new(),
+            shared,
+            lease,
+            sessions,
+            clock,
+            &receipt_path,
+            dir.to_path_buf(),
+            "cerulion-remoted-bench",
         )
-        .unwrap(),
+        .expect("ops serving builds"),
     );
-    ops.register_verb(TopicPublishVerb::new(Arc::clone(&lease)).with_transport(manager));
-    (classify, ops, lease)
+    (classify, ops)
 }
 
-async fn serve_until(
-    ep: &Endpoint,
-    classify: Arc<Classifier>,
+async fn serve_ops_until(
+    endpoint: &Endpoint,
+    classify: Arc<PairingAuthorizer>,
     ops: Arc<OpsServing>,
-    mut stop: oneshot::Receiver<()>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut stop => break,
-            incoming = ep.accept() => {
-                let Some(inc) = incoming else { break };
-                let Ok(conn) = inc.await else { continue };
-                let c = classify.clone();
-                let o = ops.clone();
-                tokio::spawn(async move {
-                    let remote = *conn.remote_id().as_bytes();
-                    let decision = c.classify(remote, conn.alpn());
-                    o.serve_session(conn, decision).await;
-                });
+            res = cerulion_link::accept_one(endpoint) => match res {
+                Ok(Some(accepted)) => {
+                    let classify = Arc::clone(&classify);
+                    let ops = Arc::clone(&ops);
+                    tasks.spawn(async move {
+                        handle_accepted_planes(accepted, classify, Some(ops), None, None).await;
+                    });
+                }
+                Ok(None) => break,
+                Err(_) => break,
             }
         }
     }
+    while tasks.join_next().await.is_some() {}
 }
 
-/// Userspace UDP impairment proxy on loopback: supports two-way cut, one-way
-/// cut in either direction, added delay, and deterministic packet loss without
-/// requiring root or kernel `tc netem`.
+/// Userspace UDP forwarder between the desk and the robot on loopback. It can
+/// drop one or both directions, add a one-way delay and drop a share of
+/// packets, without root or `tc netem`.
 struct UdpLinkProxy {
-    client_facing_addr: SocketAddr,
+    client_facing: SocketAddr,
     drop_c2r: Arc<AtomicBool>,
     drop_r2c: Arc<AtomicBool>,
     delay_ms: Arc<AtomicU64>,
     loss_pct: Arc<AtomicU64>,
-    c2r_packets: Arc<AtomicUsize>,
-    r2c_packets: Arc<AtomicUsize>,
-    stop: Option<oneshot::Sender<()>>,
+    forwarded: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl UdpLinkProxy {
-    async fn start(robot_addr: SocketAddr) -> Self {
+    async fn start(robot: SocketAddr) -> Self {
         let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let robot_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let client_facing_addr = client_sock.local_addr().unwrap();
-
+        let client_facing = client_sock.local_addr().unwrap();
         let drop_c2r = Arc::new(AtomicBool::new(false));
         let drop_r2c = Arc::new(AtomicBool::new(false));
         let delay_ms = Arc::new(AtomicU64::new(0));
         let loss_pct = Arc::new(AtomicU64::new(0));
-        let c2r_packets = Arc::new(AtomicUsize::new(0));
-        let r2c_packets = Arc::new(AtomicUsize::new(0));
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
         let last_client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
 
         let cs = Arc::clone(&client_sock);
         let rs = Arc::clone(&robot_sock);
@@ -141,58 +184,61 @@ impl UdpLinkProxy {
         let dr2c = Arc::clone(&drop_r2c);
         let dms = Arc::clone(&delay_ms);
         let lpct = Arc::clone(&loss_pct);
-        let c2r_cnt = Arc::clone(&c2r_packets);
-        let r2c_cnt = Arc::clone(&r2c_packets);
+        let fwd = Arc::clone(&forwarded);
+        let drp = Arc::clone(&dropped);
         let lc = Arc::clone(&last_client);
-
         tokio::spawn(async move {
             let mut cbuf = vec![0u8; 65536];
             let mut rbuf = vec![0u8; 65536];
             let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
-            let mut next_pct = || {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                rng % 100
-            };
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     res = cs.recv_from(&mut cbuf) => {
                         let Ok((n, from)) = res else { break };
                         *lc.lock().unwrap() = Some(from);
-                        c2r_cnt.fetch_add(1, Ordering::Relaxed);
-                        if dc2r.load(Ordering::Relaxed) { continue; }
-                        let lp = lpct.load(Ordering::Relaxed);
-                        if lp > 0 && next_pct() < lp { continue; }
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let loss = lpct.load(Ordering::Relaxed);
+                        if dc2r.load(Ordering::Relaxed) || (loss > 0 && rng % 100 < loss) {
+                            drp.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        fwd.fetch_add(1, Ordering::Relaxed);
                         let payload = cbuf[..n].to_vec();
                         let d = dms.load(Ordering::Relaxed);
-                        let rs_c = Arc::clone(&rs);
+                        let out = Arc::clone(&rs);
                         if d == 0 {
-                            let _ = rs_c.send_to(&payload, robot_addr).await;
+                            let _ = out.send_to(&payload, robot).await;
                         } else {
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(d)).await;
-                                let _ = rs_c.send_to(&payload, robot_addr).await;
+                                let _ = out.send_to(&payload, robot).await;
                             });
                         }
                     }
                     res = rs.recv_from(&mut rbuf) => {
                         let Ok((n, _from)) = res else { break };
-                        r2c_cnt.fetch_add(1, Ordering::Relaxed);
-                        if dr2c.load(Ordering::Relaxed) { continue; }
-                        let lp = lpct.load(Ordering::Relaxed);
-                        if lp > 0 && next_pct() < lp { continue; }
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let loss = lpct.load(Ordering::Relaxed);
+                        if dr2c.load(Ordering::Relaxed) || (loss > 0 && rng % 100 < loss) {
+                            drp.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let Some(dest) = *lc.lock().unwrap() else { continue };
+                        fwd.fetch_add(1, Ordering::Relaxed);
                         let payload = rbuf[..n].to_vec();
                         let d = dms.load(Ordering::Relaxed);
-                        let cs_c = Arc::clone(&cs);
+                        let out = Arc::clone(&cs);
                         if d == 0 {
-                            let _ = cs_c.send_to(&payload, dest).await;
+                            let _ = out.send_to(&payload, dest).await;
                         } else {
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(d)).await;
-                                let _ = cs_c.send_to(&payload, dest).await;
+                                let _ = out.send_to(&payload, dest).await;
                             });
                         }
                     }
@@ -201,13 +247,13 @@ impl UdpLinkProxy {
         });
 
         Self {
-            client_facing_addr,
+            client_facing,
             drop_c2r,
             drop_r2c,
             delay_ms,
             loss_pct,
-            c2r_packets,
-            r2c_packets,
+            forwarded,
+            dropped,
             stop: Some(stop_tx),
         }
     }
@@ -225,9 +271,9 @@ impl UdpLinkProxy {
         self.drop_r2c.store(true, Ordering::Relaxed);
     }
 
-    fn set_impairment(&self, one_way_delay_ms: u64, one_way_loss_pct: u64) {
+    fn impair(&self, one_way_delay_ms: u64, loss_pct: u64) {
         self.delay_ms.store(one_way_delay_ms, Ordering::Relaxed);
-        self.loss_pct.store(one_way_loss_pct, Ordering::Relaxed);
+        self.loss_pct.store(loss_pct, Ordering::Relaxed);
     }
 }
 
@@ -239,471 +285,493 @@ impl Drop for UdpLinkProxy {
     }
 }
 
-fn spawn_frame_counter(
-    manager: &Arc<cerulion_core::TransportManager>,
-    topic: &str,
-) -> (
-    Arc<AtomicUsize>,
-    Arc<Mutex<Option<Instant>>>,
-    Arc<Mutex<Option<Instant>>>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    let sub = manager.create_subscriber(topic).unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
-    let first_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let last_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
-
-    let c = Arc::clone(&count);
-    let f = Arc::clone(&first_at);
-    let l = Arc::clone(&last_at);
-    let d = Arc::clone(&done);
-    let handle = std::thread::spawn(move || {
-        while !d.load(Ordering::Relaxed) {
-            let _ = sub.try_receive(|_| {
-                let now = Instant::now();
-                c.fetch_add(1, Ordering::Relaxed);
-                let mut fg = f.lock().unwrap();
-                if fg.is_none() {
-                    *fg = Some(now);
-                }
-                *l.lock().unwrap() = Some(now);
-            });
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    });
-    (count, first_at, last_at, done, handle)
+/// A separate subscriber that records when each frame on `topic` arrived.
+struct FrameLog {
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-#[ignore]
-async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
-    let manager =
-        cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default()).unwrap();
-
-    for case in [
-        "cut_wait_both",
-        "cut_wait_c2r",
-        "cut_wait_r2c",
-        "cut_mid_both",
-        "cut_after_ack",
-    ] {
-        for run in 0..RUNS_PER_CASE {
-            let dir = tempfile::tempdir().unwrap();
-            let robot_ep = disabled_endpoint([0x71 + (run as u8); 32]).await;
-            let desk_ep = disabled_endpoint([0x81 + (run as u8); 32]).await;
-            let (classify, ops, _lease) = build_robot(
-                dir.path(),
-                *robot_ep.id().as_bytes(),
-                *desk_ep.id().as_bytes(),
-                Arc::clone(&manager),
-            );
-            let robot_udp = robot_ep.bound_sockets()[0];
-            let proxy = UdpLinkProxy::start(robot_udp).await;
-            let proxy_addr = cerulion_link::EndpointAddr::from_parts(
-                robot_ep.id(),
-                [TransportAddr::Ip(proxy.client_facing_addr)],
-            );
-
-            let (stop_tx, stop_rx) = oneshot::channel();
-            let serve_ep = robot_ep.clone();
-            let server = tokio::spawn(async move {
-                serve_until(&serve_ep, classify, ops, stop_rx).await;
-            });
-
-            let topic = format!("/bench/{case}_{run}_{}", std::process::id());
-            let (count, first_at, last_at, sub_done, sub_handle) = if case.starts_with("cut_wait_")
-            {
-                // No subscriber during the wait so the wait runs past 100 ms.
-                (
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(AtomicBool::new(true)),
-                    std::thread::spawn(|| {}),
-                )
-            } else {
-                spawn_frame_counter(&manager, &topic)
-            };
-
-            let conn = dial(&desk_ep, proxy_addr, alpn::OPS).await.unwrap();
-            let (send, recv) = open_frame_stream(&conn).await.unwrap();
-            let t0 = Instant::now();
-
-            let req_topic = topic.clone();
-            let (times, rate_hz, wait_s) = match case {
-                "cut_wait_both" | "cut_wait_c2r" | "cut_wait_r2c" => (6u64, 10.0f64, 0.4f64),
-                "cut_mid_both" => (6u64, 10.0f64, 0.0f64),
-                "cut_after_ack" => (6u64, 10.0f64, 0.25f64),
-                _ => unreachable!(),
-            };
-
-            let client_task = tokio::task::spawn_blocking(move || {
-                let mut client =
-                    OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-                client.call(
-                    "topic-publish",
-                    json!({
-                        "topic": req_topic,
-                        "type": "std_msgs/String",
-                        "message": {"data": "bench"},
-                        "times": times,
-                        "rate_hz": rate_hz,
-                        "wait_subscribers_s": wait_s,
-                    }),
-                )
-            });
-
-            match case {
-                "cut_wait_both" => {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    proxy.cut_both_ways();
-                    tokio::time::sleep(Duration::from_millis(1600)).await;
-                }
-                "cut_wait_c2r" => {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    proxy.cut_client_to_robot();
-                    tokio::time::sleep(Duration::from_millis(1600)).await;
-                }
-                "cut_wait_r2c" => {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    proxy.cut_robot_to_client();
-                    tokio::time::sleep(Duration::from_millis(1600)).await;
-                }
-                "cut_mid_both" => {
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while count.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    proxy.cut_both_ways();
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                }
-                "cut_after_ack" => {
-                    // Wait until first frame appears (right after probe ack), then cut.
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while count.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    proxy.cut_both_ways();
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                }
-                _ => unreachable!(),
+impl FrameLog {
+    fn start(topic: &str) -> Self {
+        let manager = TransportManager::get_or_init().expect("process transport");
+        let sub = manager.create_subscriber(topic).expect("create subscriber");
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let a = Arc::clone(&arrivals);
+        let d = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                let _ = sub.try_receive(|_| a.lock().unwrap().push(Instant::now()));
+                std::thread::sleep(Duration::from_millis(1));
             }
-
-            sub_done.store(true, Ordering::Relaxed);
-            let _ = sub_handle.join();
-            let got = count.load(Ordering::Relaxed);
-            let span_ms = match (*first_at.lock().unwrap(), *last_at.lock().unwrap()) {
-                (Some(f), Some(l)) => l.saturating_duration_since(f).as_millis(),
-                _ => 0,
-            };
-            let last_from_t0_ms = last_at
-                .lock()
-                .unwrap()
-                .map(|l| l.saturating_duration_since(t0).as_millis())
-                .unwrap_or(0);
-            eprintln!(
-                "[bench] case={case} run={run} frames={got} span_ms={span_ms} last_from_t0_ms={last_from_t0_ms} c2r_pkts={} r2c_pkts={}",
-                proxy.c2r_packets.load(Ordering::Relaxed),
-                proxy.r2c_packets.load(Ordering::Relaxed),
-            );
-
-            if case.starts_with("cut_wait_") {
-                assert_eq!(got, 0, "{case} run {run}: expected 0 frames");
-            } else {
-                assert!(
-                    span_ms <= REMOTE_PUBLISH_MAX_SPAN.as_millis() + 100,
-                    "{case} run {run}: span_ms={span_ms} exceeded bound"
-                );
-            }
-
-            conn.close(0u32.into(), b"bench-done");
-            drop(conn);
-            let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
-            desk_ep.close().await;
-            let _ = stop_tx.send(());
-            let _ = server.await;
-            robot_ep.close().await;
+        });
+        Self {
+            arrivals,
+            done,
+            handle: Some(handle),
         }
+    }
+
+    fn count(&self) -> usize {
+        self.arrivals.lock().unwrap().len()
+    }
+
+    async fn wait_for_first(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while self.count() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        self.count() > 0
+    }
+
+    fn finish(mut self) -> Vec<Instant> {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.arrivals.lock().unwrap().clone()
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-#[ignore]
-async fn bench_estop_mid_publish_and_during_probe() {
-    let manager =
-        cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default()).unwrap();
-
-    for case in ["estop_mid_publish", "estop_during_probe"] {
-        for run in 0..RUNS_PER_CASE {
-            let dir = tempfile::tempdir().unwrap();
-            let robot_ep = disabled_endpoint([0x91 + (run as u8); 32]).await;
-            let desk_ep = disabled_endpoint([0xa1 + (run as u8); 32]).await;
-            let (classify, ops, lease) = build_robot(
-                dir.path(),
-                *robot_ep.id().as_bytes(),
-                *desk_ep.id().as_bytes(),
-                Arc::clone(&manager),
-            );
-            let robot_udp = robot_ep.bound_sockets()[0];
-            let proxy = UdpLinkProxy::start(robot_udp).await;
-            let proxy_addr = cerulion_link::EndpointAddr::from_parts(
-                robot_ep.id(),
-                [TransportAddr::Ip(proxy.client_facing_addr)],
-            );
-
-            let (stop_tx, stop_rx) = oneshot::channel();
-            let serve_ep = robot_ep.clone();
-            let server = tokio::spawn(async move {
-                serve_until(&serve_ep, classify, ops, stop_rx).await;
-            });
-
-            let topic = format!("/bench/{case}_{run}_{}", std::process::id());
-            let (count, _first_at, _last_at, sub_done, sub_handle) = if case == "estop_during_probe"
-            {
-                (
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(AtomicBool::new(true)),
-                    std::thread::spawn(|| {}),
-                )
-            } else {
-                spawn_frame_counter(&manager, &topic)
-            };
-
-            let conn = dial(&desk_ep, proxy_addr, alpn::OPS).await.unwrap();
-            let (send, recv) = open_frame_stream(&conn).await.unwrap();
-
-            let req_topic = topic.clone();
-            let wait_s = if case == "estop_during_probe" {
-                0.2
-            } else {
-                0.0
-            };
-            let client_task = tokio::task::spawn_blocking(move || {
-                let mut client =
-                    OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-                client.call(
-                    "topic-publish",
-                    json!({
-                        "topic": req_topic,
-                        "type": "std_msgs/String",
-                        "message": {"data": "estop"},
-                        "times": 6,
-                        "rate_hz": 10.0,
-                        "wait_subscribers_s": wait_s,
-                    }),
-                )
-            });
-
-            if case == "estop_during_probe" {
-                // Slow the link so the probe is in flight, then engage e-stop.
-                tokio::time::sleep(Duration::from_millis(180)).await;
-                proxy.set_impairment(400, 0);
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                lease
-                    .lock()
-                    .unwrap()
-                    .engage_estop("bench estop during probe");
-            } else {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while count.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                lease
-                    .lock()
-                    .unwrap()
-                    .engage_estop("bench estop mid publish");
-            }
-
-            let reply = tokio::time::timeout(Duration::from_secs(3), client_task)
-                .await
-                .unwrap()
-                .unwrap();
-            sub_done.store(true, Ordering::Relaxed);
-            let _ = sub_handle.join();
-            let got = count.load(Ordering::Relaxed);
-            eprintln!("[bench] case={case} run={run} frames={got} reply={reply:?}");
-            assert!(reply.is_err(), "{case} run {run}: expected e-stop error");
-            if case == "estop_during_probe" {
-                assert_eq!(got, 0, "estop_during_probe must publish 0 frames");
-            } else {
-                assert!(got < 6, "estop_mid_publish must stop early, got {got}");
-            }
-
-            conn.close(0u32.into(), b"bench-done");
-            drop(conn);
-            desk_ep.close().await;
-            let _ = stop_tx.send(());
-            let _ = server.await;
-            robot_ep.close().await;
-        }
-    }
+/// One in-process robot plus a desk endpoint, joined by the UDP proxy.
+struct Rig {
+    _dir: tempfile::TempDir,
+    robot_ep: Endpoint,
+    desk_ep: Endpoint,
+    proxy: UdpLinkProxy,
+    desk_target: EndpointAddr,
+    direct_target: EndpointAddr,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-#[ignore]
-async fn bench_delay_and_packet_loss_false_refusal_rate_at_1s() {
-    let manager =
-        cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default()).unwrap();
-
-    // (label, one_way_delay_ms, one_way_loss_pct, trials)
-    let profiles = [
-        ("lan_0ms_0pct", 0u64, 0u64, 10usize),
-        ("wan_40ms_2pct", 40, 2, 10),
-        ("cell_100ms_5pct", 100, 5, 10),
-        ("bad_200ms_10pct", 200, 10, 10),
-    ];
-
-    for (label, delay_ms, loss_pct, trials) in profiles {
-        let mut refused = 0usize;
-        let mut ok = 0usize;
-        for trial in 0..trials {
-            let dir = tempfile::tempdir().unwrap();
-            let robot_ep = disabled_endpoint([0xb1 + (trial as u8); 32]).await;
-            let desk_ep = disabled_endpoint([0xc1 + (trial as u8); 32]).await;
-            let (classify, ops, _lease) = build_robot(
-                dir.path(),
-                *robot_ep.id().as_bytes(),
-                *desk_ep.id().as_bytes(),
-                Arc::clone(&manager),
-            );
-            let robot_udp = robot_ep.bound_sockets()[0];
-            let proxy = UdpLinkProxy::start(robot_udp).await;
-            let proxy_addr = cerulion_link::EndpointAddr::from_parts(
-                robot_ep.id(),
-                [TransportAddr::Ip(proxy.client_facing_addr)],
-            );
-
-            let (stop_tx, stop_rx) = oneshot::channel();
-            let serve_ep = robot_ep.clone();
-            let server = tokio::spawn(async move {
-                serve_until(&serve_ep, classify, ops, stop_rx).await;
-            });
-
-            // Establish connection cleanly, then apply impairment before the aged wait + probe.
-            let conn = dial(&desk_ep, proxy_addr, alpn::OPS).await.unwrap();
-            let (send, recv) = open_frame_stream(&conn).await.unwrap();
-            proxy.set_impairment(delay_ms, loss_pct);
-
-            let topic = format!("/bench/loss_{label}_{trial}_{}", std::process::id());
-            let client_task = tokio::task::spawn_blocking(move || {
-                let mut client =
-                    OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-                client.call(
-                    "topic-publish",
-                    json!({
-                        "topic": topic,
-                        "type": "std_msgs/String",
-                        "message": {"data": "loss"},
-                        "times": 1,
-                        "wait_subscribers_s": 0.15,
-                    }),
-                )
-            });
-
-            match tokio::time::timeout(Duration::from_secs(5), client_task).await {
-                Ok(Ok(Ok(_))) => ok += 1,
-                Ok(Ok(Err(e))) if e.to_string().contains("could not confirm") => refused += 1,
-                other => {
-                    eprintln!("[bench] profile={label} trial={trial} other={other:?}");
-                    refused += 1;
-                }
-            }
-
-            conn.close(0u32.into(), b"done");
-            drop(conn);
-            desk_ep.close().await;
-            let _ = stop_tx.send(());
-            let _ = server.await;
-            robot_ep.close().await;
-        }
-        let rate = (refused as f64) * 100.0 / (trials as f64);
-        eprintln!(
-            "[bench] netem_profile={label} one_way_delay_ms={delay_ms} one_way_loss_pct={loss_pct} ok={ok}/{trials} false_refusal_rate={rate:.1}%"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-#[ignore]
-async fn bench_mcp_style_client_cases() {
-    let manager =
-        cerulion_core::TransportManager::init(cerulion_core::TransportConfig::default()).unwrap();
-
-    for run in 0..RUNS_PER_CASE {
+impl Rig {
+    async fn start(seed: u8) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let robot_ep = disabled_endpoint([0xd1 + (run as u8); 32]).await;
-        let desk_ep = disabled_endpoint([0xe1 + (run as u8); 32]).await;
-        let (classify, ops, _lease) = build_robot(
+        let robot_ep = disabled_endpoint([seed; 32]).await;
+        let desk_ep = disabled_endpoint([seed.wrapping_add(0x40); 32]).await;
+        let (classify, ops) = build_ops_robot(
             dir.path(),
             *robot_ep.id().as_bytes(),
             *desk_ep.id().as_bytes(),
-            Arc::clone(&manager),
         );
-        let robot_addr = loopback_addr(robot_ep.id(), &robot_ep.bound_sockets());
-        let (stop_tx, stop_rx) = oneshot::channel();
+        let robot_socks = loopback_of(&robot_ep.bound_sockets());
+        let robot_v4 = *robot_socks
+            .iter()
+            .find(|a| a.is_ipv4())
+            .expect("robot binds an IPv4 socket");
+        let proxy = UdpLinkProxy::start(robot_v4).await;
+        let desk_target = direct_addr(robot_ep.id(), [proxy.client_facing]);
+        let direct_target = direct_addr(robot_ep.id(), robot_socks);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let serve_ep = robot_ep.clone();
         let server = tokio::spawn(async move {
-            serve_until(&serve_ep, classify, ops, stop_rx).await;
+            serve_ops_until(&serve_ep, classify, ops, stop_rx).await;
         });
+        Self {
+            _dir: dir,
+            robot_ep,
+            desk_ep,
+            proxy,
+            desk_target,
+            direct_target,
+            stop_tx: Some(stop_tx),
+            server: Some(server),
+        }
+    }
 
-        // 1. Over-limit refused with 0 frames.
-        let conn = dial(&desk_ep, robot_addr.clone(), alpn::OPS).await.unwrap();
-        let (send, recv) = open_frame_stream(&conn).await.unwrap();
-        let topic = format!("/bench/mcp_over_{run}_{}", std::process::id());
-        let res = tokio::task::spawn_blocking(move || {
-            let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-            client.call(
-                "topic-publish",
-                json!({
-                    "topic": topic,
-                    "type": "std_msgs/String",
-                    "message": {"data": "over"},
-                    "times": 200,
-                    "rate_hz": 10.0,
-                }),
-            )
-        })
+    /// Open one ops connection and one bidi stream through the proxy.
+    async fn connect(&self) -> cerulion_link::Connection {
+        bounded(
+            "dial ops",
+            dial(&self.desk_ep, self.desk_target.clone(), alpn::OPS),
+        )
         .await
-        .unwrap();
-        assert!(res.is_err(), "MCP over-limit must be refused");
-        conn.close(0u32.into(), b"done");
+        .expect("dial ok")
+    }
 
-        // 2. Healthy under-limit + aged wait (> 100 ms) passes liveness probe.
-        let conn = dial(&desk_ep, robot_addr, alpn::OPS).await.unwrap();
-        let (send, recv) = open_frame_stream(&conn).await.unwrap();
-        let topic = format!("/bench/mcp_ok_{run}_{}", std::process::id());
-        let res = tokio::task::spawn_blocking(move || {
-            let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv)).unwrap();
-            client.call(
-                "topic-publish",
-                json!({
-                    "topic": topic,
-                    "type": "std_msgs/String",
-                    "message": {"data": "ok"},
-                    "times": 6,
-                    "rate_hz": 10.0,
-                    "wait_subscribers_s": 0.2,
-                }),
-            )
-        })
+    /// Call one verb on its own connection, bypassing the proxy.
+    async fn direct_call(&self, verb: &'static str, args: Value) -> Result<Value, String> {
+        let conn = bounded(
+            "direct dial",
+            dial(&self.desk_ep, self.direct_target.clone(), alpn::OPS),
+        )
         .await
-        .unwrap()
-        .expect("MCP healthy aged publish must succeed");
-        assert_eq!(res["frames"], 6);
+        .expect("direct dial ok");
+        let out = call_on(&conn, verb, args).await;
         conn.close(0u32.into(), b"done");
-        eprintln!("[bench] case=mcp_style run={run} over_limit=refused aged_ok_frames=6");
+        out
+    }
 
-        desk_ep.close().await;
-        let _ = stop_tx.send(());
-        let _ = server.await;
-        robot_ep.close().await;
+    async fn stop(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = bounded("server stop", server).await;
+        }
+        self.desk_ep.close().await;
+        self.robot_ep.close().await;
+    }
+}
+
+async fn call_on(
+    conn: &cerulion_link::Connection,
+    verb: &'static str,
+    args: Value,
+) -> Result<Value, String> {
+    let (send, recv) = bounded("open bi", open_frame_stream(conn))
+        .await
+        .expect("open bi ok");
+    tokio::task::spawn_blocking(move || {
+        let mut client = OpsClient::connect_current(QuicOpsStream::new(send, recv))
+            .map_err(|e| e.to_string())?;
+        client.call(verb, args).map_err(|e| e.to_string())
+    })
+    .await
+    .expect("call task joined")
+}
+
+fn publish_args(topic: &str, times: u64, rate_hz: f64, wait_s: f64) -> Value {
+    json!({
+        "topic": topic,
+        "type": "std_msgs/String",
+        "message": {"data": "bench"},
+        "times": times,
+        "rate_hz": rate_hz,
+        "wait_subscribers_s": wait_s,
+    })
+}
+
+fn ms_between(a: Instant, b: Instant) -> u128 {
+    b.saturating_duration_since(a).as_millis()
+}
+
+fn span_ms(at: &[Instant]) -> u128 {
+    match (at.first(), at.last()) {
+        (Some(f), Some(l)) => ms_between(*f, *l),
+        _ => 0,
+    }
+}
+
+fn topic_for(case: &str, run: usize) -> String {
+    format!("/bench/{case}_{run}_{}", std::process::id())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[ignore = "link bench"]
+async fn bench_link_cuts_during_wait_mid_publish_and_after_ack() {
+    let cases = [
+        "cut_wait_both",
+        "cut_wait_client_to_robot",
+        "cut_wait_robot_to_client",
+        "cut_mid_publish_both",
+        "cut_right_after_ack",
+    ];
+    for (ci, case) in cases.iter().enumerate() {
+        for run in 0..RUNS_PER_CASE {
+            let rig = Rig::start(0x10 + (ci * 4 + run) as u8).await;
+            let topic = topic_for(case, run);
+            let during_wait = case.starts_with("cut_wait_");
+            // During the wait the subscriber attaches 250 ms in, after the cut,
+            // so the wait runs past 100 ms and any frame sent later is counted.
+            // Otherwise the subscriber is attached before publishing.
+            let log = if during_wait {
+                let topic = topic.clone();
+                Some(tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    FrameLog::start(&topic)
+                }))
+            } else {
+                let topic = topic.clone();
+                Some(tokio::task::spawn_blocking(move || FrameLog::start(&topic)))
+            };
+            if !during_wait {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let conn = rig.connect().await;
+            let (times, wait_s) = match *case {
+                "cut_right_after_ack" => (6u64, 0.3f64),
+                _ if during_wait => (6u64, 2.0f64),
+                _ => (6u64, 0.0f64),
+            };
+            let args = publish_args(&topic, times, 10.0, wait_s);
+            let call_conn = conn.clone();
+            let call =
+                tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
+            let t_request = Instant::now();
+            let mut cut_at = None;
+
+            match *case {
+                "cut_wait_both" | "cut_wait_client_to_robot" | "cut_wait_robot_to_client" => {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    match *case {
+                        "cut_wait_both" => rig.proxy.cut_both_ways(),
+                        "cut_wait_client_to_robot" => rig.proxy.cut_client_to_robot(),
+                        _ => rig.proxy.cut_robot_to_client(),
+                    }
+                    cut_at = Some(Instant::now());
+                    tokio::time::sleep(Duration::from_millis(3500)).await;
+                }
+                "cut_mid_publish_both" => {
+                    let log = log.as_ref().unwrap();
+                    assert!(
+                        log.wait_for_first(Duration::from_secs(3)).await,
+                        "no first frame"
+                    );
+                    rig.proxy.cut_both_ways();
+                    cut_at = Some(Instant::now());
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
+                "cut_right_after_ack" => {
+                    // The wait ends near 300 ms; the probe then runs and is
+                    // acked, and the first frame follows the ack.
+                    let log = log.as_ref().unwrap();
+                    assert!(
+                        log.wait_for_first(Duration::from_secs(3)).await,
+                        "no first frame"
+                    );
+                    rig.proxy.cut_both_ways();
+                    cut_at = Some(Instant::now());
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
+                _ => unreachable!(),
+            }
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let arrivals = log.unwrap().await.unwrap().finish();
+            let reply = match tokio::time::timeout(Duration::from_secs(5), call).await {
+                Ok(Ok(r)) => format!("{r:?}"),
+                other => format!("{other:?}"),
+            };
+            let last_after_request = arrivals
+                .last()
+                .map(|l| ms_between(t_request, *l))
+                .unwrap_or(0);
+            let last_after_cut = match (cut_at, arrivals.last()) {
+                (Some(c), Some(l)) => format!("{}", ms_between(c, *l)),
+                _ => "none".to_string(),
+            };
+            eprintln!(
+                "[bench] case={case} run={run} frames={} span_ms={} last_frame_after_request_ms={last_after_request} last_frame_after_cut_ms={last_after_cut} proxy_forwarded={} proxy_dropped={} reply={reply}",
+                arrivals.len(),
+                span_ms(&arrivals),
+                rig.proxy.forwarded.load(Ordering::Relaxed),
+                rig.proxy.dropped.load(Ordering::Relaxed),
+            );
+            if during_wait {
+                assert_eq!(arrivals.len(), 0, "{case} run {run}: expected zero frames");
+            } else {
+                assert!(
+                    !arrivals.is_empty() && arrivals.len() <= 6,
+                    "{case} run {run}: frames={}",
+                    arrivals.len()
+                );
+                assert!(
+                    span_ms(&arrivals) <= 650,
+                    "{case} run {run}: first-to-last {} ms exceeds 500 ms plus margin",
+                    span_ms(&arrivals)
+                );
+            }
+            call_conn_close(&conn);
+            rig.stop().await;
+        }
+    }
+}
+
+fn call_conn_close(conn: &cerulion_link::Connection) {
+    conn.close(0u32.into(), b"bench-done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[ignore = "link bench"]
+async fn bench_estop_mid_publish_and_during_probe() {
+    for (ci, case) in ["estop_mid_publish", "estop_during_probe"]
+        .iter()
+        .enumerate()
+    {
+        for run in 0..RUNS_PER_CASE {
+            let rig = Rig::start(0x30 + (ci * 4 + run) as u8).await;
+            let topic = topic_for(case, run);
+            let during_probe = *case == "estop_during_probe";
+            let log = if during_probe {
+                let topic = topic.clone();
+                tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(250));
+                    FrameLog::start(&topic)
+                })
+            } else {
+                let topic = topic.clone();
+                tokio::task::spawn_blocking(move || FrameLog::start(&topic))
+            };
+            if !during_probe {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let conn = rig.connect().await;
+            let args = publish_args(&topic, 6, 10.0, if during_probe { 0.3 } else { 0.0 });
+            let call_conn = conn.clone();
+            let call =
+                tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
+
+            let engaged_at;
+            if during_probe {
+                // The wait ends near 300 ms and the probe starts. Slow the link
+                // so the probe is still waiting for its ack when the e-stop
+                // is engaged over a direct connection that bypasses the proxy.
+                tokio::time::sleep(Duration::from_millis(330)).await;
+                rig.proxy.impair(300, 0);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                engaged_at = Instant::now();
+                let estop = rig.direct_call("engage-estop", json!({})).await;
+                assert!(estop.is_ok(), "engage-estop failed: {estop:?}");
+            } else {
+                let log = log.as_ref().unwrap();
+                assert!(
+                    log.wait_for_first(Duration::from_secs(3)).await,
+                    "no first frame"
+                );
+                engaged_at = Instant::now();
+                let estop = rig.direct_call("engage-estop", json!({})).await;
+                assert!(estop.is_ok(), "engage-estop failed: {estop:?}");
+            }
+            let estop_done = Instant::now();
+            rig.proxy.impair(0, 0);
+
+            let reply = tokio::time::timeout(Duration::from_secs(5), call).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let arrivals = log.await.unwrap().finish();
+            let after_estop = arrivals.iter().filter(|t| **t > engaged_at).count();
+            eprintln!(
+                "[bench] case={case} run={run} frames={} frames_after_estop_sent={after_estop} estop_round_trip_ms={} reply={reply:?}",
+                arrivals.len(),
+                ms_between(engaged_at, estop_done),
+            );
+            let reply_text = format!("{reply:?}");
+            assert!(
+                reply_text.contains("e-stop"),
+                "{case} run {run}: expected an e-stop error, got {reply_text}"
+            );
+            if during_probe {
+                assert_eq!(
+                    arrivals.len(),
+                    0,
+                    "e-stop during the probe must publish zero frames"
+                );
+            } else {
+                assert!(arrivals.len() < 6, "e-stop mid-publish must stop early");
+            }
+            call_conn_close(&conn);
+            rig.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[ignore = "link bench"]
+async fn bench_delay_and_packet_loss_false_refusal_rate_at_1s() {
+    // (label, one-way delay ms, one-way loss percent, trials)
+    let profiles = [
+        ("lan_0ms_0pct", 0u64, 0u64, 20usize),
+        ("wan_40ms_2pct", 40, 2, 20),
+        ("wan_100ms_5pct", 100, 5, 20),
+        ("bad_200ms_10pct", 200, 10, 20),
+        ("bad_400ms_10pct", 400, 10, 20),
+    ];
+    for (pi, (label, delay_ms, loss_pct, trials)) in profiles.iter().enumerate() {
+        let mut ok = 0usize;
+        let mut refused = 0usize;
+        let mut other = 0usize;
+        for trial in 0..*trials {
+            let rig = Rig::start(0x50 + ((pi * 20 + trial) % 60) as u8).await;
+            let topic = topic_for(label, trial);
+            let conn = rig.connect().await;
+            // The connection is up; impair the link before the request so the
+            // aged wait and the probe both see it.
+            rig.proxy.impair(*delay_ms, *loss_pct);
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                call_on(&conn, "topic-publish", publish_args(&topic, 1, 10.0, 0.15)),
+            )
+            .await;
+            match &reply {
+                Ok(Ok(_)) => ok += 1,
+                Ok(Err(e)) if e.contains("could not confirm") => refused += 1,
+                _ => other += 1,
+            }
+            eprintln!("[bench] profile={label} trial={trial} reply={reply:?}");
+            call_conn_close(&conn);
+            rig.stop().await;
+        }
+        eprintln!(
+            "[bench] summary profile={label} one_way_delay_ms={delay_ms} one_way_loss_pct={loss_pct} ok={ok} false_refusals={refused} other={other} trials={trials} false_refusal_rate_pct={:.1}",
+            (refused + other) as f64 * 100.0 / *trials as f64
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+#[ignore = "link bench"]
+async fn bench_ops_client_one_stream_per_call() {
+    for run in 0..RUNS_PER_CASE {
+        let rig = Rig::start(0x70 + run as u8).await;
+
+        // Over the limit: refused, zero frames.
+        let topic = topic_for("ops_client_over", run);
+        let log = FrameLog::start(&topic);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let conn = rig.connect().await;
+        let over = call_on(&conn, "topic-publish", publish_args(&topic, 200, 10.0, 0.0)).await;
+        call_conn_close(&conn);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let over_frames = log.finish().len();
+
+        // Within the limit, after a wait that ages the request past 100 ms.
+        let topic = topic_for("ops_client_aged", run);
+        let conn = rig.connect().await;
+        let aged = call_on(&conn, "topic-publish", publish_args(&topic, 6, 10.0, 0.2)).await;
+        call_conn_close(&conn);
+
+        // Drop the client connection mid-publish.
+        let topic = topic_for("ops_client_drop", run);
+        let log = FrameLog::start(&topic);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let conn = rig.connect().await;
+        let args = publish_args(&topic, 6, 10.0, 0.0);
+        let call_conn = conn.clone();
+        let call = tokio::spawn(async move { call_on(&call_conn, "topic-publish", args).await });
+        assert!(
+            log.wait_for_first(Duration::from_secs(3)).await,
+            "no first frame"
+        );
+        conn.close(0u32.into(), b"client dropped");
+        drop(conn);
+        let _ = tokio::time::timeout(Duration::from_secs(3), call).await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let drop_arrivals = log.finish();
+
+        eprintln!(
+            "[bench] case=ops_client run={run} over_limit_frames={over_frames} over_limit_reply={over:?} aged_reply={aged:?} drop_mid_publish_frames={} drop_span_ms={}",
+            drop_arrivals.len(),
+            span_ms(&drop_arrivals),
+        );
+        assert!(over.is_err(), "over-limit request must be refused");
+        assert_eq!(
+            over_frames, 0,
+            "over-limit request must publish zero frames"
+        );
+        assert_eq!(
+            aged.as_ref().map(|v| v["frames"].clone()).ok(),
+            Some(json!(6))
+        );
+        assert!(
+            drop_arrivals.len() < 6,
+            "dropping the connection must stop the publish"
+        );
+        rig.stop().await;
     }
 }
