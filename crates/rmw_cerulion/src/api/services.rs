@@ -375,12 +375,12 @@ unsafe fn take_request_live(
         }
         *taken = false;
         let data = &*((*service).data as *const ServiceData);
-        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_armed = cerulion_core::ack_trace::is_armed();
         let tr_svc = if tr_armed {
-            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_SRV_TAKE_START,
+            let id = cerulion_core::ack_trace::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_SRV_TAKE_START,
                 id,
                 0,
                 0,
@@ -478,9 +478,9 @@ unsafe fn take_request_live(
             };
         }
         if tr_armed {
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_SRV_TAKE_END,
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_SRV_TAKE_END,
                 tr_svc,
                 u32::from(got.is_some()),
                 got.map_or(0, |e| e.sequence),
@@ -533,12 +533,12 @@ unsafe fn send_response_live(
             client_guid,
             sequence: (*request_header).sequence_number,
         };
-        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_armed = cerulion_core::ack_trace::is_armed();
         let tr_svc = if tr_armed {
-            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_SRV_SEND_START,
+            let id = cerulion_core::ack_trace::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_SRV_SEND_START,
                 id,
                 0,
                 envelope.sequence,
@@ -572,9 +572,9 @@ unsafe fn send_response_live(
             }
         };
         if tr_armed {
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_SRV_SEND_END,
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_SRV_SEND_END,
                 tr_svc,
                 u32::from(ret == RMW_RET_OK),
                 envelope.sequence,
@@ -810,12 +810,12 @@ unsafe fn send_request_live(
             return ffi::RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
         }
         let data = &*((*client).data as *const ClientData);
-        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_armed = cerulion_core::ack_trace::is_armed();
         let tr_svc = if tr_armed {
-            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_CLI_SEND_START,
+            let id = cerulion_core::ack_trace::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_CLI_SEND_START,
                 id,
                 0,
                 0,
@@ -843,9 +843,9 @@ unsafe fn send_request_live(
         match client_guard.send_request(&payload) {
             Ok(seq) => {
                 if tr_armed {
-                    let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-                    cerulion_core::trace_ring::record(
-                        cerulion_core::trace_ring::EV_CLI_SEND_END,
+                    let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+                    cerulion_core::ack_trace::record(
+                        cerulion_core::ack_trace::EV_CLI_SEND_END,
                         tr_svc,
                         1,
                         seq,
@@ -939,12 +939,12 @@ unsafe fn take_response_live(
         }
         *taken = false;
         let data = &*((*client).data as *const ClientData);
-        let tr_armed = cerulion_core::trace_ring::is_armed();
+        let tr_armed = cerulion_core::ack_trace::is_armed();
         let tr_svc = if tr_armed {
-            let id = cerulion_core::trace_ring::intern_service(&data.service_name);
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_CLI_TAKE_START,
+            let id = cerulion_core::ack_trace::intern_service(&data.service_name);
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_CLI_TAKE_START,
                 id,
                 0,
                 0,
@@ -1020,9 +1020,9 @@ unsafe fn take_response_live(
             };
         }
         if tr_armed {
-            let (sr, sw) = cerulion_core::trace_ring::read_schedstat();
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_CLI_TAKE_END,
+            let (sr, sw) = cerulion_core::ack_trace::read_schedstat();
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_CLI_TAKE_END,
                 tr_svc,
                 u32::from(got_seq.is_some()),
                 got_seq.unwrap_or(0),

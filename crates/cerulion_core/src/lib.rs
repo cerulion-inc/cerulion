@@ -139,6 +139,8 @@ pub mod oracle_mutant;
 // `CERULION_H264_LAT_PROBE` is set.
 pub mod lat_probe;
 #[allow(missing_docs)]
+pub mod ack_trace;
+#[allow(missing_docs)]
 pub mod message;
 // The PURE per-topic rate/liveness watchdog
 // engine. It lived in `cerulion_viz` while its only consumer was the desk

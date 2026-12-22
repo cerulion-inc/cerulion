@@ -2098,7 +2098,7 @@ unsafe fn trace_wait_svc_info(
     }
     let id = chosen
         .or(first)
-        .map(cerulion_core::trace_ring::intern_service)
+        .map(cerulion_core::ack_trace::intern_service)
         .unwrap_or(0);
     let mask = u32::from(has_srv) | (u32::from(has_cli) << 1);
     (true, id, mask)
@@ -2151,7 +2151,7 @@ unsafe fn trace_ready_mask(
         }
     }
     let id = ready_svc
-        .map(cerulion_core::trace_ring::intern_service)
+        .map(cerulion_core::ack_trace::intern_service)
         .unwrap_or(0);
     (mask, id)
 }
@@ -3261,7 +3261,7 @@ unsafe fn rmw_wait_live(
         // The previous block ran out the full 20 ms cap.
         let mut cap_timeout = false;
 
-        let (tr_wait_on, tr_wait_svc, tr_wait_mask) = if cerulion_core::trace_ring::is_armed() {
+        let (tr_wait_on, tr_wait_svc, tr_wait_mask) = if cerulion_core::ack_trace::is_armed() {
             trace_wait_svc_info(services, clients)
         } else {
             (false, 0, 0)
@@ -3273,8 +3273,8 @@ unsafe fn rmw_wait_live(
                 let t = &*wait_timeout;
                 t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec)
             };
-            cerulion_core::trace_ring::record(
-                cerulion_core::trace_ring::EV_WAIT_ENTER,
+            cerulion_core::ack_trace::record(
+                cerulion_core::ack_trace::EV_WAIT_ENTER,
                 tr_wait_svc,
                 tr_wait_mask
                     | (u32::from(event_wait) << 2)
@@ -3283,7 +3283,7 @@ unsafe fn rmw_wait_live(
                 t_ns,
                 ws.block_rung_us.load(Ordering::Relaxed),
             );
-            cerulion_core::trace_ring::now_ns()
+            cerulion_core::ack_trace::now_ns()
         } else {
             0
         };
@@ -3480,9 +3480,9 @@ unsafe fn rmw_wait_live(
                 if tr_wait_on {
                     let (rmask, rsvc) =
                         trace_ready_mask(subscriptions, guard_conditions, services, clients);
-                    let dt = cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0) as u64;
-                    cerulion_core::trace_ring::record(
-                        cerulion_core::trace_ring::EV_WAIT_EXIT,
+                    let dt = cerulion_core::ack_trace::now_ns().saturating_sub(tr_wait_t0) as u64;
+                    cerulion_core::ack_trace::record(
+                        cerulion_core::ack_trace::EV_WAIT_EXIT,
                         if rsvc != 0 { rsvc } else { tr_wait_svc },
                         1 | (rmask << 4),
                         0,
@@ -3512,10 +3512,10 @@ unsafe fn rmw_wait_live(
                             let (rmask, rsvc) =
                                 trace_ready_mask(subscriptions, guard_conditions, services, clients);
                             let dt =
-                                cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0)
+                                cerulion_core::ack_trace::now_ns().saturating_sub(tr_wait_t0)
                                     as u64;
-                            cerulion_core::trace_ring::record(
-                                cerulion_core::trace_ring::EV_WAIT_EXIT,
+                            cerulion_core::ack_trace::record(
+                                cerulion_core::ack_trace::EV_WAIT_EXIT,
                                 if rsvc != 0 { rsvc } else { tr_wait_svc },
                                 1 | (rmask << 4),
                                 0,
@@ -3537,9 +3537,9 @@ unsafe fn rmw_wait_live(
                     }
                     if tr_wait_on {
                         let dt =
-                            cerulion_core::trace_ring::now_ns().saturating_sub(tr_wait_t0) as u64;
-                        cerulion_core::trace_ring::record(
-                            cerulion_core::trace_ring::EV_WAIT_EXIT,
+                            cerulion_core::ack_trace::now_ns().saturating_sub(tr_wait_t0) as u64;
+                        cerulion_core::ack_trace::record(
+                            cerulion_core::ack_trace::EV_WAIT_EXIT,
                             tr_wait_svc,
                             0,
                             0,
@@ -3626,15 +3626,15 @@ unsafe fn rmw_wait_live(
                     #[cfg(not(cerulion_period_park))]
                     let predicted: Option<BlockWake> = None;
                     let tr_blk_t0 = if tr_wait_on {
-                        cerulion_core::trace_ring::record(
-                            cerulion_core::trace_ring::EV_WAIT_BLOCK_START,
+                        cerulion_core::ack_trace::record(
+                            cerulion_core::ack_trace::EV_WAIT_BLOCK_START,
                             tr_wait_svc,
                             u32::from(skip_block) | (u32::from(this_block_parks) << 1),
                             0,
                             budget.as_nanos() as u64,
                             tr_iters,
                         );
-                        cerulion_core::trace_ring::now_ns()
+                        cerulion_core::ack_trace::now_ns()
                     } else {
                         0
                     };
@@ -3660,7 +3660,7 @@ unsafe fn rmw_wait_live(
                     };
                     if tr_wait_on {
                         let dt =
-                            cerulion_core::trace_ring::now_ns().saturating_sub(tr_blk_t0) as u64;
+                            cerulion_core::ack_trace::now_ns().saturating_sub(tr_blk_t0) as u64;
                         let oc: u32 = if skip_block {
                             4
                         } else {
@@ -3670,8 +3670,8 @@ unsafe fn rmw_wait_live(
                                 BlockWake::Timeout => 3,
                             }
                         };
-                        cerulion_core::trace_ring::record(
-                            cerulion_core::trace_ring::EV_WAIT_BLOCK_END,
+                        cerulion_core::ack_trace::record(
+                            cerulion_core::ack_trace::EV_WAIT_BLOCK_END,
                             tr_wait_svc,
                             oc,
                             0,
