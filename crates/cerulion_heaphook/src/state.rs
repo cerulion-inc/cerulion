@@ -326,14 +326,6 @@ pub fn mid_bump_poison_hook_for_test() {
     });
 }
 
-/// Run `f` with the re-entrancy guard held (our logic active). If the guard was
-/// already held on this thread (a re-entrant allocator call), OR the guard
-/// thread-local has been destroyed (late thread teardown), runs `reentrant`
-/// instead — which must go straight to the real allocator. `try_with` is
-/// load-bearing: allocator calls arrive during thread teardown (glibc/libstdc++
-/// pthread-key destructors free memory after Rust's thread-locals are gone), and
-/// a `with` there would PANIC and abort the process out of `extern "C" free`.
-
 /// Fast-path guard for hooked allocator entries: fetches this thread's
 /// initial-exec TLS block once and hands it to `f` so downstream window/poison
 /// checks read directly from the block with zero extra FFI calls.
