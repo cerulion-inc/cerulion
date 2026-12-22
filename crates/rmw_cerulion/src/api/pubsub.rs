@@ -163,14 +163,15 @@ pub(crate) fn ros_topic_history_depth(slice_len: MaxSliceLen) -> usize {
     }
 }
 
-/// Types this change moved out of the 128 MiB catch-all into the per-type
-/// slice ceiling table. Before the move, 2.2.0 and main created their topics
-/// with the large-slice history of 12 and a buffer ceiling of 16, so these
-/// types keep history 12 whatever their new slice ceiling: a publisher or
-/// subscription of this build can then open a service a 2.2.0 process
-/// created (a TRANSIENT_LOCAL publisher asks for a buffer ceiling of
+/// Types moved out of the 128 MiB catch-all into the per-type slice ceiling
+/// table. 2.2.0 creates their topics with the large-slice history of 12 and
+/// a buffer ceiling of 16, so they keep history 12 while no
+/// `CERULION_RMW_SLICE_CEILING` entry names them: a publisher or
+/// subscription can then open a service a 2.2.0 process created (a
+/// TRANSIENT_LOCAL publisher asks for a buffer ceiling of
 /// `(history * 4).div_ceil(3)`, which is 16 at history 12 and 22 at
-/// history 16).
+/// history 16). With an override the type follows its slice size, as on
+/// 2.2.0, where a 1 MiB override gives history 16.
 const NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES: &[&str] = &[
     "bond/Status",
     "geometry_msgs/VelocityWithCovarianceStamped",
@@ -192,18 +193,24 @@ const NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES: &[&str] = &[
     "rcl_interfaces/SetParametersResult",
 ];
 
-/// The history limit of a ROS topic of type `qualified_name` whose slices
-/// are `slice_len` bytes: [`ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH`] for a type
-/// in [`NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES`], otherwise
-/// [`ros_topic_history_depth`]. The publisher and the subscription both call
-/// this, so they create and open with the same per-type value.
+/// The history limit of a ROS topic of `bridge`'s type whose slices are
+/// `slice_len` bytes, given the parsed `CERULION_RMW_SLICE_CEILING` set
+/// `overrides`: [`ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH`] for a type in
+/// [`NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES`] that no override applies to,
+/// otherwise [`ros_topic_history_depth`]. An override applies under the
+/// same rule as [`slice_len_with_overrides`]: the type has a variable
+/// layout and `overrides` names it exactly (the parser drops every other
+/// spelling and every invalid entry, and there is no global form). The
+/// publisher and the subscription both call this at create time, so they
+/// create and open with the same per-type value; nothing runs per publish.
 fn ros_topic_history_depth_for_type(
     bridge: &AnyBridge,
     slice_len: MaxSliceLen,
     overrides: &SliceCeilingOverrides,
 ) -> usize {
-    let _ = overrides;
-    if NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&bridge.qualified_name()) {
+    let qualified = bridge.qualified_name();
+    let override_applies = !bridge.layout().is_fixed() && overrides.get(qualified).is_some();
+    if !override_applies && NEWLY_LISTED_LARGE_SLICE_HISTORY_TYPES.contains(&qualified) {
         ROS_TOPIC_LARGE_SLICE_HISTORY_DEPTH
     } else {
         ros_topic_history_depth(slice_len)
@@ -961,9 +968,9 @@ pub unsafe extern "C" fn rmw_create_publisher(
         //   history_size > subscriber_max_buffer_size * 3 / 4
         // (transport/mod.rs — CORRECT and left untouched), so a latched
         // /rosout-class topic (rclpy asks TRANSIENT_LOCAL depth 1000, clamped
-        // to the type's limit: 12 for `rcl_interfaces/Log`, which this
-        // change lists at 1 MiB but keeps at history 12, as when it took the
-        // 128 MiB catch-all tier) would trip it on EVERY rclpy process. Raise the ceiling to the
+        // to the type's limit: 12 for `rcl_interfaces/Log`, which is listed
+        // at 1 MiB but keeps history 12, as when it took the 128 MiB
+        // catch-all tier) would trip it on EVERY rclpy process. Raise the ceiling to the
         // smallest `c` with `history <= c*3/4` in that integer expression:
         // `c*3/4 >= history` ⇔ `c >= 4*history/3` ⇔ `c = ceil(4*history/3) =
         // (history*4).div_ceil(3)`. Then late-joiners CAN hold the full
